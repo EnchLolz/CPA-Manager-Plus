@@ -37,24 +37,26 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 	response.JSON(w, http.StatusOK, map[string]any{"providers": worker.CurrentRoutingStatus()})
 }
 
-// HandlePin sets (PUT {provider, auth_index}) or clears (DELETE ?provider=)
+// HandlePin sets (PUT {provider, auth_index, persistent}) or clears (DELETE ?provider=)
 // the pinned credential and answers with the routing status after it applied.
 func (h *Handler) HandlePin(w http.ResponseWriter, r *http.Request) {
 	if !middleware.AuthorizePanel(w, r, h.App.AdminAuthService) {
 		return
 	}
 	var provider, authIndex string
+	var persistent bool
 	switch r.Method {
 	case http.MethodPut:
 		var req struct {
-			Provider  string `json:"provider"`
-			AuthIndex string `json:"auth_index"`
+			Provider   string `json:"provider"`
+			AuthIndex  string `json:"auth_index"`
+			Persistent bool   `json:"persistent"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || strings.TrimSpace(req.AuthIndex) == "" {
 			response.Error(w, http.StatusBadRequest, errors.New("provider and auth_index are required"))
 			return
 		}
-		provider, authIndex = req.Provider, strings.TrimSpace(req.AuthIndex)
+		provider, authIndex, persistent = req.Provider, strings.TrimSpace(req.AuthIndex), req.Persistent
 	case http.MethodDelete:
 		provider = r.URL.Query().Get("provider")
 	default:
@@ -63,7 +65,7 @@ func (h *Handler) HandlePin(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
-	if err := worker.PinRouting(ctx, strings.TrimSpace(provider), authIndex); err != nil {
+	if err := worker.PinRouting(ctx, strings.TrimSpace(provider), authIndex, persistent); err != nil {
 		status := http.StatusBadGateway
 		switch {
 		case errors.Is(err, worker.ErrRoutingUnavailable):

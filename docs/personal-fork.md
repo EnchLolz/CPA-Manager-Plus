@@ -35,8 +35,9 @@ custom features below. Kiwi tests and deploys the result automatically.
   credential at #1 while the worker keeps ordering the rest. It applies at once
   through `PUT /v0/management/routing-priority/pin` (`DELETE ?provider=` to unpin)
   and is stored in `$USAGE_DATA_DIR/<provider>-routing-pin.json`. A Claude pin ends
-  at that account's weekly reset and is skipped while its weekly limit is used up;
-  a Codex pin lasts until unpinned. Pins on disabled or removed credentials are
+  at that account's weekly reset by default. Pass `"persistent": true` in the
+  pin request to keep it across resets. Either Claude pin is skipped while its
+  weekly limit is used up. A Codex pin lasts until unpinned. Pins on disabled or removed credentials are
   dropped. CPA session affinity keeps running sessions on their current account,
   so a pin moves new sessions first.
 - **Account value comparison** in Credential Management.

@@ -22,6 +22,8 @@ type RoutingPin struct {
 	PinnedAtMS int64  `json:"pinned_at_ms"`
 	// UntilMS ends the pin automatically. Zero keeps it until it is cleared.
 	UntilMS int64 `json:"until_ms,omitempty"`
+	// Persistent keeps a Claude pin across weekly resets.
+	Persistent bool `json:"persistent,omitempty"`
 }
 
 var (
@@ -32,8 +34,9 @@ var (
 // Each worker owns its pin. Requests are handed to the worker goroutine so pin
 // state, quota caches, and CPA writes are never touched concurrently.
 type routingPinRequest struct {
-	authIndex string
-	reply     chan error
+	authIndex  string
+	persistent bool
+	reply      chan error
 }
 
 var routingPinners struct {
@@ -54,14 +57,14 @@ func registerRoutingPinner(provider string) chan routingPinRequest {
 
 // PinRouting puts authIndex first for provider, or clears the pin when authIndex
 // is empty. It returns once the worker has written the new order to CPA.
-func PinRouting(ctx context.Context, provider, authIndex string) error {
+func PinRouting(ctx context.Context, provider, authIndex string, persistent bool) error {
 	routingPinners.mu.RLock()
 	ch := routingPinners.channels[strings.ToLower(provider)]
 	routingPinners.mu.RUnlock()
 	if ch == nil {
 		return ErrRoutingUnavailable
 	}
-	req := routingPinRequest{authIndex: authIndex, reply: make(chan error, 1)}
+	req := routingPinRequest{authIndex: authIndex, persistent: persistent, reply: make(chan error, 1)}
 	select {
 	case ch <- req:
 	case <-ctx.Done():
@@ -77,7 +80,7 @@ func PinRouting(ctx context.Context, provider, authIndex string) error {
 
 // serveRoutingPins answers pin requests until the next poll is due. It reports
 // false once the worker is shutting down. A nil pins channel never fires.
-func serveRoutingPins(ctx context.Context, tick <-chan time.Time, pins chan routingPinRequest, setPin func(context.Context, string) error) bool {
+func serveRoutingPins(ctx context.Context, tick <-chan time.Time, pins chan routingPinRequest, setPin func(context.Context, string, bool) error) bool {
 	for {
 		select {
 		case <-ctx.Done():
@@ -85,7 +88,7 @@ func serveRoutingPins(ctx context.Context, tick <-chan time.Time, pins chan rout
 		case <-tick:
 			return true
 		case req := <-pins:
-			req.reply <- setPin(ctx, req.authIndex)
+			req.reply <- setPin(ctx, req.authIndex, req.persistent)
 		}
 	}
 }

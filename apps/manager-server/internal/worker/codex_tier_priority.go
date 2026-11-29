@@ -95,7 +95,7 @@ func (w *CodexTierPriorityWorker) poll(ctx context.Context) error {
 
 // setPin puts one enabled Codex credential ahead of the tier order until it is
 // cleared. Tier order is static, so unlike Claude there is no natural end.
-func (w *CodexTierPriorityWorker) setPin(ctx context.Context, authIndex string) error {
+func (w *CodexTierPriorityWorker) setPin(ctx context.Context, authIndex string, _ bool) error {
 	setup, ok, err := w.config.ResolveSetup(ctx)
 	if err != nil || !ok {
 		return fmt.Errorf("CPA connection unavailable")

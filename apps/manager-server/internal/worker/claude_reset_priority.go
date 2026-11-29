@@ -136,9 +136,8 @@ func routingWarning(plan []resetPriority) (warning string, paused bool) {
 	}
 }
 
-// refreshPin ends a pin at the pinned account's weekly reset, when its fresh
-// quota makes earliest-reset ordering right again, and drops pins on accounts
-// that are no longer enabled so they cannot resurface later.
+// refreshPin schedules expiration for temporary pins and clears pins on
+// credentials that are no longer enabled.
 func (w *ClaudeQuotaWorker) refreshPin(files []cpaauthfiles.File, now int64) {
 	if w.pin == nil {
 		return
@@ -147,10 +146,10 @@ func (w *ClaudeQuotaWorker) refreshPin(files []cpaauthfiles.File, now int64) {
 	if _, ok := enabledCredential(files, "claude", w.pin.AuthIndex); !ok {
 		log.Printf("[claude-reset-priority] pin on %s cleared: credential is no longer enabled", w.pin.Name)
 		w.pin = nil
-	} else if w.pin.UntilMS > 0 && now >= w.pin.UntilMS {
+	} else if !w.pin.Persistent && w.pin.UntilMS > 0 && now >= w.pin.UntilMS {
 		log.Printf("[claude-reset-priority] pin on %s ended at its weekly reset", w.pin.Name)
 		w.pin = nil
-	} else if q, ok := w.weekly[w.pin.AuthIndex]; ok && w.pin.UntilMS == 0 && q.CycleEndMS != nil && *q.CycleEndMS > now {
+	} else if q, ok := w.weekly[w.pin.AuthIndex]; ok && !w.pin.Persistent && w.pin.UntilMS == 0 && q.CycleEndMS != nil && *q.CycleEndMS > now {
 		w.pin.UntilMS = *q.CycleEndMS
 	}
 	if w.pin == nil || *w.pin != before {
@@ -158,7 +157,7 @@ func (w *ClaudeQuotaWorker) refreshPin(files []cpaauthfiles.File, now int64) {
 	}
 }
 
-func (w *ClaudeQuotaWorker) setPin(ctx context.Context, authIndex string) error {
+func (w *ClaudeQuotaWorker) setPin(ctx context.Context, authIndex string, persistent bool) error {
 	setup, ok, err := w.config.ResolveSetup(ctx)
 	if err != nil || !ok {
 		return fmt.Errorf("CPA connection unavailable")
@@ -177,7 +176,7 @@ func (w *ClaudeQuotaWorker) setPin(ctx context.Context, authIndex string) error 
 		if !ok {
 			return ErrRoutingPinTarget
 		}
-		w.pin = &RoutingPin{AuthIndex: file.AuthIndex, Name: file.Name, PinnedAtMS: w.now().UnixMilli()}
+		w.pin = &RoutingPin{AuthIndex: file.AuthIndex, Name: file.Name, PinnedAtMS: w.now().UnixMilli(), Persistent: persistent}
 		log.Printf("[claude-reset-priority] pinned %s first", file.Name)
 	}
 	saveRoutingPin(w.pinPath, w.pin)

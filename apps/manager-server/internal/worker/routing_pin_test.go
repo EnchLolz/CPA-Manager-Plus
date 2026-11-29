@@ -147,7 +147,7 @@ func TestClaudePinAppliesImmediatelyPersistsAndEnds(t *testing.T) {
 	defer cancel()
 	worker.pins = registerRoutingPinner("claude")
 	go serveRoutingPins(ctx, nil, worker.pins, worker.setPin)
-	if err := PinRouting(ctx, "claude", "b"); err != nil {
+	if err := PinRouting(ctx, "claude", "b", false); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := cpa.snapshot(); got["b"] != 20 || got["a"] != 10 {
@@ -157,10 +157,10 @@ func TestClaudePinAppliesImmediatelyPersistsAndEnds(t *testing.T) {
 	if status.Pin == nil || status.Pin.UntilMS != cpa.resets["b"].UnixMilli() || !status.Order[0].Pinned || status.Order[0].AuthIndex != "b" || status.Order[1].Pinned {
 		t.Fatalf("pin status: %+v", status)
 	}
-	if err := PinRouting(ctx, "claude", "missing"); !errors.Is(err, ErrRoutingPinTarget) {
+	if err := PinRouting(ctx, "claude", "missing", false); !errors.Is(err, ErrRoutingPinTarget) {
 		t.Fatalf("unknown credential accepted: %v", err)
 	}
-	if err := PinRouting(ctx, "gemini", "b"); !errors.Is(err, ErrRoutingUnavailable) {
+	if err := PinRouting(ctx, "gemini", "b", false); !errors.Is(err, ErrRoutingUnavailable) {
 		t.Fatalf("provider without a worker accepted: %v", err)
 	}
 
@@ -213,7 +213,7 @@ func TestClaudePinAppliesImmediatelyPersistsAndEnds(t *testing.T) {
 	}
 
 	// Disabling the pinned credential clears the pin.
-	if err := restarted.setPin(context.Background(), "b"); err != nil {
+	if err := restarted.setPin(context.Background(), "b", false); err != nil {
 		t.Fatal(err)
 	}
 	cpa.mu.Lock()
@@ -224,5 +224,64 @@ func TestClaudePinAppliesImmediatelyPersistsAndEnds(t *testing.T) {
 	}
 	if restarted.pin != nil || CurrentRoutingStatus()["claude"].Pin != nil {
 		t.Fatalf("pin on a disabled credential kept: %+v", restarted.pin)
+	}
+}
+
+func TestPersistentClaudePinSurvivesQuotaReset(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("USAGE_DATA_DIR", dataDir)
+	t.Setenv("CLAUDE_RESET_PRIORITY", "true")
+	now := time.Now().UTC().Truncate(time.Second)
+	reset := now.Add(9 * time.Hour)
+	cpa := &fakeClaudeCPA{
+		resets:     map[string]time.Time{"a": now.Add(7 * time.Hour), "b": reset},
+		used:       map[string]float64{"a": 0, "b": 0},
+		priorities: map[string]int{},
+	}
+	server := httptest.NewServer(cpa)
+	defer server.Close()
+	config := quotaTestConfig{store.Setup{CPAUpstreamURL: server.URL, ManagementKey: "test"}}
+	newWorker := func() *ClaudeQuotaWorker {
+		w := NewClaudeQuotaWorker(config, &quotaTestWriter{})
+		w.now = func() time.Time { return now }
+		return w
+	}
+	ctx := context.Background()
+	worker := newWorker()
+	if err := worker.poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.setPin(ctx, "b", true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := cpa.snapshot(); got["b"] != 20 {
+		t.Fatalf("persistent pin did not move b first: %v", got)
+	}
+
+	cpa.mu.Lock()
+	cpa.used["b"] = 100
+	cpa.mu.Unlock()
+	if err := worker.poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := cpa.snapshot(); got["a"] != 20 {
+		t.Fatalf("exhausted b still ranked ahead of a: %v", got)
+	}
+
+	now = reset.Add(time.Minute)
+	cpa.mu.Lock()
+	cpa.used["b"] = 0
+	cpa.resets["a"] = now.Add(2 * time.Hour)
+	cpa.resets["b"] = now.Add(7 * 24 * time.Hour)
+	cpa.mu.Unlock()
+	restarted := newWorker()
+	if err := restarted.poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := cpa.snapshot(); got["b"] != 20 {
+		t.Fatalf("b did not return to first after reset: %v", got)
+	}
+	if pin := loadRoutingPin(routingPinPath(dataDir, "claude")); pin == nil || !pin.Persistent || pin.UntilMS != 0 {
+		t.Fatalf("persistent pin acquired an expiration: %+v", pin)
 	}
 }
