@@ -22,7 +22,7 @@ Before connecting Codex, prepare:
 - A Codex provider or auth file configured in CPA.
 - Stable `auth_index` and recognizable account metadata if you want account inspection.
 
-When Codex requests fail, start with the failure summary in [Monitoring](../manual/monitoring.md). If it looks like an account or quota issue, continue with [Codex Inspection](../manual/codex-inspection.md).
+When Codex requests fail, start with the failure summary in [Monitoring](https://cpamp-docs.seakee.dev/en/manual/monitoring.html). If it looks like an account or quota issue, continue with [Codex Inspection](https://cpamp-docs.seakee.dev/en/manual/codex-inspection.html).
 
 ## Claude Code
 

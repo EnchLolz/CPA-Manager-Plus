@@ -1,6 +1,6 @@
 # 提供商与兼容接口参考
 
-如果你的目标是新增、编辑或测试模型服务，直接使用 [AI 提供商](../manual/ai-providers.md)。本页用于确认不同 Provider 和客户端接口的大致对应关系。
+如果你的目标是新增、编辑或测试模型服务，直接使用 [AI 提供商](https://cpamp-docs.seakee.dev/manual/ai-providers.html)。本页用于确认不同 Provider 和客户端接口的大致对应关系。
 
 ## 常见 Provider
 
@@ -34,7 +34,7 @@ Muse / Meta 是一个需要特别区分凭证类型的场景：OAuth Device Flow
 - `/backend-api/codex/...`：Codex CLI。
 - Provider 回调路径：OAuth 登录。
 
-普通模型请求应转发到 CPA。共享密钥请求则使用 CPAMP 的 [`/share/v1` 端点](./shared-access.md)。需要同域名分流时查看[反向代理](../deployment/reverse-proxy.md)。
+普通模型请求应转发到 CPA。共享密钥请求则使用 CPAMP 的 [`/share/v1` 端点](./shared-access.md)。需要同域名分流时查看[反向代理](https://cpamp-docs.seakee.dev/deployment/reverse-proxy.html)。
 
 模型价格只影响 CPAMP 的本地成本估算，不会改变 CPA 路由或 Provider 账单。
 

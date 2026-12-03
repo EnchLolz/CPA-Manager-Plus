@@ -4,7 +4,7 @@ CPA receives and forwards real model requests. CPAMP manages CPA and, in Full Mo
 
 Most users only need to remember three things:
 
-1. Codex, Claude Code, OpenCode, and other clients always connect to CPA, not CPAMP.
+1. Ordinary clients connect directly to CPA. Shared-key clients use the optional [CPAMP shared access endpoint](../gateway/shared-access.md).
 2. The CPAMP Lightweight Panel opens from CPA `:8317/management.html` and uses the CPA Management Key.
 3. CPAMP Full Mode opens from `:18317/management.html` and uses the CPAMP Admin Key.
 
@@ -24,7 +24,7 @@ Do not mix these keys. If login fails, first confirm whether the current page us
 - **Lightweight Panel**: replaces the official CPA management UI without adding a service or database.
 - **Full Mode**: adds Manager Server for request history, cost analytics, server-side inspection, backups, and automation.
 
-If you are unsure which one to use, read [Choosing A Panel](./choosing-a-panel.md).
+If you are unsure which one to use, read [Choosing A Panel](https://cpamp-docs.seakee.dev/en/guide/choosing-a-panel.html).
 
 ::: details Complete request and data flow
 
@@ -59,7 +59,7 @@ Prefer the CPAMP interface for daily work. Edit CPA `config.yaml` directly only 
 
 ## Next Steps
 
-- Install: [Quick Start](./getting-started.md)
-- Add model services: [AI Providers](../manual/ai-providers.md)
+- Install: [Quick Start](https://cpamp-docs.seakee.dev/en/guide/getting-started.html)
+- Add model services: [AI Providers](https://cpamp-docs.seakee.dev/en/manual/ai-providers.html)
 - Configure clients: [Client Configuration](../gateway/clients.md)
-- Monitoring has no data: [Monitoring Has No Data](../troubleshooting/request-monitoring.md)
+- Monitoring has no data: [Monitoring Has No Data](https://cpamp-docs.seakee.dev/en/troubleshooting/request-monitoring.html)

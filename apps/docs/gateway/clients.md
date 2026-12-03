@@ -22,7 +22,7 @@ Codex 接入前先准备好：
 - Codex 提供商或认证文件已在 CPA 中配置。
 - 如果要做账号巡检，认证文件中需要稳定的 `auth_index` 和可识别账号信息。
 
-Codex 请求失败时，先看 [请求监控](../manual/monitoring.md) 的失败摘要；如果像账号或配额问题，再看 [Codex 账号巡检](../manual/codex-inspection.md)。
+Codex 请求失败时，先看 [请求监控](https://cpamp-docs.seakee.dev/manual/monitoring.html) 的失败摘要；如果像账号或配额问题，再看 [Codex 账号巡检](https://cpamp-docs.seakee.dev/manual/codex-inspection.html)。
 
 ## Claude Code
 

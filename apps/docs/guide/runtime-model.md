@@ -4,7 +4,7 @@ CPA 负责接收和转发真实模型请求，CPAMP 负责管理 CPA，并在完
 
 普通使用者只需要记住三件事：
 
-1. Codex、Claude Code、OpenCode 等客户端始终连接 CPA，不连接 CPAMP。
+1. 普通客户端直接连接 CPA。共享密钥客户端使用可选的 [CPAMP 共享访问端点](../gateway/shared-access.md)。
 2. CPAMP 轻量面板从 CPA 的 `:8317/management.html` 打开，使用 CPA Management Key。
 3. CPAMP 完整模式从 `:18317/management.html` 打开，使用 CPAMP 管理员密钥。
 
@@ -24,7 +24,7 @@ CPA 负责接收和转发真实模型请求，CPAMP 负责管理 CPA，并在完
 - **轻量面板**：只替换 CPA 官方管理界面，不增加服务或数据库。
 - **完整模式**：增加 Manager Server，用于请求历史、成本分析、服务端巡检、备份和自动化。
 
-不知道应该使用哪一种时，查看[如何选择面板](./choosing-a-panel.md)。
+不知道应该使用哪一种时，查看[如何选择面板](https://cpamp-docs.seakee.dev/guide/choosing-a-panel.html)。
 
 ::: details 请求和数据的完整路径
 
@@ -59,7 +59,7 @@ CPAMP 完整模式
 
 ## 下一步
 
-- 安装：[快速开始](./getting-started.md)
-- 添加模型服务：[AI 提供商](../manual/ai-providers.md)
+- 安装：[快速开始](https://cpamp-docs.seakee.dev/guide/getting-started.html)
+- 添加模型服务：[AI 提供商](https://cpamp-docs.seakee.dev/manual/ai-providers.html)
 - 配置客户端：[客户端接入](../gateway/clients.md)
-- 监控没有数据：[请求监控为空](../troubleshooting/request-monitoring.md)
+- 监控没有数据：[请求监控为空](https://cpamp-docs.seakee.dev/troubleshooting/request-monitoring.html)
