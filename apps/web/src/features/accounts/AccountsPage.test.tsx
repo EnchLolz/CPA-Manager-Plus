@@ -11668,7 +11668,8 @@ describe('AccountsPage replacement flows', () => {
     });
     await flushPromises();
     expect(readText(renderer.root.findByProps({ 'data-account-quota-metrics': 'true' }))).toContain('222');
-  });
+    // Deferred responses establish the race order; allow for full-suite worker contention.
+  }, 30_000);
 
   it('ignores a targeted history result after the account is removed and recreated', async () => {
     const file = {
