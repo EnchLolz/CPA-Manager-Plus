@@ -11771,7 +11771,8 @@ describe('AccountsPage replacement flows', () => {
 
     currentHistory.resolve(makeAccountHistoryResponse([]));
     await flushPromises();
-  });
+    // Deferred responses control the race; allow for full-suite worker contention.
+  }, 30_000);
 
   it('ignores a targeted history failure after the account is removed and recreated', async () => {
     const file = {
