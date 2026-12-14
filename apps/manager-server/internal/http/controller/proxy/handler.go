@@ -13,9 +13,24 @@ type Handler struct {
 	App *app.Context
 }
 
+var errNonCanonicalProxyRequestPath = errors.New("proxy request path must be canonical")
+
+func rejectNonCanonical(w http.ResponseWriter, r *http.Request) {
+	proxysvc.CloseUnreadRequestBody(w, r)
+	if w != nil {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	response.Error(w, http.StatusNotFound, errNonCanonicalProxyRequestPath)
+}
+
 func (h *Handler) Management(w http.ResponseWriter, r *http.Request) {
+	if !proxysvc.IsCanonicalProxyRequest(r) {
+		rejectNonCanonical(w, r)
+		return
+	}
 	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
 	if err != nil {
+		proxysvc.CloseUnreadRequestBody(w, r)
 		response.Error(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -28,6 +43,7 @@ func (h *Handler) Management(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !proxysvc.IsCPAPluginManagementPath(r.URL.Path) {
+		proxysvc.CloseUnreadRequestBody(w, r)
 		response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
 		return
 	}
@@ -35,18 +51,28 @@ func (h *Handler) Management(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) ModelList(w http.ResponseWriter, r *http.Request) {
+	if !proxysvc.IsCanonicalProxyRequest(r) {
+		rejectNonCanonical(w, r)
+		return
+	}
 	h.App.ProxyService.ProxyModelList(w, r, response.Error, response.MethodNotAllowed)
 }
 
 // V8APIKeysConfig forwards CPA v8 API-key group reads for verified admins only.
 // Callers' own credentials are never passed through to the v8 management API.
 func (h *Handler) V8APIKeysConfig(w http.ResponseWriter, r *http.Request) {
+	if !proxysvc.IsCanonicalProxyRequest(r) || !proxysvc.IsCPAV8APIKeysConfigPath(r.URL.Path) {
+		rejectNonCanonical(w, r)
+		return
+	}
 	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
 	if err != nil {
+		proxysvc.CloseUnreadRequestBody(w, r)
 		response.Error(w, http.StatusInternalServerError, err)
 		return
 	}
 	if !ok {
+		proxysvc.CloseUnreadRequestBody(w, r)
 		response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
 		return
 	}
@@ -54,6 +80,10 @@ func (h *Handler) V8APIKeysConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) CPAResource(w http.ResponseWriter, r *http.Request) {
+	if !proxysvc.IsCanonicalProxyRequest(r) || !proxysvc.IsCPAPluginResourcePath(r.URL.Path) {
+		rejectNonCanonical(w, r)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet,
 		http.MethodHead,
@@ -62,12 +92,14 @@ func (h *Handler) CPAResource(w http.ResponseWriter, r *http.Request) {
 		http.MethodPatch,
 		http.MethodDelete:
 	default:
+		proxysvc.CloseUnreadRequestBody(w, r)
 		response.MethodNotAllowed(w)
 		return
 	}
 
 	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
 	if err != nil {
+		proxysvc.CloseUnreadRequestBody(w, r)
 		response.Error(w, http.StatusInternalServerError, err)
 		return
 	}
