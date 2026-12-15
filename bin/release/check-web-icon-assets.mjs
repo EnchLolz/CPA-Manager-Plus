@@ -56,6 +56,17 @@ for (const asset of assets) {
     failures.push(`${asset.source} is not bound to the correct link fallback in the built HTML`);
   }
 }
+const svgSourcePath = path.resolve(repoRoot, 'apps/web/src/assets/brand/favicon.svg');
+const svgBase64 = readFileSync(svgSourcePath).toString('base64');
+const svgLinks = (bundle.match(/<link\b[^>]*>/gi) || []).filter(
+  (tag) => /\brel=["']icon["']/i.test(tag) && /\btype=["']image\/svg\+xml["']/i.test(tag)
+);
+if (
+  svgLinks.length !== 1 ||
+  svgLinks[0].match(/\bhref=["']([^"']+)["']/i)?.[1] !== `data:image/svg+xml;base64,${svgBase64}`
+) {
+  failures.push('apps/web/src/assets/brand/favicon.svg is not embedded verbatim in the built HTML');
+}
 
 if (failures.length > 0) {
   console.error([

@@ -4058,7 +4058,7 @@ func TestResolveProbeActionUsesMonthlyWindowAsLongQuota(t *testing.T) {
 		}
 	})
 
-	t.Run("keeps exhausted short window with healthy monthly quota", func(t *testing.T) {
+	t.Run("disables exhausted short window even with healthy monthly quota", func(t *testing.T) {
 		rateLimit := &codexRateLimit{
 			PrimaryWindow: &codexWindow{
 				UsedPercent:        ptrFloat(100),
@@ -4071,12 +4071,92 @@ func TestResolveProbeActionUsesMonthlyWindowAsLongQuota(t *testing.T) {
 		}
 		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, threshold)
 
-		if decision.Action != "keep" ||
-			decision.ActionReason != "5 小时额度达到阈值，但月额度仍可用，暂不禁用账号" ||
+		if decision.Action != "disable" ||
+			decision.ActionReason != "5 小时额度达到阈值，建议禁用账号" ||
 			decision.UsedPercent == nil ||
-			*decision.UsedPercent != 5 ||
+			*decision.UsedPercent != 100 ||
+			!decision.IsQuota {
+			t.Fatalf("decision = %#v, want disable exhausted short window with healthy monthly quota", decision)
+		}
+	})
+
+	t.Run("disables account when five-hour window reaches threshold and weekly window is healthy", func(t *testing.T) {
+		rateLimit := &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(100),
+				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
+			},
+			SecondaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(70),
+				LimitWindowSeconds: ptrFloat(codexWeekWindow),
+			},
+		}
+		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, 90)
+
+		if decision.Action != "disable" ||
+			decision.ActionReason != "5 小时额度达到阈值，建议禁用账号" ||
+			decision.UsedPercent == nil ||
+			*decision.UsedPercent != 100 ||
+			!decision.IsQuota {
+			t.Fatalf("decision = %#v, want disable when five-hour reaches threshold", decision)
+		}
+	})
+
+	t.Run("disables account with max used percent when both five-hour and weekly windows reach threshold", func(t *testing.T) {
+		rateLimit := &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(95),
+				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
+			},
+			SecondaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(98),
+				LimitWindowSeconds: ptrFloat(codexWeekWindow),
+			},
+		}
+		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, 90)
+
+		if decision.Action != "disable" ||
+			decision.ActionReason != "5 小时与周额度均达到阈值，建议禁用账号" ||
+			decision.UsedPercent == nil ||
+			*decision.UsedPercent != 98 ||
+			!decision.IsQuota {
+			t.Fatalf("decision = %#v, want disable with max used percent when both windows reach threshold", decision)
+		}
+	})
+
+	t.Run("disables account when long window is missing and five-hour window reaches threshold", func(t *testing.T) {
+		rateLimit := &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(100),
+				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
+			},
+		}
+		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, 90)
+
+		if decision.Action != "disable" ||
+			decision.ActionReason != "5 小时额度达到阈值，建议禁用账号" ||
+			decision.UsedPercent == nil ||
+			*decision.UsedPercent != 100 ||
+			!decision.IsQuota {
+			t.Fatalf("decision = %#v, want disable when only five-hour window is present and reaches threshold", decision)
+		}
+	})
+
+	t.Run("keeps account when long window is missing and five-hour window is below threshold", func(t *testing.T) {
+		rateLimit := &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(50),
+				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
+			},
+		}
+		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), false, 90)
+
+		if decision.Action != "keep" ||
+			decision.ActionReason != "额度信息不完整，保留账号" ||
+			decision.UsedPercent == nil ||
+			*decision.UsedPercent != 50 ||
 			decision.IsQuota {
-			t.Fatalf("decision = %#v, want keep exhausted short window with healthy monthly quota", decision)
+			t.Fatalf("decision = %#v, want keep incomplete quota when five-hour is below threshold", decision)
 		}
 	})
 
@@ -4096,11 +4176,35 @@ func TestResolveProbeActionUsesMonthlyWindowAsLongQuota(t *testing.T) {
 		decision := resolveProbeAction(disabledItem, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, threshold)
 
 		if decision.Action != "keep" ||
-			decision.ActionReason != "5 小时额度仍达到阈值，月额度可用但继续保持禁用" ||
+			decision.ActionReason != "5 小时额度达到阈值，但账号已禁用" ||
 			decision.UsedPercent == nil ||
-			*decision.UsedPercent != 5 ||
+			*decision.UsedPercent != 100 ||
 			!decision.IsQuota {
 			t.Fatalf("decision = %#v, want keep disabled account until short window recovers", decision)
+		}
+	})
+
+	t.Run("enables disabled account only when both five-hour and weekly windows are below threshold", func(t *testing.T) {
+		disabledItem := item
+		disabledItem.Disabled = true
+		rateLimit := &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(20),
+				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
+			},
+			SecondaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(70),
+				LimitWindowSeconds: ptrFloat(codexWeekWindow),
+			},
+		}
+		decision := resolveProbeAction(disabledItem, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), false, 90)
+
+		if decision.Action != "enable" ||
+			decision.ActionReason != "周额度仍可用，建议立即启用账号" ||
+			decision.UsedPercent == nil ||
+			*decision.UsedPercent != 70 ||
+			decision.IsQuota {
+			t.Fatalf("decision = %#v, want enable when both windows are below threshold", decision)
 		}
 	})
 
@@ -4125,12 +4229,12 @@ func TestResolveProbeActionUsesMonthlyWindowAsLongQuota(t *testing.T) {
 		}
 		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, threshold, "team")
 
-		if decision.Action != "keep" ||
-			decision.ActionReason != "5 小时额度达到阈值，但月额度仍可用，暂不禁用账号" ||
+		if decision.Action != "disable" ||
+			decision.ActionReason != "5 小时额度达到阈值，建议禁用账号" ||
 			decision.UsedPercent == nil ||
-			*decision.UsedPercent != 5 ||
-			decision.IsQuota {
-			t.Fatalf("decision = %#v, want team secondary window treated as monthly quota", decision)
+			*decision.UsedPercent != 100 ||
+			!decision.IsQuota {
+			t.Fatalf("decision = %#v, want team five-hour exhaustion to disable account", decision)
 		}
 	})
 }

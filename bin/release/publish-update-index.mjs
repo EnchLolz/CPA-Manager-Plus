@@ -3,6 +3,12 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { expectedReleaseAssetNames } from './verify-published-release.mjs';
 import {
+  evaluateV2GaFence,
+  parseStableVersionText,
+  validateReleaseCatalog,
+  validateWithdrawnList,
+} from './v2-ga-fence.mjs';
+import {
   validateInfo,
   resolveChannels,
   compareVersions,
@@ -32,16 +38,20 @@ export function verifyCandidate(release, info, sha) {
   )
     throw new Error('Unverified release assets');
 }
-export function resolveAliases(infos, withdrawn) {
+export function resolveAliases(infos, withdrawn, { maintenance = false } = {}) {
   const selected = infos.filter((i) => !withdrawn.includes(i.release.version));
   const channels = resolveChannels(selected);
   const aliases = {};
-  if (channels.stable) aliases.latest = channels.stable.version;
-  if (channels.beta) aliases.preview = channels.beta.version;
+  if (!maintenance && channels.stable) aliases.latest = channels.stable.version;
+  if (!maintenance && channels.beta) aliases.preview = channels.beta.version;
   for (const info of selected) {
     if (info.release.stage !== 'stable') continue;
     const tag = info.release.version,
       minor = parseVersion(tag).core.slice(0, 2).join('.');
+    if (maintenance && minor !== '1.14') continue;
+    if (minor.startsWith('1.') && (!aliases['1'] || compareVersions(tag, aliases['1']) > 0)) {
+      aliases['1'] = tag;
+    }
     if (!aliases[minor] || compareVersions(tag, aliases[minor]) > 0) aliases[minor] = tag;
   }
   return { channels, aliases };
@@ -101,7 +111,11 @@ export async function publishUpdateIndex({
   env = process.env,
   fetchImpl = fetch,
   exec = execFileSync,
+  maintenance = false,
+  dryRun = false,
 } = {}) {
+  if (typeof maintenance !== 'boolean' || typeof dryRun !== 'boolean')
+    throw new Error('Invalid publication mode');
   if (env.GITHUB_REPOSITORY !== 'cpamp-hq/cpamp') throw new Error('Unexpected repository');
   const token = env.GITHUB_TOKEN;
   if (!token) throw new Error('Missing GitHub token');
@@ -156,22 +170,46 @@ export async function publishUpdateIndex({
       throw new Error('Invalid stable-version.txt entry');
     hasStableVersion = Boolean(stableEntry);
   }
-  const read = async (path, fallback) => {
-    if (!ref) return fallback;
+  const readOptionalJson = async (path) => {
+    if (!ref) return { present: false, value: null };
     const file = await api('/contents/' + path + '?ref=' + ref.object.sha, 'GET', undefined, true);
-    return file ? JSON.parse(Buffer.from(file.content, 'base64').toString()) : fallback;
+    if (!file) return { present: false, value: null };
+    if (file.type !== undefined && file.type !== 'file')
+      throw new Error('Invalid update-channel file type: ' + path);
+    return {
+      present: true,
+      value: JSON.parse(Buffer.from(file.content, 'base64').toString()),
+    };
   };
-  const old = await read('update-index.json', null);
+  // Read the global projection from the same pinned tree, not a moving ref.
+  // Even if release/catalog evidence is missing, a v2 pointer fences v1 writes.
+  let rawStableVersion = null;
+  if (hasStableVersion) {
+    const projection = await api('/contents/stable-version.txt?ref=' + ref.object.sha);
+    if (projection.type !== undefined && projection.type !== 'file')
+      throw new Error('Invalid stable-version.txt file type');
+    rawStableVersion = Buffer.from(projection.content, 'base64').toString();
+    parseStableVersionText(rawStableVersion);
+  }
+  const oldFile = await readOptionalJson('update-index.json');
+  const old = oldFile.present ? oldFile.value : null;
   if (
-    old &&
-    (old.schema_version !== 1 ||
+    oldFile.present &&
+    (!old ||
+      typeof old !== 'object' ||
+      Array.isArray(old) ||
+      old.schema_version !== 1 ||
       !Number.isSafeInteger(old.revision) ||
       old.revision < 1 ||
       old.revision >= Number.MAX_SAFE_INTEGER)
   )
     throw new Error('Invalid existing update index');
-  const catalog = await read('release-catalog.json', {});
-  const withdrawn = await read('withdrawn.json', []);
+  const catalogFile = await readOptionalJson('release-catalog.json');
+  const fenceCatalog = catalogFile.present ? validateReleaseCatalog(catalogFile.value) : null;
+  const catalog = fenceCatalog ?? {};
+  const withdrawnFile = await readOptionalJson('withdrawn.json');
+  const fenceWithdrawn = withdrawnFile.present ? validateWithdrawnList(withdrawnFile.value) : null;
+  const withdrawn = fenceWithdrawn ? [...fenceWithdrawn] : [];
   const withdraw = env.WITHDRAW_RELEASE || '',
     restore = env.RESTORE_RELEASE || '';
   if (withdraw && restore) throw new Error('Choose withdraw or restore');
@@ -181,13 +219,29 @@ export async function publishUpdateIndex({
   for (const tag of [withdraw, restore].filter(Boolean)) {
     parseVersion(tag);
     if (!isV1Tag(tag)) throw new Error('Withdraw/restore requires a v1 release tag');
+    if (maintenance && !/^v1\.14\.(0|[1-9]\d*)$/.test(tag))
+      throw new Error('Maintenance withdraw/restore requires a stable 1.14 release tag');
   }
   const releases = [];
   for (let page = 1; ; page++) {
     const batch = await api('/releases?per_page=100&page=' + page);
+    if (!Array.isArray(batch)) throw new Error('GitHub Releases response must be an array');
     releases.push(...batch);
     if (batch.length < 100) break;
   }
+  // A published v2 stable (including one later withdrawn) must never allow
+  // the legacy writer to reclaim the global recommendation. Preserve the
+  // fence using the existing verified catalog if the Release is removed.
+  const gaFence = evaluateV2GaFence({
+    releases,
+    stableVersion: rawStableVersion,
+    releaseCatalog: fenceCatalog,
+    withdrawn: fenceWithdrawn,
+  });
+  if (gaFence.gaDetected && !maintenance)
+    throw new Error('v2 stable detected: explicit maintenance publication required');
+  if (maintenance && !ref)
+    throw new Error('Maintenance publication requires an existing update-channel');
   if (withdraw) {
     const target = releases.find(
       (r) =>
@@ -229,7 +283,11 @@ export async function publishUpdateIndex({
     catalog[tag] = { info, digest: asset.digest };
     infos.push(info);
   }
-  const { channels, aliases } = resolveAliases(infos, withdrawn);
+  const { channels, aliases } = resolveAliases(infos, withdrawn, { maintenance });
+  if (maintenance && !channels.stable)
+    throw new Error('No safe maintenance stable successor; alias withdrawal requires separate recovery');
+  if (maintenance && !/^v1\.14\./.test(channels.stable.version))
+    throw new Error('Maintenance stable target must belong to 1.14');
   if (!infos.length && !withdraw) throw new Error('At least one verified release is required');
   const images = ['ghcr.io/seakee/cpa-manager-plus', 'seakee/cpa-manager-plus'];
   // Validate all precise references first, before any alias mutation.
@@ -254,24 +312,38 @@ export async function publishUpdateIndex({
         throw new Error('Registry digest mismatch: ' + tag);
       digests.set(tag, digest);
     }
-  for (const image of images)
-    for (const [alias, tag] of Object.entries(aliases)) {
-      exec(
-        'docker',
-        [
-          'buildx',
-          'imagetools',
-          'create',
-          '--tag',
-          image + ':' + alias,
-          image + '@' + digests.get(tag),
-        ],
-        { stdio: 'inherit' }
-      );
-      const actual = verifyImage(inspect(image + ':' + alias), candidates.get(tag));
-      if (actual !== digests.get(tag)) throw new Error('Alias digest mismatch: ' + alias);
-    }
-  if (channels.stable) {
+  // The caller must serialize publication/recovery with the release workflow.
+  // Detect a stale plan before external mutations; this check is not a lock
+  // and cannot make registry/GitHub/index changes atomic.
+  const assertPinnedChannel = async () => {
+    const current = await api('/git/ref/heads/update-channel', 'GET', undefined, true);
+    if ((current?.object?.sha || null) !== (ref?.object?.sha || null))
+      throw new Error('Update-channel changed during verification; recompute publication plan');
+  };
+  if (!dryRun) {
+    await assertPinnedChannel();
+    for (const image of images)
+      for (const [alias, tag] of Object.entries(aliases)) {
+        exec(
+          'docker',
+          [
+            'buildx',
+            'imagetools',
+            'create',
+            '--tag',
+            image + ':' + alias,
+            image + '@' + digests.get(tag),
+          ],
+          { stdio: 'inherit' }
+        );
+        const actual = verifyImage(inspect(image + ':' + alias), candidates.get(tag));
+        if (actual !== digests.get(tag)) throw new Error('Alias digest mismatch: ' + alias);
+      }
+  }
+  if (!maintenance && !dryRun && channels.stable) {
+    // Detect drift during alias writes before changing the global Latest.
+    // Any completed alias writes still require reconciliation on failure.
+    await assertPinnedChannel();
     const stable = releases.find((r) => r.tag_name === channels.stable.version);
     await api('/releases/' + stable.id, 'PATCH', { make_latest: 'true' });
     const latest = await api('/releases/latest');
@@ -284,12 +356,13 @@ export async function publishUpdateIndex({
     generated_at: new Date().toISOString(),
     channels,
   };
+  if (dryRun) return index;
   const files = {
     'update-index.json': JSON.stringify(index, null, 2) + '\n',
     'release-catalog.json': JSON.stringify(catalog, null, 2) + '\n',
     'withdrawn.json': JSON.stringify(withdrawn, null, 2) + '\n',
     // Minimal projection for POSIX installers without a JSON parser.
-    ...(channels.stable ? { 'stable-version.txt': channels.stable.version + '\n' } : {}),
+    ...(!maintenance && channels.stable ? { 'stable-version.txt': channels.stable.version + '\n' } : {}),
   };
   const entries = Object.entries(files).map(([path, content]) => ({
     path,
@@ -299,7 +372,7 @@ export async function publishUpdateIndex({
   }));
   // An overlay retains omitted paths, so remove the old stable projection
   // explicitly when the last stable recommendation is withdrawn.
-  if (!channels.stable && hasStableVersion)
+  if (!maintenance && !channels.stable && hasStableVersion)
     entries.push({ path: 'stable-version.txt', mode: '100644', type: 'blob', sha: null });
   const tree = await api('/git/trees', 'POST', {
     ...(baseTree ? { base_tree: baseTree } : {}),
@@ -315,10 +388,21 @@ export async function publishUpdateIndex({
   else await api('/git/refs', 'POST', { ref: 'refs/heads/update-channel', sha: commit.sha });
   return index;
 }
-if (process.argv[1] === fileURLToPath(import.meta.url))
-  publishUpdateIndex()
-    .then((index) => process.stdout.write(JSON.stringify(index, null, 2) + '\n'))
-    .catch((err) => {
-      console.error(err.message);
-      process.exitCode = 1;
-    });
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2);
+  const allowed = new Set(['--maintenance', '--dry-run']);
+  if (args.some((arg) => !allowed.has(arg)) || new Set(args).size !== args.length) {
+    console.error('Usage: publish-update-index.mjs [--maintenance] [--dry-run]');
+    process.exitCode = 1;
+  } else {
+    publishUpdateIndex({
+      maintenance: args.includes('--maintenance'),
+      dryRun: args.includes('--dry-run'),
+    })
+      .then((index) => process.stdout.write(JSON.stringify(index, null, 2) + '\n'))
+      .catch((err) => {
+        console.error(err.message);
+        process.exitCode = 1;
+      });
+  }
+}

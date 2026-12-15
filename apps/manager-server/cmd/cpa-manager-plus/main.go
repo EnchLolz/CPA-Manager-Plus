@@ -351,6 +351,9 @@ func runServer() {
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		log.Printf("shutdown: %v", err)
 	}
+	if err := manager.StopAndWait(shutdownCtx); err != nil {
+		log.Printf("shutdown collector: %v", err)
+	}
 	if err := usageArchiveRetentionWorker.StopAndWait(shutdownCtx); err != nil {
 		log.Printf("shutdown usage archive retention: %v", err)
 	}

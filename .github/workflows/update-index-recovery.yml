@@ -10,6 +10,14 @@ on:
         description: 'Optional exact tag to restore to candidate selection'
         type: string
         default: ''
+      maintenance:
+        description: 'Run in v1.14.z maintenance mode (preserve existing v2 stable alias)'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Compute and print the update index without mutating tags or update-channel'
+        type: boolean
+        default: false
 permissions:
   contents: write
   packages: write
@@ -17,10 +25,35 @@ concurrency:
   group: release-publish
   cancel-in-progress: false
 jobs:
+  validate_source:
+    name: Validate protected recovery source ref
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      EVENT_REF: ${{ github.ref }}
+      MAINTENANCE_MODE: ${{ inputs.maintenance }}
+    steps:
+      - name: Enforce protected source ref boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${MAINTENANCE_MODE}" = "true" ]; then
+            expected_ref="refs/heads/maint/1.14"
+          else
+            expected_ref="refs/heads/main"
+          fi
+          if [ "${EVENT_REF}" != "${expected_ref}" ]; then
+            echo "Update channel recovery with maintenance=${MAINTENANCE_MODE} must run from ${expected_ref}; received ${EVENT_REF}." >&2
+            exit 1
+          fi
   reconcile:
-    if: github.ref == 'refs/heads/main'
+    needs: validate_source
+    if: (inputs.maintenance == true && github.ref == 'refs/heads/maint/1.14') || (inputs.maintenance != true && github.ref == 'refs/heads/main')
     uses: ./.github/workflows/update-index-publish.yml
     with:
       withdraw_release: ${{ inputs.withdraw_release }}
       restore_release: ${{ inputs.restore_release }}
+      maintenance: ${{ inputs.maintenance }}
+      dry_run: ${{ inputs.dry_run }}
     secrets: inherit

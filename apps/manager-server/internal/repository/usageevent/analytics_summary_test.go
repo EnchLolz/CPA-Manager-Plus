@@ -102,18 +102,21 @@ func TestActiveDaysSQLMatchesCalendarBoundaries(t *testing.T) {
 func TestActiveDaysSQLMatchesIANATransitions(t *testing.T) {
 	cases := []struct {
 		zone, from, to string
-		fallback       bool
+		path           string
 	}{
-		{"America/New_York", "2026-03-07T00:00:00Z", "2026-03-10T00:00:00Z", false},
-		{"America/New_York", "2026-10-31T00:00:00Z", "2026-11-03T00:00:00Z", false},
+		{"America/New_York", "2026-03-07T00:00:00Z", "2026-03-10T00:00:00Z", "sql"},
+		{"America/New_York", "2026-10-31T00:00:00Z", "2026-11-03T00:00:00Z", "sql"},
 		// Endpoint offsets match, but two transitions occur within the window.
-		{"America/New_York", "2026-01-01T00:00:00Z", "2027-01-01T00:00:00Z", false},
-		{"Asia/Kathmandu", "1985-12-30T00:00:00Z", "1986-01-03T00:00:00Z", false},
+		{"America/New_York", "2026-01-01T00:00:00Z", "2027-01-01T00:00:00Z", "sql"},
+		{"Asia/Kathmandu", "1985-12-30T00:00:00Z", "1986-01-03T00:00:00Z", "sql"},
 		// Historical offsets and transitions need not align to whole minutes.
-		{"Africa/Monrovia", "1972-01-06T00:00:00Z", "1972-01-09T00:00:00Z", false},
-		{"Pacific/Apia", "2011-12-28T00:00:00Z", "2012-01-02T00:00:00Z", false},
-		{"America/New_York", "1950-01-01T00:00:00Z", "2050-01-01T00:00:00Z", true},
-		{"America/New_York", "2040-12-30T00:00:00Z", "2041-01-02T00:00:00Z", true},
+		{"Africa/Monrovia", "1972-01-06T00:00:00Z", "1972-01-09T00:00:00Z", "sql"},
+		{"Pacific/Apia", "2011-12-28T00:00:00Z", "2012-01-02T00:00:00Z", "sql"},
+		{"America/New_York", "1950-01-01T00:00:00Z", "2050-01-01T00:00:00Z", "fallback"},
+		// Go issue #81583: older ZoneBounds implementations can return a
+		// non-advancing interval at the end of a leap year. Corrected Go/tzdata
+		// can safely use SQL instead; both must produce identical day counts.
+		{"America/New_York", "2040-12-30T00:00:00Z", "2041-01-02T00:00:00Z", "either"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.zone+tc.from, func(t *testing.T) {
@@ -144,14 +147,18 @@ func TestActiveDaysSQLMatchesIANATransitions(t *testing.T) {
 				local := cursor.In(location)
 				midnight := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, location).UnixMilli()
 				stamps = append(stamps, midnight-1, midnight, midnight+1, cursor.UnixMilli())
-				if tc.fallback {
+				if tc.path == "fallback" {
 					break // The transition samples already cover the long history.
 				}
 			}
 			db := summaryPerformanceDB(t, 0)
 			seedDayTimestamps(t, db, stamps)
 			filter := AnalyticsFilter{FromMS: from.UnixMilli(), ToMS: to.UnixMilli(), IncludeFailed: true}
-			assertActiveDaysParity(t, db, filter, location, !tc.fallback)
+			if tc.path == "either" {
+				assertActiveDaysCountParity(t, db, filter, location)
+			} else {
+				assertActiveDaysParity(t, db, filter, location, tc.path == "sql")
+			}
 		})
 	}
 }
@@ -177,6 +184,17 @@ func seedDayTimestamps(t *testing.T, db *sql.DB, stamps []int64) {
 
 func assertActiveDaysParity(t *testing.T, db *sql.DB, filter AnalyticsFilter, location *time.Location, sqlPath bool) {
 	t.Helper()
+	assertActiveDaysCountParity(t, db, filter, location)
+	if location == nil {
+		location = time.UTC
+	}
+	if _, _, ok := activeDaysSQL(filter, location); ok != sqlPath {
+		t.Fatalf("location=%v SQL path=%v want=%v", location, ok, sqlPath)
+	}
+}
+
+func assertActiveDaysCountParity(t *testing.T, db *sql.DB, filter AnalyticsFilter, location *time.Location) {
+	t.Helper()
 	want, err := oldActiveDays(context.Background(), db, filter, location)
 	if err != nil {
 		t.Fatal(err)
@@ -184,12 +202,6 @@ func assertActiveDaysParity(t *testing.T, db *sql.DB, filter AnalyticsFilter, lo
 	got, err := New(db).ActiveDaysWithFilter(context.Background(), filter, location)
 	if err != nil || got != want {
 		t.Fatalf("location=%v filter=%+v days=%d err=%v want=%d", location, filter, got, err, want)
-	}
-	if location == nil {
-		location = time.UTC
-	}
-	if _, _, ok := activeDaysSQL(filter, location); ok != sqlPath {
-		t.Fatalf("location=%v SQL path=%v want=%v", location, ok, sqlPath)
 	}
 }
 

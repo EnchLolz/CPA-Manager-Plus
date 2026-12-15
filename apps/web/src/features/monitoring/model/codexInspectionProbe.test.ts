@@ -226,7 +226,7 @@ describe('inspectSingleAccount', () => {
     expect(result.isQuota).toBe(true);
   });
 
-  it('keeps an enabled account when only the short window is exhausted', async () => {
+  it('disables an enabled account when only the short window is exhausted', async () => {
     mockRequestCodexUsageRaw.mockResolvedValue(
       createUsageResult(5, {
         primary_window: {
@@ -242,10 +242,65 @@ describe('inspectSingleAccount', () => {
 
     const result = await inspectSingleAccount(baseAccount, settings);
 
-    expect(result.action).toBe('keep');
-    expect(result.actionReason).toBe('5 小时额度达到阈值，但月额度仍可用，暂不禁用账号');
-    expect(result.usedPercent).toBe(5);
-    expect(result.isQuota).toBe(false);
+    expect(result.action).toBe('disable');
+    expect(result.actionReason).toBe('5 小时额度达到阈值，建议禁用账号');
+    expect(result.usedPercent).toBe(100);
+    expect(result.isQuota).toBe(true);
+  });
+
+  it('disables an enabled account when both five-hour and weekly windows reach threshold using max percent', async () => {
+    mockRequestCodexUsageRaw.mockResolvedValue(
+      createUsageResult(98, {
+        primary_window: {
+          used_percent: 95,
+          limit_window_seconds: 18_000,
+        },
+        secondary_window: {
+          used_percent: 98,
+          limit_window_seconds: 604_800,
+        },
+      })
+    );
+
+    const result = await inspectSingleAccount(baseAccount, {
+      ...settings,
+      usedPercentThreshold: 90,
+    });
+
+    expect(result.action).toBe('disable');
+    expect(result.actionReason).toBe('5 小时与周额度均达到阈值，建议禁用账号');
+    expect(result.usedPercent).toBe(98);
+    expect(result.isQuota).toBe(true);
+  });
+
+  it('disables an enabled account when long window is missing and five-hour window reaches threshold', async () => {
+    mockRequestCodexUsageRaw.mockResolvedValue({
+      result: {
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        bodyText: '',
+        body: {},
+      },
+      payload: {
+        rate_limit: {
+          primary_window: {
+            used_percent: 100,
+            limit_window_seconds: 18_000,
+          },
+        },
+      },
+    });
+
+    const result = await inspectSingleAccount(baseAccount, {
+      ...settings,
+      usedPercentThreshold: 90,
+    });
+
+    expect(result.action).toBe('disable');
+    expect(result.actionReason).toBe('5 小时额度达到阈值，建议禁用账号');
+    expect(result.usedPercent).toBe(100);
+    expect(result.isQuota).toBe(true);
   });
 
   it('treats team secondary windows without duration as monthly quota', async () => {
@@ -272,9 +327,10 @@ describe('inspectSingleAccount', () => {
 
     const result = await inspectSingleAccount(baseAccount, settings);
 
-    expect(result.action).toBe('keep');
-    expect(result.actionReason).toBe('5 小时额度达到阈值，但月额度仍可用，暂不禁用账号');
-    expect(result.usedPercent).toBe(5);
+    expect(result.action).toBe('disable');
+    expect(result.actionReason).toBe('5 小时额度达到阈值，建议禁用账号');
+    expect(result.usedPercent).toBe(100);
+    expect(result.isQuota).toBe(true);
     expect((result.quotaWindows ?? []).map((window) => window.id)).toEqual([
       'five-hour',
       'monthly',
@@ -474,8 +530,8 @@ describe('inspectSingleAccount', () => {
 
     expect(result).toMatchObject({
       action: 'keep',
-      actionReason: '5 小时额度仍达到阈值，月额度可用但继续保持禁用',
-      usedPercent: 5,
+      actionReason: '5 小时额度达到阈值，但账号已禁用',
+      usedPercent: 100,
       isQuota: true,
       autoRecoverEligible: false,
     });

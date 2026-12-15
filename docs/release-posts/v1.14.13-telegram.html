@@ -1,0 +1,21 @@
+<b>CPA Manager Plus v1.14.13</b>
+
+1.x 稳定维护版本，重点修复大库定价、用量采集可靠性与模型统计问题，不包含 v2 架构变更。
+
+<b>本次更新</b>
+• <b>修复大库价格保存与同步超时</b>：限制写事务内的历史证明和汇总更新工作量，必要时回退至后台重建，保留归档安全限制（#1352 / #1353）。
+• <b>增强用量采集可靠性</b>：SQLite 写入竞争及可恢复失败时保留待处理批次、优先持久化并补充诊断（#1332 A / #1337）。进程内保护，不包含崩溃持久化及长期 FTS 保留策略变更。
+• <b>Codex 巡检修复</b>：五小时或长周期窗口任一达到阈值即可触发禁用（#1362）。
+• <b>Antigravity 模型准确性</b>：匹配 models.dev 明确声明的 Effort 变体价格，修复具有一致 Effort 证据的模型不匹配误报（#1372、#1373）。
+• <b>安全与视觉</b>：升级 Go 1.26.12，优化 iOS 主屏幕图标比例与浏览器标签页小尺寸图标（#1357、#1380），加固 1.x 发布渠道隔离与失败恢复。
+
+<b>升级说明</b>
+沿用 1.x 更新方式升级并重启，建议先备份。升级 CPA 前请确认 Management API 兼容性。v2 Beta 继续保持独立发布通道。
+
+<b>社区问题反馈与优化线索</b>
+感谢 <a href="https://github.com/a12110">@a12110</a>、<a href="https://github.com/MariaPaypoint">@MariaPaypoint</a>、<a href="https://github.com/bogorad">@bogorad</a>、<a href="https://github.com/Bob6474">@Bob6474</a> 提供问题报告与诊断线索。
+
+<b>致谢</b>
+感谢 <a href="https://github.com/beimou888">@beimou888</a> 贡献 Codex 巡检、Effort 价格匹配及模型不匹配修复（#1362、#1372、#1373）。
+
+<a href="https://github.com/cpamp-hq/cpamp/releases/tag/v1.14.13">GitHub Release</a> · <a href="https://cpamp-docs.seakee.dev/">文档</a> · <a href="https://github.com/cpamp-hq/cpamp/compare/v1.14.12...v1.14.13">完整变更</a>

@@ -34,6 +34,7 @@ const (
 	// original single-source LiteLLM sync constant.
 	SyncSource = SyncSourceLiteLLM
 )
+const matchReasonModelsDevOfficialEffort = "models.dev-official-effort"
 
 const maxSyncCandidates = 8
 const minCandidateScore = 0.55
@@ -102,8 +103,11 @@ type Service struct {
 }
 
 type modelPriceMatchMetadata struct {
-	modelsDevCanonicalByIdentity    map[string]string
-	modelsDevOfficialSourceModelIDs map[string]struct{}
+	modelsDevCanonicalByIdentity             map[string]string
+	modelsDevKnownCanonicalIdentities        map[string]struct{}
+	modelsDevEffortBaseByIdentity            map[string]string
+	modelsDevOfficialSourceModelIDs          map[string]struct{}
+	modelsDevReasoningEffortsBySourceModelID map[string]map[string]struct{}
 }
 
 type fetchedModelPriceSource struct {
@@ -154,6 +158,22 @@ func (metadata *modelPriceMatchMetadata) merge(other modelPriceMatchMetadata) {
 			metadata.modelsDevCanonicalByIdentity[identity] = canonicalID
 		}
 	}
+	if len(other.modelsDevKnownCanonicalIdentities) > 0 {
+		if metadata.modelsDevKnownCanonicalIdentities == nil {
+			metadata.modelsDevKnownCanonicalIdentities = make(map[string]struct{}, len(other.modelsDevKnownCanonicalIdentities))
+		}
+		for identity := range other.modelsDevKnownCanonicalIdentities {
+			metadata.modelsDevKnownCanonicalIdentities[identity] = struct{}{}
+		}
+	}
+	if len(other.modelsDevEffortBaseByIdentity) > 0 {
+		if metadata.modelsDevEffortBaseByIdentity == nil {
+			metadata.modelsDevEffortBaseByIdentity = make(map[string]string, len(other.modelsDevEffortBaseByIdentity))
+		}
+		for identity, canonicalID := range other.modelsDevEffortBaseByIdentity {
+			recordModelsDevEffortBase(metadata.modelsDevEffortBaseByIdentity, identity, canonicalID)
+		}
+	}
 	if len(other.modelsDevOfficialSourceModelIDs) > 0 {
 		if metadata.modelsDevOfficialSourceModelIDs == nil {
 			metadata.modelsDevOfficialSourceModelIDs = make(map[string]struct{}, len(other.modelsDevOfficialSourceModelIDs))
@@ -162,6 +182,31 @@ func (metadata *modelPriceMatchMetadata) merge(other modelPriceMatchMetadata) {
 			metadata.modelsDevOfficialSourceModelIDs[sourceModelID] = struct{}{}
 		}
 	}
+	if len(other.modelsDevReasoningEffortsBySourceModelID) > 0 {
+		if metadata.modelsDevReasoningEffortsBySourceModelID == nil {
+			metadata.modelsDevReasoningEffortsBySourceModelID = make(map[string]map[string]struct{}, len(other.modelsDevReasoningEffortsBySourceModelID))
+		}
+		for sourceModelID, efforts := range other.modelsDevReasoningEffortsBySourceModelID {
+			merged := metadata.modelsDevReasoningEffortsBySourceModelID[sourceModelID]
+			if merged == nil {
+				merged = make(map[string]struct{}, len(efforts))
+				metadata.modelsDevReasoningEffortsBySourceModelID[sourceModelID] = merged
+			}
+			for effort := range efforts {
+				merged[effort] = struct{}{}
+			}
+		}
+	}
+}
+
+// Keep inferred identities separate from the established exact matcher. An
+// empty value is a permanent ambiguity marker, including across metadata merges.
+func recordModelsDevEffortBase(bases map[string]string, identity, canonicalID string) {
+	if existing, ok := bases[identity]; ok && existing != canonicalID {
+		bases[identity] = ""
+		return
+	}
+	bases[identity] = canonicalID
 }
 
 func newModelsDevMatchMetadata(models map[string]json.RawMessage) modelPriceMatchMetadata {
@@ -169,7 +214,9 @@ func newModelsDevMatchMetadata(models map[string]json.RawMessage) modelPriceMatc
 		return modelPriceMatchMetadata{}
 	}
 	metadata := modelPriceMatchMetadata{
-		modelsDevCanonicalByIdentity: make(map[string]string, len(models)*2),
+		modelsDevCanonicalByIdentity:      make(map[string]string, len(models)*2),
+		modelsDevKnownCanonicalIdentities: make(map[string]struct{}, len(models)*2),
+		modelsDevEffortBaseByIdentity:     make(map[string]string, len(models)*2),
 	}
 	tailMatches := make(map[string]string, len(models))
 	for rawModelID := range models {
@@ -179,12 +226,16 @@ func newModelsDevMatchMetadata(models map[string]json.RawMessage) modelPriceMatc
 		}
 		normalizedModelID := normalizeModelPriceIdentity(modelID)
 		metadata.modelsDevCanonicalByIdentity[normalizedModelID] = modelID
+		metadata.modelsDevKnownCanonicalIdentities[normalizedModelID] = struct{}{}
+		recordModelsDevEffortBase(metadata.modelsDevEffortBaseByIdentity, normalizedModelID, rawModelID)
 		_, tail, ok := strings.Cut(modelID, "/")
 		tail = strings.TrimSpace(tail)
 		if !ok || tail == "" {
 			continue
 		}
 		normalizedTail := normalizeModelPriceIdentity(tail)
+		metadata.modelsDevKnownCanonicalIdentities[normalizedTail] = struct{}{}
+		recordModelsDevEffortBase(metadata.modelsDevEffortBaseByIdentity, normalizedTail, rawModelID)
 		if existing, exists := tailMatches[normalizedTail]; exists && !strings.EqualFold(existing, modelID) {
 			tailMatches[normalizedTail] = ""
 			continue
@@ -206,6 +257,29 @@ func (metadata modelPriceMatchMetadata) modelsDevCanonicalModelID(modelID string
 	}
 	canonicalID, ok := metadata.modelsDevCanonicalByIdentity[normalizeModelPriceIdentity(modelID)]
 	return canonicalID, ok
+}
+
+func (metadata modelPriceMatchMetadata) modelsDevEffortCanonicalModelID(modelID string) (string, bool) {
+	normalizedModelID := normalizeModelPriceIdentity(modelID)
+	// A declared exact variant is a separate catalog identity even without a usable price.
+	if _, exists := metadata.modelsDevKnownCanonicalIdentities[normalizedModelID]; exists {
+		return "", false
+	}
+	separator := strings.LastIndex(normalizedModelID, "-")
+	if separator <= 0 || separator == len(normalizedModelID)-1 {
+		return "", false
+	}
+	baseIdentity := normalizedModelID[:separator]
+	effort := normalizedModelID[separator+1:]
+	canonicalID, ok := metadata.modelsDevEffortBaseByIdentity[baseIdentity]
+	if !ok || canonicalID == "" {
+		return "", false
+	}
+	allowedEfforts := metadata.modelsDevReasoningEffortsBySourceModelID[normalizeModelPriceIdentity(canonicalID)]
+	if _, ok := allowedEfforts[effort]; !ok {
+		return "", false
+	}
+	return canonicalID, true
 }
 
 func (metadata modelPriceMatchMetadata) isModelsDevOfficialSourceModelID(sourceModelID string) bool {
@@ -589,12 +663,14 @@ func preserveFailedSourcePrices(
 			continue
 		}
 		candidate, hasCandidate := selection.Prices[modelID]
-		if hasCandidate && modelPriceSourcePriority(existing.Source) >= modelPriceSourcePriority(candidate.Source) {
+		candidateIsInferredEffort := selection.MatchReasons[modelID] == matchReasonModelsDevOfficialEffort
+		if hasCandidate && !candidateIsInferredEffort && modelPriceSourcePriority(existing.Source) >= modelPriceSourcePriority(candidate.Source) {
 			continue
 		}
 		if hasCandidate {
 			delete(selection.Prices, modelID)
 			delete(selection.Matched, modelID)
+			delete(selection.MatchReasons, modelID)
 		}
 		preserved = append(preserved, modelID)
 	}
@@ -884,11 +960,24 @@ func decodeModelsDevPriceSource(reader io.Reader) (fetchedModelPriceSource, int,
 				SyncedAtMS:              &now,
 			}
 			prices[sourceModelID] = price
-			if canonicalID, ok := metadata.modelsDevCanonicalByIdentity[normalizeModelPriceIdentity(sourceModelID)]; ok && strings.EqualFold(canonicalID, sourceModelID) {
+			normalizedSourceModelID := normalizeModelPriceIdentity(sourceModelID)
+			if canonicalID, ok := metadata.modelsDevCanonicalByIdentity[normalizedSourceModelID]; ok && strings.EqualFold(canonicalID, sourceModelID) {
 				if metadata.modelsDevOfficialSourceModelIDs == nil {
 					metadata.modelsDevOfficialSourceModelIDs = map[string]struct{}{}
 				}
-				metadata.modelsDevOfficialSourceModelIDs[normalizeModelPriceIdentity(sourceModelID)] = struct{}{}
+				metadata.modelsDevOfficialSourceModelIDs[normalizedSourceModelID] = struct{}{}
+				if efforts := readModelsDevReasoningEfforts(entry); len(efforts) > 0 {
+					if metadata.modelsDevReasoningEffortsBySourceModelID == nil {
+						metadata.modelsDevReasoningEffortsBySourceModelID = map[string]map[string]struct{}{}
+					}
+					effortSet := make(map[string]struct{}, len(efforts))
+					for _, effort := range efforts {
+						effortSet[effort] = struct{}{}
+					}
+					metadata.modelsDevReasoningEffortsBySourceModelID[normalizedSourceModelID] = effortSet
+				} else {
+					delete(metadata.modelsDevReasoningEffortsBySourceModelID, normalizedSourceModelID)
+				}
 			}
 		}
 	}
@@ -988,6 +1077,53 @@ func readModelsDevServiceTiers(entry map[string]any) []store.ModelPriceServiceTi
 		return nil
 	}
 	return tiers
+}
+
+func readModelsDevReasoningEfforts(entry map[string]any) []string {
+	rawOptions, ok := entry["reasoning_options"].([]any)
+	if !ok || len(rawOptions) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	for _, rawOption := range rawOptions {
+		option, ok := rawOption.(map[string]any)
+		if !ok || !strings.EqualFold(readString(option, "type"), "effort") {
+			continue
+		}
+		rawValues, ok := option["values"].([]any)
+		if !ok {
+			continue
+		}
+		for _, rawValue := range rawValues {
+			value, ok := rawValue.(string)
+			if !ok {
+				continue
+			}
+			effort := strings.ToLower(strings.TrimSpace(value))
+			if !isSafeModelsDevReasoningEffort(effort) {
+				continue
+			}
+			seen[effort] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	efforts := make([]string, 0, len(seen))
+	for effort := range seen {
+		efforts = append(efforts, effort)
+	}
+	sort.Strings(efforts)
+	return efforts
+}
+
+func isSafeModelsDevReasoningEffort(effort string) bool {
+	switch effort {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		return true
+	default:
+		return false
+	}
 }
 
 func modelsDevModelID(sourceModelID string) (string, bool) {
@@ -1113,10 +1249,11 @@ func fetchOpenRouterModelPrices(ctx context.Context, syncURL string, client *htt
 }
 
 type priceSelectionResult struct {
-	Prices     map[string]store.ModelPrice
-	Matched    map[string]store.ModelPrice
-	Candidates []SyncCandidateSet
-	Unmatched  []string
+	Prices       map[string]store.ModelPrice
+	Matched      map[string]store.ModelPrice
+	MatchReasons map[string]string
+	Candidates   []SyncCandidateSet
+	Unmatched    []string
 }
 
 type modelPriceEntry struct {
@@ -1244,10 +1381,16 @@ func selectModelPriceCollection(collection modelPriceCollection, models []string
 			continue
 		}
 		seen[normalized] = true
-		price, _, ok, _ := matcher.findAutomaticModelPrice(normalized)
+		price, reason, ok, _ := matcher.findAutomaticModelPrice(normalized)
 		if ok {
 			result.Prices[normalized] = price
 			result.Matched[normalized] = price
+			if reason != "" {
+				if result.MatchReasons == nil {
+					result.MatchReasons = map[string]string{}
+				}
+				result.MatchReasons[normalized] = reason
+			}
 			continue
 		}
 		candidates := matcher.findCandidateModelPrices(normalized)
@@ -1289,12 +1432,18 @@ func (matcher *modelPriceMatcher) selectAllUnambiguousModelPrices() priceSelecti
 	}
 	sort.Strings(orderedModelIDs)
 	for _, modelID := range orderedModelIDs {
-		price, _, ok, _ := matcher.findAutomaticModelPrice(modelID)
+		price, reason, ok, _ := matcher.findAutomaticModelPrice(modelID)
 		if !ok {
 			continue
 		}
 		result.Prices[modelID] = price
 		result.Matched[modelID] = price
+		if reason != "" {
+			if result.MatchReasons == nil {
+				result.MatchReasons = map[string]string{}
+			}
+			result.MatchReasons[modelID] = reason
+		}
 	}
 	return result
 }
@@ -1329,6 +1478,13 @@ func (matcher *modelPriceMatcher) findAutomaticModelPrice(modelID string) (store
 		}
 		if len(matches) == 1 {
 			return matcher.entries[matches[0]].price, reason, true, allMatches
+		}
+	}
+	// Preserve all existing exact/candidate matching across sources before inferring a variant.
+	if len(allMatches) == 0 {
+		if effortMatches := matcher.modelsDevEffortOfficialMatches(modelID); len(effortMatches) == 1 {
+			entry := matcher.entries[effortMatches[0]]
+			return entry.price, matchReasonModelsDevOfficialEffort, true, allMatches
 		}
 	}
 	return store.ModelPrice{}, "", false, allMatches
@@ -1407,6 +1563,18 @@ func (matcher *modelPriceMatcher) modelsDevOfficialMatches(modelID string) []int
 	if !ok {
 		return nil
 	}
+	return matcher.modelsDevOfficialMatchesForCanonicalID(canonicalID)
+}
+
+func (matcher *modelPriceMatcher) modelsDevEffortOfficialMatches(modelID string) []int {
+	canonicalID, ok := matcher.metadata.modelsDevEffortCanonicalModelID(modelID)
+	if !ok {
+		return nil
+	}
+	return matcher.modelsDevOfficialMatchesForCanonicalID(canonicalID)
+}
+
+func (matcher *modelPriceMatcher) modelsDevOfficialMatchesForCanonicalID(canonicalID string) []int {
 	matches := make([]int, 0, 1)
 	for _, entryIndex := range matcher.sourceEntry[SyncSourceModelsDev] {
 		entry := &matcher.entries[entryIndex]
@@ -1556,7 +1724,8 @@ func modelPriceCollectionCoversRequested(collection modelPriceCollection, models
 	}
 	matcher := newModelPriceCollectionMatcher(collection)
 	for _, modelID := range models {
-		if _, _, ok, _ := matcher.findAutomaticModelPrice(modelID); !ok {
+		// An inferred effort price must not prevent fetching an existing exact match from another source.
+		if _, reason, ok, _ := matcher.findAutomaticModelPrice(modelID); !ok || reason == matchReasonModelsDevOfficialEffort {
 			return false
 		}
 	}

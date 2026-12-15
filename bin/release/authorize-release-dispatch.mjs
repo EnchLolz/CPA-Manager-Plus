@@ -5,7 +5,7 @@ import { parseReleaseTag } from './validate-release.mjs';
 const releaseWorkflowPath = '.github/workflows/release.yml';
 const releaseWorkflowName = 'Build and Release';
 const githubApiVersion = '2022-11-28';
-
+const allowedExpectedBranches = new Set(['main', 'maint/1.14']);
 const fail = (message) => {
   throw new Error(message);
 };
@@ -13,7 +13,16 @@ const fail = (message) => {
 const isFullSha = (value) => /^[0-9a-f]{40}$/i.test(value || '');
 const isPositiveInteger = (value) => /^[1-9][0-9]*$/.test(String(value || ''));
 
-export const validateDryRunRecord = ({ run, releaseTag, releaseSha, repository }) => {
+export const validateDryRunRecord = ({
+  run,
+  releaseTag,
+  releaseSha,
+  expectedBranch = 'main',
+  repository,
+}) => {
+  if (!allowedExpectedBranches.has(expectedBranch)) {
+    fail(`Unsupported expected branch: ${expectedBranch || '<empty>'}`);
+  }
   const expectedTitle = `Build and Release · dry-run · ${releaseTag}`;
   const runAttempt = String(run?.run_attempt ?? '');
   // GitHub may expose the configured `run-name` as `name` in the workflow-run
@@ -28,7 +37,7 @@ export const validateDryRunRecord = ({ run, releaseTag, releaseSha, repository }
     run?.status !== 'completed' ||
     run?.conclusion !== 'success' ||
     run?.head_sha !== releaseSha ||
-    run?.head_branch !== 'main' ||
+    run?.head_branch !== expectedBranch ||
     !isPositiveInteger(runAttempt) ||
     run?.repository?.full_name !== repository ||
     run?.head_repository?.full_name !== repository
@@ -71,6 +80,7 @@ export const authorizeReleaseDispatch = async ({
   releaseTag,
   releaseSha,
   expectedSha = '',
+  expectedBranch = 'main',
   dryRunId = '',
   confirmPublish = false,
   runAttempt = 1,
@@ -82,6 +92,9 @@ export const authorizeReleaseDispatch = async ({
   if (!['validate', 'create-tag'].includes(action)) fail(`Unsupported release action: ${action}`);
   if (!['dry-run', 'publish', 'tag'].includes(mode)) fail(`Unsupported release mode: ${mode}`);
   if (!isFullSha(releaseSha)) fail('Release SHA must be a full commit SHA');
+  if (!allowedExpectedBranches.has(expectedBranch)) {
+    fail(`Unsupported expected branch: ${expectedBranch || '<empty>'}`);
+  }
   if (!isPositiveInteger(runAttempt)) fail('Release workflow attempt must be a positive integer');
   const currentAttempt = Number(runAttempt);
   if (repository !== 'cpamp-hq/cpamp') fail(`Unexpected repository: ${repository || '<empty>'}`);
@@ -120,9 +133,9 @@ export const authorizeReleaseDispatch = async ({
     run: dryRun,
     releaseTag,
     releaseSha,
+    expectedBranch,
     repository,
   });
-
   if (existingTag) {
     validateTagRef({ ref: existingTag, releaseTag, releaseSha });
     if (currentAttempt === 1) {
@@ -171,7 +184,7 @@ export const authorizeReleaseDispatch = async ({
   };
 };
 
-const runCli = async () => {
+export const runCli = async ({ fetchImpl = fetch } = {}) => {
   try {
     const mode = process.env.RELEASE_MODE || '';
     const result = await authorizeReleaseDispatch({
@@ -180,11 +193,13 @@ const runCli = async () => {
       releaseTag: process.env.RELEASE_TAG || '',
       releaseSha: process.env.RELEASE_SHA || '',
       expectedSha: process.env.EXPECTED_SHA || '',
+      expectedBranch: process.env.EXPECTED_BRANCH || 'main',
       dryRunId: process.env.DRY_RUN_ID || '',
       confirmPublish: process.env.CONFIRM_PUBLISH === 'true',
       runAttempt: process.env.GITHUB_RUN_ATTEMPT || '1',
       repository: process.env.GITHUB_REPOSITORY || '',
       token: process.env.GITHUB_TOKEN || '',
+      fetchImpl,
     });
     console.log(JSON.stringify({ ok: true, ...result }, null, 2));
   } catch (error) {

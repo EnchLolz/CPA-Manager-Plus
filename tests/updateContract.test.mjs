@@ -51,8 +51,10 @@ describe('update contract', () => {
       latest: 'v2.0.0',
       preview: 'v2.1.0-beta.1',
       '2.0': 'v2.0.0',
+      '1': 'v1.13.10',
       1.13: 'v1.13.10',
     });
+    expect(resolveAliases(infos, ['v1.13.10']).aliases['1']).toBeUndefined();
     expect(resolveChannels(infos, ['v2.1.0-beta.1']).beta.version).toBe('v2.0.0');
   });
   it('fails closed on invalid identity, distribution and incomplete release', () => {

@@ -11,6 +11,17 @@ const prereleaseIdentifier = String.raw`(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)
 const releaseTagPattern = new RegExp(
   String.raw`^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(${prereleaseIdentifier}(?:\.${prereleaseIdentifier})*))?$`
 );
+export const v114MaintenanceTagPattern = /^v1\.14\.(0|[1-9]\d*)$/;
+const authorizedMaintenanceRefs = new Set([
+  'origin/maint/1.14',
+  'refs/remotes/origin/maint/1.14',
+  'refs/heads/maint/1.14',
+]);
+const authorizedMainRefs = new Set([
+  'origin/main',
+  'refs/remotes/origin/main',
+  'refs/heads/main',
+]);
 const htmlEntityPattern = /&(?:amp|lt|gt|quot|#[0-9]+|#[xX][0-9A-Fa-f]+);/y;
 
 const runGit = (args) =>
@@ -215,16 +226,78 @@ const changedNames = (git, base, commit) =>
       return { status, path: fileParts.join('\t') };
     });
 
+const isAncestor = (git, ancestor, descendant) => {
+  try {
+    git(['merge-base', '--is-ancestor', ancestor, descendant]);
+    return true;
+  } catch (error) {
+    if (
+      error?.status === 1 ||
+      (error?.status === undefined && /not an ancestor/i.test(error?.message || ''))
+    ) {
+      return false;
+    }
+    throw error;
+  }
+};
+
 export const validateReleaseTopology = ({
   tag,
   sha,
   mainRef = 'origin/main',
   devRef = 'origin/dev',
+  maintenanceRef = '',
   requireTagRef = true,
   git = runGit,
 }) => {
   parseReleaseTag(tag);
   const candidateSha = sha || resolveCommit(git, 'HEAD');
+
+  if (maintenanceRef) {
+    if (!v114MaintenanceTagPattern.test(tag)) {
+      fail(
+        `Maintenance source ${maintenanceRef} is only authorized for canonical stable v1.14.z tags; received ${tag}`
+      );
+    }
+    if (!authorizedMaintenanceRefs.has(maintenanceRef)) {
+      fail(
+        `Unauthorized maintenance source ref: ${maintenanceRef}; expected origin/maint/1.14`
+      );
+    }
+    if (!authorizedMainRefs.has(mainRef)) {
+      fail(`Unauthorized main ref for maintenance topology check: ${mainRef || '<empty>'}`);
+    }
+    const maintenanceSha = resolveCommit(git, maintenanceRef);
+    const mainSha = resolveCommit(git, mainRef);
+    if (!requireTagRef) {
+      if (candidateSha !== maintenanceSha) {
+        fail(`Candidate ${candidateSha} is not the current ${maintenanceRef} ${maintenanceSha}`);
+      }
+    } else {
+      if (resolveCommit(git, `refs/tags/${tag}`) !== candidateSha) {
+        fail(`Tag ${tag} does not point to the candidate release commit ${candidateSha}`);
+      }
+      if (!isAncestor(git, candidateSha, maintenanceSha)) {
+        fail(
+          `Candidate ${candidateSha} is not an ancestor of ${maintenanceRef} (${maintenanceSha})`
+        );
+      }
+    }
+    if (isAncestor(git, candidateSha, mainSha)) {
+      fail(
+        `Candidate ${candidateSha} is reachable from ${mainRef} (${mainSha}); pre-fork and fork-point releases must target ${mainRef}`
+      );
+    }
+    return {
+      tag,
+      candidateSha,
+      maintenanceRef,
+      maintenanceSha,
+      mainRef,
+      mainSha,
+    };
+  }
+
   const mainSha = resolveCommit(git, mainRef);
   const devSha = resolveCommit(git, devRef);
 
@@ -286,6 +359,7 @@ const parseArguments = (argv) => {
     else if (argument === '--changed-content') options.changedContent = true;
     else if (argument === '--null') options.null = true;
     else if (argument.startsWith('--')) {
+      if (index + 1 >= argv.length) fail(`Missing value for argument: ${argument}`);
       const key = argument.slice(2).replace(/-([a-z])/g, (_, character) => character.toUpperCase());
       options[key] = argv[++index];
     } else fail(`Unknown release validation argument: ${argument}`);
@@ -311,8 +385,9 @@ const runCli = () => {
       : validateReleaseTopology({
           tag: options.tag,
           sha: options.sha,
-          mainRef: options.mainRef || 'origin/main',
-          devRef: options.devRef || 'origin/dev',
+          mainRef: options.mainRef ?? 'origin/main',
+          devRef: options.devRef ?? 'origin/dev',
+          maintenanceRef: options.maintenanceRef ?? '',
           requireTagRef: !options.dryRun,
         });
     console.log(

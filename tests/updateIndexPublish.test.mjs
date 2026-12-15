@@ -9,6 +9,8 @@ function scenario({
   tags = ['v1.14.0'],
   failImage = false,
   conflict = false,
+  driftAfterRead = false,
+  driftAfterAliases = false,
   existing = false,
   existingStableVersion = true,
   missingBaseTree = false,
@@ -24,6 +26,8 @@ function scenario({
   registryMismatch = false,
   latestMismatch = false,
   latestTransportFailures = 0,
+  maintenance = false,
+  dryRun = false,
 } = {}) {
   const sha = 'a'.repeat(40),
     calls = [];
@@ -89,14 +93,20 @@ function scenario({
     ...sharedFiles,
   };
   let publishedFiles;
+  let refReads = 0;
   let latest,
     remainingLatestTransportFailures = latestTransportFailures;
   const response = (body, status = 200) => new Response(JSON.stringify(body), { status });
   const fetchImpl = async (url, options = {}) => {
     const method = options.method || 'GET';
     calls.push({ url, method, body: options.body && JSON.parse(options.body) });
-    if (url.includes('/git/ref/heads/'))
+    if (url.includes('/git/ref/heads/')) {
+      refReads++;
+      const drift = (driftAfterRead && refReads > 1) ||
+        (driftAfterAliases && refReads > 2);
+      if (drift) return response({ object: { sha: 'new-ref' } });
       return existing ? response({ object: { sha: 'old-ref' } }) : response({}, 404);
+    }
     if (url.endsWith('/git/commits/old-ref') && method === 'GET')
       return response(missingBaseTree ? {} : { tree: { sha: baseTreeSha } });
     if (url.endsWith('/git/trees/' + baseTreeSha) && method === 'GET')
@@ -107,7 +117,9 @@ function scenario({
       });
     if (url.includes('/contents/')) {
       const name = new URL(url).pathname.split('/').at(-1);
-      return response({ content: Buffer.from(JSON.stringify(files[name])).toString('base64') });
+      return name in baseFiles
+        ? response({ content: Buffer.from(baseFiles[name]).toString('base64') })
+        : response({}, 404);
     }
     if (url.includes('/releases?')) return response([...foreignReleases, ...candidates.map((c) => c.release)]);
     if (url.includes('/releases/download/')) {
@@ -195,6 +207,8 @@ function scenario({
         },
         fetchImpl,
         exec,
+        maintenance,
+        dryRun,
       }),
   };
 }
@@ -226,12 +240,107 @@ describe('update index publication', () => {
   });
   it('never reads embedded v2 beta assets or promotes them into v1 aliases', async () => {
     const s = scenario({ foreignReleases: [{
-      tag_name: 'v2.0.0-beta.2', draft: false, immutable: true,
+      tag_name: 'v2.0.0-beta.2', draft: false, prerelease: true, immutable: true,
       assets: [{ name: 'release-info.json' }, { name: 'embedded-release-pairing.json' }],
     }] });
     expect((await s.run()).channels.beta.version).toBe('v1.14.0');
     expect(s.calls.some((c) => c.url?.includes('v2.0.0-beta.2') ||
       c.docker?.some((arg) => arg.includes('v2.0.0-beta.2')))).toBe(false);
+  });
+  it('publishes the v1 major alias before GA', async () => {
+    const s = scenario();
+    await s.run();
+    const destinations = s.calls.filter((c) => c.docker?.includes('create')).map((c) => c.docker[4]);
+    expect(destinations).toContain('seakee/cpa-manager-plus:1');
+    expect(destinations).toContain('ghcr.io/seakee/cpa-manager-plus:1');
+  });
+  it.each([
+    { foreignReleases: [{ tag_name: 'v2.0.0', draft: false, prerelease: false }] },
+    { existing: true, sharedCatalog: { 'v2.0.0': {} } },
+    { existing: true, withdrawn: ['v2.0.0'] },
+    { existing: true, sharedFiles: { 'stable-version.txt': 'v2.0.0\n' } },
+  ])('blocks legacy publication after v2 stable evidence: %j', async (options) => {
+    const s = scenario(options);
+    await expect(s.run()).rejects.toThrow('explicit maintenance publication required');
+    expect(s.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
+  });
+  it('allows legacy publication when only prerelease v2.0.0 or malformed guard checks fail closed', async () => {
+    const pre = scenario({
+      foreignReleases: [{ tag_name: 'v2.0.0', draft: false, prerelease: true }],
+    });
+    expect((await pre.run()).channels.stable.version).toBe('v1.14.0');
+    for (const [badOptions, expectedMessage] of [
+      [{ foreignReleases: [{ tag_name: 'v2.0.0', draft: false }] }, 'boolean prerelease field'],
+      [{ existing: true, sharedFiles: { 'release-catalog.json': '[]' } }, 'release-catalog.json must be a plain object'],
+      [{ existing: true, sharedFiles: { 'release-catalog.json': 'null' } }, 'release-catalog.json must be a plain object'],
+      [{ existing: true, sharedFiles: { 'withdrawn.json': '{}' } }, 'withdrawn.json must be an array'],
+      [{ existing: true, sharedFiles: { 'withdrawn.json': '[123]' } }, 'withdrawn.json entries must be non-empty strings'],
+    ]) {
+      const bad = scenario(badOptions);
+      await expect(bad.run()).rejects.toThrow(expectedMessage);
+      expect(bad.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
+    }
+  });
+  it('allows explicit maintenance without mutating global or v2 pointers', async () => {
+    const s = scenario({
+      existing: true, maintenance: true, tags: ['v1.14.12', 'v1.14.13'],
+      foreignReleases: [{ tag_name: 'v2.0.0', draft: false, prerelease: false }],
+      sharedFiles: { 'stable-version.txt': 'v2.0.0\n', 'update-index-v2.json': 'preserve\n' },
+    });
+    expect((await s.run()).channels.stable.version).toBe('v1.14.13');
+    expect(s.publishedFiles['stable-version.txt']).toBe('v2.0.0\n');
+    expect(s.publishedFiles['update-index-v2.json']).toBe('preserve\n');
+    expect(s.calls.some((c) => c.method === 'PATCH' && c.url?.includes('/releases/'))).toBe(false);
+    const destinations = s.calls.filter((c) => c.docker?.includes('create')).map((c) => c.docker[4]);
+    expect(destinations.sort()).toEqual([
+      'ghcr.io/seakee/cpa-manager-plus:1', 'ghcr.io/seakee/cpa-manager-plus:1.14',
+      'seakee/cpa-manager-plus:1', 'seakee/cpa-manager-plus:1.14',
+    ]);
+  });
+  it('withdraws a maintenance patch only with a verified same-line successor', async () => {
+    const s = scenario({
+      existing: true, maintenance: true, tags: ['v1.14.0', 'v1.14.1'], withdraw: 'v1.14.1',
+      sharedFiles: { 'stable-version.txt': 'v2.0.0\n' },
+    });
+    expect((await s.run()).channels.stable.version).toBe('v1.14.0');
+    expect(s.publishedFiles['stable-version.txt']).toBe('v2.0.0\n');
+    expect(JSON.parse(s.publishedFiles['withdrawn.json'])).toContain('v1.14.1');
+  });
+  it('stops maintenance withdrawal without a safe stable successor before writes', async () => {
+    const s = scenario({ existing: true, maintenance: true, withdraw: 'v1.14.0' });
+    await expect(s.run()).rejects.toThrow('No safe maintenance stable successor');
+    expect(s.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
+  });
+  it('stops on malformed global stable projection before writes', async () => {
+    const s = scenario({ existing: true, sharedFiles: { 'stable-version.txt': 'invalid\n' } });
+    await expect(s.run()).rejects.toThrow('Invalid pinned stable-version.txt');
+    expect(s.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
+  });
+  it('rehearses maintenance with exact image inspection but no writes', async () => {
+    const s = scenario({ existing: true, maintenance: true, dryRun: true });
+    expect((await s.run()).channels.stable.version).toBe('v1.14.0');
+    expect(s.calls.some((c) => c.docker?.includes('inspect'))).toBe(true);
+    expect(s.calls.some((c) => c.docker?.includes('create') || (c.method && c.method !== 'GET'))).toBe(false);
+  });
+  it('rejects maintenance without a pinned channel or outside the 1.14 line', async () => {
+    for (const [options, error] of [
+      [{ maintenance: true }, 'existing update-channel'],
+      [{ existing: true, maintenance: true, tags: ['v1.15.0'] }, 'must belong to 1.14'],
+    ]) {
+      const s = scenario(options);
+      await expect(s.run()).rejects.toThrow(error);
+      expect(s.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
+    }
+  });
+  it.each([
+    { withdraw: 'v1.13.10' },
+    { restore: 'v1.13.10' },
+    { withdraw: 'v1.14.1-beta.1' },
+    { restore: 'v1.14.1-rc.1' },
+  ])('rejects out-of-line maintenance withdrawal/restore before writes: %j', async (options) => {
+    const s = scenario({ existing: true, maintenance: true, ...options });
+    await expect(s.run()).rejects.toThrow('Maintenance withdraw/restore requires a stable 1.14 release tag');
+    expect(s.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
   });
   it('rejects cross-channel withdrawal before updating aliases', async () => {
     const s = scenario({ withdraw: 'v2.0.0-beta.2' });
@@ -296,6 +405,18 @@ describe('update index publication', () => {
     await expect(s.run()).rejects.toThrow(error);
     expect(s.calls.some((c) => c.url?.includes('/git/trees'))).toBe(false);
     expect(s.calls.some((c) => c.docker?.includes('create'))).toBe(false);
+  });
+  it.each([false, true])('stops a stale publication plan before external writes (existing=%s)', async (existing) => {
+    const s = scenario({ existing, driftAfterRead: true });
+    await expect(s.run()).rejects.toThrow('Update-channel changed during verification');
+    expect(s.calls.some((c) => c.docker?.includes('create'))).toBe(false);
+    expect(s.calls.some((c) => c.method && c.method !== 'GET')).toBe(false);
+  });
+  it('does not advance GitHub Latest or index after drift during alias publication', async () => {
+    const s = scenario({ existing: true, driftAfterAliases: true });
+    await expect(s.run()).rejects.toThrow('Update-channel changed during verification');
+    expect(s.calls.some((c) => c.docker?.includes('create'))).toBe(true);
+    expect(s.calls.some((c) => c.method && c.method !== 'GET')).toBe(false);
   });
   it('retains the index if GitHub Latest does not match the stable target', async () => {
     const s = scenario({ latestMismatch: true });

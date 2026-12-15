@@ -277,8 +277,30 @@ const resolveWindowAwareProbeAction = (
       teamPlan: normalizePlanType(planType) === 'team',
     }
   );
+  const fiveHourUsedPercent = getCodexQuotaWindowUsedPercent(fiveHourWindow);
+  const fiveHourOverThreshold = fiveHourUsedPercent !== null && fiveHourUsedPercent >= threshold;
   const longWindowUsedPercent = getCodexQuotaWindowUsedPercent(longWindow);
+
   if (!longWindow || longWindowUsedPercent === null) {
+    if (fiveHourOverThreshold) {
+      if (statusCode === 401) {
+        return resolveUnauthorizedProbeAction(bodyText, fiveHourUsedPercent);
+      }
+      if (account.disabled) {
+        return {
+          action: 'keep',
+          actionReason: '5 小时额度达到阈值，但账号已禁用',
+          usedPercent: fiveHourUsedPercent,
+          isQuota: true,
+        };
+      }
+      return {
+        action: 'disable',
+        actionReason: '5 小时额度达到阈值，建议禁用账号',
+        usedPercent: fiveHourUsedPercent,
+        isQuota: true,
+      };
+    }
     return {
       action: 'keep',
       actionReason: '额度信息不完整，保留账号',
@@ -287,54 +309,45 @@ const resolveWindowAwareProbeAction = (
     };
   }
 
-  const fiveHourUsedPercent = getCodexQuotaWindowUsedPercent(fiveHourWindow);
   const longWindowLabel =
     longWindow === weeklyWindow ? '周额度' : longWindow === monthlyWindow ? '月额度' : '长期额度';
   const longWindowOverThreshold = longWindowUsedPercent >= threshold;
-  const fiveHourOverThreshold = fiveHourUsedPercent !== null && fiveHourUsedPercent >= threshold;
 
   if (statusCode === 401) {
     return resolveUnauthorizedProbeAction(bodyText, longWindowUsedPercent);
   }
 
-  if (longWindowOverThreshold) {
+  if (longWindowOverThreshold || fiveHourOverThreshold) {
+    let triggeredUsedPercent = longWindowUsedPercent;
+    let triggeredLabel = `${longWindowLabel}达到阈值`;
+    if (longWindowOverThreshold && fiveHourOverThreshold) {
+      triggeredUsedPercent = Math.max(longWindowUsedPercent, fiveHourUsedPercent);
+      triggeredLabel = `5 小时与${longWindowLabel}均达到阈值`;
+    } else if (fiveHourOverThreshold) {
+      triggeredUsedPercent = fiveHourUsedPercent;
+      triggeredLabel = '5 小时额度达到阈值';
+    }
+
     if (account.disabled) {
       return {
         action: 'keep',
-        actionReason: `${longWindowLabel}达到阈值，但账号已禁用`,
-        usedPercent: longWindowUsedPercent,
+        actionReason: `${triggeredLabel}，但账号已禁用`,
+        usedPercent: triggeredUsedPercent,
         isQuota: true,
       };
     }
     return {
       action: 'disable',
-      actionReason: `${longWindowLabel}达到阈值，建议禁用账号`,
-      usedPercent: longWindowUsedPercent,
+      actionReason: `${triggeredLabel}，建议禁用账号`,
+      usedPercent: triggeredUsedPercent,
       isQuota: true,
     };
   }
 
   if (account.disabled) {
-    if (fiveHourOverThreshold) {
-      return {
-        action: 'keep',
-        actionReason: `5 小时额度仍达到阈值，${longWindowLabel}可用但继续保持禁用`,
-        usedPercent: longWindowUsedPercent,
-        isQuota: true,
-      };
-    }
     return {
       action: 'enable',
       actionReason: `${longWindowLabel}仍可用，建议立即启用账号`,
-      usedPercent: longWindowUsedPercent,
-      isQuota: false,
-    };
-  }
-
-  if (fiveHourOverThreshold) {
-    return {
-      action: 'keep',
-      actionReason: `5 小时额度达到阈值，但${longWindowLabel}仍可用，暂不禁用账号`,
       usedPercent: longWindowUsedPercent,
       isQuota: false,
     };

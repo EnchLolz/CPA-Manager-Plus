@@ -8,6 +8,12 @@ on:
       restore_release:
         type: string
         default: ''
+      maintenance:
+        type: boolean
+        default: false
+      dry_run:
+        type: boolean
+        default: false
 permissions:
   contents: write
   packages: write
@@ -38,8 +44,20 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Reconcile aliases and publish index last
-        run: node bin/release/publish-update-index.mjs
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WITHDRAW_RELEASE: ${{ inputs.withdraw_release }}
           RESTORE_RELEASE: ${{ inputs.restore_release }}
+          MAINTENANCE_MODE: ${{ inputs.maintenance }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          publish_args=()
+          if [ "${MAINTENANCE_MODE}" = "true" ]; then
+            publish_args+=(--maintenance)
+          fi
+          if [ "${DRY_RUN}" = "true" ]; then
+            publish_args+=(--dry-run)
+          fi
+          node bin/release/publish-update-index.mjs ${publish_args[@]+"${publish_args[@]}"}

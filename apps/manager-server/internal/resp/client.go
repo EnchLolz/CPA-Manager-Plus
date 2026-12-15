@@ -13,14 +13,51 @@ import (
 	"time"
 )
 
+const (
+	DefaultMaxEntryBytes    int64 = 4 << 20  // 4 MiB per RESP string/bulk entry
+	DefaultMaxResponseBytes int64 = 32 << 20 // 32 MiB per RESP POP reply
+	DefaultMaxArrayElements int   = 1024     // max elements in generic RESP array/subscription frame
+)
+
 type Client struct {
-	conn       net.Conn
-	reader     *bufio.Reader
-	timeout    time.Duration
-	subscribed bool
+	conn             net.Conn
+	reader           *bufio.Reader
+	timeout          time.Duration
+	subscribed       bool
+	MaxEntryBytes    int64
+	MaxResponseBytes int64
+	MaxArrayElements int
+}
+
+func (c *Client) maxEntryBytes() int64 {
+	if c != nil && c.MaxEntryBytes > 0 {
+		return c.MaxEntryBytes
+	}
+	return DefaultMaxEntryBytes
+}
+
+func (c *Client) maxResponseBytes() int64 {
+	if c != nil && c.MaxResponseBytes > 0 {
+		return c.MaxResponseBytes
+	}
+	return DefaultMaxResponseBytes
+}
+
+func (c *Client) maxArrayElements() int {
+	if c != nil && c.MaxArrayElements > 0 {
+		return c.MaxArrayElements
+	}
+	return DefaultMaxArrayElements
 }
 
 var ErrUnsupportedSubscribe = errors.New("RESP server does not support SUBSCRIBE")
+
+// ErrUncertainPop indicates a consuming command may have removed events.
+var ErrUncertainPop = errors.New("RESP pop outcome is uncertain")
+
+func IsUncertainPop(err error) bool {
+	return errors.Is(err, ErrUncertainPop)
+}
 
 func Dial(rawURL string, skipTLSVerify bool) (*Client, error) {
 	upstream, err := parseURL(rawURL)
@@ -72,33 +109,172 @@ func (c *Client) Auth(key string) error {
 }
 
 func (c *Client) Pop(queue string, side string, count int) ([]string, error) {
+	if c == nil || c.conn == nil {
+		return nil, errors.New("RESP client is closed")
+	}
+	if c.subscribed {
+		return nil, errors.New("RESP client is in subscribe mode")
+	}
 	command := "RPOP"
 	if strings.EqualFold(side, "left") || strings.EqualFold(side, "lpop") {
 		command = "LPOP"
 	}
-	value, err := c.Do(command, queue, strconv.Itoa(count))
-	if err != nil {
+	if err := c.conn.SetDeadline(time.Now().Add(c.timeout)); err != nil {
 		return nil, err
 	}
-	if value == nil {
+	n, err := c.conn.Write(encodeCommand([]string{command, queue, strconv.Itoa(count)}))
+	if err != nil {
+		if n > 0 {
+			return nil, fmt.Errorf("%w: %w", ErrUncertainPop, err)
+		}
+		return nil, err
+	}
+	return c.readPopReply(count)
+}
+
+// readPopReply preserves the verified prefix of a destructive POP. Unlike the
+// generic RESP reader it accepts only the flat string array (or scalar/null)
+// used by the queue. Never allocate an array from an untrusted length.
+func (c *Client) readPopReply(count int) ([]string, error) {
+	var items []string
+	remaining := c.maxResponseBytes()
+	maxEntry := c.maxEntryBytes()
+	uncertain := func() ([]string, error) {
+		return items, fmt.Errorf("%w: incomplete or invalid RESP pop response", ErrUncertainPop)
+	}
+	prefix, err := c.reader.Peek(1)
+	if err != nil {
+		return uncertain()
+	}
+	if prefix[0] == '-' {
+		// A complete top-level error frame is a refusal, not a receipt.
+		_, _ = c.reader.ReadByte()
+		line, err := c.readPopHeader()
+		if err != nil {
+			return uncertain()
+		}
+		return nil, errors.New(line)
+	}
+	if prefix[0] != '*' {
+		value, present, err := c.readPopString(maxEntry, &remaining)
+		if err != nil {
+			return uncertain()
+		}
+		if present && value != "" {
+			items = append(items, value)
+		}
+		return items, nil
+	}
+	_, _ = c.reader.ReadByte()
+	line, err := c.readPopHeader()
+	if err != nil {
+		return uncertain()
+	}
+	length, err := strconv.Atoi(line)
+	if err != nil || length < -1 {
+		return uncertain()
+	}
+	if length == -1 {
 		return nil, nil
 	}
-	switch item := value.(type) {
-	case string:
-		if item == "" {
-			return nil, nil
+	for j := 0; j < length; j++ {
+		if count > 0 && j >= count {
+			return uncertain()
 		}
-		return []string{item}, nil
-	case []any:
-		result := make([]string, 0, len(item))
-		for _, entry := range item {
-			if text, ok := entry.(string); ok {
-				result = append(result, text)
+		value, present, err := c.readPopString(maxEntry, &remaining)
+		if err != nil {
+			return uncertain()
+		}
+		if present {
+			items = append(items, value)
+		}
+	}
+	return items, nil
+}
+
+// readPopHeader validates framing without allocating based on a declared size.
+func (c *Client) readPopHeader() (string, error) {
+	line, err := c.reader.ReadSlice('\n')
+	if err != nil {
+		return "", err
+	}
+	if len(line) < 2 || line[len(line)-2] != '\r' {
+		return "", errors.New("invalid RESP line terminator")
+	}
+	return string(line[:len(line)-2]), nil
+}
+
+func (c *Client) readBoundedLine(limit int64) (string, error) {
+	var buf strings.Builder
+	for {
+		chunk, err := c.reader.ReadSlice('\n')
+		if int64(buf.Len()+len(chunk)) > limit+2 {
+			return "", errors.New("RESP line exceeds byte budget")
+		}
+		buf.Write(chunk)
+		if err == nil {
+			s := buf.String()
+			if len(s) < 2 || s[len(s)-2] != '\r' {
+				return "", errors.New("invalid RESP line terminator")
 			}
+			return s[:len(s)-2], nil
 		}
-		return result, nil
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return "", err
+		}
+	}
+}
+
+func (c *Client) readPopString(maxEntry int64, remaining *int64) (string, bool, error) {
+	prefix, err := c.reader.ReadByte()
+	if err != nil {
+		return "", false, err
+	}
+	switch prefix {
+	case '+':
+		limit := maxEntry
+		if *remaining < limit {
+			limit = *remaining
+		}
+		line, err := c.readBoundedLine(limit)
+		if err != nil {
+			return "", false, err
+		}
+		*remaining -= int64(len(line))
+		return line, true, nil
+	case '_':
+		line, err := c.readPopHeader()
+		if err != nil || line != "" {
+			return "", false, errors.New("invalid RESP null")
+		}
+		return "", false, nil
+	case '$':
+		line, err := c.readPopHeader()
+		if err != nil {
+			return "", false, err
+		}
+		length, err := strconv.ParseInt(line, 10, 64)
+		if err != nil || length < -1 {
+			return "", false, errors.New("invalid RESP bulk length")
+		}
+		if length == -1 {
+			return "", false, nil
+		}
+		if length > maxEntry || length > *remaining {
+			return "", false, errors.New("RESP bulk payload exceeds byte budget")
+		}
+		var payload strings.Builder
+		if _, err := io.CopyN(&payload, c.reader, length); err != nil {
+			return "", false, err
+		}
+		var end [2]byte
+		if _, err := io.ReadFull(c.reader, end[:]); err != nil || end != [2]byte{'\r', '\n'} {
+			return "", false, errors.New("invalid RESP bulk terminator")
+		}
+		*remaining -= length
+		return payload.String(), true, nil
 	default:
-		return nil, fmt.Errorf("unexpected RESP pop response %T", value)
+		return "", false, errors.New("unexpected RESP pop entry type")
 	}
 }
 
@@ -260,11 +436,7 @@ func (c *Client) readValue() (any, error) {
 }
 
 func (c *Client) readLine() (string, error) {
-	line, err := c.reader.ReadString('\n')
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"), nil
+	return c.readBoundedLine(c.maxEntryBytes())
 }
 
 func (c *Client) readBulkString() (any, error) {
@@ -272,18 +444,25 @@ func (c *Client) readBulkString() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	length, err := strconv.Atoi(line)
+	length, err := strconv.ParseInt(line, 10, 64)
 	if err != nil {
 		return nil, err
 	}
 	if length < 0 {
 		return nil, nil
 	}
-	data := make([]byte, length+2)
-	if _, err := io.ReadFull(c.reader, data); err != nil {
+	if length > c.maxEntryBytes() {
+		return nil, errors.New("RESP bulk string exceeds byte budget")
+	}
+	var payload strings.Builder
+	if _, err := io.CopyN(&payload, c.reader, length); err != nil {
 		return nil, err
 	}
-	return string(data[:length]), nil
+	var end [2]byte
+	if _, err := io.ReadFull(c.reader, end[:]); err != nil || end != [2]byte{'\r', '\n'} {
+		return nil, errors.New("invalid RESP bulk terminator")
+	}
+	return payload.String(), nil
 }
 
 func (c *Client) readArray() (any, error) {
@@ -298,8 +477,11 @@ func (c *Client) readArray() (any, error) {
 	if length < 0 {
 		return nil, nil
 	}
+	if length > c.maxArrayElements() {
+		return nil, errors.New("RESP array exceeds element budget")
+	}
 	result := make([]any, 0, length)
-	for i := 0; i < length; i++ {
+	for range length {
 		value, err := c.readValue()
 		if err != nil {
 			return nil, err

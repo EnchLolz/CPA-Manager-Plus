@@ -113,6 +113,30 @@ const formatReadableText = (value: string | null | undefined) => {
   return trimmed && trimmed !== '-' ? trimmed : '';
 };
 
+const RESPONSE_MODEL_EFFORT_SUFFIXES = new Set([
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+
+const isEquivalentEffortResponseModel = (
+  resolvedModel: string,
+  responseModel: string,
+  reasoningEffort: string | null | undefined,
+  executorType: string | null | undefined
+) => {
+  if (resolvedModel === responseModel) return true;
+  const executor = String(executorType || '').trim().toLowerCase();
+  if (executor !== 'antigravityexecutor') return false;
+  const effort = String(reasoningEffort || '').trim().toLowerCase();
+  if (!RESPONSE_MODEL_EFFORT_SUFFIXES.has(effort)) return false;
+  return resolvedModel === `${responseModel}-${effort}`;
+};
+
 const shortLabel = (
   t: TFunction,
   shortKey: string,
@@ -1125,8 +1149,18 @@ export function RealtimeEventsPanel({
               const resolvedModel = row.resolvedModel?.trim() || '';
               const responseModel = row.responseModel?.trim() || '';
               const showResolvedModel = Boolean(resolvedModel && resolvedModel !== requestedModel);
+              const responseMatchesResolvedModel = Boolean(
+                responseModel &&
+                  resolvedModel &&
+                  isEquivalentEffortResponseModel(
+                    resolvedModel,
+                    responseModel,
+                    row.reasoningEffort,
+                    row.executorType
+                  )
+              );
               const hasResponseModelMismatch = Boolean(
-                responseModel && resolvedModel && responseModel !== resolvedModel
+                responseModel && resolvedModel && !responseMatchesResolvedModel
               );
               const showResponseModelInTooltip = Boolean(
                 responseModel && (!resolvedModel || responseModel !== resolvedModel)

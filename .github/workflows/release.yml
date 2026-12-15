@@ -54,6 +54,10 @@ jobs:
       release_mode: ${{ steps.context.outputs.release_mode }}
       dry_run: ${{ steps.context.outputs.dry_run }}
       prerelease: ${{ steps.context.outputs.prerelease }}
+      maintenance: ${{ steps.context.outputs.maintenance }}
+      pre_latest_state: ${{ steps.latest_guard.outputs.pre_latest_state }}
+      pre_latest_tag: ${{ steps.latest_guard.outputs.pre_latest_tag }}
+      pre_latest_id: ${{ steps.latest_guard.outputs.pre_latest_id }}
 
     steps:
       - name: Checkout release source
@@ -63,6 +67,34 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
+      - name: Fetch protected branch refs
+        id: fetch_refs
+        env:
+          EVENT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin \
+            +refs/heads/main:refs/remotes/origin/main \
+            +refs/heads/dev:refs/remotes/origin/dev
+          ls_remote_status=0
+          git ls-remote --exit-code --heads origin maint/1.14 >/dev/null || ls_remote_status=$?
+          maint_ref_present=false
+          if [ "${ls_remote_status}" -eq 0 ]; then
+            git fetch --no-tags origin \
+              +refs/heads/maint/1.14:refs/remotes/origin/maint/1.14
+            maint_ref_present=true
+          elif [ "${ls_remote_status}" -eq 2 ]; then
+            git update-ref -d refs/remotes/origin/maint/1.14
+            maint_ref_present=false
+          else
+            echo "Failed to query origin/maint/1.14 (git ls-remote exit ${ls_remote_status})." >&2
+            exit "${ls_remote_status}"
+          fi
+          if [ "${EVENT_REF}" = "refs/heads/maint/1.14" ] && [ "${maint_ref_present}" != "true" ]; then
+            echo "origin/maint/1.14 is absent on remote; refusing to run maintenance release from ${EVENT_REF}." >&2
+            exit 1
+          fi
+          echo "maint_ref_present=${maint_ref_present}" >> "${GITHUB_OUTPUT}"
       - name: Resolve release context
         id: context
         shell: bash
@@ -70,14 +102,19 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_REF: ${{ github.ref }}
           EVENT_REF_NAME: ${{ github.ref_name }}
+          RELEASE_SHA: ${{ github.sha }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_MODE: ${{ inputs.mode }}
+          MAINT_REF_PRESENT: ${{ steps.fetch_refs.outputs.maint_ref_present }}
         run: |
           set -euo pipefail
 
+          maintenance=false
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
-            if [ "${EVENT_REF}" != "refs/heads/main" ]; then
-              echo "Release dispatch must run from main; received ${EVENT_REF}." >&2
+            if [ "${EVENT_REF}" = "refs/heads/maint/1.14" ]; then
+              maintenance=true
+            elif [ "${EVENT_REF}" != "refs/heads/main" ]; then
+              echo "Release dispatch must run from main or maint/1.14; received ${EVENT_REF}." >&2
               exit 1
             fi
             release_tag="${INPUT_VERSION}"
@@ -98,6 +135,36 @@ jobs:
             release_tag="${EVENT_REF_NAME}"
             release_mode=tag
             dry_run=false
+            if [ "${MAINT_REF_PRESENT}" = "true" ]; then
+              git rev-parse --verify refs/remotes/origin/maint/1.14^{commit} >/dev/null
+              main_sha="$(git rev-parse --verify origin/main^{commit})"
+              on_maint=false
+              maint_ancestry_status=0
+              git merge-base --is-ancestor "${RELEASE_SHA}" origin/maint/1.14 || maint_ancestry_status=$?
+              if [ "${maint_ancestry_status}" -eq 0 ]; then
+                on_maint=true
+              elif [ "${maint_ancestry_status}" -ne 1 ]; then
+                echo "Failed to check origin/maint/1.14 ancestry for ${RELEASE_SHA} (exit ${maint_ancestry_status})." >&2
+                exit "${maint_ancestry_status}"
+              fi
+
+              on_main=false
+              main_ancestry_status=0
+              git merge-base --is-ancestor "${RELEASE_SHA}" origin/main || main_ancestry_status=$?
+              if [ "${main_ancestry_status}" -eq 0 ]; then
+                on_main=true
+              elif [ "${main_ancestry_status}" -ne 1 ]; then
+                echo "Failed to check origin/main ancestry for ${RELEASE_SHA} (exit ${main_ancestry_status})." >&2
+                exit "${main_ancestry_status}"
+              fi
+
+              if [ "${on_maint}" = "true" ] && [ "${on_main}" = "false" ]; then
+                maintenance=true
+              elif [ "${on_maint}" = "true" ] && [ "${on_main}" = "true" ] && [ "${RELEASE_SHA}" != "${main_sha}" ]; then
+                echo "Tag ${release_tag} (${RELEASE_SHA}) is a pre-fork or fork-point commit on origin/main; historical main tags cannot be attributed to maint/1.14." >&2
+                exit 1
+              fi
+            fi
           fi
 
           prerelease="$(node --input-type=module - "${release_tag}" <<'NODE'
@@ -118,13 +185,7 @@ jobs:
           echo "release_mode=${release_mode}" >> "${GITHUB_OUTPUT}"
           echo "dry_run=${dry_run}" >> "${GITHUB_OUTPUT}"
           echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
-
-      - name: Fetch protected branch refs
-        run: |
-          set -euo pipefail
-          git fetch --no-tags origin \
-            +refs/heads/main:refs/remotes/origin/main \
-            +refs/heads/dev:refs/remotes/origin/dev
+          echo "maintenance=${maintenance}" >> "${GITHUB_OUTPUT}"
 
       - name: Validate release content and provenance
         env:
@@ -132,18 +193,275 @@ jobs:
           RELEASE_SHA: ${{ github.sha }}
           RELEASE_MODE: ${{ steps.context.outputs.release_mode }}
           DRY_RUN: ${{ steps.context.outputs.dry_run }}
+          MAINTENANCE: ${{ steps.context.outputs.maintenance }}
         run: |
           set -euo pipefail
           validation_args=(
             --tag "${RELEASE_TAG}"
             --sha "${RELEASE_SHA}"
-            --main-ref origin/main
-            --dev-ref origin/dev
           )
+          if [ "${MAINTENANCE}" = "true" ]; then
+            validation_args+=(--maintenance-ref origin/maint/1.14)
+          else
+            validation_args+=(--main-ref origin/main --dev-ref origin/dev)
+          fi
           if [ "${DRY_RUN}" = "true" ] || [ "${RELEASE_MODE}" = "publish" ]; then
             validation_args+=(--dry-run)
           fi
           npm run --silent release:validate -- "${validation_args[@]}"
+
+      - name: Freeze pre-run GitHub Latest release
+        id: latest_guard
+        shell: bash
+        env:
+          MAINTENANCE: ${{ steps.context.outputs.maintenance }}
+          RELEASE_TAG: ${{ steps.context.outputs.release_tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          check_no_v2_stable() {
+            local fence_context="$1"
+            local update_channel_args=()
+            local update_channel_ref_json="${RUNNER_TEMP}/v2-fence-update-channel-ref-${fence_context}.json"
+            local ref_code
+            ref_code="$(curl \
+              --silent \
+              --show-error \
+              --output "${update_channel_ref_json}" \
+              --write-out "%{http_code}" \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/update-channel")"
+
+            local update_channel_sha=""
+            case "${ref_code}" in
+              200)
+                update_channel_sha="$(node --input-type=module - "${update_channel_ref_json}" <<'NODE'
+          import { readFileSync } from 'node:fs';
+
+          const payload = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          let entry = null;
+          if (Array.isArray(payload)) {
+            const matches = payload.filter((item) => item && item.ref === 'refs/heads/update-channel');
+            if (matches.length > 1) {
+              throw new Error('Duplicate refs/heads/update-channel entries in GitHub git ref response');
+            }
+            entry = matches[0] ?? null;
+          } else if (payload && typeof payload === 'object') {
+            if (payload.ref !== 'refs/heads/update-channel') {
+              throw new Error(`Unexpected update-channel ref response: ${String(payload.ref ?? '')}`);
+            }
+            entry = payload;
+          } else {
+            throw new Error('Invalid update-channel git ref response');
+          }
+          if (entry !== null) {
+            const sha = entry.object?.sha;
+            if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
+              throw new Error('Invalid update-channel commit SHA in git ref response');
+            }
+            process.stdout.write(sha);
+          }
+          NODE
+          )"
+                ;;
+              404)
+                update_channel_sha=""
+                ;;
+              *)
+                echo "GitHub update-channel ref lookup failed with HTTP ${ref_code} during ${fence_context} check." >&2
+                exit 1
+                ;;
+            esac
+
+            fetch_update_channel_file() {
+              local file_name="$1"
+              local present_flag="$2"
+              local absent_flag="$3"
+              if [ -z "${update_channel_sha}" ]; then
+                update_channel_args+=("${absent_flag}")
+                return 0
+              fi
+              local safe_name="${file_name//[^[:alnum:]._-]/_}"
+              local api_json="${RUNNER_TEMP}/v2-fence-${fence_context}-${safe_name}.api.json"
+              local decoded_file="${RUNNER_TEMP}/v2-fence-${fence_context}-${safe_name}"
+              local file_code
+              file_code="$(curl \
+                --silent \
+                --show-error \
+                --output "${api_json}" \
+                --write-out "%{http_code}" \
+                --header "Accept: application/vnd.github+json" \
+                --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+                --header "X-GitHub-Api-Version: 2022-11-28" \
+                "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/contents/${file_name}?ref=${update_channel_sha}")"
+              case "${file_code}" in
+                200)
+                  local blob_sha=""
+                  blob_sha="$(node --input-type=module - "${api_json}" "${decoded_file}" "${file_name}" <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+
+          const [apiPath, outPath, expectedName] = process.argv.slice(2);
+          const payload = JSON.parse(readFileSync(apiPath, 'utf8'));
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            throw new Error(`GitHub Contents lookup for ${expectedName} did not return a file object`);
+          }
+          if (payload.type !== 'file') {
+            throw new Error(`GitHub Contents lookup for ${expectedName} returned unexpected type: ${String(payload.type ?? '')}`);
+          }
+          if (payload.encoding === 'base64' && typeof payload.content === 'string' && (payload.content.length > 0 || payload.size === 0)) {
+            const compact = payload.content.replace(/\s+/g, '');
+            if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compact) || compact.length % 4 !== 0) {
+              throw new Error(`GitHub Contents lookup for ${expectedName} returned invalid base64 content`);
+            }
+            writeFileSync(outPath, Buffer.from(compact, 'base64'));
+          } else if (Number.isSafeInteger(payload.size) && payload.size > 0 && typeof payload.sha === 'string' && /^[0-9a-f]{40}$/.test(payload.sha)) {
+            process.stdout.write(payload.sha);
+          } else {
+            throw new Error(`GitHub Contents lookup for ${expectedName} is missing valid content`);
+          }
+          NODE
+          )"
+                  if [ -n "${blob_sha}" ]; then
+                    local blob_code
+                    blob_code="$(curl \
+                      --silent \
+                      --show-error \
+                      --output "${decoded_file}" \
+                      --write-out "%{http_code}" \
+                      --header "Accept: application/vnd.github.raw+json" \
+                      --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+                      --header "X-GitHub-Api-Version: 2022-11-28" \
+                      "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/blobs/${blob_sha}")"
+                    if [ "${blob_code}" != "200" ]; then
+                      echo "GitHub blob lookup for ${file_name} (${blob_sha}) failed with HTTP ${blob_code} during ${fence_context} check." >&2
+                      exit 1
+                    fi
+                  fi
+                  update_channel_args+=("${present_flag}" "${decoded_file}")
+                  ;;
+                404)
+                  update_channel_args+=("${absent_flag}")
+                  ;;
+                *)
+                  echo "GitHub Contents lookup for ${file_name} failed with HTTP ${file_code} during ${fence_context} check." >&2
+                  exit 1
+                  ;;
+              esac
+            }
+
+            fetch_update_channel_file "stable-version.txt" "--stable-version-file" "--stable-version-absent"
+            fetch_update_channel_file "release-catalog.json" "--release-catalog-json" "--release-catalog-absent"
+            fetch_update_channel_file "withdrawn.json" "--withdrawn-json" "--withdrawn-absent"
+
+            local page=1
+            local page_count=0
+            while [ "${page}" -le 20 ]; do
+              local release_page_json="${RUNNER_TEMP}/pre-run-releases-${page}.json"
+              local releases_code
+              releases_code="$(curl \
+                --silent \
+                --show-error \
+                --output "${release_page_json}" \
+                --write-out "%{http_code}" \
+                --header "Accept: application/vnd.github+json" \
+                --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+                --header "X-GitHub-Api-Version: 2022-11-28" \
+                "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases?per_page=100&page=${page}")"
+              if [ "${releases_code}" != "200" ]; then
+                echo "GitHub Releases lookup failed while verifying absent Latest with HTTP ${releases_code}." >&2
+                exit 1
+              fi
+              node bin/release/verify-published-release.mjs \
+                --mode check-no-v2-stable \
+                --releases-json "${release_page_json}" \
+                "${update_channel_args[@]}" \
+                --context "${fence_context}"
+              page_count="$(jq 'if type == "array" then length else error("expected array") end' "${release_page_json}")"
+              if [ "${page_count}" -lt 100 ]; then
+                return 0
+              fi
+              page=$((page + 1))
+            done
+            echo "GitHub Releases list exceeded the bounded scan while verifying absent Latest." >&2
+            exit 1
+          }
+
+          if [ "${MAINTENANCE}" = "false" ]; then
+            {
+              echo "pre_latest_state="
+              echo "pre_latest_tag="
+              echo "pre_latest_id="
+            } >> "${GITHUB_OUTPUT}"
+            exit 0
+          elif [ "${MAINTENANCE}" != "true" ]; then
+            echo "Unexpected maintenance flag: ${MAINTENANCE:-<empty>}." >&2
+            exit 1
+          fi
+
+          latest_release_json="${RUNNER_TEMP}/pre-run-latest-release.json"
+          latest_code="$(curl \
+            --silent \
+            --show-error \
+            --output "${latest_release_json}" \
+            --write-out "%{http_code}" \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest")"
+
+          case "${latest_code}" in
+            200)
+              parsed_latest="$(node --input-type=module - "${latest_release_json}" "${RELEASE_TAG}" <<'NODE'
+          import { readFileSync } from 'node:fs';
+          import { validateLatestReleasePayload } from './bin/release/verify-published-release.mjs';
+
+          const [latestPath, targetTag] = process.argv.slice(2);
+          const payload = JSON.parse(readFileSync(latestPath, 'utf8'));
+          if (payload && payload.draft === true) {
+            throw new Error('GitHub Latest Release response must not be a draft');
+          }
+          const { tag, id } = validateLatestReleasePayload(payload);
+          if (/[\r\n]/.test(tag)) {
+            throw new Error('GitHub Latest Release tag_name must not contain newlines');
+          }
+          if (tag === targetTag) {
+            throw new Error(`Maintenance release ${targetTag} is already GitHub Latest before publication`);
+          }
+          process.stdout.write(`${id}\n${tag}`);
+          NODE
+          )"
+              {
+                IFS= read -r pre_latest_id
+                IFS= read -r pre_latest_tag
+              } <<< "${parsed_latest}"
+              if [ -z "${pre_latest_tag}" ] || ! [[ "${pre_latest_id}" =~ ^[1-9][0-9]*$ ]]; then
+                echo "Pre-run GitHub Latest Release produced invalid frozen identity." >&2
+                exit 1
+              fi
+              {
+                echo "pre_latest_state=present"
+                echo "pre_latest_tag=${pre_latest_tag}"
+                echo "pre_latest_id=${pre_latest_id}"
+              } >> "${GITHUB_OUTPUT}"
+              ;;
+            404)
+              check_no_v2_stable "missing-latest"
+              {
+                echo "pre_latest_state=absent"
+                echo "pre_latest_tag="
+                echo "pre_latest_id="
+              } >> "${GITHUB_OUTPUT}"
+              ;;
+            *)
+              echo "Pre-run GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2
+              exit 1
+              ;;
+          esac
 
   release_gate:
     name: Authorize release tag and publish mode
@@ -157,9 +475,9 @@ jobs:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
       RELEASE_SHA: ${{ github.sha }}
       EXPECTED_SHA: ${{ inputs.expected_sha }}
+      EXPECTED_BRANCH: ${{ needs.preflight.outputs.maintenance == 'true' && 'maint/1.14' || 'main' }}
       DRY_RUN_ID: ${{ inputs.dry_run_id }}
       CONFIRM_PUBLISH: ${{ inputs.confirm_publish }}
-
     steps:
       - name: Checkout release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -266,6 +584,10 @@ jobs:
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
       DRY_RUN: ${{ needs.preflight.outputs.dry_run }}
+      EXPECTED_MAINTENANCE: ${{ needs.preflight.outputs.maintenance }}
+      PRE_LATEST_STATE: ${{ needs.preflight.outputs.pre_latest_state }}
+      PRE_LATEST_TAG: ${{ needs.preflight.outputs.pre_latest_tag }}
+      PRE_LATEST_ID: ${{ needs.preflight.outputs.pre_latest_id }}
 
     steps:
       - name: Checkout release source
@@ -287,6 +609,8 @@ jobs:
         env:
           EXPECTED_PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
@@ -382,15 +706,65 @@ jobs:
                 allow_missing=true
               fi
               verification_json="${RUNNER_TEMP}/release-verification.json"
-              node bin/release/verify-published-release.mjs \
-                --tag "${RELEASE_TAG}" \
-                --assets-dir dist/release \
-                --body-path dist/release/release-notes.md \
-                --release-json "${release_json}" \
-                --prerelease "${EXPECTED_PRERELEASE}" \
-                --mode "${verification_mode}" \
-                --allow-missing-assets "${allow_missing}" \
+              verify_args=(
+                --tag "${RELEASE_TAG}"
+                --assets-dir dist/release
+                --body-path dist/release/release-notes.md
+                --release-json "${release_json}"
+                --prerelease "${EXPECTED_PRERELEASE}"
+                --maintenance "${EXPECTED_MAINTENANCE}"
+                --mode "${verification_mode}"
+                --allow-missing-assets "${allow_missing}"
                 --result-path "${verification_json}"
+              )
+              if [ "${EXPECTED_MAINTENANCE}" = "true" ] && [ "${verification_mode}" = "artifact" ]; then
+                case "${PRE_LATEST_STATE:-}" in
+                  present)
+                    if [ -z "${PRE_LATEST_TAG:-}" ] || ! [[ "${PRE_LATEST_ID:-}" =~ ^[1-9][0-9]*$ ]]; then
+                      echo "Frozen pre-run GitHub Latest metadata is missing or invalid." >&2
+                      exit 1
+                    fi
+                    verify_args+=(
+                      --expected-latest-state "${PRE_LATEST_STATE}"
+                      --expected-latest-tag "${PRE_LATEST_TAG}"
+                      --expected-latest-id "${PRE_LATEST_ID}"
+                    )
+                    ;;
+                  absent)
+                    if [ -n "${PRE_LATEST_TAG:-}" ] || [ -n "${PRE_LATEST_ID:-}" ]; then
+                      echo "Frozen pre-run GitHub Latest state is absent, but tag or id is non-empty." >&2
+                      exit 1
+                    fi
+                    verify_args+=(--expected-latest-state "${PRE_LATEST_STATE}")
+                    ;;
+                  *)
+                    echo "Missing or invalid frozen pre-run GitHub Latest state: ${PRE_LATEST_STATE:-<empty>}." >&2
+                    exit 1
+                    ;;
+                esac
+                latest_release_json="${RUNNER_TEMP}/latest-release.json"
+                latest_code="$(curl \
+                  --silent \
+                  --show-error \
+                  --output "${latest_release_json}" \
+                  --write-out "%{http_code}" \
+                  --header "Accept: application/vnd.github+json" \
+                  --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+                  --header "X-GitHub-Api-Version: 2022-11-28" \
+                  "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest")"
+                case "${latest_code}" in
+                  200)
+                    verify_args+=(--latest-release-json "${latest_release_json}")
+                    ;;
+                  404)
+                    ;;
+                  *)
+                    echo "GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2
+                    exit 1
+                    ;;
+                esac
+              fi
+              node bin/release/verify-published-release.mjs "${verify_args[@]}"
               complete="$(node --input-type=module -e '
                 import { readFileSync } from "node:fs";
 
@@ -452,6 +826,7 @@ jobs:
           body_path: dist/release/release-notes.md
           draft: true
           prerelease: ${{ needs.preflight.outputs.prerelease == 'true' }}
+          make_latest: 'false'
           overwrite_files: false
           fail_on_unmatched_files: true
         env:
@@ -467,6 +842,7 @@ jobs:
           body_path: dist/release/release-notes.md
           draft: false
           prerelease: ${{ needs.preflight.outputs.prerelease == 'true' }}
+          make_latest: 'false'
           overwrite_files: false
           fail_on_unmatched_files: true
         env:
@@ -532,6 +908,7 @@ jobs:
             --body-path dist/release/release-notes.md \
             --release-json "${release_json}" \
             --prerelease "${EXPECTED_PRERELEASE}" \
+            --maintenance "${EXPECTED_MAINTENANCE}" \
             --mode draft \
             --allow-missing-assets false
 
@@ -541,6 +918,8 @@ jobs:
         env:
           EXPECTED_PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_ID: ${{ steps.prepared_release.outputs.release_id }}
         run: |
           set -euo pipefail
@@ -558,13 +937,63 @@ jobs:
             echo "Published GitHub Release lookup after asset upload failed with HTTP ${http_code} for id ${RELEASE_ID}." >&2
             exit 1
           fi
-          node bin/release/verify-published-release.mjs \
-            --tag "${RELEASE_TAG}" \
-            --assets-dir dist/release \
-            --body-path dist/release/release-notes.md \
-            --release-json "${release_json}" \
-            --prerelease "${EXPECTED_PRERELEASE}" \
+          verify_args=(
+            --tag "${RELEASE_TAG}"
+            --assets-dir dist/release
+            --body-path dist/release/release-notes.md
+            --release-json "${release_json}"
+            --prerelease "${EXPECTED_PRERELEASE}"
+            --maintenance "${EXPECTED_MAINTENANCE}"
             --allow-missing-assets false
+          )
+          if [ "${EXPECTED_MAINTENANCE}" = "true" ]; then
+            case "${PRE_LATEST_STATE:-}" in
+              present)
+                if [ -z "${PRE_LATEST_TAG:-}" ] || ! [[ "${PRE_LATEST_ID:-}" =~ ^[1-9][0-9]*$ ]]; then
+                  echo "Frozen pre-run GitHub Latest metadata is missing or invalid." >&2
+                  exit 1
+                fi
+                verify_args+=(
+                  --expected-latest-state "${PRE_LATEST_STATE}"
+                  --expected-latest-tag "${PRE_LATEST_TAG}"
+                  --expected-latest-id "${PRE_LATEST_ID}"
+                )
+                ;;
+              absent)
+                if [ -n "${PRE_LATEST_TAG:-}" ] || [ -n "${PRE_LATEST_ID:-}" ]; then
+                  echo "Frozen pre-run GitHub Latest state is absent, but tag or id is non-empty." >&2
+                  exit 1
+                fi
+                verify_args+=(--expected-latest-state "${PRE_LATEST_STATE}")
+                ;;
+              *)
+                echo "Missing or invalid frozen pre-run GitHub Latest state: ${PRE_LATEST_STATE:-<empty>}." >&2
+                exit 1
+                ;;
+            esac
+            latest_release_json="${RUNNER_TEMP}/latest-release-uploaded.json"
+            latest_code="$(curl \
+              --silent \
+              --show-error \
+              --output "${latest_release_json}" \
+              --write-out "%{http_code}" \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest")"
+            case "${latest_code}" in
+              200)
+                verify_args+=(--latest-release-json "${latest_release_json}")
+                ;;
+              404)
+                ;;
+              *)
+                echo "GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2
+                exit 1
+                ;;
+            esac
+          fi
+          node bin/release/verify-published-release.mjs "${verify_args[@]}"
 
   build_and_push_docker:
     name: Build and publish Docker images
@@ -720,7 +1149,7 @@ jobs:
           NODE
 
       - name: Update DockerHub overview
-        if: env.DRY_RUN != 'true' && steps.docker_targets.outputs.dockerhub_enabled == 'true'
+        if: env.DRY_RUN != 'true' && needs.preflight.outputs.maintenance != 'true' && steps.docker_targets.outputs.dockerhub_enabled == 'true'
         uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -742,10 +1171,14 @@ jobs:
       contents: write
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+      EXPECTED_MAINTENANCE: ${{ needs.preflight.outputs.maintenance }}
+      PRE_LATEST_STATE: ${{ needs.preflight.outputs.pre_latest_state }}
+      PRE_LATEST_TAG: ${{ needs.preflight.outputs.pre_latest_tag }}
+      PRE_LATEST_ID: ${{ needs.preflight.outputs.pre_latest_id }}
 
     steps:
       - name: Checkout release source
-        if: needs.inspect_github_release.outputs.publish == 'true'
+        if: needs.inspect_github_release.outputs.publish == 'true' || needs.preflight.outputs.maintenance == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -765,6 +1198,97 @@ jobs:
           test -s dist/release/release-notes.md
           test -n "$(find dist/release/native -type f -maxdepth 1 -print -quit)"
 
+      - name: Verify reused published maintenance GitHub Release
+        if: needs.inspect_github_release.outputs.publish != 'true' && needs.preflight.outputs.maintenance == 'true'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EXPECTED_PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+          RELEASE_ID: ${{ needs.inspect_github_release.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          if [ "${EXPECTED_MAINTENANCE}" != "true" ]; then
+            echo "Reused maintenance GitHub Release verification requires EXPECTED_MAINTENANCE=true." >&2
+            exit 1
+          fi
+          release_json="${RUNNER_TEMP}/reused-published-release.json"
+          http_code="$(curl \
+            --silent \
+            --show-error \
+            --output "${release_json}" \
+            --write-out "%{http_code}" \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}")"
+          if [ "${http_code}" != "200" ]; then
+            echo "Reused published GitHub Release lookup failed with HTTP ${http_code} for tag ${RELEASE_TAG}." >&2
+            exit 1
+          fi
+          actual_release_id="$(jq -r '.id // empty' "${release_json}")"
+          if [ -z "${RELEASE_ID}" ] || [ "${actual_release_id}" != "${RELEASE_ID}" ]; then
+            echo "Reused GitHub Release id mismatch: expected ${RELEASE_ID:-<empty>}, received ${actual_release_id:-<empty>}." >&2
+            exit 1
+          fi
+          verify_args=(
+            --mode metadata
+            --tag "${RELEASE_TAG}"
+            --body-path "docs/release-notes/${RELEASE_TAG}-zh.md"
+            --release-json "${release_json}"
+            --prerelease "${EXPECTED_PRERELEASE}"
+            --maintenance "${EXPECTED_MAINTENANCE}"
+          )
+          if [ "${EXPECTED_MAINTENANCE}" = "true" ]; then
+            case "${PRE_LATEST_STATE:-}" in
+              present)
+                if [ -z "${PRE_LATEST_TAG:-}" ] || ! [[ "${PRE_LATEST_ID:-}" =~ ^[1-9][0-9]*$ ]]; then
+                  echo "Frozen pre-run GitHub Latest metadata is missing or invalid." >&2
+                  exit 1
+                fi
+                verify_args+=(
+                  --expected-latest-state "${PRE_LATEST_STATE}"
+                  --expected-latest-tag "${PRE_LATEST_TAG}"
+                  --expected-latest-id "${PRE_LATEST_ID}"
+                )
+                ;;
+              absent)
+                if [ -n "${PRE_LATEST_TAG:-}" ] || [ -n "${PRE_LATEST_ID:-}" ]; then
+                  echo "Frozen pre-run GitHub Latest state is absent, but tag or id is non-empty." >&2
+                  exit 1
+                fi
+                verify_args+=(--expected-latest-state "${PRE_LATEST_STATE}")
+                ;;
+              *)
+                echo "Missing or invalid frozen pre-run GitHub Latest state: ${PRE_LATEST_STATE:-<empty>}." >&2
+                exit 1
+                ;;
+            esac
+            latest_release_json="${RUNNER_TEMP}/latest-release-reused.json"
+            latest_code="$(curl \
+              --silent \
+              --show-error \
+              --output "${latest_release_json}" \
+              --write-out "%{http_code}" \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest")"
+            case "${latest_code}" in
+              200)
+                verify_args+=(--latest-release-json "${latest_release_json}")
+                ;;
+              404)
+                ;;
+              *)
+                echo "GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2
+                exit 1
+                ;;
+            esac
+          fi
+          node bin/release/verify-published-release.mjs "${verify_args[@]}"
+
       - name: Reuse matching GitHub Release
         if: needs.inspect_github_release.outputs.publish != 'true'
         run: echo "Existing GitHub Release already matches the checked payload." >> "${GITHUB_STEP_SUMMARY}"
@@ -774,6 +1298,8 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           EXPECTED_PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
           RELEASE_ID: ${{ needs.inspect_github_release.outputs.release_id }}
         run: |
@@ -799,6 +1325,7 @@ jobs:
             --body-path dist/release/release-notes.md \
             --release-json "${release_json}" \
             --prerelease "${EXPECTED_PRERELEASE}" \
+            --maintenance "${EXPECTED_MAINTENANCE}" \
             --mode draft \
             --allow-missing-assets false
 
@@ -826,13 +1353,63 @@ jobs:
             exit 1
           fi
 
-          node bin/release/verify-published-release.mjs \
-            --tag "${RELEASE_TAG}" \
-            --assets-dir dist/release \
-            --body-path dist/release/release-notes.md \
-            --release-json "${publish_json}" \
-            --prerelease "${EXPECTED_PRERELEASE}" \
+          verify_args=(
+            --tag "${RELEASE_TAG}"
+            --assets-dir dist/release
+            --body-path dist/release/release-notes.md
+            --release-json "${publish_json}"
+            --prerelease "${EXPECTED_PRERELEASE}"
+            --maintenance "${EXPECTED_MAINTENANCE}"
             --allow-missing-assets false
+          )
+          if [ "${EXPECTED_MAINTENANCE}" = "true" ]; then
+            case "${PRE_LATEST_STATE:-}" in
+              present)
+                if [ -z "${PRE_LATEST_TAG:-}" ] || ! [[ "${PRE_LATEST_ID:-}" =~ ^[1-9][0-9]*$ ]]; then
+                  echo "Frozen pre-run GitHub Latest metadata is missing or invalid." >&2
+                  exit 1
+                fi
+                verify_args+=(
+                  --expected-latest-state "${PRE_LATEST_STATE}"
+                  --expected-latest-tag "${PRE_LATEST_TAG}"
+                  --expected-latest-id "${PRE_LATEST_ID}"
+                )
+                ;;
+              absent)
+                if [ -n "${PRE_LATEST_TAG:-}" ] || [ -n "${PRE_LATEST_ID:-}" ]; then
+                  echo "Frozen pre-run GitHub Latest state is absent, but tag or id is non-empty." >&2
+                  exit 1
+                fi
+                verify_args+=(--expected-latest-state "${PRE_LATEST_STATE}")
+                ;;
+              *)
+                echo "Missing or invalid frozen pre-run GitHub Latest state: ${PRE_LATEST_STATE:-<empty>}." >&2
+                exit 1
+                ;;
+            esac
+            latest_release_json="${RUNNER_TEMP}/latest-release-published.json"
+            latest_code="$(curl \
+              --silent \
+              --show-error \
+              --output "${latest_release_json}" \
+              --write-out "%{http_code}" \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest")"
+            case "${latest_code}" in
+              200)
+                verify_args+=(--latest-release-json "${latest_release_json}")
+                ;;
+              404)
+                ;;
+              *)
+                echo "GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2
+                exit 1
+                ;;
+            esac
+          fi
+          node bin/release/verify-published-release.mjs "${verify_args[@]}"
 
           echo "Verified draft GitHub Release published after all assets were uploaded." >> "${GITHUB_STEP_SUMMARY}"
 
@@ -841,6 +1418,8 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           EXPECTED_PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
           RELEASE_ID: ${{ needs.inspect_github_release.outputs.release_id }}
         run: |
@@ -859,13 +1438,63 @@ jobs:
             echo "Published GitHub Release lookup failed with HTTP ${http_code} for id ${RELEASE_ID}." >&2
             exit 1
           fi
-          node bin/release/verify-published-release.mjs \
-            --tag "${RELEASE_TAG}" \
-            --assets-dir dist/release \
-            --body-path dist/release/release-notes.md \
-            --release-json "${release_json}" \
-            --prerelease "${EXPECTED_PRERELEASE}" \
+          verify_args=(
+            --tag "${RELEASE_TAG}"
+            --assets-dir dist/release
+            --body-path dist/release/release-notes.md
+            --release-json "${release_json}"
+            --prerelease "${EXPECTED_PRERELEASE}"
+            --maintenance "${EXPECTED_MAINTENANCE}"
             --allow-missing-assets false
+          )
+          if [ "${EXPECTED_MAINTENANCE}" = "true" ]; then
+            case "${PRE_LATEST_STATE:-}" in
+              present)
+                if [ -z "${PRE_LATEST_TAG:-}" ] || ! [[ "${PRE_LATEST_ID:-}" =~ ^[1-9][0-9]*$ ]]; then
+                  echo "Frozen pre-run GitHub Latest metadata is missing or invalid." >&2
+                  exit 1
+                fi
+                verify_args+=(
+                  --expected-latest-state "${PRE_LATEST_STATE}"
+                  --expected-latest-tag "${PRE_LATEST_TAG}"
+                  --expected-latest-id "${PRE_LATEST_ID}"
+                )
+                ;;
+              absent)
+                if [ -n "${PRE_LATEST_TAG:-}" ] || [ -n "${PRE_LATEST_ID:-}" ]; then
+                  echo "Frozen pre-run GitHub Latest state is absent, but tag or id is non-empty." >&2
+                  exit 1
+                fi
+                verify_args+=(--expected-latest-state "${PRE_LATEST_STATE}")
+                ;;
+              *)
+                echo "Missing or invalid frozen pre-run GitHub Latest state: ${PRE_LATEST_STATE:-<empty>}." >&2
+                exit 1
+                ;;
+            esac
+            latest_release_json="${RUNNER_TEMP}/latest-release-existing.json"
+            latest_code="$(curl \
+              --silent \
+              --show-error \
+              --output "${latest_release_json}" \
+              --write-out "%{http_code}" \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest")"
+            case "${latest_code}" in
+              200)
+                verify_args+=(--latest-release-json "${latest_release_json}")
+                ;;
+              404)
+                ;;
+              *)
+                echo "GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2
+                exit 1
+                ;;
+            esac
+          fi
+          node bin/release/verify-published-release.mjs "${verify_args[@]}"
 
   publish_update_index:
     needs: [preflight, publish_github_release]
@@ -874,6 +1503,8 @@ jobs:
       contents: write
       packages: write
     uses: ./.github/workflows/update-index-publish.yml
+    with:
+      maintenance: ${{ needs.preflight.outputs.maintenance == 'true' }}
     secrets: inherit
 
   notify_telegram:

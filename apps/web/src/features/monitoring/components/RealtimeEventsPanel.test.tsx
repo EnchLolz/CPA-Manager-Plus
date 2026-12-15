@@ -3,6 +3,11 @@ import type { TFunction } from 'i18next';
 import { describe, expect, it, vi } from 'vitest';
 import type { AccountDisplayMode } from '@/features/monitoring/accountOverviewState';
 import type { MonitoringEventRow } from '@/features/monitoring/hooks/useMonitoringData';
+import { buildUsageDetailsFromAnalyticsEvents } from '@/features/monitoring/model/analyticsAdapters';
+import { buildEventRows } from '@/features/monitoring/model/eventRows';
+import { buildRealtimeLogRows } from '@/features/monitoring/model/monitoringCenterPageModel';
+import { collectUsageDetailsWithEndpoint } from '@/utils/usage';
+import type { MonitoringAnalyticsEventRow } from '@/services/api/usageService';
 import styles from '../MonitoringCenterPage.module.scss';
 import { RealtimeEventsPanel } from './RealtimeEventsPanel';
 
@@ -605,6 +610,334 @@ describe('RealtimeEventsPanel', () => {
       expect(markup).toContain('>gpt-5.6-sol</span>');
       expect(markup).not.toContain('realtimeModelRoutedText');
       expect(markup).not.toContain('realtimeModelResponseLine');
+      expect(markup).not.toContain('realtimeModelMismatchBadge');
+      expect(markup).not.toContain('Model mismatch');
+    });
+  });
+
+  describe('effort-suffixed Antigravity response-model equivalence (#1343)', () => {
+    it('does not flag a response base model when the resolved suffix matches Antigravity reasoning effort', () => {
+      const markup = renderPanel(
+        baseRow({
+          model: 'gemini-4-neon-high',
+          requestedModel: 'gemini-4-neon-high',
+          resolvedModel: 'gemini-4-neon-high',
+          responseModel: 'gemini-4-neon',
+          reasoningEffort: 'high',
+          executorType: 'AntigravityExecutor',
+        })
+      );
+
+      expect(markup).toContain(
+        'title="Requested model: gemini-4-neon-high\nResponse model: gemini-4-neon"'
+      );
+      expect(markup).not.toContain('realtimeModelResponseLine');
+      expect(markup).not.toContain('realtimeModelMismatchBadge');
+      expect(markup).not.toContain('↳ gemini-4-neon');
+      expect(markup).not.toContain('Model mismatch');
+    });
+
+    it.each(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])(
+      'supports known Antigravity effort suffix %s with case/whitespace normalization',
+      (effort) => {
+        const markup = renderPanel(
+          baseRow({
+            model: `gemini-4-neon-${effort}`,
+            requestedModel: `gemini-4-neon-${effort}`,
+            resolvedModel: `gemini-4-neon-${effort}`,
+            responseModel: 'gemini-4-neon',
+            reasoningEffort: ` ${effort.toUpperCase()} `,
+            executorType: ' ANTIGRAVITYEXECUTOR ',
+          })
+        );
+
+        expect(markup).toContain('Response model: gemini-4-neon');
+        expect(markup).not.toContain('realtimeModelMismatchBadge');
+        expect(markup).not.toContain('Model mismatch');
+      }
+    );
+
+    it('compares the response against the resolved model, not the requested alias', () => {
+      const markup = renderPanel(
+        baseRow({
+          model: 'custom-alias',
+          requestedModel: 'custom-alias',
+          resolvedModel: 'gemini-4-neon-high',
+          responseModel: 'gemini-4-neon',
+          reasoningEffort: 'high',
+          executorType: 'AntigravityExecutor',
+        })
+      );
+
+      expect(markup).toContain(
+        'title="Requested model: custom-alias\nRouted model: gemini-4-neon-high\nResponse model: gemini-4-neon"'
+      );
+      expect(markup).toContain('>custom-alias</span>');
+      expect(markup).toContain('>→ gemini-4-neon-high</small>');
+      expect(markup).not.toContain('realtimeModelMismatchBadge');
+      expect(markup).not.toContain('Model mismatch');
+    });
+
+    it('still flags a mismatch when only the requested alias has the effort suffix, not resolvedModel', () => {
+      const markup = renderPanel(
+        baseRow({
+          model: 'gemini-4-neon-high',
+          requestedModel: 'gemini-4-neon-high',
+          resolvedModel: 'gemini-4-other',
+          responseModel: 'gemini-4-neon',
+          reasoningEffort: 'high',
+          executorType: 'AntigravityExecutor',
+        })
+      );
+
+      expect(markup).toContain('↳ gemini-4-neon');
+      expect(markup).toContain('realtimeModelMismatchBadge');
+      expect(markup).toContain('Model mismatch');
+    });
+
+    it('still flags true upstream model substitutions even on Antigravity with reasoning effort', () => {
+      const markup = renderPanel(
+        baseRow({
+          model: 'gpt-4o',
+          requestedModel: 'gpt-4o',
+          resolvedModel: 'gpt-4o-2024-08-06',
+          responseModel: 'gpt-4o-mini',
+          reasoningEffort: 'high',
+          executorType: 'AntigravityExecutor',
+        })
+      );
+
+      expect(markup).toContain('↳ gpt-4o-mini');
+      expect(markup).toContain('realtimeModelMismatchBadge');
+      expect(markup).toContain('Model mismatch');
+      expect(markup).toContain('Response model: gpt-4o-mini');
+    });
+
+    it('still flags a different base model even when resolvedModel ends with the matching effort suffix', () => {
+      const markup = renderPanel(
+        baseRow({
+          model: 'gemini-4-hydrogen-high',
+          requestedModel: 'gemini-4-hydrogen-high',
+          resolvedModel: 'gemini-4-hydrogen-high',
+          responseModel: 'gemini-4-neon',
+          reasoningEffort: 'high',
+          executorType: 'AntigravityExecutor',
+        })
+      );
+
+      expect(markup).toContain('↳ gemini-4-neon');
+      expect(markup).toContain('realtimeModelMismatchBadge');
+      expect(markup).toContain('Model mismatch');
+    });
+
+    it('still flags an effort-looking suffix when the reported reasoning effort does not match', () => {
+      const markup = renderPanel(
+        baseRow({
+          model: 'gemini-4-neon-high',
+          requestedModel: 'gemini-4-neon-high',
+          resolvedModel: 'gemini-4-neon-high',
+          responseModel: 'gemini-4-neon',
+          reasoningEffort: 'medium',
+          executorType: 'AntigravityExecutor',
+        })
+      );
+
+      expect(markup).toContain('↳ gemini-4-neon');
+      expect(markup).toContain('realtimeModelMismatchBadge');
+      expect(markup).toContain('Model mismatch');
+    });
+
+    it.each([undefined, '', '   '])(
+      'still flags a mismatch when reasoning effort is missing (%j)',
+      (reasoningEffort) => {
+        const markup = renderPanel(
+          baseRow({
+            model: 'gemini-4-neon-high',
+            requestedModel: 'gemini-4-neon-high',
+            resolvedModel: 'gemini-4-neon-high',
+            responseModel: 'gemini-4-neon',
+            reasoningEffort,
+            executorType: 'AntigravityExecutor',
+          })
+        );
+
+        expect(markup).toContain('↳ gemini-4-neon');
+        expect(markup).toContain('realtimeModelMismatchBadge');
+        expect(markup).toContain('Model mismatch');
+      }
+    );
+
+    it.each([
+      'GeminiExecutor',
+      'NotAntigravityExecutor',
+      'AntigravityExecutorProxy',
+      '',
+      undefined,
+    ])('does not apply effort equivalence for non-Antigravity executor %j', (executorType) => {
+      const markup = renderPanel(
+        baseRow({
+          model: 'gemini-4-neon-high',
+          requestedModel: 'gemini-4-neon-high',
+          resolvedModel: 'gemini-4-neon-high',
+          responseModel: 'gemini-4-neon',
+          reasoningEffort: 'high',
+          executorType,
+        })
+      );
+
+      expect(markup).toContain('↳ gemini-4-neon');
+      expect(markup).toContain('realtimeModelMismatchBadge');
+      expect(markup).toContain('Model mismatch');
+    });
+
+    it('does not treat non-effort variant suffixes as response-model equivalence', () => {
+      const markup = renderPanel(
+        baseRow({
+          model: 'gemini-4-neon-tiered',
+          requestedModel: 'gemini-4-neon-tiered',
+          resolvedModel: 'gemini-4-neon-tiered',
+          responseModel: 'gemini-4-neon',
+          reasoningEffort: 'high',
+          executorType: 'AntigravityExecutor',
+        })
+      );
+
+      expect(markup).toContain('↳ gemini-4-neon');
+      expect(markup).toContain('realtimeModelMismatchBadge');
+      expect(markup).toContain('Model mismatch');
+    });
+
+    it('does not treat unknown effort values as valid response-model suffixes', () => {
+      const markup = renderPanel(
+        baseRow({
+          model: 'gemini-4-neon-turbo',
+          requestedModel: 'gemini-4-neon-turbo',
+          resolvedModel: 'gemini-4-neon-turbo',
+          responseModel: 'gemini-4-neon',
+          reasoningEffort: 'turbo',
+          executorType: 'AntigravityExecutor',
+        })
+      );
+
+      expect(markup).toContain('↳ gemini-4-neon');
+      expect(markup).toContain('realtimeModelMismatchBadge');
+      expect(markup).toContain('Model mismatch');
+    });
+
+    it('preserves all four monitoring fields end-to-end from analytics events through buildRealtimeLogRows into the panel', () => {
+      const analyticsEvent: MonitoringAnalyticsEventRow = {
+        event_hash: 'event-antigravity-effort',
+        timestamp_ms: Date.UTC(2026, 11, 12, 1, 2, 3),
+        model: 'gemini-4-neon-high',
+        requested_model: 'gemini-4-neon-high',
+        resolved_model: 'gemini-4-neon-high',
+        response_model: 'gemini-4-neon',
+        reasoning_effort: 'high',
+        executor_type: 'AntigravityExecutor',
+        endpoint: 'POST /v1/chat/completions',
+        method: 'POST',
+        path: '/v1/chat/completions',
+        auth_index: 'auth-ag-1',
+        source: 'ag@example.com',
+        source_hash: 'hash-ag',
+        api_key_hash: '',
+        account_snapshot: 'ag@example.com',
+        auth_label_snapshot: 'ag-label',
+        auth_provider_snapshot: 'antigravity',
+        input_tokens: 100,
+        output_tokens: 50,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        reasoning_tokens: 20,
+        total_tokens: 170,
+        latency_ms: 420,
+        failed: false,
+      };
+
+      const details = buildUsageDetailsFromAnalyticsEvents([analyticsEvent]);
+      const rows = buildEventRows(
+        details,
+        new Map(),
+        new Map(),
+        { byAuthIndex: new Map(), bySource: new Map(), byIdentityKey: new Map() },
+        new Map(),
+        {},
+        new Map()
+      );
+      const [realtimeRow] = buildRealtimeLogRows(rows);
+
+      expect(realtimeRow).toMatchObject({
+        resolvedModel: 'gemini-4-neon-high',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'high',
+        executorType: 'AntigravityExecutor',
+      });
+
+      const markup = renderPanel(realtimeRow);
+
+      expect(markup).toContain(
+        'title="Requested model: gemini-4-neon-high\nResponse model: gemini-4-neon"'
+      );
+      expect(markup).not.toContain('realtimeModelMismatchBadge');
+      expect(markup).not.toContain('Model mismatch');
+    });
+
+    it('preserves all four monitoring fields through collectUsageDetailsWithEndpoint and buildRealtimeLogRows into the panel', () => {
+      const usagePayload = {
+        apis: {
+          'POST /v1/chat/completions': {
+            models: {
+              'gemini-4-neon-high': {
+                details: [
+                  {
+                    timestamp: '2026-12-12T01:02:03.000Z',
+                    source: 'ag@example.com',
+                    auth_index: 'auth-ag-1',
+                    requested_model: 'gemini-4-neon-high',
+                    resolved_model: 'gemini-4-neon-high',
+                    response_model: 'gemini-4-neon',
+                    reasoning_effort: 'high',
+                    executor_type: 'AntigravityExecutor',
+                    tokens: {
+                      input_tokens: 100,
+                      output_tokens: 50,
+                      reasoning_tokens: 20,
+                      total_tokens: 170,
+                    },
+                    failed: false,
+                  },
+                ],
+              },
+            },
+          },
+        },
+      };
+
+      const details = collectUsageDetailsWithEndpoint(usagePayload);
+      const rows = buildEventRows(
+        details,
+        new Map(),
+        new Map(),
+        { byAuthIndex: new Map(), bySource: new Map(), byIdentityKey: new Map() },
+        new Map(),
+        {},
+        new Map()
+      );
+      const [realtimeRow] = buildRealtimeLogRows(rows);
+
+      expect(realtimeRow).toMatchObject({
+        resolvedModel: 'gemini-4-neon-high',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'high',
+        executorType: 'AntigravityExecutor',
+      });
+
+      const markup = renderPanel(realtimeRow);
+
+      expect(markup).toContain(
+        'title="Requested model: gemini-4-neon-high\nResponse model: gemini-4-neon"'
+      );
       expect(markup).not.toContain('realtimeModelMismatchBadge');
       expect(markup).not.toContain('Model mismatch');
     });

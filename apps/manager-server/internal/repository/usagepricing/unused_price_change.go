@@ -29,7 +29,8 @@ const (
 // intact, retained projection complete, or retained projection incomplete with
 // ready core/pricing/stats coverage), it atomically re-stamps pricing_v1 and
 // stats_v1 structure revisions in place so saving succeeds without a full
-// rollup rebuild.
+// rollup rebuild. With intact raw history, an unproven or over-budget
+// optimization instead leaves the old revision for normal worker rebuilding.
 //
 // If raw history was deleted without complete retained projection and either
 // preconditions fail or any historical usage is found, it fails closed with
@@ -66,16 +67,10 @@ func CheckAndAdvanceUnusedPriceStructureChangeTx(
 		return err
 	}
 
-	// State A: no historical raw deletion.
+	// State A: raw history can be rebuilt. The optimization must not hold
+	// the writer for work proportional to the entire history (#1352).
 	if len(deletedRuns) == 0 {
-		hasUsage, err := usageEventsHaveAnyTargetModelTx(ctx, tx, encodedTargets)
-		if err != nil {
-			return err
-		}
-		if hasUsage {
-			return nil
-		}
-		return restampActiveRollupRevisionsInPlaceTx(ctx, tx, beforeFullRev, afterFullRev, nowMS)
+		return advanceUnusedPriceStateABoundedTx(ctx, tx, beforeFullRev, afterFullRev, encodedTargets, nowMS)
 	}
 
 	// Raw deleted: inspect retained projection completeness.

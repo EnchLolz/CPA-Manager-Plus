@@ -927,6 +927,13 @@ func (s *Store) AddDeadLetter(ctx context.Context, payload string, parseErr erro
 	return s.DeadLetters.Insert(ctx, payload, parseErr.Error())
 }
 
+func (s *Store) DeadLetterExistsSince(ctx context.Context, payload string, parseErr error, sinceMS int64) (bool, error) {
+	if parseErr == nil {
+		return s.DeadLetters.ExistsSince(ctx, payload, "", sinceMS)
+	}
+	return s.DeadLetters.ExistsSince(ctx, payload, parseErr.Error(), sinceMS)
+}
+
 func (s *Store) RecentEvents(ctx context.Context, limit int) ([]usage.Event, error) {
 	return s.UsageEvents.ListRecent(ctx, limit)
 }

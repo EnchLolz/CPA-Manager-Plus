@@ -1198,3 +1198,120 @@ func TestModelPriceUnusedChangeSkipsRebuildAndPricesFutureEvents(t *testing.T) {
 		})
 	}
 }
+
+
+// #1352: both real repository mutations must persist a structural price change
+// even when the optional zero-usage proof cannot exhaust intact raw history.
+func TestModelPriceStateABudgetFallbackSavesAndRebuilds(t *testing.T) {
+	for _, sync := range []bool{false, true} {
+		name := "replace-unused"
+		if sync {
+			name = "sync-tail-match"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, st, rawDB := openStoreTestFixture(t)
+			initial := map[string]model.ModelPrice{
+				"model-a": {Prompt: 1, Completion: 2},
+			}
+			if err := st.ModelPrices.ReplaceAll(ctx, initial); err != nil {
+				t.Fatal(err)
+			}
+			// Use the migrated product schema and put the matching model
+			// beyond the candidate State A proof budget in the sync case.
+			tail := "model-a"
+			if sync {
+				tail = "target"
+			}
+			if _, err := rawDB.Exec(`with recursive seq(n) as (
+				select 1 union all select n+1 from seq where n<1025
+			) insert into usage_events(id, event_hash, timestamp_ms, timestamp,
+				model, requested_model, input_tokens, output_tokens, total_tokens, created_at_ms)
+			select n, printf('%064x',n), 3600001, '2026-01-01T01:00:00Z',
+				case when n=1025 then ? else 'model-a' end,
+				case when n=1025 then ? else 'model-a' end,
+				100, 50, 150, 3600001 from seq`, tail, tail); err != nil {
+				t.Fatal(err)
+			}
+			catchUp := func(now int64) {
+				t.Helper()
+				for i := 0; i < 10; i++ {
+					p, err := st.CatchUpUsagePricing(ctx, 2048, now+int64(i))
+					if err != nil {
+						t.Fatal(err)
+					}
+					s, err := st.CatchUpUsageMonitoringStats(ctx, 2048, now+int64(i))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !p.Pending && !s.Pending {
+						return
+					}
+				}
+				t.Fatal("pricing/stats failed to finish bounded fixture")
+			}
+			catchUp(10_000)
+			before := usageidentity.PricingStructureRevision(model.ModelPriceStructureRevision(initial))
+			newPrice := model.ModelPrice{Prompt: 3, Completion: 4, Source: "sync"}
+			if sync {
+				result, err := st.ModelPrices.UpsertSynced(ctx, map[string]model.ModelPrice{"target": newPrice})
+				if err != nil || result.Imported != 1 {
+					t.Fatalf("sync result=%+v err=%v", result, err)
+				}
+			} else {
+				initial["target"] = newPrice
+				if err := st.ModelPrices.ReplaceAll(ctx, initial); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prices, err := st.ModelPrices.LoadAll(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := prices["target"]; !ok {
+				t.Fatal("price not persisted")
+			}
+			after := usageidentity.PricingStructureRevision(model.ModelPriceStructureRevision(prices))
+			if after == before {
+				t.Fatal("expected structural revision change")
+			}
+			pState, err := st.UsagePricingState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sState, err := st.UsageMonitoringState(ctx, usagemonitoring.StatsRollupName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pState.StructureRevision != before || sState.StructureRevision != before {
+				t.Fatalf("fallback partially restamped pricing=%q stats=%q", pState.StructureRevision, sState.StructureRevision)
+			}
+			catchUp(20_000)
+			pState, err = st.UsagePricingState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sState, err = st.UsageMonitoringState(ctx, usagemonitoring.StatsRollupName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pState.StructureRevision != after || sState.StructureRevision != after ||
+				pState.Status != "ready" || sState.Status != "ready" ||
+				pState.CoverageEventID != 1025 || sState.CoverageEventID != 1025 {
+				t.Fatalf("rebuilt states pricing=%+v stats=%+v", pState, sState)
+			}
+			var calls, tokens, targetCalls int64
+			if err := rawDB.QueryRow(`select coalesce(sum(calls),0), coalesce(sum(total_tokens),0),
+				coalesce(sum(case when pricing_model='target' then calls else 0 end),0)
+				from usage_pricing_hourly_rollups_v1 where structure_revision=?`, after).Scan(&calls, &tokens, &targetCalls); err != nil {
+				t.Fatal(err)
+			}
+			var wantTarget int64
+			if sync {
+				wantTarget = 1
+			}
+			if calls != 1025 || tokens != 1025*150 || targetCalls != wantTarget {
+				t.Fatalf("rebuilt calls=%d tokens=%d target=%d, want 1025/%d/%d", calls, tokens, targetCalls, 1025*150, wantTarget)
+			}
+		})
+	}
+}
