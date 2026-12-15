@@ -118,6 +118,18 @@ func hasUnsupportedManagerConfigContentEncoding(header http.Header) bool {
 		return false
 	}
 	for key, values := range header {
+		if !strings.EqualFold(key, "Connection") {
+			continue
+		}
+		for _, raw := range values {
+			for _, part := range strings.Split(raw, ",") {
+				if strings.EqualFold(strings.TrimSpace(part), "Content-Encoding") {
+					return true
+				}
+			}
+		}
+	}
+	for key, values := range header {
 		if !strings.EqualFold(key, "Content-Encoding") {
 			continue
 		}

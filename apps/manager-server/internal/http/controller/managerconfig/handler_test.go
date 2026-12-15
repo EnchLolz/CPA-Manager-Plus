@@ -50,7 +50,7 @@ func newControllerTestHandler(t *testing.T) (http.Handler, *store.Store) {
 			ManagerConfigService: managerconfigservice.New(cfg, st, colSvc),
 		},
 	}
-	return middleware.Recovery(middleware.RequestLogger(middleware.WithCORS(cfg, h.Handle))), st
+	return middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(middleware.WithCORS(cfg, h.Handle)))), st
 }
 
 func TestHandlerPutAuthenticatesBeforeBodyDecodeAndAbortsStalledOversizedHTTP11(t *testing.T) {
@@ -343,7 +343,7 @@ func TestHandlerGetAndValidateAbortStalledChunkedBodyWhenReadTimeoutZero(t *test
 	mux := http.NewServeMux()
 	mux.HandleFunc("/usage-service/config", middleware.WithCORS(cfg, h.Handle))
 	mux.HandleFunc("/v0/management/cpa-connection/validate", middleware.WithCORS(cfg, h.ValidateCPAConnection))
-	wrapped := middleware.Recovery(middleware.RequestLogger(mux))
+	wrapped := middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(mux)))
 
 	ts := httptest.NewUnstartedServer(wrapped)
 	ts.Config.ReadTimeout = 0
@@ -443,6 +443,9 @@ func TestHandlerPutRejectsUnsupportedContentEncoding(t *testing.T) {
 			h.ServeHTTP(rr, req)
 			if rr.Code != tc.want {
 				t.Fatalf("status = %d, want %d (body=%q)", rr.Code, tc.want, rr.Body.String())
+			}
+			if got := rr.Header().Values(middleware.RobotsTagHeader); len(got) != 1 || got[0] != middleware.NoIndexRobotsTag {
+				t.Fatalf("X-Robots-Tag = %v, want [%q]", got, middleware.NoIndexRobotsTag)
 			}
 			if spy != nil && spy.reads.Load() != 0 {
 				t.Fatalf("rejected Content-Encoding read body %d times, want 0", spy.reads.Load())
