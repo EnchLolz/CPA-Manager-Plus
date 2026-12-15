@@ -211,15 +211,22 @@ class RepairSession:
         return (f'Personal baseline: {self.original}\nUpstream release: {self.tag} ({self.target})\n'
                 f'Inspect the Git versions and retain the personal behavior.\n{reason}')
 
+    def retry_after(self):
+        """Return when a failed repair of these exact inputs may retry, or None if it may run now."""
+        cooldown = STATE / 'repair-backoff.json'
+        if not cooldown.exists():
+            return None
+        previous = json.loads(cooldown.read_text())
+        if previous.get('key') == self.key and previous.get('retry_after', 0) > time.time():
+            return previous['retry_after']
+        return None
+
     def repair(self, reason):
         if self.attempts >= 3:
             raise RuntimeError('Automatic repair exhausted its three attempts')
-        cooldown = STATE / 'repair-backoff.json'
         if self.resolver is None:
-            if cooldown.exists():
-                previous = json.loads(cooldown.read_text())
-                if previous.get('key') == self.key and previous.get('retry_after', 0) > time.time():
-                    raise RuntimeError('Automatic repair is cooling down; it retries within six hours')
+            if self.retry_after() is not None:
+                raise RuntimeError('Automatic repair is cooling down; it retries within six hours')
             self.attempts += 1
             self.resolver = Resolver(ROOT, STATE, NAME)
             self.resolver.prepare()
@@ -348,6 +355,12 @@ def update():
         raise RuntimeError('Latest release is not a stable version')
     run('git', 'checkout', '-B', 'auto-update-candidate', 'origin/personal')
     repair = RepairSession(tag)
+    # These exact inputs already failed validation and repair. Re-running the
+    # full suites before the cooldown ends only repeats that failure.
+    retry_after = repair.retry_after()
+    if retry_after is not None:
+        return {'state': 'cooling_down', 'upstream': tag,
+                'retry_after': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(retry_after))}
     save('candidate.json', {'root': str(ROOT.resolve()), 'original': repair.original})
     try:
         try:
