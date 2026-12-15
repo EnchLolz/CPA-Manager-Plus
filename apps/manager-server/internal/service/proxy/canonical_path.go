@@ -345,15 +345,13 @@ func isCPABuiltinManagementHead(head, rest string) bool {
 	return false
 }
 
-// sanitizeUpstreamProxyHeaders removes client-supplied hop-by-hop headers named
-// in Connection before proxy directors set managed upstream headers, strips
-// client cookies, and strips X-Management-Key when substituting the saved CPA
-// management key.
+// sanitizeUpstreamProxyHeaders removes client-supplied hop-by-hop headers,
+// upgrade and forwarding headers, cookies, and X-Management-Key when
+// substituting the saved CPA management key.
 func sanitizeUpstreamProxyHeaders(header http.Header, useSavedManagementKey bool) {
 	if header == nil {
 		return
 	}
-	keepUpgrade := false
 	var connectionValues []string
 	for k, vals := range header {
 		if strings.EqualFold(k, "Connection") {
@@ -366,20 +364,35 @@ func sanitizeUpstreamProxyHeaders(header http.Header, useSavedManagementKey bool
 			if token == "" {
 				continue
 			}
-			if strings.EqualFold(token, "Upgrade") {
-				keepUpgrade = true
-				continue
-			}
 			deleteHeaderCaseInsensitive(header, token)
 		}
 	}
-	deleteHeaderCaseInsensitive(header, "Connection")
-	deleteHeaderCaseInsensitive(header, "Proxy-Connection")
-	if keepUpgrade && strings.TrimSpace(header.Get("Upgrade")) != "" {
-		header.Set("Connection", "Upgrade")
+	for _, name := range []string{
+		"Upgrade",
+		"Connection",
+		"Proxy-Connection",
+		"Keep-Alive",
+		"Te",
+		"Trailer",
+		"Transfer-Encoding",
+		"Expect",
+		"Cookie",
+		"Cookie2",
+		"Forwarded",
+		"X-Real-IP",
+		"X-Url-Scheme",
+		"Front-End-Https",
+	} {
+		deleteHeaderCaseInsensitive(header, name)
 	}
-	deleteHeaderCaseInsensitive(header, "Cookie")
-	deleteHeaderCaseInsensitive(header, "Cookie2")
+	for k := range header {
+		if strings.HasPrefix(strings.ToLower(k), "x-forwarded-") {
+			delete(header, k)
+		}
+	}
+	// Setting X-Forwarded-For to nil tells httputil.ReverseProxy (Director mode)
+	// not to synthesize or append X-Forwarded-For headers.
+	header["X-Forwarded-For"] = nil
 	if useSavedManagementKey {
 		deleteHeaderCaseInsensitive(header, "X-Management-Key")
 	}
@@ -430,7 +443,7 @@ func normalizeRawUploadAuthFileName(name string) (string, error) {
 		return "", errors.New("invalid auth file name")
 	}
 	if !strings.HasSuffix(strings.ToLower(base), ".json") {
-		base += ".json"
+		return "", errors.New("auth file name must end with .json")
 	}
 	return base, nil
 }
