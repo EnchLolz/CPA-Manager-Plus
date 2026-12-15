@@ -477,6 +477,7 @@ describe('published release verification', () => {
     ).toThrow();
   });
 
+  // This matrix starts 22 Node processes; allow for startup cost on shared CI workers.
   it('fails closed when published maintenance latest-release state is missing or malformed', () => {
     const maintTag = 'v1.14.13';
     const fixtureDir = makeReleaseFixture(maintTag);
@@ -830,7 +831,7 @@ describe('published release verification', () => {
         ])
       ).toThrow();
     }
-  });
+  }, 15_000);
 
   it('preserves frozen GitHub Latest identity and fails closed on disappearance or drift (T03, T04)', () => {
     const maintTag = 'v1.14.13';
