@@ -1000,3 +1000,103 @@ func TestModelPricesSyncUsesCPAProxyURL(t *testing.T) {
 func closeFloat(left float64, right float64) bool {
 	return math.Abs(left-right) < 0.0000001
 }
+
+func TestServerSetsSingleNoIndexRobotsTagAcrossRoutes(t *testing.T) {
+	const wantRobotsTag = "noindex, nofollow, noarchive, nosnippet"
+	handler := newTestHandler(t, "http://example.test", false)
+
+	for _, tc := range []struct {
+		name       string
+		path       string
+		wantStatus int
+	}{
+		{name: "root redirect", path: "/", wantStatus: http.StatusTemporaryRedirect},
+		{name: "management html", path: "/management.html", wantStatus: http.StatusOK},
+		{name: "health", path: "/health", wantStatus: http.StatusOK},
+		{name: "info", path: "/usage-service/info", wantStatus: http.StatusOK},
+		{name: "favicon", path: "/favicon.ico", wantStatus: http.StatusOK},
+		{name: "apple touch icon", path: "/apple-touch-icon.png", wantStatus: http.StatusOK},
+		{name: "robots txt not added", path: "/robots.txt", wantStatus: http.StatusNotFound},
+		{name: "unknown path", path: "/non-existent-route", wantStatus: http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			rr := httptest.NewRecorder()
+
+			handler.ServeHTTP(rr, req)
+
+			if rr.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body = %s)", rr.Code, tc.wantStatus, rr.Body.String())
+			}
+			res := rr.Result()
+			t.Cleanup(func() {
+				_ = res.Body.Close()
+			})
+			got := res.Header.Values("X-Robots-Tag")
+			if len(got) != 1 || got[0] != wantRobotsTag {
+				t.Fatalf("X-Robots-Tag = %q, want [%q]", got, wantRobotsTag)
+			}
+			if tc.path == "/management.html" {
+				body := rr.Body.String()
+				if !strings.Contains(body, `<meta name="robots" content="noindex, nofollow, noarchive, nosnippet" />`) {
+					t.Fatalf("management.html missing robots meta tag: %s", body)
+				}
+				if !strings.Contains(body, `<title>CPAMP</title>`) {
+					t.Fatalf("management.html missing CPAMP title: %s", body)
+				}
+			}
+		})
+	}
+
+	t.Run("management html 304 preserves single robots header", func(t *testing.T) {
+		firstReq := httptest.NewRequest(http.MethodGet, "/management.html", nil)
+		firstRec := httptest.NewRecorder()
+		handler.ServeHTTP(firstRec, firstReq)
+		etag := firstRec.Header().Get("ETag")
+		if etag == "" {
+			t.Fatal("expected ETag on /management.html")
+		}
+
+		condReq := httptest.NewRequest(http.MethodGet, "/management.html", nil)
+		condReq.Header.Set("If-None-Match", etag)
+		condRec := httptest.NewRecorder()
+		handler.ServeHTTP(condRec, condReq)
+
+		if condRec.Code != http.StatusNotModified {
+			t.Fatalf("status = %d, want 304", condRec.Code)
+		}
+		res := condRec.Result()
+		t.Cleanup(func() { _ = res.Body.Close() })
+		got := res.Header.Values("X-Robots-Tag")
+		if len(got) != 1 || got[0] != wantRobotsTag {
+			t.Fatalf("X-Robots-Tag = %q, want [%q]", got, wantRobotsTag)
+		}
+	})
+
+	t.Run("upstream proxy does not duplicate robots header", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Add("X-Robots-Tag", "index, follow")
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		}))
+		t.Cleanup(upstream.Close)
+
+		proxyHandler := newTestHandler(t, upstream.URL, true)
+		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		rr := httptest.NewRecorder()
+
+		proxyHandler.ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+		}
+		res := rr.Result()
+		t.Cleanup(func() {
+			_ = res.Body.Close()
+		})
+		got := res.Header.Values("X-Robots-Tag")
+		if len(got) != 1 || got[0] != wantRobotsTag {
+			t.Fatalf("X-Robots-Tag = %q, want [%q]", got, wantRobotsTag)
+		}
+	})
+}

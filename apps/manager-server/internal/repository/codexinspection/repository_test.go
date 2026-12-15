@@ -661,3 +661,40 @@ func TestDisableOwnershipWritesRetrySQLiteBusy(t *testing.T) {
 		})
 	}
 }
+
+func TestRevokeDisableOwnershipMatchesFileNameCaseInsensitively(t *testing.T) {
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	repository := New(db)
+	ctx := context.Background()
+
+	if err := repository.UpsertDisableOwnership(ctx, model.CodexInspectionDisableOwnership{
+		FileName:        "shared.json",
+		Provider:        "codex",
+		AuthIndex:       "auth-1",
+		AccountID:       "acct-1",
+		AccountSnapshot: "alice@example.com",
+	}); err != nil {
+		t.Fatalf("seed ownership: %v", err)
+	}
+
+	revoked, err := repository.RevokeDisableOwnership(ctx, []model.CodexInspectionDisableOwnershipTarget{{
+		FileName: "SHARED.JSON",
+	}}, false)
+	if err != nil {
+		t.Fatalf("revoke ownership: %v", err)
+	}
+	if len(revoked) != 1 || revoked[0].FileName != "shared.json" {
+		t.Fatalf("revoked = %#v, want [shared.json]", revoked)
+	}
+	remaining, err := repository.ListDisableOwnership(ctx)
+	if err != nil {
+		t.Fatalf("list remaining ownership: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("remaining ownership = %#v, want empty", remaining)
+	}
+}

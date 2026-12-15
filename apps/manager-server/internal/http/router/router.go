@@ -72,7 +72,21 @@ func New(appCtx *app.Context) http.Handler {
 	mux.HandleFunc("/apple-touch-icon.png", panelHandler.AppleTouchIcon)
 	mux.HandleFunc("/", rootHandler(appCtx, usageHandler, modelPriceHandler, apiKeyAliasHandler, accountActionHandler, codexInspectionHandler, dashboardHandler, monitoringHandler, quotaSnapshotHandler, managerConfigHandler, proxyHandler))
 
-	return middleware.Recovery(middleware.RequestLogger(mux))
+	return middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(refuseNonCanonicalProxyPaths(mux))))
+}
+
+// refuseNonCanonicalProxyPaths fails closed with 404 before http.ServeMux can
+// normalize or 301/307-redirect non-canonical proxy request targets.
+func refuseNonCanonicalProxyPaths(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+			proxysvc.CloseUnreadRequestBody(w, r)
+			w.Header().Set("Cache-Control", "no-store")
+			http.NotFound(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func rootHandler(
@@ -129,7 +143,7 @@ func rootHandler(
 			middleware.WithCORS(appCtx.Config, usageHandler.Handle)(w, r)
 			return
 		}
-		if r.URL.Path == "/v0/management/cpa-connection/validate" {
+		if strings.TrimRight(r.URL.Path, "/") == "/v0/management/cpa-connection/validate" {
 			middleware.WithCORS(appCtx.Config, managerConfigHandler.ValidateCPAConnection)(w, r)
 			return
 		}

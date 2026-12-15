@@ -16,6 +16,7 @@ const (
 	embeddedPanelPath          = "web/management.html"
 	embeddedFaviconPath        = "web/favicon.ico"
 	embeddedAppleTouchIconPath = "web/apple-touch-icon.png"
+	noIndexRobotsTag           = "noindex, nofollow, noarchive, nosnippet"
 )
 
 type Service struct {
@@ -69,6 +70,7 @@ func New(panelPath string, embedded fs.FS) *Service {
 }
 
 func (s *Service) ServeManagementHTML(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) {
+	w.Header().Set("X-Robots-Tag", noIndexRobotsTag)
 	if s.PanelPath != "" {
 		if file, err := os.Open(s.PanelPath); err == nil {
 			defer file.Close()
@@ -113,6 +115,7 @@ func (s *Service) serveEmbeddedAsset(
 	etag string,
 	writeError func(http.ResponseWriter, int, error),
 ) {
+	w.Header().Set("X-Robots-Tag", noIndexRobotsTag)
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)

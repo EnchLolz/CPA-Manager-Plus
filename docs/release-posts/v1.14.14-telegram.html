@@ -1,0 +1,17 @@
+<b>CPA Manager Plus v1.14.14</b>
+
+1.x 稳定维护版本，规范管理代理请求处理与请求体上限，默认开启防搜索引擎收录，不包含 v2 架构变更。
+
+<b>本次更新</b>
+• <b>管理代理与凭据变更一致性优化</b>：统一规范管理、模型列表与插件代理的请求路径和允许方法校验，收敛协议响应头与尾部头处理，完善凭据文件状态、字段更新与分类 API Key 配置的范围校验及失败请求频次控制。
+• <b>配置读取顺序与请求体大小控制</b>：<code>PUT /usage-service/config</code> 调整为先完成身份校验后按 <code>64 KiB</code> 上限解码；插件管理 JSON 解析与插件资源请求统一采用 <code>256 KiB</code> 上限（保留管理员非 JSON 流式上传兼容），凭据字段更新采用 <code>10 MiB</code> 上限，对未启用的压缩请求编码返回 <code>415</code> 并及时回收超限连接。
+• <b>防搜索引擎收录与标题统一</b>：新增 <code>/robots.txt</code>、HTML <code>noindex</code> 标签及全路由单值 <code>X-Robots-Tag</code> 响应头，统一页面标题为 <code>CPAMP</code>（#1388、#1391）。
+
+<b>升级说明</b>
+建议先备份数据库与 <code>data.key</code>，再按常规 1.x 方式升级并重启服务；v2 Beta 继续保持独立通道。
+
+<b>特别鸣谢</b>
+• <b>Qedix by Qohere</b>（<a href="https://github.com/qedix">@qedix</a> — <a href="https://qedix.qohere.ai">qedix.qohere.ai</a>）：反馈管理代理请求路径与方法处理问题
+• <a href="https://github.com/naroSEC">@naroSEC</a>：反馈请求体大小限制与流读取处理问题
+
+<a href="https://github.com/cpamp-hq/cpamp/releases/tag/v1.14.14">GitHub Release</a> · <a href="https://cpamp-docs.seakee.dev/">文档</a> · <a href="https://github.com/cpamp-hq/cpamp/compare/v1.14.13...v1.14.14">完整变更</a>
