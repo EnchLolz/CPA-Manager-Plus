@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -1503,6 +1504,7 @@ func TestProxyDrops1xxInformationalResponsesPreservingOuterHeaders(t *testing.T)
 			"HTTP/1.1 103 Early Hints\r\n"+
 				"Link: </hint.js>; rel=preload\r\n"+
 				"X-Early-Hint: drop-me\r\n"+
+				"X-Robots-Tag: index, follow\r\n"+
 				"Vary: User-Agent\r\n"+
 				"\r\n"+
 				"HTTP/1.1 102 Processing\r\n"+
@@ -1510,6 +1512,7 @@ func TestProxyDrops1xxInformationalResponsesPreservingOuterHeaders(t *testing.T)
 				"\r\n"+
 				"HTTP/1.1 200 OK\r\n"+
 				"Content-Type: application/json\r\n"+
+				"X-Robots-Tag: index, follow\r\n"+
 				"Vary: Accept-Encoding\r\n"+
 				"Content-Length: 11\r\n"+
 				"\r\n"+
@@ -1537,7 +1540,7 @@ func TestProxyDrops1xxInformationalResponsesPreservingOuterHeaders(t *testing.T)
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 
-	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	frontend := httptest.NewServer(middleware.NoIndex(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "https://manager.local")
 		w.Header().Add("Vary", "Origin")
 		if r.URL.Path == "/v1/models" {
@@ -1545,7 +1548,7 @@ func TestProxyDrops1xxInformationalResponsesPreservingOuterHeaders(t *testing.T)
 			return
 		}
 		svc.ProxyManagement(w, r, writeErr)
-	}))
+	})))
 	t.Cleanup(frontend.Close)
 
 	for _, targetPath := range []string{"/v0/management/config", "/v1/models"} {
@@ -1580,6 +1583,9 @@ func TestProxyDrops1xxInformationalResponsesPreservingOuterHeaders(t *testing.T)
 			}
 			if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "https://manager.local" {
 				t.Fatalf("outer Access-Control-Allow-Origin = %q, want https://manager.local", got)
+			}
+			if got := resp.Header.Values(middleware.RobotsTagHeader); len(got) != 1 || got[0] != middleware.NoIndexRobotsTag {
+				t.Fatalf("X-Robots-Tag = %#v, want [%q]", got, middleware.NoIndexRobotsTag)
 			}
 			varyJoined := strings.Join(resp.Header.Values("Vary"), ",")
 			if !strings.Contains(varyJoined, "Origin") || !strings.Contains(varyJoined, "Accept-Encoding") || strings.Contains(varyJoined, "User-Agent") {
@@ -2085,7 +2091,16 @@ func TestAuthFileFieldsMutationEnforcesBodyBoundsStrictNameAndDisabledOwnership(
 
 	t.Run("oversized_legacy_fields_rejected_413_and_ambiguous_name_keys_rejected_400", func(t *testing.T) {
 		hitsBefore := patchHits.Load()
-		oversized := `{"name":"shared.json","note":"` + strings.Repeat("x", int(maxAuthFileMutationRequestBytes)+128) + `"}`
+		const prefix = `{"name":"shared.json","note":"`
+		const suffix = `"}`
+		exactLimitBody := prefix + strings.Repeat("x", int(maxAuthFileFieldsRequestBytes)-len(prefix)-len(suffix)) + suffix
+		if int64(len(exactLimitBody)) != maxAuthFileFieldsRequestBytes {
+			t.Fatalf("exactLimitBody len = %d, want %d", len(exactLimitBody), maxAuthFileFieldsRequestBytes)
+		}
+		oversized := prefix + strings.Repeat("x", int(maxAuthFileFieldsRequestBytes)+1-len(prefix)-len(suffix)) + suffix
+		if int64(len(oversized)) != maxAuthFileFieldsRequestBytes+1 {
+			t.Fatalf("oversized len = %d, want %d", len(oversized), maxAuthFileFieldsRequestBytes+1)
+		}
 		reqLarge := httptest.NewRequest(http.MethodPatch, "/v0/management/auth-files/fields", strings.NewReader(oversized))
 		recLarge := httptest.NewRecorder()
 		svc.ProxyManagement(recLarge, reqLarge, writeErr)
@@ -2093,6 +2108,35 @@ func TestAuthFileFieldsMutationEnforcesBodyBoundsStrictNameAndDisabledOwnership(
 			t.Fatalf("oversized legacy fields status = %d, want 413", recLarge.Code)
 		}
 
+		// Real HTTP/1.1 streaming oversize fields body with stalled unread tail must return 413 + Connection: close immediately without blocking on body drain.
+		h1Srv := httptest.NewServer(middleware.NoIndex(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			svc.ProxyManagement(w, r, writeErr)
+		})))
+		defer h1Srv.Close()
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		go func() {
+			_, _ = io.WriteString(pw, oversized)
+			// Keep pipe open without EOF to simulate a stalled slow-tail client.
+		}()
+		h1Client := &http.Client{Timeout: 3 * time.Second}
+		h1Req, err := http.NewRequest(http.MethodPatch, h1Srv.URL+"/v0/management/auth-files/fields", pr)
+		if err != nil {
+			t.Fatalf("new HTTP/1.1 oversize fields request: %v", err)
+		}
+		h1Req.ContentLength = -1
+		h1Resp, err := h1Client.Do(h1Req)
+		if err != nil {
+			t.Fatalf("HTTP/1.1 stalled oversize fields request failed: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, h1Resp.Body)
+		_ = h1Resp.Body.Close()
+		if h1Resp.StatusCode != http.StatusRequestEntityTooLarge || !h1Resp.Close {
+			t.Fatalf("HTTP/1.1 oversize fields = (%d, close=%v), want (413, close=true)", h1Resp.StatusCode, h1Resp.Close)
+		}
+		if got := h1Resp.Header.Values(middleware.RobotsTagHeader); len(got) != 1 || got[0] != middleware.NoIndexRobotsTag {
+			t.Fatalf("X-Robots-Tag = %v, want [%q]", got, middleware.NoIndexRobotsTag)
+		}
 		for _, badBody := range []string{
 			`{"name":"other.json","Name":"shared.json","disabled":false}`,
 			`{"Name":"shared.json","disabled":false}`,

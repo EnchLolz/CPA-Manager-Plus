@@ -250,6 +250,7 @@ func (s *Service) proxyToSavedSetup(w http.ResponseWriter, r *http.Request, writ
 		} else if errors.Is(err, errUnsupportedAuthFileContentEncoding) {
 			status = http.StatusUnsupportedMediaType
 		}
+		CloseUnreadRequestBody(w, r)
 		writeError(w, status, err)
 		return
 	}
@@ -1091,7 +1092,7 @@ func readAuthFileFieldsMutation(r *http.Request) (authFileOwnershipMutation, err
 	if r == nil || r.Body == nil || r.Body == http.NoBody {
 		return authFileOwnershipMutation{}, errors.New("auth file fields mutation body is required")
 	}
-	raw, err := readAndRestoreRequestBody(r, maxAuthFileMutationRequestBytes)
+	raw, err := readAndRestoreRequestBody(r, maxAuthFileFieldsRequestBytes)
 	if err != nil {
 		return authFileOwnershipMutation{}, err
 	}
@@ -1644,11 +1645,11 @@ func readAndRestoreRequestBody(r *http.Request, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if errClose := r.Body.Close(); errClose != nil {
-		return nil, errClose
-	}
 	if int64(len(raw)) > limit {
 		return nil, errAuthFileMutationBodyTooLarge
+	}
+	if errClose := r.Body.Close(); errClose != nil {
+		return nil, errClose
 	}
 	restoreRequestBody(r, raw)
 	r.Trailer = nil

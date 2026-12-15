@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	callerAuthMaxFailures   = 3
-	callerAuthFailureWindow = 3*time.Hour + 15*time.Minute
+	callerAuthMaxFailures         = 3
+	callerAuthFailureWindow       = 3*time.Hour + 15*time.Minute
+	maxAuthFileFieldsRequestBytes = int64(10 * 1024 * 1024)
 )
 
 var (
@@ -180,6 +181,7 @@ func clearUpstreamResponseTrailers(response *http.Response) {
 		return
 	}
 	deleteHeaderCaseInsensitive(response.Header, "Trailer")
+	deleteHeaderCaseInsensitive(response.Header, "X-Robots-Tag")
 	response.Trailer = nil
 	if response.Body != nil {
 		if _, alreadyWrapped := response.Body.(*trailerClearingBody); !alreadyWrapped {
