@@ -28,6 +28,7 @@ type Service struct {
 	managerConfigService *managerconfig.Service
 	store                *store.Store
 	authFileMutations    *cpaauthfiles.MutationCoordinator
+	callerAuthGuard      callerAuthGuard
 }
 
 type authFileOwnershipMutation struct {
@@ -70,14 +71,17 @@ type authFileDeleteMutation struct {
 }
 
 type authFileFieldsMutation struct {
-	selector string
-	identity cpaauthfiles.Identity
+	selector        string
+	identity        cpaauthfiles.Identity
+	legacy          bool
+	touchesDisabled bool
 }
 
 type authFileWriteMutation struct {
-	physicalName  string
-	identities    []cpaauthfiles.Identity
-	contentSHA256 string
+	physicalName    string
+	identities      []cpaauthfiles.Identity
+	contentSHA256   string
+	uploadedContent []byte
 }
 
 const cpaPluginResourcePrefix = "/v0/resource/plugins"
@@ -97,10 +101,11 @@ const authFileWriteContentSHA256Header = "X-CPAMP-Auth-File-Write-Content-SHA256
 
 const maxAuthFileMutationRequestBytes int64 = 10*1024*1024 + 64*1024
 const maxAuthFileMutationResponseBytes int64 = 1024 * 1024
+const maxPluginManagementOriginBodyBytes int64 = 256 << 10
 const authFileOwnershipPersistenceTimeout = 5 * time.Second
 
 var errAuthFileMutationBodyTooLarge = errors.New("auth file mutation body is too large")
-
+var errPluginManagementBodyTooLarge = errors.New("plugin management request body is too large")
 var cpaBuiltinManagementPathHeads = map[string]struct{}{
 	"account-action-candidates": {},
 	"accounts":                  {},
@@ -143,44 +148,54 @@ func NewWithMutationCoordinator(
 }
 
 func (s *Service) ProxyManagement(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) {
+	writeError = wrapWriteErrorClosingUnreadBody(r, writeError)
+	if !IsCanonicalProxyRequest(r) {
+		rejectNonCanonicalRequest(w, r, writeError, errNonCanonicalProxyRequestPath)
+		return
+	}
 	s.proxyWithSavedManagementKey(w, r, writeError)
 }
 
 func (s *Service) ProxyPluginManagement(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) {
-	if !IsCPAPluginManagementPath(r.URL.Path) {
-		writeError(w, http.StatusNotFound, errors.New("proxy path must be a CPA plugin management path"))
+	writeError = wrapWriteErrorClosingUnreadBody(r, writeError)
+	if !IsCanonicalProxyRequest(r) || !IsCPAPluginManagementPath(r.URL.Path) {
+		rejectNonCanonicalRequest(w, r, writeError, errors.New("proxy path must be a CPA plugin management path"))
 		return
 	}
 	s.proxyToSavedSetup(w, r, writeError, true, true)
 }
 
 func (s *Service) ProxyPluginManagementWithCallerAuth(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) {
-	if !IsCPAPluginManagementPath(r.URL.Path) {
-		writeError(w, http.StatusNotFound, errors.New("proxy path must be a CPA plugin management path"))
+	writeError = wrapWriteErrorClosingUnreadBody(r, writeError)
+	if !IsCanonicalProxyRequest(r) || !IsCPAPluginManagementPath(r.URL.Path) {
+		rejectNonCanonicalRequest(w, r, writeError, errors.New("proxy path must be a CPA plugin management path"))
 		return
 	}
 	s.proxyToSavedSetup(w, r, writeError, false, true)
 }
 
 func (s *Service) ProxyPluginResource(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) {
-	if !IsCPAPluginResourcePath(r.URL.Path) {
-		writeError(w, http.StatusNotFound, errors.New("proxy path must be under /v0/resource/plugins/"))
+	writeError = wrapWriteErrorClosingUnreadBody(r, writeError)
+	if !IsCanonicalProxyRequest(r) || !IsCPAPluginResourcePath(r.URL.Path) {
+		rejectNonCanonicalRequest(w, r, writeError, errors.New("proxy path must be under /v0/resource/plugins/"))
 		return
 	}
 	s.proxyToSavedSetup(w, r, writeError, true, true)
 }
 
 func (s *Service) ProxyPluginResourceWithCallerAuth(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) {
-	if !IsCPAPluginResourcePath(r.URL.Path) {
-		writeError(w, http.StatusNotFound, errors.New("proxy path must be under /v0/resource/plugins/"))
+	writeError = wrapWriteErrorClosingUnreadBody(r, writeError)
+	if !IsCanonicalProxyRequest(r) || !IsCPAPluginResourcePath(r.URL.Path) {
+		rejectNonCanonicalRequest(w, r, writeError, errors.New("proxy path must be under /v0/resource/plugins/"))
 		return
 	}
 	s.proxyToSavedSetup(w, r, writeError, false, true)
 }
 
 func (s *Service) proxyWithSavedManagementKey(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) {
-	if !isManagementPath(r.URL.Path) {
-		writeError(w, http.StatusNotFound, errors.New("proxy path must be under /v0/management/"))
+	writeError = wrapWriteErrorClosingUnreadBody(r, writeError)
+	if !IsCanonicalProxyRequest(r) || !isManagementPath(r.URL.Path) {
+		rejectNonCanonicalRequest(w, r, writeError, errors.New("proxy path must be under /v0/management/"))
 		return
 	}
 	s.proxyToSavedSetup(w, r, writeError, true, false)
@@ -189,8 +204,10 @@ func (s *Service) proxyWithSavedManagementKey(w http.ResponseWriter, r *http.Req
 // ProxyV8APIKeysConfig forwards read-only CPA v8 provider API-key group views,
 // which carry group names that the flattened v0 key lists drop.
 func (s *Service) ProxyV8APIKeysConfig(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), methodNotAllowed func(http.ResponseWriter)) {
-	if !IsCPAV8APIKeysConfigPath(r.URL.Path) || !isCanonicalRequestPath(r.URL) {
-		writeError(w, http.StatusNotFound, errors.New("proxy path must be under "+cpaV8APIKeysConfigPath))
+	writeError = wrapWriteErrorClosingUnreadBody(r, writeError)
+	methodNotAllowed = wrapMethodNotAllowedClosingUnreadBody(r, methodNotAllowed)
+	if !IsCanonicalProxyRequest(r) || !IsCPAV8APIKeysConfigPath(r.URL.Path) {
+		rejectNonCanonicalRequest(w, r, writeError, errors.New("proxy path must be under "+cpaV8APIKeysConfigPath))
 		return
 	}
 	if r.Method != http.MethodGet {
@@ -201,6 +218,11 @@ func (s *Service) ProxyV8APIKeysConfig(w http.ResponseWriter, r *http.Request, w
 }
 
 func (s *Service) proxyToSavedSetup(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), useSavedManagementKey bool, rewritePluginOrigin bool) {
+	writeError = wrapWriteErrorClosingUnreadBody(r, writeError)
+	if !IsCanonicalProxyRequest(r) {
+		rejectNonCanonicalRequest(w, r, writeError, errNonCanonicalProxyRequestPath)
+		return
+	}
 	setup, ok, err := s.resolveSetup(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -216,8 +238,35 @@ func (s *Service) proxyToSavedSetup(w http.ResponseWriter, r *http.Request, writ
 		return
 	}
 	if rewritePluginOrigin {
-		if err := rewritePluginManagementOriginBody(r, target); err != nil {
-			writeError(w, http.StatusBadRequest, err)
+		var bodyErr error
+		if r.URL != nil && IsCPAPluginResourcePath(r.URL.Path) {
+			if hasUnsupportedPluginContentEncoding(r.Header) {
+				bodyErr = errUnsupportedPluginContentEncoding
+			} else {
+				bodyErr = enforcePluginResourceBodyLimit(r)
+			}
+		} else if !useSavedManagementKey {
+			if hasUnsupportedPluginContentEncoding(r.Header) {
+				bodyErr = errUnsupportedPluginContentEncoding
+			} else {
+				bodyErr = enforcePluginResourceBodyLimit(r)
+				if bodyErr == nil {
+					bodyErr = rewritePluginManagementOriginBody(r, target)
+				}
+			}
+		} else {
+			bodyErr = rewritePluginManagementOriginBody(r, target)
+		}
+		if bodyErr != nil {
+			closeUnreadProxyBody(w, r)
+			status := http.StatusBadRequest
+			switch {
+			case errors.Is(bodyErr, errPluginManagementBodyTooLarge):
+				status = http.StatusRequestEntityTooLarge
+			case errors.Is(bodyErr, errUnsupportedPluginContentEncoding):
+				status = http.StatusUnsupportedMediaType
+			}
+			writeError(w, status, bodyErr)
 			return
 		}
 	}
@@ -226,7 +275,10 @@ func (s *Service) proxyToSavedSetup(w http.ResponseWriter, r *http.Request, writ
 		status := http.StatusBadRequest
 		if errors.Is(err, errAuthFileMutationBodyTooLarge) {
 			status = http.StatusRequestEntityTooLarge
+		} else if errors.Is(err, errUnsupportedAuthFileContentEncoding) {
+			status = http.StatusUnsupportedMediaType
 		}
+		CloseUnreadRequestBody(w, r)
 		writeError(w, status, err)
 		return
 	}
@@ -260,6 +312,19 @@ func (s *Service) proxyToSavedSetup(w http.ResponseWriter, r *http.Request, writ
 	if ownershipMutation.clearAll {
 		ownershipMutation.fileNames = ownershipFileNames(revokedOwnership)
 	}
+	callerAuthThrottled := false
+	if !useSavedManagementKey && !IsCPAPluginResourcePath(r.URL.Path) {
+		callerKey := extractCallerManagementKey(r.Header)
+		if !matchesSavedManagementKey(callerKey, setup.ManagementKey) {
+			s.callerAuthGuard.inFlightMu.Lock()
+			defer s.callerAuthGuard.inFlightMu.Unlock()
+			if s.callerAuthGuard.isBlocked(s.callerAuthGuard.currentTime()) {
+				writeError(w, http.StatusTooManyRequests, errors.New("too many failed plugin management authentication attempts"))
+				return
+			}
+			callerAuthThrottled = true
+		}
+	}
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	originalDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
@@ -267,11 +332,19 @@ func (s *Service) proxyToSavedSetup(w http.ResponseWriter, r *http.Request, writ
 		req.URL.Scheme = target.Scheme
 		req.URL.Host = target.Host
 		req.Host = target.Host
+		req.Trailer = nil
+		hadInviteOrigin := rewritePluginOrigin && hasNonEmptyHeaderValue(req.Header, codexInviteOriginHeader)
+		sanitizeUpstreamProxyHeaders(req.Header, useSavedManagementKey)
 		if useSavedManagementKey {
 			req.Header.Set("Authorization", "Bearer "+setup.ManagementKey)
 		}
 		if rewritePluginOrigin {
-			rewriteCodexInviteOrigin(req.Header, target)
+			deleteHeaderCaseInsensitive(req.Header, "Referer")
+			deleteHeaderCaseInsensitive(req.Header, codexInviteOriginHeader)
+			if hadInviteOrigin && target.Scheme != "" && target.Host != "" {
+				req.Header.Set(codexInviteOriginHeader, "placeholder")
+				rewriteCodexInviteOrigin(req.Header, target)
+			}
 		}
 		req.Header.Del(authFilePhysicalNameHeader)
 		req.Header.Del(authFileDeleteIdentitiesHeader)
@@ -292,8 +365,18 @@ func (s *Service) proxyToSavedSetup(w http.ResponseWriter, r *http.Request, writ
 		writeError(w, http.StatusBadGateway, proxyErr)
 	}
 	proxy.ModifyResponse = func(response *http.Response) error {
+		if response == nil || response.StatusCode < http.StatusOK {
+			return errUnexpectedUpstreamInformationalResponse
+		}
 		responseProcessed = true
-		if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		stripUpstreamCORSHeaders(response.Header)
+		if callerAuthThrottled {
+			s.callerAuthGuard.recordOutcome(response.StatusCode, s.callerAuthGuard.currentTime())
+		} else if useSavedManagementKey && !IsCPAPluginResourcePath(r.URL.Path) && response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
+			s.callerAuthGuard.reset()
+		}
+		if response.StatusCode >= http.StatusMultipleChoices {
+			clearUpstreamResponseTrailers(response)
 			return s.restoreInspectionOwnershipDetached(r.Context(), revokedOwnership)
 		}
 		mutation, err := successfulAuthFileOwnershipMutation(response, ownershipMutation)
@@ -303,9 +386,10 @@ func (s *Service) proxyToSavedSetup(w http.ResponseWriter, r *http.Request, writ
 			// recovery could overwrite the user's manual auth-file mutation.
 			return err
 		}
+		clearUpstreamResponseTrailers(response)
 		return s.restoreInspectionOwnershipDetached(r.Context(), ownershipItemsNotMutated(revokedOwnership, mutation))
 	}
-	proxy.ServeHTTP(w, r)
+	proxy.ServeHTTP(newNoInformationalResponseWriter(w), sanitizeInboundProxyRequest(r))
 }
 
 func (s *Service) acquireAuthFileMutation(
@@ -464,6 +548,9 @@ func (s *Service) prepareAuthFileStatusMutation(
 			mutation.statusMutation.selector,
 			mutation.statusMutation.authIndex,
 		)
+		if err == nil && strings.TrimSpace(statusMutation.physicalName) != "" && strings.TrimSpace(target.File.Name) != strings.TrimSpace(statusMutation.physicalName) {
+			err = fmt.Errorf("%w: physical auth file %q does not match selector %q (%q)", cpaauthfiles.ErrIdentityMismatch, strings.TrimSpace(statusMutation.physicalName), mutation.statusMutation.selector, target.File.Name)
+		}
 	}
 	if err != nil {
 		return authFileOwnershipMutation{}, err
@@ -506,7 +593,46 @@ func (s *Service) prepareAuthFileDeleteMutation(
 		return mutation, nil
 	}
 	if len(deleteMutation.identities) == 0 {
-		return authFileOwnershipMutation{}, fmt.Errorf("%w: delete identity is required", cpaauthfiles.ErrAuthFileNotFound)
+		requestedSelector := strings.TrimSpace(deleteMutation.selector)
+		physicalName := strings.TrimSpace(deleteMutation.physicalName)
+		if requestedSelector == "" || physicalName == "" {
+			return authFileOwnershipMutation{}, fmt.Errorf("%w: delete identity is required", cpaauthfiles.ErrAuthFileNotFound)
+		}
+		client := cpaauthfiles.New(nil)
+		var target cpaauthfiles.StatusMutationTarget
+		var err error
+		if requestedSelector == physicalName {
+			target, err = client.ResolveSourceFileStatusMutationTarget(
+				ctx,
+				setup.CPAUpstreamURL,
+				setup.ManagementKey,
+				physicalName,
+				"",
+			)
+		} else {
+			target, err = client.ResolveStatusMutationTarget(
+				ctx,
+				setup.CPAUpstreamURL,
+				setup.ManagementKey,
+				requestedSelector,
+				"",
+			)
+			if err == nil && strings.TrimSpace(target.File.Name) != physicalName {
+				return authFileOwnershipMutation{}, fmt.Errorf(
+					"%w: physical auth file %q does not match selector %q (%q)",
+					cpaauthfiles.ErrIdentityMismatch,
+					physicalName,
+					requestedSelector,
+					target.File.Name,
+				)
+			}
+		}
+		if err != nil {
+			return authFileOwnershipMutation{}, err
+		}
+		mutation.fileNames = []string{strings.TrimSpace(target.File.Name)}
+		mutation.ownershipTargets = nil
+		return mutation, nil
 	}
 
 	requestedSelector := strings.TrimSpace(deleteMutation.selector)
@@ -572,12 +698,25 @@ func (s *Service) prepareAuthFileFieldsMutation(
 		return mutation, nil
 	}
 
-	target, err := cpaauthfiles.New(nil).ResolveVerifiedStatusMutationTarget(
-		ctx,
-		setup.CPAUpstreamURL,
-		setup.ManagementKey,
-		fieldsMutation.identity,
-	)
+	client := cpaauthfiles.New(nil)
+	var target cpaauthfiles.StatusMutationTarget
+	var err error
+	if fieldsMutation.legacy {
+		target, err = client.ResolveStatusMutationTarget(
+			ctx,
+			setup.CPAUpstreamURL,
+			setup.ManagementKey,
+			fieldsMutation.selector,
+			"",
+		)
+	} else {
+		target, err = client.ResolveVerifiedStatusMutationTarget(
+			ctx,
+			setup.CPAUpstreamURL,
+			setup.ManagementKey,
+			fieldsMutation.identity,
+		)
+	}
 	if err != nil {
 		return authFileOwnershipMutation{}, err
 	}
@@ -589,19 +728,35 @@ func (s *Service) prepareAuthFileFieldsMutation(
 		)
 	}
 
-	requestedSelector := strings.TrimSpace(fieldsMutation.selector)
-	physicalName := strings.TrimSpace(fieldsMutation.identity.AuthFileName)
-	if requestedSelector != strings.TrimSpace(target.Selector) && requestedSelector != physicalName {
-		return authFileOwnershipMutation{}, fmt.Errorf(
-			"%w: fields selector mismatch (expected %q or %q, got %q)",
-			cpaauthfiles.ErrIdentityMismatch,
-			strings.TrimSpace(target.Selector),
-			physicalName,
-			requestedSelector,
-		)
+	if !fieldsMutation.legacy {
+		requestedSelector := strings.TrimSpace(fieldsMutation.selector)
+		physicalName := strings.TrimSpace(fieldsMutation.identity.AuthFileName)
+		if requestedSelector != strings.TrimSpace(target.Selector) && requestedSelector != physicalName {
+			return authFileOwnershipMutation{}, fmt.Errorf(
+				"%w: fields selector mismatch (expected %q or %q, got %q)",
+				cpaauthfiles.ErrIdentityMismatch,
+				strings.TrimSpace(target.Selector),
+				physicalName,
+				requestedSelector,
+			)
+		}
 	}
 	if err := rewriteAuthFileFieldsMutationRequest(r, target.Selector); err != nil {
 		return authFileOwnershipMutation{}, err
+	}
+	if fieldsMutation.touchesDisabled {
+		provider := target.File.Provider
+		authIndex := target.File.AuthIndex
+		accountID := target.File.AccountID
+		accountSnapshot := target.File.AccountSnapshot
+		mutation.fileNames = nil
+		mutation.ownershipTargets = []model.CodexInspectionDisableOwnershipTarget{{
+			FileName:        target.File.Name,
+			Provider:        &provider,
+			AuthIndex:       &authIndex,
+			AccountID:       &accountID,
+			AccountSnapshot: &accountSnapshot,
+		}}
 	}
 	return mutation, nil
 }
@@ -655,10 +810,13 @@ func (s *Service) prepareAuthFileWriteMutation(
 		)
 	}
 	// Verified writes are the Manager fallback for credential-scoped field patches.
-	// They preserve the current disabled value from the downloaded source, so they
-	// must not revoke inspection ownership like an arbitrary user upload does.
-	mutation.fileNames = nil
-	mutation.ownershipTargets = nil
+	// Preserve inspection ownership only when both downloaded and uploaded content
+	// decode cleanly and keep the exact same disabled state.
+	if authFileDisabledFingerprintEqual(content, writeMutation.uploadedContent) {
+		mutation.fileNames = nil
+		mutation.ownershipTargets = nil
+	}
+	writeMutation.uploadedContent = nil
 	return mutation, nil
 }
 
@@ -683,14 +841,33 @@ func detachedAuthFileOwnershipContext(ctx context.Context) (context.Context, con
 }
 
 func inspectAuthFileOwnershipMutation(r *http.Request) (authFileOwnershipMutation, error) {
-	if r == nil {
+	if !IsCanonicalProxyRequest(r) {
 		return authFileOwnershipMutation{}, nil
 	}
 	path := strings.TrimRight(r.URL.Path, "/")
+	isAuthFileWriteAuxPath := path == "/v0/management/auth-files/refresh" ||
+		path == "/v0/management/vertex/import" ||
+		path == "/v0/management/oauth-callback"
 	if path != "/v0/management/auth-files" &&
 		path != "/v0/management/auth-files/status" &&
-		path != "/v0/management/auth-files/fields" {
+		path != "/v0/management/auth-files/fields" &&
+		!isAuthFileWriteAuxPath {
 		return authFileOwnershipMutation{}, nil
+	}
+	if (r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodDelete) &&
+		hasUnsupportedContentEncoding(r.Header) {
+		return authFileOwnershipMutation{}, errUnsupportedAuthFileContentEncoding
+	}
+	if isAuthFileWriteAuxPath {
+		if r.Method != http.MethodPost {
+			return authFileOwnershipMutation{}, nil
+		}
+		if r.Body != nil && r.Body != http.NoBody {
+			if _, err := readAndRestoreRequestBody(r, maxAuthFileMutationRequestBytes); err != nil {
+				return authFileOwnershipMutation{}, err
+			}
+		}
+		return authFileOwnershipMutation{lockAll: true}, nil
 	}
 	if path == "/v0/management/auth-files/fields" {
 		if r.Method != http.MethodPatch {
@@ -703,37 +880,125 @@ func inspectAuthFileOwnershipMutation(r *http.Request) (authFileOwnershipMutatio
 	case http.MethodPatch:
 		return readJSONAuthFileOwnershipMutation(r, path == "/v0/management/auth-files/status")
 	case http.MethodDelete:
-		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("all")), "true") {
-			return authFileOwnershipMutation{clearAll: true}, nil
+		queryValues, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			return authFileOwnershipMutation{}, errors.New("invalid auth file query parameters")
+		}
+		if rawAlls, ok := queryValues["all"]; ok {
+			if len(rawAlls) > 1 {
+				return authFileOwnershipMutation{}, errors.New("auth file delete allows at most one all query parameter")
+			}
+			if len(rawAlls) == 1 {
+				firstAll := rawAlls[0]
+				if firstAll == "true" || firstAll == "1" || firstAll == "*" {
+					return authFileOwnershipMutation{clearAll: true}, nil
+				}
+				if trimmed := strings.TrimSpace(firstAll); strings.EqualFold(trimmed, "true") || trimmed == "1" || trimmed == "*" {
+					return authFileOwnershipMutation{}, errors.New("invalid auth file delete all query parameter")
+				}
+			}
 		}
 		identities, err := readAuthFileDeleteIdentities(r)
 		if err != nil {
 			return authFileOwnershipMutation{}, err
 		}
-		physicalNameProvided := strings.TrimSpace(r.Header.Get(authFilePhysicalNameHeader)) != ""
-		fileNames := normalizeFileNames([]string{r.Header.Get(authFilePhysicalNameHeader)})
-		if len(fileNames) == 0 {
-			fileNames = normalizeFileNames([]string{r.URL.Query().Get("name")})
+		headerPhysicalNames := normalizeFileNames(r.Header.Values(authFilePhysicalNameHeader))
+		if len(headerPhysicalNames) > 1 {
+			return authFileOwnershipMutation{}, errors.New("multiple physical auth file names are not allowed")
 		}
-		if len(fileNames) > 0 {
-			mutation := authFileOwnershipMutation{
-				fileNames: fileNames,
-				lockAll:   !physicalNameProvided && len(identities) == 0,
-			}
-			if len(identities) > 0 {
-				mutation.deleteMutation = &authFileDeleteMutation{
-					selector:     strings.TrimSpace(r.URL.Query().Get("name")),
-					physicalName: fileNames[0],
-					identities:   identities,
+		queryNames := normalizeFileNames(queryValues["name"])
+		if len(headerPhysicalNames) == 1 || len(identities) > 0 {
+			if r.Body != nil && r.Body != http.NoBody {
+				raw, bodyErr := readAndRestoreRequestBody(r, maxAuthFileMutationRequestBytes)
+				if bodyErr != nil {
+					return authFileOwnershipMutation{}, bodyErr
+				}
+				if len(bytes.TrimSpace(raw)) > 0 {
+					return authFileOwnershipMutation{}, errors.New("auth file delete with physical name or identity header does not accept a request body")
 				}
 			}
-			return mutation, nil
+		}
+		if len(headerPhysicalNames) == 1 {
+			if len(queryNames) != 1 {
+				return authFileOwnershipMutation{}, errors.New("physical auth file name header requires a single delete selector")
+			}
+			return authFileOwnershipMutation{
+				fileNames: headerPhysicalNames,
+				lockAll:   len(identities) == 0,
+				deleteMutation: &authFileDeleteMutation{
+					selector:     queryNames[0],
+					physicalName: headerPhysicalNames[0],
+					identities:   identities,
+				},
+			}, nil
+		}
+		if len(identities) > 0 {
+			if len(queryNames) != 1 {
+				return authFileOwnershipMutation{}, errors.New("verified auth file delete requires a single delete selector")
+			}
+			return authFileOwnershipMutation{
+				fileNames: queryNames,
+				lockAll:   false,
+				deleteMutation: &authFileDeleteMutation{
+					selector:     queryNames[0],
+					physicalName: queryNames[0],
+					identities:   identities,
+				},
+			}, nil
+		}
+		if len(queryNames) > 0 {
+			return authFileOwnershipMutation{
+				fileNames: queryNames,
+				lockAll:   true,
+			}, nil
 		}
 		return readJSONAuthFileOwnershipMutation(r, false)
 	case http.MethodPost:
-		fileNames, err := readMultipartAuthFileNames(r)
+		queryValues, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			return authFileOwnershipMutation{}, errors.New("invalid auth file query parameters")
+		}
+		isMultipart, boundary, err := classifyAuthFileUpload(r)
 		if err != nil {
 			return authFileOwnershipMutation{}, err
+		}
+		var fileNames []string
+		var uploadedContent []byte
+		uploadedPartCount := 0
+		if isMultipart {
+			if len(queryValues["name"]) > 0 {
+				return authFileOwnershipMutation{}, errors.New("multipart auth file upload does not accept name query parameter")
+			}
+			fileNames, uploadedContent, uploadedPartCount, err = readMultipartAuthFileUploads(r, boundary)
+			if err != nil {
+				return authFileOwnershipMutation{}, err
+			}
+			if len(fileNames) == 0 {
+				return authFileOwnershipMutation{}, errors.New("no files uploaded")
+			}
+		} else {
+			if rawNames, ok := queryValues["name"]; ok {
+				if len(rawNames) > 1 {
+					return authFileOwnershipMutation{}, errors.New("raw auth file upload allows at most one name query parameter")
+				}
+				if len(rawNames) == 1 {
+					if name := strings.TrimSpace(rawNames[0]); name != "" {
+						normalized, nameErr := normalizeRawUploadAuthFileName(name)
+						if nameErr != nil {
+							return authFileOwnershipMutation{}, nameErr
+						}
+						fileNames = []string{normalized}
+						uploadedPartCount = 1
+					}
+				}
+			}
+			if r.Body != nil && r.Body != http.NoBody {
+				rawBody, bodyErr := readAndRestoreRequestBody(r, maxAuthFileMutationRequestBytes)
+				if bodyErr != nil {
+					return authFileOwnershipMutation{}, bodyErr
+				}
+				uploadedContent = rawBody
+			}
 		}
 		mutation := authFileOwnershipMutation{fileNames: fileNames}
 		identities, identityErr := readAuthFileIdentitiesHeader(
@@ -749,16 +1014,17 @@ func inspectAuthFileOwnershipMutation(r *http.Request) (authFileOwnershipMutatio
 			return authFileOwnershipMutation{}, contentSHA256Err
 		}
 		if len(identities) > 0 {
-			if len(fileNames) != 1 {
+			if len(fileNames) != 1 || uploadedPartCount != 1 {
 				return authFileOwnershipMutation{}, errors.New("verified auth file write requires exactly one file")
 			}
 			if contentSHA256 == "" {
 				return authFileOwnershipMutation{}, errors.New("verified auth file write content SHA-256 is required")
 			}
 			mutation.writeMutation = &authFileWriteMutation{
-				physicalName:  fileNames[0],
-				identities:    identities,
-				contentSHA256: contentSHA256,
+				physicalName:    fileNames[0],
+				identities:      identities,
+				contentSHA256:   contentSHA256,
+				uploadedContent: uploadedContent,
 			}
 		} else if contentSHA256 != "" {
 			return authFileOwnershipMutation{}, errors.New("verified auth file write identities are required")
@@ -848,33 +1114,38 @@ func readAuthFileFieldsMutation(r *http.Request) (authFileOwnershipMutation, err
 	if err != nil {
 		return authFileOwnershipMutation{}, err
 	}
+	if len(identities) > 1 {
+		return authFileOwnershipMutation{}, errors.New("auth file field mutation requires one identity")
+	}
+	if r == nil || r.Body == nil || r.Body == http.NoBody {
+		return authFileOwnershipMutation{}, errors.New("auth file fields mutation body is required")
+	}
+	raw, err := readAndRestoreRequestBody(r, maxAuthFileFieldsRequestBytes)
+	if err != nil {
+		return authFileOwnershipMutation{}, err
+	}
+	selector, touchesDisabled, err := parseAuthFileFieldsRequest(raw)
+	if err != nil {
+		return authFileOwnershipMutation{}, err
+	}
 	if len(identities) == 0 {
 		// Legacy callers do not identify the physical file before forwarding the
 		// fields mutation. Serialize it globally so a runtime selector cannot race
 		// a worker that coordinates by physical file name.
-		return authFileOwnershipMutation{lockAll: true}, nil
-	}
-	if len(identities) != 1 {
-		return authFileOwnershipMutation{}, errors.New("auth file field mutation requires one identity")
-	}
-	raw, err := readAndRestoreRequestBody(r, maxAuthFileMutationRequestBytes)
-	if err != nil {
-		return authFileOwnershipMutation{}, err
-	}
-	var payload struct {
-		Name string `json:"name"`
-	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return authFileOwnershipMutation{}, fmt.Errorf("decode auth file fields mutation: %w", err)
-	}
-	selector := strings.TrimSpace(payload.Name)
-	if selector == "" {
-		return authFileOwnershipMutation{}, errors.New("auth file fields selector is required")
+		return authFileOwnershipMutation{
+			lockAll: true,
+			fieldsMutation: &authFileFieldsMutation{
+				selector:        selector,
+				legacy:          true,
+				touchesDisabled: touchesDisabled,
+			},
+		}, nil
 	}
 	return authFileOwnershipMutation{
 		fieldsMutation: &authFileFieldsMutation{
-			selector: selector,
-			identity: identities[0],
+			selector:        selector,
+			identity:        identities[0],
+			touchesDisabled: touchesDisabled,
 		},
 	}, nil
 }
@@ -886,6 +1157,24 @@ func readJSONAuthFileOwnershipMutation(r *http.Request, statusPath bool) (authFi
 	raw, err := readAndRestoreRequestBody(r, maxAuthFileMutationRequestBytes)
 	if err != nil {
 		return authFileOwnershipMutation{}, err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return authFileOwnershipMutation{}, nil
+	}
+	if !statusPath && trimmed[0] == '[' {
+		var arr []string
+		if err := decodeStrictSingleJSON(trimmed, &arr); err != nil {
+			return authFileOwnershipMutation{}, errors.New("invalid auth file request body")
+		}
+		names := normalizeFileNames(arr)
+		return authFileOwnershipMutation{
+			fileNames: names,
+			lockAll:   len(names) > 0,
+		}, nil
+	}
+	if trimmed[0] != '{' {
+		return authFileOwnershipMutation{}, errors.New("invalid auth file request body")
 	}
 	var payload struct {
 		Name                  string                          `json:"name"`
@@ -900,14 +1189,14 @@ func readJSONAuthFileOwnershipMutation(r *http.Request, statusPath bool) (authFi
 		CPAMPAccountSnapshot  string                          `json:"cpamp_account_snapshot"`
 		CPAMPSourceIdentities []authFileSourceIdentityPayload `json:"cpamp_source_identities"`
 	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return authFileOwnershipMutation{}, nil
+	if err := decodeStrictSingleJSON(trimmed, &payload); err != nil {
+		return authFileOwnershipMutation{}, errors.New("invalid auth file request body")
 	}
 	fileNames := normalizeFileNames(append(payload.Names, payload.Name))
 	physicalName := strings.TrimSpace(payload.CPAMPPhysicalName)
 	mutation := authFileOwnershipMutation{
 		fileNames: fileNames,
-		lockAll:   len(fileNames) > 0 && physicalName == "",
+		lockAll:   len(fileNames) > 0,
 	}
 	if statusPath || len(payload.Disabled) > 0 {
 		sourceIdentities, sourceIdentityErr := normalizeAuthFileSourceIdentities(payload.CPAMPSourceIdentities)
@@ -936,6 +1225,18 @@ func readJSONAuthFileOwnershipMutation(r *http.Request, statusPath bool) (authFi
 		}
 	}
 	return mutation, nil
+}
+
+func decodeStrictSingleJSON(raw []byte, dst any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON token")
+	}
+	return nil
 }
 
 func normalizeAuthFileSourceIdentities(payload []authFileSourceIdentityPayload) ([]cpaauthfiles.Identity, error) {
@@ -997,6 +1298,11 @@ func rewriteAuthFileStatusMutationRequest(r *http.Request, target cpaauthfiles.S
 	if selector == "" {
 		selector = target.Selector
 	}
+	for k := range payload {
+		if strings.EqualFold(k, "name") && k != "name" {
+			delete(payload, k)
+		}
+	}
 	payload["name"], _ = json.Marshal(selector)
 	delete(payload, "cpamp_source_file")
 	delete(payload, "cpamp_physical_name")
@@ -1015,6 +1321,8 @@ func rewriteAuthFileStatusMutationRequest(r *http.Request, target cpaauthfiles.S
 		return fmt.Errorf("encode auth file status mutation: %w", err)
 	}
 	restoreRequestBody(r, rewritten)
+	r.Trailer = nil
+	r.TransferEncoding = nil
 	return nil
 }
 
@@ -1034,41 +1342,121 @@ func rewriteAuthFileFieldsMutationRequest(r *http.Request, selector string) erro
 	if selector == "" {
 		return errors.New("auth file fields mutation selector is required")
 	}
+	for k := range payload {
+		if strings.EqualFold(k, "name") && k != "name" {
+			delete(payload, k)
+		}
+	}
 	payload["name"], _ = json.Marshal(selector)
 	rewritten, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("encode auth file fields mutation: %w", err)
 	}
 	restoreRequestBody(r, rewritten)
+	r.Trailer = nil
+	r.TransferEncoding = nil
 	return nil
 }
 
-func readMultipartAuthFileNames(r *http.Request) ([]string, error) {
-	if r.Body == nil {
-		return nil, nil
+// classifyAuthFileUpload classifies POST /v0/management/auth-files as either
+// multipart form upload or raw body upload, matching CPA and Gin v1.10.1's
+// c.ContentType() == "multipart/form-data" check and rejecting ambiguous or
+// malformed multipart/boundary Content-Type headers before upstream dispatch.
+func classifyAuthFileUpload(r *http.Request) (bool, string, error) {
+	if r == nil {
+		return false, "", nil
 	}
-	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || params["boundary"] == "" {
-		return nil, nil
+	rawValues := headerValuesCaseInsensitive(r.Header, "Content-Type")
+	if len(rawValues) > 1 {
+		return false, "", errors.New("multiple Content-Type headers are not allowed")
+	}
+	rawCT := ""
+	if len(rawValues) == 1 {
+		rawCT = rawValues[0]
+	}
+	ginCT := ginContentTypeToken(rawCT)
+	var mediaType string
+	var params map[string]string
+	var parseErr error
+	if strings.TrimSpace(rawCT) != "" {
+		mediaType, params, parseErr = mime.ParseMediaType(rawCT)
+	}
+	lowerRawCT := strings.ToLower(strings.TrimSpace(rawCT))
+	looksMultipart := strings.EqualFold(mediaType, "multipart/form-data") ||
+		strings.HasPrefix(lowerRawCT, "multipart/") ||
+		(params != nil && params["boundary"] != "") ||
+		strings.Contains(lowerRawCT, "boundary=")
+	if !looksMultipart {
+		return false, "", nil
+	}
+	boundary := ""
+	if params != nil {
+		boundary = params["boundary"]
+	}
+	if parseErr != nil || mediaType != "multipart/form-data" || ginCT != "multipart/form-data" || strings.TrimSpace(boundary) == "" {
+		return false, "", errors.New("invalid multipart Content-Type header")
+	}
+	return true, boundary, nil
+}
+
+func ginContentTypeToken(rawCT string) string {
+	for i := range len(rawCT) {
+		if rawCT[i] == ' ' || rawCT[i] == ';' {
+			return rawCT[:i]
+		}
+	}
+	return rawCT
+}
+
+func readMultipartAuthFileUploads(r *http.Request, boundary string) ([]string, []byte, int, error) {
+	if r == nil || r.Body == nil || r.Body == http.NoBody {
+		return nil, nil, 0, errors.New("no files uploaded")
+	}
+	if strings.TrimSpace(boundary) == "" {
+		return nil, nil, 0, errors.New("invalid multipart Content-Type header")
 	}
 	raw, err := readAndRestoreRequestBody(r, maxAuthFileMutationRequestBytes)
 	if err != nil {
-		return nil, err
+		return nil, nil, 0, err
 	}
-	reader := multipart.NewReader(bytes.NewReader(raw), params["boundary"])
+	reader := multipart.NewReader(bytes.NewReader(raw), boundary)
 	fileNames := make([]string, 0)
+	var singleContent []byte
+	partCount := 0
 	for {
 		part, err := reader.NextPart()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, 0, err
 		}
-		fileNames = append(fileNames, part.FileName())
-		_ = part.Close()
+		formName := part.FormName()
+		rawName := part.FileName()
+		if formName == "" || rawName == "" {
+			_ = part.Close()
+			continue
+		}
+		baseName, nameErr := normalizeMultipartAuthFileName(rawName)
+		if nameErr != nil {
+			_ = part.Close()
+			return nil, nil, 0, nameErr
+		}
+		partCount++
+		if partCount == 1 {
+			partBytes, readErr := io.ReadAll(part)
+			_ = part.Close()
+			if readErr != nil {
+				return nil, nil, 0, readErr
+			}
+			singleContent = partBytes
+		} else {
+			_ = part.Close()
+			singleContent = nil
+		}
+		fileNames = append(fileNames, baseName)
 	}
-	return normalizeFileNames(fileNames), nil
+	return normalizeFileNames(fileNames), singleContent, partCount, nil
 }
 
 func successfulAuthFileOwnershipMutation(response *http.Response, mutation authFileOwnershipMutation) (authFileOwnershipMutation, error) {
@@ -1120,7 +1508,7 @@ func successfulAuthFileOwnershipMutation(response *http.Response, mutation authF
 	}
 	failed := make(map[string]struct{}, len(payload.Failed))
 	for _, item := range payload.Failed {
-		if fileName := strings.TrimSpace(item.Name); fileName != "" {
+		if fileName := strings.ToLower(strings.TrimSpace(item.Name)); fileName != "" {
 			failed[fileName] = struct{}{}
 		}
 	}
@@ -1147,7 +1535,7 @@ func successfulAuthFileOwnershipMutation(response *http.Response, mutation authF
 	}
 	succeeded := make([]string, 0, len(mutation.fileNames))
 	for _, fileName := range mutation.fileNames {
-		if _, ok := failed[fileName]; !ok {
+		if _, ok := failed[strings.ToLower(strings.TrimSpace(fileName))]; !ok {
 			succeeded = append(succeeded, fileName)
 		}
 	}
@@ -1158,18 +1546,18 @@ func filterAuthFileOwnershipMutation(mutation authFileOwnershipMutation, fileNam
 	normalizedFileNames := normalizeFileNames(fileNames)
 	allowed := make(map[string]struct{}, len(normalizedFileNames))
 	for _, fileName := range normalizedFileNames {
-		allowed[fileName] = struct{}{}
+		allowed[strings.ToLower(fileName)] = struct{}{}
 	}
 	filteredFileNames := make([]string, 0, len(mutation.fileNames))
 	for _, fileName := range mutation.fileNames {
 		fileName = strings.TrimSpace(fileName)
-		if _, ok := allowed[fileName]; ok {
+		if _, ok := allowed[strings.ToLower(fileName)]; ok {
 			filteredFileNames = append(filteredFileNames, fileName)
 		}
 	}
 	ownershipTargets := make([]model.CodexInspectionDisableOwnershipTarget, 0, len(mutation.ownershipTargets))
 	for _, target := range mutation.ownershipTargets {
-		if _, ok := allowed[strings.TrimSpace(target.FileName)]; ok {
+		if _, ok := allowed[strings.ToLower(strings.TrimSpace(target.FileName))]; ok {
 			ownershipTargets = append(ownershipTargets, target)
 		}
 	}
@@ -1203,7 +1591,7 @@ func ownershipItemsNotMutated(items []store.CodexInspectionDisableOwnership, mut
 
 func authFileOwnershipMutationMatchesItem(mutation authFileOwnershipMutation, item store.CodexInspectionDisableOwnership) bool {
 	for _, fileName := range mutation.fileNames {
-		if item.FileName == fileName {
+		if strings.EqualFold(strings.TrimSpace(item.FileName), strings.TrimSpace(fileName)) {
 			return true
 		}
 	}
@@ -1216,7 +1604,7 @@ func authFileOwnershipMutationMatchesItem(mutation authFileOwnershipMutation, it
 }
 
 func ownershipTargetMatchesItem(target model.CodexInspectionDisableOwnershipTarget, item store.CodexInspectionDisableOwnership) bool {
-	if strings.TrimSpace(target.FileName) != strings.TrimSpace(item.FileName) {
+	if !strings.EqualFold(strings.TrimSpace(target.FileName), strings.TrimSpace(item.FileName)) {
 		return false
 	}
 	if target.Provider != nil {
@@ -1285,13 +1673,15 @@ func readAndRestoreRequestBody(r *http.Request, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if errClose := r.Body.Close(); errClose != nil {
-		return nil, errClose
-	}
 	if int64(len(raw)) > limit {
 		return nil, errAuthFileMutationBodyTooLarge
 	}
+	if errClose := r.Body.Close(); errClose != nil {
+		return nil, errClose
+	}
 	restoreRequestBody(r, raw)
+	r.Trailer = nil
+	r.TransferEncoding = nil
 	return raw, nil
 }
 
@@ -1312,17 +1702,182 @@ func normalizeFileNames(values []string) []string {
 	return result
 }
 
-func restoreRequestBody(r *http.Request, body []byte) {
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	r.ContentLength = int64(len(body))
-	bodyCopy := append([]byte(nil), body...)
-	r.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(bodyCopy)), nil
+var errUnsupportedPluginContentEncoding = errors.New("unsupported content encoding in plugin management request")
+
+func deleteRequestHeadersCaseInsensitive(header http.Header, names ...string) {
+	if header == nil {
+		return
+	}
+	for k := range header {
+		for _, name := range names {
+			if strings.EqualFold(k, name) {
+				delete(header, k)
+				break
+			}
+		}
 	}
 }
 
+func clearRequestTrailers(r *http.Request) {
+	if r == nil {
+		return
+	}
+	r.Trailer = nil
+	deleteRequestHeadersCaseInsensitive(r.Header, "Trailer")
+}
+
+func hasUnsupportedPluginContentEncoding(header http.Header) bool {
+	if header == nil {
+		return false
+	}
+	for k, values := range header {
+		if !strings.EqualFold(k, "Connection") {
+			continue
+		}
+		for _, raw := range values {
+			for _, part := range strings.Split(raw, ",") {
+				if strings.EqualFold(strings.TrimSpace(part), "Content-Encoding") {
+					return true
+				}
+			}
+		}
+	}
+	for k, values := range header {
+		if !strings.EqualFold(k, "Content-Encoding") {
+			continue
+		}
+		if len(values) == 0 {
+			return true
+		}
+		for _, value := range values {
+			if strings.TrimSpace(value) == "" {
+				return true
+			}
+			for _, token := range strings.Split(value, ",") {
+				trimmed := strings.TrimSpace(token)
+				if trimmed == "" || !strings.EqualFold(trimmed, "identity") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func restoreRequestBody(r *http.Request, body []byte) {
+	if r == nil {
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	r.TransferEncoding = nil
+	r.Trailer = nil
+	if r.Header != nil {
+		r.Header.Set("Content-Length", fmt.Sprintf("%d", len(body)))
+		deleteRequestHeadersCaseInsensitive(r.Header, "Transfer-Encoding", "Trailer")
+	}
+	r.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(body)), nil
+	}
+}
+
+func closeUnreadProxyBody(w http.ResponseWriter, r *http.Request) {
+	if r == nil || r.Body == nil || r.Body == http.NoBody || (r.ContentLength == 0 && len(r.TransferEncoding) == 0) {
+		return
+	}
+	if !r.ProtoAtLeast(2, 0) {
+		w.Header().Set("Connection", "close")
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0))
+}
+
+func enforcePluginResourceBodyLimit(r *http.Request) error {
+	if r == nil || r.Body == nil || r.Body == http.NoBody || (r.ContentLength == 0 && len(r.TransferEncoding) == 0) {
+		return nil
+	}
+	if r.ContentLength > maxPluginManagementOriginBodyBytes {
+		return errPluginManagementBodyTooLarge
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPluginManagementOriginBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > maxPluginManagementOriginBodyBytes {
+		return errPluginManagementBodyTooLarge
+	}
+	if errClose := r.Body.Close(); errClose != nil {
+		return errClose
+	}
+	restoreRequestBody(r, raw)
+	return nil
+}
+
+func splitUnquotedContentTypes(raw string) []string {
+	var parts []string
+	inQuotes := false
+	escaped := false
+	start := 0
+	for i := 0; i < len(raw); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch raw[i] {
+		case '\\':
+			if inQuotes {
+				escaped = true
+			}
+		case '"':
+			inQuotes = !inQuotes
+		case ',':
+			if !inQuotes {
+				parts = append(parts, raw[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, raw[start:])
+	return parts
+}
+
+func hasJSONContentType(header http.Header) bool {
+	if header == nil {
+		return false
+	}
+	for _, value := range header.Values("Content-Type") {
+		for _, part := range splitUnquotedContentTypes(value) {
+			if isJSONContentType(part) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasMultipleContentTypes(header http.Header) bool {
+	if header == nil {
+		return false
+	}
+	values := header.Values("Content-Type")
+	if len(values) > 1 {
+		return true
+	}
+	return len(values) == 1 && len(splitUnquotedContentTypes(values[0])) > 1
+}
+
 func rewriteCodexInviteOrigin(header http.Header, target *url.URL) {
-	if header == nil || target == nil || header.Get(codexInviteOriginHeader) == "" {
+	if header == nil || target == nil || len(header.Values(codexInviteOriginHeader)) == 0 {
+		return
+	}
+	hasValue := false
+	for _, value := range header.Values(codexInviteOriginHeader) {
+		if strings.TrimSpace(value) != "" {
+			hasValue = true
+			break
+		}
+	}
+	if !hasValue {
+		header.Del(codexInviteOriginHeader)
 		return
 	}
 	origin := target.Scheme + "://" + target.Host
@@ -1332,31 +1887,250 @@ func rewriteCodexInviteOrigin(header http.Header, target *url.URL) {
 	header.Set(codexInviteOriginHeader, origin)
 }
 
-func rewritePluginManagementOriginBody(r *http.Request, target *url.URL) error {
-	if r == nil || r.Body == nil || target == nil || !isJSONContentType(r.Header.Get("Content-Type")) {
-		return nil
+func isJSONWhitespaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func trimPluginJSONWhitespaceAndBOM(raw []byte) []byte {
+	start := 0
+	for start < len(raw) && isJSONWhitespaceByte(raw[start]) {
+		start++
 	}
-	raw, err := io.ReadAll(r.Body)
-	if err != nil {
-		return err
+	if len(raw)-start >= 3 && raw[start] == 0xef && raw[start+1] == 0xbb && raw[start+2] == 0xbf {
+		start += 3
+		for start < len(raw) && isJSONWhitespaceByte(raw[start]) {
+			start++
+		}
+	}
+	end := len(raw)
+	for end > start && isJSONWhitespaceByte(raw[end-1]) {
+		end--
+	}
+	return raw[start:end]
+}
+
+func peekPluginManagementNonJSONBody(r *http.Request) ([]byte, bool, error) {
+	const peekChunkSize = 512
+	const maxConsecutiveEmptyReads = 100
+	var peeked []byte
+	buf := make([]byte, peekChunkSize)
+	scanIdx := 0
+	bomChecked := false
+	eof := false
+	foundNonWS := false
+	var firstByte byte
+	emptyReads := 0
+
+	for !foundNonWS {
+		for scanIdx < len(peeked) {
+			b := peeked[scanIdx]
+			if isJSONWhitespaceByte(b) {
+				scanIdx++
+				continue
+			}
+			if !bomChecked && b == 0xef {
+				rem := len(peeked) - scanIdx
+				if rem >= 2 && peeked[scanIdx+1] != 0xbb {
+					bomChecked = true
+					firstByte = b
+					foundNonWS = true
+					break
+				}
+				if rem < 3 {
+					if !eof {
+						break
+					}
+					bomChecked = true
+					firstByte = b
+					foundNonWS = true
+					break
+				}
+				bomChecked = true
+				if peeked[scanIdx+1] == 0xbb && peeked[scanIdx+2] == 0xbf {
+					scanIdx += 3
+					continue
+				}
+				firstByte = b
+				foundNonWS = true
+				break
+			}
+			firstByte = b
+			foundNonWS = true
+			break
+		}
+		if foundNonWS {
+			break
+		}
+		if int64(len(peeked)) > maxPluginManagementOriginBodyBytes {
+			return nil, false, errPluginManagementBodyTooLarge
+		}
+		if eof {
+			if errClose := r.Body.Close(); errClose != nil {
+				return nil, false, errClose
+			}
+			restoreRequestBody(r, peeked)
+			return nil, true, nil
+		}
+		remaining := int(maxPluginManagementOriginBodyBytes) + 1 - len(peeked)
+		if remaining <= 0 {
+			return nil, false, errPluginManagementBodyTooLarge
+		}
+		chunkSize := peekChunkSize
+		if remaining < chunkSize {
+			chunkSize = remaining
+		}
+		n, err := r.Body.Read(buf[:chunkSize])
+		if n > 0 {
+			emptyReads = 0
+			peeked = append(peeked, buf[:n]...)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				eof = true
+				continue
+			}
+			return nil, false, err
+		}
+		if n == 0 {
+			emptyReads++
+			if emptyReads >= maxConsecutiveEmptyReads {
+				return nil, false, io.ErrNoProgress
+			}
+		}
+	}
+
+	if firstByte != '{' {
+		if eof {
+			if errClose := r.Body.Close(); errClose != nil {
+				return nil, false, errClose
+			}
+			restoreRequestBody(r, peeked)
+		} else {
+			clearRequestTrailers(r)
+			origBody := r.Body
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: io.MultiReader(bytes.NewReader(peeked), origBody),
+				Closer: origBody,
+			}
+		}
+		return nil, true, nil
+	}
+
+	if r.ContentLength > maxPluginManagementOriginBodyBytes || int64(len(peeked)) > maxPluginManagementOriginBodyBytes {
+		return nil, false, errPluginManagementBodyTooLarge
+	}
+	if eof {
+		if errClose := r.Body.Close(); errClose != nil {
+			return nil, false, errClose
+		}
+		return peeked, false, nil
+	}
+	restLimit := maxPluginManagementOriginBodyBytes + 1 - int64(len(peeked))
+	rest, readErr := io.ReadAll(io.LimitReader(r.Body, restLimit))
+	if readErr != nil {
+		return nil, false, readErr
+	}
+	raw := append(peeked, rest...)
+	if int64(len(raw)) > maxPluginManagementOriginBodyBytes {
+		return nil, false, errPluginManagementBodyTooLarge
 	}
 	if errClose := r.Body.Close(); errClose != nil {
-		return errClose
+		return nil, false, errClose
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
+	return raw, false, nil
+}
+
+func rewritePluginManagementOriginBody(r *http.Request, target *url.URL) error {
+	if r == nil || target == nil || (r.URL != nil && IsCPAPluginResourcePath(r.URL.Path)) {
+		return nil
+	}
+	if hasUnsupportedPluginContentEncoding(r.Header) {
+		return errUnsupportedPluginContentEncoding
+	}
+	if r.Body == nil || r.Body == http.NoBody || (r.ContentLength == 0 && len(r.TransferEncoding) == 0) {
+		clearRequestTrailers(r)
+		return nil
+	}
+	jsonCT := hasJSONContentType(r.Header)
+	multipleCT := hasMultipleContentTypes(r.Header)
+
+	var raw []byte
+	if !jsonCT {
+		var passthrough bool
+		var err error
+		raw, passthrough, err = peekPluginManagementNonJSONBody(r)
+		if err != nil {
+			return err
+		}
+		if passthrough {
+			return nil
+		}
+	} else {
+		if r.ContentLength > maxPluginManagementOriginBodyBytes {
+			return errPluginManagementBodyTooLarge
+		}
+		var err error
+		raw, err = io.ReadAll(io.LimitReader(r.Body, maxPluginManagementOriginBodyBytes+1))
+		if err != nil {
+			return err
+		}
+		if int64(len(raw)) > maxPluginManagementOriginBodyBytes {
+			return errPluginManagementBodyTooLarge
+		}
+		if errClose := r.Body.Close(); errClose != nil {
+			return errClose
+		}
+		if multipleCT {
+			r.Header.Set("Content-Type", "application/json")
+		}
+	}
+
+	trimmedNoBOM := trimPluginJSONWhitespaceAndBOM(raw)
+	if len(trimmedNoBOM) == 0 {
+		if jsonCT && multipleCT {
+			return errors.New("ambiguous Content-Type headers with empty JSON body")
+		}
 		restoreRequestBody(r, raw)
 		return nil
 	}
 
-	var payload map[string]json.RawMessage
-	if errUnmarshal := json.Unmarshal(raw, &payload); errUnmarshal != nil {
+	if trimmedNoBOM[0] != '{' {
+		if jsonCT && !json.Valid(trimmedNoBOM) {
+			if multipleCT {
+				return errors.New("ambiguous Content-Type headers with invalid JSON body")
+			}
+			return errors.New("invalid JSON in plugin management request body")
+		}
 		restoreRequestBody(r, raw)
 		return nil
 	}
-	if _, ok := payload[managementOriginJSONField]; !ok {
+
+	var decoded map[string]json.RawMessage
+	dec := json.NewDecoder(bytes.NewReader(trimmedNoBOM))
+	if errDecode := dec.Decode(&decoded); errDecode != nil {
+		if jsonCT && multipleCT {
+			return errors.New("ambiguous Content-Type headers with invalid JSON body")
+		}
+		return errors.New("invalid JSON object in plugin management request body")
+	}
+	if _, errTok := dec.Token(); errTok != io.EOF {
+		return errors.New("unexpected trailing data after JSON object")
+	}
+
+	var matchedKeys []string
+	for k := range decoded {
+		if strings.EqualFold(k, managementOriginJSONField) {
+			matchedKeys = append(matchedKeys, k)
+		}
+	}
+	if len(matchedKeys) == 0 {
 		restoreRequestBody(r, raw)
 		return nil
 	}
+
 	origin := target.Scheme + "://" + target.Host
 	if origin == "://" {
 		restoreRequestBody(r, raw)
@@ -1367,8 +2141,11 @@ func rewritePluginManagementOriginBody(r *http.Request, target *url.URL) error {
 		restoreRequestBody(r, raw)
 		return errMarshal
 	}
-	payload[managementOriginJSONField] = encodedOrigin
-	next, errMarshal := json.Marshal(payload)
+	for _, k := range matchedKeys {
+		delete(decoded, k)
+	}
+	decoded[managementOriginJSONField] = encodedOrigin
+	next, errMarshal := json.Marshal(decoded)
 	if errMarshal != nil {
 		restoreRequestBody(r, raw)
 		return errMarshal
@@ -1383,12 +2160,14 @@ func isJSONContentType(value string) bool {
 }
 
 func (s *Service) ProxyModelList(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), methodNotAllowed func(http.ResponseWriter)) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w)
+	writeError = wrapWriteErrorClosingUnreadBody(r, writeError)
+	methodNotAllowed = wrapMethodNotAllowedClosingUnreadBody(r, methodNotAllowed)
+	if !IsCanonicalProxyRequest(r) || !isModelListPath(r.URL.Path) {
+		rejectNonCanonicalRequest(w, r, writeError, errors.New("model list proxy path must be /v1/models"))
 		return
 	}
-	if !isModelListPath(r.URL.Path) {
-		writeError(w, http.StatusNotFound, errors.New("model list proxy path must be /v1/models"))
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w)
 		return
 	}
 	setup, ok, err := s.resolveSetup(r.Context())
@@ -1412,11 +2191,21 @@ func (s *Service) ProxyModelList(w http.ResponseWriter, r *http.Request, writeEr
 		req.URL.Scheme = target.Scheme
 		req.URL.Host = target.Host
 		req.Host = target.Host
+		req.Trailer = nil
+		sanitizeUpstreamProxyHeaders(req.Header, false)
+	}
+	proxy.ModifyResponse = func(response *http.Response) error {
+		if response == nil || response.StatusCode < http.StatusOK {
+			return errUnexpectedUpstreamInformationalResponse
+		}
+		stripUpstreamCORSHeaders(response.Header)
+		clearUpstreamResponseTrailers(response)
+		return nil
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
 		writeError(w, http.StatusBadGateway, err)
 	}
-	proxy.ServeHTTP(w, r)
+	proxy.ServeHTTP(newNoInformationalResponseWriter(w), sanitizeInboundProxyRequest(r))
 }
 
 func isModelListPath(path string) bool {
@@ -1436,6 +2225,9 @@ func isStrictManagementPath(path string) bool {
 }
 
 func IsCPAPluginManagementPath(path string) bool {
+	if !isCanonicalDecodedProxyPath(path) {
+		return false
+	}
 	cleaned := strings.TrimRight(path, "/")
 	if !strings.HasPrefix(cleaned, cpaManagementPrefix+"/") {
 		return false
@@ -1445,34 +2237,54 @@ func IsCPAPluginManagementPath(path string) bool {
 	if head == "" {
 		return false
 	}
-	_, reserved := cpaBuiltinManagementPathHeads[head]
-	return !reserved
+	return !isCPABuiltinManagementHead(head, rest)
 }
 
 func IsCPAPluginResourcePath(path string) bool {
+	if !isCanonicalDecodedProxyPath(path) {
+		return false
+	}
 	cleaned := strings.TrimRight(path, "/")
 	return cleaned == cpaPluginResourcePrefix || strings.HasPrefix(cleaned, cpaPluginResourcePrefix+"/")
 }
 
-// IsCPAV8APIKeysConfigPath matches the v8 API-key config subtree on a path
-// segment boundary, so siblings such as /config/api-keys-x are excluded.
-func IsCPAV8APIKeysConfigPath(path string) bool {
-	return path == cpaV8APIKeysConfigPath || strings.HasPrefix(path, cpaV8APIKeysConfigPath+"/")
+// IsCPAV8APIKeysFamilyPath matches only canonical CPA v8 upstream provider
+// family endpoints under /v8/management/config/api-keys/<family>.
+func IsCPAV8APIKeysFamilyPath(requestPath string) (family string, ok bool) {
+	if !isCanonicalDecodedProxyPath(requestPath) {
+		return "", false
+	}
+	const prefix = cpaV8APIKeysConfigPath + "/"
+	if !strings.HasPrefix(requestPath, prefix) {
+		return "", false
+	}
+	family = strings.TrimPrefix(requestPath, prefix)
+	switch family {
+	case "gemini",
+		"interactions",
+		"vertex",
+		"codex",
+		"claude",
+		"xai",
+		"meta",
+		"openai-compatibility":
+		return family, true
+	default:
+		return "", false
+	}
 }
 
-// isCanonicalRequestPath rejects percent-encoded or dot-segment paths. The
-// ServeMux does not clean escaped dot segments, so a prefix check alone would
-// let /api-keys/%2e%2e/... resolve to another route upstream.
-func isCanonicalRequestPath(u *url.URL) bool {
-	if u.RawPath != "" {
+// IsCPAV8APIKeysConfigPath matches only the CPA v8 API-key root endpoint or one
+// of the eight allowlisted upstream provider family endpoints.
+func IsCPAV8APIKeysConfigPath(requestPath string) bool {
+	if !isCanonicalDecodedProxyPath(requestPath) || strings.HasSuffix(requestPath, "/") {
 		return false
 	}
-	for _, segment := range strings.Split(u.Path, "/") {
-		if segment == "." || segment == ".." {
-			return false
-		}
+	if requestPath == cpaV8APIKeysConfigPath {
+		return true
 	}
-	return true
+	_, ok := IsCPAV8APIKeysFamilyPath(requestPath)
+	return ok
 }
 
 func (s *Service) resolveSetup(ctx context.Context) (store.Setup, bool, error) {
