@@ -82,6 +82,7 @@ func (w *CodexTierPriorityWorker) Start(ctx context.Context) {
 }
 
 func (w *CodexTierPriorityWorker) poll(ctx context.Context) error {
+	defer reportRoutingHealth("codex")
 	setup, ok, err := w.config.ResolveSetup(ctx)
 	if err != nil || !ok {
 		return err

@@ -74,6 +74,7 @@ func (w *ClaudeQuotaWorker) Start(ctx context.Context) {
 }
 
 func (w *ClaudeQuotaWorker) poll(ctx context.Context) error {
+	defer reportRoutingHealth("claude")
 	setup, ok, err := w.config.ResolveSetup(ctx)
 	if err != nil || !ok {
 		return err
