@@ -73,7 +73,7 @@ func newPluginBodyLimitTestServer(t *testing.T) (*Service, *httptest.Server, *at
 	mux.HandleFunc("/v0/management/", func(w http.ResponseWriter, r *http.Request) {
 		svc.ProxyPluginManagementWithCallerAuth(w, r, response.Error)
 	})
-	server := httptest.NewServer(middleware.RequestLogger(mux))
+	server := httptest.NewServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(mux))))
 	t.Cleanup(server.Close)
 	return svc, server, &upstreamHits, &lastBody, &lastInviteOrigin
 }
@@ -366,7 +366,7 @@ func TestPluginManagementCallerAuthCapsNonJSONWhileAdminStreamsNonJSONAndHTTP2Re
 		svc.ProxyPluginManagementWithCallerAuth(w, r, response.Error)
 	})
 	var h2Conns atomic.Int32
-	h2Server := httptest.NewUnstartedServer(middleware.RequestLogger(adminMux))
+	h2Server := httptest.NewUnstartedServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(adminMux))))
 	h2Server.EnableHTTP2 = true
 	h2Server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
 		if state == http.StateNew {
@@ -545,7 +545,7 @@ func newPluginDualAuthTestServer(t *testing.T) (*Service, *httptest.Server, stri
 		}
 		svc.ProxyPluginManagementWithCallerAuth(w, r, response.Error)
 	})
-	server := httptest.NewServer(middleware.RequestLogger(mux))
+	server := httptest.NewServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(mux))))
 	t.Cleanup(server.Close)
 	return svc, server, upstream.URL, &upstreamHits, &lastObserved
 }
@@ -1385,6 +1385,31 @@ func TestPluginManagementEnforcesIdentityContentEncoding(t *testing.T) {
 			t.Fatalf("admin=%t zero-read 415 = (status=%d, reads=%d), want (415, 0)", admin, spyRec.Code, spy.reads.Load())
 		}
 	}
+	// Plugin resource and management requests reject non-identity or Connection-nominated Content-Encoding with 415 and zero reads.
+	for _, tc := range []struct {
+		name       string
+		connection string
+		encoding   string
+	}{
+		{"gzip", "", "gzip"},
+		{"connection_nominated_alone", "keep-alive, Content-Encoding", ""},
+		{"connection_nominated_with_identity", "Content-Encoding", "identity"},
+	} {
+		resSpy := &pluginLimitFailOnReadBody{}
+		resRejReq := httptest.NewRequest(http.MethodPost, "/v0/resource/plugins/demo/upload", resSpy)
+		resRejReq.ContentLength = int64(len(gzippedJSON))
+		if tc.connection != "" {
+			resRejReq.Header.Set("Connection", tc.connection)
+		}
+		if tc.encoding != "" {
+			resRejReq.Header.Set("Content-Encoding", tc.encoding)
+		}
+		resRejRec := httptest.NewRecorder()
+		svc.ProxyPluginResourceWithCallerAuth(resRejRec, resRejReq, response.Error)
+		if resRejRec.Code != http.StatusUnsupportedMediaType || resSpy.reads.Load() != 0 {
+			t.Fatalf("resource %s zero-read 415 = (status=%d, reads=%d), want (415, 0)", tc.name, resRejRec.Code, resSpy.reads.Load())
+		}
+	}
 
 	rejectedCases := []struct {
 		name        string
@@ -1544,6 +1569,13 @@ func TestPluginManagementEnforcesIdentityContentEncoding(t *testing.T) {
 			})
 		}
 	}
+	resIDReq := httptest.NewRequest(http.MethodPost, "/v0/resource/plugins/demo/upload", bytes.NewReader([]byte("ok")))
+	resIDReq.Header.Set("Content-Encoding", "identity")
+	resIDRec := httptest.NewRecorder()
+	svc.ProxyPluginResourceWithCallerAuth(resIDRec, resIDReq, response.Error)
+	if resIDRec.Code != http.StatusOK {
+		t.Fatalf("resource identity status = %d, want 200", resIDRec.Code)
+	}
 }
 
 func TestPluginManagementStripsRequestTrailersAcrossHTTP11AndHTTP2(t *testing.T) {
@@ -1693,10 +1725,10 @@ func TestPluginManagementStripsRequestTrailersAcrossHTTP11AndHTTP2(t *testing.T)
 		svc.ProxyPluginManagementWithCallerAuth(w, r, response.Error)
 	})
 
-	h1Server := httptest.NewServer(middleware.RequestLogger(mux))
+	h1Server := httptest.NewServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(mux))))
 	t.Cleanup(h1Server.Close)
 
-	h2Server := httptest.NewUnstartedServer(middleware.RequestLogger(mux))
+	h2Server := httptest.NewUnstartedServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(mux))))
 	h2Server.EnableHTTP2 = true
 	h2Server.StartTLS()
 	t.Cleanup(h2Server.Close)

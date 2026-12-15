@@ -219,7 +219,11 @@ func (s *Service) proxyToSavedSetup(w http.ResponseWriter, r *http.Request, writ
 	if rewritePluginOrigin {
 		var bodyErr error
 		if r.URL != nil && IsCPAPluginResourcePath(r.URL.Path) {
-			bodyErr = enforcePluginResourceBodyLimit(r)
+			if hasUnsupportedPluginContentEncoding(r.Header) {
+				bodyErr = errUnsupportedPluginContentEncoding
+			} else {
+				bodyErr = enforcePluginResourceBodyLimit(r)
+			}
 		} else if !useSavedManagementKey {
 			if hasUnsupportedPluginContentEncoding(r.Header) {
 				bodyErr = errUnsupportedPluginContentEncoding
@@ -1363,6 +1367,18 @@ func clearRequestTrailers(r *http.Request) {
 func hasUnsupportedPluginContentEncoding(header http.Header) bool {
 	if header == nil {
 		return false
+	}
+	for k, values := range header {
+		if !strings.EqualFold(k, "Connection") {
+			continue
+		}
+		for _, raw := range values {
+			for _, part := range strings.Split(raw, ",") {
+				if strings.EqualFold(strings.TrimSpace(part), "Content-Encoding") {
+					return true
+				}
+			}
+		}
 	}
 	for k, values := range header {
 		if !strings.EqualFold(k, "Content-Encoding") {
