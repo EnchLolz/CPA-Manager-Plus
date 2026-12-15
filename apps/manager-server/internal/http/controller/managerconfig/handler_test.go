@@ -401,3 +401,52 @@ func TestHandlerGetAndValidateAbortStalledChunkedBodyWhenReadTimeoutZero(t *test
 		})
 	}
 }
+
+func TestHandlerPutRejectsUnsupportedContentEncoding(t *testing.T) {
+	h, _ := newControllerTestHandler(t)
+	cpaStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(cpaStub.Close)
+	validBody := `{"config":{"cpaConnection":{"cpaBaseUrl":"` + cpaStub.URL + `","managementKey":"test-key"},"collector":{"enabled":false,"collectorMode":"auto","queue":"usage","popSide":"right","batchSize":100,"pollIntervalMs":500,"queryLimit":50000}}}`
+
+	for _, tc := range []struct {
+		name      string
+		encodings []string
+		want      int
+	}{
+		{name: "identity_allowed", encodings: []string{"identity"}, want: http.StatusOK},
+		{name: "identity_uppercase_allowed", encodings: []string{"IDENTITY"}, want: http.StatusOK},
+		{name: "gzip_rejected", encodings: []string{"gzip"}, want: http.StatusUnsupportedMediaType},
+		{name: "deflate_rejected", encodings: []string{"deflate"}, want: http.StatusUnsupportedMediaType},
+		{name: "br_rejected", encodings: []string{"br"}, want: http.StatusUnsupportedMediaType},
+		{name: "zstd_rejected", encodings: []string{"zstd"}, want: http.StatusUnsupportedMediaType},
+		{name: "mixed_identity_gzip_rejected", encodings: []string{"identity, gzip"}, want: http.StatusUnsupportedMediaType},
+		{name: "multi_header_identity_gzip_rejected", encodings: []string{"identity", "gzip"}, want: http.StatusUnsupportedMediaType},
+		{name: "blank_content_encoding_rejected", encodings: []string{"   "}, want: http.StatusUnsupportedMediaType},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body io.Reader = strings.NewReader(validBody)
+			var spy *failIfReadBody
+			if tc.want != http.StatusOK {
+				spy = &failIfReadBody{}
+				body = spy
+			}
+			req := httptest.NewRequest(http.MethodPut, "/usage-service/config", body)
+			req.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+			req.Header.Set("Content-Type", "application/json")
+			for _, enc := range tc.encodings {
+				req.Header.Add("Content-Encoding", enc)
+			}
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			if rr.Code != tc.want {
+				t.Fatalf("status = %d, want %d (body=%q)", rr.Code, tc.want, rr.Body.String())
+			}
+			if spy != nil && spy.reads.Load() != 0 {
+				t.Fatalf("rejected Content-Encoding read body %d times, want 0", spy.reads.Load())
+			}
+		})
+	}
+}

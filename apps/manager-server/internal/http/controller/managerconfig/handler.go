@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -47,6 +48,11 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			closeUnreadManagerConfigBody(w, r)
 			response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
+			return
+		}
+		if hasUnsupportedManagerConfigContentEncoding(r.Header) {
+			closeUnreadManagerConfigBody(w, r)
+			response.Error(w, http.StatusUnsupportedMediaType, errors.New("unsupported content encoding"))
 			return
 		}
 		if r.ContentLength > maxManagerConfigPutBodyBytes {
@@ -105,6 +111,32 @@ func closeUnreadManagerConfigBody(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Connection", "close")
 	}
 	_ = http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0))
+}
+
+func hasUnsupportedManagerConfigContentEncoding(header http.Header) bool {
+	if len(header) == 0 {
+		return false
+	}
+	for key, values := range header {
+		if !strings.EqualFold(key, "Content-Encoding") {
+			continue
+		}
+		if len(values) == 0 {
+			return true
+		}
+		for _, raw := range values {
+			if strings.TrimSpace(raw) == "" {
+				return true
+			}
+			for _, part := range strings.Split(raw, ",") {
+				token := strings.TrimSpace(part)
+				if token == "" || !strings.EqualFold(token, "identity") {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func unwrapRootResponseWriter(w http.ResponseWriter) http.ResponseWriter {
