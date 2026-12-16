@@ -664,3 +664,9 @@ $summary-divider:
     transform: rotate(360deg);
   }
 }
+
+.limitNotice {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--data-red-base);
+}

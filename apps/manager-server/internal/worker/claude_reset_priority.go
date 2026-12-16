@@ -187,6 +187,7 @@ func (w *ClaudeQuotaWorker) setPin(ctx context.Context, authIndex string, persis
 
 func (w *ClaudeQuotaWorker) applyAndReport(ctx context.Context, setup store.Setup, files []cpaauthfiles.File) error {
 	err := w.applyResetPriority(ctx, setup, files)
+	w.refreshFable(ctx)
 	updateRoutingStatus("claude", func(status *RoutingStatus) {
 		if err != nil {
 			status.LastError = err.Error()

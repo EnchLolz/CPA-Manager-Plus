@@ -1,7 +1,16 @@
 import axios from 'axios';
 import { isDemoMode } from '@/features/demo/demoMode';
 
+export interface FableQuota {
+  observed_at_ms: number;
+  remaining?: number;
+  reset_ms?: number;
+  block?: 'weekly' | 'credits' | 'session' | 'unknown';
+  blocked_until_ms?: number;
+}
+
 export interface RoutingAccount {
+  fable?: FableQuota;
   name: string;
   auth_index: string;
   priority: number;

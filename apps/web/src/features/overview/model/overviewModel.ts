@@ -8,11 +8,13 @@
 import type { AccountRow } from '@/features/accounts/model/accountRows';
 import type { AccountQuotaWindowDefinition } from '@/features/accounts/model/accountQuotaWindowDefinitions';
 import { getAccountQuotaSemanticGroup } from '@/features/accounts/model/accountQuotaDisplayWindows';
-import type { RoutingAccount, RoutingStatusByProvider } from '../services/routingApi';
+import type { FableQuota, RoutingAccount, RoutingStatusByProvider } from '../services/routingApi';
 
 export type OverviewTone = 'good' | 'warn' | 'bad' | 'none';
 
 export interface OverviewWindow {
+  notice?: string;
+  observedAtMs?: number;
   id: string;
   label: string;
   remainingPercent: number | null;
@@ -231,12 +233,70 @@ export const formatPlanType = (planType: string | null): string | null => {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase();
 };
 
+// Claude's inactive scoped entry can continue reporting zero used while the
+// request itself is rejected. Only request evidence measures included Fable usage.
+const applyFableEvidence = (
+  windows: OverviewWindow[],
+  quota: FableQuota | undefined,
+  nowMs: number
+) => {
+  const other = windows.filter(
+    (w) => w.id !== 'weekly-scoped-fable' && !(w.modelScoped && /^Fable(?:\s|$)/i.test(w.label))
+  );
+  if (!quota && other.length === windows.length) return windows;
+  const block = (quota?.blocked_until_ms ?? 0) > nowMs ? quota?.block : undefined;
+  const resetAtMs = quota?.reset_ms && quota.reset_ms > nowMs ? quota.reset_ms : null;
+  const remainingPercent =
+    resetAtMs && block !== 'unknown' && block !== 'credits' ? (quota?.remaining ?? null) : null;
+  const notice =
+    block === 'credits'
+      ? 'Credits required'
+      : block === 'session'
+        ? '5-hour limit reached'
+        : block === 'unknown'
+          ? 'Rate limited'
+          : remainingPercent === null
+            ? 'No current reading'
+            : undefined;
+  const fable: OverviewWindow = {
+    id: 'weekly-scoped-fable',
+    label: 'Fable',
+    modelScoped: true,
+    billing: false,
+    stale: false,
+    remainingPercent,
+    resetAtMs,
+    durationSeconds: 604800,
+    notice,
+    observedAtMs: quota?.observed_at_ms,
+  };
+  // Keep the weekly Fable percentage even during an account-wide session block.
+  if (block === 'session' && quota?.blocked_until_ms) {
+    const session: OverviewWindow = {
+      id: 'five-hour',
+      label: '5-hour limit',
+      remainingPercent: 0,
+      resetAtMs: quota.blocked_until_ms,
+      modelScoped: false,
+      billing: false,
+      stale: false,
+      durationSeconds: 18000,
+    };
+    const index = other.findIndex((w) => w.id === session.id);
+    if (index >= 0) other[index] = session;
+    else other.push(session);
+  }
+  return orderWindows([...other.slice(0, MAX_WINDOWS_PER_CREDENTIAL - 1), fable]);
+};
+
 export const buildOverviewCredential = (
   row: AccountRow,
   definitions: AccountQuotaWindowDefinition[],
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  fable?: FableQuota
 ): OverviewCredential => {
-  const windows = selectDisplayWindows(definitions, nowMs);
+  const selected = selectDisplayWindows(definitions, nowMs);
+  const windows = row.provider === 'claude' ? applyFableEvidence(selected, fable, nowMs) : selected;
   const headline = selectHeadlineWindow(windows);
   const resets = windows.map((w) => w.resetAtMs).filter((v): v is number => v !== null);
   return {

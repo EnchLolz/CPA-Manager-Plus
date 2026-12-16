@@ -28,6 +28,7 @@ type claudeQuotaWriter interface {
 // ClaudeQuotaWorker records quota even when no browser is open. It never sends
 // inference requests or changes enabled state. Opt-in reset priority changes only priority metadata.
 type ClaudeQuotaWorker struct {
+	usage         fableReader
 	config        claudeQuotaConfig
 	writer        claudeQuotaWriter
 	client        *http.Client
@@ -54,20 +55,33 @@ func NewClaudeQuotaWorker(config claudeQuotaConfig, writer claudeQuotaWriter) *C
 	return w
 }
 
-func (w *ClaudeQuotaWorker) Start(ctx context.Context) {
+func (w *ClaudeQuotaWorker) Start(ctx context.Context, usage fableReader) {
+	w.usage = usage
 	if w.resetPriority {
 		w.pins = registerRoutingPinner("claude")
 	}
 	go func() {
 		timer := time.NewTicker(5 * time.Minute)
 		defer timer.Stop()
-		for {
+		ledger := time.NewTicker(30 * time.Second)
+		defer ledger.Stop()
+		poll := func() {
 			if err := w.poll(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("[claude-quota] %v", err)
 			}
-			// Pins apply from cached quotas without querying providers again.
-			if !serveRoutingPins(ctx, timer.C, w.pins, w.setPin) {
+		}
+		poll()
+		for {
+			select {
+			case <-ctx.Done():
 				return
+			case <-timer.C:
+				poll()
+			case <-ledger.C:
+				w.refreshFable(ctx)
+				reportRoutingHealth("claude")
+			case req := <-w.pins:
+				req.reply <- w.setPin(ctx, req.authIndex, req.persistent)
 			}
 		}
 	}()

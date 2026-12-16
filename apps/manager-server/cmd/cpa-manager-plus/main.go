@@ -288,7 +288,7 @@ func runServer() {
 		log.Printf("[startup] starting background workers")
 		automationRuntime.Start(ctx)
 		codexInspectionWorker.Start(ctx)
-		worker.NewClaudeQuotaWorker(serverApp.AppContext().ManagerConfigService, serverApp.AppContext().QuotaSnapshotService).Start(ctx)
+		worker.NewClaudeQuotaWorker(serverApp.AppContext().ManagerConfigService, serverApp.AppContext().QuotaSnapshotService).Start(ctx, serverApp.AppContext().Store)
 		worker.NewCodexTierPriorityWorker(serverApp.AppContext().ManagerConfigService).Start(ctx)
 		accountHistoryRollupWorker.Start(ctx)
 		usageDerivedRollupWorker.Start(ctx)

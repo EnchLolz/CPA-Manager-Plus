@@ -115,7 +115,16 @@ export function CredentialRow({
             window === null ? (
               <div key={id} className={styles.windowEmpty} aria-hidden="true" />
             ) : (
-              <div key={window.id} className={styles.window}>
+              <div
+                key={window.id}
+                className={styles.window}
+                title={
+                  window.observedAtMs
+                    ? 'Last Fable response at ' +
+                      new Date(window.observedAtMs).toLocaleString(locale)
+                    : undefined
+                }
+              >
                 <div className={styles.windowHead}>
                   <span className={styles.windowLabel}>{window.label}</span>
                   <span
@@ -125,7 +134,17 @@ export function CredentialRow({
                   </span>
                 </div>
                 <UsageBar remainingPercent={window.remainingPercent} stale={window.stale} />
-                <ResetLine resetAtMs={window.resetAtMs} nowMs={nowMs} locale={locale} />
+                {window.notice ? (
+                  <div
+                    className={
+                      window.notice === 'No current reading' ? styles.reset : styles.limitNotice
+                    }
+                  >
+                    {window.notice}
+                  </div>
+                ) : (
+                  <ResetLine resetAtMs={window.resetAtMs} nowMs={nowMs} locale={locale} />
+                )}
               </div>
             )
           )

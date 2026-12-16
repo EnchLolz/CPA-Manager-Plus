@@ -197,6 +197,21 @@ export function useOverviewData(): OverviewData {
     }
   }, [managerBase, managementKey]);
 
+  // Re-read the manager's in-memory observations without calling the provider.
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      if (!document.hidden) void loadRouting();
+    }, 30000);
+    const visible = () => {
+      if (!document.hidden) void loadRouting();
+    };
+    document.addEventListener('visibilitychange', visible);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', visible);
+    };
+  }, [loadRouting]);
+
   const pinRouting = useCallback(
     async (provider: string, authIndex: string | null) => {
       if (!managerBase && !(__DEMO_SITE__ && isDemoMode())) return;
@@ -297,7 +312,14 @@ export function useOverviewData(): OverviewData {
         }
       );
       return {
-        ...buildOverviewCredential(row, merged, nowMs),
+        ...buildOverviewCredential(
+          row,
+          merged,
+          nowMs,
+          routing.claude?.order.find(
+            (account) => account.auth_index === row.authIndex && account.name === row.fileName
+          )?.fable
+        ),
         refreshAtMs: overviewQuotaRefreshAtMs(
           row.provider,
           row.provider === 'claude'
@@ -306,7 +328,7 @@ export function useOverviewData(): OverviewData {
         ),
       };
     });
-  }, [nowMs, rows, snapshots, stores, t, translateQuotaWindowLabel]);
+  }, [nowMs, routing, rows, snapshots, stores, t, translateQuotaWindowLabel]);
 
   const providers = useMemo(() => buildOverviewProviders(credentials), [credentials]);
 

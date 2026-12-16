@@ -519,3 +519,65 @@ describe('buildRoutingSlots / orderByRoutingRank', () => {
     expect(orderByRoutingRank(unrouted, undefined)).toBe(unrouted);
   });
 });
+
+describe('Fable request evidence on Overview', () => {
+  const cached = definition({
+    providerWindowId: 'weekly-scoped-fable',
+    label: 'Fable',
+    usedPercent: 0,
+    modelScope: { kind: 'models', models: [], complete: false },
+  });
+  const base = definition({ providerWindowId: 'seven-day', remainingPercent: 49 });
+  const account = row({ selectionKey: 'a' });
+  const evidence = {
+    observed_at_ms: NOW - 5000,
+    remaining: 0,
+    reset_ms: NOW + DAY,
+    block: 'weekly' as const,
+    blocked_until_ms: NOW + DAY,
+  };
+  it('replaces cached 100% with the rejected weekly allowance and reset', () => {
+    const result = buildOverviewCredential(account, [base, cached], NOW, evidence);
+    expect(result.windows.map((w) => w.remainingPercent)).toEqual([49, 0]);
+    expect(result.windows[1].resetAtMs).toBe(NOW + DAY);
+    expect(result.headline?.remainingPercent).toBe(49);
+  });
+  it('shows credits required even without a cached Fable window', () => {
+    const result = buildOverviewCredential(account, [base], NOW, {
+      observed_at_ms: NOW,
+      block: 'credits',
+      blocked_until_ms: NOW + DAY,
+    });
+    expect(result.windows[1]).toMatchObject({
+      label: 'Fable',
+      remainingPercent: null,
+      notice: 'Credits required',
+      resetAtMs: null,
+    });
+  });
+  it('keeps the session block separate and expires evidence without restoring cached 100%', () => {
+    const session = {
+      ...evidence,
+      block: 'session' as const,
+      blocked_until_ms: NOW + HOUR,
+      remaining: 52,
+    };
+    const { windows } = buildOverviewCredential(account, [base, cached], NOW, session);
+    expect(windows[1]).toMatchObject({
+      id: 'five-hour',
+      remainingPercent: 0,
+      resetAtMs: NOW + HOUR,
+    });
+    expect(windows[2]).toMatchObject({ remainingPercent: 52, notice: '5-hour limit reached' });
+    expect(
+      buildOverviewCredential(account, [base, cached], NOW + HOUR, session).windows[1].notice
+    ).toBeUndefined();
+    expect(
+      buildOverviewCredential(account, [base, cached], NOW + DAY, session).windows[1]
+        .remainingPercent
+    ).toBeNull();
+    expect(
+      buildOverviewCredential(account, [base, cached], NOW).windows[1].remainingPercent
+    ).toBeNull();
+  });
+});

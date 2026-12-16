@@ -9,22 +9,67 @@ import (
 
 // A host supervisor can detect stale routing without a panel password.
 // Do not serialize provider messages, account IDs, tokens or raw quota errors.
+type fableHealth struct {
+	Checked  int64 `json:"checked"`
+	Failed   bool  `json:"failed"`
+	Observed int   `json:"observed"`
+	Rejected int   `json:"rejected"`
+	Weekly   int   `json:"weekly"`
+	Credits  int   `json:"credits"`
+	Session  int   `json:"session"`
+	Mismatch int   `json:"mismatch"`
+}
+
 type routingHealth struct {
-	Enabled    bool  `json:"enabled"`
-	Polled     int64 `json:"polled"`
-	Applied    int64 `json:"applied"`
-	Paused     bool  `json:"paused"`
-	Accounts   int   `json:"accounts"`
-	Rejected   int   `json:"rejected"`
-	Unknown    int   `json:"unknown"`
-	Limited    int   `json:"limited"`
-	OutOfOrder bool  `json:"out_of_order"`
+	Fable      *fableHealth `json:"fable,omitempty"`
+	Enabled    bool         `json:"enabled"`
+	Polled     int64        `json:"polled"`
+	Applied    int64        `json:"applied"`
+	Paused     bool         `json:"paused"`
+	Accounts   int          `json:"accounts"`
+	Rejected   int          `json:"rejected"`
+	Unknown    int          `json:"unknown"`
+	Limited    int          `json:"limited"`
+	OutOfOrder bool         `json:"out_of_order"`
 }
 
 func summarizeRouting(s RoutingStatus) routingHealth {
 	h := routingHealth{Enabled: s.Enabled, Polled: s.LastPollAtMS, Applied: s.LastAppliedAtMS, Paused: s.LastError != "", Accounts: len(s.Order)}
+	if s.fableChecked > 0 {
+		h.Fable = &fableHealth{Checked: s.fableChecked, Failed: s.fableFailed}
+	}
 	var last int64
 	for i, a := range s.Order {
+		if f, q := h.Fable, a.Fable; f != nil && q != nil {
+			if q.Remaining != nil || q.Block != "" {
+				f.Observed++
+			}
+			if q.missing {
+				f.Mismatch++
+			}
+			if q.rejected {
+				f.Rejected++
+				switch q.Block {
+				case "weekly":
+					f.Weekly++
+					if q.Remaining == nil || *q.Remaining != 0 || q.ResetMS <= s.fableChecked {
+						f.Mismatch++
+					}
+				case "credits":
+					f.Credits++
+					if q.Remaining != nil {
+						f.Mismatch++
+					}
+				case "session":
+					f.Session++
+					if q.BlockedUntilMS <= s.fableChecked {
+						f.Mismatch++
+					}
+				default:
+					f.Mismatch++
+				}
+			}
+		}
 		if i > 0 && a.Priority >= s.Order[i-1].Priority {
 			h.OutOfOrder = true
 		}
