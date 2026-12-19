@@ -1,6 +1,6 @@
 # Client Configuration
 
-Normal clients need the CPA address and a normal CPA API Key. CPAMP does not serve ordinary `/v1` model traffic. For temporary access with individual allowances, Full Mode provides a separate [shared access endpoint](./shared-access.md) at `/share/v1`.
+Normal clients need the CPA address and a normal CPA API Key. CPAMP does not serve ordinary `/v1` model traffic. For revocable access with optional limits, Full Mode provides a separate [shared access endpoint](./shared-access.md) at `/share/v1`.
 
 ## General Rules
 

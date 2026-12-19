@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
+import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { sharedKeysApi, type SharedKey } from '@/services/api/sharedKeys';
 import { useAuthStore, useNotificationStore } from '@/stores';
 import { copyToClipboard } from '@/utils/clipboard';
@@ -33,6 +34,8 @@ export function SharedKeysCard({
   const [name, setName] = useState('');
   const [models, setModels] = useState('');
   const [days, setDays] = useState('7');
+  const [neverExpires, setNeverExpires] = useState(false);
+  const [unlimited, setUnlimited] = useState(false);
   const [tokens, setTokens] = useState('');
   const [dollars, setDollars] = useState('10');
   const [formError, setFormError] = useState('');
@@ -83,22 +86,25 @@ export function SharedKeysCard({
 
   const create = async () => {
     if (mutation.current) return;
-    const lifetime = Number(days);
-    const tokenCap = tokens.trim() ? Number(tokens) : 0;
-    const cost = dollars.trim() ? Number(dollars) : 0;
+    const lifetime = neverExpires ? 0 : Number(days);
+    const tokenCap = unlimited ? 0 : Number(tokens);
+    const cost = unlimited ? 0 : Number(dollars);
+    const costMicros = Math.round(cost * 1e6);
+    const allowedModels = models
+      .split(/[\n,]/)
+      .map((m) => m.trim())
+      .filter(Boolean);
     if (
       !name.trim() ||
-      !models.trim() ||
-      !Number.isFinite(lifetime) ||
-      lifetime <= 0 ||
-      lifetime > 365 ||
+      !allowedModels.length ||
+      (!neverExpires && (!Number.isFinite(lifetime) || lifetime < 0.001 || lifetime > 365)) ||
       !Number.isSafeInteger(tokenCap) ||
       tokenCap < 0 ||
       tokenCap > 1e12 ||
       !Number.isFinite(cost) ||
       cost < 0 ||
       cost > 1e6 ||
-      (tokenCap === 0 && cost === 0)
+      (!unlimited && tokenCap === 0 && costMicros === 0)
     ) {
       setFormError(t('shared_keys.validation'));
       return;
@@ -109,13 +115,12 @@ export function SharedKeysCard({
     try {
       const result = await api.create({
         name: name.trim(),
-        models: models
-          .split(/[\n,]/)
-          .map((m) => m.trim())
-          .filter(Boolean),
-        expires_at: Date.now() + Math.round(lifetime * 86400000),
+        models: allowedModels,
+        expires_at: neverExpires ? 0 : Date.now() + Math.round(lifetime * 86400000),
+        ...(neverExpires && { never_expires: true }),
+        ...(unlimited && { unlimited: true }),
         max_tokens: tokenCap,
-        max_cost_micros: Math.round(cost * 1e6),
+        max_cost_micros: costMicros,
       });
       setKeys((previous) => [result.item, ...previous]);
       setSecret(result.key);
@@ -153,7 +158,7 @@ export function SharedKeysCard({
   const status = (key: SharedKey) =>
     key.revoked
       ? 'revoked'
-      : key.expires_at <= Date.now()
+      : key.expires_at !== 0 && key.expires_at <= Date.now()
         ? 'expired'
         : key.blocked
           ? 'paused'
@@ -185,6 +190,8 @@ export function SharedKeysCard({
             setName('');
             setModels('');
             setDays('7');
+            setNeverExpires(false);
+            setUnlimited(false);
             setTokens('');
             setDollars('10');
             setFormError('');
@@ -219,6 +226,13 @@ export function SharedKeysCard({
               </div>
               <div className="hint">{key.models.join(', ')}</div>
               <div className={styles.usage}>
+                {key.max_tokens === 0 && key.max_cost_micros === 0 && (
+                  <span>
+                    {t('shared_keys.unlimited_usage', {
+                      used: key.used_tokens.toLocaleString(),
+                    })}
+                  </span>
+                )}
                 {key.max_tokens > 0 && (
                   <span>
                     {t('shared_keys.token_usage', {
@@ -236,7 +250,9 @@ export function SharedKeysCard({
                   </span>
                 )}
                 <span>
-                  {t('shared_keys.expires', { date: new Date(key.expires_at).toLocaleString() })}
+                  {key.expires_at === 0
+                    ? t('shared_keys.never_expires')
+                    : t('shared_keys.expires', { date: new Date(key.expires_at).toLocaleString() })}
                 </span>
               </div>
               {key.blocked && <p className="hint">{t('shared_keys.paused_note')}</p>}
@@ -255,6 +271,7 @@ export function SharedKeysCard({
         ))}
       </div>
       <Modal
+        className={styles.dialog}
         open={open}
         onClose={close}
         closeDisabled={busy}
@@ -325,49 +342,72 @@ export function SharedKeysCard({
             <p id={`${id}-models-help`} className="hint">
               {t('shared_keys.models_help')}
             </p>
-            <label htmlFor={`${id}-days`}>{t('shared_keys.days')}</label>
-            <input
-              className="input"
-              id={`${id}-days`}
-              type="number"
-              min="0.001"
-              max="365"
-              step="any"
-              value={days}
-              onChange={(e) => setDays(e.target.value)}
-              disabled={busy}
-            />
-            <div className={styles.caps}>
-              <div>
-                <label htmlFor={`${id}-cost`}>{t('shared_keys.cost')}</label>
-                <input
-                  className="input"
-                  id={`${id}-cost`}
-                  type="number"
-                  min="0"
-                  max="1000000"
-                  step="0.01"
-                  value={dollars}
-                  onChange={(e) => setDollars(e.target.value)}
-                  disabled={busy}
-                />
-              </div>
-              <div>
-                <label htmlFor={`${id}-tokens`}>{t('shared_keys.tokens')}</label>
-                <input
-                  className="input"
-                  id={`${id}-tokens`}
-                  type="number"
-                  min="0"
-                  max="1000000000000"
-                  step="1"
-                  value={tokens}
-                  onChange={(e) => setTokens(e.target.value)}
-                  disabled={busy}
-                />
-              </div>
+            <div className={styles.options}>
+              <ToggleSwitch
+                checked={neverExpires}
+                onChange={setNeverExpires}
+                label={t('shared_keys.never_expires')}
+                disabled={busy}
+              />
+              <ToggleSwitch
+                checked={unlimited}
+                onChange={setUnlimited}
+                label={t('shared_keys.unlimited')}
+                disabled={busy}
+              />
             </div>
-            <p className="hint">{t('shared_keys.caps_help')}</p>
+            {!neverExpires && (
+              <>
+                <label htmlFor={`${id}-days`}>{t('shared_keys.days')}</label>
+                <input
+                  className="input"
+                  id={`${id}-days`}
+                  type="number"
+                  min="0.001"
+                  max="365"
+                  step="any"
+                  value={days}
+                  onChange={(e) => setDays(e.target.value)}
+                  disabled={busy}
+                />
+              </>
+            )}
+            {!unlimited && (
+              <>
+                <div className={styles.caps}>
+                  <div>
+                    <label htmlFor={`${id}-cost`}>{t('shared_keys.cost')}</label>
+                    <input
+                      className="input"
+                      id={`${id}-cost`}
+                      type="number"
+                      min="0"
+                      max="1000000"
+                      step="0.01"
+                      value={dollars}
+                      onChange={(e) => setDollars(e.target.value)}
+                      disabled={busy}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor={`${id}-tokens`}>{t('shared_keys.tokens')}</label>
+                    <input
+                      className="input"
+                      id={`${id}-tokens`}
+                      type="number"
+                      min="0"
+                      max="1000000000000"
+                      step="1"
+                      value={tokens}
+                      onChange={(e) => setTokens(e.target.value)}
+                      disabled={busy}
+                    />
+                  </div>
+                </div>
+                <p className="hint">{t('shared_keys.caps_help')}</p>
+              </>
+            )}
+            {neverExpires && unlimited && <p className="hint">{t('shared_keys.permanent_note')}</p>}
             {formError && (
               <div className="error-box" role="alert">
                 {formError}

@@ -56,6 +56,9 @@
   margin-top: 6px;
   opacity: 0.8;
 }
+.dialog {
+  --bg-primary: var(--app-surface-strong);
+}
 .form,
 .result {
   display: flex;
@@ -67,6 +70,19 @@
   }
   p {
     margin: 0 0 8px;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+}
+.options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  margin: 4px 0 8px;
+  label:has(input:focus-visible) {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 4px;
+    border-radius: 4px;
   }
 }
 .caps {

@@ -134,7 +134,7 @@ See [Choosing A CPA Panel](https://cpamp-docs.seakee.dev/en/guide/choosing-a-pan
 
 Want to preview the interface first? Open the [Live Demo](https://cpamp-demo.seakee.dev/). The demo uses fictional data only. It is not a deployment or runtime mode and cannot connect to, manage, or monitor a real CPA instance.
 
-CPAMP manages and observes traffic through CPA / CLIProxyAPI. Normal clients connect directly to CPA. Full Mode also offers optional [shared access](apps/docs/en/gateway/shared-access.md) through `/share/v1`, with expiring keys, model restrictions, and per-key usage allowances.
+CPAMP manages and observes traffic through CPA / CLIProxyAPI. Normal clients connect directly to CPA. Full Mode also offers optional [shared access](apps/docs/en/gateway/shared-access.md) through `/share/v1`, with model restrictions, optional expiration, and optional per-key usage allowances.
 
 ## Quick Start
 

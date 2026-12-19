@@ -15,6 +15,10 @@ custom features below. Kiwi tests and deploys the result automatically.
 
 ## What the patches add
 
+- **[Shared access](../apps/docs/en/gateway/shared-access.md)** gives each client
+  a revocable key for selected models on `/share/v1`. The panel and management API
+  support optional expiration and optional usage caps independently. The gateway
+  records usage even when both limits are off.
 - **Overview page** at `/` (`apps/web/src/features/overview`): per-provider remaining
   quota, per-credential windows, reset times, and the live Claude routing order.
   Dashboard moved to `/dashboard`.

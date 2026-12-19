@@ -5434,12 +5434,12 @@
   },
   "shared_keys": {
     "title": "Shared access",
-    "description": "Create temporary keys for friends with their own model access and allowance.",
+    "description": "Create a separate key with access to specific models. Set an expiration and usage limits independently.",
     "create": "Create shared key",
-    "accounting_note": "Usage is charged after each request. The last request can exceed the remaining allowance. One request at a time is allowed per key.",
+    "accounting_note": "Usage is recorded when each request finishes. Concurrent requests can exceed a remaining allowance.",
     "empty": "No shared keys yet.",
     "request_failed": "The request failed. Try again.",
-    "validation": "Enter a name, model names, a lifetime up to 365 days, and a positive spend or token allowance.",
+    "validation": "Enter a name and model IDs. Choose 0.001 to 365 days or no expiration, and a positive allowance or no usage limit.",
     "revoke": "Revoke",
     "revoke_confirm": "Revoke access for {{name}}? Running requests may finish.",
     "status_revoked": "Revoked",
@@ -5464,6 +5464,10 @@
     "days": "Expires in (days)",
     "cost": "Total spend allowance (USD)",
     "tokens": "Total token allowance",
-    "caps_help": "Set at least one allowance. Blank or zero means no limit for that field. Tokens include input, output, and cached input. USD is an API-equivalent estimate, not a share of your subscription."
+    "caps_help": "Set at least one allowance. Zero or blank leaves that field uncapped. Tokens include input, output and cached input. USD is an API cost estimate.",
+    "never_expires": "Never expires",
+    "unlimited": "No usage limit",
+    "unlimited_usage": "{{used}} tokens used, no limit",
+    "permanent_note": "Anyone with this key can use the selected models without a usage limit until you revoke it."
   }
 }

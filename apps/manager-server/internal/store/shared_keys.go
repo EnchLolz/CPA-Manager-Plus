@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// SharedKey never contains the plaintext credential. InFlight is durable: a
-// process crash must not silently allow another request with unknown usage.
+// SharedKey never contains the plaintext credential. Zero ExpiresAt means
+// no expiration. A zero token or cost limit leaves that dimension uncapped.
 type SharedKey struct {
 	ID             string   `json:"id"`
 	Name           string   `json:"name"`
@@ -70,7 +70,10 @@ func (s *Store) FindSharedKey(ctx context.Context, hash string) (SharedKey, erro
 // AcquireSharedKey admits a request while the key is live and within its allowance.
 // Requests may run concurrently; in_flight only marks recent activity.
 func (s *Store) AcquireSharedKey(ctx context.Context, id string) (bool, error) {
-	result, err := s.db.ExecContext(ctx, `update shared_keys set in_flight = 1 where id = ? and revoked = 0 and expires_at > ? and (max_tokens = 0 or used_tokens < max_tokens) and (max_cost_micros = 0 or used_cost_micros < max_cost_micros)`, id, time.Now().UnixMilli())
+	result, err := s.db.ExecContext(ctx, `update shared_keys set in_flight = 1
+		where id = ? and revoked = 0 and (expires_at = 0 or expires_at > ?)
+		and (max_tokens = 0 or used_tokens < max_tokens)
+		and (max_cost_micros = 0 or used_cost_micros < max_cost_micros)`, id, time.Now().UnixMilli())
 	if err != nil {
 		return false, err
 	}

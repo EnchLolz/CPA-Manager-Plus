@@ -1,17 +1,46 @@
-# Temporary shared access
+# Shared access
 
-Full Mode can issue separate client keys for a friend. Each key has an expiration,
-an exact model allowlist, and a total token allowance, estimated USD allowance, or
-both. Shared keys work only at the Manager Server's `/share/v1` endpoint.
+Full Mode issues separate, revocable client keys. Every key has an exact model
+allowlist. Expiration and lifetime usage limits are independent options.
+Shared keys work only at the Manager Server's `/share/v1` endpoint.
 
 ## Create a key
 
 1. Open **Config Panel → Visual Editor → Authentication Configuration**.
 2. Under **Shared access**, select **Create shared key**.
-3. Enter a name, exact model IDs, expiration in days, and at least one allowance.
-4. Copy the connection details. The secret appears only once.
+3. Enter a name and exact model IDs. Set a lifetime or select **Never expires**.
+4. Set a token limit, an estimated USD limit, or both. Select **No usage limit** to remove both caps.
+5. Copy the connection details. The secret appears only once.
 
-Use the public Manager Server address, for example:
+The panel starts with seven days and a $10 estimated allowance. With both switches
+on, anyone holding the key can keep using the selected models until you revoke it.
+Provider quotas and request restrictions still apply.
+
+### Management API
+
+Send an authenticated `POST /v0/management/shared-keys` to the private manager.
+This example creates a revocable key without an expiration or usage caps.
+
+```json
+{
+  "name": "Laptop",
+  "models": ["example-model"],
+  "never_expires": true,
+  "unlimited": true
+}
+```
+
+- Supply a future `expires_at` in Unix milliseconds within one year, or set
+  `never_expires` to true and omit the timestamp or send zero.
+- Supply a positive `max_tokens` or `max_cost_micros` (millionths of a USD), or
+  set `unlimited` to true with both caps omitted or zero.
+- The server rejects missing choices and conflicting values. In list and creation
+  responses, zero means no limit for the corresponding field. Existing keys retain
+  their original settings. Revoke a key with `DELETE /v0/management/shared-keys/{id}`.
+
+## Client settings
+
+Give the recipient the public Manager Server address and the shared key.
 
 ```text
 Base URL: https://manager.example.com/share/v1
@@ -50,9 +79,7 @@ requests to 15 minutes.
   tiers. Configure input and output prices for every allowed model before creating
   a spend-limited key. This is API-equivalent cost, not actual subscription billing
   or a percentage of a subscription allowance. Tool-specific fees are not counted.
-- Blank or zero means no limit for that individual field. At least one positive
-  allowance and an expiration within one year are required. There is no automatic
-  budget reset.
+- Allowances do not reset. The gateway continues recording usage for uncapped keys.
 - Expiration and revocation reject new requests. A request already running may
   finish. Revocation is available beside each key.
 

@@ -1,6 +1,6 @@
 # 客户端接入
 
-普通客户端使用 CPA 地址和普通 API 密钥，CPAMP 不承接普通 `/v1` 模型请求。需要临时访问和独立限额时，可以使用 Full Mode 的[共享访问端点](./shared-access.md) `/share/v1`。
+普通客户端使用 CPA 地址和普通 API 密钥，CPAMP 不承接普通 `/v1` 模型请求。需要可撤销的独立密钥时，可以使用 Full Mode 的[共享访问端点](./shared-access.md) `/share/v1`。
 
 ## 通用规则
 

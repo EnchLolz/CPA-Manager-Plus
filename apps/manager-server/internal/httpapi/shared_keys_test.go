@@ -274,3 +274,87 @@ func TestSharedKeysHTTPAnthropicCORSAndHeaderAuthentication(t *testing.T) {
 		t.Fatalf("Anthropic header authentication: %d", resp.StatusCode)
 	}
 }
+
+func TestSharedKeysHTTPOptionalLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		never, unlimited bool
+	}{
+		{"permanent", true, true},
+		{"permanent with cap", true, false},
+		{"temporary without cap", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSharedFixture(t)
+			var expiry, cap int64
+			if !tc.never {
+				expiry = time.Now().Add(time.Hour).UnixMilli()
+			}
+			if !tc.unlimited {
+				cap = 10
+			}
+			body := fmt.Sprintf(`{"name":"Client","models":["test-model"],"never_expires":%t,"unlimited":%t,"expires_at":%d,"max_tokens":%d}`, tc.never, tc.unlimited, expiry, cap)
+			status, data := f.request(t, "POST", "/v0/management/shared-keys", testutil.AdminKey, body)
+			if status != 201 {
+				t.Fatalf("create status=%d", status)
+			}
+			var created struct {
+				Key  string          `json:"key"`
+				Item store.SharedKey `json:"item"`
+			}
+			if err := json.Unmarshal(data, &created); err != nil || created.Key == "" || created.Item.ExpiresAt != expiry || created.Item.MaxTokens != cap || created.Item.MaxCostMicros != 0 {
+				t.Fatal("unexpected key policy")
+			}
+			check := func(method, path, body string, want int) {
+				t.Helper()
+				if got, _ := f.request(t, method, path, created.Key, body); got != want {
+					t.Fatalf("%s %s returned %d, want %d", method, path, got, want)
+				}
+			}
+			check("GET", "/share/v1/models", "", 200)
+			check("POST", "/share/v1/responses", `{"model":"other"}`, 403)
+			check("POST", "/share/v1/responses", `{"model":"test-model"}`, 200)
+			if tc.unlimited {
+				check("POST", "/share/v1/responses", `{"model":"test-model"}`, 200)
+			} else {
+				check("POST", "/share/v1/responses", `{"model":"test-model"}`, 429)
+			}
+			rows, err := f.db.ListSharedKeys(context.Background())
+			if err != nil || len(rows) != 1 || rows[0].UsedTokens != f.calls.Load()*10 {
+				t.Fatalf("usage missing: %v %+v", err, rows)
+			}
+			if status, _ := f.request(t, "DELETE", "/v0/management/shared-keys/"+created.Item.ID, testutil.AdminKey, ""); status != 200 {
+				t.Fatalf("revoke status=%d", status)
+			}
+			check("GET", "/share/v1/models", "", 401)
+			check("POST", "/share/v1/responses", `{"model":"test-model"}`, 401)
+			if ok, err := f.db.AcquireSharedKey(context.Background(), created.Item.ID); err != nil || ok {
+				t.Fatalf("revoked key admission: %v %v", ok, err)
+			}
+		})
+	}
+}
+
+func TestSharedKeysHTTPRequiresExplicitPolicy(t *testing.T) {
+	f := newSharedFixture(t)
+	future := time.Now().Add(time.Hour).UnixMilli()
+	for _, fields := range []string{
+		`"max_tokens":10`,
+		`"never_expires":true`,
+		`"unlimited":true`,
+		`"never_expires":true,"unlimited":true,"max_tokens":1`,
+		`"never_expires":true,"unlimited":true,"max_cost_micros":1`,
+		`"never_expires":true,"max_tokens":-1`,
+		`"never_expires":true,"max_cost_micros":1000000000001`,
+		`"expires_at":0,"max_tokens":0,"max_cost_micros":0`,
+		`"expires_at":-1,"unlimited":true`,
+		fmt.Sprintf(`"expires_at":%d,"unlimited":true,"never_expires":true`, future),
+		fmt.Sprintf(`"expires_at":%d,"unlimited":true`, time.Now().AddDate(1, 0, 1).UnixMilli()),
+		fmt.Sprintf(`"expires_at":%d`, future),
+	} {
+		body := `{"name":"Client","models":["test-model"],` + fields + `}`
+		if status, _ := f.request(t, "POST", "/v0/management/shared-keys", testutil.AdminKey, body); status != 400 {
+			t.Fatalf("invalid policy %s returned %d", fields, status)
+		}
+	}
+}

@@ -18,7 +18,7 @@ export interface SharedKey {
 export type CreateSharedKey = Pick<
   SharedKey,
   'name' | 'models' | 'expires_at' | 'max_tokens' | 'max_cost_micros'
->;
+> & { never_expires?: boolean; unlimited?: boolean };
 
 export const sharedKeysApi = (apiBase: string, managementKey: string) => {
   const config = createScopedApiRequestConfig({ apiBase, managementKey });

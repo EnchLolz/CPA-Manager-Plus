@@ -10,9 +10,10 @@ const mocks = vi.hoisted(() => ({
   revoke: vi.fn(),
   notify: vi.fn(),
   confirm: vi.fn(),
+  translate: (key: string) => key,
 }));
 vi.mock('@/services/api/sharedKeys', () => ({ sharedKeysApi: () => mocks }));
-vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: mocks.translate }) }));
 vi.mock('@/stores', () => ({
   useAuthStore: (select: (state: unknown) => unknown) => select({ managementKey: 'admin' }),
   useNotificationStore: (select: (state: unknown) => unknown) =>
@@ -98,7 +99,7 @@ it('creates an expiring capped key and shows its secret only until the dialog cl
   expect(JSON.stringify(renderer.toJSON())).not.toContain('sk-share-once');
 });
 
-it('rejects an unlimited key and fractional token allowances before sending a request', async () => {
+it('rejects missing limits without opt-in and fractional token allowances before sending a request', async () => {
   await click('shared_keys.create');
   await fill('name', 'Friend');
   await fill('models', 'test-model');
@@ -138,4 +139,49 @@ it('copies the configured public gateway instead of the private panel address', 
   expect(renderer.root.findAllByType('input').map((node) => node.props.value)).toContain(
     'https://kiwi.example.ts.net:8443/share/v1'
   );
+});
+
+it.each([
+  [true, true],
+  [true, false],
+  [false, true],
+])('creates a key with neverExpires=%s and unlimited=%s', async (never, unlimited) => {
+  await click('shared_keys.create');
+  await fill('name', 'Laptop');
+  await fill('models', 'test-model');
+  const switches = () => renderer.root.findAllByProps({ type: 'checkbox' });
+  for (const [index, checked] of [never, unlimited].entries()) {
+    await act(async () => switches()[index].props.onChange({ target: { checked } }));
+  }
+  const policy = {
+    expires_at: never ? 0 : Date.now() + 86400000,
+    max_tokens: 0,
+    max_cost_micros: unlimited ? 0 : 10000000,
+  };
+  mocks.create.mockResolvedValueOnce({
+    key: 'sk-share-once',
+    item: {
+      ...policy,
+      id: 'client',
+      name: 'Laptop',
+      models: ['test-model'],
+      used_tokens: 21,
+      used_cost_micros: 0,
+    },
+  });
+  await click('shared_keys.create');
+  const body = mocks.create.mock.calls[0][0];
+  expect(body.never_expires ?? false).toBe(never);
+  expect(body.unlimited ?? false).toBe(unlimited);
+  expect(body.max_cost_micros).toBe(policy.max_cost_micros);
+  expect(body.max_tokens).toBe(0);
+  if (never) expect(body.expires_at).toBe(0);
+  else expect(body.expires_at).toBeGreaterThan(Date.now());
+  await click('common.close');
+  const text = JSON.stringify(renderer.toJSON());
+  expect(text).toContain('shared_keys.status_active');
+  expect(text.includes('shared_keys.never_expires')).toBe(never);
+  expect(text.includes('shared_keys.unlimited_usage')).toBe(unlimited);
+  await click('shared_keys.create');
+  expect(switches().map((s) => s.props.checked)).toEqual([false, false]);
 });

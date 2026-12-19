@@ -48,6 +48,8 @@ type CreateRequest struct {
 	ExpiresAt     int64    `json:"expires_at"`
 	MaxTokens     int64    `json:"max_tokens"`
 	MaxCostMicros int64    `json:"max_cost_micros"`
+	NeverExpires  bool     `json:"never_expires"`
+	Unlimited     bool     `json:"unlimited"`
 }
 
 func Hash(key string) string { sum := sha256.Sum256([]byte(key)); return hex.EncodeToString(sum[:]) }
@@ -57,11 +59,20 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (store.SharedKe
 	if req.Name == "" || len(req.Name) > 120 {
 		return store.SharedKey{}, "", errors.New("name must contain 1 to 120 bytes")
 	}
-	if req.ExpiresAt <= time.Now().UnixMilli() || req.ExpiresAt > time.Now().AddDate(1, 0, 0).UnixMilli() {
-		return store.SharedKey{}, "", errors.New("expiration must be in the future and within one year")
+	// A missing field in an older client must never silently grant permanent or unlimited access.
+	now := time.Now()
+	if req.NeverExpires {
+		if req.ExpiresAt != 0 {
+			return store.SharedKey{}, "", errors.New("never_expires conflicts with expires_at")
+		}
+	} else if req.ExpiresAt <= now.UnixMilli() || req.ExpiresAt > now.AddDate(1, 0, 0).UnixMilli() {
+		return store.SharedKey{}, "", errors.New("set a future expiration within one year or select never_expires")
 	}
-	if req.MaxTokens < 0 || req.MaxTokens > 1e12 || req.MaxCostMicros < 0 || req.MaxCostMicros > 1e12 || (req.MaxTokens == 0 && req.MaxCostMicros == 0) {
-		return store.SharedKey{}, "", errors.New("set a positive token or spend allowance")
+	if req.MaxTokens < 0 || req.MaxTokens > 1e12 || req.MaxCostMicros < 0 || req.MaxCostMicros > 1e12 {
+		return store.SharedKey{}, "", errors.New("allowances must be between 0 and 1000000000000")
+	}
+	if req.Unlimited != (req.MaxTokens == 0 && req.MaxCostMicros == 0) {
+		return store.SharedKey{}, "", errors.New("choose either unlimited or a positive token or spend allowance")
 	}
 	if len(req.Models) == 0 || len(req.Models) > 100 {
 		return store.SharedKey{}, "", errors.New("choose 1 to 100 allowed models")
@@ -128,7 +139,7 @@ func (s *Service) Gateway(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if key.Revoked || key.ExpiresAt <= time.Now().UnixMilli() {
+	if key.Revoked || (key.ExpiresAt != 0 && key.ExpiresAt <= time.Now().UnixMilli()) {
 		writeError(w, 401, "key_expired", "This shared key has expired or been revoked")
 		return
 	}
