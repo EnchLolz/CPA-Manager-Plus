@@ -12,6 +12,7 @@ import (
 type meter struct {
 	path                    string
 	pending                 []byte
+	eventData               []byte
 	tokens                  pricing.ModelTokens
 	tier                    string
 	seen, complete, invalid bool
@@ -25,26 +26,56 @@ func (m *meter) feed(data []byte) {
 	if m.invalid {
 		return
 	}
-	m.pending = append(m.pending, data...)
-	for {
-		index := bytes.IndexByte(m.pending, '\n')
-		if index < 0 {
-			break
+	const maxEventSize = 2 << 20
+	for len(data) > 0 {
+		line, rest, terminated := bytes.Cut(data, []byte{'\n'})
+		if len(m.pending)+len(line) > maxEventSize {
+			m.invalid = true
+			m.pending, m.eventData = nil, nil
+			return
 		}
-		line := bytes.TrimSpace(m.pending[:index])
-		if bytes.HasPrefix(line, []byte("data:")) {
-			payload := bytes.TrimSpace(line[5:])
+		if !terminated {
+			m.pending = append(m.pending, line...)
+			return
+		}
+		data = rest
+		if len(m.pending) > 0 {
+			line = append(m.pending, line...)
+			m.pending = line[:0]
+		}
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		if len(line) == 0 {
+			if len(m.eventData) == 0 {
+				continue
+			}
+			payload := bytes.TrimSpace(m.eventData)
 			if bytes.Equal(payload, []byte("[DONE]")) {
 				m.complete = true
 			} else {
 				m.consume(payload)
 			}
+			m.eventData = m.eventData[:0]
+			if m.invalid {
+				return
+			}
+			continue
 		}
-		m.pending = m.pending[index+1:]
-	}
-	if len(m.pending) > 2<<20 {
-		m.invalid = true
-		m.pending = nil
+		// SSE joins consecutive data fields with a newline before dispatch.
+		value, ok := bytes.CutPrefix(line, []byte("data:"))
+		if !ok && !bytes.Equal(line, []byte("data")) {
+			continue
+		}
+		if !ok {
+			value = nil
+		}
+		value = bytes.TrimPrefix(value, []byte{' '})
+		if len(m.eventData)+len(value)+1 > maxEventSize {
+			m.invalid = true
+			m.pending, m.eventData = nil, nil
+			return
+		}
+		m.eventData = append(m.eventData, value...)
+		m.eventData = append(m.eventData, '\n')
 	}
 }
 
