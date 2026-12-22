@@ -53,7 +53,7 @@
 </div>
 
 > [!IMPORTANT]
-> CPAMP v2 已正式发布 GA（`v2.0.0`）并成为主基线：Docker `:latest` / `:slim` / `:full` / `:2` / `:2.0` 与 GitHub `releases/latest` 均指向 v2。**1.x 稳定版（`maint/1.14`）** 自 v2.0.0 GA 起进入 90 天有限维护窗口，仍以 `:1` / `:1.14` 发布。
+> CPAMP v2 已正式发布 GA（`v2.0.0`）并成为主基线：GitHub `releases/latest` 指向 v2，`seakee/cpamp` / `ghcr.io/cpamp-hq/cpamp` 仓库发布 **`slim`** 镜像（不含内置 CPA）的 `:2.0.0` / `:latest` / `:slim` / `:2` / `:2.0`，以及 **`full`** 镜像（内置 CPA `v8.1.29`）的 `:2.0.0-full` / `:full`。**1.x 稳定版（`maint/1.14`）** 自 v2.0.0 GA 起进入 90 天有限维护窗口，仍以 `:1` / `:1.14` 发布于旧版 1.x 仓库 `seakee/cpa-manager-plus`（Docker Hub）与 `ghcr.io/seakee/cpa-manager-plus`（GHCR），而非 `seakee/cpamp`（详见[CPA 版本策略](https://cpamp-docs.seakee.dev/reference/releases.html#cpa-version-policy)）。
 
 ## CPAMP v2 是什么？
 
@@ -105,7 +105,7 @@
 
 ### Docker（v2 单镜像，推荐）
 
-将 `CPAMP_PUBLIC_ORIGIN` 改为你外部实际可访问的 `http(s)://host[:port]`（多架构镜像 `linux/amd64` 与 `linux/arm64` 同步发布于 `seakee/cpamp` 与 `ghcr.io/cpamp-hq/cpamp`）：
+将 `CPAMP_PUBLIC_ORIGIN` 改为你外部实际可访问的 `http(s)://host[:port]`（多架构镜像 `linux/amd64` 与 `linux/arm64` 同步发布于 `seakee/cpamp` 与 `ghcr.io/cpamp-hq/cpamp`；`-full` / `:full` 内置 CPA `v8.1.29`，`slim` 标签 `:2.0.0` / `:latest` / `:slim` / `:2` / `:2.0` 不含内置 CPA）：
 
 ```bash
 export CPAMP_VERSION=2.0.0
@@ -137,7 +137,7 @@ Compose 部署（`docker-compose.yml`）、宿主机 Bind 存储（`docker-compo
 - **1.x 稳定版（`maint/1.14`，仅维护）**：使用 1.x 安装脚本（`CPAMP_DRY_RUN=1` 可先只读预览，详见 [1.x 安装脚本指南](https://cpamp-docs.seakee.dev/v1/deployment/installer.html)）：
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/cpamp-hq/cpamp/main/bin/install-cpamp.sh
+curl -fsSLO https://raw.githubusercontent.com/cpamp-hq/cpamp/maint/1.14/bin/install-cpamp.sh
 bash install-cpamp.sh
 ```
 

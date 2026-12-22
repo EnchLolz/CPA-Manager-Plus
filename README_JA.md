@@ -53,7 +53,7 @@
 </div>
 
 > [!IMPORTANT]
-> CPAMP v2 は GA（`v2.0.0`）として正式リリースされ、主ベースラインとなりました。Docker `:latest` / `:slim` / `:full` / `:2` / `:2.0` および GitHub `releases/latest` はすべて v2 を指します。**1.x 安定版（`maint/1.14`）** は v2.0.0 GA から 90 日間の限定保守ウィンドウに入り、`:1` / `:1.14` として引き続き公開されます。
+> CPAMP v2 は GA（`v2.0.0`）として正式リリースされ、主ベースラインとなりました。GitHub `releases/latest` は v2 を指し、`seakee/cpamp` / `ghcr.io/cpamp-hq/cpamp` は **`slim`**（CPA 同梱なし）の `:2.0.0` / `:latest` / `:slim` / `:2` / `:2.0` と、**`full`**（CPA `v8.1.29` 同梱）の `:2.0.0-full` / `:full` を公開します。**1.x 安定版（`maint/1.14`）** は v2.0.0 GA から 90 日間の限定保守ウィンドウに入り、旧 1.x リポジトリ `seakee/cpa-manager-plus`（Docker Hub）および `ghcr.io/seakee/cpa-manager-plus`（GHCR）の `:1` / `:1.14` として継続公開されます（`seakee/cpamp` ではありません。[CPA バージョンポリシー](https://cpamp-docs.seakee.dev/en/reference/releases.html#cpa-version-policy)）。
 
 ## CPAMP v2 とは？
 
@@ -105,7 +105,7 @@
 
 ### Docker（v2 単一イメージ・推奨）
 
-`CPAMP_PUBLIC_ORIGIN` を外部から到達可能な `http(s)://host[:port]` に置き換えて実行します（`linux/amd64` / `linux/arm64` マルチアーキテクチャイメージを `seakee/cpamp` および `ghcr.io/cpamp-hq/cpamp` にて公開）：
+`CPAMP_PUBLIC_ORIGIN` を外部から到達可能な `http(s)://host[:port]` に置き換えて実行します（`linux/amd64` / `linux/arm64` マルチアーキテクチャを `seakee/cpamp` / `ghcr.io/cpamp-hq/cpamp` で公開。`-full` / `:full` は CPA `v8.1.29` 同梱、`slim` タグ `:2.0.0` / `:latest` / `:slim` / `:2` / `:2.0` は非同梱）
 
 ```bash
 export CPAMP_VERSION=2.0.0
@@ -137,7 +137,7 @@ Docker Compose（`docker-compose.yml`）、ホストディレクトリ Bind ス�
 - **1.x 安定版（`maint/1.14`・保守のみ）**：1.x インストーラーを使用します（`CPAMP_DRY_RUN=1` で変更前プレビュー可能、[1.x インストーラーガイド](https://cpamp-docs.seakee.dev/v1/en/deployment/installer.html)）：
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/cpamp-hq/cpamp/main/bin/install-cpamp.sh
+curl -fsSLO https://raw.githubusercontent.com/cpamp-hq/cpamp/maint/1.14/bin/install-cpamp.sh
 bash install-cpamp.sh
 ```
 
