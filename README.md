@@ -14,11 +14,11 @@
 </p>
 
 <p>
-  <strong><a href="https://cpamp-demo.seakee.dev/v2/">Live Demo</a></strong> ·
+  <strong><a href="https://cpamp-demo.seakee.dev/">Live Demo</a></strong> ·
   <strong><a href="#quick-start">Quick Start</a></strong> ·
-  <strong><a href="https://cpamp-docs.seakee.dev/next/en/">v2 Docs</a></strong> ·
+  <strong><a href="https://cpamp-docs.seakee.dev/en/">Docs</a></strong> ·
   <a href="https://cpamp.seakee.dev/">Homepage</a> ·
-  <a href="https://cpamp-docs.seakee.dev/en/">1.x Docs</a>
+  <a href="https://cpamp-docs.seakee.dev/v1/en/">1.x Docs</a>
 </p>
 
 <p>
@@ -31,7 +31,6 @@
 
 <p>
   <a href="https://github.com/cpamp-hq/cpamp/releases/latest"><img src="https://img.shields.io/github/v/release/cpamp-hq/cpamp?style=flat&label=Stable&logo=github&logoColor=white&labelColor=041634&color=0A5EFF" alt="Stable Release"></a>
-  <a href="https://github.com/cpamp-hq/cpamp/releases"><img src="https://img.shields.io/github/v/release/cpamp-hq/cpamp?include_prereleases&style=flat&label=v2%20Preview&logo=rocket&logoColor=white&labelColor=041634&color=1294FA" alt="v2 Preview Release"></a>
   <a href="https://github.com/cpamp-hq/cpamp/stargazers"><img src="https://img.shields.io/github/stars/cpamp-hq/cpamp?style=flat&label=Stars&logo=github&logoColor=white&labelColor=041634&color=2563EB" alt="GitHub Stars"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/cpamp-hq/cpamp?style=flat&label=License&labelColor=041634&color=0891B2" alt="MIT License"></a>
   <br>
@@ -42,19 +41,19 @@
 
 <br>
 
-<a href="https://cpamp-demo.seakee.dev/v2/">
+<a href="https://cpamp-demo.seakee.dev/">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="img/v2/hero-demo-dark.webp">
     <img src="img/v2/hero-demo-light.webp" alt="CPAMP v2 CLIProxyAPI control plane walkthrough: gateway dashboard, SQLite request tracing, token cost analytics, quota health, and plugin ecosystem" width="840">
   </picture>
 </a>
 
-<sub>Both the <a href="https://cpamp-demo.seakee.dev/v2/">v2 Live Demo</a> and <a href="https://cpamp-demo.seakee.dev/">1.x Demo</a> use fictional synthetic data only — they do not connect to or monitor a real CPA instance.</sub>
+<sub>Both the <a href="https://cpamp-demo.seakee.dev/">v2 Live Demo</a> and <a href="https://cpamp-demo.seakee.dev/v1/">1.x Demo</a> use fictional synthetic data only — they do not connect to or monitor a real CPA instance.</sub>
 
 </div>
 
 > [!IMPORTANT]
-> CPAMP v2 is currently in prerelease (`v2.0.0-rc.2`). Docker `:latest` and GitHub `releases/latest` remain on **1.x Stable (`maint/1.14`)** until v2 GA.
+> CPAMP v2 is now GA (`v2.0.0`) and the primary baseline: Docker `:latest` / `:slim` / `:full` / `:2` / `:2.0` and GitHub `releases/latest` track v2. **1.x Stable (`maint/1.14`)** enters a 90-day limited maintenance window from v2.0.0 GA and remains published as `:1` / `:1.14`.
 
 ## What Is CPAMP v2?
 
@@ -75,24 +74,24 @@
 <table>
   <tr>
     <td align="center" width="50%">
-      <strong><a href="https://cpamp-demo.seakee.dev/v2/monitoring">Request Monitoring &amp; Tracing</a></strong><br>
+      <strong><a href="https://cpamp-demo.seakee.dev/monitoring">Request Monitoring &amp; Tracing</a></strong><br>
       <sub>SQLite request history, trace latency &amp; redacted failure diagnosis</sub><br><br>
       <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/monitoring-dark.webp"><img src="img/v2/monitoring-light.webp" alt="CPAMP v2 CLIProxyAPI request monitoring and redacted failure diagnosis" width="420"></picture>
     </td>
     <td align="center" width="50%">
-      <strong><a href="https://cpamp-demo.seakee.dev/v2/usage-analytics">Token &amp; Cost Analytics</a></strong><br>
+      <strong><a href="https://cpamp-demo.seakee.dev/usage-analytics">Token &amp; Cost Analytics</a></strong><br>
       <sub>Input, output, reasoning &amp; cache spend with models.dev pricing</sub><br><br>
       <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/usage-analytics-dark.webp"><img src="img/v2/usage-analytics-light.webp" alt="CPAMP v2 AI gateway token usage and cost analytics dashboard" width="420"></picture>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <strong><a href="https://cpamp-demo.seakee.dev/v2/accounts">Accounts, Quotas &amp; Health</a></strong><br>
+      <strong><a href="https://cpamp-demo.seakee.dev/accounts">Accounts, Quotas &amp; Health</a></strong><br>
       <sub>Quota windows, reset forecasts, scheduled checks &amp; plugin drawers</sub><br><br>
       <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/credential-quota-dark.webp"><img src="img/v2/credential-quota-light.webp" alt="CPAMP v2 multi-provider account health and quota window tracker" width="420"></picture>
     </td>
     <td align="center" width="50%">
-      <strong><a href="https://cpamp-demo.seakee.dev/v2/plugins">Plugin Ecosystem &amp; Store</a></strong><br>
+      <strong><a href="https://cpamp-demo.seakee.dev/plugins">Plugin Ecosystem &amp; Store</a></strong><br>
       <sub>CPAMP Plugins Store, Plugin Host Bridge v1 &amp; CPAMC compatibility</sub><br><br>
       <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/plugins-dark.webp"><img src="img/v2/plugins-light.webp" alt="CPAMP v2 plugin ecosystem, CPAMP Plugins Store, and Plugin Host Bridge" width="420"></picture>
     </td>
@@ -109,7 +108,7 @@
 Replace `CPAMP_PUBLIC_ORIGIN` with your externally reachable `http(s)://host[:port]` (multi-arch `linux/amd64` & `linux/arm64` published on `seakee/cpamp` and `ghcr.io/cpamp-hq/cpamp`):
 
 ```bash
-export CPAMP_VERSION=2.0.0-rc.2
+export CPAMP_VERSION=2.0.0
 export CPAMP_PUBLIC_ORIGIN=http://127.0.0.1:18317
 
 docker run -d \
@@ -128,14 +127,14 @@ docker exec -u 10002:10002 cpamp cpamp initialize
 2. Inspect saved access URLs anytime (read-only): `docker exec -u 10002:10002 cpamp cpamp access show`.
 3. Never pass `--init` or `--pid=host`, never mount `docker.sock`, and never publish internal ports (`8317`, `18319`, `9081`). `/management.html` returns `404` in Full Mode.
 
-For Docker Compose (`docker-compose.yml`), host-directory bind storage (`docker-compose.bind.yml`), or AI Agent deployment playbooks, see the [v2 Docker Guide](https://cpamp-docs.seakee.dev/next/en/deployment/docker.html).
+For Docker Compose (`docker-compose.yml`), host-directory bind storage (`docker-compose.bind.yml`), or AI Agent deployment playbooks, see the [v2 Docker Guide](https://cpamp-docs.seakee.dev/en/deployment/docker.html).
 
 <details>
 <summary><strong>Other Deployment Options:</strong> 6-Platform Native · Panel Lite (<code>management.html</code>) · 1.x Stable</summary>
 
-- **Native Packages (6 Platforms)**: Prebuilt archives for `linux`, `darwin`, and `windows` (`amd64` & `arm64`) on [GitHub Releases](https://github.com/cpamp-hq/cpamp/releases). On Linux: `sudo /opt/cpamp/cpampctl install --home /opt/cpamp && sudo systemctl start cpamp.service`, then `sudo env USAGE_DATA_DIR=/opt/cpamp/data /opt/cpamp/bin/cpamp initialize`. Manage services via `cpampctl` / `cpampctl.ps1`. Online slot self-updates and managed CPA updates are **Linux-only**; macOS/Windows upgrade by backing up `data.key` + `data/` and replacing the archive ([v2 Native Guide](https://cpamp-docs.seakee.dev/next/en/deployment/native.html)).
-- **Panel Lite (`management.html`)**: Set `panel-github-repository: https://github.com/cpamp-hq/cpamp` in CPA config to serve CPAMP directly at CPA `:8317/management.html` with no extra container or database ([Panel Lite Guide](https://cpamp-docs.seakee.dev/next/en/deployment/cpa-panel.html)).
-- **1.x Stable (`maint/1.14`, maintenance-only)**: Use the 1.x installer (`CPAMP_DRY_RUN=1` previews first; see [1.x Installer Guide](https://cpamp-docs.seakee.dev/en/deployment/installer.html)):
+- **Native Packages (6 Platforms)**: Prebuilt archives for `linux`, `darwin`, and `windows` (`amd64` & `arm64`) on [GitHub Releases](https://github.com/cpamp-hq/cpamp/releases). On Linux: `sudo /opt/cpamp/cpampctl install --home /opt/cpamp && sudo systemctl start cpamp.service`, then `sudo env USAGE_DATA_DIR=/opt/cpamp/data /opt/cpamp/bin/cpamp initialize`. Manage services via `cpampctl` / `cpampctl.ps1`. Online slot self-updates and managed CPA updates are **Linux-only**; macOS/Windows upgrade by backing up `data.key` + `data/` and replacing the archive ([v2 Native Guide](https://cpamp-docs.seakee.dev/en/deployment/native.html)).
+- **Panel Lite (`management.html`)**: Set `panel-github-repository: https://github.com/cpamp-hq/cpamp` in CPA config to serve CPAMP directly at CPA `:8317/management.html` with no extra container or database ([Panel Lite Guide](https://cpamp-docs.seakee.dev/en/deployment/cpa-panel.html)).
+- **1.x Stable (`maint/1.14`, maintenance-only)**: Use the 1.x installer (`CPAMP_DRY_RUN=1` previews first; see [1.x Installer Guide](https://cpamp-docs.seakee.dev/v1/en/deployment/installer.html)):
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/cpamp-hq/cpamp/main/bin/install-cpamp.sh
@@ -166,7 +165,7 @@ flowchart LR
   end
 ```
 
-Choose **`-full`** (bundles pinned CPA `v8.1.29` on `v2.0.0-rc.1+`; `v8.1.12` on `v2.0.0-beta.3`–`beta.7`) or **`slim`** (no `-full` suffix, connects to existing CPA `>= v8.0.55`). In **External** mode, model clients continue calling the external CPA endpoint directly.
+Choose **`-full`** (bundles pinned CPA `v8.1.29` on `v2.0.0` GA and later) or **`slim`** (no `-full` suffix, connects to existing CPA `>= v8.0.55`). In **External** mode, model clients continue calling the external CPA endpoint directly.
 
 <details>
 <summary><strong>1.x → v2 Offline Migration, 60s Trial Rollback &amp; 2027-01-01 CPA <code>/v0/management</code> Cutoff</strong></summary>
@@ -190,19 +189,19 @@ Choose **`-full`** (bundles pinned CPA `v8.1.29` on `v2.0.0-rc.1+`; `v8.1.12` on
 
 | Task | Guide |
 | --- | --- |
-| Choose a panel or deployment mode | [Choosing A CPA Panel](https://cpamp-docs.seakee.dev/next/en/guide/choosing-a-panel.html) · [Panel Lite](https://cpamp-docs.seakee.dev/next/en/deployment/cpa-panel.html) |
-| Deploy v2 (Docker or 6-platform Native) | [v2 Docker Guide](https://cpamp-docs.seakee.dev/next/en/deployment/docker.html) · [v2 Native Guide](https://cpamp-docs.seakee.dev/next/en/deployment/native.html) |
-| Upgrade v2 or migrate from 1.x | [Updating CPAMP (v2)](https://cpamp-docs.seakee.dev/next/en/operations/update.html) · [Migration From CPA-Manager](https://cpamp-docs.seakee.dev/next/en/migration/from-cpa-manager.html) |
-| Build & integrate third-party plugins | [Plugin Development & Host Bridge](https://cpamp-docs.seakee.dev/next/en/reference/plugin-development.html) |
-| Configure clients, providers & accounts | [Client Access](https://cpamp-docs.seakee.dev/next/en/gateway/clients.html) · [AI Providers](https://cpamp-docs.seakee.dev/next/en/manual/ai-providers.html) · [Accounts](https://cpamp-docs.seakee.dev/next/en/manual/accounts.html) |
-| Backup `/data`, reset key, troubleshoot | [Backup](https://cpamp-docs.seakee.dev/next/en/operations/backup.html) · [Reset Admin Key](https://cpamp-docs.seakee.dev/next/en/operations/reset-admin-key.html) · [Troubleshooting](https://cpamp-docs.seakee.dev/next/en/troubleshooting/request-monitoring.html) |
+| Choose a panel or deployment mode | [Choosing A CPA Panel](https://cpamp-docs.seakee.dev/en/guide/choosing-a-panel.html) · [Panel Lite](https://cpamp-docs.seakee.dev/en/deployment/cpa-panel.html) |
+| Deploy v2 (Docker or 6-platform Native) | [v2 Docker Guide](https://cpamp-docs.seakee.dev/en/deployment/docker.html) · [v2 Native Guide](https://cpamp-docs.seakee.dev/en/deployment/native.html) |
+| Upgrade v2 or migrate from 1.x | [Updating CPAMP (v2)](https://cpamp-docs.seakee.dev/en/operations/update.html) · [Migration From CPA-Manager](https://cpamp-docs.seakee.dev/en/migration/from-cpa-manager.html) |
+| Build & integrate third-party plugins | [Plugin Development & Host Bridge](https://cpamp-docs.seakee.dev/en/reference/plugin-development.html) |
+| Configure clients, providers & accounts | [Client Access](https://cpamp-docs.seakee.dev/en/gateway/clients.html) · [AI Providers](https://cpamp-docs.seakee.dev/en/manual/ai-providers.html) · [Accounts](https://cpamp-docs.seakee.dev/en/manual/accounts.html) |
+| Backup `/data`, reset key, troubleshoot | [Backup](https://cpamp-docs.seakee.dev/en/operations/backup.html) · [Reset Admin Key](https://cpamp-docs.seakee.dev/en/operations/reset-admin-key.html) · [Troubleshooting](https://cpamp-docs.seakee.dev/en/troubleshooting/request-monitoring.html) |
 
 <details>
 <summary><strong>Frequently Asked Questions (FAQ)</strong></summary>
 
 - **Does CPAMP inspect or store my LLM prompts?** No. Model routing and upstream auth always execute inside CPA / CLIProxyAPI; CPAMP records usage metadata, token/cost accounting, and redacted error summaries without storing prompt payloads.
 - **What is the difference between Panel Lite and v2 Full Mode?** Panel Lite replaces CPA's built-in `:8317/management.html` with a single HTML file and zero extra services. v2 Full Mode runs the integrated single-stack control plane (`:18317` with randomized prefixes) for persistent SQLite request history, cost analytics, scheduled health checks, quota visibility, and the Plugin Host Bridge.
-- **Which AI providers are supported?** Everything supported by CPA — including OpenAI-compatible endpoints and all major upstream providers configured in CPA. Quota window tracking covers providers that expose observable quota signals, and scheduled health checks cover supported providers documented in the [AI Providers guide](https://cpamp-docs.seakee.dev/next/en/manual/ai-providers.html).
+- **Which AI providers are supported?** Everything supported by CPA — including OpenAI-compatible endpoints and all major upstream providers configured in CPA. Quota window tracking covers providers that expose observable quota signals, and scheduled health checks cover supported providers documented in the [AI Providers guide](https://cpamp-docs.seakee.dev/en/manual/ai-providers.html).
 - **Can I connect an existing CPA `v8` instance instead of using the bundled one?** Yes. Use the `slim` image (or select **Adopt** / **External** during `cpamp initialize`) with any CPA `>= v8.0.55`.
 
 </details>
