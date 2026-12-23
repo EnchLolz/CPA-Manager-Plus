@@ -13,6 +13,7 @@ type meter struct {
 	path                    string
 	pending                 []byte
 	eventData               []byte
+	skipLF                  bool
 	tokens                  pricing.ModelTokens
 	tier                    string
 	seen, complete, invalid bool
@@ -28,22 +29,34 @@ func (m *meter) feed(data []byte) {
 	}
 	const maxEventSize = 2 << 20
 	for len(data) > 0 {
-		line, rest, terminated := bytes.Cut(data, []byte{'\n'})
+		// CR ends a line immediately; a following LF belongs to the same delimiter.
+		if m.skipLF {
+			m.skipLF = false
+			if data[0] == '\n' {
+				data = data[1:]
+				continue
+			}
+		}
+		end := bytes.IndexAny(data, "\r\n")
+		line := data
+		if end >= 0 {
+			line = data[:end]
+		}
 		if len(m.pending)+len(line) > maxEventSize {
 			m.invalid = true
 			m.pending, m.eventData = nil, nil
 			return
 		}
-		if !terminated {
+		if end < 0 {
 			m.pending = append(m.pending, line...)
 			return
 		}
-		data = rest
+		m.skipLF = data[end] == '\r'
+		data = data[end+1:]
 		if len(m.pending) > 0 {
 			line = append(m.pending, line...)
 			m.pending = line[:0]
 		}
-		line = bytes.TrimSuffix(line, []byte{'\r'})
 		if len(line) == 0 {
 			if len(m.eventData) == 0 {
 				continue
