@@ -1,7 +1,9 @@
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -104,6 +106,48 @@ class UpdateTests(unittest.TestCase):
             docker.assert_any_call('rm', '-f', updater.NAME)
             docker.assert_any_call('rename', 'backup', updater.NAME)
             health.assert_called_once_with(updater.NAME)
+
+    def check_with_backoff(self, key, retry_in):
+        """Run update() with a recorded repair backoff; stop at the first deployment inspection."""
+        original, target = 'a' * 40, 'b' * 40
+        calls = []
+
+        def run(*args, **kwargs):
+            calls.append(args)
+            if args[:2] == ('git', 'rev-parse'):
+                return {'HEAD': original, 'v9.9.9': target}[args[2]]
+            return '' if kwargs.get('capture') else 0
+
+        release = {'tag_name': 'v9.9.9', 'draft': False, 'prerelease': False}
+        with tempfile.TemporaryDirectory() as state, patch.object(updater, 'STATE', Path(state)), \
+                patch.object(updater, 'recover'), patch.object(updater, 'run', side_effect=run), \
+                patch.object(updater.urllib.request, 'urlopen') as urlopen, \
+                patch.object(updater, 'inspect', side_effect=LookupError('reached deployment check')), \
+                patch.object(updater, 'validate_and_build') as validate:
+            urlopen.return_value.__enter__.return_value = io.BytesIO(json.dumps(release).encode())
+            updater.save('repair-backoff.json', {'key': key or original + ':' + target,
+                                                 'retry_after': time.time() + retry_in})
+            try:
+                result = updater.update()
+            except LookupError:
+                result = None
+            merged = any('merge' in args and '--no-edit' in args for args in calls)
+            return result, merged, validate, (Path(state) / 'candidate.json').exists()
+
+    def test_cooling_down_skips_merge_and_validation_for_the_same_inputs(self):
+        result, merged, validate, candidate = self.check_with_backoff(None, 3600)
+        self.assertEqual(result['state'], 'cooling_down')
+        self.assertEqual(result['upstream'], 'v9.9.9')
+        self.assertFalse(merged)
+        validate.assert_not_called()
+        self.assertFalse(candidate)
+
+    def test_backoff_for_other_inputs_or_expired_backoff_checks_again(self):
+        for key, retry_in in (('c' * 40 + ':' + 'b' * 40, 3600), (None, -1)):
+            with self.subTest(key=key, retry_in=retry_in):
+                result, merged, _, _ = self.check_with_backoff(key, retry_in)
+                self.assertIsNone(result)
+                self.assertTrue(merged)
 
     def test_committed_deploy_is_not_rolled_back_on_next_run(self):
         with tempfile.TemporaryDirectory() as state, patch.object(updater, 'STATE', Path(state)), \
