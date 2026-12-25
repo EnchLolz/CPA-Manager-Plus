@@ -27,8 +27,12 @@ custom features below. Kiwi tests and deploys the result automatically.
   account-wide and model-family weekly windows as quota snapshots.
 - **Reset-priority routing** (`claude_reset_priority.go`): when
   `CLAUDE_RESET_PRIORITY=true`, enabled Claude credentials get CPA `priority`
-  values so the one whose weekly limit resets soonest is used first. Exhausted
-  accounts drop to the bottom.
+  values using a two-class laxity and Max flush policy. Five-hour-capped
+  accounts (Team/Pro) rank ahead of uncapped Max accounts by lowest laxity
+  (time to weekly reset minus the minimum 5-hour cycles needed to spend the
+  remaining weekly quota), with critical capped accounts (`<= 24h` slack) first,
+  Max accounts promoting only inside their end-of-cycle flush window, and
+  5-hour or weekly exhausted accounts dropping to the bottom.
 - **Codex tier routing** (`codex_tier_priority.go`): when `CODEX_TIER_PRIORITY=true`,
   enabled Codex credentials are prioritized by subscription tier, default
   `CODEX_TIER_ORDER=plus,pro,promax`, so the Plus subscription is spent first.

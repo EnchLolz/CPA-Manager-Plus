@@ -32,6 +32,13 @@ type RoutingAccount struct {
 	// the HTTP status when there was one (401 means the sign-in was rejected).
 	QuotaError       string `json:"quota_error,omitempty"`
 	QuotaErrorStatus int    `json:"quota_error_status,omitempty"`
+
+	// Internal monotonic rank reported to routing_health.go so multi-tier
+	// schedulers can verify their own ordering invariant without exposing
+	// internal scheduling state in the public API.
+	orderChecked bool
+	orderTier    int
+	orderKey     int64
 }
 
 // RoutingStatus is the last observed state of one provider's priority worker,

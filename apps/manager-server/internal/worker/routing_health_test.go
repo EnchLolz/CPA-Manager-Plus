@@ -34,4 +34,22 @@ func TestRoutingHealthRedactsAccountsAndRespectsPins(t *testing.T) {
 	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatal("health must be private")
 	}
+
+	// Ordered multi-tier accounts validate (orderTier, orderKey) rather than raw reset timestamps.
+	multi := RoutingStatus{Enabled: true, Order: []RoutingAccount{
+		{Priority: 30, CycleEndMS: &late, UsedPercent: &used, orderChecked: true, orderTier: int(tierCappedNormal), orderKey: 500},
+		{Priority: 20, CycleEndMS: &early, UsedPercent: &used, orderChecked: true, orderTier: int(tierUncappedNormal), orderKey: 100},
+		{Priority: 10, CycleEndMS: &late, UsedPercent: &used, orderChecked: true, orderTier: int(tierUncappedNormal), orderKey: 200},
+	}}
+	if summarizeRouting(multi).OutOfOrder {
+		t.Fatal("valid multi-tier order flagged out_of_order")
+	}
+	multi.Order[1].orderKey, multi.Order[2].orderKey = 300, 200
+	if !summarizeRouting(multi).OutOfOrder {
+		t.Fatal("missed intra-tier key inversion")
+	}
+	multi.Order[1].orderTier, multi.Order[2].orderTier = int(tierUncappedNormal), int(tierCappedNormal)
+	if !summarizeRouting(multi).OutOfOrder {
+		t.Fatal("missed tier inversion")
+	}
 }

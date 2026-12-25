@@ -39,6 +39,9 @@ func summarizeRouting(s RoutingStatus) routingHealth {
 		h.Fable = &fableHealth{Checked: s.fableChecked, Failed: s.fableFailed}
 	}
 	var last int64
+	hasOrdered := false
+	var lastTier int
+	var lastKey int64
 	for i, a := range s.Order {
 		if f, q := h.Fable, a.Fable; f != nil && q != nil {
 			if q.Remaining != nil || q.Block != "" {
@@ -82,12 +85,21 @@ func summarizeRouting(s RoutingStatus) routingHealth {
 		case 429:
 			h.Limited++
 		}
-		if !a.Pinned && !a.QuotaUnknown && a.CycleEndMS != nil && a.UsedPercent != nil && *a.UsedPercent < 100 {
-			reset := *a.CycleEndMS / 1000
-			if reset < last {
-				h.OutOfOrder = true
+		if !a.Pinned {
+			if a.orderChecked {
+				if hasOrdered && (a.orderTier < lastTier || (a.orderTier == lastTier && a.orderKey < lastKey)) {
+					h.OutOfOrder = true
+				}
+				hasOrdered = true
+				lastTier = a.orderTier
+				lastKey = a.orderKey
+			} else if !a.QuotaUnknown && a.CycleEndMS != nil && a.UsedPercent != nil && *a.UsedPercent < 100 {
+				reset := *a.CycleEndMS / 1000
+				if reset < last {
+					h.OutOfOrder = true
+				}
+				last = reset
 			}
-			last = reset
 		}
 	}
 	return h

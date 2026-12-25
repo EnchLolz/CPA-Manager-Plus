@@ -28,7 +28,7 @@ func TestResetPriorityPinGoesFirstUnlessExhausted(t *testing.T) {
 	}
 	check := func(pinned string, want ...string) {
 		t.Helper()
-		plan, err := planResetPriorities(files, windows, now, pinned)
+		plan, err := planResetPriorities(files, windows, nil, now, pinned)
 		if err != nil || len(plan) != len(want) {
 			t.Fatalf("plan=%v err=%v", plan, err)
 		}

@@ -37,6 +37,7 @@ type ClaudeQuotaWorker struct {
 	// window. It outlives failed polls so one unreadable account cannot stop
 	// routing; the planner decides how old an observation may be.
 	weekly    map[string]quotasvc.WindowInput
+	session   map[string]quotasvc.WindowInput
 	retries   map[string]claudeQuotaRetry
 	retryPath string
 	now       func() time.Time
@@ -48,7 +49,15 @@ type ClaudeQuotaWorker struct {
 }
 
 func NewClaudeQuotaWorker(config claudeQuotaConfig, writer claudeQuotaWriter) *ClaudeQuotaWorker {
-	w := &ClaudeQuotaWorker{config: config, writer: writer, client: &http.Client{Timeout: 30 * time.Second}, resetPriority: os.Getenv("CLAUDE_RESET_PRIORITY") == "true", weekly: map[string]quotasvc.WindowInput{}, now: time.Now}
+	w := &ClaudeQuotaWorker{
+		config:        config,
+		writer:        writer,
+		client:        &http.Client{Timeout: 30 * time.Second},
+		resetPriority: os.Getenv("CLAUDE_RESET_PRIORITY") == "true",
+		weekly:        map[string]quotasvc.WindowInput{},
+		session:       map[string]quotasvc.WindowInput{},
+		now:           time.Now,
+	}
 	w.loadRetries(os.Getenv("USAGE_DATA_DIR"))
 	w.pinPath = routingPinPath(os.Getenv("USAGE_DATA_DIR"), "claude")
 	w.pin = loadRoutingPin(w.pinPath)
@@ -121,7 +130,7 @@ func (w *ClaudeQuotaWorker) poll(ctx context.Context) error {
 	}
 	updateRoutingStatus("claude", func(status *RoutingStatus) {
 		status.Enabled = w.resetPriority
-		status.Strategy = "earliest weekly reset first"
+		status.Strategy = "5h laxity first, Max overflow & flush"
 		status.LastPollAtMS = time.Now().UnixMilli()
 	})
 	if w.resetPriority {
@@ -214,11 +223,21 @@ func (w *ClaudeQuotaWorker) pollAccount(ctx context.Context, setup store.Setup, 
 	case complete:
 		delete(w.weekly, file.AuthIndex)
 	}
+	session, ok := findWindow(windows, "five-hour")
+	switch {
+	case ok:
+		w.session[file.AuthIndex] = session
+	case complete:
+		delete(w.session, file.AuthIndex)
+	}
 	return nil
 }
 
 // pruneWeekly forgets credentials that CPA no longer lists and weekly cycles
-// that have ended, whose usage the provider has already reset.
+// that have ended, whose usage the provider has already reset. Five-hour
+// entries remain for listed credentials even after a 5-hour cycle ends so an
+// account stays classified as 5-hour-capped until a complete observation
+// explicitly omits the window.
 func (w *ClaudeQuotaWorker) pruneWeekly(files []cpaauthfiles.File) {
 	listed := map[string]bool{}
 	for _, file := range files {
@@ -228,6 +247,11 @@ func (w *ClaudeQuotaWorker) pruneWeekly(files []cpaauthfiles.File) {
 	for index, window := range w.weekly {
 		if !listed[index] || (window.CycleEndMS != nil && *window.CycleEndMS <= now) {
 			delete(w.weekly, index)
+		}
+	}
+	for index := range w.session {
+		if !listed[index] {
+			delete(w.session, index)
 		}
 	}
 }
