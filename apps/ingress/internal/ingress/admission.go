@@ -97,8 +97,15 @@ func (a *GatewayAdmitter) Admitted(ctx context.Context) bool {
 	if state.InstallationID == "" || state.Generation == "" || !state.Committed {
 		return false
 	}
+	if ctx.Err() != nil {
+		return false
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// A caller that left while waiting must not start another detached read.
+	if ctx.Err() != nil {
+		return false
+	}
 	now := a.now()
 	if a.confirmed != nil && now.Before(a.expires) && a.confirmed.InstallationID == state.InstallationID && a.confirmed.Generation == state.Generation {
 		return true
