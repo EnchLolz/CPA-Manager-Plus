@@ -2748,9 +2748,11 @@
     "detail_forecast_basis_segment": "Based on usage since the latest baseline",
     "detail_quota_refill_count": "Refills this period: {{refills}}. Usage includes earlier consumption.",
     "detail_quota_refill_time": "Last refill detected: {{time}}",
+    "detail_quota_previous_refill_count": "Refills in previous period: {{refills}}",
     "detail_forecast_observed": "Quota reading used: {{time}}",
     "detail_forecast_remaining": "Estimated remaining: {{cost}} / {{tokens}} tokens / {{requests}} requests",
     "detail_forecast_incomplete": "Partial history: only confirmed usage is shown",
+    "detail_quota_previous_incomplete": "Previous period history is incomplete; only confirmed usage is shown",
     "detail_forecast_state_recalibrating": "Calibrating: waiting for consistent quota and usage readings",
     "detail_forecast_state_insufficient_evidence": "Observation evidence is insufficient or misaligned; no forecast is shown"
   },

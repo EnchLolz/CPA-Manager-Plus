@@ -29727,6 +29727,13 @@ describe('AccountsPage replacement flows', () => {
                     accounting_cycle: {
                       start_ms: weeklyStartMs, end_ms: weeklyResetAtMs, complete: true,
                       refill_count: 1, last_refill_at_ms: resetDetectedAtMs,
+                      previous_period: {
+                        start_ms: weeklyStartMs - 8 * 24 * 3600 * 1000,
+                        end_ms: weeklyStartMs - 24 * 3600 * 1000,
+                        end_reason: 'scheduled' as const,
+                        boundary_accuracy: 'exact' as const,
+                        refill_count: 0,
+                      },
                     },
                     forecast_segment: {
                       start_ms: resetDetectedAtMs, baseline_observed_at_ms: resetDetectedAtMs,
@@ -29896,6 +29903,20 @@ describe('AccountsPage replacement flows', () => {
             item.period === 'current'
         );
         expect(geminiWeeklyCurrent?.from_ms).toBe(hasEvidence ? weeklyStartMs : resetDetectedAtMs);
+        if (hasEvidence) {
+          const history = usageRequest.windows.filter(
+            (item) =>
+              item.provider_window_id === 'gemini-models:gemini-models-weekly' &&
+              item.period === 'previous'
+          );
+          expect(history).toEqual([
+            expect.objectContaining({
+              from_ms: weeklyStartMs - 8 * 24 * 3600 * 1000,
+              to_ms: weeklyStartMs - 24 * 3600 * 1000,
+              model_scope: expect.objectContaining({ kind: 'family', key: 'gemini' }),
+            }),
+          ]);
+        }
 
         const card = findAccountCardByKey(renderer, selectionKey);
         const geminiWeeklyCard = card.findByProps({
