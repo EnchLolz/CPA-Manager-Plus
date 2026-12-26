@@ -14,6 +14,7 @@ type meter struct {
 	pending                 []byte
 	eventData               []byte
 	skipLF                  bool
+	stopped                 bool
 	tokens                  pricing.ModelTokens
 	tier                    string
 	seen, complete, invalid bool
@@ -24,7 +25,7 @@ func newMeter(path string) *meter { return &meter{path: path} }
 func (m *meter) total() int64     { return m.tokens.InputTokens + m.tokens.OutputTokens }
 
 func (m *meter) feed(data []byte) {
-	if m.invalid {
+	if m.stopped {
 		return
 	}
 	const maxEventSize = 2 << 20
@@ -43,7 +44,7 @@ func (m *meter) feed(data []byte) {
 			line = data[:end]
 		}
 		if len(m.pending)+len(line) > maxEventSize {
-			m.invalid = true
+			m.invalid, m.stopped = true, true
 			m.pending, m.eventData = nil, nil
 			return
 		}
@@ -67,10 +68,8 @@ func (m *meter) feed(data []byte) {
 			} else {
 				m.consume(payload)
 			}
+			// A malformed event leaves accounting unconfirmed, but later usage still counts.
 			m.eventData = m.eventData[:0]
-			if m.invalid {
-				return
-			}
 			continue
 		}
 		// SSE joins consecutive data fields with a newline before dispatch.
@@ -83,7 +82,7 @@ func (m *meter) feed(data []byte) {
 		}
 		value = bytes.TrimPrefix(value, []byte{' '})
 		if len(m.eventData)+len(value)+1 > maxEventSize {
-			m.invalid = true
+			m.invalid, m.stopped = true, true
 			m.pending, m.eventData = nil, nil
 			return
 		}
