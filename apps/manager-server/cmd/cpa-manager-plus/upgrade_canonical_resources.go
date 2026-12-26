@@ -5145,6 +5145,16 @@ func (u *upgradeCanonicalServer) reconcileCollectorWithProbe(ctx context.Context
 		if err := u.alignStoredExternalConnection(ctx, install.BaseURL, install.ManagementKey); err != nil {
 			return err
 		}
+		// Match the worker's startup transport and cadence for the verified
+		// environment-managed connection. A status read must not restart it
+		// with stale defaults from before the upgrade.
+		base := u.appCtx.Config
+		if base.CPAUpstreamURL != "" && base.ManagementKey != "" &&
+			cpa.NormalizeBaseURL(base.CPAUpstreamURL) == cpa.NormalizeBaseURL(install.BaseURL) &&
+			security.EqualHMAC(base.ManagementKey, install.ManagementKey) {
+			mgrCfg.Collector.CollectorMode = base.CollectorMode
+			mgrCfg.Collector.PollIntervalMS = int(base.PollInterval / time.Millisecond)
+		}
 		targetCfg := mgrCfg
 		targetCfg.CPAConnection.CPABaseURL = install.BaseURL
 		targetCfg.CPAConnection.ManagementKey = install.ManagementKey
