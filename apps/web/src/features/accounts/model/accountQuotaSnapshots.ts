@@ -1,6 +1,7 @@
 import type { CodexQuotaState, GenericQuotaState, QuotaModelScope } from '@/types';
 import type {
   AccountQuotaSnapshotAccountingCycle,
+  AccountQuotaSnapshotAccountingPreviousPeriod,
   AccountQuotaSnapshotCycle,
   AccountQuotaSnapshotForecastSegment,
   AccountQuotaSnapshotObservationInput,
@@ -14,6 +15,8 @@ import { buildAccountHistoryTargetEntries } from './accountHistoryRows';
 import type { AccountRow } from './accountRows';
 import {
   isForecastTransitionKind,
+  isValidAccountingPreviousPeriod,
+  type AccountQuotaAccountingPreviousPeriodDefinition,
   type AccountQuotaAccountingCycleDefinition,
   type AccountQuotaBoundaryAccuracy,
   type AccountQuotaCycleDefinition,
@@ -1260,6 +1263,42 @@ const snapshotCycleDefinition = (
 const isPositiveFiniteSnapshotMs = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
+const snapshotAccountingPreviousPeriodDefinition = (
+  period: AccountQuotaSnapshotAccountingPreviousPeriod | undefined,
+  accountingStartMs: number
+): AccountQuotaAccountingPreviousPeriodDefinition | null => {
+  if (!period || typeof period !== 'object') return null;
+  const normalized: AccountQuotaAccountingPreviousPeriodDefinition = {
+    startMs: period.start_ms,
+    endMs: period.end_ms,
+    ...(period.scheduled_start_ms !== undefined
+      ? { scheduledStartMs: period.scheduled_start_ms }
+      : {}),
+    ...(period.scheduled_end_ms !== undefined
+      ? { scheduledEndMs: period.scheduled_end_ms }
+      : {}),
+    endReason: period.end_reason,
+    boundaryAccuracy: period.boundary_accuracy,
+    refillCount: period.refill_count,
+  };
+  if (!isValidAccountingPreviousPeriod(normalized, accountingStartMs)) {
+    return null;
+  }
+  return {
+    startMs: normalized.startMs,
+    endMs: normalized.endMs,
+    ...(normalized.scheduledStartMs !== undefined && normalized.scheduledStartMs !== null
+      ? { scheduledStartMs: normalized.scheduledStartMs }
+      : {}),
+    ...(normalized.scheduledEndMs !== undefined && normalized.scheduledEndMs !== null
+      ? { scheduledEndMs: normalized.scheduledEndMs }
+      : {}),
+    endReason: normalized.endReason,
+    boundaryAccuracy: normalized.boundaryAccuracy,
+    refillCount: normalized.refillCount,
+  };
+};
+
 const snapshotAccountingCycleDefinition = (
   cycle: AccountQuotaSnapshotAccountingCycle | undefined
 ): AccountQuotaAccountingCycleDefinition | null => {
@@ -1298,6 +1337,14 @@ const snapshotAccountingCycleDefinition = (
       : null,
     previousStartMs: hasValidPreviousPair ? previousStartMs : null,
     previousEndMs: hasValidPreviousPair ? previousEndMs : null,
+    ...(cycle.previous_period !== undefined
+      ? {
+          previousPeriod: snapshotAccountingPreviousPeriodDefinition(
+            cycle.previous_period,
+            cycle.start_ms
+          ),
+        }
+      : {}),
   };
 };
 

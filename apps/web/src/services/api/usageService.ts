@@ -1354,6 +1354,21 @@ export type AccountQuotaSnapshotForecastTransitionKind =
   | 'counter_correction'
   | 'provisional';
 
+export type AccountQuotaSnapshotPreviousPeriodEndReason =
+  | 'scheduled'
+  | 'early_reset'
+  | 'provider_reset';
+
+export interface AccountQuotaSnapshotAccountingPreviousPeriod {
+  start_ms: number;
+  end_ms: number;
+  scheduled_start_ms?: number;
+  scheduled_end_ms?: number;
+  end_reason: AccountQuotaSnapshotPreviousPeriodEndReason;
+  boundary_accuracy: Extract<AccountQuotaSnapshotBoundaryAccuracy, 'exact' | 'derived'>;
+  refill_count: number;
+}
+
 export interface AccountQuotaSnapshotAccountingCycle {
   start_ms: number;
   end_ms: number;
@@ -1362,6 +1377,7 @@ export interface AccountQuotaSnapshotAccountingCycle {
   last_refill_at_ms?: number;
   previous_start_ms?: number;
   previous_end_ms?: number;
+  previous_period?: AccountQuotaSnapshotAccountingPreviousPeriod;
 }
 
 export interface AccountQuotaSnapshotForecastSegment {

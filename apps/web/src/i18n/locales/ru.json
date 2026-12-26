@@ -2754,9 +2754,11 @@
     "detail_forecast_basis_segment": "По расходу квоты после последней калибровки",
     "detail_quota_refill_count": "Пополнений за период: {{refills}}. Учтён расход до пополнения.",
     "detail_quota_refill_time": "Последнее пополнение обнаружено: {{time}}",
+    "detail_quota_previous_refill_count": "Пополнений за предыдущий период: {{refills}}",
     "detail_forecast_observed": "Замер квоты для прогноза: {{time}}",
     "detail_forecast_remaining": "Оценка остатка: {{cost}} / токенов: {{tokens}} / запросов: {{requests}}",
     "detail_forecast_incomplete": "История неполная: показан только подтверждённый расход",
+    "detail_quota_previous_incomplete": "История предыдущего периода неполная: показан только подтверждённый расход",
     "detail_forecast_state_recalibrating": "Калибровка: ожидаются согласованные данные о квоте и расходе",
     "detail_forecast_state_insufficient_evidence": "Недостаточно данных наблюдения или они не согласованы; прогноз не показывается"
   },
