@@ -74,9 +74,9 @@ func TestOfficialReleaseSourceNormalizesTagAndBoundsResponse(t *testing.T) {
 		[]byte(`{"tag_name":"v8.3.4","draft":false,"prerelease":false,"assets":[{"browser_download_url":"https://untrusted.invalid/ignored"}]}`),
 		&requests,
 	)
-	version, err := source.LatestStable(t.Context())
-	if err != nil || version != "8.3.4" {
-		t.Fatalf("LatestStable() = %q, %v", version, err)
+	release, err := source.LatestStable(t.Context())
+	if err != nil || release.Version != "8.3.4" || release.ReleaseURL != "https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.3.4" {
+		t.Fatalf("LatestStable() = %#v, %v", release, err)
 	}
 
 	oversized := []byte(strings.Repeat("x", officialReleaseMaxBodyBytes+1))
@@ -120,8 +120,8 @@ func TestOfficialReleaseSourceEnforcesMinimumCPAVersionBoundary(t *testing.T) {
 			[]byte(`{"tag_name":"`+validTag.tag+`","draft":false,"prerelease":false}`),
 			&requests,
 		).LatestStable(t.Context())
-		if err != nil || got != validTag.want {
-			t.Fatalf("LatestStable(%q) = (%q, %v), want (%q, nil)", validTag.tag, got, err, validTag.want)
+		if err != nil || got.Version != validTag.want {
+			t.Fatalf("LatestStable(%q) = (%#v, %v), want (%q, nil)", validTag.tag, got, err, validTag.want)
 		}
 	}
 	if _, err := parseSupportedUpdateVersion("8.0.54"); !errors.Is(err, errUnsupportedCPAMajor) {
@@ -134,5 +134,50 @@ func TestOfficialReleaseSourceEnforcesMinimumCPAVersionBoundary(t *testing.T) {
 		if _, err := parseSupportedUpdateVersion(supported); err != nil {
 			t.Fatalf("parseSupportedUpdateVersion(%q) unexpected error = %v", supported, err)
 		}
+	}
+}
+
+func TestOfficialReleaseSourceExtractsAndSanitizesReleaseMetadata(t *testing.T) {
+	var requests atomic.Int32
+	payload := `{"tag_name":"v8.3.9","draft":false,"prerelease":false,"body":` +
+		`"\r\n## What's Changed\r\n*\tfix: handle reconnect\u0000\u001b\u007f\u0085\u009b cleanly\r\n* feat: improve retry\r\n",` +
+		`"html_url":"https://evil.example/phish","published_at":"2026-12-26T08:15:00Z"}`
+	got, err := sourceWithResponse(t, http.StatusOK, []byte(payload), &requests).LatestStable(t.Context())
+	if err != nil {
+		t.Fatalf("LatestStable() error = %v", err)
+	}
+	if got.Version != "8.3.9" {
+		t.Fatalf("Version = %q, want 8.3.9", got.Version)
+	}
+	wantNotes := "## What's Changed\n*\tfix: handle reconnect cleanly\n* feat: improve retry"
+	if got.ReleaseNotes != wantNotes {
+		t.Fatalf("ReleaseNotes = %q, want %q", got.ReleaseNotes, wantNotes)
+	}
+	if err := validateReleaseNotes(got.ReleaseNotes); err != nil {
+		t.Fatalf("validateReleaseNotes(sanitized) = %v", err)
+	}
+	if got.ReleaseURL != "https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.3.9" {
+		t.Fatalf("ReleaseURL = %q", got.ReleaseURL)
+	}
+	if got.PublishedAt == nil || got.PublishedAt.Format("2006-01-02T15:04:05Z") != "2026-12-26T08:15:00Z" {
+		t.Fatalf("PublishedAt = %v", got.PublishedAt)
+	}
+
+	if gotInvalidUTF8 := sanitizeReleaseNotes("hello\xffworld\u009b!"); gotInvalidUTF8 != "helloworld!" {
+		t.Fatalf("sanitizeReleaseNotes(invalid utf8 + C1) = %q, want %q", gotInvalidUTF8, "helloworld!")
+	}
+	for _, bad := range []string{"foo\x00bar", "foo\x1bbar", "foo\x7fbar", "foo\u0085bar", "foo\u009bbar", "foo\rbar"} {
+		if err := validateReleaseNotes(bad); err == nil {
+			t.Fatalf("validateReleaseNotes(%q) accepted control character", bad)
+		}
+	}
+
+	longNotes := strings.Repeat("更新", maxPersistedReleaseNotesBytes)
+	sanitized := sanitizeReleaseNotes(longNotes)
+	if len([]byte(sanitized)) > maxPersistedReleaseNotesBytes || !strings.HasSuffix(sanitized, "…") {
+		t.Fatalf("sanitized len = %d, suffix ok = %v", len([]byte(sanitized)), strings.HasSuffix(sanitized, "…"))
+	}
+	if err := validateReleaseNotes(sanitized); err != nil {
+		t.Fatalf("validateReleaseNotes(truncated) = %v", err)
 	}
 }

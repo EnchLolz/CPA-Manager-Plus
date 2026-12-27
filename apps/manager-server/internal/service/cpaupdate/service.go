@@ -19,6 +19,7 @@ import (
 
 const (
 	discoverySchemaVersion       = 1
+	releaseMetadataSchemaVersion = 1
 	discoveryCooldown            = 5 * time.Second
 	discoveryFreshness           = 7 * time.Hour
 	discoverySaveTimeout         = 5 * time.Second
@@ -32,6 +33,14 @@ type Store interface {
 	SaveCPAUpdateCheck(context.Context, []byte) error
 }
 
+// ReleaseMetadataStore persists optional release display metadata separately
+// from cpa_update_check_v1 so same-schema binary rollbacks remain compatible
+// with older strict v1 readers.
+type ReleaseMetadataStore interface {
+	LoadCPAUpdateReleaseMetadata(context.Context) ([]byte, error)
+	SaveCPAUpdateReleaseMetadata(context.Context, []byte) error
+}
+
 type DiscoveryState struct {
 	SchemaVersion int       `json:"schema_version"`
 	LastAttemptAt time.Time `json:"last_attempt_at"`
@@ -40,6 +49,22 @@ type DiscoveryState struct {
 	TargetVersion string    `json:"target_version,omitempty"`
 }
 
+type persistedReleaseMetadata struct {
+	SchemaVersion int        `json:"schema_version"`
+	TargetVersion string     `json:"target_version"`
+	LastSuccessAt time.Time  `json:"last_success_at"`
+	ReleaseNotes  string     `json:"release_notes,omitempty"`
+	ReleaseURL    string     `json:"release_url,omitempty"`
+	PublishedAt   *time.Time `json:"published_at,omitempty"`
+}
+
+type releaseMetadataSyncMode uint8
+
+const (
+	releaseMetadataKeep releaseMetadataSyncMode = iota
+	releaseMetadataSave
+	releaseMetadataClear
+)
 type StatusState string
 
 const (
@@ -58,6 +83,9 @@ type Status struct {
 	CurrentVersion    string            `json:"current_version,omitempty"`
 	ActiveArtifactID  string            `json:"active_artifact_id,omitempty"`
 	TargetVersion     string            `json:"target_version,omitempty"`
+	ReleaseNotes      string            `json:"release_notes,omitempty"`
+	ReleaseURL        string            `json:"release_url,omitempty"`
+	PublishedAt       *time.Time        `json:"published_at,omitempty"`
 	LastSuccessAt     time.Time         `json:"last_success_at"`
 	LastError         string            `json:"last_error,omitempty"`
 	Stale             bool              `json:"stale"`
@@ -93,6 +121,8 @@ type Service struct {
 	loaded                 bool
 	persistenceFailed      bool
 	state                  DiscoveryState
+	releaseMeta            *persistedReleaseMetadata
+	releaseMetaPending     releaseMetadataSyncMode
 	appliedActivations     map[string]appliedActivationReceipt
 	appliedActivationOrder []string
 }
@@ -220,8 +250,74 @@ func (s *Service) load(ctx context.Context) error {
 	if _, err := parseSupportedUpdateVersion(state.TargetVersion); errors.Is(err, errUnsupportedCPAMajor) {
 		blockUnsupportedTarget(&state)
 	}
+	var releaseMeta *persistedReleaseMetadata
+	if state.TargetVersion != "" && !state.LastSuccessAt.IsZero() {
+		if metaStore, ok := s.store.(ReleaseMetadataStore); ok {
+			metaData, metaErr := metaStore.LoadCPAUpdateReleaseMetadata(ctx)
+			if metaErr != nil {
+				log.Printf("cpaupdate: load release metadata: %v", metaErr)
+			} else if len(metaData) > 0 {
+				decoded, decodeErr := decodePersistedReleaseMetadata(metaData, state.TargetVersion, state.LastSuccessAt)
+				if decodeErr != nil {
+					log.Printf("cpaupdate: ignore invalid persisted release metadata: %v", decodeErr)
+				} else {
+					releaseMeta = decoded
+				}
+			}
+		}
+	}
 	s.state = state
+	s.releaseMeta = releaseMeta
+	s.releaseMetaPending = releaseMetadataKeep
 	s.loaded = true
+	return nil
+}
+
+func decodePersistedReleaseMetadata(data []byte, targetVersion string, lastSuccessAt time.Time) (*persistedReleaseMetadata, error) {
+	var meta persistedReleaseMetadata
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&meta); err != nil {
+		return nil, errors.New("invalid persisted CPA release metadata")
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, errors.New("invalid trailing persisted CPA release metadata")
+	}
+	if err := validatePersistedReleaseMetadata(meta, targetVersion, lastSuccessAt); err != nil {
+		return nil, err
+	}
+	if meta.PublishedAt != nil {
+		utc := meta.PublishedAt.UTC()
+		meta.PublishedAt = &utc
+	}
+	return &meta, nil
+}
+
+func validatePersistedReleaseMetadata(meta persistedReleaseMetadata, targetVersion string, lastSuccessAt time.Time) error {
+	if meta.SchemaVersion != releaseMetadataSchemaVersion {
+		return fmt.Errorf("schema version %d", meta.SchemaVersion)
+	}
+	if targetVersion == "" || lastSuccessAt.IsZero() {
+		return errors.New("release metadata requires active discovery target")
+	}
+	if meta.TargetVersion != targetVersion {
+		return errors.New("release metadata target_version mismatch")
+	}
+	if _, err := parseStableVersion(meta.TargetVersion); err != nil {
+		return errors.New("release metadata target_version is not canonical stable semver")
+	}
+	if meta.LastSuccessAt.IsZero() || !meta.LastSuccessAt.Equal(lastSuccessAt) {
+		return errors.New("release metadata last_success_at mismatch")
+	}
+	if err := validateReleaseNotes(meta.ReleaseNotes); err != nil {
+		return err
+	}
+	if meta.ReleaseURL != "" && !isSafeOfficialCPAReleaseURL(meta.ReleaseURL, meta.TargetVersion) {
+		return errors.New("release_url is not a canonical official CPA release URL")
+	}
+	if meta.PublishedAt != nil && meta.PublishedAt.IsZero() {
+		return errors.New("published_at must not be zero")
+	}
 	return nil
 }
 
@@ -275,20 +371,46 @@ func (s *Service) checkDiscovery(ctx context.Context) error {
 		s.state.LastError = "official CPA release source is unavailable"
 		return s.save(ctx)
 	}
-	target, err := s.source.LatestStable(ctx)
+	release, err := s.source.LatestStable(ctx)
 	if err == nil {
-		if _, parseErr := parseSupportedUpdateVersion(target); parseErr != nil {
+		if _, parseErr := parseSupportedUpdateVersion(release.Version); parseErr != nil {
 			err = parseErr
 		}
 	}
 	if errors.Is(err, errUnsupportedCPAMajor) {
 		blockUnsupportedTarget(&s.state)
+		s.releaseMeta = nil
+		s.releaseMetaPending = releaseMetadataClear
 	} else if err != nil {
 		s.state.LastError = boundedError(err)
+		if s.releaseMeta != nil &&
+			(s.state.TargetVersion == "" || s.state.LastSuccessAt.IsZero() ||
+				s.releaseMeta.TargetVersion != s.state.TargetVersion ||
+				!s.releaseMeta.LastSuccessAt.Equal(s.state.LastSuccessAt)) {
+			s.releaseMeta = nil
+		}
 	} else {
-		s.state.TargetVersion = target
+		releaseURL := release.ReleaseURL
+		if releaseURL != "" && !isSafeOfficialCPAReleaseURL(releaseURL, release.Version) {
+			releaseURL = canonicalOfficialCPAReleaseURL(release.Version)
+		}
+		var publishedAt *time.Time
+		if release.PublishedAt != nil && !release.PublishedAt.IsZero() {
+			utc := release.PublishedAt.UTC()
+			publishedAt = &utc
+		}
+		s.state.TargetVersion = release.Version
 		s.state.LastSuccessAt = now
 		s.state.LastError = ""
+		s.releaseMeta = &persistedReleaseMetadata{
+			SchemaVersion: releaseMetadataSchemaVersion,
+			TargetVersion: release.Version,
+			LastSuccessAt: now,
+			ReleaseNotes:  sanitizeReleaseNotes(release.ReleaseNotes),
+			ReleaseURL:    releaseURL,
+			PublishedAt:   publishedAt,
+		}
+		s.releaseMetaPending = releaseMetadataSave
 	}
 	return s.save(ctx)
 }
@@ -318,7 +440,52 @@ func (s *Service) save(ctx context.Context) error {
 		return fmt.Errorf("save CPA update discovery state: %w", err)
 	}
 	s.persistenceFailed = false
+	s.saveReleaseMetadata(saveCtx)
 	return nil
+}
+
+func (s *Service) saveReleaseMetadata(ctx context.Context) {
+	metaStore, ok := s.store.(ReleaseMetadataStore)
+	if !ok {
+		s.releaseMetaPending = releaseMetadataKeep
+		return
+	}
+	switch s.releaseMetaPending {
+	case releaseMetadataKeep:
+		return
+	case releaseMetadataClear:
+		if err := metaStore.SaveCPAUpdateReleaseMetadata(ctx, nil); err != nil {
+			log.Printf("cpaupdate: clear release metadata: %v", err)
+			return
+		}
+		s.releaseMetaPending = releaseMetadataKeep
+		return
+	case releaseMetadataSave:
+		if s.releaseMeta == nil || s.state.TargetVersion == "" || s.state.LastSuccessAt.IsZero() {
+			s.releaseMetaPending = releaseMetadataKeep
+			return
+		}
+		if err := validatePersistedReleaseMetadata(*s.releaseMeta, s.state.TargetVersion, s.state.LastSuccessAt); err != nil {
+			log.Printf("cpaupdate: skip invalid release metadata persistence: %v", err)
+			s.releaseMeta = nil
+			s.releaseMetaPending = releaseMetadataKeep
+			return
+		}
+		metaData, err := json.Marshal(s.releaseMeta)
+		if err != nil {
+			log.Printf("cpaupdate: encode release metadata: %v", err)
+			s.releaseMeta = nil
+			s.releaseMetaPending = releaseMetadataKeep
+			return
+		}
+		if err := metaStore.SaveCPAUpdateReleaseMetadata(ctx, metaData); err != nil {
+			log.Printf("cpaupdate: save release metadata: %v", err)
+			s.releaseMeta = nil
+			s.releaseMetaPending = releaseMetadataKeep
+			return
+		}
+		s.releaseMetaPending = releaseMetadataKeep
+	}
 }
 
 func boundedError(err error) string {
@@ -352,8 +519,15 @@ func (s *Service) project(ctx context.Context) (Status, error) {
 	// the entire undurable recommendation while leaving status and retry usable.
 	// Mutation authorization continues to reject persistenceFailed in discoverySnapshot.
 	discovery := s.state
+	var releaseMeta *persistedReleaseMetadata
 	if s.persistenceFailed {
 		discovery = DiscoveryState{LastError: "CPA update discovery state could not be saved; retry the update check"}
+	} else if s.releaseMeta != nil &&
+		discovery.TargetVersion != "" &&
+		!discovery.LastSuccessAt.IsZero() &&
+		s.releaseMeta.TargetVersion == discovery.TargetVersion &&
+		s.releaseMeta.LastSuccessAt.Equal(discovery.LastSuccessAt) {
+		releaseMeta = s.releaseMeta
 	}
 	status := Status{
 		Mode:          mode,
@@ -362,6 +536,11 @@ func (s *Service) project(ctx context.Context) (Status, error) {
 		LastSuccessAt: discovery.LastSuccessAt,
 		LastError:     discovery.LastError,
 		Stale:         discoveryIsStale(discovery, s.now()),
+	}
+	if releaseMeta != nil && mode != model.RuntimeModeExternal {
+		status.ReleaseNotes = releaseMeta.ReleaseNotes
+		status.ReleaseURL = releaseMeta.ReleaseURL
+		status.PublishedAt = releaseMeta.PublishedAt
 	}
 	if mode == model.RuntimeModeExternal {
 		if err := observed.Validate(); err != nil {
