@@ -184,3 +184,98 @@ func TestExplicitWriteSupersedesHistoryWithoutResurrection(t *testing.T) {
 		t.Fatalf("revoking explicit lineage revived history: %v", err)
 	}
 }
+
+func TestHistoryItemsFullResolvesVerifiedLiveBindingOnly(t *testing.T) {
+	ctx := context.Background()
+	db := openHistoryPersistDB(t)
+	r := New(db)
+	h := historyPersistFixture()
+	h.State, h.Reason = "deferred", "awaiting_new_usage"
+	seedHistoryScanUpgrade(t, db)
+	h.Candidate.BindingFirstSeenMS = 110
+	h.Candidate.NewFirstSeenMS, h.Candidate.NewLastSeenMS = 0, 0
+	h.Candidate.NewEventCount, h.NewTokens = 0, 0
+	if _, err := db.ExecContext(ctx, `insert into gateway_credential_identities(id,revision,lifecycle,created_at_ms,updated_at_ms)
+		values('cred-1',1,'active',25,25)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `insert into gateway_credential_source_bindings(
+		credential_id,runtime_identity,source_auth_id,auth_index,provider,physical_name,account_snapshot,account_id_snapshot,first_seen_at_ms,last_seen_at_ms)
+		values('cred-1','runtime',?,?,?,?,?,?,110,110)`,
+		h.Candidate.NewFileName, h.Candidate.NewAuthIndex, h.Candidate.Provider,
+		h.Candidate.NewFileName, h.Candidate.AccountSnapshot, h.Candidate.AccountIDSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	gate, err := readHistoryGate(ctx, db)
+	if err != nil || gate.state != "ready" {
+		t.Fatalf("expected ready history gate: %+v, %v", gate, err)
+	}
+	bindings, err := historyBindings(ctx, db, h.Candidate.NewFileName)
+	if err != nil || len(bindings) != 1 {
+		t.Fatalf("expected one active binding: %+v, %v", bindings, err)
+	}
+	scan := HistoryScanFile{Gate: gate.fingerprint, Bindings: bindings}
+	h.Evidence = scan.Evidence(h.Candidate, nil)
+
+	item := persistHistoryTestItem(t, r, h)
+	if item.FullAccount != "" {
+		t.Fatalf("default masked HistoryItems exposed full fields: %+v", item)
+	}
+
+	fullItems, err := r.HistoryItemsFull(ctx)
+	if err != nil || len(fullItems) != 1 {
+		t.Fatalf("HistoryItemsFull = %+v, %v", fullItems, err)
+	}
+	got := fullItems[0]
+	if got.FullAccount != h.Candidate.AccountSnapshot {
+		t.Fatalf("HistoryItemsFull mismatch: %+v", got)
+	}
+	if got.Account != item.Account || got.OldIndex != item.OldIndex || got.NewIndex != item.NewIndex {
+		t.Fatalf("HistoryItemsFull mutated masked fields: got=%+v want=%+v", got, item)
+	}
+
+	// Updating the same binding in place must not expose its new owner under the old row.
+	execHistoryScanFixture(t, db, `update gateway_credential_source_bindings set account_snapshot='another@example.com'`)
+	fullItems, err = r.HistoryItemsFull(ctx)
+	if err != nil || len(fullItems) != 1 || fullItems[0].FullAccount != "" {
+		t.Fatalf("changed binding must remain masked: %+v, %v", fullItems, err)
+	}
+	// Even after reassessment, identifiers and file paths are not account labels.
+	for _, label := range []string{"", "project-private-id", h.Candidate.NewFileName} {
+		execHistoryScanFixture(t, db, `update gateway_credential_source_bindings set account_snapshot=?`, label)
+		bindings, err = historyBindings(ctx, db, h.Candidate.NewFileName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scan.Bindings = bindings
+		h.Evidence = scan.Evidence(h.Candidate, nil)
+		persistHistoryTestItem(t, r, h)
+		fullItems, err = r.HistoryItemsFull(ctx)
+		if err != nil || len(fullItems) != 1 || fullItems[0].FullAccount != "" {
+			t.Fatalf("non-account label must remain masked: %+v, %v", fullItems, err)
+		}
+	}
+	execHistoryScanFixture(t, db, `update gateway_credential_source_bindings set account_snapshot=?`, h.Candidate.AccountSnapshot)
+	bindings, err = historyBindings(ctx, db, h.Candidate.NewFileName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan.Bindings = bindings
+	h.Evidence = scan.Evidence(h.Candidate, nil)
+	persistHistoryTestItem(t, r, h)
+	execHistoryScanFixture(t, db, `update gateway_credential_identities set lifecycle='missing' where id='cred-1'`)
+	fullItems, err = r.HistoryItemsFull(ctx)
+	if err != nil || len(fullItems) != 1 || fullItems[0].FullAccount != "" {
+		t.Fatalf("missing credential exposed full account: %+v, %v", fullItems, err)
+	}
+	execHistoryScanFixture(t, db, `update gateway_credential_identities set lifecycle='active' where id='cred-1'`)
+
+	// Retired binding must not expose full account label.
+	if _, err := db.ExecContext(ctx, `update gateway_credential_source_bindings set retired_at_ms=50`); err != nil {
+		t.Fatal(err)
+	}
+	fullItems, err = r.HistoryItemsFull(ctx)
+	if err != nil || len(fullItems) != 1 || fullItems[0].FullAccount != "" {
+		t.Fatalf("retired binding exposed full account: %+v, %v", fullItems, err)
+	}
+}
