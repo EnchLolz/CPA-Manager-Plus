@@ -45,6 +45,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
+	managerconfigsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/pluginstore"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
@@ -164,6 +165,15 @@ func (u *upgradeCanonicalServer) initCanonicalResources(
 		u.appCtx.ManagerConfigService.SetCPAUsageProbeAllowed(func(context.Context) bool {
 			return u.targetMode != model.UpgradeTargetExternal
 		})
+		if u.targetMode == model.UpgradeTargetExternal {
+			u.appCtx.ManagerConfigService.SetCollectorMutationGuard(&managerconfigsvc.CollectorMutationGuard{
+				Lock: func() func() {
+					u.collectorMutationMu.Lock()
+					return u.collectorMutationMu.Unlock
+				},
+				Probe: u.probeExternalCollectorRetention,
+			})
+		}
 		u.appCtx.ManagerConfigService.SetRuntimeModeResolver(func(modeCtx context.Context) (model.RuntimeMode, error) {
 			return u.resolveEffectiveRuntimeMode(modeCtx)
 		})
@@ -3793,7 +3803,7 @@ func (u *upgradeCanonicalServer) serveExternalUsage(w http.ResponseWriter, r *ht
 	}
 	if !enabled {
 		// Reject an unsafe poll interval before turning on statistics in CPA.
-		if _, err := u.externalCollectorForEnable(holdCtx, install, usage); err != nil {
+		if err := u.validateExternalCollectorConfigWithUsage(holdCtx, install, usage, nil); err != nil {
 			u.writeUpgradeExternalUsageError(w, err)
 			return
 		}
@@ -4947,26 +4957,108 @@ func copyUpgradeHeaders(dst, src http.Header) {
 
 // --- Collector Reconciliation Bound Strictly to Verified Target ---
 
-func (u *upgradeCanonicalServer) externalCollectorForEnable(
+// probeExternalCollectorRetention reads the verified External CPA's queue
+// retention outside collectorMutationMu (under credentialGate and
+// precheckExternalCredential) and returns a pure-local validation function to
+// run inside collectorMutationMu against the freshly read SQLite state. A
+// latched credential refusal makes zero upstream CPA calls and returns a nil
+// validator so existing local-save refusal behavior is preserved.
+//
+// Lock hierarchy: credentialGate -> reconcileMu -> collectorMutationMu.
+// collectorMutationMu is strictly local (SQLite read/validate/write only) and
+// is never held across network I/O.
+//
+// Scope boundary: this validation governs hot-start, config PATCH, enablement,
+// and reconcile paths. Cold-start boot (CollectorWorker.Start and
+// proveUpgradeCollectionStart in upgrade_usage_startup.go) still checks only
+// that CPA reports a positive queue retention window.
+func (u *upgradeCanonicalServer) probeExternalCollectorRetention(
+	ctx context.Context,
+) (func(context.Context, *int) error, error) {
+	if u == nil || u.targetMode != model.UpgradeTargetExternal || u.workspace == nil || u.db == nil || u.appCtx == nil {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !hasUpgradeExternalHold(ctx) {
+		if !u.workspace.credentialGate.acquire(ctx) {
+			return nil, errExternalCredentialWaitCancelled
+		}
+		defer u.workspace.credentialGate.release()
+	}
+	install, credDigest, err := u.precheckExternalCredential(ctx)
+	if err != nil {
+		if errors.Is(err, cpa.ErrManagementRejected) {
+			if u.appCtx.Collector != nil {
+				u.appCtx.Collector.Stop()
+			}
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	probeCtx := ctx
+	var recordedRejection atomic.Bool
+	if u.workspace.rejection != nil && install.Identity != "" && credDigest != "" {
+		probeCtx = cpa.WithExternalHeaderObserver(ctx, func(statusCode int, _ bool) {
+			if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+				if recordedRejection.CompareAndSwap(false, true) {
+					errForStatus := cpa.ErrManagementRejected
+					if statusCode == http.StatusForbidden {
+						errForStatus = cpa.ErrManagementClientForbidden
+					}
+					u.recordExternalAuthFailureIfMatching(ctx, install, credDigest, errForStatus)
+				}
+			}
+		})
+	}
+	report, usage, verErr := cpa.ObserveExternalUsageAuthority(probeCtx, install.BaseURL, install.ManagementKey)
+	if verErr != nil {
+		rejected := recordedRejection.Load() || errors.Is(verErr, cpa.ErrManagementRejected) || errors.Is(verErr, cpa.ErrManagementClientForbidden)
+		if !recordedRejection.Load() {
+			u.recordExternalAuthFailureIfMatching(ctx, install, credDigest, verErr)
+		}
+		if rejected {
+			if u.appCtx.Collector != nil {
+				u.appCtx.Collector.Stop()
+			}
+			return nil, nil
+		}
+		return nil, fmt.Errorf("management API config request failed: %w", verErr)
+	}
+	if report.WriteBlocked {
+		return nil, nil
+	}
+	return func(checkCtx context.Context, candidatePollMS *int) error {
+		return u.validateExternalCollectorConfigWithUsage(checkCtx, install, usage, candidatePollMS)
+	}, nil
+}
+
+func (u *upgradeCanonicalServer) validateExternalCollectorConfigWithUsage(
 	ctx context.Context,
 	install freshkeyapply.ExternalInstall,
 	usage cpa.UsageConfig,
-) (model.ManagerConfig, error) {
+	candidatePollMS *int,
+) error {
 	if u == nil || u.db == nil || u.appCtx == nil {
-		return model.ManagerConfig{}, errors.New("upgrade store unavailable")
+		return errors.New("upgrade store unavailable")
 	}
-	mgrCfg, ok, err := u.db.LoadManagerConfig(ctx)
+	mgrCfg, mgrOK, err := u.db.LoadManagerConfig(ctx)
 	if err != nil {
-		return model.ManagerConfig{}, err
+		return err
 	}
-	if err := upgradeInheritSetupCollectorSettings(ctx, u.db, &mgrCfg, ok); err != nil {
-		return model.ManagerConfig{}, err
+	if !mgrOK {
+		mgrCfg = model.ManagerConfig{}
+	}
+	if err := upgradeInheritSetupCollectorSettings(ctx, u.db, &mgrCfg, mgrOK); err != nil {
+		return err
+	}
+	if candidatePollMS != nil {
+		mgrCfg.Collector.PollIntervalMS = *candidatePollMS
 	}
 	rt := upgradeExternalCollectorConfig(mgrCfg, u.appCtx.Config, install)
-	if err := usage.ValidatePollInterval(int(rt.PollInterval.Milliseconds())); err != nil {
-		return model.ManagerConfig{}, err
-	}
-	return mgrCfg, nil
+	return usage.ValidatePollInterval(int(rt.PollInterval.Milliseconds()))
 }
 
 func (u *upgradeCanonicalServer) enableAndReconcileExternalCollector(
@@ -4974,6 +5066,12 @@ func (u *upgradeCanonicalServer) enableAndReconcileExternalCollector(
 	install freshkeyapply.ExternalInstall,
 	probe *externalUsageProbe,
 ) error {
+	if u == nil || u.db == nil || u.appCtx == nil {
+		return errors.New("upgrade store unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if probe == nil {
 		report, usage, err := cpa.ObserveExternalUsageAuthority(ctx, install.BaseURL, install.ManagementKey)
 		if err != nil {
@@ -4988,22 +5086,35 @@ func (u *upgradeCanonicalServer) enableAndReconcileExternalCollector(
 		}
 		probe = &externalUsageProbe{report: report, usage: usage, enabled: enabled}
 	}
-	// A settings PATCH can land while CPA replies. Validate the row we are about to save.
-	mgrCfg, err := u.externalCollectorForEnable(ctx, install, probe.usage)
-	if err != nil {
+	if u.targetMode == model.UpgradeTargetExternal && u.workspace != nil && !hasUpgradeExternalHold(ctx) {
+		if !u.workspace.credentialGate.acquire(ctx) {
+			return errExternalCredentialWaitCancelled
+		}
+		defer u.workspace.credentialGate.release()
+	}
+	// Serialize validation and the enabled-only write under collectorMutationMu
+	// (strictly inside reconcileMu) so concurrent collector PATCHes cannot commit
+	// an over-retention interval between validation and enabling, and release
+	// collectorMutationMu before reconciling.
+	u.reconcileMu.Lock()
+	defer u.reconcileMu.Unlock()
+
+	if err := func() error {
+		u.collectorMutationMu.Lock()
+		defer u.collectorMutationMu.Unlock()
+		if err := u.validateExternalCollectorConfigWithUsage(ctx, install, probe.usage, nil); err != nil {
+			return err
+		}
+		_, err := u.db.PatchManagerCollectorEnabled(ctx, true)
+		return err
+	}(); err != nil {
 		return err
 	}
-	enabled := true
-	mgrCfg.CPAConnection.CPABaseURL = install.BaseURL
-	mgrCfg.CPAConnection.ManagementKey = install.ManagementKey
-	mgrCfg.Collector.Enabled = &enabled
-	if err := u.db.SaveManagerConfig(ctx, mgrCfg); err != nil {
-		return err
+
+	if u.appCtx.Collector == nil {
+		return u.alignStoredExternalConnection(ctx, install.BaseURL, install.ManagementKey)
 	}
-	if err := u.alignStoredExternalConnection(ctx, install.BaseURL, install.ManagementKey); err != nil {
-		return err
-	}
-	return u.reconcileCollectorWithProbe(ctx, probe)
+	return u.reconcileCollectorWithProbeLocked(ctx, probe)
 }
 
 func upgradeValidCollectorPopSide(raw string) string {
@@ -5190,7 +5301,11 @@ func (u *upgradeCanonicalServer) reconcileCollectorWithProbe(ctx context.Context
 	u.reconcileMu.Lock()
 	defer u.reconcileMu.Unlock()
 
-	mgrCfg, mgrOK, err = u.db.LoadManagerConfig(ctx)
+	return u.reconcileCollectorWithProbeLocked(ctx, probe)
+}
+
+func (u *upgradeCanonicalServer) reconcileCollectorWithProbeLocked(ctx context.Context, probe *externalUsageProbe) error {
+	mgrCfg, mgrOK, err := u.db.LoadManagerConfig(ctx)
 	if err != nil {
 		return err
 	}
@@ -5297,7 +5412,15 @@ func (u *upgradeCanonicalServer) reconcileCollectorWithProbe(ctx context.Context
 		if activeWithMatchingTarget() {
 			return nil
 		}
+		// Retention validation applies to hot-start and reconcile paths (cold-start
+		// boot in upgrade_usage_startup.go checks only positive retention). On
+		// failure, keep a healthy run only when it still matches the verified target
+		// URL and key; stop any stale-target or old-credential run immediately.
 		if err := usage.ValidatePollInterval(int(rtCfg.PollInterval.Milliseconds())); err != nil {
+			if activeCfg, active := u.appCtx.Collector.ActiveRuntimeConfig(); active &&
+				!matchesUpgradeExternalInstall(activeCfg.CPAUpstreamURL, activeCfg.ManagementKey, install) {
+				u.appCtx.Collector.Stop()
+			}
 			return err
 		}
 		externalInstall = install

@@ -49,17 +49,21 @@ import (
 const upgradeUsageStartupTestAdminKey = "cpamp_Startup_Migration_Test_7391_Strong_Key"
 
 type mockUpgradeUsageCPA struct {
-	mu           sync.Mutex
-	management   string
-	usageEnabled bool
-	failQueue    bool
-	rejectAuth   bool
-	failConfig   bool
-	keys         []string
-	queue        []string
-	mgmtRequests atomic.Int32
-	respSrv      *testutil.MockRESPServer
-	server       struct{ URL string }
+	mu               sync.Mutex
+	management       string
+	usageEnabled     bool
+	retentionSeconds int
+	failQueue        bool
+	rejectAuth       bool
+	failConfig       bool
+	keys             []string
+	queue            []string
+	mgmtRequests     atomic.Int32
+	queueOKPolls     atomic.Int32
+	queueAuthPolls   atomic.Int32
+	onConfigGet      func()
+	respSrv          *testutil.MockRESPServer
+	server           struct{ URL string }
 }
 
 func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...string) *mockUpgradeUsageCPA {
@@ -90,11 +94,18 @@ func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...s
 			expectedAuth := "Bearer " + m.management
 			reject := m.rejectAuth
 			m.mu.Unlock()
+			isQueuePoll := r.URL.Path == "/v0/management/usage-queue" || r.URL.Path == "/v8/management/observability/usage/queue"
 			if reject || r.Header.Get("Authorization") != expectedAuth {
+				if isQueuePoll {
+					m.queueAuthPolls.Add(1)
+				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusUnauthorized)
 				_, _ = w.Write([]byte(`{"error":"invalid management key"}`))
 				return
+			}
+			if isQueuePoll {
+				m.queueOKPolls.Add(1)
 			}
 		}
 
@@ -105,14 +116,18 @@ func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...s
 			m.mu.Lock()
 			failCfg := m.failConfig
 			enabled := m.usageEnabled
+			retention := m.retentionSeconds
 			m.mu.Unlock()
 			if failCfg {
 				http.Error(w, "config failed", http.StatusInternalServerError)
 				return
 			}
+			if retention == 0 {
+				retention = 60
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"usage-statistics-enabled":            enabled,
-				"redis-usage-queue-retention-seconds": 60,
+				"redis-usage-queue-retention-seconds": retention,
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/usage-statistics-enabled":
 			m.mu.Lock()
@@ -131,7 +146,7 @@ func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...s
 			m.usageEnabled = *body.Value
 			m.mu.Unlock()
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/usage-queue":
+		case r.Method == http.MethodGet && (r.URL.Path == "/v0/management/usage-queue" || r.URL.Path == "/v8/management/observability/usage/queue"):
 			m.mu.Lock()
 			failQ := m.failQueue
 			if failQ {
@@ -154,10 +169,14 @@ func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...s
 		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
 			m.mu.Lock()
 			failCfg := m.failConfig
+			onConfigGet := m.onConfigGet
 			m.mu.Unlock()
 			if failCfg {
 				http.Error(w, "config failed", http.StatusInternalServerError)
 				return
+			}
+			if onConfigGet != nil {
+				onConfigGet()
 			}
 			_, _ = w.Write(m.v8Document())
 		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config.yaml":
@@ -248,6 +267,10 @@ func (m *mockUpgradeUsageCPA) v8Document() []byte {
 	for _, key := range m.keys {
 		keys = append(keys, key)
 	}
+	usageDoc := map[string]any{"usage-statistics-enabled": m.usageEnabled}
+	if m.retentionSeconds > 0 {
+		usageDoc["redis-usage-queue-retention-seconds"] = m.retentionSeconds
+	}
 	doc := map[string]any{
 		"config-version": 8,
 		"server":         map[string]any{"host": "0.0.0.0", "port": 8317},
@@ -260,7 +283,7 @@ func (m *mockUpgradeUsageCPA) v8Document() []byte {
 		"access":        map[string]any{"api-keys": keys},
 		"oauth":         map[string]any{"auth-dir": "/runtime/supervisor/destination/auth"},
 		"plugins":       map[string]any{"enabled": false, "dir": "/runtime/supervisor/plugins"},
-		"observability": map[string]any{"logs": map[string]any{"logging-to-file": false}, "usage": map[string]any{"usage-statistics-enabled": m.usageEnabled}},
+		"observability": map[string]any{"logs": map[string]any{"logging-to-file": false}, "usage": usageDoc},
 	}
 	body, _ := json.Marshal(doc)
 	return body

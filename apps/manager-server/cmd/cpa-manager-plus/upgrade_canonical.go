@@ -66,7 +66,8 @@ type upgradeCanonicalServer struct {
 	runtimeLifecycleMu runtimeLifecycleMutex
 	pluginCapability   *pluginCapabilityProbe
 	managedLifecycleEpoch atomic.Uint64
-	reconcileMu                sync.Mutex
+	reconcileMu                   sync.Mutex
+	collectorMutationMu           sync.Mutex
 	managedCollectorWaitMu        sync.Mutex
 	managedCollectorWaitID        uint64
 	managedCollectorWaitCancel    context.CancelFunc
