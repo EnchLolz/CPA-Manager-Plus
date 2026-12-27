@@ -42,6 +42,7 @@ import {
   readSwrSnapshot,
   trackSwrActivity,
   writeSwrSnapshot,
+  type SwrWriteToken,
 } from '@/services/cache/swrCache';
 import { invalidateRuntimeCaches } from '@/services/cache/swrInvalidation';
 import { useAuthStore, useConfigStore, useModelsStore, useNotificationStore } from '@/stores';
@@ -185,6 +186,45 @@ function formatArtifactDigest(artifactId: string | undefined): string {
   return trimmed;
 }
 
+function resolveCurrentGateway(
+  status: RuntimeStatusResponse | null
+): RuntimeStatusGateway | undefined {
+  if (!status || status.status === 'unknown') return undefined;
+  const gateway = status.gateway;
+  if (!gateway || !gateway.state || gateway.state === 'unknown') return undefined;
+  return gateway;
+}
+
+function canPerformLifecycleAction(
+  status: RuntimeStatusResponse | null,
+  action: RuntimeOperation['action']
+): boolean {
+  if (status?.mode !== 'embedded') return false;
+  const gateway = resolveCurrentGateway(status);
+  if (!gateway) return false;
+  if (action === 'start') {
+    return gateway.state === 'offline' && Boolean(gateway.capabilities?.includes('start'));
+  }
+  if (action === 'restart') {
+    return gateway.state !== 'offline' && Boolean(gateway.capabilities?.includes('restart'));
+  }
+  return Boolean(gateway.capabilities?.includes('stop'));
+}
+
+function buildUnreachableRuntimeStatus(
+  current: RuntimeStatusResponse | null
+): RuntimeStatusResponse {
+  const lastKnown = resolveCurrentGateway(current) ?? current?.lastKnown;
+  return {
+    mode: current?.mode ?? 'embedded',
+    status: 'unknown',
+    ...(current?.observedAt ? { observedAt: current.observedAt } : {}),
+    manager: { state: 'unknown' },
+    ...(lastKnown ? { lastKnown } : {}),
+    errorCode: 'manager_unreachable',
+  };
+}
+
 export function RuntimeStatusPage({
   client = defaultClient,
   credential,
@@ -205,7 +245,7 @@ export function RuntimeStatusPage({
   const modelsCache = useModelsStore((state) => state.cache);
   const fetchModelsFromStore = useModelsStore((state) => state.fetchModels);
   const featureAvailability = usePanelFeatureAvailability();
-  const { showConfirmation, showNotification } = useNotificationStore();
+  const { showConfirmation, hideConfirmation, showNotification } = useNotificationStore();
   const managerCredential = credential || auth.managementKey;
 
   const stateLabel = (value: string | undefined, fallback: string) => {
@@ -248,6 +288,40 @@ export function RuntimeStatusPage({
   const [usageStatusError, setUsageStatusError] = useState('');
   const [loading, setLoading] = useState(() => !initialRuntimeSnapshot);
   const [busy, setBusy] = useState(false);
+  const statusRef = useRef<RuntimeStatusResponse | null>(status);
+  statusRef.current = status;
+  const artifactRef = useRef<Pick<ArtifactStatus, 'active' | 'required'> | null>(artifact);
+  artifactRef.current = artifact;
+  const unauthorizedScopeRef = useRef<string | null>(null);
+  const operationSeqRef = useRef(0);
+  const runtimeScopeKeyRef = useRef(runtimeScopeKey);
+  runtimeScopeKeyRef.current = runtimeScopeKey;
+  const isRouteActiveRef = useRef(isRouteActive);
+  isRouteActiveRef.current = isRouteActive;
+  const mountedRef = useRef(true);
+  const confirmGenerationRef = useRef(0);
+  const pendingConfirmationRef = useRef<{
+    action: 'stop' | 'restart';
+    generation: number;
+    scopeKey: string;
+    options: Parameters<typeof showConfirmation>[0];
+  } | null>(null);
+  const closeOwnedConfirmation = useCallback(
+    (targetOptions?: Parameters<typeof showConfirmation>[0]) => {
+      confirmGenerationRef.current += 1;
+      const pending = pendingConfirmationRef.current;
+      const owned = targetOptions ?? pending?.options ?? null;
+      if (!targetOptions || pending?.options === targetOptions) {
+        pendingConfirmationRef.current = null;
+      }
+      if (!owned) return;
+      const active = useNotificationStore.getState().confirmation;
+      if (active.isOpen && active.options === owned) {
+        hideConfirmation();
+      }
+    },
+    [hideConfirmation]
+  );
   const prevRuntimeScopeKeyRef = useRef(runtimeScopeKey);
   useLayoutEffect(() => {
     if (prevRuntimeScopeKeyRef.current === runtimeScopeKey) {
@@ -256,6 +330,11 @@ export function RuntimeStatusPage({
     prevRuntimeScopeKeyRef.current = runtimeScopeKey;
     requestRef.current += 1;
     usageRequestRef.current += 1;
+    operationSeqRef.current += 1;
+    busyRef.current = false;
+    setBusy(false);
+    unauthorizedScopeRef.current = null;
+    closeOwnedConfirmation();
     const nextRuntimeSnapshot = readSwrSnapshot<{
       status: RuntimeStatusResponse;
       artifact: Pick<ArtifactStatus, 'active' | 'required'> | null;
@@ -263,15 +342,19 @@ export function RuntimeStatusPage({
     const nextUsageSnapshot = readSwrSnapshot<UsageServiceStatus>(runtimeScopeKey, [
       'runtime-usage-status',
     ]);
-    setStatus(nextRuntimeSnapshot?.data.status ?? null);
-    setArtifact(nextRuntimeSnapshot?.data.artifact ?? null);
+    const nextStatus = nextRuntimeSnapshot?.data.status ?? null;
+    const nextArtifact = nextRuntimeSnapshot?.data.artifact ?? null;
+    statusRef.current = nextStatus;
+    artifactRef.current = nextArtifact;
+    setStatus(nextStatus);
+    setArtifact(nextArtifact);
     setOperation(null);
     setUsageStatus(nextUsageSnapshot?.data ?? null);
     setUsageStatusLoading(false);
     setUsageStatusError('');
     setLoading(!nextRuntimeSnapshot);
     setCollapsedAnomalyKey(null);
-  }, [runtimeScopeKey]);
+  }, [closeOwnedConfirmation, runtimeScopeKey]);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [modelsSyncing, setModelsSyncing] = useState(false);
   const [modelQuery, setModelQuery] = useState('');
@@ -295,9 +378,31 @@ export function RuntimeStatusPage({
   const lastPollAtRef = useRef<number | null>(null);
   const lastRefreshFnRef = useRef<(() => Promise<void>) | null>(null);
 
-  useEffect(
-    () => () => {
+  useLayoutEffect(() => {
+    if (!isRouteActive) {
+      closeOwnedConfirmation();
+    }
+  }, [closeOwnedConfirmation, isRouteActive]);
+
+  useLayoutEffect(() => {
+    if (
+      pendingConfirmationRef.current &&
+      !canPerformLifecycleAction(status, pendingConfirmationRef.current.action)
+    ) {
+      closeOwnedConfirmation();
+    }
+  }, [closeOwnedConfirmation, status]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestRef.current += 1;
+      usageRequestRef.current += 1;
       refreshModelsSeqRef.current += 1;
+      operationSeqRef.current += 1;
+      busyRef.current = false;
+      closeOwnedConfirmation();
       if (copyTimerRef.current !== null) {
         globalThis.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -310,9 +415,8 @@ export function RuntimeStatusPage({
         globalThis.clearTimeout(artifactCopyTimerRef.current);
         artifactCopyTimerRef.current = null;
       }
-    },
-    []
-  );
+    };
+  }, [closeOwnedConfirmation]);
 
   const otherLabel = useMemo(() => t('system_info.models_group_unclassified'), [t]);
   const groupedModels = useMemo(() => classifyModels(models, { otherLabel }), [models, otherLabel]);
@@ -536,64 +640,112 @@ export function RuntimeStatusPage({
     t,
   ]);
   const refresh = useCallback(async () => {
+      const scopeKey = runtimeScopeKey;
       if (!managerCredential) {
+        closeOwnedConfirmation();
         setLoading(false);
         return;
       }
       lastPollAtRef.current = Date.now();
       void refreshUsageStatus();
       const requestId = ++requestRef.current;
-      const swrWriteToken = captureSwrWriteToken(runtimeScopeKey, ['runtime-status']);
+      const isCurrentRequest = () =>
+        mountedRef.current &&
+        requestId === requestRef.current &&
+        runtimeScopeKeyRef.current === scopeKey;
+      let activeWriteToken: SwrWriteToken | null = captureSwrWriteToken(scopeKey, [
+        'runtime-status',
+      ]);
+      const writeRuntimeSnapshot = (
+        nextStatus: RuntimeStatusResponse,
+        nextArtifact: Pick<ArtifactStatus, 'active' | 'required'> | null
+      ) => {
+        if (!activeWriteToken) {
+          return;
+        }
+        if (
+          writeSwrSnapshot(
+            scopeKey,
+            ['runtime-status'],
+            {
+              status: nextStatus,
+              artifact: nextArtifact,
+            },
+            activeWriteToken
+          )
+        ) {
+          activeWriteToken = captureSwrWriteToken(scopeKey, ['runtime-status']);
+        } else {
+          activeWriteToken = null;
+        }
+      };
+      const publishRuntimeStatus = (
+        nextStatus: RuntimeStatusResponse,
+        nextArtifact: Pick<ArtifactStatus, 'active' | 'required'> | null
+      ) => {
+        statusRef.current = nextStatus;
+        artifactRef.current = nextArtifact;
+        setStatus(nextStatus);
+        setArtifact(nextArtifact);
+        if (
+          pendingConfirmationRef.current &&
+          !canPerformLifecycleAction(nextStatus, pendingConfirmationRef.current.action)
+        ) {
+          closeOwnedConfirmation();
+        }
+        writeRuntimeSnapshot(nextStatus, nextArtifact);
+      };
       const adminCredential: FullWebCredential = {
         kind: 'admin',
         value: managerCredential,
       };
-      const artifactPromise = client
-        .get<unknown>('runtime/artifact', adminCredential)
-        .then((raw) => parseEngineArtifact(raw))
-        .catch(() => null);
-      try {
-        const [next, nextArtifact] = await trackSwrActivity(
-          Promise.all([
-            client.get<RuntimeStatusResponse>('runtime/status', adminCredential),
-            artifactPromise,
-          ])
-        );
-        if (requestId === requestRef.current) {
-          setStatus(next);
-          setArtifact(nextArtifact);
-          writeSwrSnapshot(
-            runtimeScopeKey,
-            ['runtime-status'],
-            {
-              status: next,
-              artifact: nextArtifact,
-            },
-            swrWriteToken
-          );
+      let artifactSettled = false;
+      let resolvedArtifact: Pick<ArtifactStatus, 'active' | 'required'> | null = null;
+      let publishedStatus: RuntimeStatusResponse | null = null;
+      void trackSwrActivity(
+        client.get<unknown>('runtime/artifact', adminCredential).then(
+          (raw) => parseEngineArtifact(raw),
+          () => null
+        )
+      ).then((nextArtifact) => {
+        artifactSettled = true;
+        resolvedArtifact = nextArtifact;
+        if (!isCurrentRequest() || !publishedStatus) {
+          return;
         }
+        artifactRef.current = nextArtifact;
+        setArtifact(nextArtifact);
+        writeRuntimeSnapshot(publishedStatus, nextArtifact);
+      });
+      try {
+        const next = await trackSwrActivity(
+          client.get<RuntimeStatusResponse>('runtime/status', adminCredential)
+        );
+        if (!isCurrentRequest()) return;
+        unauthorizedScopeRef.current = null;
+        publishedStatus = next;
+        publishRuntimeStatus(next, artifactSettled ? resolvedArtifact : artifactRef.current);
       } catch (error) {
-        const nextArtifact = await artifactPromise;
+        if (!isCurrentRequest()) return;
+        closeOwnedConfirmation();
         if (error instanceof PublicApiError && error.kind === 'authentication') {
+          unauthorizedScopeRef.current = scopeKey;
           onUnauthorized?.();
-        } else if (requestId === requestRef.current) {
-          setArtifact(nextArtifact);
-          setStatus((current) =>
-            current
-              ? { ...current, status: 'unknown', errorCode: 'manager_unreachable' }
-              : {
-                  mode: 'embedded',
-                  status: 'unknown',
-                  manager: { state: 'unknown' },
-                  errorCode: 'manager_unreachable',
-                }
-          );
+        } else {
+          publishRuntimeStatus(buildUnreachableRuntimeStatus(statusRef.current), null);
         }
       } finally {
-        if (requestId === requestRef.current) setLoading(false);
+        if (isCurrentRequest()) setLoading(false);
       }
     },
-    [client, managerCredential, onUnauthorized, refreshUsageStatus, runtimeScopeKey]
+    [
+      client,
+      closeOwnedConfirmation,
+      managerCredential,
+      onUnauthorized,
+      refreshUsageStatus,
+      runtimeScopeKey,
+    ]
   );
 
   useEffect(() => {
@@ -628,26 +780,66 @@ export function RuntimeStatusPage({
   }, [refresh, refreshModels, refreshMaintenance, t]);
   useHeaderRefresh(handleHeaderRefresh, !busy);
 
+  const isLifecycleActionEligible = useCallback(
+    (candidateStatus: RuntimeStatusResponse | null, action: RuntimeOperation['action']) =>
+      Boolean(managerCredential) &&
+      unauthorizedScopeRef.current !== runtimeScopeKeyRef.current &&
+      canPerformLifecycleAction(candidateStatus, action),
+    [managerCredential]
+  );
+
+  const isOperationActive = useCallback(
+    (opSeq: number, scopeKey: string) =>
+      mountedRef.current &&
+      operationSeqRef.current === opSeq &&
+      runtimeScopeKeyRef.current === scopeKey,
+    []
+  );
+
   const queryOperation = useCallback(
-    async (requestId: string) => {
+    async (
+      requestId: string,
+      opSeq: number,
+      scopeKey: string,
+      operationCredential: string
+    ) => {
       try {
         const next = await client.get<RuntimeOperation>(`runtime/operations/${requestId}`, {
           kind: 'admin',
-          value: managerCredential,
+          value: operationCredential,
         });
-        setOperation(next);
+        if (isOperationActive(opSeq, scopeKey)) {
+          setOperation(next);
+        }
         return next;
       } catch (error) {
-        if (error instanceof PublicApiError && error.kind === 'authentication') onUnauthorized?.();
+        if (
+          error instanceof PublicApiError &&
+          error.kind === 'authentication' &&
+          isOperationActive(opSeq, scopeKey)
+        ) {
+          unauthorizedScopeRef.current = scopeKey;
+          closeOwnedConfirmation();
+          onUnauthorized?.();
+        }
         return null;
       }
     },
-    [client, managerCredential, onUnauthorized]
+    [client, closeOwnedConfirmation, isOperationActive, onUnauthorized]
   );
 
   const submit = useCallback(
     async (action: RuntimeOperation['action']) => {
-      if (busyRef.current || !managerCredential || status?.mode !== 'embedded') return;
+      if (
+        busyRef.current ||
+        !mountedRef.current ||
+        !isLifecycleActionEligible(statusRef.current, action)
+      ) {
+        return;
+      }
+      const submitScopeKey = runtimeScopeKeyRef.current;
+      const submitCredential = managerCredential;
+      const opSeq = ++operationSeqRef.current;
       busyRef.current = true;
       setBusy(true);
       const requestId = newRequestId();
@@ -655,15 +847,28 @@ export function RuntimeStatusPage({
         const next = await client.post<RuntimeOperation>(
           'runtime/operations',
           { action, requestId },
-          { kind: 'admin', value: managerCredential } satisfies FullWebCredential
+          { kind: 'admin', value: submitCredential } satisfies FullWebCredential
         );
+        if (!isOperationActive(opSeq, submitScopeKey)) {
+          return;
+        }
+        requestRef.current += 1;
         setOperation(next);
         invalidateRuntimeCaches();
-        if (next.state === 'unknown') await queryOperation(requestId);
+        if (next.state === 'unknown') {
+          await queryOperation(requestId, opSeq, submitScopeKey, submitCredential);
+        }
+        if (!isOperationActive(opSeq, submitScopeKey)) {
+          return;
+        }
         await refresh();
       } catch (error) {
-        invalidateRuntimeCaches();
+        if (!isOperationActive(opSeq, submitScopeKey)) {
+          return;
+        }
         if (error instanceof PublicApiError && error.kind === 'authentication') {
+          unauthorizedScopeRef.current = submitScopeKey;
+          closeOwnedConfirmation();
           onUnauthorized?.();
         } else if (error instanceof PublicApiError && error.status === 409) {
           showNotification(
@@ -681,26 +886,42 @@ export function RuntimeStatusPage({
           );
         }
       } finally {
-        busyRef.current = false;
-        setBusy(false);
+        if (isOperationActive(opSeq, submitScopeKey)) {
+          busyRef.current = false;
+          setBusy(false);
+        }
       }
     },
     [
       client,
+      closeOwnedConfirmation,
+      isLifecycleActionEligible,
+      isOperationActive,
       managerCredential,
       onUnauthorized,
       queryOperation,
       refresh,
       showNotification,
-      status?.mode,
       t,
     ]
   );
+  const submitRef = useRef(submit);
+  submitRef.current = submit;
 
   const requestAction = (action: RuntimeOperation['action']) => {
-    if (busyRef.current) return;
+    if (
+      busyRef.current ||
+      !mountedRef.current ||
+      !isRouteActiveRef.current ||
+      !isLifecycleActionEligible(statusRef.current, action)
+    ) {
+      return;
+    }
     if (action === 'stop' || action === 'restart') {
-      showConfirmation({
+      const generation = ++confirmGenerationRef.current;
+      const expectedScopeKey = runtimeScopeKeyRef.current;
+      let settled = false;
+      const wrappedOptions: Parameters<typeof showConfirmation>[0] = {
         title:
           action === 'stop'
             ? t('runtime_status.stop_title', { defaultValue: 'Stop CPA gateway?' })
@@ -713,17 +934,63 @@ export function RuntimeStatusPage({
             ? t('runtime_status.stop', { defaultValue: 'Stop' })
             : t('runtime_status.restart', { defaultValue: 'Restart' }),
         variant: 'danger',
-        onConfirm: () => submit(action),
-      });
+        onCancel: () => {
+          if (pendingConfirmationRef.current?.options === wrappedOptions) {
+            pendingConfirmationRef.current = null;
+          }
+          if (confirmGenerationRef.current === generation) {
+            confirmGenerationRef.current += 1;
+          }
+        },
+        onConfirm: async () => {
+          if (settled) return;
+          if (
+            !mountedRef.current ||
+            !isRouteActiveRef.current ||
+            busyRef.current ||
+            confirmGenerationRef.current !== generation ||
+            runtimeScopeKeyRef.current !== expectedScopeKey ||
+            pendingConfirmationRef.current?.options !== wrappedOptions ||
+            useNotificationStore.getState().confirmation.options !== wrappedOptions ||
+            !isLifecycleActionEligible(statusRef.current, action)
+          ) {
+            closeOwnedConfirmation(wrappedOptions);
+            return;
+          }
+          settled = true;
+          confirmGenerationRef.current += 1;
+          pendingConfirmationRef.current = null;
+          await submitRef.current(action);
+        },
+      };
+      pendingConfirmationRef.current = {
+        action,
+        generation,
+        scopeKey: expectedScopeKey,
+        options: wrappedOptions,
+      };
+      showConfirmation(wrappedOptions);
+      if (useNotificationStore.getState().confirmation.options !== wrappedOptions) {
+        if (pendingConfirmationRef.current?.options === wrappedOptions) {
+          pendingConfirmationRef.current = null;
+        }
+        if (confirmGenerationRef.current === generation) {
+          confirmGenerationRef.current += 1;
+        }
+      }
       return;
     }
+    closeOwnedConfirmation();
     void submit(action);
   };
 
-  const gateway = status?.gateway || status?.lastKnown;
+  const currentGateway = resolveCurrentGateway(status);
+  const lastKnownGateway = status?.lastKnown;
+  const hasUnknownGatewayObservation = status !== null && !currentGateway;
+  const effectiveRuntimeStatus = hasUnknownGatewayObservation ? 'unknown' : status?.status;
   const anomaly = useMemo(() => {
     if (!status) return null;
-    if (status.status === 'unknown') {
+    if (hasUnknownGatewayObservation) {
       return {
         tone: 'is-danger',
         happened: t('runtime_status.unknown_happened', {
@@ -737,14 +1004,12 @@ export function RuntimeStatusPage({
         }),
       };
     }
-    if (gateway?.recovery?.state === 'manual_intervention') {
+    if (currentGateway?.recovery?.state === 'manual_intervention') {
       let recoveryAction: 'start' | 'restart' | null = null;
-      if (status.mode === 'embedded') {
-        if (gateway.state === 'offline' && gateway.capabilities?.includes('start')) {
-          recoveryAction = 'start';
-        } else if (gateway.state !== 'offline' && gateway.capabilities?.includes('restart')) {
-          recoveryAction = 'restart';
-        }
+      if (canPerformLifecycleAction(status, 'start')) {
+        recoveryAction = 'start';
+      } else if (canPerformLifecycleAction(status, 'restart')) {
+        recoveryAction = 'restart';
       }
       return {
         tone: 'is-danger',
@@ -763,7 +1028,7 @@ export function RuntimeStatusPage({
         }),
       };
     }
-    if (gateway && !gateway.ready && gateway.state !== 'offline') {
+    if (currentGateway && !currentGateway.ready && currentGateway.state !== 'offline') {
       return {
         tone: 'is-warning',
         happened: t('runtime_status.not_ready_happened', {
@@ -778,7 +1043,7 @@ export function RuntimeStatusPage({
       };
     }
     return null;
-  }, [gateway, status, t]);
+  }, [currentGateway, hasUnknownGatewayObservation, status, t]);
   const anomalyKey = anomaly ? `${anomaly.tone}:${anomaly.happened}` : null;
   const anomalyCollapsed = anomalyKey !== null && collapsedAnomalyKey === anomalyKey;
 
@@ -820,50 +1085,67 @@ export function RuntimeStatusPage({
       JSON.stringify(
         {
           mode: status?.mode,
-          status: status?.status,
+          status: effectiveRuntimeStatus,
+          ...(status?.errorCode ? { errorCode: status.errorCode } : {}),
           manager: status?.manager,
-          gateway,
+          gateway: currentGateway,
+          ...(lastKnownGateway ? { lastKnown: lastKnownGateway } : {}),
           observedAt: status?.observedAt,
           operation,
         },
         null,
         2
       ),
-    [gateway, operation, status?.manager, status?.mode, status?.observedAt, status?.status]
+    [
+      currentGateway,
+      effectiveRuntimeStatus,
+      lastKnownGateway,
+      operation,
+      status?.errorCode,
+      status?.manager,
+      status?.mode,
+      status?.observedAt,
+    ]
   );
 
   const detailsMetaItems = useMemo(() => {
     const items: Array<{ label: string; value: string; mono?: boolean }> = [];
-    if (gateway?.identity) {
+    if (currentGateway?.identity) {
       items.push({
         label: t('runtime_status.detail_identity', { defaultValue: 'Identity' }),
-        value: gateway.identity,
+        value: currentGateway.identity,
         mono: true,
       });
     }
-    if (gateway?.protocolVersion) {
+    if (currentGateway?.protocolVersion) {
       items.push({
         label: t('runtime_status.detail_protocol', { defaultValue: 'Protocol' }),
-        value: gateway.protocolVersion,
+        value: currentGateway.protocolVersion,
         mono: true,
       });
     }
-    if (gateway?.generation != null) {
+    if (currentGateway?.generation != null) {
       items.push({
         label: t('runtime_status.detail_generation', { defaultValue: 'Generation' }),
-        value: String(gateway.generation),
+        value: String(currentGateway.generation),
         mono: true,
       });
     }
-    if (Array.isArray(gateway?.capabilities) && gateway.capabilities.length > 0) {
+    if (Array.isArray(currentGateway?.capabilities) && currentGateway.capabilities.length > 0) {
       items.push({
         label: t('runtime_status.detail_capabilities', { defaultValue: 'Capabilities' }),
-        value: String(gateway.capabilities.length),
+        value: String(currentGateway.capabilities.length),
         mono: true,
       });
     }
     return items;
-  }, [gateway?.capabilities, gateway?.generation, gateway?.identity, gateway?.protocolVersion, t]);
+  }, [
+    currentGateway?.capabilities,
+    currentGateway?.generation,
+    currentGateway?.identity,
+    currentGateway?.protocolVersion,
+    t,
+  ]);
 
   const handleCopySnapshot = async (event: React.MouseEvent) => {
     event.preventDefault();
@@ -881,8 +1163,8 @@ export function RuntimeStatusPage({
   };
 
   const handleCopyArtifact = async () => {
-    if (!gateway?.artifactId) return;
-    const copied = await copyToClipboard(gateway.artifactId);
+    if (!currentGateway?.artifactId) return;
+    const copied = await copyToClipboard(currentGateway.artifactId);
     if (!copied) return;
     setCopiedArtifact(true);
     if (artifactCopyTimerRef.current !== null) {
@@ -922,7 +1204,7 @@ export function RuntimeStatusPage({
     : t('runtime_status.no_observation', { defaultValue: 'No observation yet' });
 
   const recoveryDisplay = useMemo(() => {
-    const recovery = gateway?.recovery;
+    const recovery = currentGateway?.recovery;
     if (!recovery) {
       return { label: '—', tone: '' };
     }
@@ -945,7 +1227,7 @@ export function RuntimeStatusPage({
       label: recovery.state.replace(/_/g, ' '),
       tone: '',
     };
-  }, [gateway?.recovery, t]);
+  }, [currentGateway?.recovery, t]);
 
   const resolvedModelsError = modelsErrorState?.hidden
     ? null
@@ -965,7 +1247,7 @@ export function RuntimeStatusPage({
       ? t('runtime_status.mode_external', { defaultValue: 'External' })
       : t('runtime_status.mode_embedded', { defaultValue: 'Embedded' });
 
-  const gatewayArtifactShort = formatArtifactDigest(gateway?.artifactId);
+  const gatewayArtifactShort = formatArtifactDigest(currentGateway?.artifactId);
 
   return (
     <section className="runtime-status-page" data-testid="runtime-status-page">
@@ -974,11 +1256,11 @@ export function RuntimeStatusPage({
         className="runtime-status-bar"
         leading={
           <div className="runtime-status-bar-main" aria-live="polite">
-            <span className={`status-pill ${pillToneForState(status?.status)}`}>
+            <span className={`status-pill ${pillToneForState(effectiveRuntimeStatus)}`}>
               <span className="status-dot" aria-hidden="true" />
               <strong data-testid="runtime-status-state">
                 {stateLabel(
-                  status?.status,
+                  effectiveRuntimeStatus,
                   t('runtime_status.loading', { defaultValue: 'Loading' })
                 )}
               </strong>
@@ -1236,19 +1518,29 @@ export function RuntimeStatusPage({
               <div className="runtime-card-titles">
                 <h2>{t('runtime_status.gateway', { defaultValue: 'CPA gateway' })}</h2>
                 <small>
-                  {gateway?.ready
-                    ? t('runtime_status.ready', { defaultValue: 'Ready for gateway requests' })
-                    : t('runtime_status.not_ready', {
-                        defaultValue: 'Not ready for gateway requests',
-                      })}
+                  {!status
+                    ? loading
+                      ? t('runtime_status.loading', { defaultValue: 'Loading' })
+                      : t('runtime_status.unknown_impact', {
+                          defaultValue: 'The current gateway state cannot be confirmed.',
+                        })
+                    : !currentGateway
+                      ? t('runtime_status.unknown_impact', {
+                          defaultValue: 'The current gateway state cannot be confirmed.',
+                        })
+                      : currentGateway.ready
+                        ? t('runtime_status.ready', { defaultValue: 'Ready for gateway requests' })
+                        : t('runtime_status.not_ready', {
+                            defaultValue: 'Not ready for gateway requests',
+                          })}
                 </small>
               </div>
             </div>
-            <span className={`status-pill ${pillToneForState(gateway?.state)}`}>
+            <span className={`status-pill ${pillToneForState(currentGateway?.state)}`}>
               <span className="status-dot" aria-hidden="true" />
               <span data-testid="runtime-status-gateway-state">
                 {stateLabel(
-                  gateway?.state,
+                  currentGateway?.state ?? (status ? 'unknown' : undefined),
                   t('runtime_status.unknown', { defaultValue: 'Unknown' })
                 )}
               </span>
@@ -1264,9 +1556,13 @@ export function RuntimeStatusPage({
                 <dt>{t('runtime_status.cpa_version', { defaultValue: 'CPA version' })}</dt>
                 <dd
                   className="is-mono"
-                  title={gateway?.version || t('runtime_status.unknown', { defaultValue: 'Unknown' })}
+                  title={
+                    currentGateway?.version ||
+                    t('runtime_status.unknown', { defaultValue: 'Unknown' })
+                  }
                 >
-                  {gateway?.version || t('runtime_status.unknown', { defaultValue: 'Unknown' })}
+                  {currentGateway?.version ||
+                    t('runtime_status.unknown', { defaultValue: 'Unknown' })}
                 </dd>
               </div>
               <div className="runtime-metric-tile">
@@ -1275,48 +1571,66 @@ export function RuntimeStatusPage({
                 </dt>
                 <dd
                   className={
-                    gateway?.versionSupport === 'supported'
-                      ? 'is-success'
-                      : gateway?.versionSupport === 'unsupported'
-                        ? 'is-danger'
-                        : 'is-warning'
+                    !currentGateway
+                      ? undefined
+                      : currentGateway.versionSupport === 'supported'
+                        ? 'is-success'
+                        : currentGateway.versionSupport === 'unsupported'
+                          ? 'is-danger'
+                          : 'is-warning'
                   }
                   title={
-                    gateway?.versionSupport === 'supported'
-                      ? t('runtime_status.version_supported', { defaultValue: 'Supported' })
-                      : gateway?.versionSupport === 'unsupported'
-                        ? t('runtime_status.version_unsupported', { defaultValue: 'Unsupported' })
-                        : t('runtime_status.version_unverified', { defaultValue: 'Unverified' })
+                    !currentGateway
+                      ? t('runtime_status.unknown', { defaultValue: 'Unknown' })
+                      : currentGateway.versionSupport === 'supported'
+                        ? t('runtime_status.version_supported', { defaultValue: 'Supported' })
+                        : currentGateway.versionSupport === 'unsupported'
+                          ? t('runtime_status.version_unsupported', {
+                              defaultValue: 'Unsupported',
+                            })
+                          : t('runtime_status.version_unverified', { defaultValue: 'Unverified' })
                   }
                 >
-                  {gateway?.versionSupport === 'supported'
-                    ? t('runtime_status.version_supported', { defaultValue: 'Supported' })
-                    : gateway?.versionSupport === 'unsupported'
-                      ? t('runtime_status.version_unsupported', { defaultValue: 'Unsupported' })
-                      : t('runtime_status.version_unverified', { defaultValue: 'Unverified' })}
+                  {!currentGateway
+                    ? t('runtime_status.unknown', { defaultValue: 'Unknown' })
+                    : currentGateway.versionSupport === 'supported'
+                      ? t('runtime_status.version_supported', { defaultValue: 'Supported' })
+                      : currentGateway.versionSupport === 'unsupported'
+                        ? t('runtime_status.version_unsupported', { defaultValue: 'Unsupported' })
+                        : t('runtime_status.version_unverified', { defaultValue: 'Unverified' })}
                 </dd>
               </div>
               <div className="runtime-metric-tile">
                 <dt>{t('runtime_status.writes', { defaultValue: 'Writes' })}</dt>
                 <dd
-                  className={gateway?.writeBlocked ? 'is-warning' : 'is-success'}
+                  className={
+                    !currentGateway
+                      ? undefined
+                      : currentGateway.writeBlocked
+                        ? 'is-warning'
+                        : 'is-success'
+                  }
                   title={
-                    gateway?.writeBlocked
+                    !currentGateway
+                      ? t('runtime_status.unknown', { defaultValue: 'Unknown' })
+                      : currentGateway.writeBlocked
+                        ? t('runtime_status.writes_blocked', {
+                            defaultValue: 'Blocked by this version',
+                          })
+                        : t('runtime_status.writes_allowed', {
+                            defaultValue: 'Not blocked by this version',
+                          })
+                  }
+                >
+                  {!currentGateway
+                    ? t('runtime_status.unknown', { defaultValue: 'Unknown' })
+                    : currentGateway.writeBlocked
                       ? t('runtime_status.writes_blocked', {
                           defaultValue: 'Blocked by this version',
                         })
                       : t('runtime_status.writes_allowed', {
                           defaultValue: 'Not blocked by this version',
-                        })
-                  }
-                >
-                  {gateway?.writeBlocked
-                    ? t('runtime_status.writes_blocked', {
-                        defaultValue: 'Blocked by this version',
-                      })
-                    : t('runtime_status.writes_allowed', {
-                        defaultValue: 'Not blocked by this version',
-                      })}
+                        })}
                 </dd>
               </div>
             </dl>
@@ -1329,9 +1643,9 @@ export function RuntimeStatusPage({
                 <dd
                   className="is-mono"
                   data-testid="runtime-status-gateway-version"
-                  title={formatGatewayVersion(gateway?.version)}
+                  title={formatGatewayVersion(currentGateway?.version)}
                 >
-                  {formatGatewayVersion(gateway?.version)}
+                  {formatGatewayVersion(currentGateway?.version)}
                 </dd>
               </div>
               {artifact && (
@@ -1379,7 +1693,7 @@ export function RuntimeStatusPage({
             <SectionActionFooter
               className="runtime-gateway-action-footer"
               status={
-                gateway?.artifactId ? (
+                currentGateway?.artifactId ? (
                   <button
                     type="button"
                     className={`runtime-artifact-chip ${copiedArtifact ? 'is-copied' : ''}`}
@@ -1391,7 +1705,7 @@ export function RuntimeStatusPage({
                           })
                         : `${t('runtime_status.copy_artifact', {
                             defaultValue: 'Click to copy full artifact ID',
-                          })}: ${gateway.artifactId}`
+                          })}: ${currentGateway.artifactId}`
                     }
                     data-testid="runtime-artifact-digest-btn"
                   >
@@ -1405,14 +1719,14 @@ export function RuntimeStatusPage({
                 ) : null
               }
             >
-              {status?.mode === 'embedded' && gateway ? (
+              {status?.mode === 'embedded' && currentGateway ? (
                 <>
-                  {gateway.state === 'offline' ? (
+                  {currentGateway.state === 'offline' ? (
                     <Button
                       variant="primary"
                       size="sm"
                       onClick={() => requestAction('start')}
-                      disabled={busy || !gateway.capabilities?.includes('start')}
+                      disabled={busy || !canPerformLifecycleAction(status, 'start')}
                       data-testid="runtime-status-start"
                     >
                       {t('runtime_status.start', { defaultValue: 'Start' })}
@@ -1422,7 +1736,7 @@ export function RuntimeStatusPage({
                       variant="secondary"
                       size="sm"
                       onClick={() => requestAction('restart')}
-                      disabled={busy || !gateway.capabilities?.includes('restart')}
+                      disabled={busy || !canPerformLifecycleAction(status, 'restart')}
                       data-testid="runtime-status-restart"
                     >
                       <span className="runtime-btn-content">
@@ -1436,7 +1750,7 @@ export function RuntimeStatusPage({
                     size="sm"
                     className="runtime-stop-btn"
                     onClick={() => requestAction('stop')}
-                    disabled={busy || !gateway.capabilities?.includes('stop')}
+                    disabled={busy || !canPerformLifecycleAction(status, 'stop')}
                     data-testid="runtime-status-stop"
                   >
                     {t('runtime_status.stop', { defaultValue: 'Stop' })}
