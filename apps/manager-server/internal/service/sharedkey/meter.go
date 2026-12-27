@@ -14,7 +14,8 @@ type meter struct {
 	pending                 []byte
 	eventData               []byte
 	skipLF                  bool
-	stopped                 bool
+	discardEvent            bool
+	discardLine             bool
 	tokens                  pricing.ModelTokens
 	tier                    string
 	seen, complete, invalid bool
@@ -25,9 +26,6 @@ func newMeter(path string) *meter { return &meter{path: path} }
 func (m *meter) total() int64     { return m.tokens.InputTokens + m.tokens.OutputTokens }
 
 func (m *meter) feed(data []byte) {
-	if m.stopped {
-		return
-	}
 	const maxEventSize = 2 << 20
 	for len(data) > 0 {
 		// CR ends a line immediately; a following LF belongs to the same delimiter.
@@ -42,18 +40,29 @@ func (m *meter) feed(data []byte) {
 		line := data
 		if end >= 0 {
 			line = data[:end]
+			m.skipLF = data[end] == '\r'
+			data = data[end+1:]
 		}
 		if len(m.pending)+len(line) > maxEventSize {
-			m.invalid, m.stopped = true, true
+			m.invalid, m.discardEvent = true, true
 			m.pending, m.eventData = nil, nil
-			return
+		}
+		if m.discardEvent {
+			// A fragmented nonempty line is not the blank event boundary.
+			if end < 0 {
+				m.discardLine = true
+				return
+			}
+			if !m.discardLine && len(line) == 0 {
+				m.discardEvent = false
+			}
+			m.discardLine = false
+			continue
 		}
 		if end < 0 {
 			m.pending = append(m.pending, line...)
 			return
 		}
-		m.skipLF = data[end] == '\r'
-		data = data[end+1:]
 		if len(m.pending) > 0 {
 			line = append(m.pending, line...)
 			m.pending = line[:0]
@@ -82,9 +91,9 @@ func (m *meter) feed(data []byte) {
 		}
 		value = bytes.TrimPrefix(value, []byte{' '})
 		if len(m.eventData)+len(value)+1 > maxEventSize {
-			m.invalid, m.stopped = true, true
+			m.invalid, m.discardEvent = true, true
 			m.pending, m.eventData = nil, nil
-			return
+			continue
 		}
 		m.eventData = append(m.eventData, value...)
 		m.eventData = append(m.eventData, '\n')
