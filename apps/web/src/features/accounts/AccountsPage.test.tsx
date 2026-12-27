@@ -5,7 +5,9 @@ import enLocale from '@/i18n/locales/en.json';
 import ruLocale from '@/i18n/locales/ru.json';
 import zhCNLocale from '@/i18n/locales/zh-CN.json';
 import zhTWLocale from '@/i18n/locales/zh-TW.json';
+import { LocalizedPaginationFooter } from '@/components/common/LocalizedPaginationFooter';
 import { Button } from '@/components/ui/Button';
+import { RouteActivityContext } from '@/router/routeActivity';
 import { Drawer } from '@/components/ui/Drawer';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
 import { Input } from '@/components/ui/Input';
@@ -3765,6 +3767,67 @@ describe('AccountsPage replacement flows', () => {
       { pathname: '/accounts', search: '' },
       { replace: true }
     );
+  });
+
+  it('keeps the latest list preferences on sidebar return but still honors explicit URLs', async () => {
+    mocks.files = Array.from({ length: 12 }, (_, index) =>
+      makeCodexFile(`test-${index}.json`, `auth-${index}`, `test-${index}@example.com`)
+    );
+    const storage = createMemoryStorage();
+    vi.stubGlobal(
+      'window',
+      Object.assign(new EventTarget(), {
+        location: { hash: '#/accounts' },
+        localStorage: storage,
+      })
+    );
+    const page = (active: boolean) => (
+      <RouteActivityContext.Provider value={active}>
+        <AccountsPage />
+      </RouteActivityContext.Provider>
+    );
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(page(true));
+    });
+    mountedAccountsRenderers.add(renderer);
+    const navigate = async (active: boolean, search: string) => {
+      mocks.location = { pathname: '/accounts', search };
+      await act(async () => renderer.update(page(active)));
+    };
+    const storageKey = 'cpamp_accounts_workspace_ui_v1';
+    const grid = () => renderer.root.findByProps({ 'aria-label': 'accounts.view_mode_grid' });
+    await act(async () => {
+      grid().props.onClick();
+      findButtonByText(renderer, 'accounts.account_display_full').props.onClick();
+    });
+    const search = mocks.navigate.mock.lastCall?.[0].search;
+    expect(search).toContain('layout=grid');
+    expect(search).toContain('display=masked');
+    await navigate(true, search);
+    await act(async () => {
+      renderer.root.findByType(LocalizedPaginationFooter).props.onPageChange(2);
+    });
+    mocks.navigate.mockClear();
+    await navigate(false, search);
+    await navigate(true, '');
+    expect(renderer.root.findByType(LocalizedPaginationFooter).props.currentPage).toBe(2);
+    expect(mocks.navigate).toHaveBeenCalledWith({ pathname: '/accounts', search }, { replace: true });
+    await navigate(true, search);
+    expect(grid().props['aria-pressed']).toBe(true);
+    expect(findButtonByText(renderer, 'accounts.account_display_masked')).toBeDefined();
+    expect(JSON.parse(storage.getItem(storageKey) ?? '{}')).toMatchObject({
+      layoutMode: 'grid',
+      accountDisplayMode: 'masked',
+    });
+
+    await navigate(false, search);
+    await navigate(true, '?layout=table&display=full');
+    expect(grid().props['aria-pressed']).toBe(false);
+    expect(JSON.parse(storage.getItem(storageKey) ?? '{}')).toMatchObject({
+      layoutMode: 'table',
+      accountDisplayMode: 'full',
+    });
   });
 
   it('resets omitted filters to defaults during later browser navigation', async () => {
