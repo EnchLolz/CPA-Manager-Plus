@@ -2493,15 +2493,7 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 		return AccountWindowUsageResponse{}, err
 	}
 
-	// Read coverage once for the union of requested ranges. Upgrade marks apply
-	// even with a projection. History-only slices always read raw events.
-	fromMS, toMS := req.Windows[0].FromMS, req.Windows[0].ToMS
-	for _, window := range req.Windows[1:] {
-		fromMS = min(fromMS, window.FromMS)
-		toMS = max(toMS, window.ToMS)
-	}
-	coverage, coverageErr := s.store.UsageArchives.RawCoverage(ctx, fromMS, toMS)
-	incomplete := accountWindowCoverageIncomplete(req.Windows, coverage, coverageErr, available, queries)
+	incomplete := s.accountWindowCoverage(ctx, req.Windows, available, queries)
 
 	totals, scopeResults := buildScopedAccountWindowUsageTotals(stats, req.Windows, prices)
 	items := make([]AccountWindowUsageItem, 0, len(req.Windows))
@@ -2553,36 +2545,93 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 	}, nil
 }
 
-// accountWindowCoverageIncomplete uses the retained day marks and, for raw
-// reads, the enclosing span of known deleted events. The latter is
-// conservative for sparse archives because the coverage API exposes only the
-// first and last deleted timestamps, not every deletion interval.
-func accountWindowCoverageIncomplete(windows []AccountWindowUsageTarget, coverage store.UsageArchiveRawCoverage, coverageErr error, projectionAvailable bool, queries []store.AccountWindowUsageQuery) []bool {
+// The union, upgrade marks and any interior probes must see one archive snapshot.
+func (s *Service) accountWindowCoverage(ctx context.Context, windows []AccountWindowUsageTarget, projected bool, queries []store.AccountWindowUsageQuery) []bool {
+	fromMS, toMS := windows[0].FromMS, windows[0].ToMS
+	for i := 1; i < len(windows); i++ {
+		fromMS = min(fromMS, windows[i].FromMS)
+		toMS = max(toMS, windows[i].ToMS)
+	}
+	tx, err := s.store.SQLDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return allWindowsIncomplete(len(windows))
+	}
+	defer func() { _ = tx.Rollback() }()
+	archives := s.store.UsageArchives
+	coverage, err := archives.RawCoverageBoundsTx(ctx, tx, fromMS, toMS)
+	if err != nil {
+		return allWindowsIncomplete(len(windows))
+	}
+	incomplete := accountWindowCoverageIncomplete(windows, coverage, projected, queries, func(from, to int64) (bool, error) {
+		return archives.HasDeletedRawTx(ctx, tx, from, to)
+	})
+	if err := tx.Commit(); err != nil {
+		return allWindowsIncomplete(len(windows))
+	}
+	return incomplete
+}
+
+func allWindowsIncomplete(n int) []bool {
+	flags := make([]bool, n)
+	for i := range flags {
+		flags[i] = true
+	}
+	return flags
+}
+
+func accountWindowCoverageIncomplete(windows []AccountWindowUsageTarget, coverage store.UsageArchiveRawCoverage, projected bool, queries []store.AccountWindowUsageQuery, hasDeleted func(int64, int64) (bool, error)) []bool {
 	incomplete := make([]bool, len(windows))
-	if projectionAvailable && coverage.RawDeletedEventCount > 0 {
-		for i := range queries {
-			q := &queries[i]
-			if q.HistoryScope != nil && q.FromMS <= coverage.MaxDeletedTimestampMS && q.ToMS > coverage.MinDeletedTimestampMS {
-				incomplete[q.RequestIndex] = true
+	for _, day := range coverage.IncompleteDays {
+		start, err := time.Parse("2006-01-02", day.Day)
+		if err != nil {
+			return allWindowsIncomplete(len(windows))
+		}
+		from, to := start.UnixMilli(), start.AddDate(0, 0, 1).UnixMilli()
+		for i := range windows {
+			if windows[i].FromMS < to && windows[i].ToMS > from {
+				incomplete[i] = true
 			}
 		}
 	}
-	for i, window := range windows {
-		if coverageErr != nil {
-			incomplete[i] = true
-			continue
+	if coverage.RawDeletedEventCount == 0 {
+		return incomplete
+	}
+
+	// Both extrema are actual deletions. Only a half-open range strictly
+	// between them needs a lookup; deletion evidence is global, not per account.
+	first, last := coverage.MinDeletedTimestampMS, coverage.MaxDeletedTimestampMS
+	if first <= 0 || last < first {
+		return allWindowsIncomplete(len(windows))
+	}
+	checked := make(map[[2]int64]bool)
+	check := func(index int, from, to int64) {
+		if incomplete[index] || to <= first || from > last {
+			return
 		}
-		if !projectionAvailable && coverage.RawDeletedEventCount > 0 &&
-			window.FromMS <= coverage.MaxDeletedTimestampMS && window.ToMS > coverage.MinDeletedTimestampMS {
-			incomplete[i] = true
-			continue
+		if from <= first || to > last {
+			incomplete[index] = true
+			return
 		}
-		for _, day := range coverage.IncompleteDays {
-			start, err := time.Parse("2006-01-02", day.Day)
-			if err != nil || (window.FromMS < start.AddDate(0, 0, 1).UnixMilli() && window.ToMS > start.UnixMilli()) {
-				incomplete[i] = true
-				break
+		key := [2]int64{from, to}
+		missing, ok := checked[key]
+		if !ok {
+			deleted, err := hasDeleted(from, to)
+			missing = err != nil || deleted
+			checked[key] = missing
+		}
+		incomplete[index] = missing
+	}
+	if projected {
+		// History-only slices still read raw events even with a projection.
+		for i := range queries {
+			q := &queries[i]
+			if q.HistoryScope != nil {
+				check(q.RequestIndex, q.FromMS, q.ToMS)
 			}
+		}
+	} else {
+		for i := range windows {
+			check(i, windows[i].FromMS, windows[i].ToMS)
 		}
 	}
 	return incomplete
