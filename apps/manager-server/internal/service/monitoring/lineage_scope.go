@@ -163,7 +163,7 @@ func (s *Service) foldLineageHistoryTotals(ctx context.Context, totals, core map
 			rangeKey := interval{from, to}
 			coverage, checked := coverageByRange[rangeKey]
 			if !checked && to > max(from, 1) {
-				raw, err := s.store.UsageArchives.RawCoverage(ctx, max(from, 1), to)
+				raw, err := s.store.UsageArchives.RawCoverageBounds(ctx, max(from, 1), to)
 				if err != nil {
 					return nil, err
 				}
