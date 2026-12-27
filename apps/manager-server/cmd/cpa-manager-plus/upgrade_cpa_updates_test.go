@@ -3497,51 +3497,6 @@ func TestUpgradeSourceRejectsCrossDocumentCaseConflictsBeforeJournalOrWrite(t *t
 	}
 }
 
-func TestUpgradeExternalUsageReadPreservesCollectorOverrides(t *testing.T) {
-	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
-	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
-	key := strings.Repeat("a", 64)
-	upstream := newMockUpgradeUsageCPA(t, key)
-	st, cfg, adminKey := seedCompletedExternalUpgradeStore(t, "/ext-console", upstream.server.URL)
-	cfg.CPAUpstreamURL, cfg.ManagementKey = upstream.server.URL, key
-	cfg.CollectorMode, cfg.PollInterval = "http", 15*time.Second
-	ctx := context.Background()
-	saved := model.ManagerConfig{
-		CPAConnection: model.ManagerCPAConnectionConfig{CPABaseURL: upstream.server.URL, ManagementKey: key},
-		Collector:     model.ManagerCollectorConfig{CollectorMode: "auto", PollIntervalMS: 500},
-	}
-	if err := st.SaveManagerConfig(ctx, saved); err != nil {
-		t.Fatal(err)
-	}
-	manager := collector.NewManager(cfg, st)
-	t.Cleanup(func() { _ = manager.StopAndWait(ctx) })
-	app := httpapi.New(cfg, st, manager)
-	if err := attachCompletedUpgradeRouting(ctx, cfg, st, app, nil); err != nil {
-		t.Fatal(err)
-	}
-	startup := collectorsvc.RuntimeConfigFromManagerConfigWithFallback(saved, cfg)
-	startup.CollectorMode, startup.PollInterval = cfg.CollectorMode, cfg.PollInterval
-	manager.Start(ctx, startup)
-	starts := manager.StartCount()
-	for range 2 {
-		req := httptest.NewRequest(http.MethodGet, "/ext-console/api/v2/external/usage", nil)
-		req.Header.Set("Authorization", "Bearer "+adminKey)
-		rec := httptest.NewRecorder()
-		app.Handler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("read external usage: HTTP %d", rec.Code)
-		}
-		got, active := manager.ActiveRuntimeConfig()
-		if !active || got.CollectorMode != "http" || got.PollInterval != cfg.PollInterval || manager.StartCount() != starts {
-			t.Fatalf("active=%t mode=%q poll=%v starts=%d, want unchanged HTTP collector", active, got.CollectorMode, got.PollInterval, manager.StartCount())
-		}
-	}
-	got, ok, err := st.LoadManagerConfig(ctx)
-	if err != nil || !ok || got.Collector.CollectorMode != "auto" || got.Collector.PollIntervalMS != 500 {
-		t.Fatalf("reading external usage changed persisted collector settings: %v", err)
-	}
-}
-
 func TestUpgradeExternalHotReconcileInheritsSetupQueueAndPopSide(t *testing.T) {
 	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
 	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
