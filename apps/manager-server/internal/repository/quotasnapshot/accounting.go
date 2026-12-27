@@ -27,6 +27,8 @@ type QuotaProjectionQuery struct {
 type QuotaProjection struct {
 	Accounting *model.AccountQuotaAccountingCycle
 	Forecast   *model.AccountQuotaForecastSegment
+	// CorrectedActiveCycle is set only for a verified legacy idle boundary.
+	CorrectedActiveCycle *model.AccountQuotaCycle
 }
 
 type projectionCycle struct {
@@ -42,6 +44,7 @@ type projectionTrack struct {
 	currentCount, previousCount    int
 	incomplete, previousIncomplete bool
 	samples, previousSamples       []projectionSample
+	legacyOpeningBlocked           bool
 }
 
 type projectionSample struct {
@@ -74,6 +77,9 @@ func (r *repository) ProjectQuotaWindows(ctx context.Context, queries []QuotaPro
 			return nil, err
 		}
 		if err := r.loadProjectionSamples(ctx, tracks); err != nil {
+			return nil, err
+		}
+		if err := r.rejectLegacyActiveOpeningConflicts(ctx, tracks); err != nil {
 			return nil, err
 		}
 		for i := range tracks {
@@ -248,6 +254,52 @@ func (r *repository) loadProjectionSamples(ctx context.Context, tracks []project
 	return nil
 }
 
+// Read only the prefix missed by the ordinary active guard floor, and only
+// when the attached evidence can otherwise correct a legacy cycle. This
+// doesn't use the ordinary projection's evidence budget.
+func (r *repository) rejectLegacyActiveOpeningConflicts(ctx context.Context, tracks []projectionTrack) error {
+	var args []any
+	for i := range tracks {
+		t := &tracks[i]
+		if t.selected.Provider != "antigravity" || t.currentCount != 1 || t.incomplete {
+			continue
+		}
+		cycle := t.cycles[0]
+		floor := max(t.query.ValidFromMS, *cycle.ScheduledStartMS)
+		if floor >= cycle.firstObservedMS {
+			continue
+		}
+		if _, _, ok := t.legacyAntigravityPeriod(cycle, t.samples, t.samples, t.previousHead(), nil); ok {
+			args = append(args, i, t.selected.ID, floor, cycle.firstObservedMS-1)
+		}
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	rows, err := r.queryLateProjectionSamples(ctx, args, projectionLateLimit)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	last, n := -1, 0
+	for rows.Next() {
+		i, _, s, err := scanProjectionSample(rows, tracks, false)
+		if err != nil {
+			return err
+		}
+		if i != last {
+			last, n = i, 0
+		}
+		n++
+		t := &tracks[i]
+		used, ok := projectionUsed(s.AccountQuotaSnapshot)
+		if n > projectionLateLimit || (ok && used > 0 && t.lateBelongsTo(s, t.cycles[0])) {
+			t.legacyOpeningBlocked = true
+		}
+	}
+	return rows.Err()
+}
+
 // Late unassigned rows are guard evidence only. Match the full stored window
 // identity and the activation-era floor; never use a different credential's or
 // generation's observations to establish a period, refill, or baseline.
@@ -315,7 +367,7 @@ func collectProjectionSamples(rows *sql.Rows, tracks []projectionTrack) error {
 		if fragment < 0 {
 			if n > projectionLateLimit {
 				t.incomplete, t.previousIncomplete = true, true
-			} else if t.lateBelongsTo(s, t.cycles[0]) {
+			} else if t.lateBelongsTo(s, t.cycles[0]) || t.legacyActiveTailGuard(s) {
 				t.samples = append(t.samples, s)
 			} else if t.previousCount > 0 && t.lateBelongsTo(s, t.cycles[t.currentCount]) {
 				t.previousSamples = append(t.previousSamples, s)
@@ -357,11 +409,35 @@ func scanProjectionSample(rows *sql.Rows, tracks []projectionTrack, includeHisto
 		s.UsedValue, s.LimitValue = float64Pointer(usedValue), float64Pointer(limitValue)
 		s.ResetCreditsAvailable = int64Pointer(resetCredits)
 		// Shared Claude snapshots already preserve original input timing.
-		// Other refill providers can inherit geometry in rc4; a matching
-		// fingerprint is the witness that this observation supplied it.
-		s.canonicalized = s.ContentHash == "" || model.QuotaSnapshotContentHash(s.AccountQuotaSnapshot) != s.ContentHash
+		// Other refill providers could have canonicalized geometry in earlier
+		// versions; require either an exact fingerprint match or a verified
+		// small-jitter shift witness before trusting stored timing.
+		if s.ContentHash == "" {
+			s.canonicalized = true
+		} else if model.QuotaSnapshotContentHash(s.AccountQuotaSnapshot) != s.ContentHash {
+			s.canonicalized = !recoverCanonicalizedProjectionSample(&s)
+		}
 	}
 	return
+}
+
+func recoverCanonicalizedProjectionSample(s *projectionSample) bool {
+	if !isReliableLifecycleBoundary(s.AccountQuotaSnapshot) {
+		return false
+	}
+	allowSubsecond := s.Provider == "claude" || *s.CycleStartMS%1000 != 0 || *s.CycleEndMS%1000 != 0
+	origStart, origEnd, origAccuracy, ok := model.RecoverCanonicalizedQuotaSnapshotBoundary(
+		s.AccountQuotaSnapshot,
+		projectionRoundingJitterMS,
+		allowSubsecond,
+	)
+	if !ok {
+		return false
+	}
+	s.CycleStartMS = &origStart
+	s.CycleEndMS = &origEnd
+	s.BoundaryAccuracy = origAccuracy
+	return true
 }
 
 func (t *projectionTrack) lateBelongsTo(s projectionSample, c projectionCycle) bool {
