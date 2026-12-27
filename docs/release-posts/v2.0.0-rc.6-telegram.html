@@ -1,0 +1,20 @@
+🚀 <b>12 月 27 日 · v2.0.0-rc.6（v2 第六个候选版）</b>
+
+✨ <b>更新内容</b>
+
+• 恢复配额提前重置或空窗后的上一个周期用量展示（#1556），并消除因窗口外稀疏归档删除触发的「历史不完整」误报（#1564），Codex、Claude 与 Antigravity 历史周期核对更准确。
+• 修复返回凭证管理页时视图模式、脱敏状态与分页被重置的问题，并隔离监控中心下钻筛选，不再覆盖已保存偏好（#1560，修复 #1555）。
+• 明晰「账号关联」扫描进度与等待原因（#1562），区分升级校验、历史回填与等待首次新流量状态，并新增页头筛选与完整账号显示切换。
+• 统一系统更新页的 CPA 引擎与 CPAMP 版本说明展示及移动端排版（#1565），同时整合内嵌数据库索引维护状态、进度、明细与延后重开控制（#1566）。
+• 为 Full Web 控制台提供按管理前缀生效的 Web App Manifest（#1567），修复添加到 iOS 主屏幕后跨页跳转退回内嵌浏览器工具栏的问题。
+
+⚠️ <b>注意事项</b>
+
+• <b>Beta 与 RC 更新通道均可收到此版本</b>；1.x 生产稳定版与 <code>seakee/cpa-manager-plus:latest</code> 完全不受影响。
+• 升级前请停写并完整备份数据目录、数据库、<code>data.key</code>、配置与认证文件；回退须恢复升级前的同一套完整备份，1.x 用户请按<a href="https://cpamp-docs.seakee.dev/next/">迁移指南</a>操作。
+• RC 仅发布精确镜像标签 <code>2.0.0-rc.6</code> 与 <code>2.0.0-rc.6-full</code>（不更新 <code>:beta</code> / <code>:latest</code>），内置 CPA 继续为 <code>v8.1.29</code>。
+
+💬 <b>欢迎体验与反馈</b>
+• 问题与建议：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a> · <a href="https://t.me/cpa_mp">Telegram 群</a> · <a href="https://qm.qq.com/q/p75iBd47Xc">QQ 群</a>
+
+📖 <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.6/docs/release-notes/v2.0.0-rc.6-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.6/docs/release-notes/v2.0.0-rc.6-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.6/docs/release-notes/v2.0.0-rc.6-ja.md">日本語</a> · <a href="https://cpamp-docs.seakee.dev/next/">v2 文档</a>
