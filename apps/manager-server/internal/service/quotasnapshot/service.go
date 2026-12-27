@@ -461,7 +461,9 @@ func (s *Service) stabilizeNewDerivedFixedBoundaries(
 	for writeIndex := range writes {
 		for snapshotIndex := range writes[writeIndex].Snapshots {
 			snapshot := writes[writeIndex].Snapshots[snapshotIndex]
-			if !isDerivedResponseHeaderFixedBoundary(snapshot) || isClaudeSharedWindow(snapshot) {
+			// Lifecycle can stabilize the cycle without changing the reported
+			// boundary used by Claude and Antigravity projection proofs.
+			if !isDerivedResponseHeaderFixedBoundary(snapshot) || snapshot.Provider == "claude" || snapshot.Provider == "antigravity" {
 				continue
 			}
 			key := snapshotAccountProviderKey{
@@ -690,6 +692,15 @@ func (s *Service) projectQuotaWindows(ctx context.Context, items []QueryItem, no
 			w := &item.Windows[i]
 			p := projections[w.projectionQuery]
 			w.AccountingCycle, w.ForecastSegment = p.Accounting, p.Forecast
+			if corrected := p.CorrectedActiveCycle; corrected != nil && w.CurrentCycle != nil && corrected.ID == w.CurrentCycle.ID {
+				w.CurrentCycle.ScheduledStartMS = copyInt64Pointer(corrected.ScheduledStartMS)
+				w.CurrentCycle.ScheduledEndMS = copyInt64Pointer(corrected.ScheduledEndMS)
+				w.CurrentCycle.ActualStartMS = corrected.ActualStartMS
+				w.CurrentCycle.BoundaryAccuracy, w.BoundaryAccuracy = corrected.BoundaryAccuracy, corrected.BoundaryAccuracy
+				start := corrected.ActualStartMS
+				w.CycleStartMS, w.CycleEndMS = &start, copyInt64Pointer(corrected.ScheduledEndMS)
+				w.Stale = *w.CycleEndMS <= nowMS || w.Availability == "pending_absent" || w.Availability == "inactive"
+			}
 			// Only the service can see an already-vetted, full scheduled predecessor
 			// from a different activation. Do not share it with other rows.
 			if prev, cycle := w.PreviousCycle, w.AccountingCycle; cycle != nil && cycle.Complete && cycle.RefillCount == 0 &&
