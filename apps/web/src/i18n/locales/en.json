@@ -236,6 +236,8 @@
     "manager": "CPAMP Manager",
     "manager_fact": "Manager authentication and API routing are independent from gateway readiness.",
     "gateway": "CPA gateway",
+    "management_reachable": "Management API reachable",
+    "external_probe": "This check contacts the CPA Management API. It does not test inference.",
     "unknown": "Unknown",
     "ready": "Ready for gateway requests",
     "not_ready": "Not ready for gateway requests",

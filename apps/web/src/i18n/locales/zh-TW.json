@@ -236,6 +236,8 @@
     "manager": "CPAMP Manager",
     "manager_fact": "Manager 驗證與 API 路由獨立於閘道就緒狀態。",
     "gateway": "CPA 閘道",
+    "management_reachable": "管理介面可連線",
+    "external_probe": "僅檢查 CPA 管理介面是否可連線，未測試推論請求。",
     "unknown": "未知",
     "ready": "已就緒，可接收閘道請求",
     "not_ready": "未就緒，無法接收閘道請求",

@@ -168,6 +168,8 @@ flowchart LR
 
 **`-full`**（固定 CPA 同梱：`v2.0.0-rc.1+` は `v8.1.29`、`v2.0.0-beta.3`–`beta.7` は `v8.1.12`）または **`slim`**（`-full` なし、既存 CPA `>= v8.0.55` へ接続）を選択できます。**External** モードではモデルクライアントは引き続き外部 CPA エンドポイントへ直接接続します。
 
+External モードの実行状態ページに表示される **Management API reachable** は、Manager が CPA 管理 API に接続できたことを示します。モデルの推論が可能かどうかは確認しません。確認に失敗した場合、前回の成功結果ではなく **Unknown** と表示します。
+
 <details>
 <summary><strong>1.x → v2 オフライン移行・60 秒トライアルロールバック・2027-01-01 CPA <code>/v0/management</code> 廃止対応</strong></summary>
 
