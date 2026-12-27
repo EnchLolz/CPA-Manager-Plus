@@ -3551,79 +3551,93 @@ export function ManagerUpdatePage({
       cpa.unresolved &&
       ['submitting', 'accepted', 'running'].includes(cpa.stage)
   );
-  const cpaPreparedWaiting = Boolean(
-    cpa.status?.mode !== 'external' && cpa.stage === 'prepared'
+  const cpaEmbedded = cpa.available && cpa.status?.mode === 'embedded';
+  const cpaPreparedWaiting = Boolean(cpaEmbedded && cpa.stage === 'prepared');
+  const cpampHasCandidate = Boolean(available && info && !readyToActivateVersion);
+  const cpaHasCandidate = Boolean(
+    cpaEmbedded && cpa.status?.state === 'update_available' && !cpaPreparedWaiting
   );
-  const availableUpdateCount =
-    Number(Boolean((state === 'update_available' && info) || readyToActivateVersion)) +
-    Number(cpa.status?.state === 'update_available' || cpaPreparedWaiting);
+  const stagedUpdateCount = Number(Boolean(readyToActivateVersion)) + Number(cpaPreparedWaiting);
+  const newVersionCount = Number(cpampHasCandidate) + Number(cpaHasCandidate);
   const showControlSummary = Boolean(
     status ||
       cpa.status ||
+      cpampHasWarning ||
+      cpaHasWarning ||
       recoveryRequired ||
       ambiguousLocked ||
       cpampUpdating ||
       cpaUpdating
   );
-  const cpampHealthyOrBenign =
-    state === 'up_to_date' ||
-    state === 'ahead_of_channel' ||
-    isBenignChannelUnpublished ||
-    Boolean(slotCompleted);
-  const cpaHealthyOrAbsent =
-    !cpa.available ||
-    cpa.status?.mode === 'external' ||
-    cpa.status?.state === 'up_to_date' ||
-    cpa.status?.state === 'ahead_of_stable';
+  const cpampConfirmed = Boolean(
+    available &&
+      !isBenignChannelUnpublished &&
+      (state === 'up_to_date' || state === 'ahead_of_channel' || Boolean(info))
+  );
+  const cpaConfirmed = Boolean(
+    cpaEmbedded &&
+      (cpa.status?.state === 'up_to_date' ||
+        cpa.status?.state === 'ahead_of_stable' ||
+        cpa.status?.state === 'update_available')
+  );
+  const cpaExternal = cpa.available && cpa.status?.mode === 'external';
+  const partiallyChecked = !cpampConfirmed || (!cpaConfirmed && !cpaExternal);
+  const coverageLabel = isBenignChannelUnpublished
+    ? t('manager_updates.control_summary_channel_unpublished')
+    : partiallyChecked
+      ? t('manager_updates.control_summary_partial')
+      : '';
 
-  const overallControl: {
+  const overallControl = ((): {
     tone: 'is-danger' | 'is-warning' | 'is-info' | 'is-success' | 'is-neutral';
     label: string;
-  } = recoveryRequired
-    ? { tone: 'is-danger', label: t('manager_updates.slot_recovery_required_title') }
-    : ambiguousLocked
-      ? { tone: 'is-warning', label: t('manager_updates.slot_switch_ambiguous_title') }
-      : cpampUpdating
-        ? {
-            tone: 'is-info',
-            label: t(
-              reconnect?.action === 'rollback'
-                ? 'manager_updates.control_summary_rolling_back_cpamp'
-                : 'manager_updates.control_summary_updating_cpamp'
-            ),
-          }
-        : cpaUpdating
-          ? { tone: 'is-info', label: t('manager_updates.control_summary_updating_cpa') }
-          : cpampHasWarning || cpaHasWarning
-            ? { tone: 'is-warning', label: t('manager_updates.control_summary_check_attention') }
-            : availableUpdateCount > 0
-              ? {
-                  tone: 'is-info',
-                  label: t('manager_updates.control_summary_updates_available', {
-                    count: availableUpdateCount,
-                  }),
-                }
-              : cpampHealthyOrBenign && cpaHealthyOrAbsent
-                ? { tone: 'is-success', label: t('manager_updates.control_summary_all_normal') }
-                : { tone: 'is-neutral', label: t('manager_updates.not_checked_short') };
+  } => {
+    if (recoveryRequired) {
+      return { tone: 'is-danger', label: t('manager_updates.slot_recovery_required_title') };
+    }
+    if (ambiguousLocked) {
+      return { tone: 'is-warning', label: t('manager_updates.slot_switch_ambiguous_title') };
+    }
+    if (cpampUpdating) {
+      return {
+        tone: 'is-info',
+        label: t(reconnect?.action === 'rollback'
+          ? 'manager_updates.control_summary_rolling_back_cpamp'
+          : 'manager_updates.control_summary_updating_cpamp'),
+      };
+    }
+    if (cpaUpdating) {
+      return { tone: 'is-info', label: t('manager_updates.control_summary_updating_cpa') };
+    }
+    if (cpampHasWarning || cpaHasWarning) {
+      return { tone: 'is-warning', label: t('manager_updates.control_summary_check_attention') };
+    }
+    if (newVersionCount > 0 || stagedUpdateCount > 0) {
+      const label = [
+        newVersionCount > 0 && t('manager_updates.control_summary_updates_available', { count: newVersionCount }),
+        stagedUpdateCount > 0 && t('manager_updates.control_summary_ready_to_activate', { count: stagedUpdateCount }),
+        coverageLabel,
+      ].filter(Boolean).join(' · ');
+      return { tone: 'is-info', label };
+    }
+    if (isBenignChannelUnpublished || (partiallyChecked && (cpampConfirmed || cpaConfirmed || cpaExternal))) {
+      return { tone: 'is-neutral', label: coverageLabel };
+    }
+    if (cpaExternal && cpampConfirmed) {
+      return { tone: 'is-neutral', label: t('manager_updates.control_summary_external_cpa') };
+    }
+    if (cpampConfirmed && cpaConfirmed) {
+      return {
+        tone: 'is-success',
+        label: t(state === 'up_to_date' && cpa.status?.state === 'up_to_date'
+          ? 'manager_updates.control_summary_all_normal'
+          : 'manager_updates.control_summary_no_updates'),
+      };
+    }
+    return { tone: 'is-neutral', label: t('manager_updates.not_checked_short') };
+  })();
   const overallStatusTone = overallControl.tone;
   const controlSummaryLabel = overallControl.label;
-
-  const latestCheckedDate = (() => {
-    const validCPAMP =
-      checkedAt && Number.isFinite(checkedAt.getTime()) && checkedAt.getUTCFullYear() > 1
-        ? checkedAt
-        : null;
-    const validCPA =
-      cpa.status?.mode !== 'external' && hasCPAPriorCache && cpaCheckedAt ? cpaCheckedAt : null;
-    if (validCPAMP && validCPA) {
-      return validCPAMP.getTime() >= validCPA.getTime() ? validCPAMP : validCPA;
-    }
-    return validCPAMP || validCPA;
-  })();
-  const latestCheckedTime = latestCheckedDate
-    ? formatDateTime(latestCheckedDate, i18n.language)
-    : '';
 
   const cardStatusTone = recoveryRequired
     ? 'is-danger'
@@ -3631,14 +3645,14 @@ export function ManagerUpdatePage({
       ? 'is-info'
       : ambiguousLocked
         ? 'is-warning'
-        : state === 'update_available' && info
+        : readyToActivateVersion
           ? 'is-info'
-          : readyToActivateVersion
+          : state === 'update_available' && info
             ? 'is-info'
             : slotCompleted
               ? 'is-success'
               : isBenignChannelUnpublished
-                ? 'is-success'
+                ? 'is-neutral'
                 : actionableCPAMPFailure
                   ? 'is-warning'
                   : !available || !status
@@ -3678,16 +3692,16 @@ export function ManagerUpdatePage({
         )
       : ambiguousLocked
         ? t('manager_updates.badge_attention')
-        : state === 'update_available' && info
-          ? t('manager_updates.available_badge')
-          : readyToActivateVersion
-            ? t('manager_updates.badge_staged_ready')
-            : slotCompleted || isBenignChannelUnpublished || state === 'up_to_date'
-              ? t('manager_updates.badge_latest')
+        : readyToActivateVersion
+          ? t('manager_updates.badge_staged_ready')
+          : state === 'update_available' && info
+            ? t('manager_updates.available_badge')
+            : isBenignChannelUnpublished
+              ? t('manager_updates.badge_channel_unpublished')
               : actionableCPAMPFailure
                 ? t('manager_updates.badge_attention')
-                : !available || !status
-                  ? t('manager_updates.badge_pending')
+                : slotCompleted || state === 'up_to_date'
+                  ? t('manager_updates.badge_latest')
                   : state === 'ahead_of_channel'
                     ? t('manager_updates.badge_ahead')
                     : state === 'unknown_version'
@@ -3943,8 +3957,6 @@ export function ManagerUpdatePage({
     if (!cpampLiveProgressActive && !showStagedCallout && !showAvailableCallout) {
       if (showSchemaBlockedControl) {
         parts.push(t('manager_updates.footer_status_schema_blocked'));
-      } else if (isBenignChannelUnpublished) {
-        parts.push(t('manager_updates.plaque_channel_no_newer'));
       } else if (state === 'up_to_date') {
         parts.push(t('manager_updates.up_to_date'));
       } else if (state === 'ahead_of_channel') {
@@ -3960,7 +3972,10 @@ export function ManagerUpdatePage({
         parts.push(t('manager_updates.footer_status_unsupported'));
       }
     }
-    return parts.join(' · ');
+    if (checkedTime) {
+      parts.push(t('manager_updates.last_successful_check', { time: checkedTime }));
+    }
+    return parts.map((part) => part.replace(/[。.]$/, '')).join(' · ');
   })();
 
   const trialTotalSeconds = reconnect?.trialTimeoutSeconds ?? 60;
@@ -4028,6 +4043,9 @@ export function ManagerUpdatePage({
     <div className={styles.page}>
       <PageControlBar
         as="header"
+        topRowClassName={styles.controlBarTopRow}
+        leadingClassName={styles.controlBarLeadingSlot}
+        actionsClassName={styles.controlBarActionsSlot}
         leading={
           <div className={styles.controlBarLeading}>
             <span className={`status-dot ${overallStatusTone}`} aria-hidden="true" />
@@ -4035,11 +4053,6 @@ export function ManagerUpdatePage({
             {showControlSummary && (
               <span className={`${styles.controlMetaChip} ${styles[overallStatusTone]}`}>
                 {controlSummaryLabel}
-              </span>
-            )}
-            {latestCheckedTime && (
-              <span className={styles.controlMetaTime}>
-                {t('manager_updates.last_checked', { time: latestCheckedTime })}
               </span>
             )}
           </div>
