@@ -34,7 +34,7 @@ func TestApplyAdminDocumentCSPStampsEveryScript(t *testing.T) {
 	if nonce == "" || !strings.Contains(body, `nonce="`+nonce+`"`) {
 		t.Fatalf("policy nonce %q absent from document", nonce)
 	}
-	for _, directive := range []string{"worker-src 'self'", "object-src 'none'", "base-uri 'none'", "frame-src 'self'", "frame-ancestors 'self'", "form-action 'self'", "connect-src 'self'"} {
+	for _, directive := range []string{"worker-src 'self'", "object-src 'none'", "base-uri 'none'", "frame-src 'self'", "frame-ancestors 'self'", "form-action 'self'", "manifest-src 'self'", "connect-src 'self'"} {
 		if !strings.Contains(policy, directive) {
 			t.Fatalf("policy missing %q: %s", directive, policy)
 		}
