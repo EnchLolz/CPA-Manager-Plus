@@ -72,6 +72,7 @@ func documentCSP(nonce string) string {
 	policy.WriteString("style-src " + adminDocumentStyleSources + "; ")
 	policy.WriteString("img-src " + adminDocumentImageSources + "; ")
 	policy.WriteString("font-src " + adminDocumentFontSources + "; ")
+	policy.WriteString("manifest-src 'self'; ")
 	policy.WriteString("connect-src 'self'")
 	return policy.String()
 }

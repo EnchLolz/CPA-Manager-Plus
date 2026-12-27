@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
 import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
 import { PageControlBar } from '@/components/common/PageControlBar';
+import { DatabaseMaintenanceOfflineSteps } from '@/components/common/DatabaseMaintenanceOfflineSteps';
 import {
   formatMaintenanceCount,
   getDatabaseMaintenanceProgressPercent,
@@ -27,6 +28,8 @@ import type { DrawerStatusTone } from '@/components/common/WorkspaceDrawer';
 import {
   IconArrowUpFromLine,
   IconCheck,
+  IconChevronDown,
+  IconChevronUp,
   IconCopy,
   IconExternalLink,
   IconFileText,
@@ -42,7 +45,7 @@ import {
 } from '@/features/dashboard/versionReleaseLinks';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { copyToClipboard } from '@/utils/clipboard';
-import { formatDateTime } from '@/utils/format';
+import { formatDateTime, formatFileSize } from '@/utils/format';
 import { isValidHttpsCDNPrefix } from './cpaUpdateApi';
 import {
   activateManagerSlot,
@@ -408,6 +411,12 @@ export function ManagerUpdatePage({
     key: string;
   } | null>(null);
   const [confirmingMaintenanceGap, setConfirmingMaintenanceGap] = useState(false);
+  const [maintenanceDetailsOpen, setMaintenanceDetailsOpen] = useState(false);
+  const latestInlineMaintenanceRef = useRef({
+    scope: '',
+    key: '',
+    canControl: false,
+  });
   const connectionBase = connection?.base || '';
   const connectionKey = connection?.key || '';
   const hasConnection = Boolean(connectionBase && connectionKey);
@@ -3542,79 +3551,93 @@ export function ManagerUpdatePage({
       cpa.unresolved &&
       ['submitting', 'accepted', 'running'].includes(cpa.stage)
   );
-  const cpaPreparedWaiting = Boolean(
-    cpa.status?.mode !== 'external' && cpa.stage === 'prepared'
+  const cpaEmbedded = cpa.available && cpa.status?.mode === 'embedded';
+  const cpaPreparedWaiting = Boolean(cpaEmbedded && cpa.stage === 'prepared');
+  const cpampHasCandidate = Boolean(available && info && !readyToActivateVersion);
+  const cpaHasCandidate = Boolean(
+    cpaEmbedded && cpa.status?.state === 'update_available' && !cpaPreparedWaiting
   );
-  const availableUpdateCount =
-    Number(Boolean((state === 'update_available' && info) || readyToActivateVersion)) +
-    Number(cpa.status?.state === 'update_available' || cpaPreparedWaiting);
+  const stagedUpdateCount = Number(Boolean(readyToActivateVersion)) + Number(cpaPreparedWaiting);
+  const newVersionCount = Number(cpampHasCandidate) + Number(cpaHasCandidate);
   const showControlSummary = Boolean(
     status ||
       cpa.status ||
+      cpampHasWarning ||
+      cpaHasWarning ||
       recoveryRequired ||
       ambiguousLocked ||
       cpampUpdating ||
       cpaUpdating
   );
-  const cpampHealthyOrBenign =
-    state === 'up_to_date' ||
-    state === 'ahead_of_channel' ||
-    isBenignChannelUnpublished ||
-    Boolean(slotCompleted);
-  const cpaHealthyOrAbsent =
-    !cpa.available ||
-    cpa.status?.mode === 'external' ||
-    cpa.status?.state === 'up_to_date' ||
-    cpa.status?.state === 'ahead_of_stable';
+  const cpampConfirmed = Boolean(
+    available &&
+      !isBenignChannelUnpublished &&
+      (state === 'up_to_date' || state === 'ahead_of_channel' || Boolean(info))
+  );
+  const cpaConfirmed = Boolean(
+    cpaEmbedded &&
+      (cpa.status?.state === 'up_to_date' ||
+        cpa.status?.state === 'ahead_of_stable' ||
+        cpa.status?.state === 'update_available')
+  );
+  const cpaExternal = cpa.available && cpa.status?.mode === 'external';
+  const partiallyChecked = !cpampConfirmed || (!cpaConfirmed && !cpaExternal);
+  const coverageLabel = isBenignChannelUnpublished
+    ? t('manager_updates.control_summary_channel_unpublished')
+    : partiallyChecked
+      ? t('manager_updates.control_summary_partial')
+      : '';
 
-  const overallControl: {
+  const overallControl = ((): {
     tone: 'is-danger' | 'is-warning' | 'is-info' | 'is-success' | 'is-neutral';
     label: string;
-  } = recoveryRequired
-    ? { tone: 'is-danger', label: t('manager_updates.slot_recovery_required_title') }
-    : ambiguousLocked
-      ? { tone: 'is-warning', label: t('manager_updates.slot_switch_ambiguous_title') }
-      : cpampUpdating
-        ? {
-            tone: 'is-info',
-            label: t(
-              reconnect?.action === 'rollback'
-                ? 'manager_updates.control_summary_rolling_back_cpamp'
-                : 'manager_updates.control_summary_updating_cpamp'
-            ),
-          }
-        : cpaUpdating
-          ? { tone: 'is-info', label: t('manager_updates.control_summary_updating_cpa') }
-          : cpampHasWarning || cpaHasWarning
-            ? { tone: 'is-warning', label: t('manager_updates.control_summary_check_attention') }
-            : availableUpdateCount > 0
-              ? {
-                  tone: 'is-info',
-                  label: t('manager_updates.control_summary_updates_available', {
-                    count: availableUpdateCount,
-                  }),
-                }
-              : cpampHealthyOrBenign && cpaHealthyOrAbsent
-                ? { tone: 'is-success', label: t('manager_updates.control_summary_all_normal') }
-                : { tone: 'is-neutral', label: t('manager_updates.not_checked_short') };
+  } => {
+    if (recoveryRequired) {
+      return { tone: 'is-danger', label: t('manager_updates.slot_recovery_required_title') };
+    }
+    if (ambiguousLocked) {
+      return { tone: 'is-warning', label: t('manager_updates.slot_switch_ambiguous_title') };
+    }
+    if (cpampUpdating) {
+      return {
+        tone: 'is-info',
+        label: t(reconnect?.action === 'rollback'
+          ? 'manager_updates.control_summary_rolling_back_cpamp'
+          : 'manager_updates.control_summary_updating_cpamp'),
+      };
+    }
+    if (cpaUpdating) {
+      return { tone: 'is-info', label: t('manager_updates.control_summary_updating_cpa') };
+    }
+    if (cpampHasWarning || cpaHasWarning) {
+      return { tone: 'is-warning', label: t('manager_updates.control_summary_check_attention') };
+    }
+    if (newVersionCount > 0 || stagedUpdateCount > 0) {
+      const label = [
+        newVersionCount > 0 && t('manager_updates.control_summary_updates_available', { count: newVersionCount }),
+        stagedUpdateCount > 0 && t('manager_updates.control_summary_ready_to_activate', { count: stagedUpdateCount }),
+        coverageLabel,
+      ].filter(Boolean).join(' · ');
+      return { tone: 'is-info', label };
+    }
+    if (isBenignChannelUnpublished || (partiallyChecked && (cpampConfirmed || cpaConfirmed || cpaExternal))) {
+      return { tone: 'is-neutral', label: coverageLabel };
+    }
+    if (cpaExternal && cpampConfirmed) {
+      return { tone: 'is-neutral', label: t('manager_updates.control_summary_external_cpa') };
+    }
+    if (cpampConfirmed && cpaConfirmed) {
+      return {
+        tone: 'is-success',
+        label: t(state === 'up_to_date' && cpa.status?.state === 'up_to_date'
+          ? 'manager_updates.control_summary_all_normal'
+          : 'manager_updates.control_summary_no_updates'),
+      };
+    }
+    return { tone: 'is-neutral', label: t('manager_updates.not_checked_short') };
+  })();
   const overallStatusTone = overallControl.tone;
   const controlSummaryLabel = overallControl.label;
-
-  const latestCheckedDate = (() => {
-    const validCPAMP =
-      checkedAt && Number.isFinite(checkedAt.getTime()) && checkedAt.getUTCFullYear() > 1
-        ? checkedAt
-        : null;
-    const validCPA =
-      cpa.status?.mode !== 'external' && hasCPAPriorCache && cpaCheckedAt ? cpaCheckedAt : null;
-    if (validCPAMP && validCPA) {
-      return validCPAMP.getTime() >= validCPA.getTime() ? validCPAMP : validCPA;
-    }
-    return validCPAMP || validCPA;
-  })();
-  const latestCheckedTime = latestCheckedDate
-    ? formatDateTime(latestCheckedDate, i18n.language)
-    : '';
 
   const cardStatusTone = recoveryRequired
     ? 'is-danger'
@@ -3622,14 +3645,14 @@ export function ManagerUpdatePage({
       ? 'is-info'
       : ambiguousLocked
         ? 'is-warning'
-        : state === 'update_available' && info
+        : readyToActivateVersion
           ? 'is-info'
-          : readyToActivateVersion
+          : state === 'update_available' && info
             ? 'is-info'
             : slotCompleted
               ? 'is-success'
               : isBenignChannelUnpublished
-                ? 'is-success'
+                ? 'is-neutral'
                 : actionableCPAMPFailure
                   ? 'is-warning'
                   : !available || !status
@@ -3669,16 +3692,16 @@ export function ManagerUpdatePage({
         )
       : ambiguousLocked
         ? t('manager_updates.badge_attention')
-        : state === 'update_available' && info
-          ? t('manager_updates.available_badge')
-          : readyToActivateVersion
-            ? t('manager_updates.badge_staged_ready')
-            : slotCompleted || isBenignChannelUnpublished || state === 'up_to_date'
-              ? t('manager_updates.badge_latest')
+        : readyToActivateVersion
+          ? t('manager_updates.badge_staged_ready')
+          : state === 'update_available' && info
+            ? t('manager_updates.available_badge')
+            : isBenignChannelUnpublished
+              ? t('manager_updates.badge_channel_unpublished')
               : actionableCPAMPFailure
                 ? t('manager_updates.badge_attention')
-                : !available || !status
-                  ? t('manager_updates.badge_pending')
+                : slotCompleted || state === 'up_to_date'
+                  ? t('manager_updates.badge_latest')
                   : state === 'ahead_of_channel'
                     ? t('manager_updates.badge_ahead')
                     : state === 'unknown_version'
@@ -3849,6 +3872,49 @@ export function ManagerUpdatePage({
         inlineMaintenanceCompletedAfterUpdate ||
         (inlineMaintenance.required && !inlineMaintenanceDismissed))
   );
+  const showRestoreDeferredMaintenance = Boolean(
+    inlineMaintenance &&
+      inlineMaintenanceExecution &&
+      inlineMaintenance.required &&
+      !inlineMaintenanceActive &&
+      inlineMaintenanceDismissed
+  );
+  const cpampHasPrimaryUpdateCTA = Boolean(
+    showStagedCallout || (showAvailableCallout && directSlotUpgradeReady)
+  );
+  const cpaHasPrimaryUpdateCTA = Boolean(
+    cpa.status?.mode !== 'external' &&
+      ((cpa.status?.state === 'update_available' && !cpa.unresolved) ||
+        cpaPreparedWaiting ||
+        cpa.stage === 'outcome_unknown' ||
+        (cpa.statusError && !cpa.canRetry && !cpa.canActivate))
+  );
+  const maintenanceStartVariant: 'primary' | 'secondary' =
+    !slotCompleted && (cpampHasPrimaryUpdateCTA || cpaHasPrimaryUpdateCTA)
+      ? 'secondary'
+      : 'primary';
+  const inlineMaintenanceCanConfirm = Boolean(
+    maintenanceContext.canControl &&
+      !inlineMaintenanceActive &&
+      inlineMaintenanceExecution?.canStart &&
+      inlineMaintenanceExecution?.subscribeGapWarning
+  );
+  latestInlineMaintenanceRef.current = {
+    scope: connectionScope,
+    key: inlineMaintenanceKey,
+    canControl: Boolean(maintenanceContext.canControl),
+  };
+
+  useEffect(() => {
+    setConfirmingMaintenanceGap(false);
+    setMaintenanceDetailsOpen(false);
+  }, [connectionScope, inlineMaintenanceKey, inlineMaintenanceActive]);
+
+  useEffect(() => {
+    if (!inlineMaintenanceCanConfirm) {
+      setConfirmingMaintenanceGap(false);
+    }
+  }, [inlineMaintenanceCanConfirm]);
   const hasCPAMPInset = Boolean(
     recoveryRequired ||
       showTrialRollbackBanner ||
@@ -3891,8 +3957,6 @@ export function ManagerUpdatePage({
     if (!cpampLiveProgressActive && !showStagedCallout && !showAvailableCallout) {
       if (showSchemaBlockedControl) {
         parts.push(t('manager_updates.footer_status_schema_blocked'));
-      } else if (isBenignChannelUnpublished) {
-        parts.push(t('manager_updates.plaque_channel_no_newer'));
       } else if (state === 'up_to_date') {
         parts.push(t('manager_updates.up_to_date'));
       } else if (state === 'ahead_of_channel') {
@@ -3908,7 +3972,10 @@ export function ManagerUpdatePage({
         parts.push(t('manager_updates.footer_status_unsupported'));
       }
     }
-    return parts.join(' · ');
+    if (checkedTime) {
+      parts.push(t('manager_updates.last_successful_check', { time: checkedTime }));
+    }
+    return parts.map((part) => part.replace(/[。.]$/, '')).join(' · ');
   })();
 
   const trialTotalSeconds = reconnect?.trialTimeoutSeconds ?? 60;
@@ -3976,6 +4043,9 @@ export function ManagerUpdatePage({
     <div className={styles.page}>
       <PageControlBar
         as="header"
+        topRowClassName={styles.controlBarTopRow}
+        leadingClassName={styles.controlBarLeadingSlot}
+        actionsClassName={styles.controlBarActionsSlot}
         leading={
           <div className={styles.controlBarLeading}>
             <span className={`status-dot ${overallStatusTone}`} aria-hidden="true" />
@@ -3983,11 +4053,6 @@ export function ManagerUpdatePage({
             {showControlSummary && (
               <span className={`${styles.controlMetaChip} ${styles[overallStatusTone]}`}>
                 {controlSummaryLabel}
-              </span>
-            )}
-            {latestCheckedTime && (
-              <span className={styles.controlMetaTime}>
-                {t('manager_updates.last_checked', { time: latestCheckedTime })}
               </span>
             )}
           </div>
@@ -4050,7 +4115,21 @@ export function ManagerUpdatePage({
                     {cardStatusLabel}
                   </span>
                 </div>
-                <p className={styles.plaqueSubtitle}>{cpampSubtitle}</p>
+                <p className={styles.plaqueSubtitle}>
+                  {cpampSubtitle}
+                  {showRestoreDeferredMaintenance ? (
+                    <>
+                      {' · '}
+                      <button
+                        type="button"
+                        className={styles.inlineTextButton}
+                        onClick={() => setDismissedMaintenanceState(null)}
+                      >
+                        {t('database_maintenance.action_show_deferred')}
+                      </button>
+                    </>
+                  ) : null}
+                </p>
               </div>
             </div>
             <div className={styles.plaqueActions}>
@@ -4280,11 +4359,20 @@ export function ManagerUpdatePage({
                 );
                 const maintenanceActionPending = Boolean(maintenanceContext.actionPending);
                 const canControlMaintenance = Boolean(maintenanceContext.canControl);
+                const inlineMaintenanceConfirming = Boolean(
+                  confirmingMaintenanceGap && inlineMaintenanceCanConfirm
+                );
+                const diskSpaceLow = inlineMaintenanceExecution.diskSpaceOk === false;
+                const hasOfflineMaintenanceItems = Boolean(
+                  offlineOnlyCount > 0 ||
+                    inlineMaintenanceExecution.state === 'offline_only' ||
+                    inlineMaintenanceExecution.eligibility === 'offline_only'
+                );
                 const showMaintenanceStart = Boolean(
                   canControlMaintenance &&
                     inlineMaintenanceExecution.canStart &&
                     !inlineMaintenanceActive &&
-                    !confirmingMaintenanceGap
+                    !inlineMaintenanceConfirming
                 );
                 const showMaintenanceCancel = Boolean(
                   canControlMaintenance &&
@@ -4292,20 +4380,51 @@ export function ManagerUpdatePage({
                     (inlineMaintenanceExecution.canCancel ||
                       inlineMaintenanceExecution.cancelRequested)
                 );
+                const showMaintenanceDetailsToggle = Boolean(
+                  !inlineMaintenanceActive && !inlineMaintenanceCompletedAfterUpdate
+                );
                 const showMaintenanceLater = Boolean(
-                  !inlineMaintenanceActive &&
+                  canControlMaintenance &&
+                    !inlineMaintenanceActive &&
                     !inlineMaintenanceCompletedAfterUpdate &&
+                    !inlineMaintenanceConfirming &&
                     inlineMaintenance.required
                 );
+                const maintenanceStatusTone = inlineMaintenanceCompletedAfterUpdate
+                  ? 'is-success'
+                  : inlineMaintenanceActive
+                    ? 'is-info'
+                    : inlineMaintenanceExecution.state === 'failed'
+                      ? 'is-danger'
+                      : hasOfflineMaintenanceItems && onlineEligibleCount === 0
+                        ? ''
+                        : 'is-warning';
+                const maintenanceStatusKey = inlineMaintenanceCompletedAfterUpdate
+                  ? 'completed'
+                  : inlineMaintenanceExecution.state;
+                const maintenanceStatusLabel = maintenanceStatusKey
+                  ? t(`database_maintenance.status_${maintenanceStatusKey}`, {
+                      defaultValue: maintenanceStatusKey,
+                    })
+                  : '';
                 const handleStartInlineMaintenance = async () => {
                   if (inlineMaintenanceExecution.subscribeGapWarning) {
                     setConfirmingMaintenanceGap(true);
                     return;
                   }
+                  const startScope = connectionScope;
+                  const startKey = inlineMaintenanceKey;
                   const next = await maintenanceContext.runMaintenance?.();
+                  const nextExecution = next?.execution;
+                  const sameOperation =
+                    latestInlineMaintenanceRef.current.scope === startScope &&
+                    latestInlineMaintenanceRef.current.key === startKey &&
+                    latestInlineMaintenanceRef.current.canControl;
                   if (
-                    next?.execution?.subscribeGapWarning &&
-                    !isDatabaseMaintenanceExecutionActive(next.execution)
+                    sameOperation &&
+                    nextExecution?.canStart &&
+                    nextExecution.subscribeGapWarning &&
+                    !isDatabaseMaintenanceExecutionActive(nextExecution)
                   ) {
                     setConfirmingMaintenanceGap(true);
                   }
@@ -4316,6 +4435,7 @@ export function ManagerUpdatePage({
                 };
                 const handleLaterInlineMaintenance = () => {
                   setConfirmingMaintenanceGap(false);
+                  setMaintenanceDetailsOpen(false);
                   setDismissedMaintenanceState({
                     scope: connectionScope,
                     key: inlineMaintenanceKey,
@@ -4341,7 +4461,9 @@ export function ManagerUpdatePage({
                 const stepCopy =
                   inlineMaintenanceExecution.currentStepKind === 'draining_queue'
                     ? t('database_maintenance.step_draining_queue')
-                    : '';
+                    : inlineMaintenanceExecution.currentStepKind === 'query_index'
+                      ? t('database_maintenance.step_query_index')
+                      : '';
                 const idleCopy =
                   inlineMaintenanceExecution.state === 'failed'
                     ? t('database_maintenance.manual_summary_failed', {
@@ -4362,35 +4484,51 @@ export function ManagerUpdatePage({
                             indexes: onlineIndexLabel,
                           });
                 return (
-                  <div
-                    className={styles.inlineMaintenance}
-                    role="status"
-                    aria-live="polite"
-                  >
+                  <div className={styles.inlineMaintenance}>
                     <div className={styles.inlineMaintenanceRow}>
-                      <div className={styles.inlineMaintenanceText}>
-                        <span
-                          className={`${styles.inlineMaintenanceDot} ${
-                            inlineMaintenanceCompletedAfterUpdate
-                              ? styles.isDone
-                              : inlineMaintenanceActive
-                                ? styles.isActive
-                                : inlineMaintenanceExecution.state === 'failed'
-                                  ? styles.isFailed
-                                  : ''
-                          }`}
-                          aria-hidden="true"
-                        />
-                        <div className={styles.inlineMaintenanceCopy}>
+                      <div className={styles.inlineMaintenanceCopy}>
+                        <div className={styles.inlineMaintenanceHead}>
                           <strong>{t('database_maintenance.update_handoff_title')}</strong>
-                          <span>
-                            {inlineMaintenanceCompletedAfterUpdate
-                              ? t('database_maintenance.update_handoff_done')
-                              : inlineMaintenanceActive
-                                ? `${progressCopy}${stepCopy ? ` · ${stepCopy}` : ''}`
-                                : idleCopy}
-                          </span>
+                          {maintenanceStatusLabel ? (
+                            <span
+                              className={`status-pill ${maintenanceStatusTone} ${styles.inlineMaintenancePill}`}
+                            >
+                              <span
+                                className={`status-dot ${maintenanceStatusTone}`}
+                                aria-hidden="true"
+                              />
+                              {maintenanceStatusLabel}
+                            </span>
+                          ) : null}
                         </div>
+                        <p className={styles.inlineMaintenanceDesc} role="status" aria-live="polite">
+                          {inlineMaintenanceCompletedAfterUpdate
+                            ? t('database_maintenance.update_handoff_done')
+                            : inlineMaintenanceActive
+                              ? `${progressCopy}${stepCopy ? ` · ${stepCopy}` : ''}`
+                              : idleCopy}
+                        </p>
+                        {!inlineMaintenanceActive &&
+                        !inlineMaintenanceCompletedAfterUpdate &&
+                        !inlineMaintenanceConfirming &&
+                        (diskSpaceLow || blockedLabel) ? (
+                          <p
+                            className={
+                              diskSpaceLow
+                                ? styles.inlineMaintenanceError
+                                : styles.inlineMaintenanceNote
+                            }
+                          >
+                            {diskSpaceLow
+                              ? t('database_maintenance.detail_disk_low')
+                              : blockedLabel}
+                          </p>
+                        ) : null}
+                        {actionErrorLabel && !inlineMaintenanceConfirming ? (
+                          <p className={styles.inlineMaintenanceError} role="alert">
+                            {actionErrorLabel}
+                          </p>
+                        ) : null}
                       </div>
                       <div className={styles.inlineMaintenanceActions}>
                         {inlineMaintenanceActive ? (
@@ -4412,7 +4550,7 @@ export function ManagerUpdatePage({
                           <Button
                             type="button"
                             variant="secondary"
-                            size="xs"
+                            size="sm"
                             disabled={
                               maintenanceActionPending ||
                               inlineMaintenanceExecution.cancelRequested
@@ -4424,11 +4562,40 @@ export function ManagerUpdatePage({
                               : t('database_maintenance.action_stop_remaining')}
                           </Button>
                         ) : null}
+                        {showMaintenanceDetailsToggle ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            aria-expanded={maintenanceDetailsOpen}
+                            onClick={() => setMaintenanceDetailsOpen((open) => !open)}
+                          >
+                            {maintenanceDetailsOpen
+                              ? t('database_maintenance.action_hide_details')
+                              : t('database_maintenance.action_details')}
+                            {maintenanceDetailsOpen ? (
+                              <IconChevronUp size={14} aria-hidden="true" />
+                            ) : (
+                              <IconChevronDown size={14} aria-hidden="true" />
+                            )}
+                          </Button>
+                        ) : null}
+                        {showMaintenanceLater ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            disabled={maintenanceActionPending}
+                            onClick={handleLaterInlineMaintenance}
+                          >
+                            {t('database_maintenance.action_later')}
+                          </Button>
+                        ) : null}
                         {showMaintenanceStart ? (
                           <Button
                             type="button"
-                            variant="primary"
-                            size="xs"
+                            variant={maintenanceStartVariant}
+                            size="sm"
                             loading={maintenanceActionPending}
                             disabled={maintenanceActionPending}
                             onClick={() => void handleStartInlineMaintenance()}
@@ -4438,53 +4605,101 @@ export function ManagerUpdatePage({
                               : t('database_maintenance.action_start')}
                           </Button>
                         ) : null}
-                        {showMaintenanceLater ? (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="xs"
-                            onClick={handleLaterInlineMaintenance}
-                          >
-                            {t('database_maintenance.action_later')}
-                          </Button>
-                        ) : null}
                       </div>
                     </div>
-                    {confirmingMaintenanceGap &&
-                    !inlineMaintenanceActive &&
-                    inlineMaintenanceExecution.canStart ? (
-                      <div className={styles.inlineMaintenanceConfirm}>
-                        <span>{t('database_maintenance.subscribe_gap_confirm_text')}</span>
+                    {inlineMaintenanceConfirming ? (
+                      <div
+                        className={styles.inlineMaintenanceConfirm}
+                        role="region"
+                        aria-label={t('database_maintenance.update_handoff_title')}
+                        aria-live="polite"
+                      >
+                        <p className={styles.inlineMaintenanceConfirmText}>
+                          {t('database_maintenance.subscribe_gap_confirm_text')}
+                        </p>
                         <div className={styles.inlineMaintenanceActions}>
                           <Button
                             type="button"
+                            variant="ghost"
+                            size="sm"
+                            disabled={maintenanceActionPending}
+                            onClick={() => setConfirmingMaintenanceGap(false)}
+                          >
+                            {t('database_maintenance.action_cancel')}
+                          </Button>
+                          <Button
+                            type="button"
                             variant="primary"
-                            size="xs"
+                            size="sm"
                             loading={maintenanceActionPending}
                             disabled={maintenanceActionPending}
                             onClick={() => void handleConfirmInlineMaintenance()}
                           >
                             {t('database_maintenance.action_confirm_start')}
                           </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="xs"
-                            disabled={maintenanceActionPending}
-                            onClick={() => setConfirmingMaintenanceGap(false)}
-                          >
-                            {t('database_maintenance.action_cancel')}
-                          </Button>
                         </div>
                       </div>
                     ) : null}
-                    {!inlineMaintenanceActive &&
-                    !inlineMaintenanceCompletedAfterUpdate &&
-                    blockedLabel ? (
-                      <p className={styles.inlineMaintenanceNote}>{blockedLabel}</p>
-                    ) : null}
-                    {actionErrorLabel && !confirmingMaintenanceGap ? (
-                      <p className={styles.inlineMaintenanceError}>{actionErrorLabel}</p>
+                    {showMaintenanceDetailsToggle && maintenanceDetailsOpen ? (
+                      <div className={styles.inlineMaintenanceDetails}>
+                        <dl className={styles.inlineMaintenanceMetaList}>
+                          <div className={styles.inlineMaintenanceMetaItem}>
+                            <dt>{t('database_maintenance.detail_db_size')}</dt>
+                            <dd>
+                              {formatFileSize(
+                                Math.max(0, inlineMaintenanceExecution.dbSizeBytes || 0)
+                              )}
+                            </dd>
+                          </div>
+                          <div className={styles.inlineMaintenanceMetaItem}>
+                            <dt>{t('database_maintenance.detail_wal_size')}</dt>
+                            <dd>
+                              {formatFileSize(
+                                Math.max(0, inlineMaintenanceExecution.walSizeBytes || 0)
+                              )}
+                            </dd>
+                          </div>
+                          <div className={styles.inlineMaintenanceMetaItem}>
+                            <dt>{t('database_maintenance.detail_online_count')}</dt>
+                            <dd>{formatMaintenanceCount(onlineEligibleCount, i18n.language)}</dd>
+                          </div>
+                          <div className={styles.inlineMaintenanceMetaItem}>
+                            <dt>{t('database_maintenance.detail_offline_count')}</dt>
+                            <dd>{formatMaintenanceCount(offlineOnlyCount, i18n.language)}</dd>
+                          </div>
+                          {diskSpaceLow ? (
+                            <div className={styles.inlineMaintenanceMetaItem}>
+                              <dt>{t('database_maintenance.detail_blocked')}</dt>
+                              <dd className={styles.inlineMaintenanceMetaWarn}>
+                                {t('database_maintenance.detail_disk_low')}
+                              </dd>
+                            </div>
+                          ) : blockedLabel &&
+                            !(
+                              inlineMaintenanceConfirming &&
+                              inlineMaintenanceExecution.blockedReasonCode === 'subscribe_mode'
+                            ) ? (
+                            <div className={styles.inlineMaintenanceMetaItem}>
+                              <dt>{t('database_maintenance.detail_blocked')}</dt>
+                              <dd>{blockedLabel}</dd>
+                            </div>
+                          ) : null}
+                          {lastErrorLabel ? (
+                            <div className={styles.inlineMaintenanceMetaItem}>
+                              <dt>{t('database_maintenance.detail_last_error')}</dt>
+                              <dd className={styles.inlineMaintenanceMetaWarn}>{lastErrorLabel}</dd>
+                            </div>
+                          ) : null}
+                        </dl>
+
+                        <details
+                          className={styles.inlineMaintenanceOfflineDisclosure}
+                          open={hasOfflineMaintenanceItems}
+                        >
+                          <summary>{t('database_maintenance.offline_steps_title')}</summary>
+                          <DatabaseMaintenanceOfflineSteps compact />
+                        </details>
+                      </div>
                     ) : null}
                   </div>
                 );

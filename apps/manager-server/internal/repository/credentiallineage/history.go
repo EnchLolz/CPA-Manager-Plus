@@ -85,6 +85,42 @@ func (v historyRecord) candidate(ctx context.Context, q HistoryReader) (d.Histor
 	}, nil
 }
 
+// Only reveal a plain account email from the exact binding snapshot assessed
+// by the scan. Runtime IDs, project IDs, and file names are never labels.
+func (v historyRecord) fullAccountLabel(ctx context.Context, q HistoryReader, gate historyGate) (string, error) {
+	evidence, valid := parseHistoryEvidence(v.evidence)
+	if !valid || gate.state != "ready" || evidence.Gate != gate.fingerprint {
+		return "", nil
+	}
+	candidate, err := v.candidate(ctx, q)
+	if errors.Is(err, d.ErrHistoryStale) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	c := candidate.Candidate
+	if evidence.Pair != historyPairDigest(c) {
+		return "", nil
+	}
+	bindings, err := historyBindings(ctx, q, c.NewFileName)
+	if err != nil {
+		return "", err
+	}
+	if len(bindings) != 1 || bindings[0].BindingID != v.bindingID || historyBindingDigest(bindings) != evidence.Binding {
+		return "", nil
+	}
+	var active bool
+	if err := q.QueryRowContext(ctx, `select exists(select 1 from gateway_credential_identities where id = ? and lifecycle = 'active')`, bindings[0].CredentialID).Scan(&active); err != nil || !active {
+		return "", err
+	}
+	label := bindings[0].AccountSnapshot
+	if _, ok := d.ExtractPlainEmail(label, c.NewFileName); !ok || !d.ValidateAccountSnapshot(label) {
+		return "", nil
+	}
+	return label, nil
+}
+
 func historyEdge(c d.DiscoveryCandidate, p d.ProvenanceKind) d.LineageLink {
 	return (d.LineageLink{
 		Provider: c.Provider, CredentialKind: c.CredentialKind, MemberDiscriminator: c.MemberDiscriminator,
@@ -432,6 +468,16 @@ func historySchemaMissing(ctx context.Context, q HistoryReader) (bool, error) {
 
 // HistoryItems returns masked read models only (never locators or evidence).
 func (r *Repository) HistoryItems(ctx context.Context) ([]d.HistoryItem, error) {
+	return r.historyItems(ctx, false)
+}
+
+// HistoryItemsFull returns history read models with unmasked display labels
+// resolved from verified live bindings alongside the masked defaults.
+func (r *Repository) HistoryItemsFull(ctx context.Context) ([]d.HistoryItem, error) {
+	return r.historyItems(ctx, true)
+}
+
+func (r *Repository) historyItems(ctx context.Context, includeFull bool) ([]d.HistoryItem, error) {
 	if r == nil || r.db == nil {
 		return nil, errors.New("credential lineage repository is not initialized")
 	}
@@ -448,9 +494,23 @@ func (r *Repository) HistoryItems(ctx context.Context) ([]d.HistoryItem, error) 
 	if err != nil {
 		return nil, err
 	}
+	var gate historyGate
+	if includeFull && len(records) != 0 {
+		gate, err = readHistoryGate(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for _, v := range records {
 		i := v.item
 		i.OldIndex, i.NewIndex = historyIndexMask(v.oldIndex), historyIndexMask(v.newIndex)
+		if includeFull {
+			fullAccount, err := v.fullAccountLabel(ctx, tx, gate)
+			if err != nil {
+				return nil, fmt.Errorf("resolve full credential history account: %w", err)
+			}
+			i.FullAccount = fullAccount
+		}
 		switch v.linkStatus {
 		case "active":
 			_, err := activeHistoryEdge(ctx, tx, v)

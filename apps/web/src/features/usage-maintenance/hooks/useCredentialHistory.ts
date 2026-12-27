@@ -10,6 +10,9 @@ import {
   isCredentialHistoryStaleError,
   isCredentialHistoryUnavailableOrUnauthorizedError,
   isSameCredentialHistoryStatus,
+  resolveCredentialHistoryWaitingReason,
+  stripCredentialHistoryFullFields,
+  type CredentialHistoryDisplayMode,
   type CredentialHistoryItem,
   type CredentialHistoryStatus,
 } from '@/services/api/credentialHistory';
@@ -40,6 +43,9 @@ const resolveCredentialHistoryPollDelayMs = (
     return unchangedPolls < 6 ? CREDENTIAL_HISTORY_POLL_INTERVAL_MS : 10_000;
   }
   if (status?.state === 'waiting') {
+    if (resolveCredentialHistoryWaitingReason(status) === 'awaiting_new_usage') {
+      return unchangedPolls === 0 ? 30_000 : 60_000;
+    }
     if (unchangedPolls === 0) return 5_000;
     return unchangedPolls < 3 ? 15_000 : 60_000;
   }
@@ -93,10 +99,10 @@ export type UseCredentialHistoryOptions = {
   serviceBase: string;
   managementKey: string;
   active: boolean;
+  displayMode?: CredentialHistoryDisplayMode;
   onNotify?: (message: string, type: 'success' | 'warning' | 'error' | 'info') => void;
   t: TFunction;
 };
-
 export type UseCredentialHistoryResult = {
   unavailable: boolean;
   status: CredentialHistoryStatus | null;
@@ -119,6 +125,7 @@ export function useCredentialHistory({
   serviceBase,
   managementKey,
   active,
+  displayMode = 'masked',
   onNotify,
   t,
 }: UseCredentialHistoryOptions): UseCredentialHistoryResult {
@@ -145,6 +152,8 @@ export function useCredentialHistory({
   const actionInFlightRef = useRef(false);
   const lastAuthBlockedScopeRef = useRef('');
   const wasActiveRef = useRef(active);
+  const displayModeRef = useRef<CredentialHistoryDisplayMode>(displayMode);
+  const prevDisplayModeRef = useRef<CredentialHistoryDisplayMode>(displayMode);
   const currentRef = useRef(current);
   const onNotifyRef = useRef(onNotify);
   const tRef = useRef(t);
@@ -152,6 +161,7 @@ export function useCredentialHistory({
   scopeKeyRef.current = scopeKey;
   baseRef.current = normalizedBase;
   keyRef.current = managementKey;
+  displayModeRef.current = displayMode;
   currentRef.current = current;
   onNotifyRef.current = onNotify;
   tRef.current = t;
@@ -196,7 +206,13 @@ export function useCredentialHistory({
       }
 
       try {
-        const nextStatus = await usageServiceApi.getCredentialHistory(base, key, controller.signal);
+        const requestedDisplayMode = displayModeRef.current;
+        const rawStatus =
+          requestedDisplayMode === 'full'
+            ? await usageServiceApi.getCredentialHistory(base, key, controller.signal, {
+                displayMode: 'full',
+              })
+            : await usageServiceApi.getCredentialHistory(base, key, controller.signal);
         if (
           !mountedRef.current ||
           scopeKeyRef.current !== expectedScope ||
@@ -204,6 +220,10 @@ export function useCredentialHistory({
         ) {
           return;
         }
+        const nextStatus =
+          displayModeRef.current === 'masked'
+            ? stripCredentialHistoryFullFields(rawStatus)
+            : rawStatus;
         lastAuthBlockedScopeRef.current = '';
         const previous = currentRef.current.status;
         if (previous && linkedRows(previous) !== linkedRows(nextStatus)) invalidateLinkedUsage();
@@ -307,6 +327,26 @@ export function useCredentialHistory({
       void runRead(scopeKey, { background: true });
     }
   }, [active, runRead, scopeKey, updateCurrentScope]);
+
+  useEffect(() => {
+    const prevMode = prevDisplayModeRef.current;
+    prevDisplayModeRef.current = displayMode;
+    if (prevMode === displayMode || !scopeKey) return;
+    if (displayMode === 'masked') {
+      readSeqRef.current += 1;
+      readAbortRef.current?.abort();
+      readAbortRef.current = null;
+      updateCurrentScope(scopeKey, (prev) => ({
+        ...prev,
+        loading: false,
+        status: prev.status ? stripCredentialHistoryFullFields(prev.status) : prev.status,
+      }));
+      if (active && !currentRef.current.hasLoaded) void runRead(scopeKey);
+      return;
+    }
+    if (!active || lastAuthBlockedScopeRef.current === scopeKey) return;
+    void runRead(scopeKey, { background: Boolean(currentRef.current.status) });
+  }, [active, displayMode, runRead, scopeKey, updateCurrentScope]);
 
   const pollDelayMs =
     Boolean(scopeKey) &&

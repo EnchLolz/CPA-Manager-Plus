@@ -57,6 +57,23 @@ describe('accepted CPA update HTTP contract', () => {
     });
   });
 
+  it('accepts optional release metadata fields and rejects non-string metadata in status responses', async () => {
+    const status = updateStatus({
+      target_version: '8.1.38',
+      release_notes: '## Highlights\n* fix: retry',
+      release_url: 'https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.38',
+      published_at: '2026-12-25T18:30:00Z',
+    });
+    request.mockResolvedValueOnce(response(status));
+    const got = await cpaUpdateApi.status(connection);
+    expect(got.release_notes).toBe(status.release_notes);
+    expect(got.release_url).toBe(status.release_url);
+    expect(got.published_at).toBe(status.published_at);
+
+    request.mockResolvedValueOnce(response({ ...status, release_notes: 123 }));
+    await expect(cpaUpdateApi.status(connection)).rejects.toThrow();
+  });
+
   it.each([
     'v7.3.4',
     '07.3.4',

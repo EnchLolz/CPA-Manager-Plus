@@ -1,6 +1,7 @@
 package cpaupdate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,12 +19,17 @@ import (
 const testArtifactID = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 type memoryStore struct {
-	mu        sync.Mutex
-	data      []byte
-	loadErr   error
-	saveErr   error
-	saveCalls atomic.Int32
-	loadCalls atomic.Int32
+	mu           sync.Mutex
+	data         []byte
+	metaData     []byte
+	loadErr      error
+	saveErr      error
+	metaLoadErr  error
+	metaSaveErr  error
+	saveCalls    atomic.Int32
+	loadCalls    atomic.Int32
+	metaSaves    atomic.Int32
+	metaLoads    atomic.Int32
 }
 
 func (s *memoryStore) LoadCPAUpdateCheck(context.Context) ([]byte, error) {
@@ -47,15 +53,48 @@ func (s *memoryStore) SaveCPAUpdateCheck(ctx context.Context, data []byte) error
 	return nil
 }
 
-type fakeSource struct {
-	requests atomic.Int32
-	target   string
-	err      error
+func (s *memoryStore) LoadCPAUpdateReleaseMetadata(context.Context) ([]byte, error) {
+	s.metaLoads.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]byte(nil), s.metaData...), s.metaLoadErr
 }
 
-func (s *fakeSource) LatestStable(context.Context) (string, error) {
+func (s *memoryStore) SaveCPAUpdateReleaseMetadata(ctx context.Context, data []byte) error {
+	s.metaSaves.Add(1)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.metaSaveErr != nil {
+		return s.metaSaveErr
+	}
+	if len(data) == 0 {
+		s.metaData = nil
+		return nil
+	}
+	s.metaData = append([]byte(nil), data...)
+	return nil
+}
+
+type fakeSource struct {
+	requests     atomic.Int32
+	target       string
+	releaseNotes string
+	releaseURL   string
+	publishedAt  *time.Time
+	err          error
+}
+
+func (s *fakeSource) LatestStable(context.Context) (stableReleaseMetadata, error) {
 	s.requests.Add(1)
-	return s.target, s.err
+	return stableReleaseMetadata{
+		Version:      s.target,
+		ReleaseNotes: s.releaseNotes,
+		ReleaseURL:   s.releaseURL,
+		PublishedAt:  s.publishedAt,
+	}, s.err
 }
 
 type observationOnlyRuntime struct {
@@ -251,7 +290,13 @@ func TestPersistenceFailureNeverExposesUndurableRecommendation(t *testing.T) {
 		)},
 		model.RuntimeModeEmbedded,
 	).WithProductCompleteProbe(completedInstallProbe)
-	service.source = &fakeSource{target: "8.3.5"}
+	published := clock.Add(-30 * time.Minute)
+	service.source = &fakeSource{
+		target:       "8.3.5",
+		releaseNotes: "## Undurable Notes\n* should stay hidden",
+		releaseURL:   "https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.3.5",
+		publishedAt:  &published,
+	}
 	service.now = func() time.Time { return clock }
 
 	if _, err := service.Check(t.Context()); err == nil {
@@ -263,6 +308,7 @@ func TestPersistenceFailureNeverExposesUndurableRecommendation(t *testing.T) {
 	status, err := service.Status(t.Context())
 	if err != nil || status.CurrentVersion != "8.3.3" || status.ActiveArtifactID != testArtifactID ||
 		status.State != StateNeverChecked || status.TargetVersion != "" || !status.LastSuccessAt.IsZero() ||
+		status.ReleaseNotes != "" || status.ReleaseURL != "" || status.PublishedAt != nil ||
 		status.LastError == "" || !status.Stale || status.Actionable {
 		t.Fatalf("Status() did not degrade safely: %#v, %v", status, err)
 	}
@@ -302,9 +348,9 @@ type cancelingReleaseSource struct {
 	cancel context.CancelFunc
 }
 
-func (s cancelingReleaseSource) LatestStable(ctx context.Context) (string, error) {
+func (s cancelingReleaseSource) LatestStable(ctx context.Context) (stableReleaseMetadata, error) {
 	s.cancel()
-	return "", ctx.Err()
+	return stableReleaseMetadata{}, ctx.Err()
 }
 
 func TestCanceledDiscoveryDoesNotPoisonPersistence(t *testing.T) {
@@ -563,6 +609,8 @@ func TestPersistedDiscoveryFailsClosed(t *testing.T) {
 		"invalid version":     []byte(`{"schema_version":1,"last_attempt_at":"` + now.Format(time.RFC3339Nano) + `","last_success_at":"` + now.Format(time.RFC3339Nano) + `","target_version":"v8.3.4"}`),
 		"unknown field":       []byte(`{"schema_version":1,"unexpected":true}`),
 		"trailing JSON value": []byte(`{"schema_version":1} {}`),
+		"extra release_url in v1 row":   []byte(`{"schema_version":1,"last_attempt_at":"` + now.Format(time.RFC3339Nano) + `","last_success_at":"` + now.Format(time.RFC3339Nano) + `","target_version":"8.3.4","release_url":"https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.3.4"}`),
+		"extra release_notes in v1 row": []byte(`{"schema_version":1,"last_attempt_at":"` + now.Format(time.RFC3339Nano) + `","release_notes":"orphan"}`),
 	}
 	for name, data := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -576,6 +624,218 @@ func TestPersistedDiscoveryFailsClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDiscoveryPersistsAndProjectsReleaseMetadata(t *testing.T) {
+	clock := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	published := time.Date(2026, 12, 25, 18, 30, 0, 0, time.UTC)
+	store := &memoryStore{}
+	service := New(
+		store,
+		&observationOnlyRuntime{status: embeddedObservation(
+			"8.3.3",
+			model.RuntimeCapabilityPrepareUpdate,
+			model.RuntimeCapabilityActivateUpdate,
+		)},
+		model.RuntimeModeEmbedded,
+	).WithProductCompleteProbe(completedInstallProbe)
+	service.now = func() time.Time { return clock }
+	service.source = &fakeSource{
+		target:       "8.3.4",
+		releaseNotes: "## What's Changed\n* fix: proxy retry\n* feat: faster startup",
+		releaseURL:   "https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.3.4",
+		publishedAt:  &published,
+	}
+
+	status, err := service.Check(t.Context())
+	if err != nil {
+		t.Fatalf("Check() error = %v", err)
+	}
+	if status.ReleaseNotes != "## What's Changed\n* fix: proxy retry\n* feat: faster startup" ||
+		status.ReleaseURL != "https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.3.4" ||
+		status.PublishedAt == nil || !status.PublishedAt.Equal(published) {
+		t.Fatalf("projected release metadata = %#v", status)
+	}
+
+	// Old-reader / new-write same-schema rollback compatibility:
+	// cpa_update_check_v1 must decode cleanly with strict DisallowUnknownFields()
+	// using only the original 5 v1 fields.
+	type legacyV1DiscoveryState struct {
+		SchemaVersion int       `json:"schema_version"`
+		LastAttemptAt time.Time `json:"last_attempt_at"`
+		LastSuccessAt time.Time `json:"last_success_at"`
+		LastError     string    `json:"last_error,omitempty"`
+		TargetVersion string    `json:"target_version,omitempty"`
+	}
+	var legacy legacyV1DiscoveryState
+	legacyDec := json.NewDecoder(bytes.NewReader(store.data))
+	legacyDec.DisallowUnknownFields()
+	if err := legacyDec.Decode(&legacy); err != nil {
+		t.Fatalf("legacy v1 reader rejected cpa_update_check_v1 payload %q: %v", store.data, err)
+	}
+	if legacy.TargetVersion != "8.3.4" || !legacy.LastSuccessAt.Equal(clock) {
+		t.Fatalf("legacy v1 decoded = %#v", legacy)
+	}
+
+	// Reloading from persisted JSON in a fresh Service preserves release metadata.
+	reloaded := New(
+		store,
+		&observationOnlyRuntime{status: embeddedObservation("8.3.3")},
+		model.RuntimeModeEmbedded,
+	)
+	reloaded.now = func() time.Time { return clock.Add(time.Minute) }
+	got, err := reloaded.Status(t.Context())
+	if err != nil {
+		t.Fatalf("reloaded Status() error = %v", err)
+	}
+	if got.ReleaseNotes != status.ReleaseNotes || got.ReleaseURL != status.ReleaseURL || got.PublishedAt == nil || !got.PublishedAt.Equal(published) {
+		t.Fatalf("reloaded release metadata = %#v", got)
+	}
+
+	// Invalid, mismatched, or control-character-bearing persisted metadata is ignored
+	// without failing Status() or blocking updates.
+	invalidMetadataCases := map[string][]byte{
+		"version mismatch": []byte(`{"schema_version":1,"target_version":"8.3.5","last_success_at":"` + clock.Format(time.RFC3339Nano) + `","release_notes":"stale"}`),
+		"check timestamp mismatch": []byte(`{"schema_version":1,"target_version":"8.3.4","last_success_at":"` + clock.Add(-time.Minute).Format(time.RFC3339Nano) + `","release_notes":"stale"}`),
+		"untrusted release_url": []byte(`{"schema_version":1,"target_version":"8.3.4","last_success_at":"` + clock.Format(time.RFC3339Nano) + `","release_url":"https://evil.example/v8.3.4"}`),
+		"embedded NUL control char": []byte(`{"schema_version":1,"target_version":"8.3.4","last_success_at":"` + clock.Format(time.RFC3339Nano) + `","release_notes":"hello\u0000world"}`),
+		"embedded C1 control char": []byte(`{"schema_version":1,"target_version":"8.3.4","last_success_at":"` + clock.Format(time.RFC3339Nano) + `","release_notes":"hello\u009bworld"}`),
+	}
+	for name, badMeta := range invalidMetadataCases {
+		t.Run("ignore invalid metadata/"+name, func(t *testing.T) {
+			badStore := &memoryStore{data: append([]byte(nil), store.data...), metaData: badMeta}
+			svc := New(badStore, &observationOnlyRuntime{status: embeddedObservation("8.3.3")}, model.RuntimeModeEmbedded)
+			svc.now = func() time.Time { return clock.Add(time.Minute) }
+			st, err := svc.Status(t.Context())
+			if err != nil {
+				t.Fatalf("Status() failed on optional metadata %s: %v", name, err)
+			}
+			if st.TargetVersion != "8.3.4" || st.ReleaseNotes != "" || st.ReleaseURL != "" || st.PublishedAt != nil {
+				t.Fatalf("Status() exposed invalid metadata for %s: %#v", name, st)
+			}
+		})
+	}
+
+	// External mode never exposes embedded discovery release notes.
+	ext := New(
+		store,
+		&observationOnlyRuntime{status: model.RuntimeObservedStatus{
+			State:              model.RuntimeStateReady,
+			CPAObservedVersion: "8.3.3",
+		}},
+		model.RuntimeModeExternal,
+	)
+	extStatus, err := ext.Status(t.Context())
+	if err != nil {
+		t.Fatalf("external Status() error = %v", err)
+	}
+	if extStatus.ReleaseNotes != "" || extStatus.ReleaseURL != "" || extStatus.PublishedAt != nil {
+		t.Fatalf("external mode exposed release metadata: %#v", extStatus)
+	}
+
+	// Unsupported major clears stale release metadata cleanly from both memory and store.
+	service.now = func() time.Time { return clock.Add(time.Minute) }
+	service.source = &fakeSource{target: "9.0.0", releaseNotes: "v9", err: errUnsupportedCPAMajor}
+	blocked, err := service.Check(t.Context())
+	if err != nil {
+		t.Fatalf("blocked Check() error = %v", err)
+	}
+	if blocked.ReleaseNotes != "" || blocked.ReleaseURL != "" || blocked.PublishedAt != nil {
+		t.Fatalf("blocked target retained release metadata: %#v", blocked)
+	}
+	if len(store.metaData) != 0 {
+		t.Fatalf("blocked target left persisted release metadata: %q", store.metaData)
+	}
+
+	// Regression: failed upstream checks and transient optional metadata store errors
+	// must never rewrite or erase a valid durable release metadata sidecar.
+	t.Run("failed checks and transient sidecar errors preserve durable metadata", func(t *testing.T) {
+		baseTime := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+		pub := time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC)
+		st := &memoryStore{}
+		svc := New(st, &observationOnlyRuntime{status: embeddedObservation("8.3.3")}, model.RuntimeModeEmbedded)
+		svc.now = func() time.Time { return baseTime }
+		svc.source = &fakeSource{
+			target:       "8.3.4",
+			releaseNotes: "* fix: durable cached note",
+			releaseURL:   "https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.3.4",
+			publishedAt:  &pub,
+		}
+		if _, err := svc.Check(t.Context()); err != nil {
+			t.Fatalf("initial Check() error = %v", err)
+		}
+		savedMeta := append([]byte(nil), st.metaData...)
+		if len(savedMeta) == 0 || st.metaSaves.Load() != 1 {
+			t.Fatalf("expected 1 sidecar save, got saves=%d len=%d", st.metaSaves.Load(), len(savedMeta))
+		}
+
+		// Failed upstream check leaves cached notes intact and performs zero sidecar writes.
+		svc.now = func() time.Time { return baseTime.Add(time.Minute) }
+		svc.source = &fakeSource{err: errors.New("upstream 503")}
+		failedStatus, err := svc.Check(t.Context())
+		if err != nil {
+			t.Fatalf("failed upstream Check() error = %v", err)
+		}
+		if failedStatus.ReleaseNotes != "* fix: durable cached note" || st.metaSaves.Load() != 1 {
+			t.Fatalf("failed check altered sidecar: notes=%q metaSaves=%d", failedStatus.ReleaseNotes, st.metaSaves.Load())
+		}
+		if !bytes.Equal(st.metaData, savedMeta) {
+			t.Fatalf("durable sidecar changed on failed check: got %q, want %q", st.metaData, savedMeta)
+		}
+
+		// Transient sidecar load failure followed by a failed upstream check must NOT delete the sidecar.
+		st.mu.Lock()
+		st.metaLoadErr = errors.New("transient read timeout")
+		st.mu.Unlock()
+		reloadedAfterReadErr := New(st, &observationOnlyRuntime{status: embeddedObservation("8.3.3")}, model.RuntimeModeEmbedded)
+		reloadedAfterReadErr.now = func() time.Time { return baseTime.Add(2 * time.Minute) }
+		reloadedAfterReadErr.source = &fakeSource{err: errors.New("upstream still unavailable")}
+		if _, err := reloadedAfterReadErr.Check(t.Context()); err != nil {
+			t.Fatalf("Check() after transient sidecar read error = %v", err)
+		}
+		if st.metaSaves.Load() != 1 || !bytes.Equal(st.metaData, savedMeta) {
+			t.Fatalf("transient read error + failed check modified durable sidecar: saves=%d data=%q", st.metaSaves.Load(), st.metaData)
+		}
+
+		// Once the transient sidecar read error clears, a fresh load recovers the intact metadata.
+		st.mu.Lock()
+		st.metaLoadErr = nil
+		st.mu.Unlock()
+		recovered := New(st, &observationOnlyRuntime{status: embeddedObservation("8.3.3")}, model.RuntimeModeEmbedded)
+		recovered.now = func() time.Time { return baseTime.Add(3 * time.Minute) }
+		recStatus, err := recovered.Status(t.Context())
+		if err != nil || recStatus.ReleaseNotes != "* fix: durable cached note" {
+			t.Fatalf("recovered Status() = (%#v, %v)", recStatus, err)
+		}
+
+		// Transient sidecar write failure on a new discovery logs and drops in-memory notes without
+		// causing a later failed check to delete an existing durable sidecar.
+		st.mu.Lock()
+		st.metaSaveErr = errors.New("sidecar disk busy")
+		st.mu.Unlock()
+		svc.now = func() time.Time { return baseTime.Add(4 * time.Minute) }
+		svc.source = &fakeSource{
+			target:       "8.3.5",
+			releaseNotes: "* feat: unpersisted note",
+			releaseURL:   "https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.3.5",
+		}
+		afterWriteErr, err := svc.Check(t.Context())
+		if err != nil || afterWriteErr.TargetVersion != "8.3.5" || afterWriteErr.ReleaseNotes != "" {
+			t.Fatalf("Check() after sidecar write error = (%#v, %v)", afterWriteErr, err)
+		}
+		st.mu.Lock()
+		st.metaSaveErr = nil
+		st.mu.Unlock()
+		savesBeforeFailedCheck := st.metaSaves.Load()
+		svc.now = func() time.Time { return baseTime.Add(5 * time.Minute) }
+		svc.source = &fakeSource{err: errors.New("upstream offline")}
+		if _, err := svc.Check(t.Context()); err != nil {
+			t.Fatalf("Check() after sidecar write error recovery = %v", err)
+		}
+		if st.metaSaves.Load() != savesBeforeFailedCheck {
+			t.Fatalf("failed check triggered unexpected sidecar save/clear: got %d, want %d", st.metaSaves.Load(), savesBeforeFailedCheck)
+		}
+	})
 }
 
 func TestRuntimeObservationFailureIsReturned(t *testing.T) {

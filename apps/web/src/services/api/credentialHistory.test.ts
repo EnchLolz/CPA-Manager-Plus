@@ -12,6 +12,7 @@ import {
   isCredentialHistoryRunActive,
   isCredentialHistoryStaleError,
   isCredentialHistoryUnavailableOrUnauthorizedError,
+  isCredentialHistoryUpgradeWaiting,
   isSameCredentialHistoryStatus,
   isValidCredentialHistoryActionRequest,
   normalizeCredentialHistoryActionResponse,
@@ -19,6 +20,8 @@ import {
   resolveCredentialHistoryReasonKey,
   resolveCredentialHistoryRunStateKey,
   resolveCredentialHistoryStateKey,
+  resolveCredentialHistoryWaitingReason,
+  stripCredentialHistoryFullFields,
   summarizeCredentialHistoryItems,
   type CredentialHistoryItem,
 } from './credentialHistory';
@@ -154,6 +157,60 @@ describe('credentialHistory domain helpers', () => {
         },
       ],
     });
+  });
+
+  it('normalizes waitingReason, gateReason, scan summary, and fullAccount and tracks them in equality checks', () => {
+    const scanning = normalizeCredentialHistoryStatus({
+      state: 'scanning',
+      revision: 2,
+      summary: {
+        totalFiles: 10,
+        pendingFiles: 7,
+        waitingUsageFiles: 1,
+        completedFiles: 2,
+        discovering: true,
+      },
+      items: [makeItem({ fullAccount: 'alice@example.test' })],
+    });
+    expect(scanning).toEqual({
+      state: 'scanning',
+      revision: 2,
+      summary: {
+        totalFiles: 10,
+        pendingFiles: 7,
+        waitingUsageFiles: 1,
+        completedFiles: 2,
+        discovering: true,
+      },
+      items: [makeItem({ fullAccount: 'alice@example.test' })],
+    });
+    const advanced = normalizeCredentialHistoryStatus({
+      state: 'scanning',
+      revision: 2,
+      summary: {
+        totalFiles: 10,
+        pendingFiles: 4,
+        waitingUsageFiles: 1,
+        completedFiles: 5,
+      },
+      items: [makeItem({ fullAccount: 'alice@example.test' })],
+    });
+    expect(isSameCredentialHistoryStatus(scanning, advanced)).toBe(false);
+
+    const gateWaiting = normalizeCredentialHistoryStatus({
+      state: 'waiting',
+      waitingReason: 'upgrade_verification',
+      gateReason: 'backfill_incomplete',
+      revision: 0,
+      items: [],
+    });
+    expect(gateWaiting?.gateReason).toBe('backfill_incomplete');
+    expect(resolveCredentialHistoryWaitingReason(gateWaiting)).toBe('upgrade_verification');
+    expect(isCredentialHistoryUpgradeWaiting(gateWaiting)).toBe(true);
+
+    const stripped = stripCredentialHistoryFullFields(scanning!);
+    expect(stripped.items[0]?.fullAccount).toBeUndefined();
+    expect(isSameCredentialHistoryStatus(scanning, stripped)).toBe(false);
   });
 
   it('requires explicit ok:true for action responses', () => {
