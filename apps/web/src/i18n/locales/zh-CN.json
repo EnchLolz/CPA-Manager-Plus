@@ -905,6 +905,7 @@
     "action_details": "详情",
     "action_hide_details": "收起详情",
     "action_later": "稍后",
+    "action_show_deferred": "查看待处理维护",
     "action_dismiss": "收起提示",
     "action_confirm_start": "确认开始",
     "action_cancel": "取消",
@@ -931,7 +932,7 @@
     "reason_archive_active": "正在执行用量归档，完成后可继续。",
     "reason_historical_backfill_active": "正在执行历史数据回填，完成后可继续。",
     "reason_insufficient_disk_space": "可用磁盘空间不足，请清理空间后再试。",
-    "reason_subscribe_mode": "当前处于订阅模式，请手动确认后开始。",
+    "reason_subscribe_mode": "订阅模式下开始优化会触发短暂重连，期间可能产生少量统计缺口，需手动确认。",
     "reason_retention_unverified": "暂未确认上游保留窗口，请手动确认后开始。",
     "reason_retention_budget_too_short": "上游保留窗口短于自动维护安全余量，请手动确认后开始。",
     "reason_startup_write_freeze": "服务刚启动仍在准备中，请稍后重试。",
@@ -954,10 +955,10 @@
     "error_startup_write_freeze": "服务刚启动仍在准备中，请稍后重试。",
     "error_operation_mismatch": "当前任务已变化，已为你刷新最新状态。",
     "update_handoff_title": "数据库索引优化",
-    "update_handoff_progress_auto": "正在优化查询索引 {{completed}}/{{total}} · AI 推理正常服务",
+    "update_handoff_progress_auto": "正在自动优化查询索引 {{completed}}/{{total}} · AI 推理正常服务",
     "update_handoff_progress_manual": "正在优化查询索引 {{completed}}/{{total}} · AI 推理正常服务",
     "update_handoff_done": "数据库索引优化已完成，历史查询已恢复正常速度。",
-    "update_handoff_manual_hint": "还有 {{indexes}}可在线优化，执行期间 AI 推理保持正常服务。"
+    "update_handoff_manual_hint": "还有 {{indexes}}待优化，完成前历史查询可能偏慢（AI 推理不受影响）。"
   },
   "login": {
     "connection_title": "连接地址",
