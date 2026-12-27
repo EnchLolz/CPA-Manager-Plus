@@ -42,34 +42,52 @@ func TestHistoryScanRequiresVerifiedBackfillAndExcludesCapture(t *testing.T) {
 	ctx := context.Background()
 	db := openHistoryScanFixture(t)
 	r := New(db)
-	assertState := func(want string) {
+	assertSnapshot := func(want, wantGate string) {
 		t.Helper()
+		wantReason := ""
+		if want == "waiting" {
+			wantReason = d.HistoryWaitingUpgradeVerification
+		}
+		got, reason, gateReason, summary, err := r.HistoryRunSnapshot(ctx)
+		if err != nil || got != want || reason != wantReason || gateReason != wantGate {
+			t.Fatalf("HistoryRunSnapshot = (%q, %q, %q, %+v, %v); want (%q, %q, %q, _, nil)", got, reason, gateReason, summary, err, want, wantReason, wantGate)
+		}
+		if want == "waiting" || want == "idle" {
+			if summary != nil {
+				t.Fatalf("expected nil summary for %q, got %+v", want, summary)
+			}
+		} else if summary == nil {
+			t.Fatalf("expected non-nil summary for %q", want)
+		}
+		if got, reason, err := r.HistoryRunProgress(ctx); err != nil || got != want || reason != wantReason {
+			t.Fatalf("HistoryRunProgress = (%q, %q, %v); want (%q, %q, nil)", got, reason, err, want, wantReason)
+		}
 		if got, err := r.HistoryRunState(ctx); err != nil || got != want {
 			t.Fatalf("HistoryRunState = %q, %v; want %q", got, err, want)
 		}
 	}
-	assertState("idle")
+	assertSnapshot("idle", "")
 	seedHistoryScanUpgrade(t, db)
 	execHistoryScanFixture(t, db, `update upgrade_operations set source_version='unknown' where id=1`)
-	assertState("complete")
+	assertSnapshot("complete", "")
 	execHistoryScanFixture(t, db, `update upgrade_operations set backup_manifest_sha256='' where id=1`)
-	assertState("waiting")
+	assertSnapshot("waiting", d.HistoryGateUpgradeIncomplete)
 	execHistoryScanFixture(t, db, `update upgrade_operations set backup_manifest_sha256='manifest',source_version='v2.0.0-rc.4' where id=1`)
-	assertState("idle")
+	assertSnapshot("idle", "")
 	execHistoryScanFixture(t, db, `update upgrade_operations set source_version='unknown' where id=1`)
-	assertState("complete")
+	assertSnapshot("complete", "")
 	execHistoryScanFixture(t, db, `update upgrade_operations set reconciliation='{"historyMode":"deferred","deferredHistoryBeforeMs":80}' where id=1`)
-	assertState("waiting")
+	assertSnapshot("waiting", d.HistoryGateBackfillIncomplete)
 	execHistoryScanFixture(t, db, `insert into upgrade_historical_backfill(id,status,source_path,source_db_sha256,source_fingerprint,hot_cutoff_timestamp_ms)
 		values(1,'verifying','source','checksum','before',80)`)
-	assertState("waiting")
+	assertSnapshot("waiting", d.HistoryGateBackfillIncomplete)
 	execHistoryScanFixture(t, db, `update upgrade_historical_backfill set status='completed',completed_at_ms=200 where id=1`)
-	assertState("waiting")
+	assertSnapshot("waiting", d.HistoryGateBackfillIncomplete)
 	execHistoryScanFixture(t, db, `update upgrade_historical_backfill set verified_at_ms=199 where id=1`)
-	assertState("complete")
+	assertSnapshot("complete", "")
 	execHistoryScanFixture(t, db, `insert into upgrade_source_credential_captures(capture_id,upgrade_operation_id,captured_at_ms,source_base_url)
 		values('empty-capture',1,90,'http://127.0.0.1')`)
-	assertState("idle")
+	assertSnapshot("idle", "")
 }
 
 func addHistoryScanBinding(t *testing.T, db *sql.DB, file, index string) {
@@ -174,13 +192,15 @@ func TestHistoryScanPagesRestartTailAndIncrementalBinding(t *testing.T) {
 	if err := r.FinishHistoryScanFile(ctx, next, "new-only"); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := r.HistoryRunState(ctx); got != "waiting" || err != nil {
-		t.Fatalf("expected parked destination, got %q, %v", got, err)
+	if got, reason, gateReason, summary, err := r.HistoryRunSnapshot(ctx); got != "waiting" || reason != d.HistoryWaitingNewUsage || gateReason != "" || err != nil ||
+		summary == nil || summary.TotalFiles != 2 || summary.CompletedFiles != 1 || summary.WaitingUsageFiles != 1 || summary.PendingFiles != 0 || summary.Discovering {
+		t.Fatalf("expected parked destination summary, got (%q, %q, %q, %+v, %v)", got, reason, gateReason, summary, err)
 	}
 	execHistoryScanFixture(t, db, `insert into usage_events(event_hash,timestamp_ms,timestamp,model,provider,auth_index,
 		auth_file_snapshot,created_at_ms) values('first-new-only',140,'t','m','antigravity','new-only','new-only.json',140)`)
-	if got, err := r.HistoryRunState(ctx); got != "scanning" || err != nil {
-		t.Fatalf("first destination event did not wake the parked file: %q, %v", got, err)
+	if got, reason, gateReason, summary, err := r.HistoryRunSnapshot(ctx); got != "scanning" || reason != "" || gateReason != "" || err != nil ||
+		summary == nil || summary.TotalFiles != 2 || summary.CompletedFiles != 1 || summary.PendingFiles != 1 || summary.WaitingUsageFiles != 0 {
+		t.Fatalf("first destination event did not wake the parked file: (%q, %q, %q, %+v, %v)", got, reason, gateReason, summary, err)
 	}
 }
 

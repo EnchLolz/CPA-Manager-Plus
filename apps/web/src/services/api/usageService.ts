@@ -6,10 +6,7 @@ import { normalizeApiBase } from '@/utils/connection';
 import { isProxyRedirectFailure, withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
 import { isValidHeaderCredentialValue } from '@/utils/headerCredential';
 import type { ModelPrice } from '@/utils/usage';
-import type {
-  AnalyticsTelemetryDimension,
-  AnalyticsTpsMode,
-} from './usageServiceIdentity';
+import type { AnalyticsTelemetryDimension, AnalyticsTpsMode } from './usageServiceIdentity';
 import type { UsageServiceHistoricalBackfillStatus } from './historicalBackfill';
 import {
   isValidCredentialHistoryActionRequest,
@@ -382,7 +379,6 @@ export interface ManagerRetentionConfig {
   retentionDaysEnvLocked?: boolean;
 }
 
-
 export type ManagerCodexInspectionScheduleMode = 'interval' | 'time_points';
 export type ManagerCodexInspectionAutoActionMode = 'none' | 'enable' | 'disable' | 'delete';
 
@@ -566,7 +562,6 @@ export interface UsageMaintenanceStatus {
   storage?: UsageMaintenanceStorage;
   compact_requires_stopped_server: boolean;
 }
-
 
 export interface CodexInspectionRun {
   id: number;
@@ -2498,9 +2493,7 @@ const normalizeApiKeyAliasesResponse = (raw: unknown): ApiKeyAliasesResponse => 
     return { items: [] };
   }
   return {
-    items: raw.items
-      .map(normalizeApiKeyAlias)
-      .filter((item): item is ApiKeyAlias => item !== null),
+    items: raw.items.map(normalizeApiKeyAlias).filter((item): item is ApiKeyAlias => item !== null),
   };
 };
 
@@ -2752,10 +2745,13 @@ const postCredentialHistoryAction = async (
 export const usageServiceApi = {
   getInfo: async (base: string, managementKey?: string): Promise<UsageServiceInfo> => {
     return withUsageServiceError(async () => {
-      const response = await usageAxios.get<UsageServiceInfo>(buildUrl(base, '/usage-service/info'), {
-        timeout: USAGE_SERVICE_TIMEOUT_MS,
-        headers: authHeaders(managementKey),
-      });
+      const response = await usageAxios.get<UsageServiceInfo>(
+        buildUrl(base, '/usage-service/info'),
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
       return response.data;
     });
   },
@@ -2836,7 +2832,14 @@ export const usageServiceApi = {
     base: string,
     patch:
       | { collector: Partial<Omit<ManagerCollectorConfig, 'enabled'>> }
-      | { retention: Partial<Omit<ManagerRetentionConfig, 'envLocked' | 'enabledEnvLocked' | 'retentionDaysEnvLocked'>> },
+      | {
+          retention: Partial<
+            Omit<
+              ManagerRetentionConfig,
+              'envLocked' | 'enabledEnvLocked' | 'retentionDaysEnvLocked'
+            >
+          >;
+        },
     managementKey?: string
   ): Promise<ManagerConfigResponse> => {
     return withUsageServiceError(async () => {
@@ -3715,11 +3718,16 @@ export const usageServiceApi = {
   getCredentialHistory: async (
     base: string,
     managementKey?: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { displayMode?: 'masked' | 'full' }
   ): Promise<CredentialHistoryStatus> => {
     return withUsageServiceError(async () => {
+      const endpoint =
+        options?.displayMode === 'full'
+          ? '/usage-service/credential-history?display=full'
+          : '/usage-service/credential-history';
       const response = await usageAxios.get<unknown>(
-        buildCredentialHistoryUrl(base, '/usage-service/credential-history'),
+        buildCredentialHistoryUrl(base, endpoint),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
