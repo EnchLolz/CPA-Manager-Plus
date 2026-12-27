@@ -2227,7 +2227,7 @@ export function AccountsPage() {
   // router off this route, and writing the workspace search back afterwards
   // would restore the accounts URL and strand the legacy redirect.
   const accountsRoutePathnameRef = useRef(location.pathname);
-  const hasProcessedInitialWorkspaceLocationRef = useRef(false);
+  const workspaceLocationPhaseRef = useRef<'initial' | 'active' | 'parked'>('initial');
   const lastAppliedLocationSearchRef = useRef<string | null>(null);
   const currentHashHistoryStateRef = useRef<unknown>(
     typeof window === 'undefined' ? null : window.history?.state
@@ -6676,8 +6676,15 @@ export function AccountsPage() {
   );
 
   useEffect(() => {
-    if (!isRouteActive) return;
     const pendingSearches = pendingWorkspaceSearchesRef.current;
+    if (!isRouteActive) {
+      // A parked route no longer owns any outstanding URL writes.
+      pendingSearches.length = 0;
+      workspaceLocationPhaseRef.current = 'parked';
+      return;
+    }
+    const phase = workspaceLocationPhaseRef.current;
+    workspaceLocationPhaseRef.current = 'active';
     const echoIndex = pendingSearches.indexOf(location.search);
     if (echoIndex >= 0) {
       // A URL this page wrote from its own state. The state may already be newer
@@ -6687,17 +6694,23 @@ export function AccountsPage() {
       return;
     }
     pendingSearches.length = 0;
-    if (
-      hasProcessedInitialWorkspaceLocationRef.current &&
-      lastAppliedLocationSearchRef.current === location.search
-    ) {
-      return;
-    }
-    const fallback = hasProcessedInitialWorkspaceLocationRef.current
-      ? DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
-      : initialWorkspaceUiState;
-    hasProcessedInitialWorkspaceLocationRef.current = true;
+    if (lastAppliedLocationSearchRef.current === location.search) return;
+
     lastAppliedLocationSearchRef.current = location.search;
+    let fallback = DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE;
+    if (phase === 'initial') {
+      fallback = initialWorkspaceUiState;
+    } else if (phase === 'parked' && !location.search) {
+      // On sidebar return, let the list write its URL without reapplying filters
+      // (which resets pagination). Only transient views need to be closed.
+      const current = workspaceUrlStateRef.current;
+      if (current.view === 'accounts' && !current.account && !current.editor) {
+        lastWorkspaceNavigationRef.current = null;
+        syncingWorkspaceLocationRef.current = false;
+        return;
+      }
+      fallback = current;
+    }
     applyWorkspaceUrlState(location.search, fallback);
   }, [applyWorkspaceUrlState, initialWorkspaceUiState, isRouteActive, location.search]);
 
