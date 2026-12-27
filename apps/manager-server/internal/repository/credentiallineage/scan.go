@@ -22,6 +22,7 @@ const historyTailBudget = 8 * historyPageSize
 
 type historyGate struct {
 	state       string
+	reason      string
 	cutoff      int64
 	fingerprint string
 }
@@ -61,6 +62,7 @@ func readHistoryGate(ctx context.Context, q HistoryReader) (historyGate, error) 
 		return g, nil
 	}
 	g.state = "waiting"
+	g.reason = d.HistoryGateUpgradeIncomplete
 	if stage != string(model.UpgradeStageComplete) || strings.TrimSpace(before) == "" || strings.TrimSpace(after) == "" || strings.TrimSpace(manifest) == "" {
 		return g, nil
 	}
@@ -68,6 +70,7 @@ func readHistoryGate(ctx context.Context, q HistoryReader) (historyGate, error) 
 	ev, err := op.VerificationEvidence()
 	if err == nil && ev.TargetMode == model.UpgradeTargetExternal {
 		g.state = "idle"
+		g.reason = ""
 		return g, nil
 	}
 	if err != nil || ev.TargetMode != model.UpgradeTargetManaged || !ev.Complete() || strings.TrimSpace(ev.SourceFingerprint) != strings.TrimSpace(after) ||
@@ -97,10 +100,12 @@ func readHistoryGate(ctx context.Context, q HistoryReader) (historyGate, error) 
 	case err == nil:
 		if status != "completed" || verified <= 0 || completed <= 0 || backfillCutoff <= 0 || backfillFingerprint != before ||
 			report.HistoryMode == "full" || (report.DeferredHistoryBeforeMS > 0 && report.DeferredHistoryBeforeMS != backfillCutoff) {
+			g.reason = d.HistoryGateBackfillIncomplete
 			return g, nil
 		}
 	case errors.Is(err, sql.ErrNoRows):
 		if report.HistoryMode == "deferred" || report.DeferredHistoryBeforeMS > 0 {
+			g.reason = d.HistoryGateBackfillIncomplete
 			return g, nil
 		}
 	default:
@@ -115,28 +120,61 @@ func readHistoryGate(ctx context.Context, q HistoryReader) (historyGate, error) 
 	}
 	g.fingerprint = historyDigest([]any{revision, source, version, before, after, manifest, g.cutoff, status, verified, completed, backfillCutoff})
 	g.state = "ready"
+	g.reason = ""
 	return g, nil
 }
 
-func (r *Repository) HistoryRunState(ctx context.Context) (string, error) {
+func (r *Repository) HistoryRunSnapshot(ctx context.Context) (string, string, string, *d.HistoryScanSummary, error) {
 	g, err := readHistoryGate(ctx, r.db)
 	if err != nil {
-		return "failed", err
+		return "failed", "", "", nil, err
 	}
 	if g.state != "ready" {
-		return g.state, nil
+		if g.state == "waiting" {
+			return "waiting", d.HistoryWaitingUpgradeVerification, g.reason, nil, nil
+		}
+		return g.state, "", "", nil, nil
+	}
+	summary, err := historyWorkSummary(ctx, r.db)
+	if err != nil {
+		return "failed", "", "", nil, err
+	}
+	if summary.Discovering || summary.PendingFiles > 0 {
+		return "scanning", "", "", &summary, nil
+	}
+	if summary.WaitingUsageFiles > 0 {
+		return "waiting", d.HistoryWaitingNewUsage, "", &summary, nil
+	}
+	return "complete", "", "", &summary, nil
+}
+
+func (r *Repository) HistoryRunProgress(ctx context.Context) (string, string, error) {
+	g, err := readHistoryGate(ctx, r.db)
+	if err != nil {
+		return "failed", "", err
+	}
+	if g.state != "ready" {
+		if g.state == "waiting" {
+			return "waiting", d.HistoryWaitingUpgradeVerification, nil
+		}
+		return g.state, "", nil
 	}
 	discover, pending, waiting, err := historyWork(ctx, r.db)
 	if err != nil {
-		return "failed", err
+		return "failed", "", err
 	}
 	if discover || pending {
-		return "scanning", nil
+		return "scanning", "", nil
 	}
 	if waiting {
-		return "waiting", nil
+		return "waiting", d.HistoryWaitingNewUsage, nil
 	}
-	return "complete", nil
+	return "complete", "", nil
+}
+
+func (r *Repository) HistoryRunState(ctx context.Context) (string, error) {
+	state, _, err := r.HistoryRunProgress(ctx)
+	return state, err
 }
 
 func historyWork(ctx context.Context, q HistoryReader) (discover, pending, waiting bool, err error) {
@@ -146,6 +184,22 @@ func historyWork(ctx context.Context, q HistoryReader) (discover, pending, waiti
 		exists(select 1 from upgrade_credential_autolink_runs where file <> '' and pending=1),
 		exists(select 1 from upgrade_credential_autolink_runs where waiting_index <> '')`).Scan(&discover, &pending, &waiting)
 	return
+}
+
+// historyWorkSummary computes aggregate file counts strictly for operator status
+// and CLI reads; background scan scheduling keeps using indexed EXISTS checks.
+func historyWorkSummary(ctx context.Context, q HistoryReader) (d.HistoryScanSummary, error) {
+	var s d.HistoryScanSummary
+	err := q.QueryRowContext(ctx, `select
+		exists(select 1 from gateway_credential_source_bindings where binding_id > coalesce(
+			(select binding_cursor from upgrade_credential_autolink_runs where file=''),0)),
+		count(*),
+		coalesce(sum(case when pending = 1 then 1 else 0 end), 0),
+		coalesce(sum(case when pending = 0 and waiting_index <> '' then 1 else 0 end), 0),
+		coalesce(sum(case when pending = 0 and waiting_index = '' then 1 else 0 end), 0)
+		from upgrade_credential_autolink_runs where file <> ''`).Scan(
+		&s.Discovering, &s.TotalFiles, &s.PendingFiles, &s.WaitingUsageFiles, &s.CompletedFiles)
+	return s, err
 }
 
 func (r *Repository) RequestHistoryScan(ctx context.Context) error {

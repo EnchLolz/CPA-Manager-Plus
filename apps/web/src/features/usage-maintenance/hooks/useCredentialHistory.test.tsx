@@ -122,6 +122,46 @@ describe('useCredentialHistory', () => {
     vi.useRealTimers();
   });
 
+  it('requests full account names only on demand and discards a late response after masking', async () => {
+    const pending = deferred<CredentialHistoryStatus>();
+    const masked: CredentialHistoryStatus = { state: 'complete', revision: 2, items: [makeItem()] };
+    const full = { ...masked, items: [makeItem({ fullAccount: 'synthetic-alice@example.test' })] };
+    vi.mocked(usageServiceApi.getCredentialHistory)
+      .mockResolvedValueOnce(masked)
+      .mockResolvedValueOnce(full)
+      .mockReturnValueOnce(pending.promise);
+    const scope = {
+      enabled: true,
+      serviceBase: 'https://manager.test',
+      managementKey: 'test-key',
+      active: true,
+    };
+    await mount(scope);
+    expect(usageServiceApi.getCredentialHistory).toHaveBeenNthCalledWith(
+      1,
+      scope.serviceBase,
+      scope.managementKey,
+      expect.any(AbortSignal)
+    );
+    await update({ ...scope, displayMode: 'full' });
+    expect(usageServiceApi.getCredentialHistory).toHaveBeenNthCalledWith(
+      2,
+      scope.serviceBase,
+      scope.managementKey,
+      expect.any(AbortSignal),
+      { displayMode: 'full' }
+    );
+    expect(latest?.status?.items[0]?.fullAccount).toBe('synthetic-alice@example.test');
+    await update({ ...scope, displayMode: 'masked' });
+    expect(latest?.status?.items[0]?.fullAccount).toBeUndefined();
+    await update({ ...scope, displayMode: 'full' });
+    const signal = vi.mocked(usageServiceApi.getCredentialHistory).mock.calls[2][2];
+    await update({ ...scope, displayMode: 'masked' });
+    expect(signal?.aborted).toBe(true);
+    await act(async () => pending.resolve(full));
+    expect(latest?.status).toEqual(masked);
+  });
+
   it('returns an empty snapshot without polling on a fresh install', async () => {
     vi.mocked(usageServiceApi.getCredentialHistory).mockResolvedValueOnce({
       state: 'idle',
@@ -147,18 +187,27 @@ describe('useCredentialHistory', () => {
   });
 
   it('settles an interrupted refresh and rejects a retained action after unmount', async () => {
-    const scope = { enabled: true, serviceBase: 'https://manager.test', managementKey: 'key', active: true };
+    const scope = {
+      enabled: true,
+      serviceBase: 'https://manager.test',
+      managementKey: 'key',
+      active: true,
+    };
     vi.mocked(usageServiceApi.getCredentialHistory)
       .mockResolvedValueOnce({ state: 'complete', revision: 1, items: [] })
       .mockImplementationOnce(() => new Promise(() => {}));
     await mount(scope);
-    await act(async () => { void latest?.refresh(); });
+    await act(async () => {
+      void latest?.refresh();
+    });
     expect(latest?.loading).toBe(true);
     await update({ ...scope, active: false });
     await update(scope);
     expect(latest?.loading).toBe(false);
     const rescan = latest!.rescan;
-    await act(async () => { renderer?.unmount(); });
+    await act(async () => {
+      renderer?.unmount();
+    });
     expect(await rescan()).toBe(false);
     expect(usageServiceApi.rescanCredentialHistory).not.toHaveBeenCalled();
   });

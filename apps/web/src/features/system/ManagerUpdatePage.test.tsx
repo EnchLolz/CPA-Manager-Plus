@@ -10105,4 +10105,385 @@ describe('ManagerUpdatePage', () => {
     expect(text(renderer!.root)).toContain('database_maintenance.action_retry');
     expect(mocks.maintenance.refresh).toHaveBeenCalled();
   });
+
+  it('aligns inline maintenance controls, confirmation state, details disclosure, and deferred restore flow', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      state: 'up_to_date',
+      target: undefined,
+      self_update: undefined,
+    };
+    mocks.cpa = {
+      ...mocks.cpa,
+      available: true,
+      status: {
+        mode: 'embedded',
+        state: 'update_available',
+        current_version: '8.1.37',
+        target_version: '8.1.38',
+        last_success_at: '2026-12-26T07:56:42Z',
+        stale: false,
+        prepare_supported: true,
+        activate_supported: true,
+        actionable: true,
+      },
+    };
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        required: true,
+        performanceDegraded: true,
+        deferredIndexes: 3,
+        offlineJobs: 0,
+        reasons: ['deferred_indexes'],
+        execution: {
+          operationId: '',
+          state: 'idle',
+          mode: 'manual',
+          eligibility: 'manual_recommended',
+          onlineEligibleCount: 3,
+          offlineOnlyCount: 0,
+          dbSizeBytes: 2048,
+          walSizeBytes: 512,
+          diskSpaceOk: true,
+          subscribeGapWarning: true,
+          totalSteps: 3,
+          completedSteps: 0,
+          canStart: true,
+          canCancel: false,
+          cancelRequested: false,
+          blockedReasonCode: 'subscribe_mode',
+          lastErrorCode: '',
+          startedAtMs: 0,
+          updatedAtMs: 2,
+          finishedAtMs: 0,
+        },
+      },
+    };
+    await renderPage();
+
+    const actionButtons = renderer!.root
+      .findAllByType('button')
+      .filter((node) => {
+        const label = text(node);
+        return (
+          label.includes('database_maintenance.action_details') ||
+          label.includes('database_maintenance.action_later') ||
+          label.includes('database_maintenance.action_start')
+        );
+      });
+    expect(actionButtons.map((node) => text(node))).toEqual([
+      'database_maintenance.action_details',
+      'database_maintenance.action_later',
+      'database_maintenance.action_start',
+    ]);
+    expect(String(actionButtons[2].props.className)).toContain('btn-sm');
+    expect(String(actionButtons[2].props.className)).toContain('btn-secondary');
+    expect(text(renderer!.root)).toContain('database_maintenance.reason_subscribe_mode');
+
+    // Entering subscribe-gap confirmation hides Later and duplicate blocked reason, placing Cancel before Confirm.
+    await act(async () => {
+      button('database_maintenance.action_start').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.action_later');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.reason_subscribe_mode');
+    const confirmButtons = renderer!.root
+      .findAllByType('button')
+      .filter((node) => {
+        const label = text(node);
+        return (
+          label.includes('database_maintenance.action_cancel') ||
+          label.includes('database_maintenance.action_confirm_start')
+        );
+      });
+    expect(confirmButtons.map((node) => text(node))).toEqual([
+      'database_maintenance.action_cancel',
+      'database_maintenance.action_confirm_start',
+    ]);
+    expect(String(confirmButtons[1].props.className)).toContain('btn-primary');
+
+    // Cancelling confirmation returns to idle row; Details discloses metadata and offline steps.
+    await act(async () => {
+      button('database_maintenance.action_cancel').props.onClick();
+    });
+    await act(async () => {
+      button('database_maintenance.action_details').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('database_maintenance.detail_db_size');
+    expect(text(renderer!.root)).toContain('database_maintenance.offline_steps_title');
+
+    // Clicking Later collapses the inline block and exposes an inline restore trigger.
+    await act(async () => {
+      button('database_maintenance.action_later').props.onClick();
+    });
+    expect(text(renderer!.root)).not.toContain('database_maintenance.update_handoff_title');
+    expect(text(renderer!.root)).toContain('database_maintenance.action_show_deferred');
+    await act(async () => {
+      button('database_maintenance.action_show_deferred').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('database_maintenance.update_handoff_title');
+
+    // Without a competing CPA update CTA, Start uses primary emphasis; diskSpaceOk=false surfaces detail_disk_low;
+    // read-only users do not see Later or Start but keep Details.
+    mocks.cpa = {
+      ...mocks.cpa,
+      status: {
+        ...mocks.cpa.status!,
+        state: 'up_to_date',
+      },
+    };
+    await renderPage();
+    expect(String(button('database_maintenance.action_start').props.className)).toContain(
+      'btn-primary'
+    );
+
+    mocks.maintenance.canControl = false;
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        ...mocks.maintenance.status!.databaseMaintenance!,
+        offlineJobs: 1,
+        execution: {
+          ...mocks.maintenance.status!.databaseMaintenance!.execution!,
+          state: 'offline_only',
+          eligibility: 'offline_only',
+          onlineEligibleCount: 0,
+          offlineOnlyCount: 1,
+          diskSpaceOk: false,
+          canStart: false,
+        },
+      },
+    };
+    await renderPage();
+    expect(text(renderer!.root)).toContain('database_maintenance.detail_disk_low');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.action_later');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.action_start');
+    expect(text(renderer!.root)).toContain('database_maintenance.action_details');
+  });
+
+  it('clears stale subscribe confirmation when eligibility drops, disables Later while pending, and enforces read-only gating independently', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      state: 'up_to_date',
+      target: undefined,
+      self_update: undefined,
+    };
+    mocks.cpa = {
+      ...mocks.cpa,
+      available: true,
+      stage: 'outcome_unknown',
+      unresolved: true,
+      status: {
+        mode: 'embedded',
+        state: 'up_to_date',
+        current_version: '8.1.37',
+        last_success_at: '2026-12-26T07:56:42Z',
+        stale: false,
+        prepare_supported: true,
+        activate_supported: true,
+        actionable: false,
+      },
+    };
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        required: true,
+        performanceDegraded: true,
+        deferredIndexes: 2,
+        offlineJobs: 0,
+        reasons: ['deferred_indexes'],
+        execution: {
+          operationId: '',
+          state: 'idle',
+          mode: 'manual',
+          eligibility: 'manual_recommended',
+          onlineEligibleCount: 2,
+          offlineOnlyCount: 0,
+          dbSizeBytes: 2048,
+          walSizeBytes: 512,
+          diskSpaceOk: true,
+          subscribeGapWarning: true,
+          totalSteps: 2,
+          completedSteps: 0,
+          canStart: true,
+          canCancel: false,
+          cancelRequested: false,
+          blockedReasonCode: 'subscribe_mode',
+          lastErrorCode: '',
+          startedAtMs: 0,
+          updatedAtMs: 2,
+          finishedAtMs: 0,
+        },
+      },
+    };
+    await renderPage();
+    // CPA outcome_unknown renders a primary Requery CTA, so Start stays secondary.
+    expect(String(button('database_maintenance.action_start').props.className)).toContain(
+      'btn-secondary'
+    );
+
+    // Open Details AND confirm at the same time -> subscribe_mode reason is not repeated inside Details.
+    await act(async () => {
+      button('database_maintenance.action_details').props.onClick();
+    });
+    await act(async () => {
+      button('database_maintenance.action_start').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.reason_subscribe_mode');
+
+    // Temporarily losing canStart on the same operation key invalidates confirmation permanently until clicked again.
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        ...mocks.maintenance.status!.databaseMaintenance!,
+        execution: {
+          ...mocks.maintenance.status!.databaseMaintenance!.execution!,
+          canStart: false,
+        },
+      },
+    };
+    await renderPage();
+    expect(text(renderer!.root)).not.toContain('database_maintenance.subscribe_gap_confirm_text');
+
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        ...mocks.maintenance.status!.databaseMaintenance!,
+        execution: {
+          ...mocks.maintenance.status!.databaseMaintenance!.execution!,
+          canStart: true,
+        },
+      },
+    };
+    await renderPage();
+    expect(text(renderer!.root)).not.toContain('database_maintenance.subscribe_gap_confirm_text');
+
+    // Later is disabled while a maintenance mutation is pending.
+    mocks.maintenance.actionPending = true;
+    await renderPage();
+    expect(button('database_maintenance.action_later').props.disabled).toBe(true);
+
+    // Read-only users (canControl=false) cannot see Start or Later even when canStart=true.
+    mocks.maintenance.actionPending = false;
+    mocks.maintenance.canControl = false;
+    await renderPage();
+    expect(text(renderer!.root)).not.toContain('database_maintenance.action_start');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.action_later');
+    expect(text(renderer!.root)).toContain('database_maintenance.action_hide_details');
+  });
+
+  it('does not queue confirmation from a blocked Start response and treats CPA statusError Requery as primary', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      state: 'up_to_date',
+      target: undefined,
+      self_update: undefined,
+    };
+    mocks.cpa = {
+      ...mocks.cpa,
+      available: true,
+      stage: 'idle',
+      unresolved: false,
+      statusError: true,
+      canRetry: false,
+      canActivate: false,
+      status: {
+        mode: 'embedded',
+        state: 'up_to_date',
+        current_version: '8.1.37',
+        last_success_at: '2026-12-26T07:56:42Z',
+        stale: false,
+        prepare_supported: true,
+        activate_supported: true,
+        actionable: false,
+      },
+    };
+    const runMaintenance = vi.fn().mockResolvedValue({
+      required: true,
+      performanceDegraded: true,
+      deferredIndexes: 2,
+      offlineJobs: 0,
+      reasons: ['deferred_indexes'],
+      execution: {
+        operationId: '',
+        state: 'idle',
+        mode: 'manual',
+        eligibility: 'manual_recommended',
+        onlineEligibleCount: 2,
+        offlineOnlyCount: 0,
+        dbSizeBytes: 2048,
+        walSizeBytes: 512,
+        diskSpaceOk: true,
+        subscribeGapWarning: true,
+        totalSteps: 2,
+        completedSteps: 0,
+        canStart: false,
+        canCancel: false,
+        cancelRequested: false,
+        blockedReasonCode: 'subscribe_mode',
+        lastErrorCode: '',
+        startedAtMs: 0,
+        updatedAtMs: 3,
+        finishedAtMs: 0,
+      },
+    });
+    mocks.maintenance.canControl = true;
+    mocks.maintenance.actionPending = false;
+    mocks.maintenance.runMaintenance = runMaintenance;
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        required: true,
+        performanceDegraded: true,
+        deferredIndexes: 2,
+        offlineJobs: 0,
+        reasons: ['deferred_indexes'],
+        execution: {
+          operationId: '',
+          state: 'idle',
+          mode: 'manual',
+          eligibility: 'manual_recommended',
+          onlineEligibleCount: 2,
+          offlineOnlyCount: 0,
+          dbSizeBytes: 2048,
+          walSizeBytes: 512,
+          diskSpaceOk: true,
+          subscribeGapWarning: false,
+          totalSteps: 2,
+          completedSteps: 0,
+          canStart: true,
+          canCancel: false,
+          cancelRequested: false,
+          blockedReasonCode: '',
+          lastErrorCode: '',
+          startedAtMs: 0,
+          updatedAtMs: 2,
+          finishedAtMs: 0,
+        },
+      },
+    };
+    await renderPage();
+
+    // CPA statusError with no Retry/Activate renders a primary Requery CTA, so Start stays secondary.
+    expect(String(button('database_maintenance.action_start').props.className)).toContain(
+      'btn-secondary'
+    );
+
+    // Post-await Start response with subscribeGapWarning=true but canStart=false must not queue confirmation.
+    await act(async () => {
+      await button('database_maintenance.action_start').props.onClick();
+    });
+    expect(runMaintenance).toHaveBeenCalledTimes(1);
+    expect(text(renderer!.root)).not.toContain('database_maintenance.subscribe_gap_confirm_text');
+
+    // Even after a later refresh restores subscribeGapWarning=true and canStart=true on the same key, no stale confirm appears.
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        ...mocks.maintenance.status!.databaseMaintenance!,
+        execution: {
+          ...mocks.maintenance.status!.databaseMaintenance!.execution!,
+          subscribeGapWarning: true,
+          canStart: true,
+        },
+      },
+    };
+    await renderPage();
+    expect(text(renderer!.root)).not.toContain('database_maintenance.subscribe_gap_confirm_text');
+  });
 });
