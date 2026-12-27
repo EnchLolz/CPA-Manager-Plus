@@ -905,6 +905,7 @@
     "action_details": "Details",
     "action_hide_details": "Hide details",
     "action_later": "Later",
+    "action_show_deferred": "Show pending maintenance",
     "action_dismiss": "Dismiss banner",
     "action_confirm_start": "Confirm and start",
     "action_cancel": "Cancel",
@@ -931,7 +932,7 @@
     "reason_archive_active": "Usage archiving is currently running.",
     "reason_historical_backfill_active": "Historical data backfill is currently running.",
     "reason_insufficient_disk_space": "Available disk space is insufficient for online optimization.",
-    "reason_subscribe_mode": "Subscription mode is active; please confirm before starting.",
+    "reason_subscribe_mode": "Subscription mode reconnects briefly when optimization starts, which may cause a small usage gap; manual confirmation is required.",
     "reason_retention_unverified": "Upstream retention window could not be verified; please confirm before starting.",
     "reason_retention_budget_too_short": "Upstream retention window is shorter than the automatic maintenance safety margin; please confirm before starting.",
     "reason_startup_write_freeze": "The service is finishing startup preparation. Please try again shortly.",
@@ -954,10 +955,10 @@
     "error_startup_write_freeze": "The service is finishing startup preparation. Please try again shortly.",
     "error_operation_mismatch": "The running task changed. Status has been refreshed.",
     "update_handoff_title": "Database index optimization",
-    "update_handoff_progress_auto": "Optimizing query indexes {{completed}}/{{total}} · AI inference running normally",
+    "update_handoff_progress_auto": "Automatically optimizing query indexes {{completed}}/{{total}} · AI inference running normally",
     "update_handoff_progress_manual": "Optimizing query indexes {{completed}}/{{total}} · AI inference running normally",
     "update_handoff_done": "Database index optimization completed. Historical queries are ready.",
-    "update_handoff_manual_hint": "{{indexes}} can be optimized online while AI inference keeps serving."
+    "update_handoff_manual_hint": "{{indexes}} pending optimization. Historical queries may be slower until complete (AI inference is unaffected)."
   },
   "login": {
     "connection_title": "Connection Address",
