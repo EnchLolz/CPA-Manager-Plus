@@ -16,4 +16,11 @@ describe('model window empty usage copy', () => {
     expect(zhCN.accounts.detail_model_window_empty_usage).toBe('未找到匹配的本地用量记录');
     expect(zhTW.accounts.detail_model_window_empty_usage).toBe('未找到相符的本機用量記錄');
   });
+
+  it('defines previous period refill and incomplete history copy in all four locales', () => {
+    for (const bundle of [en, ru, zhCN, zhTW]) {
+      expect(bundle.accounts.detail_quota_previous_refill_count).toContain('{{refills}}');
+      expect(bundle.accounts.detail_quota_previous_incomplete.trim().length).toBeGreaterThan(0);
+    }
+  });
 });

@@ -1,30 +1,9 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import type { TFunction } from 'i18next';
-import iconAntigravity from '@/assets/icons/antigravity.svg';
-import iconClaude from '@/assets/icons/claude.svg';
-import iconCodex from '@/assets/icons/codex.svg';
-import iconDeepseek from '@/assets/icons/deepseek.svg';
-import iconDevin from '@/assets/icons/devin.svg';
-import iconDevinDark from '@/assets/icons/devin-dark.svg';
-import iconGemini from '@/assets/icons/gemini.svg';
-import iconGlm from '@/assets/icons/glm.svg';
-import iconGrok from '@/assets/icons/grok.svg';
-import iconGrokDark from '@/assets/icons/grok-dark.svg';
-import iconIflow from '@/assets/icons/iflow.svg';
-import iconKimiDark from '@/assets/icons/kimi-dark.svg';
-import iconKimiLight from '@/assets/icons/kimi-light.svg';
-import iconMeta from '@/assets/icons/meta.svg';
-import iconMinimax from '@/assets/icons/minimax.svg';
-import iconOpenaiDark from '@/assets/icons/openai-dark.svg';
-import iconOpenaiLight from '@/assets/icons/openai-light.svg';
-import iconQwen from '@/assets/icons/qwen.svg';
-import iconVertex from '@/assets/icons/vertex.svg';
 import { PaginationFooter } from '@/components/common/PaginationFooter';
 import { WorkspaceListPanel } from '@/components/common/WorkspaceListPanel';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
-import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
-import { Select, type SelectOption } from '@/components/ui/Select';
 import { WorkspaceTableSkeleton } from '@/components/ui/Skeleton';
 import {
   IconBan,
@@ -32,9 +11,7 @@ import {
   IconChevronRight,
   IconInfo,
   IconKey,
-  IconSearch,
   IconTriangleAlert,
-  IconX,
 } from '@/components/ui/icons';
 import { formatLocalizedText, type LocalizedText } from '@/i18n/localizedText';
 import {
@@ -45,76 +22,40 @@ import {
   resolveCredentialHistoryItemStateTone,
   resolveCredentialHistoryReasonKey,
   resolveCredentialHistoryStateKey,
+  resolveCredentialHistoryWaitingReason,
   type CredentialHistoryBadgeTone,
+  type CredentialHistoryDisplayMode,
   type CredentialHistoryItem,
   type CredentialHistoryStatus,
 } from '@/services/api/credentialHistory';
 import { useAuthStore } from '@/stores/useAuthStore';
 import {
-  resolvePluginProviderBrand,
   usePluginCatalogStore,
   type PluginCatalogSelectorState,
 } from '@/stores/usePluginCatalogStore';
 import { useThemeStore } from '@/stores/useThemeStore';
 import { formatDateTime, formatNumber } from '@/utils/format';
-import { canonicalizeBuiltInProviderKey, isReservedBuiltInProvider } from '@/utils/providerKeys';
 import { formatCompactNumber } from '@/utils/usage';
 import type { CredentialHistoryPendingAction } from '../hooks/useCredentialHistory';
+import {
+  buildHistoryFilterTabs,
+  buildHistoryProviderOptions,
+  filterHistoryItemsByScope,
+  isHistoryLinkedState,
+  resolveHistoryItemFilterGroup,
+  resolveHistoryItemIdentity,
+  resolveHistoryProviderDisplay,
+  sanitizeHistoryMetric,
+  sortCredentialHistoryItems,
+  type HistoryFilterGroup,
+} from './credentialHistoryModel';
+import { CredentialHistoryToolbar } from './CredentialHistoryToolbar';
 import styles from './CredentialHistoryPanel.module.scss';
 
-type HistoryFilterGroup = 'all' | 'needs_review' | 'linked' | 'blocked' | 'revoked' | 'other';
 type HistoryActionKind = 'confirm' | 'revoke' | 'restore';
-type ProviderIconAsset = string | { light: string; dark: string };
 
 const DEFAULT_PAGE_SIZE = 20;
 const PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
-
-const CORE_FILTER_GROUPS: ReadonlyArray<Exclude<HistoryFilterGroup, 'all' | 'other'>> = [
-  'needs_review',
-  'blocked',
-  'linked',
-  'revoked',
-];
-
-const BUILTIN_PROVIDER_ICONS: Record<string, ProviderIconAsset> = {
-  antigravity: iconAntigravity,
-  aistudio: iconGemini,
-  claude: iconClaude,
-  codex: iconCodex,
-  deepseek: iconDeepseek,
-  devin: { light: iconDevin, dark: iconDevinDark },
-  gemini: iconGemini,
-  glm: iconGlm,
-  iflow: iconIflow,
-  kimi: { light: iconKimiLight, dark: iconKimiDark },
-  meta: iconMeta,
-  minimax: iconMinimax,
-  openai: { light: iconOpenaiLight, dark: iconOpenaiDark },
-  'openai-compatibility': { light: iconOpenaiLight, dark: iconOpenaiDark },
-  qwen: iconQwen,
-  vertex: iconVertex,
-  xai: { light: iconGrok, dark: iconGrokDark },
-};
-
-const BUILTIN_PROVIDER_LABELS: Record<string, string> = {
-  antigravity: 'Antigravity',
-  aistudio: 'AI Studio',
-  claude: 'Claude',
-  codex: 'Codex',
-  deepseek: 'DeepSeek',
-  devin: 'Devin',
-  gemini: 'Gemini',
-  glm: 'GLM',
-  iflow: 'iFlow',
-  kimi: 'Kimi',
-  meta: 'Meta',
-  minimax: 'MiniMax',
-  openai: 'OpenAI',
-  'openai-compatibility': 'OpenAI',
-  qwen: 'Qwen',
-  vertex: 'Vertex',
-  xai: 'xAI',
-};
 
 export type CredentialHistoryConfirmOptions = {
   title: string;
@@ -132,6 +73,15 @@ export type CredentialHistoryPanelProps = {
   actionError: LocalizedText | null;
   pendingAction: CredentialHistoryPendingAction | null;
   unavailable?: boolean;
+  displayMode?: CredentialHistoryDisplayMode;
+  showToolbar?: boolean;
+  searchQuery?: string;
+  onSearchQueryChange?: (next: string) => void;
+  providerFilter?: string;
+  onProviderFilterChange?: (next: string) => void;
+  filterGroup?: HistoryFilterGroup;
+  onFilterGroupChange?: (next: HistoryFilterGroup) => void;
+  onResetFilters?: () => void;
   locale: string;
   t: TFunction;
   onRefresh: () => void | Promise<void>;
@@ -155,29 +105,6 @@ const toneClassName = (tone: CredentialHistoryBadgeTone): string => {
       return '';
   }
 };
-
-const isLinkedState = (state: string): boolean =>
-  state === 'auto_linked' || state === 'confirmed' || state === 'already_linked';
-
-const resolveItemFilterGroup = (
-  item: CredentialHistoryItem
-): Exclude<HistoryFilterGroup, 'all'> => {
-  if (item.state === 'needs_review') return 'needs_review';
-  if (isLinkedState(item.state)) return 'linked';
-  if (item.state === 'blocked') return 'blocked';
-  if (item.state === 'revoked') return 'revoked';
-  return 'other';
-};
-
-const resolveProviderFilterKey = (rawProvider: string): string => {
-  const trimmed = rawProvider.trim();
-  if (!trimmed) return '';
-  const canonical = canonicalizeBuiltInProviderKey(trimmed);
-  return canonical || trimmed.toLowerCase();
-};
-
-const sanitizeMetric = (value: number): number =>
-  Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0;
 
 const formatTimestampRange = (firstMs: number, lastMs: number, locale: string): string => {
   const validFirst = Number.isFinite(firstMs) && firstMs > 0;
@@ -217,57 +144,6 @@ const formatCombinedTimestampRange = (item: CredentialHistoryItem, locale: strin
   return formatTimestampRange(Math.min(...timestamps), Math.max(...timestamps), locale);
 };
 
-const resolveProviderDisplay = (
-  rawProvider: string,
-  resolvedTheme: 'light' | 'dark',
-  locale: string,
-  pluginCatalog: PluginCatalogSelectorState,
-  apiBase: string
-): { label: string; icon: string | null } => {
-  const trimmed = rawProvider.trim();
-  if (!trimmed) {
-    return { label: '—', icon: null };
-  }
-
-  const canonical = canonicalizeBuiltInProviderKey(trimmed);
-  const builtinIconAsset = canonical ? BUILTIN_PROVIDER_ICONS[canonical] : undefined;
-  const builtinIcon = builtinIconAsset
-    ? typeof builtinIconAsset === 'string'
-      ? builtinIconAsset
-      : resolvedTheme === 'dark'
-        ? builtinIconAsset.dark
-        : builtinIconAsset.light
-    : null;
-
-  if (canonical && Object.prototype.hasOwnProperty.call(BUILTIN_PROVIDER_LABELS, canonical)) {
-    return {
-      label: BUILTIN_PROVIDER_LABELS[canonical],
-      icon: builtinIcon,
-    };
-  }
-
-  if (!isReservedBuiltInProvider(trimmed)) {
-    const brand = resolvePluginProviderBrand(
-      pluginCatalog,
-      trimmed,
-      resolvedTheme,
-      locale,
-      apiBase
-    );
-    if (brand) {
-      return {
-        label: brand.displayName || trimmed,
-        icon: brand.logoUrl || null,
-      };
-    }
-  }
-
-  return {
-    label: trimmed.charAt(0).toUpperCase() + trimmed.slice(1),
-    icon: builtinIcon,
-  };
-};
-
 type HistoryErrorNoticeProps = {
   tone: 'warning' | 'danger';
   testId: string;
@@ -287,10 +163,14 @@ function HistoryErrorNotice({
   disabled,
   onRetry,
 }: HistoryErrorNoticeProps) {
-  const toneClass =
-    tone === 'warning' ? styles.statusNoticeWarning : styles.statusNoticeDanger;
   return (
-    <div className={`${styles.statusNotice} ${toneClass}`} role="alert" data-testid={testId}>
+    <div
+      className={`${styles.statusNotice} ${
+        tone === 'danger' ? styles.statusNoticeDanger : styles.statusNoticeWarning
+      }`}
+      role="alert"
+      data-testid={testId}
+    >
       <span className={styles.statusNoticeLead}>
         <IconTriangleAlert size={14} className={styles.noticeIcon} aria-hidden="true" />
         <span className={styles.statusNoticeText}>{message}</span>
@@ -337,7 +217,12 @@ function HistorySegmentRow({
   return (
     <div className={isTotal ? `${styles.segmentRow} ${styles.segmentRowTotal}` : styles.segmentRow}>
       <span className={isTotal ? styles.segmentNameTotal : styles.segmentName}>{label}</span>
-      <span className={isTotal ? styles.segmentMergedLabel : styles.segmentIndex}>{indexText}</span>
+      <span
+        className={isTotal ? styles.segmentMergedLabel : styles.segmentIndex}
+        title={isTotal ? undefined : indexText}
+      >
+        {indexText}
+      </span>
       <span
         className={
           isTotal ? `${styles.segmentMetric} ${styles.segmentMetricTotal}` : styles.segmentMetric
@@ -370,6 +255,15 @@ export function CredentialHistoryPanel({
   actionError,
   pendingAction,
   unavailable = false,
+  displayMode = 'masked',
+  showToolbar = true,
+  searchQuery: controlledSearchQuery,
+  onSearchQueryChange,
+  providerFilter: controlledProviderFilter,
+  onProviderFilterChange,
+  filterGroup: controlledFilterGroup,
+  onFilterGroupChange,
+  onResetFilters,
   locale,
   t,
   onRefresh,
@@ -379,11 +273,49 @@ export function CredentialHistoryPanel({
   onShowConfirmation,
 }: CredentialHistoryPanelProps) {
   const [expandedRowIds, setExpandedRowIds] = useState<Record<string, true>>({});
-  const [filterGroup, setFilterGroup] = useState<HistoryFilterGroup>('all');
-  const [providerFilter, setProviderFilter] = useState<string>('all');
-  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [internalFilterGroup, setInternalFilterGroup] = useState<HistoryFilterGroup>('all');
+  const [internalProviderFilter, setInternalProviderFilter] = useState<string>('all');
+  const [internalSearchQuery, setInternalSearchQuery] = useState<string>('');
   const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
   const [currentPage, setCurrentPage] = useState<number>(1);
+
+  const filterGroup = controlledFilterGroup ?? internalFilterGroup;
+  const providerFilter = controlledProviderFilter ?? internalProviderFilter;
+  const searchQuery = controlledSearchQuery ?? internalSearchQuery;
+
+  const filtersKey = JSON.stringify([filterGroup, providerFilter, searchQuery]);
+  const [previousFiltersKey, setPreviousFiltersKey] = useState(filtersKey);
+  if (previousFiltersKey !== filtersKey) {
+    setPreviousFiltersKey(filtersKey);
+    setCurrentPage(1);
+  }
+
+  const setFilterGroup = (next: HistoryFilterGroup) => {
+    if (onFilterGroupChange) {
+      onFilterGroupChange(next);
+    } else {
+      setInternalFilterGroup(next);
+    }
+    setCurrentPage(1);
+  };
+
+  const setProviderFilter = (next: string) => {
+    if (onProviderFilterChange) {
+      onProviderFilterChange(next);
+    } else {
+      setInternalProviderFilter(next);
+    }
+    setCurrentPage(1);
+  };
+
+  const setSearchQuery = (next: string) => {
+    if (onSearchQueryChange) {
+      onSearchQueryChange(next);
+    } else {
+      setInternalSearchQuery(next);
+    }
+    setCurrentPage(1);
+  };
 
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const apiBase = useAuthStore((state) => state.apiBase);
@@ -397,99 +329,49 @@ export function CredentialHistoryPanel({
   );
 
   const items = useMemo(
-    () => (unavailable ? [] : (status?.items ?? [])),
+    () => (unavailable ? [] : sortCredentialHistoryItems(status?.items ?? [])),
     [status?.items, unavailable]
   );
-  const normalizedSearch = searchQuery.trim().toLowerCase();
 
-  const providerOptions = useMemo<SelectOption[]>(() => {
-    const providerMap = new Map<string, string>();
-    for (const item of items) {
-      const key = resolveProviderFilterKey(item.provider);
-      if (!key || providerMap.has(key)) continue;
-      providerMap.set(
-        key,
-        resolveProviderDisplay(item.provider, resolvedTheme, locale, pluginCatalog, apiBase).label
-      );
-    }
-    if (providerFilter !== 'all' && !providerMap.has(providerFilter)) {
-      providerMap.set(
+  const providerOptions = useMemo(
+    () =>
+      buildHistoryProviderOptions({
+        items,
         providerFilter,
-        resolveProviderDisplay(providerFilter, resolvedTheme, locale, pluginCatalog, apiBase).label
-      );
-    }
-    const sorted = Array.from(providerMap.entries()).sort(([, left], [, right]) =>
-      left.localeCompare(right, locale || undefined, { sensitivity: 'base' })
-    );
-    return [
-      { value: 'all', label: t('monitoring.credential_history.provider_filter_all') },
-      ...sorted.map(([value, label]) => ({ value, label })),
-    ];
-  }, [apiBase, items, locale, pluginCatalog, providerFilter, resolvedTheme, t]);
-
-  const scopedItems = useMemo(() => {
-    if (!normalizedSearch && providerFilter === 'all') return items;
-    return items.filter((item) => {
-      if (providerFilter !== 'all' && resolveProviderFilterKey(item.provider) !== providerFilter) {
-        return false;
-      }
-      if (!normalizedSearch) return true;
-      return (
-        item.account.toLowerCase().includes(normalizedSearch) ||
-        item.oldIndex.toLowerCase().includes(normalizedSearch) ||
-        item.newIndex.toLowerCase().includes(normalizedSearch)
-      );
-    });
-  }, [items, normalizedSearch, providerFilter]);
-
-  const groupCounts = useMemo(() => {
-    const counts: Record<Exclude<HistoryFilterGroup, 'all'>, number> = {
-      needs_review: 0,
-      linked: 0,
-      blocked: 0,
-      revoked: 0,
-      other: 0,
-    };
-    for (const item of scopedItems) {
-      counts[resolveItemFilterGroup(item)] += 1;
-    }
-    return counts;
-  }, [scopedItems]);
-
-  const hasOtherItems = useMemo(
-    () => items.some((item) => resolveItemFilterGroup(item) === 'other'),
-    [items]
+        resolvedTheme,
+        locale,
+        pluginCatalog,
+        apiBase,
+        t,
+      }),
+    [apiBase, items, locale, pluginCatalog, providerFilter, resolvedTheme, t]
   );
 
-  const filterTabs = useMemo<ReadonlyArray<SegmentedTabItem<HistoryFilterGroup>>>(() => {
-    const showCounts = items.length > 0;
-    const groups: Array<Exclude<HistoryFilterGroup, 'all'>> = [
-      ...CORE_FILTER_GROUPS,
-      ...(hasOtherItems || filterGroup === 'other' ? (['other'] as const) : []),
-    ];
-    return [
-      {
-        id: 'all',
-        label: showCounts
-          ? `${t('monitoring.credential_history.filter_all')} (${scopedItems.length})`
-          : t('monitoring.credential_history.filter_all'),
-        testId: 'credential-history-filter-all',
-      },
-      ...groups.map((key) => {
-        const baseLabel = t(`monitoring.credential_history.filter_${key === 'other' ? 'misc' : key}`);
-        const count = groupCounts[key];
-        return {
-          id: key,
-          label: showCounts && count > 0 ? `${baseLabel} (${count})` : baseLabel,
-          testId: `credential-history-filter-${key}`,
-        };
+  const scopedItems = useMemo(
+    () =>
+      filterHistoryItemsByScope({
+        items,
+        providerFilter,
+        searchQuery,
+        displayMode,
       }),
-    ];
-  }, [filterGroup, groupCounts, hasOtherItems, items.length, scopedItems.length, t]);
+    [displayMode, items, providerFilter, searchQuery]
+  );
+
+  const filterTabs = useMemo(
+    () =>
+      buildHistoryFilterTabs({
+        items,
+        scopedItems,
+        filterGroup,
+        t,
+      }),
+    [filterGroup, items, scopedItems, t]
+  );
 
   const filteredItems = useMemo(() => {
     if (filterGroup === 'all') return scopedItems;
-    return scopedItems.filter((item) => resolveItemFilterGroup(item) === filterGroup);
+    return scopedItems.filter((item) => resolveHistoryItemFilterGroup(item) === filterGroup);
   }, [filterGroup, scopedItems]);
 
   const totalCount = filteredItems.length;
@@ -526,9 +408,13 @@ export function CredentialHistoryPanel({
     filteredItems.length === 0;
 
   const resetFilters = () => {
-    setFilterGroup('all');
-    setProviderFilter('all');
-    setSearchQuery('');
+    if (onResetFilters) {
+      onResetFilters();
+    } else {
+      setInternalFilterGroup('all');
+      setInternalProviderFilter('all');
+      setInternalSearchQuery('');
+    }
     setCurrentPage(1);
   };
 
@@ -544,13 +430,14 @@ export function CredentialHistoryPanel({
   };
 
   const buildDialogMessage = (bodyKey: string, item: CredentialHistoryItem): ReactNode => {
-    const providerDisplay = resolveProviderDisplay(
+    const providerDisplay = resolveHistoryProviderDisplay(
       item.provider,
       resolvedTheme,
       locale,
       pluginCatalog,
       apiBase
     );
+    const identity = resolveHistoryItemIdentity(item, 'masked');
     return (
       <div className={styles.dialogBody}>
         <p className={styles.dialogPrompt}>{t(bodyKey)}</p>
@@ -566,7 +453,7 @@ export function CredentialHistoryPanel({
               {t('monitoring.credential_history.detail_account')}
             </dt>
             <dd className={`${styles.dialogTargetValue} ${styles.monoValue}`}>
-              {item.account || '—'}
+              {identity.account || '—'}
             </dd>
           </div>
           <div className={styles.dialogTargetRow}>
@@ -574,7 +461,7 @@ export function CredentialHistoryPanel({
               {t('monitoring.credential_history.segment_index_header')}
             </dt>
             <dd className={`${styles.dialogTargetValue} ${styles.monoValue}`}>
-              {item.oldIndex || '—'} → {item.newIndex || '—'}
+              {identity.oldIndex || '—'} → {identity.newIndex || '—'}
             </dd>
           </div>
         </dl>
@@ -606,6 +493,67 @@ export function CredentialHistoryPanel({
     });
   };
 
+  const waitingReason = resolveCredentialHistoryWaitingReason(status);
+  const scanSummary = status?.summary;
+  const deferredAwaitingUsageCount = useMemo(
+    () =>
+      items.filter((item) => item.state === 'deferred' && item.reason === 'awaiting_new_usage')
+        .length,
+    [items]
+  );
+
+  const scopeSummaryText = useMemo(() => {
+    if (waitingReason === 'awaiting_new_usage') {
+      const waitingCount =
+        scanSummary && scanSummary.waitingUsageFiles > 0
+          ? scanSummary.waitingUsageFiles
+          : deferredAwaitingUsageCount;
+      if (scanSummary && scanSummary.totalFiles > 0 && waitingCount > 0) {
+        return t('monitoring.credential_history.waiting_new_usage_with_total_summary', {
+          total: scanSummary.totalFiles,
+          waiting: waitingCount,
+        });
+      }
+      if (waitingCount > 0) {
+        return t('monitoring.credential_history.waiting_new_usage_summary', {
+          count: waitingCount,
+        });
+      }
+    }
+    if (status?.state === 'complete' && scanSummary && scanSummary.totalFiles > 0) {
+      return t('monitoring.credential_history.complete_with_total_summary', {
+        total: scanSummary.totalFiles,
+      });
+    }
+    return t('monitoring.credential_history.scope_note');
+  }, [deferredAwaitingUsageCount, scanSummary, status?.state, t, waitingReason]);
+
+  const scanningNoticeText = useMemo(() => {
+    if (scanSummary && scanSummary.totalFiles > 0) {
+      return t('monitoring.credential_history.scanning_progress_summary', {
+        completed: scanSummary.completedFiles + scanSummary.waitingUsageFiles,
+        total: scanSummary.totalFiles,
+      });
+    }
+    if (scanSummary?.discovering) {
+      return t('monitoring.credential_history.scanning_discovering_summary');
+    }
+    return t('monitoring.credential_history.scanning_summary');
+  }, [scanSummary, t]);
+
+  const upgradeWaitingNoticeText = useMemo(() => {
+    if (waitingReason !== 'upgrade_verification') {
+      return t('monitoring.credential_history.waiting_unspecified_summary');
+    }
+    if (status?.gateReason === 'backfill_incomplete') {
+      return t('monitoring.credential_history.waiting_backfill_summary');
+    }
+    if (status?.gateReason === 'upgrade_incomplete') {
+      return t('monitoring.credential_history.waiting_upgrade_summary');
+    }
+    return t('monitoring.credential_history.waiting_summary');
+  }, [status?.gateReason, t, waitingReason]);
+
   const runNotice =
     status?.state === 'failed'
       ? {
@@ -615,16 +563,23 @@ export function CredentialHistoryPanel({
           text: t('monitoring.credential_history.failed_summary'),
           isAlert: true,
         }
-      : status?.state === 'scanning' || status?.state === 'waiting'
+      : status?.state === 'scanning'
         ? {
             className: `${styles.statusNotice} ${styles.statusNoticeInfo}`,
             testId: 'credential-history-run-status',
             live: 'polite' as const,
-            text: t(`monitoring.credential_history.${status.state}_summary`),
+            text: scanningNoticeText,
             isAlert: false,
           }
-        : null;
-
+        : status?.state === 'waiting' && waitingReason !== 'awaiting_new_usage'
+          ? {
+              className: `${styles.statusNotice} ${styles.statusNoticeInfo}`,
+              testId: 'credential-history-run-status',
+              live: 'polite' as const,
+              text: upgradeWaitingNoticeText,
+              isAlert: false,
+            }
+          : null;
   const paginationInfoText =
     totalCount > 0
       ? t('monitoring.pagination_info', {
@@ -717,74 +672,31 @@ export function CredentialHistoryPanel({
       }
       banner={
         <>
-          <div className={styles.panelToolbar} data-testid="credential-history-toolbar">
-            <div className={styles.filterControls}>
-              <div className={styles.searchWrap}>
-                <IconSearch size={14} className={styles.searchIcon} aria-hidden="true" />
-                <input
-                  type="search"
-                  className={styles.searchInput}
-                  placeholder={t('monitoring.credential_history.search_placeholder')}
-                  value={searchQuery}
-                  onChange={(event) => {
-                    setSearchQuery(event.target.value);
-                    setCurrentPage(1);
-                  }}
-                  aria-label={t('monitoring.credential_history.search_placeholder')}
-                  data-testid="credential-history-search-input"
-                />
-                {searchQuery ? (
-                  <button
-                    type="button"
-                    className={styles.searchClearBtn}
-                    onClick={() => {
-                      setSearchQuery('');
-                      setCurrentPage(1);
-                    }}
-                    aria-label={t('monitoring.credential_history.search_clear')}
-                    data-testid="credential-history-search-clear"
-                  >
-                    <IconX size={12} />
-                  </button>
-                ) : null}
-              </div>
-
-              <div className={styles.providerSelectWrap}>
-                <Select
-                  size="sm"
-                  value={providerFilter}
-                  options={providerOptions}
-                  onChange={(value) => {
-                    setProviderFilter(value);
-                    setCurrentPage(1);
-                  }}
-                  ariaLabel={t('monitoring.credential_history.provider_filter_aria_label')}
-                  disabled={isInitialLoading}
-                />
-              </div>
-
-              <div className={styles.filterTabsWrap}>
-                <SegmentedTabs
-                  items={filterTabs}
-                  activeTab={filterGroup}
-                  ariaLabel={t('monitoring.credential_history.filter_aria_label')}
-                  onChange={(next) => {
-                    setFilterGroup(next);
-                    setCurrentPage(1);
-                  }}
-                  variant="joined"
-                  roleMode="group"
-                  responsiveFullWidth={false}
-                  idBase="credential-history-filter"
-                />
-              </div>
+          {showToolbar ? (
+            <div className={styles.panelToolbar}>
+              <CredentialHistoryToolbar
+                searchQuery={searchQuery}
+                onSearchChange={setSearchQuery}
+                providerFilter={providerFilter}
+                providerOptions={providerOptions}
+                onProviderChange={setProviderFilter}
+                filterGroup={filterGroup}
+                filterTabs={filterTabs}
+                onFilterGroupChange={setFilterGroup}
+                disabled={isInitialLoading}
+                t={t}
+              />
+              <p className={styles.scopeNote} data-testid="credential-history-scope-note">
+                <IconInfo size={13} className={styles.scopeNoteIcon} aria-hidden="true" />
+                <span>{scopeSummaryText}</span>
+              </p>
             </div>
-
-            <p className={styles.scopeNote}>
+          ) : (
+            <div className={styles.scopeBar} data-testid="credential-history-scope-note">
               <IconInfo size={13} className={styles.scopeNoteIcon} aria-hidden="true" />
-              <span>{t('monitoring.credential_history.scope_note')}</span>
-            </p>
-          </div>
+              <span>{scopeSummaryText}</span>
+            </div>
+          )}
 
           {actionError ? (
             <HistoryErrorNotice
@@ -865,7 +777,9 @@ export function CredentialHistoryPanel({
           <div className={styles.tableHeader}>
             <span>{t('monitoring.credential_history.col_account')}</span>
             <span>{t('monitoring.credential_history.col_status')}</span>
-            <span className={styles.alignRight}>{t('monitoring.credential_history.col_calls')}</span>
+            <span className={styles.alignRight}>
+              {t('monitoring.credential_history.col_calls')}
+            </span>
             <span className={styles.alignRight}>
               {t('monitoring.credential_history.col_tokens')}
             </span>
@@ -878,23 +792,26 @@ export function CredentialHistoryPanel({
             const rowExpanded = Boolean(expandedRowIds[item.id]);
             const detailId = `credential-history-detail-${item.id}`;
             const itemTone = resolveCredentialHistoryItemStateTone(item.state);
-            const linked = isLinkedState(item.state);
+            const linked = isHistoryLinkedState(item.state);
             const conflictLocked = isCredentialHistoryConflictLocked(item);
+            const isRoutineDeferred =
+              item.state === 'deferred' && item.reason === 'awaiting_new_usage';
             const rowPending = pendingAction?.id === item.id;
             const reasonLabel = t(resolveCredentialHistoryReasonKey(item.reason));
-            const providerDisplay = resolveProviderDisplay(
+            const providerDisplay = resolveHistoryProviderDisplay(
               item.provider,
               resolvedTheme,
               locale,
               pluginCatalog,
               apiBase
             );
+            const identity = resolveHistoryItemIdentity(item, displayMode);
 
-            const oldCalls = sanitizeMetric(item.oldCalls);
-            const newCalls = sanitizeMetric(item.newCalls);
+            const oldCalls = sanitizeHistoryMetric(item.oldCalls);
+            const newCalls = sanitizeHistoryMetric(item.newCalls);
             const totalCalls = oldCalls + newCalls;
-            const oldTokens = sanitizeMetric(item.oldTokens);
-            const newTokens = sanitizeMetric(item.newTokens);
+            const oldTokens = sanitizeHistoryMetric(item.oldTokens);
+            const newTokens = sanitizeHistoryMetric(item.newTokens);
             const totalTokens = oldTokens + newTokens;
 
             const oldCallsText = formatNumber(oldCalls, locale);
@@ -909,15 +826,26 @@ export function CredentialHistoryPanel({
             const newTokensExact = formatNumber(newTokens, locale);
             const totalTokensExact = formatNumber(totalTokens, locale);
 
-            const tokensBreakdownKey = linked
-              ? 'monitoring.credential_history.row_tokens_linked_breakdown'
-              : 'monitoring.credential_history.row_tokens_unlinked_breakdown';
-            const tokensBreakdownTitle = t(tokensBreakdownKey, {
-              oldTokens: oldTokensExact,
-              newTokens: newTokensExact,
-            });
+            const linkedTokensTitle = t(
+              'monitoring.credential_history.row_tokens_linked_breakdown',
+              {
+                oldTokens: oldTokensExact,
+                newTokens: newTokensExact,
+              }
+            );
+            const unlinkedLegacyTokensTitle = t(
+              'monitoring.credential_history.row_unlinked_legacy_value',
+              { value: oldTokensExact }
+            );
+            const unlinkedCurrentTokensTitle = t(
+              'monitoring.credential_history.row_unlinked_current_value',
+              { value: newTokensExact }
+            );
 
-            const actionButtons: Array<{ kind: HistoryActionKind; variant: 'primary' | 'secondary' }> = [];
+            const actionButtons: Array<{
+              kind: HistoryActionKind;
+              variant: 'primary' | 'secondary';
+            }> = [];
             if (canConfirmCredentialHistoryItem(item)) {
               actionButtons.push({ kind: 'confirm', variant: 'primary' });
             }
@@ -930,6 +858,7 @@ export function CredentialHistoryPanel({
             const hasAction = conflictLocked || actionButtons.length > 0;
             const callsColLabel = t('monitoring.credential_history.col_calls');
             const tokensColLabel = t('monitoring.credential_history.col_tokens');
+            const segmentIndexHeaderLabel = t('monitoring.credential_history.segment_index_header');
 
             return (
               <div
@@ -974,38 +903,53 @@ export function CredentialHistoryPanel({
                     <div className={styles.identityStack}>
                       <div className={styles.identityPrimaryLine}>
                         <span
-                          className={styles.accountName}
-                          aria-label={`${t('monitoring.credential_history.detail_account')} (${t('monitoring.credential_history.masked_badge')})`}
-                          title={item.account || undefined}
+                          className={
+                            identity.isAccountMasked
+                              ? styles.accountName
+                              : `${styles.accountName} ${styles.fullAccountName}`
+                          }
+                          title={identity.account || undefined}
                         >
-                          {item.account || '—'}
+                          {identity.account || '—'}
                         </span>
                         <span className={styles.identitySeparator} aria-hidden="true">
                           ·
                         </span>
                         <span className={styles.providerName}>{providerDisplay.label}</span>
                       </div>
-                      <div className={styles.indexPath}>
-                        <span>{item.oldIndex || '—'}</span>
+                      <div
+                        className={styles.indexPath}
+                        title={`${identity.oldIndex || '—'} → ${identity.newIndex || '—'}`}
+                      >
+                        <span className={styles.indexToken}>{identity.oldIndex || '—'}</span>
                         <span className={styles.indexArrow} aria-hidden="true">
                           →
                         </span>
-                        <span>{item.newIndex || '—'}</span>
+                        <span className={styles.indexToken}>{identity.newIndex || '—'}</span>
                       </div>
                     </div>
                   </div>
 
                   <div className={styles.colStatus}>
-                    <span className={`status-pill ${toneClassName(itemTone)} ${styles.stateBadge}`}>
+                    <span
+                      className={`status-pill ${toneClassName(itemTone)} ${styles.stateBadge}`}
+                      title={isRoutineDeferred ? reasonLabel : undefined}
+                    >
                       <span
                         className={`status-dot ${toneClassName(itemTone)}`}
                         aria-hidden="true"
                       />
-                      {t(resolveCredentialHistoryStateKey(item.state))}
+                      {t(
+                        isRoutineDeferred
+                          ? 'monitoring.credential_history.state_awaiting_usage'
+                          : resolveCredentialHistoryStateKey(item.state)
+                      )}
                     </span>
-                    <span className={styles.reasonSummary} title={reasonLabel}>
-                      {reasonLabel}
-                    </span>
+                    {!isRoutineDeferred ? (
+                      <span className={styles.reasonSummary} title={reasonLabel}>
+                        {reasonLabel}
+                      </span>
+                    ) : null}
                   </div>
 
                   <div className={styles.colCalls}>
@@ -1028,12 +972,13 @@ export function CredentialHistoryPanel({
                     ) : (
                       <>
                         <span className={styles.metricUnlinked}>
-                          {t('monitoring.credential_history.usage_not_merged')}
+                          {t('monitoring.credential_history.row_unlinked_legacy_value', {
+                            value: oldCallsText,
+                          })}
                         </span>
                         <span className={styles.metricBreakdown}>
-                          {t('monitoring.credential_history.row_calls_unlinked_breakdown', {
-                            oldCalls: oldCallsText,
-                            newCalls: newCallsText,
+                          {t('monitoring.credential_history.row_unlinked_current_value', {
+                            value: newCallsText,
                           })}
                         </span>
                       </>
@@ -1043,20 +988,31 @@ export function CredentialHistoryPanel({
                   <div className={styles.colTokens}>
                     <span className={styles.mobileMetricLabel}>{tokensColLabel}</span>
                     {linked ? (
-                      <strong className={styles.metricValue} title={totalTokensExact}>
-                        {totalTokensCompact}
-                      </strong>
+                      <>
+                        <strong className={styles.metricValue} title={totalTokensExact}>
+                          {totalTokensCompact}
+                        </strong>
+                        <span className={styles.metricBreakdown} title={linkedTokensTitle}>
+                          {t('monitoring.credential_history.row_tokens_linked_breakdown', {
+                            oldTokens: oldTokensCompact,
+                            newTokens: newTokensCompact,
+                          })}
+                        </span>
+                      </>
                     ) : (
-                      <span className={styles.metricPlaceholder} aria-hidden="true">
-                        —
-                      </span>
+                      <>
+                        <span className={styles.metricUnlinked} title={unlinkedLegacyTokensTitle}>
+                          {t('monitoring.credential_history.row_unlinked_legacy_value', {
+                            value: oldTokensCompact,
+                          })}
+                        </span>
+                        <span className={styles.metricBreakdown} title={unlinkedCurrentTokensTitle}>
+                          {t('monitoring.credential_history.row_unlinked_current_value', {
+                            value: newTokensCompact,
+                          })}
+                        </span>
+                      </>
                     )}
-                    <span className={styles.metricBreakdown} title={tokensBreakdownTitle}>
-                      {t(tokensBreakdownKey, {
-                        oldTokens: oldTokensCompact,
-                        newTokens: newTokensCompact,
-                      })}
-                    </span>
                   </div>
 
                   <div
@@ -1104,15 +1060,17 @@ export function CredentialHistoryPanel({
                     <div className={styles.segmentTable}>
                       <div className={styles.segmentHeaderRow}>
                         <span>{t('monitoring.credential_history.segment_header')}</span>
-                        <span>{t('monitoring.credential_history.segment_index_header')}</span>
+                        <span>{segmentIndexHeaderLabel}</span>
                         <span className={styles.alignRight}>{callsColLabel}</span>
                         <span className={styles.alignRight}>{tokensColLabel}</span>
-                        <span>{t('monitoring.credential_history.segment_window_header')}</span>
+                        <span className={styles.segmentWindowHeader}>
+                          {t('monitoring.credential_history.segment_window_header')}
+                        </span>
                       </div>
 
                       <HistorySegmentRow
                         label={t('monitoring.credential_history.segment_legacy')}
-                        indexText={item.oldIndex || '—'}
+                        indexText={identity.oldIndex || '—'}
                         callsLabel={callsColLabel}
                         tokensLabel={tokensColLabel}
                         callsText={oldCallsText}
@@ -1124,7 +1082,7 @@ export function CredentialHistoryPanel({
 
                       <HistorySegmentRow
                         label={t('monitoring.credential_history.segment_current')}
-                        indexText={item.newIndex || '—'}
+                        indexText={identity.newIndex || '—'}
                         callsLabel={callsColLabel}
                         tokensLabel={tokensColLabel}
                         callsText={newCallsText}
@@ -1150,24 +1108,24 @@ export function CredentialHistoryPanel({
                       ) : null}
                     </div>
 
-                    <div className={styles.detailFooter}>
-                      <div className={styles.detailReasonRow}>
-                        <span className={styles.detailReasonLabel}>
-                          {t('monitoring.credential_history.detail_reason')}
-                        </span>
-                        <span className={styles.detailReasonText}>{reasonLabel}</span>
+                    {conflictLocked || !linked ? (
+                      <div className={styles.detailFooter}>
+                        {conflictLocked ? (
+                          <div className={styles.conflictHint}>
+                            <IconBan size={13} aria-hidden="true" />
+                            <span>{t('monitoring.credential_history.conflict_detail_hint')}</span>
+                          </div>
+                        ) : isRoutineDeferred ? (
+                          <div className={styles.unlinkedHint}>
+                            {t('monitoring.credential_history.deferred_detail_hint')}
+                          </div>
+                        ) : (
+                          <div className={styles.unlinkedHint}>
+                            {t('monitoring.credential_history.unlinked_detail_hint')}
+                          </div>
+                        )}
                       </div>
-                      {conflictLocked ? (
-                        <div className={styles.conflictHint}>
-                          <IconBan size={13} aria-hidden="true" />
-                          <span>{t('monitoring.credential_history.conflict_detail_hint')}</span>
-                        </div>
-                      ) : !linked ? (
-                        <div className={styles.unlinkedHint}>
-                          {t('monitoring.credential_history.unlinked_detail_hint')}
-                        </div>
-                      ) : null}
-                    </div>
+                    ) : null}
                   </div>
                 ) : null}
               </div>

@@ -97,8 +97,21 @@ type AccountQuotaAccountingCycle struct {
 	Complete       bool   `json:"complete"`
 	LastRefillAtMS *int64 `json:"last_refill_at_ms,omitempty"`
 	// Only an intact, contiguous, unrefilled predecessor is a forecast fallback.
-	PreviousStartMS *int64 `json:"previous_start_ms,omitempty"`
-	PreviousEndMS   *int64 `json:"previous_end_ms,omitempty"`
+	PreviousStartMS *int64                      `json:"previous_start_ms,omitempty"`
+	PreviousEndMS   *int64                      `json:"previous_end_ms,omitempty"`
+	PreviousPeriod  *AccountQuotaPreviousPeriod `json:"previous_period,omitempty"`
+}
+
+// AccountQuotaPreviousPeriod is a display-only, closed natural period. Its
+// actual interval [StartMS, EndMS) is never a forecast input.
+type AccountQuotaPreviousPeriod struct {
+	StartMS          int64  `json:"start_ms"`
+	EndMS            int64  `json:"end_ms"`
+	ScheduledStartMS *int64 `json:"scheduled_start_ms,omitempty"`
+	ScheduledEndMS   *int64 `json:"scheduled_end_ms,omitempty"`
+	EndReason        string `json:"end_reason"`
+	BoundaryAccuracy string `json:"boundary_accuracy"`
+	RefillCount      int    `json:"refill_count"`
 }
 
 // AccountQuotaForecastSegment describes the counter underlying the selected

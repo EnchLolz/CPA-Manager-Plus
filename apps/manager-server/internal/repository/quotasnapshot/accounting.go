@@ -31,7 +31,8 @@ type QuotaProjection struct {
 
 type projectionCycle struct {
 	model.AccountQuotaCycle
-	firstObservedMS int64
+	firstObservedMS  int64
+	closedObservedMS int64 // lifecycle closure witness, scoped to the field source
 }
 
 type projectionTrack struct {
@@ -45,8 +46,9 @@ type projectionTrack struct {
 
 type projectionSample struct {
 	model.AccountQuotaSnapshot
-	late          bool // cannot establish a refill or a forecast baseline
-	canonicalized bool // stored geometry did not match the input fingerprint
+	late                 bool // cannot establish a refill or a forecast baseline
+	canonicalized        bool // stored geometry did not match the input fingerprint
+	linkedHistoryOpening bool // late Codex header explicitly linked by the cycle's first observation
 }
 
 const projectionFingerprintColumns = `, s.content_hash, s.window_kind, s.model_scope_kind,
@@ -79,6 +81,9 @@ func (r *repository) ProjectQuotaWindows(ctx context.Context, queries []QuotaPro
 				result[track.query] = track.project()
 			}
 		}
+		if err := r.projectPreviousPeriods(ctx, tracks, result); err != nil {
+			return nil, err
+		}
 	}
 	return result, nil
 }
@@ -101,7 +106,7 @@ func (r *repository) loadProjectionTracks(ctx context.Context, queries []QuotaPr
 			s.duration_seconds, s.used_percent, s.remaining_percent, coalesce(s.cycle_id, 0),
 			coalesce(c.id, 0), c.provider_cycle_key, c.state, c.scheduled_start_ms, c.scheduled_end_ms,
 			c.actual_start_ms, c.actual_end_ms, c.duration_seconds, c.boundary_accuracy, c.end_reason,
-			first_obs.observed_at_ms
+			first_obs.observed_at_ms, close_obs.observed_at_ms
 		from requests q join account_quota_snapshots s on s.id = q.snapshot
 		join account_quota_window_activations a on a.id = q.activation and a.window_id = q.win
 		left join account_quota_cycles head on head.id = s.cycle_id and head.activation_id = a.id
@@ -111,6 +116,10 @@ func (r *repository) loadProjectionTracks(ctx context.Context, queries []QuotaPr
 			order by h.actual_start_ms desc, h.id desc limit ?
 		)
 		left join account_quota_observations first_obs on first_obs.id = c.first_observation_id
+		left join account_quota_observations close_obs on close_obs.id = c.last_observation_id
+			and c.state = 'closed' and close_obs.lifecycle_applied = 1
+			and close_obs.account_key = s.account_key and close_obs.provider = s.provider
+			and close_obs.inventory_scope_key = (select inventory_scope_key from account_quota_observations where id = s.observation_id)
 		where s.observation_id is not null and s.logical_window_id = a.window_id and s.activation_id = a.id
 			and s.observed_at_ms >= q.from_ms and (q.until_ms = 0 or s.observed_at_ms <= q.until_ms)
 		order by q.k, c.actual_start_ms desc, c.id desc`, append(args, projectionCycleLimit+1)...)
@@ -123,12 +132,13 @@ func (r *repository) loadProjectionTracks(ctx context.Context, queries []QuotaPr
 		var s model.AccountQuotaSnapshot
 		var c projectionCycle
 		var sStart, sEnd, sDuration, start, end, actualStart, actualEnd, duration, firstObserved sql.NullInt64
+		var closedObserved sql.NullInt64
 		var used, remaining sql.NullFloat64
 		var key, state, accuracy, reason sql.NullString
 		if err := rows.Scan(&i, &s.ID, &s.Provider, &s.ProviderWindowID, &s.WindowMode,
 			&s.Source, &s.ObservedAtMS, &s.BoundaryAccuracy, &sStart, &sEnd, &sDuration, &used, &remaining, &s.CycleID,
 			&c.ID, &key, &state, &start, &end, &actualStart, &actualEnd, &duration, &accuracy, &reason,
-			&firstObserved); err != nil {
+			&firstObserved, &closedObserved); err != nil {
 			return nil, err
 		}
 		track := &tracks[i]
@@ -140,6 +150,7 @@ func (r *repository) loadProjectionTracks(ctx context.Context, queries []QuotaPr
 		if c.ID != 0 {
 			c.ProviderCycleKey, c.State, c.BoundaryAccuracy, c.EndReason = key.String, state.String, accuracy.String, reason.String
 			c.ActualStartMS, c.firstObservedMS = actualStart.Int64, firstObserved.Int64
+			c.closedObservedMS = closedObserved.Int64
 			c.ScheduledStartMS, c.ScheduledEndMS, c.ActualEndMS = int64Pointer(start), int64Pointer(end), int64Pointer(actualEnd)
 			c.DurationSeconds = int64Pointer(duration)
 			track.cycles = append(track.cycles, c)
@@ -257,7 +268,15 @@ func (r *repository) loadLateProjectionSamples(ctx context.Context, tracks []pro
 	if len(args) == 0 {
 		return nil
 	}
-	rows, err := r.db.QueryContext(ctx, `with requests(k, snapshot, from_ms, through_ms) as (values `+projectionValues(len(args)/4, 4)+`)
+	rows, err := r.queryLateProjectionSamples(ctx, args, projectionLateLimit)
+	if err != nil {
+		return err
+	}
+	return collectProjectionSamples(rows, tracks)
+}
+
+func (r *repository) queryLateProjectionSamples(ctx context.Context, args []any, limit int) (*sql.Rows, error) {
+	return r.db.QueryContext(ctx, `with requests(k, snapshot, from_ms, through_ms) as (values `+projectionValues(len(args)/4, 4)+`)
 		select q.k, -1, s.id, 0, s.observed_at_ms, s.source, s.window_mode, s.boundary_accuracy,
 			s.cycle_start_ms, s.cycle_end_ms, s.duration_seconds, s.used_percent, s.remaining_percent, 1`+projectionFingerprintColumns+`
 		from requests q join account_quota_snapshots seed on seed.id = q.snapshot
@@ -276,11 +295,7 @@ func (r *repository) loadLateProjectionSamples(ctx context.Context, tracks []pro
 					))
 			order by h.observed_at_ms desc, h.id desc limit ?
 		) join account_quota_observations o on o.id = s.observation_id
-		order by q.k, s.observed_at_ms desc, s.id desc`, append(args, projectionLateLimit+1)...)
-	if err != nil {
-		return err
-	}
-	return collectProjectionSamples(rows, tracks)
+		order by q.k, s.observed_at_ms desc, s.id desc`, append(args, limit+1)...)
 }
 
 func collectProjectionSamples(rows *sql.Rows, tracks []projectionTrack) error {
@@ -288,14 +303,8 @@ func collectProjectionSamples(rows *sql.Rows, tracks []projectionTrack) error {
 	lastTrack, lastFragment, n := -1, -2, 0
 	for rows.Next() {
 		var i, fragment int
-		var s projectionSample
-		var start, end, duration, resetCredits sql.NullInt64
-		var used, remaining, usedValue, limitValue sql.NullFloat64
-		if err := rows.Scan(&i, &fragment, &s.ID, &s.CycleID, &s.ObservedAtMS, &s.Source, &s.WindowMode, &s.BoundaryAccuracy,
-			&start, &end, &duration, &used, &remaining, &s.late,
-			&s.ContentHash, &s.WindowKind, &s.ModelScopeKind, &s.ModelScopeKey, &s.ModelIDsJSON,
-			&s.ScopeFingerprint, &s.InventoryScopeKey, &s.SourceObservationID, &usedValue, &limitValue,
-			&s.QuotaUnit, &resetCredits, &s.ResetCreditsJSON, &s.PlanType, &s.WindowLabel, &s.Description); err != nil {
+		i, fragment, s, err := scanProjectionSample(rows, tracks, false)
+		if err != nil {
 			return err
 		}
 		if i != lastTrack || fragment != lastFragment {
@@ -303,17 +312,6 @@ func collectProjectionSamples(rows *sql.Rows, tracks []projectionTrack) error {
 		}
 		n++
 		t := &tracks[i]
-		s.Provider, s.ProviderWindowID = t.selected.Provider, t.selected.ProviderWindowID
-		s.CycleStartMS, s.CycleEndMS, s.DurationSeconds = int64Pointer(start), int64Pointer(end), int64Pointer(duration)
-		s.UsedPercent, s.RemainingPercent = float64Pointer(used), float64Pointer(remaining)
-		if !s.late && (s.Provider == "antigravity" || (s.Provider == "claude" && !isClaudeSharedSnapshot(s.AccountQuotaSnapshot))) {
-			s.UsedValue, s.LimitValue = float64Pointer(usedValue), float64Pointer(limitValue)
-			s.ResetCreditsAvailable = int64Pointer(resetCredits)
-			// Shared Claude snapshots already preserve original input timing.
-			// Other refill providers can inherit geometry in rc4; a matching
-			// fingerprint is the witness that this observation supplied it.
-			s.canonicalized = s.ContentHash == "" || model.QuotaSnapshotContentHash(s.AccountQuotaSnapshot) != s.ContentHash
-		}
 		if fragment < 0 {
 			if n > projectionLateLimit {
 				t.incomplete, t.previousIncomplete = true, true
@@ -335,6 +333,35 @@ func collectProjectionSamples(rows *sql.Rows, tracks []projectionTrack) error {
 		}
 	}
 	return rows.Err()
+}
+
+func scanProjectionSample(rows *sql.Rows, tracks []projectionTrack, includeHistoryOpening bool) (i, fragment int, s projectionSample, err error) {
+	var start, end, duration, resetCredits sql.NullInt64
+	var used, remaining, usedValue, limitValue sql.NullFloat64
+	fields := [...]any{&i, &fragment, &s.ID, &s.CycleID, &s.ObservedAtMS, &s.Source, &s.WindowMode, &s.BoundaryAccuracy,
+		&start, &end, &duration, &used, &remaining, &s.late,
+		&s.ContentHash, &s.WindowKind, &s.ModelScopeKind, &s.ModelScopeKey, &s.ModelIDsJSON,
+		&s.ScopeFingerprint, &s.InventoryScopeKey, &s.SourceObservationID, &usedValue, &limitValue,
+		&s.QuotaUnit, &resetCredits, &s.ResetCreditsJSON, &s.PlanType, &s.WindowLabel, &s.Description, &s.linkedHistoryOpening}
+	n := len(fields)
+	if !includeHistoryOpening {
+		n--
+	}
+	if err = rows.Scan(fields[:n]...); err != nil {
+		return
+	}
+	s.Provider, s.ProviderWindowID = tracks[i].selected.Provider, tracks[i].selected.ProviderWindowID
+	s.CycleStartMS, s.CycleEndMS, s.DurationSeconds = int64Pointer(start), int64Pointer(end), int64Pointer(duration)
+	s.UsedPercent, s.RemainingPercent = float64Pointer(used), float64Pointer(remaining)
+	if !s.late && (s.Provider == "antigravity" || (s.Provider == "claude" && !isClaudeSharedSnapshot(s.AccountQuotaSnapshot))) {
+		s.UsedValue, s.LimitValue = float64Pointer(usedValue), float64Pointer(limitValue)
+		s.ResetCreditsAvailable = int64Pointer(resetCredits)
+		// Shared Claude snapshots already preserve original input timing.
+		// Other refill providers can inherit geometry in rc4; a matching
+		// fingerprint is the witness that this observation supplied it.
+		s.canonicalized = s.ContentHash == "" || model.QuotaSnapshotContentHash(s.AccountQuotaSnapshot) != s.ContentHash
+	}
+	return
 }
 
 func (t *projectionTrack) lateBelongsTo(s projectionSample, c projectionCycle) bool {
