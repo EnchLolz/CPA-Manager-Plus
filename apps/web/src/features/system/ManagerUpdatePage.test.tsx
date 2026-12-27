@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import { Select } from '@/components/ui/Select';
+import { formatDateTime } from '@/utils/format';
 import { ManagerUpdatePage } from './ManagerUpdatePage';
 import { pickDefaultNativeAsset } from './ManagerUpdateDrawer';
 import type * as ManagerUpdateApiModule from './managerUpdateApi';
@@ -143,6 +144,7 @@ vi.mock('react-i18next', () => ({
       if (values?.image) return key + ':' + values.image;
       if (values?.seconds !== undefined) return key + ':' + values.seconds;
       if (values?.count !== undefined) return key + ':' + values.count;
+      if (values?.time !== undefined) return key + ':' + values.time;
       return key;
     },
     i18n: { language: 'en' },
@@ -394,7 +396,7 @@ describe('ManagerUpdatePage', () => {
       (node) => typeof node.props?.className === 'string' && node.props.className.includes('status-dot')
     );
     expect(headerDot.props.className).toContain('is-info');
-    expect(headerText).toContain('manager_updates.last_checked');
+    expect(headerText).not.toContain('manager_updates.last_successful_check');
     expect(headerText).not.toContain('manager_updates.not_checked');
     expect(headerText).not.toContain('manager_updates.open_offline_install');
     expect(headerText).not.toContain('manager_updates.open_settings');
@@ -408,9 +410,9 @@ describe('ManagerUpdatePage', () => {
     expect(cpampSection).toBeDefined();
     expect(cpaSection).toBeDefined();
 
-    // Single-authority check: neither card renders duplicate check buttons or duplicate timestamps.
-    expect(text(cpampSection)).not.toContain('manager_updates.last_checked');
-    expect(text(cpaSection)).not.toContain('manager_updates.last_checked');
+    // Checking remains a single page action; each timestamp belongs to its own card.
+    expect(text(cpampSection)).toContain(`manager_updates.last_successful_check:${formatDateTime(new Date('2026-11-25T08:00:00Z'), 'en')}`);
+    expect(text(cpaSection)).toContain(`manager_updates.last_successful_check:${formatDateTime(new Date('2026-11-25T09:00:00Z'), 'en')}`);
     expect(
       cpampSection.findAll(
         (node) => node.type === 'button' && text(node).includes('manager_updates.check_cpamp')
@@ -702,14 +704,13 @@ describe('ManagerUpdatePage', () => {
       (node) => typeof node.props?.className === 'string' && node.props.className.includes('status-dot')
     );
     expect(headerDot.props.className).not.toContain('is-warning');
-    expect(headerDot.props.className).toContain('is-success');
-    expect(text(pageHeader)).toContain('manager_updates.control_summary_all_normal');
+    expect(headerDot.props.className).toContain('is-neutral');
+    expect(text(pageHeader)).toContain('manager_updates.control_summary_channel_unpublished');
     expect(text(pageHeader)).not.toContain('manager_updates.control_summary_check_attention');
 
     const content = text(cpampCard());
-    expect(content).toContain('manager_updates.badge_latest');
-    expect(content).toContain('manager_updates.plaque_channel_no_newer');
-    expect(content).not.toContain('manager_updates.badge_channel_unpublished');
+    expect(content).toContain('manager_updates.badge_channel_unpublished');
+    expect(content).not.toContain('manager_updates.badge_latest');
     expect(content).not.toContain('manager_updates.badge_attention');
     expect(content).not.toContain('manager_updates.not_checked');
     expect(content).not.toContain('manager_updates.check_failed_index_not_found_title');
@@ -743,8 +744,8 @@ describe('ManagerUpdatePage', () => {
     };
     await renderPage();
     const indexMissingCard = text(cpampCard());
-    expect(indexMissingCard).toContain('manager_updates.badge_latest');
-    expect(indexMissingCard).toContain('manager_updates.plaque_channel_no_newer');
+    expect(indexMissingCard).toContain('manager_updates.badge_channel_unpublished');
+    expect(indexMissingCard).not.toContain('manager_updates.badge_latest');
     expect(
       renderer!.root.findAll(
         (node) => node.type === 'button' && text(node).includes('manager_updates.open_offline_install')
@@ -2241,7 +2242,8 @@ describe('ManagerUpdatePage', () => {
     // CPA controls are locked during recovery_required.
     expect(button('cpa_updates.update_now_action').props.disabled).toBe(true);
     // Duplicate header open_release_drawer is removed during recovery_required; only recovery banner button remains.
-    const releaseDrawerBtns = renderer!.root.findAll(
+    const cpampSection = renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
+    const releaseDrawerBtns = cpampSection.findAll(
       (node) => node.type === 'button' && text(node).includes('manager_updates.open_release_drawer')
     );
     expect(releaseDrawerBtns).toHaveLength(1);
@@ -4250,7 +4252,7 @@ describe('ManagerUpdatePage', () => {
     expect(crashText).toContain('manager_updates.trial_rollback_manage_staged');
     expect(crashText).not.toContain('manager_updates.slot_activate_cta:v2.0.0-beta.3');
     expect(crashText).not.toContain('manager_updates.check_failed_index_not_found_title');
-    expect(crashText).toContain('manager_updates.plaque_channel_no_newer');
+    expect(crashText).toContain('manager_updates.badge_channel_unpublished');
     expect(crashText).not.toContain('manager_updates.up_to_date');
 
     // Open drawer and verify v2.0.0-beta.3 is badged drawer_staged_failed (not drawer_staged_ready),
@@ -5107,7 +5109,7 @@ describe('ManagerUpdatePage', () => {
     expect(text(pageHeader)).toContain('manager_updates.control_summary_updates_available:2');
 
     // 3) First-run CPAMP index_not_found WITH backend's real stale: true (last_success_at zero)
-    //    + CPA up_to_date -> calm is-success + control_summary_all_normal (NOT is-warning).
+    //    + CPA up_to_date -> neutral and explicit about the unpublished channel.
     mocks.updates.status = {
       ...mocks.updates.status!,
       state: 'never_checked',
@@ -5127,12 +5129,12 @@ describe('ManagerUpdatePage', () => {
     headerDot = pageHeader.find(
       (node) => typeof node.props?.className === 'string' && node.props.className.includes('status-dot')
     );
-    expect(headerDot.props.className).toContain('is-success');
+    expect(headerDot.props.className).toContain('is-neutral');
     expect(headerDot.props.className).not.toContain('is-warning');
-    expect(text(pageHeader)).toContain('manager_updates.control_summary_all_normal');
+    expect(text(pageHeader)).toContain('manager_updates.control_summary_channel_unpublished');
 
     // 4) First-run CPAMP index_not_found (stale: true, zero cache) + first-run CPA never_checked (stale: true, zero cache)
-    //    -> calm is-neutral + not_checked_short (NOT is-warning and NOT claiming all_normal before CPA checks).
+    //    -> still neutral and explicit about the unpublished channel.
     mocks.cpa.status = {
       ...mocks.cpa.status,
       state: 'never_checked',
@@ -5147,7 +5149,7 @@ describe('ManagerUpdatePage', () => {
     );
     expect(headerDot.props.className).toContain('is-neutral');
     expect(headerDot.props.className).not.toContain('is-warning');
-    expect(text(pageHeader)).toContain('manager_updates.not_checked_short');
+    expect(text(pageHeader)).toContain('manager_updates.control_summary_channel_unpublished');
 
     // 4b) Previously verified CPAMP metadata that later turns 404 / stale -> is-warning + control_summary_check_attention!
     mocks.updates.status = {
@@ -5333,6 +5335,111 @@ describe('ManagerUpdatePage', () => {
     expect(headerDot.props.className).toContain('is-warning');
     expect(text(pageHeader)).toContain('manager_updates.slot_switch_ambiguous_title');
     expect(text(pageHeader)).not.toContain('manager_updates.control_summary_all_normal');
+  });
+
+  it('distinguishes a prepared CPA from a new release, external management, and an unchecked component', async () => {
+    const summary = () => text(renderer!.root.findByType('header'));
+    mocks.cpa.available = true;
+    mocks.cpa.initialized = true;
+    mocks.cpa.status = {
+      mode: 'embedded',
+      state: 'update_available',
+      current_version: '7.1.0',
+      target_version: '7.2.0',
+      last_success_at: '2026-11-25T09:00:00Z',
+      stale: false,
+      prepare_supported: true,
+      activate_supported: true,
+      actionable: true,
+    };
+    mocks.cpa.stage = 'prepared';
+    await renderPage();
+    expect(summary()).toContain('manager_updates.control_summary_updates_available:1');
+    expect(summary()).toContain('manager_updates.control_summary_ready_to_activate:1');
+
+    mocks.updates.status = { ...mocks.updates.status!, state: 'up_to_date', target: undefined };
+    await renderPage();
+    expect(summary()).toContain('manager_updates.control_summary_ready_to_activate:1');
+    expect(summary()).not.toContain('manager_updates.control_summary_updates_available');
+
+    mocks.cpa.stage = 'idle';
+    mocks.cpa.status = { ...mocks.cpa.status, mode: 'external', state: 'managed_externally' };
+    await renderPage();
+    expect(summary()).toContain('manager_updates.control_summary_external_cpa');
+    expect(summary()).not.toContain('manager_updates.control_summary_all_normal');
+
+    mocks.cpa.status = { ...mocks.cpa.status, mode: 'embedded', state: 'never_checked' };
+    await renderPage();
+    expect(summary()).toContain('manager_updates.control_summary_partial');
+    expect(summary()).not.toContain('manager_updates.control_summary_all_normal');
+  });
+
+  it('aligns top summary and CPAMP card badge to staged-ready when the discovered version is already staged', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      state: 'update_available',
+      target: release('v2.0.0-beta.2'),
+      self_update: {
+        supported: true,
+        state: 'none',
+        staged_slots: ['v2.0.0-beta.2'],
+      } as SelfUpdateStatus,
+    };
+    mocks.cpa.available = true;
+    mocks.cpa.initialized = true;
+    mocks.cpa.status = {
+      mode: 'embedded',
+      state: 'up_to_date',
+      current_version: '7.1.0',
+      target_version: '7.1.0',
+      last_success_at: '2026-11-25T09:00:00Z',
+      stale: false,
+      prepare_supported: true,
+      activate_supported: true,
+      actionable: false,
+    };
+    await renderPage();
+    const headerText = text(renderer!.root.findByType('header'));
+    expect(headerText).toContain('manager_updates.control_summary_ready_to_activate:1');
+    expect(headerText).not.toContain('manager_updates.control_summary_updates_available');
+    const cpampSection = renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
+    const cpampText = text(cpampSection);
+    expect(cpampText).toContain('manager_updates.badge_staged_ready');
+    expect(cpampText).not.toContain('manager_updates.available_badge');
+  });
+
+  it('shows a warning label when both status checks fail before loading snapshots', async () => {
+    mocks.updates.status = null;
+    mocks.updates.error = true;
+    mocks.cpa.available = true;
+    mocks.cpa.statusError = true;
+    await renderPage();
+    expect(text(renderer!.root.findByType('header'))).toContain('manager_updates.control_summary_check_attention');
+  });
+
+  it('does not treat an offline staged CPAMP package as a successful channel check', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      state: 'never_checked',
+      target: undefined,
+      last_success_at: '0001-01-01T00:00:00Z',
+      self_update: { supported: true, state: 'none', staged_slots: ['v2.0.0-beta.2'] } as SelfUpdateStatus,
+    };
+    mocks.cpa.available = true;
+    mocks.cpa.status = {
+      mode: 'embedded',
+      state: 'up_to_date',
+      current_version: '7.2.0',
+      last_success_at: '2026-11-25T09:00:00Z',
+      stale: false,
+      prepare_supported: true,
+      activate_supported: true,
+      actionable: false,
+    };
+    await renderPage();
+    const header = text(renderer!.root.findByType('header'));
+    expect(header).toContain('manager_updates.control_summary_ready_to_activate:1');
+    expect(header).toContain('manager_updates.control_summary_partial');
   });
 
   it('surfaces clean plaque rollback action without SectionActionFooter clutter when running an active slot', async () => {

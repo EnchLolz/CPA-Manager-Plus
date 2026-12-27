@@ -55,7 +55,8 @@
   font-size: 12px;
   font-weight: 500;
   line-height: 1.4;
-  white-space: nowrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
 
   &.is-success {
     background: transparent;
@@ -80,12 +81,6 @@
     border-color: var(--data-badge-info-border);
     color: var(--data-badge-info-text);
   }
-}
-
-.controlMetaTime {
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
 }
 
 .controlBadgeCount {
@@ -1934,15 +1929,90 @@
 }
 
 @media (max-width: 640px) {
+  .controlBarTopRow {
+    align-items: center;
+    gap: 8px 10px;
+  }
+
+  .controlBarLeadingSlot {
+    width: auto;
+    flex: 1 1 auto;
+  }
+
+  .controlBarActionsSlot {
+    width: auto;
+    margin-left: auto;
+    justify-content: flex-end;
+  }
+
+  .plaqueRow {
+    align-items: flex-start;
+  }
+
+  .plaqueIdentity {
+    width: 100%;
+  }
+
+  .plaqueIconTile {
+    width: 38px;
+    height: 38px;
+  }
+
+  .plaqueActions {
+    width: 100%;
+    justify-content: flex-start;
+
+    :global(.btn) {
+      flex: 1 1 auto;
+      justify-content: center;
+    }
+  }
+
   .plaqueInset {
     margin-left: 0;
+  }
+
+  .calloutRow {
+    align-items: stretch;
+  }
+
+  .calloutActions {
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 10px;
+
+    > :global(.btn) {
+      width: 100%;
+      justify-content: center;
+    }
+
+    [role='tablist'] {
+      width: 100%;
+    }
+
+    [role='tab'] {
+      flex: 1 1 auto;
+    }
+  }
+
+  .recoveryActionCluster {
+    width: 100%;
+    justify-content: flex-start;
+
+    :global(.btn) {
+      flex: 1 1 auto;
+      justify-content: center;
+    }
   }
 }
 
 @media (max-width: 560px) {
   .release {
-    padding: 18px;
+    padding: 16px;
   }
+
   .cpaConfirmation {
     :global(.modal-header) {
       padding-right: 64px;
@@ -1967,7 +2037,11 @@
   }
 
   .page :global(.btn) {
-    min-height: 44px;
+    min-height: 40px;
+  }
+
+  .page .controlBarActionsSlot :global(.btn) {
+    min-height: 34px;
   }
 
   .secondaryLink,
@@ -1975,7 +2049,6 @@
     min-height: 32px;
   }
 }
-
 @media (max-width: 520px) {
   .imageRow,
   .commandCodeRow {
