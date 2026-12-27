@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useSearchParams } from 'react-router-dom';
-import { MetricSummaryGrid, type MetricSummaryCardProps } from '@/components/common/MetricSummaryCard';
+import {
+  MetricSummaryGrid,
+  type MetricSummaryCardProps,
+} from '@/components/common/MetricSummaryCard';
 import { PageControlBar } from '@/components/common/PageControlBar';
 import { LocalizedPaginationFooter } from '@/components/common/LocalizedPaginationFooter';
 import { WorkspaceListPanel } from '@/components/common/WorkspaceListPanel';
@@ -31,6 +34,8 @@ import {
   IconCircleHelp,
   IconClock,
   IconCopy,
+  IconEye,
+  IconEyeOff,
   IconPlus,
   IconRefreshCw,
   IconSearch,
@@ -42,6 +47,10 @@ import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { useIsRouteActive } from '@/router/routeActivity';
 import { normalizeHistoricalBackfillPercent } from '@/services/api/historicalBackfill';
+import {
+  isCredentialHistoryUpgradeWaiting,
+  type CredentialHistoryDisplayMode,
+} from '@/services/api/credentialHistory';
 import {
   getUsageServiceErrorCode,
   usageServiceApi,
@@ -61,12 +70,25 @@ import {
 } from '@/services/cache/swrCache';
 import { invalidateUsageAnalyticsCaches } from '@/services/cache/swrInvalidation';
 import { useAuthStore, useNotificationStore } from '@/stores';
+import {
+  usePluginCatalogStore,
+  type PluginCatalogSelectorState,
+} from '@/stores/usePluginCatalogStore';
+import { useThemeStore } from '@/stores/useThemeStore';
 import { copyToClipboard } from '@/utils/clipboard';
 import { formatDateTime, formatFileSize } from '@/utils/format';
 import {
   CredentialHistoryPanel,
   type CredentialHistoryConfirmOptions,
 } from './components/CredentialHistoryPanel';
+import { CredentialHistoryToolbar } from './components/CredentialHistoryToolbar';
+import {
+  buildHistoryFilterTabs,
+  buildHistoryProviderOptions,
+  filterHistoryItemsByScope,
+  sortCredentialHistoryItems,
+  type HistoryFilterGroup,
+} from './components/credentialHistoryModel';
 import { useCredentialHistory } from './hooks/useCredentialHistory';
 import { UsageMaintenanceCreateDrawerContent } from './UsageMaintenanceCreateDrawerContent';
 import { UsageMaintenanceDiagnosticsSection } from './UsageMaintenanceDiagnosticsSection';
@@ -196,6 +218,20 @@ function UsageMaintenancePageContent() {
     return () => document.removeEventListener('visibilitychange', updateVisibility);
   }, []);
 
+  const [accountDisplayMode, setAccountDisplayMode] =
+    useState<CredentialHistoryDisplayMode>('masked');
+  const [historySearchQuery, setHistorySearchQuery] = useState('');
+  const [historyProviderFilter, setHistoryProviderFilter] = useState('all');
+  const [historyFilterGroup, setHistoryFilterGroup] = useState<HistoryFilterGroup>('all');
+  const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
+  const pluginsEnabled = usePluginCatalogStore((state) => state.pluginsEnabled);
+  const plugins = usePluginCatalogStore((state) => state.plugins);
+  const manifestsByPluginId = usePluginCatalogStore((state) => state.manifestsByPluginId);
+  const historyPluginCatalog = useMemo<PluginCatalogSelectorState>(
+    () => ({ pluginsEnabled, plugins, manifestsByPluginId }),
+    [manifestsByPluginId, plugins, pluginsEnabled]
+  );
+
   const credentialHistoryEnabled =
     !__PANEL_LITE__ &&
     !featureAvailability.checking &&
@@ -208,6 +244,7 @@ function UsageMaintenancePageContent() {
     serviceBase: managerBase,
     managementKey,
     active: isRouteActive && documentVisible,
+    displayMode: accountDisplayMode,
     onNotify: showNotification,
     t,
   });
@@ -221,7 +258,66 @@ function UsageMaintenancePageContent() {
     if (becameAccountLinks && !accountLinksUnavailable && isRouteActive && documentVisible) {
       void refreshCredentialHistory();
     }
-  }, [accountLinksUnavailable, activeTab, documentVisible, isRouteActive, refreshCredentialHistory]);
+  }, [
+    accountLinksUnavailable,
+    activeTab,
+    documentVisible,
+    isRouteActive,
+    refreshCredentialHistory,
+  ]);
+  const sortedHistoryItems = useMemo(
+    () =>
+      accountLinksUnavailable
+        ? []
+        : sortCredentialHistoryItems(credentialHistory.status?.items ?? []),
+    [accountLinksUnavailable, credentialHistory.status?.items]
+  );
+  const historyProviderOptions = useMemo(
+    () =>
+      buildHistoryProviderOptions({
+        items: sortedHistoryItems,
+        providerFilter: historyProviderFilter,
+        resolvedTheme,
+        locale: i18n.language,
+        pluginCatalog: historyPluginCatalog,
+        apiBase,
+        t,
+      }),
+    [
+      apiBase,
+      historyPluginCatalog,
+      historyProviderFilter,
+      i18n.language,
+      resolvedTheme,
+      sortedHistoryItems,
+      t,
+    ]
+  );
+  const scopedHistoryItems = useMemo(
+    () =>
+      filterHistoryItemsByScope({
+        items: sortedHistoryItems,
+        providerFilter: historyProviderFilter,
+        searchQuery: historySearchQuery,
+        displayMode: accountDisplayMode,
+      }),
+    [accountDisplayMode, historyProviderFilter, historySearchQuery, sortedHistoryItems]
+  );
+  const historyFilterTabs = useMemo(
+    () =>
+      buildHistoryFilterTabs({
+        items: sortedHistoryItems,
+        scopedItems: scopedHistoryItems,
+        filterGroup: historyFilterGroup,
+        t,
+      }),
+    [historyFilterGroup, scopedHistoryItems, sortedHistoryItems, t]
+  );
+  const resetHistoryFilters = useCallback(() => {
+    setHistorySearchQuery('');
+    setHistoryProviderFilter('all');
+    setHistoryFilterGroup('all');
+  }, []);
   const needsReviewCount = useMemo(() => {
     if (accountLinksUnavailable) return 0;
     const items = credentialHistory.status?.items;
@@ -304,9 +400,9 @@ function UsageMaintenancePageContent() {
   const [loading, setLoading] = useState(() =>
     Boolean(
       !initialCacheSnapshot &&
-        !featureAvailability.checking &&
-        featureAvailability.managerServiceAvailable &&
-        !isAccountLinksTab
+      !featureAvailability.checking &&
+      featureAvailability.managerServiceAvailable &&
+      !isAccountLinksTab
     )
   );
   const [refreshing, setRefreshing] = useState(false);
@@ -347,8 +443,8 @@ function UsageMaintenancePageContent() {
       setLoading(
         Boolean(
           !featureAvailability.checking &&
-            featureAvailability.managerServiceAvailable &&
-            activeTabRef.current !== 'account-links'
+          featureAvailability.managerServiceAvailable &&
+          activeTabRef.current !== 'account-links'
         )
       );
     }
@@ -524,8 +620,13 @@ function UsageMaintenancePageContent() {
     const becameUnavailable = !prev.unavailable && accountLinksUnavailable;
     if (leftTab || deactivatedRoute || connectionChanged || becameUnavailable) {
       closeOwnedAccountLinksConfirmation();
+      if (accountDisplayMode === 'full') {
+        setAccountDisplayMode('masked');
+        setHistorySearchQuery('');
+      }
     }
   }, [
+    accountDisplayMode,
     accountLinksConnectionKey,
     accountLinksUnavailable,
     closeOwnedAccountLinksConfirmation,
@@ -687,7 +788,10 @@ function UsageMaintenancePageContent() {
     let nextStatus: UsageServiceStatus | null | void;
     try {
       nextStatus = await maintenanceContext.refresh();
-      if (nextStatus && (!nextStatus.historicalBackfill || nextStatus.historicalBackfill.status === 'completed')) {
+      if (
+        nextStatus &&
+        (!nextStatus.historicalBackfill || nextStatus.historicalBackfill.status === 'completed')
+      ) {
         wasBackfillBlocked.current = false;
       }
     } finally {
@@ -705,7 +809,7 @@ function UsageMaintenancePageContent() {
         }
         return;
       }
-      if (!await refreshWorkspace()) throw new Error(t('usage_service_errors.request_failed'));
+      if (!(await refreshWorkspace())) throw new Error(t('usage_service_errors.request_failed'));
     },
     !featureAvailability.checking &&
       featureAvailability.managerServiceAvailable &&
@@ -767,10 +871,10 @@ function UsageMaintenancePageContent() {
 
   const shouldPollActive = Boolean(
     isRouteActive &&
-      !isAccountLinksTab &&
-      (maintenance?.active_lock ||
-        activeBackgroundRun ||
-        (selectedRunId && detailStatus && isArchiveRunActiveStatus(detailStatus.run.status)))
+    !isAccountLinksTab &&
+    (maintenance?.active_lock ||
+      activeBackgroundRun ||
+      (selectedRunId && detailStatus && isArchiveRunActiveStatus(detailStatus.run.status)))
   );
 
   useEffect(() => {
@@ -847,34 +951,43 @@ function UsageMaintenancePageContent() {
     return recommendRetentionDays(rawRange, referenceNowMS);
   }, [maintenance, rawRange, referenceNowMS]);
 
-  const resolvedCutoffMS = resolveRetentionCutoff(
-    retentionSelection,
-    customCutoff,
-    referenceNowMS
-  );
+  const resolvedCutoffMS = resolveRetentionCutoff(retentionSelection, customCutoff, referenceNowMS);
   const hasActiveMutex =
     Boolean(maintenance?.active_run && isArchiveRunActiveStatus(maintenance.active_run.status)) ||
     Boolean(maintenance?.active_lock);
   const archiveReadinessBlocked = Boolean(maintenance && !maintenance.readiness.migration_ready);
   // A successful scoped poll is authoritative, even when it omits backfill metadata.
   const historicalBackfill = (maintenanceContext.status ?? serviceStatus)?.historicalBackfill;
-  const archiveBackfillBlocked = Boolean(maintenanceContext.archiveBlockedByConflict || (historicalBackfill && historicalBackfill.status !== 'completed'));
+  const archiveBackfillBlocked = Boolean(
+    maintenanceContext.archiveBlockedByConflict ||
+    (historicalBackfill && historicalBackfill.status !== 'completed')
+  );
   const backfillFailed = historicalBackfill?.status === 'failed';
   const backfillNotice = backfillFailed
     ? t('usage_maintenance.historical_backfill_failed_notice')
     : archiveBackfillBlocked && historicalBackfill && historicalBackfill.status !== 'completed'
       ? t('usage_maintenance.historical_backfill_pending_progress', {
-          copied: Number.isFinite(historicalBackfill.copiedEvents) ? historicalBackfill.copiedEvents.toLocaleString(i18n.language) : '—',
-          total: Number.isFinite(historicalBackfill.totalEvents) ? historicalBackfill.totalEvents.toLocaleString(i18n.language) : '—',
-          percent: normalizeHistoricalBackfillPercent(historicalBackfill).toLocaleString(i18n.language, { maximumFractionDigits: 1 }),
+          copied: Number.isFinite(historicalBackfill.copiedEvents)
+            ? historicalBackfill.copiedEvents.toLocaleString(i18n.language)
+            : '—',
+          total: Number.isFinite(historicalBackfill.totalEvents)
+            ? historicalBackfill.totalEvents.toLocaleString(i18n.language)
+            : '—',
+          percent: normalizeHistoricalBackfillPercent(historicalBackfill).toLocaleString(
+            i18n.language,
+            { maximumFractionDigits: 1 }
+          ),
         })
-      : archiveBackfillBlocked ? t('usage_service_errors.historical_backfill_pending') : '';
+      : archiveBackfillBlocked
+        ? t('usage_service_errors.historical_backfill_pending')
+        : '';
 
   useEffect(() => {
     if (!isRouteActive || isAccountLinksTab) return;
     const wasBlocked = wasBackfillBlocked.current;
     wasBackfillBlocked.current = archiveBackfillBlocked;
-    if (wasBlocked && !archiveBackfillBlocked && manualStatusReads.current === 0) void loadWorkspace(true);
+    if (wasBlocked && !archiveBackfillBlocked && manualStatusReads.current === 0)
+      void loadWorkspace(true);
   }, [archiveBackfillBlocked, isAccountLinksTab, isRouteActive, loadWorkspace]);
 
   // Auto-preview whenever Create Drawer is open and cutoff changes
@@ -1099,7 +1212,13 @@ function UsageMaintenancePageContent() {
     run: UsageArchiveRunSummary,
     action: 'verify' | 'delete' | 'resume' | 'cancel'
   ) => {
-    if (!managerBase || !managementKey || actingRunId || (archiveBackfillBlocked && action !== 'cancel')) return;
+    if (
+      !managerBase ||
+      !managementKey ||
+      actingRunId ||
+      (archiveBackfillBlocked && action !== 'cancel')
+    )
+      return;
     const expectedStage = action === 'resume' ? resumeExpectedStage(run) : null;
     if (action === 'resume' && !expectedStage) {
       showNotification(t('usage_maintenance.archive_response_invalid'), 'error');
@@ -1315,8 +1434,7 @@ function UsageMaintenancePageContent() {
           ) : null}
         </span>
       ),
-      ariaLabel:
-        needsReviewCount > 0 ? `${accountLinksTitle} (${needsReviewCount})` : undefined,
+      ariaLabel: needsReviewCount > 0 ? `${accountLinksTitle} (${needsReviewCount})` : undefined,
     },
     { id: 'diagnostics', label: t('usage_maintenance.diagnostics_title') },
   ];
@@ -1431,8 +1549,8 @@ function UsageMaintenancePageContent() {
 
   const showFloatingProgress = Boolean(
     !isAccountLinksTab &&
-      activeBackgroundRun &&
-      (!selectedRunId || selectedRunId !== activeBackgroundRun.id)
+    activeBackgroundRun &&
+    (!selectedRunId || selectedRunId !== activeBackgroundRun.id)
   );
   const activeRunProgress = activeBackgroundRun
     ? resolveArchiveProgressPresentation(activeBackgroundRun)
@@ -1448,7 +1566,19 @@ function UsageMaintenancePageContent() {
     credentialHistory.loading ||
     credentialHistory.pendingAction !== null ||
     credentialHistory.status?.state === 'scanning' ||
-    credentialHistory.status?.state === 'idle';
+    credentialHistory.status?.state === 'idle' ||
+    isCredentialHistoryUpgradeWaiting(credentialHistory.status);
+  const accountLinksInitialLoading =
+    !accountLinksUnavailable &&
+    credentialHistory.loading &&
+    !credentialHistory.status &&
+    !credentialHistory.loadError;
+  const accountDisplayHint = t(
+    accountDisplayMode === 'masked'
+      ? 'monitoring.credential_history.display_show_full_hint'
+      : 'monitoring.credential_history.display_show_masked_hint'
+  );
+  const AccountDisplayIcon = accountDisplayMode === 'masked' ? IconEyeOff : IconEye;
 
   return (
     <div className={styles.page} data-testid="usage-maintenance-page">
@@ -1485,6 +1615,31 @@ function UsageMaintenancePageContent() {
               <Button
                 variant="secondary"
                 size="sm"
+                className={
+                  accountDisplayMode === 'full' ? styles.accountDisplayModeButtonActive : ''
+                }
+                disabled={accountLinksUnavailable || !credentialHistory.status}
+                aria-pressed={accountDisplayMode === 'full'}
+                title={accountDisplayHint}
+                aria-label={accountDisplayHint}
+                onClick={() => {
+                  if (accountDisplayMode === 'full') setHistorySearchQuery('');
+                  setAccountDisplayMode(accountDisplayMode === 'masked' ? 'full' : 'masked');
+                }}
+                data-testid="usage-maintenance-account-links-display-toggle"
+              >
+                <AccountDisplayIcon size={15} aria-hidden="true" />
+                <span>
+                  {t(
+                    accountDisplayMode === 'masked'
+                      ? 'monitoring.credential_history.display_masked'
+                      : 'monitoring.credential_history.display_full'
+                  )}
+                </span>
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
                 loading={credentialHistory.loading && credentialHistory.pendingAction === null}
                 disabled={accountLinksRefreshDisabled}
                 onClick={() => void refreshCredentialHistory()}
@@ -1494,7 +1649,7 @@ function UsageMaintenancePageContent() {
                 <span>{t('common.refresh')}</span>
               </Button>
               <Button
-                variant="primary"
+                variant="secondary"
                 size="sm"
                 loading={credentialHistory.pendingAction?.kind === 'rescan'}
                 disabled={accountLinksRescanDisabled}
@@ -1533,7 +1688,6 @@ function UsageMaintenancePageContent() {
           activeTab === 'archives' && !unsupported ? (
             <div className={styles.controlToolbar}>
               <div className={styles.searchWrap}>
-                <IconSearch size={14} className={styles.searchIcon} aria-hidden="true" />
                 <input
                   type="search"
                   className={styles.searchInput}
@@ -1556,7 +1710,9 @@ function UsageMaintenancePageContent() {
                   >
                     <IconX size={12} />
                   </button>
-                ) : null}
+                ) : (
+                  <IconSearch size={14} className={styles.searchIcon} aria-hidden="true" />
+                )}
               </div>
               <SegmentedTabs<ArchiveHistorySource>
                 variant="joined"
@@ -1585,12 +1741,28 @@ function UsageMaintenancePageContent() {
                 />
               </div>
             </div>
+          ) : isAccountLinksTab && !accountLinksUnavailable ? (
+            <CredentialHistoryToolbar
+              searchQuery={historySearchQuery}
+              onSearchChange={setHistorySearchQuery}
+              providerFilter={historyProviderFilter}
+              providerOptions={historyProviderOptions}
+              onProviderChange={setHistoryProviderFilter}
+              filterGroup={historyFilterGroup}
+              filterTabs={historyFilterTabs}
+              onFilterGroupChange={setHistoryFilterGroup}
+              disabled={accountLinksInitialLoading}
+              t={t}
+            />
           ) : undefined
         }
       />
 
       {!isAccountLinksTab && !unsupported && backfillNotice ? (
-        <div className={`${styles.alertBanner} ${backfillFailed ? styles.alertDanger : styles.alertWarn}`} role={backfillFailed ? 'alert' : undefined}>
+        <div
+          className={`${styles.alertBanner} ${backfillFailed ? styles.alertDanger : styles.alertWarn}`}
+          role={backfillFailed ? 'alert' : undefined}
+        >
           {backfillNotice}
         </div>
       ) : null}
@@ -1631,11 +1803,7 @@ function UsageMaintenancePageContent() {
             <Button size="xs" variant="secondary" onClick={() => setActiveTab('diagnostics')}>
               {t('usage_maintenance.cleanup_complete_open_advanced')}
             </Button>
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={() => setPostDeleteNoticeVisible(false)}
-            >
+            <Button size="xs" variant="ghost" onClick={() => setPostDeleteNoticeVisible(false)}>
               {t('common.close')}
             </Button>
           </div>
@@ -1748,7 +1916,12 @@ function UsageMaintenancePageContent() {
                       {t('common.clear', { defaultValue: 'Clear filter' })}
                     </Button>
                   ) : (
-                    <Button variant="primary" size="sm" disabled={loading || createWorking || archiveBackfillBlocked} onClick={openCreateDrawer}>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={loading || createWorking || archiveBackfillBlocked}
+                      onClick={openCreateDrawer}
+                    >
                       <IconPlus size={14} aria-hidden="true" />
                       <span>{t('usage_maintenance.new_archive')}</span>
                     </Button>
@@ -1893,14 +2066,17 @@ function UsageMaintenancePageContent() {
                                 })}
                               </span>
                             </td>
-                            <td className={styles.mono}>{formatTimestamp(run.cutoff_timestamp_ms)}</td>
+                            <td className={styles.mono}>
+                              {formatTimestamp(run.cutoff_timestamp_ms)}
+                            </td>
                             <td>
                               <div className={styles.identityCell}>
                                 <strong className={styles.mono}>
                                   {run.event_count.toLocaleString(i18n.language)}{' '}
                                   {t('usage_maintenance.events_suffix')}
                                 </strong>
-                                {run.deleted_event_count >= run.event_count && run.event_count > 0 ? (
+                                {run.deleted_event_count >= run.event_count &&
+                                run.event_count > 0 ? (
                                   <span
                                     className={`${styles.semanticMeta} ${styles.semanticMetaSuccess}`}
                                   >
@@ -1915,7 +2091,9 @@ function UsageMaintenancePageContent() {
                                     className={`${styles.semanticMeta} ${styles.semanticMetaWarning}`}
                                   >
                                     {t('usage_maintenance.meta_partially_cleaned', {
-                                      deleted: run.deleted_event_count.toLocaleString(i18n.language),
+                                      deleted: run.deleted_event_count.toLocaleString(
+                                        i18n.language
+                                      ),
                                       total: run.event_count.toLocaleString(i18n.language),
                                     })}
                                   </span>
@@ -2027,6 +2205,15 @@ function UsageMaintenancePageContent() {
           actionError={credentialHistory.actionError}
           pendingAction={credentialHistory.pendingAction}
           unavailable={accountLinksUnavailable}
+          displayMode={accountDisplayMode}
+          showToolbar={false}
+          searchQuery={historySearchQuery}
+          onSearchQueryChange={setHistorySearchQuery}
+          providerFilter={historyProviderFilter}
+          onProviderFilterChange={setHistoryProviderFilter}
+          filterGroup={historyFilterGroup}
+          onFilterGroupChange={setHistoryFilterGroup}
+          onResetFilters={resetHistoryFilters}
           locale={i18n.language}
           t={t}
           onRefresh={credentialHistory.refresh}
@@ -2106,8 +2293,13 @@ function UsageMaintenancePageContent() {
                   size="sm"
                   loading={createWorking}
                   disabled={
-                    hasActiveMutex || archiveReadinessBlocked || archiveBackfillBlocked ||
-                    !preview || preview.event_count <= 0 || previewLoading || Boolean(previewError)
+                    hasActiveMutex ||
+                    archiveReadinessBlocked ||
+                    archiveBackfillBlocked ||
+                    !preview ||
+                    preview.event_count <= 0 ||
+                    previewLoading ||
+                    Boolean(previewError)
                   }
                   onClick={() => void handleExecuteCreateArchive()}
                   data-testid="usage-maintenance-create-confirm-btn"
@@ -2140,7 +2332,8 @@ function UsageMaintenancePageContent() {
                       previewLoading ||
                       Boolean(previewError) ||
                       hasActiveMutex ||
-                      archiveReadinessBlocked || archiveBackfillBlocked
+                      archiveReadinessBlocked ||
+                      archiveBackfillBlocked
                     }
                     onClick={() => setCreateConfirmStep(true)}
                     data-testid="usage-maintenance-create-btn"
@@ -2261,7 +2454,12 @@ function UsageMaintenancePageContent() {
                   variant="danger"
                   size="sm"
                   loading={actingRunId === deleteTargetRun.id}
-                  disabled={deleteBlocked || !deleteAcknowledged || Boolean(actingRunId) || archiveBackfillBlocked}
+                  disabled={
+                    deleteBlocked ||
+                    !deleteAcknowledged ||
+                    Boolean(actingRunId) ||
+                    archiveBackfillBlocked
+                  }
                   onClick={() => void handleConfirmDeleteRun()}
                   data-testid="usage-maintenance-confirm-delete-btn"
                 >
@@ -2320,7 +2518,10 @@ function UsageMaintenancePageContent() {
             {deleteTargetRun ? (
               <>
                 {backfillNotice ? (
-                  <div className={`${styles.alertBanner} ${backfillFailed ? styles.alertDanger : styles.alertWarn}`} role={backfillFailed ? 'alert' : undefined}>
+                  <div
+                    className={`${styles.alertBanner} ${backfillFailed ? styles.alertDanger : styles.alertWarn}`}
+                    role={backfillFailed ? 'alert' : undefined}
+                  >
                     {backfillNotice}
                   </div>
                 ) : null}

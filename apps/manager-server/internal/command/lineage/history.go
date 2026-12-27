@@ -66,7 +66,20 @@ func runHistory(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if *asJSON {
 		return writeJSON(stdout, status)
 	}
-	fmt.Fprintln(stdout, "History scan:", status.State)
+	switch {
+	case status.WaitingReason != "" && status.GateReason != "":
+		fmt.Fprintf(stdout, "History scan: %s (%s: %s)\n", status.State, status.WaitingReason, status.GateReason)
+	case status.WaitingReason != "" && status.Summary != nil && status.Summary.TotalFiles > 0:
+		fmt.Fprintf(stdout, "History scan: %s (%s: %d/%d awaiting new usage)\n", status.State, status.WaitingReason, status.Summary.WaitingUsageFiles, status.Summary.TotalFiles)
+	case status.WaitingReason != "":
+		fmt.Fprintf(stdout, "History scan: %s (%s)\n", status.State, status.WaitingReason)
+	case status.State == "scanning" && status.Summary != nil && status.Summary.TotalFiles > 0:
+		fmt.Fprintf(stdout, "History scan: %s (%d/%d scanned, %d pending)\n", status.State, status.Summary.CompletedFiles+status.Summary.WaitingUsageFiles, status.Summary.TotalFiles, status.Summary.PendingFiles)
+	case status.State == "complete" && status.Summary != nil && status.Summary.TotalFiles > 0:
+		fmt.Fprintf(stdout, "History scan: %s (%d/%d files)\n", status.State, status.Summary.CompletedFiles, status.Summary.TotalFiles)
+	default:
+		fmt.Fprintln(stdout, "History scan:", status.State)
+	}
 	w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "ID\tREVISION\tPROVIDER\tACCOUNT\tOLD / NEW CALLS\tSTATE\tREASON")
 	for _, i := range status.Items {

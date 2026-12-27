@@ -99,6 +99,34 @@ func TestCredentialHistoryGetStatusBoundaries(t *testing.T) {
 	if parsed.Items == nil {
 		t.Fatalf("decoded items slice is nil: %s", okRec.Body.String())
 	}
+
+	// Explicit display query parameter validation.
+	for _, target := range []string{
+		middleware.CredentialHistoryPath + "?display=masked",
+		middleware.CredentialHistoryPath + "?display=full",
+	} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Authorization", "Bearer "+adminKey)
+		rec := httptest.NewRecorder()
+		h.CredentialHistory(rec, req)
+		if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("GET %s = %d cc=%q body=%s", target, rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
+		}
+	}
+	for _, target := range []string{
+		middleware.CredentialHistoryPath + "?display=invalid",
+		middleware.CredentialHistoryPath + "?display=masked&display=full",
+		middleware.CredentialHistoryPath + "?display=%ZZ",
+		middleware.CredentialHistoryPath + "?display=full&display=%ZZ",
+	} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Authorization", "Bearer "+adminKey)
+		rec := httptest.NewRecorder()
+		h.CredentialHistory(rec, req)
+		if rec.Code != http.StatusBadRequest || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("GET %s = %d cc=%q body=%s, want 400", target, rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
+		}
+	}
 }
 
 func TestCredentialHistoryActionRequestValidationAndErrorMapping(t *testing.T) {
@@ -210,5 +238,88 @@ func TestCredentialHistoryActionRequestValidationAndErrorMapping(t *testing.T) {
 	writeCredentialHistoryActionError(errRec, "confirm", errors.New("sqlite internal secret detail"))
 	if errRec.Code != http.StatusServiceUnavailable || strings.Contains(errRec.Body.String(), "secret detail") {
 		t.Fatalf("internal error = %d %s, want sanitized 503", errRec.Code, errRec.Body.String())
+	}
+}
+
+func TestCredentialHistoryGetDisplayProjectionAndSummary(t *testing.T) {
+	h, st, adminKey := systemHandlerForTest(t)
+	h.App.CredentialLineageService = credentiallineagesvc.New(st.CredentialLineage, time.Now)
+	db := st.SQLDB()
+	ctx := context.Background()
+
+	const email = "alice.verified@example.test"
+	const file = "antigravity-alice.json"
+	for _, stmt := range []string{
+		`insert into upgrade_operations(id,source_kind,source_version,stage,source_fingerprint_before,source_fingerprint_after,
+			backup_manifest_sha256,domains_done,reconciliation,verification,revision,created_at_ms,updated_at_ms)
+			values(1,'upgraded-legacy','1.16.0','complete','before','after','manifest',
+			'["source_copy","cpa_config"]','{"historyMode":"full"}',
+			'{"targetMode":"managed","domains":["source_copy","cpa_config"],"sourceFingerprint":"after","observedAtMs":150}',1,100,150)`,
+		`insert into gateway_credential_identities(id,revision,lifecycle,created_at_ms,updated_at_ms)
+			values('cred-1',1,'active',110,110)`,
+		`insert into gateway_credential_source_bindings(credential_id,runtime_identity,source_auth_id,auth_index,
+			provider,physical_name,account_snapshot,first_seen_at_ms,last_seen_at_ms)
+			values('cred-1','runtime','` + file + `','new-idx-9999','antigravity','` + file + `','` + email + `',110,110)`,
+		`insert into usage_events(event_hash,timestamp_ms,timestamp,model,provider,auth_index,auth_file_snapshot,
+			account_snapshot,total_tokens,created_at_ms)
+			values('legacy-1',90,'t','m','antigravity','old-idx-1111','` + file + `','` + email + `',120,90)`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed %q: %v", stmt, err)
+		}
+	}
+
+	for range 8 {
+		more, err := h.App.CredentialLineageService.HistoryStep(ctx)
+		if err != nil {
+			t.Fatalf("HistoryStep: %v", err)
+		}
+		if !more {
+			break
+		}
+	}
+
+	// Unauthorized ?display=full must still fail closed with 401.
+	unauthFullRec := httptest.NewRecorder()
+	h.CredentialHistory(unauthFullRec, httptest.NewRequest(http.MethodGet, middleware.CredentialHistoryPath+"?display=full", nil))
+	if unauthFullRec.Code != http.StatusUnauthorized || strings.Contains(unauthFullRec.Body.String(), email) {
+		t.Fatalf("unauthorized ?display=full = %d body=%s", unauthFullRec.Code, unauthFullRec.Body.String())
+	}
+
+	// Default and explicit masked omit fullAccount while emitting waitingReason + summary.
+	for _, target := range []string{middleware.CredentialHistoryPath, middleware.CredentialHistoryPath + "?display=masked"} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Authorization", "Bearer "+adminKey)
+		rec := httptest.NewRecorder()
+		h.CredentialHistory(rec, req)
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), email) {
+			t.Fatalf("GET %s leaked email or failed: %d body=%s", target, rec.Code, rec.Body.String())
+		}
+		var status credentiallineagedomain.HistoryStatus
+		if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+			t.Fatalf("decode %s: %v", target, err)
+		}
+		if status.State != "waiting" || status.WaitingReason != credentiallineagedomain.HistoryWaitingNewUsage ||
+			status.Summary == nil || status.Summary.TotalFiles != 1 || status.Summary.WaitingUsageFiles != 1 ||
+			len(status.Items) != 1 || status.Items[0].FullAccount != "" {
+			t.Fatalf("masked status mismatch for %s: %+v", target, status)
+		}
+	}
+
+	// Explicit ?display=full emits verified fullAccount while keeping indexes masked.
+	fullReq := httptest.NewRequest(http.MethodGet, middleware.CredentialHistoryPath+"?display=full", nil)
+	fullReq.Header.Set("Authorization", "Bearer "+adminKey)
+	fullRec := httptest.NewRecorder()
+	h.CredentialHistory(fullRec, fullReq)
+	if fullRec.Code != http.StatusOK {
+		t.Fatalf("GET ?display=full = %d body=%s", fullRec.Code, fullRec.Body.String())
+	}
+	var fullStatus credentiallineagedomain.HistoryStatus
+	if err := json.Unmarshal(fullRec.Body.Bytes(), &fullStatus); err != nil {
+		t.Fatalf("decode full status: %v", err)
+	}
+	if len(fullStatus.Items) != 1 || fullStatus.Items[0].FullAccount != email ||
+		strings.Contains(fullRec.Body.String(), "old-idx-1111") || strings.Contains(fullRec.Body.String(), "new-idx-9999") {
+		t.Fatalf("full status projection mismatch: %+v body=%s", fullStatus, fullRec.Body.String())
 	}
 }
