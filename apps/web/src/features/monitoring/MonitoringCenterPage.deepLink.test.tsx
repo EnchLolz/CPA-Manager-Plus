@@ -629,6 +629,53 @@ describe('MonitoringCenterPage ?apiKeyId deep link', () => {
       });
     });
 
+    it.each(['?source=usage-analytics', '?from_ms=1777593600000&to_ms=1777680000000'])(
+      'keeps implicit drilldown resets temporary and saves only user edits for %s',
+      async (search) => {
+        const key = 'monitoring.centerUiState';
+        const saved = {
+          activeDataTab: 'accounts',
+          timeRange: 'this_week',
+          searchInput: 'saved-search',
+          selectedAccount: 'acct:team',
+          selectedProvider: 'anthropic',
+          selectedChannel: 'saved-channel',
+          selectedModel: 'saved-model',
+          selectedStatus: 'failed',
+          selectedApiKeyHash: 'hash-saved',
+          realtimePageSize: 20,
+        };
+        store.set(key, JSON.stringify(saved));
+        mocks.search = search;
+        await act(async () => {
+          renderer = create(<MonitoringCenterPage />);
+        });
+        expect(mocks.lastActiveDataTab).toBe('realtime');
+        expect(mocks.lastSelectedAccount).toBe('all');
+        expect(mocks.lastSelectedChannel).toBe('all');
+        expect(JSON.parse(store.get(key) ?? '{}')).toEqual(saved);
+
+        await act(async () => {
+          mocks.lastRealtimePageSizeChange?.(50);
+        });
+        expect(JSON.parse(store.get(key) ?? '{}')).toMatchObject({ ...saved, realtimePageSize: 50 });
+        await act(async () => {
+          mocks.lastModelChange?.('chosen-model');
+        });
+        const edited = { ...saved, realtimePageSize: 50, selectedModel: 'chosen-model' };
+        expect(JSON.parse(store.get(key) ?? '{}')).toMatchObject(edited);
+
+        mocks.search = '';
+        await act(async () => {
+          renderer?.update(<MonitoringCenterPage />);
+        });
+        expect(mocks.lastActiveDataTab).toBe('accounts');
+        expect(mocks.lastSelectedAccount).toBe(saved.selectedAccount);
+        expect(mocks.lastSelectedChannel).toBe(saved.selectedChannel);
+        expect(JSON.parse(store.get(key) ?? '{}')).toMatchObject(edited);
+      }
+    );
+
     it('fails closed on analytics when ?apiKeyId alias resolution fails without deadlocking persistence', async () => {
       const saved = {
         activeDataTab: 'accounts',

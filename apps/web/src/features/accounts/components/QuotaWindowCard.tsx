@@ -29,7 +29,12 @@ import {
   getAccountQuotaSemanticGroup,
   type AccountQuotaWindowKind,
 } from '@/features/accounts/model/accountQuotaDisplayWindows';
-import type { AccountQuotaBoundaryAccuracy } from '@/features/accounts/model/accountQuotaWindowDefinitions';
+import {
+  isValidAccountingCycle,
+  isValidAccountingPreviousPeriod,
+  resolveAccountingPreviousUsageRange,
+  type AccountQuotaBoundaryAccuracy,
+} from '@/features/accounts/model/accountQuotaWindowDefinitions';
 import type {
   AccountDetailQuotaWindow,
   AccountDetailWindowUsageSummary,
@@ -139,26 +144,146 @@ const formatCurrentWindowRange = (
   return formatRange(usage?.fromMs, usage?.toMs, locale);
 };
 
-const formatPreviousWindowRange = (
+interface PreviousDisplayMeta {
+  rangeMatchedUsage: AccountDetailWindowUsageSummary | null | undefined;
+  rangeStartMs: number | null;
+  rangeEndMs: number | null;
+  scheduledStartMs: number | null;
+  scheduledEndMs: number | null;
+  endReason: string;
+  refillCount: number;
+}
+
+const matchesRange = (
+  startMs: number | null | undefined,
+  endMs: number | null | undefined,
+  targetStartMs: number,
+  targetEndMs: number
+): boolean => startMs === targetStartMs && endMs === targetEndMs;
+
+const resolvePreviousDisplayMeta = (
   window: AccountDetailQuotaWindow,
-  usage: AccountDetailWindowUsageSummary | null | undefined,
-  locale: string
-): string => {
-  if (window.accountingCycle) {
-    return formatRange(usage?.fromMs, usage?.toMs, locale);
+  usage: AccountDetailWindowUsageSummary | null | undefined
+): PreviousDisplayMeta => {
+  if (window.windowMode === 'rolling') {
+    return {
+      rangeMatchedUsage: usage,
+      rangeStartMs: usage?.fromMs ?? null,
+      rangeEndMs: usage?.toMs ?? null,
+      scheduledStartMs: null,
+      scheduledEndMs: null,
+      endReason: '',
+      refillCount: 0,
+    };
   }
-  const cycle = window.previousCycle;
-  if (cycle?.endReason === 'early_reset' || cycle?.endReason === 'provider_reset') {
-    return formatRange(
-      usage?.fromMs ?? cycle.actualStartMs,
-      usage?.toMs ?? cycle.actualEndMs,
-      locale
-    );
+
+  const accounting = window.accountingCycle;
+  if (accounting === undefined) {
+    const cycle = window.previousCycle;
+    if (cycle?.endReason === 'early_reset' || cycle?.endReason === 'provider_reset') {
+      return {
+        rangeMatchedUsage: usage,
+        rangeStartMs: usage?.fromMs ?? cycle.actualStartMs,
+        rangeEndMs: usage?.toMs ?? cycle.actualEndMs,
+        scheduledStartMs: cycle.scheduledStartMs ?? null,
+        scheduledEndMs: cycle.scheduledEndMs ?? null,
+        endReason: cycle.endReason,
+        refillCount: 0,
+      };
+    }
+    const hasPlannedRange =
+      typeof cycle?.scheduledStartMs === 'number' &&
+      typeof cycle?.scheduledEndMs === 'number' &&
+      cycle.scheduledStartMs < cycle.scheduledEndMs;
+    return {
+      rangeMatchedUsage: usage,
+      rangeStartMs: hasPlannedRange ? cycle!.scheduledStartMs : (usage?.fromMs ?? null),
+      rangeEndMs: hasPlannedRange ? cycle!.scheduledEndMs : (usage?.toMs ?? null),
+      scheduledStartMs: cycle?.scheduledStartMs ?? null,
+      scheduledEndMs: cycle?.scheduledEndMs ?? null,
+      endReason: cycle?.endReason ?? '',
+      refillCount: 0,
+    };
   }
-  const planned = formatRange(cycle?.scheduledStartMs, cycle?.scheduledEndMs, locale);
-  return planned !== '-' && window.windowMode !== 'rolling'
-    ? planned
-    : formatRange(usage?.fromMs, usage?.toMs, locale);
+
+  const accountingObj = isValidAccountingCycle(accounting) ? accounting : null;
+  const resolved = resolveAccountingPreviousUsageRange(
+    accounting,
+    window.currentCycle,
+    window.previousCycle
+  );
+  if (!resolved) {
+    return {
+      rangeMatchedUsage: null,
+      rangeStartMs: null,
+      rangeEndMs: null,
+      scheduledStartMs: null,
+      scheduledEndMs: null,
+      endReason: '',
+      refillCount: 0,
+    };
+  }
+
+  const rangeMatchedUsage =
+    usage && matchesRange(usage.fromMs, usage.toMs, resolved.fromMs, resolved.toMs) ? usage : null;
+  const matchingPreviousPeriod =
+    accountingObj &&
+    isValidAccountingPreviousPeriod(accountingObj.previousPeriod, accountingObj.startMs) &&
+    matchesRange(
+      accountingObj.previousPeriod.startMs,
+      accountingObj.previousPeriod.endMs,
+      resolved.fromMs,
+      resolved.toMs
+    )
+      ? accountingObj.previousPeriod
+      : null;
+
+  if (matchingPreviousPeriod) {
+    return {
+      rangeMatchedUsage,
+      rangeStartMs: rangeMatchedUsage?.fromMs ?? matchingPreviousPeriod.startMs,
+      rangeEndMs: rangeMatchedUsage?.toMs ?? matchingPreviousPeriod.endMs,
+      scheduledStartMs: matchingPreviousPeriod.scheduledStartMs ?? null,
+      scheduledEndMs: matchingPreviousPeriod.scheduledEndMs ?? null,
+      endReason: matchingPreviousPeriod.endReason,
+      refillCount: matchingPreviousPeriod.refillCount,
+    };
+  }
+
+  if (resolved.source === 'history_only' && window.previousCycle) {
+    return {
+      rangeMatchedUsage,
+      rangeStartMs: rangeMatchedUsage?.fromMs ?? window.previousCycle.actualStartMs,
+      rangeEndMs: rangeMatchedUsage?.toMs ?? window.previousCycle.actualEndMs,
+      scheduledStartMs: window.previousCycle.scheduledStartMs ?? null,
+      scheduledEndMs: window.previousCycle.scheduledEndMs ?? null,
+      endReason: window.previousCycle.endReason ?? '',
+      refillCount: 0,
+    };
+  }
+
+  const matchingPreviousCycle =
+    !accountingObj?.refillCount &&
+    window.previousCycle?.historyOnly !== true &&
+    window.previousCycle &&
+    matchesRange(
+      window.previousCycle.actualStartMs,
+      window.previousCycle.actualEndMs,
+      resolved.fromMs,
+      resolved.toMs
+    )
+      ? window.previousCycle
+      : null;
+
+  return {
+    rangeMatchedUsage,
+    rangeStartMs: rangeMatchedUsage?.fromMs ?? null,
+    rangeEndMs: rangeMatchedUsage?.toMs ?? null,
+    scheduledStartMs: matchingPreviousCycle?.scheduledStartMs ?? null,
+    scheduledEndMs: matchingPreviousCycle?.scheduledEndMs ?? null,
+    endReason: matchingPreviousCycle?.endReason ?? '',
+    refillCount: 0,
+  };
 };
 
 const formatObservedAt = (value: number, locale: string): string =>
@@ -303,6 +428,7 @@ const UsageColumn = ({
   labels,
   emptyMessage,
   unavailableMessage,
+  incompleteMessage,
 }: {
   title: string;
   subtitle: string;
@@ -312,9 +438,18 @@ const UsageColumn = ({
   labels: UsageLabels;
   emptyMessage: string;
   unavailableMessage?: string;
+  incompleteMessage?: string;
 }): JSX.Element => {
   const explicitEmpty = usage?.matched === false && usage.syncStatus === 'empty';
-  const columnMessage = explicitEmpty ? emptyMessage : (unavailableMessage ?? emptyMessage);
+  const scopeIncomplete =
+    period === 'previous' &&
+    (usage?.scopeMatchStatus === 'partial' || usage?.scopeMatchStatus === 'unmatched');
+  const columnMessage =
+    usage?.matched === false && (usage.coverageIncomplete === true || scopeIncomplete)
+      ? (incompleteMessage ?? unavailableMessage ?? emptyMessage)
+      : explicitEmpty
+        ? emptyMessage
+        : (unavailableMessage ?? emptyMessage);
   return (
     <div className={styles.compareColumn} data-quota-usage-period={period}>
       <div className={styles.compareColumnTitle}>
@@ -496,11 +631,14 @@ export const QuotaWindowCard = ({
   );
   const hasUsageScopeWarning = (item: AccountDetailWindowUsageSummary | null | undefined) =>
     item?.scopeMatchStatus === 'partial' || item?.scopeMatchStatus === 'unmatched';
+  const accounting = q.accountingCycle;
+  const previousMeta = resolvePreviousDisplayMeta(q, previousUsage);
+  const displayedPreviousUsage = previousMeta.rangeMatchedUsage;
   const hasScopeWarning =
     q.modelScope?.complete === false ||
     hasUsageScopeWarning(usage) ||
-    hasUsageScopeWarning(previousUsage);
-  const unmatchedScopeRequests = [usage, previousUsage].reduce(
+    hasUsageScopeWarning(displayedPreviousUsage);
+  const unmatchedScopeRequests = [usage, displayedPreviousUsage].reduce(
     (total, item) => (hasUsageScopeWarning(item) ? total + (item?.unmatchedRequests ?? 0) : total),
     0
   );
@@ -508,13 +646,12 @@ export const QuotaWindowCard = ({
     q.windowMode === 'fixed' || q.windowMode === 'calendar' || q.windowMode === 'rolling';
   const hasStats =
     q.modelScope?.complete !== false &&
-    Boolean(usage?.matched || previousUsage?.matched || (!stale && q.forecast));
+    Boolean(usage?.matched || displayedPreviousUsage?.matched || (!stale && q.forecast));
   const currentConfirmed =
     usage?.matched ||
     (usage?.matched === false && usage.syncStatus === 'empty' && !hasUsageScopeWarning(usage));
   const reopened = q.availability === 'active' && (q.activationGeneration ?? 0) > 1;
-  const accounting = q.accountingCycle;
-  const previousEndReason = accounting?.refillCount ? '' : (q.previousCycle?.endReason ?? '');
+  const previousEndReason = previousMeta.endReason;
   const hasEarlyReset = previousEndReason === 'early_reset';
   const hasProviderReset = previousEndReason === 'provider_reset';
   const hasLifecycleNotice = lifecycleUnavailable || reopened || hasEarlyReset || hasProviderReset;
@@ -525,7 +662,10 @@ export const QuotaWindowCard = ({
     !hasScopeWarning &&
     !hasStats &&
     usage?.syncStatus === 'empty' &&
-    (!previousUsage || previousUsage.syncStatus === 'empty');
+    usage?.coverageIncomplete !== true &&
+    (!displayedPreviousUsage ||
+      (displayedPreviousUsage.syncStatus === 'empty' &&
+        displayedPreviousUsage.coverageIncomplete !== true));
   const warningReason = (): WindowWarningReason => {
     if (resolvedMode === 'other' || lifecycleUnavailable || empty) return null;
     if (q.modelScope?.complete === false) return 'scope_unknown';
@@ -599,7 +739,7 @@ export const QuotaWindowCard = ({
         </span>
       ) : null}
       {showScopeSourceMeta &&
-      (hasUsageScopeWarning(usage) || hasUsageScopeWarning(previousUsage)) ? (
+      (hasUsageScopeWarning(usage) || hasUsageScopeWarning(displayedPreviousUsage)) ? (
         <span className={styles.sourceMetaWarn}>
           <IconCircleHelp size={12} />
           {t('accounts.detail_scope_incomplete', {
@@ -612,11 +752,16 @@ export const QuotaWindowCard = ({
   ) : null;
 
   const incomplete = accounting?.complete === false || usage?.coverageIncomplete === true;
+  const previousIncomplete =
+    displayedPreviousUsage?.coverageIncomplete === true &&
+    (displayedPreviousUsage.matched || (!stale && !hasStats));
   const showForecast = !stale && Boolean(q.forecast);
   const sourceMeta = (
     <div className={styles.sourceMeta}>
       {accounting?.refillCount ||
+      previousMeta.refillCount ||
       incomplete ||
+      previousIncomplete ||
       (showForecast && (q.forecastRemaining || q.forecastObservedAtMs)) ? (
         <div className={styles.meta} data-quota-accounting="true">
           {incomplete ? (
@@ -630,6 +775,16 @@ export const QuotaWindowCard = ({
             <span>
               {t('accounts.detail_quota_refill_time', {
                 time: formatObservedAt(accounting.lastRefillAtMs, resolvedLocale),
+              })}
+            </span>
+          ) : null}
+          {previousIncomplete ? (
+            <span>{t('accounts.detail_quota_previous_incomplete')}</span>
+          ) : null}
+          {previousMeta.refillCount ? (
+            <span>
+              {t('accounts.detail_quota_previous_refill_count', {
+                refills: previousMeta.refillCount,
               })}
             </span>
           ) : null}
@@ -828,10 +983,14 @@ export const QuotaWindowCard = ({
     );
   }
 
-  const previousRange = formatPreviousWindowRange(q, previousUsage, resolvedLocale);
+  const previousRange = formatRange(
+    previousMeta.rangeStartMs,
+    previousMeta.rangeEndMs,
+    resolvedLocale
+  );
   const scheduledRange = formatRange(
-    q.previousCycle?.scheduledStartMs,
-    q.previousCycle?.scheduledEndMs,
+    previousMeta.scheduledStartMs,
+    previousMeta.scheduledEndMs,
     resolvedLocale
   );
   const plannedRange =
@@ -852,9 +1011,17 @@ export const QuotaWindowCard = ({
         data-quota-model-comparison={resolvedMode === 'model' ? 'true' : undefined}
         data-quota-standard-comparison={resolvedMode === 'standard' ? 'true' : undefined}
       >
-        {(!stale || previousUsage?.matched) && (
+        {(!stale || displayedPreviousUsage?.matched) && (
           <UsageColumn
             {...columnMessages}
+            incompleteMessage={
+              displayedPreviousUsage?.coverageIncomplete !== true &&
+              hasUsageScopeWarning(displayedPreviousUsage)
+                ? t('accounts.detail_scope_incomplete', {
+                    count: displayedPreviousUsage?.unmatchedRequests ?? 0,
+                  })
+                : t('accounts.detail_quota_previous_incomplete')
+            }
             title={
               q.previousPeriod === 'previous_equal_range'
                 ? t('accounts.detail_previous_equal_range')
@@ -863,12 +1030,13 @@ export const QuotaWindowCard = ({
             subtitle={previousRange}
             plannedRange={plannedRange}
             period="previous"
-            usage={previousUsage}
+            usage={displayedPreviousUsage}
           />
         )}
         {(!stale || usage?.matched) && (
           <UsageColumn
             {...columnMessages}
+            incompleteMessage={t('accounts.detail_forecast_incomplete')}
             title={
               stale ? t('accounts.detail_quota_observed_usage') : t('accounts.detail_current_used')
             }

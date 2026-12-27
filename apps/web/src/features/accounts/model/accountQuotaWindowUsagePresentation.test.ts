@@ -2177,5 +2177,409 @@ describe('accountQuotaWindowUsagePresentation', () => {
       expect(truncatedPrior.forecast).toBeNull();
       expect(truncatedPrior.forecastState).toBe('insufficient_evidence');
     });
+
+    it('keeps forecast/currentUsage unchanged when previousPeriod is present, different, or malformed', () => {
+      const row = makeAccountRow({
+        selectionKey: 'claude.json\u0000c2',
+        provider: 'claude',
+      });
+      const weekEndMs = startMs + 7 * 24 * 3600 * 1000;
+      const nativePrevStartMs = startMs - 7 * 24 * 3600 * 1000;
+      const periodStartMs = startMs - 6 * 24 * 3600 * 1000;
+      const periodEndMs = startMs - 12 * 3600 * 1000;
+      const currentCycle = {
+        id: 2,
+        activationId: 1,
+        state: 'active' as const,
+        scheduledStartMs: startMs,
+        scheduledEndMs: weekEndMs,
+        actualStartMs: startMs,
+        actualEndMs: null,
+        durationSeconds: 7 * 24 * 3600,
+        boundaryAccuracy: 'exact' as const,
+        endReason: '',
+        parentCycleId: null,
+        forecastEligible: true,
+      };
+      const baseWindow: AccountQuotaWindowUsagePresentationInput = {
+        key: 'seven-day',
+        providerWindowId: 'seven-day',
+        windowMode: 'fixed',
+        availability: 'active',
+        limitWindowSeconds: 7 * 24 * 3600,
+        usedPercent: 0,
+        remainingPercent: 100,
+        observedAtMs: obsMs,
+        quotaProgressObservedAtMs: obsMs,
+        currentCycle,
+        accountingCycle: {
+          startMs,
+          endMs: weekEndMs,
+          refillCount: 0,
+          complete: true,
+          previousStartMs: nativePrevStartMs,
+          previousEndMs: startMs,
+        },
+      };
+      const nativeUsageByKey = new Map<string, MonitoringAccountWindowUsageItem>([
+        [
+          accountWindowUsageRequestKey(row.selectionKey, 'seven-day', 'current'),
+          makeUsageItem({
+            row_key: row.selectionKey,
+            window_key: 'seven-day',
+            from_ms: startMs,
+            to_ms: nowMs,
+            total_requests: 0,
+            total_tokens: 0,
+            total_cost: 0,
+            last_seen_ms: null,
+          }),
+        ],
+        [
+          accountWindowUsageRequestKey(row.selectionKey, 'seven-day', 'previous'),
+          makeUsageItem({
+            row_key: row.selectionKey,
+            window_key: 'seven-day',
+            from_ms: nativePrevStartMs,
+            to_ms: startMs,
+            total_requests: 120,
+            total_tokens: 1_200_000,
+            total_cost: 12,
+            last_seen_ms: startMs - 1_000,
+          }),
+        ],
+      ]);
+
+      // Old forecast baseline (legacy path without forecastSegment/observedUsage) with native previous.
+      const baseline = resolveAccountQuotaWindowUsageAndForecast(row, baseWindow, nativeUsageByKey);
+      const withDifferentPeriod = resolveAccountQuotaWindowUsageAndForecast(
+        row,
+        {
+          ...baseWindow,
+          accountingCycle: {
+            ...baseWindow.accountingCycle!,
+            previousPeriod: {
+              startMs: periodStartMs,
+              endMs: periodEndMs,
+              scheduledStartMs: periodStartMs,
+              scheduledEndMs: startMs,
+              endReason: 'early_reset',
+              boundaryAccuracy: 'exact',
+              refillCount: 2,
+            },
+          },
+        },
+        nativeUsageByKey
+      );
+      expect(withDifferentPeriod).toEqual(baseline);
+      expect(withDifferentPeriod.forecast).toEqual({
+        requests: 120,
+        tokens: 1_200_000,
+        cost: 12,
+        basis: 'previous',
+      });
+
+      // Display-only previousPeriod (even full scheduled, refillCount 0) is never consumed by nominal legacy forecast.
+      const codexRow = makeAccountRow({ provider: 'codex' });
+      const displayOnlyWindow: AccountQuotaWindowUsagePresentationInput = {
+        key: 'seven-day',
+        providerWindowId: 'seven-day',
+        windowMode: 'fixed',
+        observationSource: 'response_header',
+        limitWindowSeconds: 7 * 24 * 3600,
+        usedPercent: 0.5,
+        remainingPercent: 99.5,
+        cycleStartMs: startMs,
+        cycleEndMs: weekEndMs,
+        observedAtMs: obsMs,
+        quotaProgressObservedAtMs: obsMs,
+        currentCycle,
+        accountingCycle: {
+          startMs,
+          endMs: weekEndMs,
+          refillCount: 0,
+          complete: true,
+          previousPeriod: {
+            startMs: nativePrevStartMs,
+            endMs: startMs,
+            scheduledStartMs: nativePrevStartMs,
+            scheduledEndMs: startMs,
+            endReason: 'scheduled',
+            boundaryAccuracy: 'exact',
+            refillCount: 0,
+          },
+        },
+      };
+      const displayOnlyUsage = new Map<string, MonitoringAccountWindowUsageItem>([
+        [
+          accountWindowUsageRequestKey(codexRow.selectionKey, 'seven-day', 'current'),
+          makeUsageItem({
+            row_key: codexRow.selectionKey,
+            window_key: 'seven-day',
+            from_ms: startMs,
+            to_ms: nowMs,
+            total_requests: 0,
+            total_tokens: 0,
+            total_cost: 0,
+            last_seen_ms: null,
+          }),
+        ],
+        [
+          accountWindowUsageRequestKey(codexRow.selectionKey, 'seven-day', 'previous'),
+          makeUsageItem({
+            row_key: codexRow.selectionKey,
+            window_key: 'seven-day',
+            from_ms: nativePrevStartMs,
+            to_ms: startMs,
+            total_requests: 300,
+            total_tokens: 3_000_000,
+            total_cost: 30,
+            last_seen_ms: startMs - 1_000,
+          }),
+        ],
+      ]);
+      const displayOnlyResult = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        displayOnlyWindow,
+        displayOnlyUsage
+      );
+      expect(displayOnlyResult.previousUsage).toMatchObject({
+        fromMs: nativePrevStartMs,
+        toMs: startMs,
+        totalRequests: 300,
+      });
+      expect(displayOnlyResult.forecast).toBeNull();
+      expect(displayOnlyResult.forecastRemaining).toBeNull();
+      expect(displayOnlyResult.forecastState).toBe('insufficient_evidence');
+
+      // Malformed previousPeriod (null) does not affect currentUsage/forecast and rejects ordinary refill fragment previous.
+      const refillUsage = new Map<string, MonitoringAccountWindowUsageItem>([
+        [
+          accountWindowUsageRequestKey(codexRow.selectionKey, 'seven-day', 'current'),
+          makeUsageItem({
+            row_key: codexRow.selectionKey,
+            window_key: 'seven-day',
+            from_ms: startMs,
+            to_ms: nowMs,
+            total_requests: 20,
+            total_tokens: 200_000,
+            total_cost: 2,
+            last_seen_ms: obsMs - 1_000,
+          }),
+        ],
+        [
+          accountWindowUsageRequestKey(codexRow.selectionKey, 'seven-day', 'previous'),
+          makeUsageItem({
+            row_key: codexRow.selectionKey,
+            window_key: 'seven-day',
+            from_ms: startMs,
+            to_ms: startMs + 3_600_000,
+            total_requests: 5,
+            total_tokens: 50_000,
+            total_cost: 0.5,
+            last_seen_ms: startMs + 1_000,
+          }),
+        ],
+      ]);
+      const withoutPreviousPeriod = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        {
+          ...displayOnlyWindow,
+          usedPercent: 20,
+          remainingPercent: 80,
+          previousCycle: {
+            id: 1,
+            activationId: 1,
+            state: 'closed',
+            scheduledStartMs: startMs,
+            scheduledEndMs: weekEndMs,
+            actualStartMs: startMs,
+            actualEndMs: startMs + 3_600_000,
+            durationSeconds: 7 * 24 * 3600,
+            boundaryAccuracy: 'exact',
+            endReason: 'early_reset',
+            parentCycleId: null,
+            forecastEligible: false,
+          },
+          accountingCycle: { startMs, endMs: weekEndMs, refillCount: 0, complete: true },
+        },
+        refillUsage
+      );
+      const withMalformedPreviousPeriod = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        {
+          ...displayOnlyWindow,
+          usedPercent: 20,
+          remainingPercent: 80,
+          previousCycle: {
+            id: 1,
+            activationId: 1,
+            state: 'closed',
+            scheduledStartMs: startMs,
+            scheduledEndMs: weekEndMs,
+            actualStartMs: startMs,
+            actualEndMs: startMs + 3_600_000,
+            durationSeconds: 7 * 24 * 3600,
+            boundaryAccuracy: 'exact',
+            endReason: 'early_reset',
+            parentCycleId: null,
+            forecastEligible: false,
+          },
+          accountingCycle: {
+            startMs,
+            endMs: weekEndMs,
+            refillCount: 0,
+            complete: true,
+            previousPeriod: null,
+          },
+        },
+        refillUsage
+      );
+      expect(withMalformedPreviousPeriod.previousUsage).toBeNull();
+      expect(withMalformedPreviousPeriod.currentUsage).toEqual(withoutPreviousPeriod.currentUsage);
+      expect(withMalformedPreviousPeriod.forecast).toEqual(withoutPreviousPeriod.forecast);
+      expect(withMalformedPreviousPeriod.forecastRemaining).toEqual(
+        withoutPreviousPeriod.forecastRemaining
+      );
+      expect(withMalformedPreviousPeriod.forecastState).toBe(withoutPreviousPeriod.forecastState);
+
+      // When native previous wins, cached previousUsage matching different previousPeriod range is rejected.
+      const stalePeriodCache = new Map<string, MonitoringAccountWindowUsageItem>([
+        [
+          accountWindowUsageRequestKey(row.selectionKey, 'seven-day', 'current'),
+          nativeUsageByKey.get(
+            accountWindowUsageRequestKey(row.selectionKey, 'seven-day', 'current')
+          )!,
+        ],
+        [
+          accountWindowUsageRequestKey(row.selectionKey, 'seven-day', 'previous'),
+          makeUsageItem({
+            row_key: row.selectionKey,
+            window_key: 'seven-day',
+            from_ms: periodStartMs,
+            to_ms: periodEndMs,
+            total_requests: 999,
+            total_tokens: 9_999_000,
+            total_cost: 99,
+            last_seen_ms: periodEndMs - 1_000,
+          }),
+        ],
+      ]);
+      const rejectedStalePeriod = resolveAccountQuotaWindowUsageAndForecast(
+        row,
+        {
+          ...baseWindow,
+          accountingCycle: {
+            ...baseWindow.accountingCycle!,
+            previousPeriod: {
+              startMs: periodStartMs,
+              endMs: periodEndMs,
+              endReason: 'early_reset',
+              boundaryAccuracy: 'exact',
+              refillCount: 1,
+            },
+          },
+        },
+        stalePeriodCache
+      );
+      expect(rejectedStalePeriod.previousUsage).toBeNull();
+      expect(rejectedStalePeriod.forecast).toBeNull();
+
+      // forecastSegment sub-1pp scheduled path also refuses to consume display-only previousPeriod.
+      const segmentSub1 = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        {
+          ...displayOnlyWindow,
+          forecastSegment: {
+            startMs,
+            baselineObservedAtMs: startMs,
+            baselineUsedPercent: 0,
+            observedAtMs: obsMs,
+            usedPercent: 0.5,
+            transitionKind: 'scheduled',
+            eligible: true,
+          },
+        },
+        displayOnlyUsage
+      );
+      expect(segmentSub1.previousUsage).toMatchObject({
+        fromMs: nativePrevStartMs,
+        toMs: startMs,
+        totalRequests: 300,
+      });
+      expect(segmentSub1.forecast).toBeNull();
+      expect(segmentSub1.forecastState).toBe('insufficient_evidence');
+
+      // Mixed-version (previousPeriod omitted) preserves history_only display and blocks forecast fallback.
+      const histOnlyResult = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        {
+          ...displayOnlyWindow,
+          previousCycle: {
+            id: 1,
+            activationId: 9,
+            state: 'closed',
+            scheduledStartMs: nativePrevStartMs,
+            scheduledEndMs: startMs,
+            actualStartMs: nativePrevStartMs,
+            actualEndMs: startMs,
+            durationSeconds: 7 * 24 * 3600,
+            boundaryAccuracy: 'exact',
+            endReason: 'scheduled',
+            parentCycleId: null,
+            forecastEligible: false,
+            historyOnly: true,
+          },
+          accountingCycle: { startMs, endMs: weekEndMs, refillCount: 0, complete: true },
+        },
+        displayOnlyUsage
+      );
+      expect(histOnlyResult.previousUsage).toMatchObject({
+        fromMs: nativePrevStartMs,
+        toMs: startMs,
+        totalRequests: 300,
+      });
+      expect(histOnlyResult.forecast).toBeNull();
+
+      // Rolling window ignores accountingCycle.previousPeriod and preserves previous_equal_range.
+      const rollingRow = makeAccountRow({ selectionKey: 'kimi:k1', provider: 'kimi' });
+      const rollingPrevStart = startMs - 5 * 3600 * 1000;
+      const rollingResult = resolveAccountQuotaWindowUsageAndForecast(
+        rollingRow,
+        {
+          key: 'rolling-5h',
+          providerWindowId: 'rolling-5h',
+          windowMode: 'rolling',
+          limitWindowSeconds: 5 * 3600,
+          accountingCycle: displayOnlyWindow.accountingCycle,
+        },
+        new Map([
+          [
+            accountWindowUsageRequestKey(
+              rollingRow.selectionKey,
+              'rolling-5h',
+              'previous_equal_range'
+            ),
+            makeUsageItem({
+              row_key: rollingRow.selectionKey,
+              window_key: 'rolling-5h',
+              period: 'previous_equal_range',
+              from_ms: rollingPrevStart,
+              to_ms: startMs,
+              total_requests: 15,
+              total_tokens: 150_000,
+              total_cost: 1.5,
+              last_seen_ms: startMs - 1_000,
+            }),
+          ],
+        ])
+      );
+      expect(rollingResult.previousPeriod).toBe('previous_equal_range');
+      expect(rollingResult.previousUsage).toMatchObject({
+        fromMs: rollingPrevStart,
+        toMs: startMs,
+        totalRequests: 15,
+      });
+    });
   });
 });

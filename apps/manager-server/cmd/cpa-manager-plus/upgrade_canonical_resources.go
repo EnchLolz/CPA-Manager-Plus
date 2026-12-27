@@ -2928,7 +2928,10 @@ type upgradeCPAUpdateStore struct {
 	owner *upgradeCanonicalServer
 }
 
-var _ cpaupdateservice.Store = upgradeCPAUpdateStore{}
+var (
+	_ cpaupdateservice.Store                = upgradeCPAUpdateStore{}
+	_ cpaupdateservice.ReleaseMetadataStore = upgradeCPAUpdateStore{}
+)
 
 func (s upgradeCPAUpdateStore) LoadCPAUpdateCheck(ctx context.Context) ([]byte, error) {
 	if s.owner == nil || s.owner.db == nil || !s.owner.effectiveRuntimeMode(ctx).IsValid() {
@@ -2942,6 +2945,20 @@ func (s upgradeCPAUpdateStore) SaveCPAUpdateCheck(ctx context.Context, data []by
 		return errUpgradeManagedRuntimeUnavailable
 	}
 	return s.owner.db.SaveCPAUpdateCheck(ctx, data)
+}
+
+func (s upgradeCPAUpdateStore) LoadCPAUpdateReleaseMetadata(ctx context.Context) ([]byte, error) {
+	if s.owner == nil || s.owner.db == nil || !s.owner.effectiveRuntimeMode(ctx).IsValid() {
+		return nil, errUpgradeManagedRuntimeUnavailable
+	}
+	return s.owner.db.LoadCPAUpdateReleaseMetadata(ctx)
+}
+
+func (s upgradeCPAUpdateStore) SaveCPAUpdateReleaseMetadata(ctx context.Context, data []byte) error {
+	if s.owner == nil || s.owner.db == nil || !s.owner.effectiveRuntimeMode(ctx).IsValid() {
+		return errUpgradeManagedRuntimeUnavailable
+	}
+	return s.owner.db.SaveCPAUpdateReleaseMetadata(ctx, data)
 }
 
 type upgradeRuntimeClientAdapter struct {

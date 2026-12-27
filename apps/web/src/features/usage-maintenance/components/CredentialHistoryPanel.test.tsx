@@ -171,8 +171,12 @@ describe('CredentialHistoryPanel', () => {
 
     for (const status of [null, { state: 'idle', revision: 0, items: [] }]) {
       const unavailableEmpty = renderPanel(status, { unavailable: true });
-      expect(findByTestId(unavailableEmpty.renderer, 'credential-history-unavailable')).toHaveLength(1);
-      expect(findByTestId(unavailableEmpty.renderer, 'credential-history-idle-empty')).toHaveLength(0);
+      expect(
+        findByTestId(unavailableEmpty.renderer, 'credential-history-unavailable')
+      ).toHaveLength(1);
+      expect(findByTestId(unavailableEmpty.renderer, 'credential-history-idle-empty')).toHaveLength(
+        0
+      );
       expect(findByTestId(unavailableEmpty.renderer, 'credential-history-empty')).toHaveLength(0);
       expect(unavailableEmpty.renderer.root.findAllByType('button')).toHaveLength(0);
       unavailableEmpty.renderer.unmount();
@@ -202,18 +206,22 @@ describe('CredentialHistoryPanel', () => {
     });
     expect(findByTestId(idleWithRecords.renderer, 'credential-history-idle-empty')).toHaveLength(0);
     expect(findByTestId(idleWithRecords.renderer, 'credential-history-empty')).toHaveLength(0);
-    expect(findByTestId(idleWithRecords.renderer, 'credential-history-unavailable')).toHaveLength(0);
+    expect(findByTestId(idleWithRecords.renderer, 'credential-history-unavailable')).toHaveLength(
+      0
+    );
     expect(findByTestId(idleWithRecords.renderer, 'credential-history-list')).toHaveLength(1);
     expect(findByTestId(idleWithRecords.renderer, 'credential-history-row-idle-1')).toHaveLength(1);
-    expect(findByTestId(idleWithRecords.renderer, 'credential-history-confirm-idle-1')).toHaveLength(
-      1
-    );
+    expect(
+      findByTestId(idleWithRecords.renderer, 'credential-history-confirm-idle-1')
+    ).toHaveLength(1);
     act(() => {
       findByTestId(idleWithRecords.renderer, 'credential-history-search-input')[0].props.onChange({
         target: { value: 'no-such-account' },
       });
     });
-    expect(findByTestId(idleWithRecords.renderer, 'credential-history-filter-empty')).toHaveLength(1);
+    expect(findByTestId(idleWithRecords.renderer, 'credential-history-filter-empty')).toHaveLength(
+      1
+    );
     expect(findByTestId(idleWithRecords.renderer, 'credential-history-idle-empty')).toHaveLength(0);
     idleWithRecords.renderer.unmount();
 
@@ -249,12 +257,131 @@ describe('CredentialHistoryPanel', () => {
   });
 
   it('surfaces scanning, waiting, failed run notices and actionError retry without hiding the panel', () => {
-    const waiting = renderPanel({ state: 'waiting', revision: 1, items: [] });
+    const waiting = renderPanel({
+      state: 'waiting',
+      waitingReason: 'upgrade_verification',
+      revision: 1,
+      items: [],
+    });
     expect(
       collectText(findByTestId(waiting.renderer, 'credential-history-run-status')[0])
     ).toContain('monitoring.credential_history.waiting_summary');
     expect(findByTestId(waiting.renderer, 'credential-history-load-error')).toHaveLength(0);
     waiting.renderer.unmount();
+
+    const deferred = renderPanel({
+      state: 'waiting',
+      waitingReason: 'awaiting_new_usage',
+      revision: 1,
+      items: [makeItem({ state: 'deferred', reason: 'awaiting_new_usage' })],
+    });
+    expect(findByTestId(deferred.renderer, 'credential-history-run-status')).toHaveLength(0);
+    expect(
+      collectText(findByTestId(deferred.renderer, 'credential-history-scope-note')[0])
+    ).toContain('waiting_new_usage_summary');
+    expect(findByTestId(deferred.renderer, 'credential-history-filter-deferred')).toHaveLength(1);
+    expect(
+      collectText(findByTestId(deferred.renderer, 'credential-history-filter-deferred')[0])
+    ).toContain('filter_awaiting_usage');
+    expect(
+      collectText(findByTestId(deferred.renderer, 'credential-history-row-hist-1')[0])
+    ).toContain('state_awaiting_usage');
+    deferred.renderer.unmount();
+
+    const mixedDeferred = renderPanel({
+      state: 'complete',
+      revision: 1,
+      items: [
+        makeItem({ id: 'def-usage', state: 'deferred', reason: 'awaiting_new_usage' }),
+        makeItem({ id: 'def-ev', state: 'deferred', reason: 'evidence_changed' }),
+      ],
+    });
+    expect(
+      collectText(findByTestId(mixedDeferred.renderer, 'credential-history-filter-deferred')[0])
+    ).toContain('filter_deferred');
+    expect(
+      collectText(findByTestId(mixedDeferred.renderer, 'credential-history-row-def-usage')[0])
+    ).toContain('state_awaiting_usage');
+    expect(
+      collectText(findByTestId(mixedDeferred.renderer, 'credential-history-row-def-ev')[0])
+    ).toContain('state_deferred');
+    mixedDeferred.renderer.unmount();
+
+    const backfillWaiting = renderPanel({
+      state: 'waiting',
+      waitingReason: 'upgrade_verification',
+      gateReason: 'backfill_incomplete',
+      revision: 1,
+      items: [],
+    });
+    expect(
+      collectText(findByTestId(backfillWaiting.renderer, 'credential-history-run-status')[0])
+    ).toContain('monitoring.credential_history.waiting_backfill_summary');
+    backfillWaiting.renderer.unmount();
+
+    const upgradeWaiting = renderPanel({
+      state: 'waiting',
+      waitingReason: 'upgrade_verification',
+      gateReason: 'upgrade_incomplete',
+      revision: 1,
+      items: [],
+    });
+    expect(
+      collectText(findByTestId(upgradeWaiting.renderer, 'credential-history-run-status')[0])
+    ).toContain('monitoring.credential_history.waiting_upgrade_summary');
+    upgradeWaiting.renderer.unmount();
+
+    const scanningProgress = renderPanel({
+      state: 'scanning',
+      revision: 1,
+      summary: {
+        totalFiles: 10,
+        pendingFiles: 7,
+        waitingUsageFiles: 1,
+        completedFiles: 2,
+      },
+      items: [],
+    });
+    expect(
+      collectText(findByTestId(scanningProgress.renderer, 'credential-history-run-status')[0])
+    ).toContain('monitoring.credential_history.scanning_progress_summary:completed=3:total=10');
+    scanningProgress.renderer.unmount();
+
+    const awaitingWithTotal = renderPanel({
+      state: 'waiting',
+      waitingReason: 'awaiting_new_usage',
+      revision: 1,
+      summary: {
+        totalFiles: 10,
+        pendingFiles: 0,
+        waitingUsageFiles: 8,
+        completedFiles: 2,
+      },
+      items: [makeItem({ state: 'deferred', reason: 'awaiting_new_usage' })],
+    });
+    expect(findByTestId(awaitingWithTotal.renderer, 'credential-history-run-status')).toHaveLength(
+      0
+    );
+    expect(
+      collectText(findByTestId(awaitingWithTotal.renderer, 'credential-history-scope-note')[0])
+    ).toContain('waiting_new_usage_with_total_summary:total=10:waiting=8');
+    awaitingWithTotal.renderer.unmount();
+
+    const completeWithTotal = renderPanel({
+      state: 'complete',
+      revision: 2,
+      summary: {
+        totalFiles: 10,
+        pendingFiles: 0,
+        waitingUsageFiles: 0,
+        completedFiles: 10,
+      },
+      items: [makeItem({ state: 'auto_linked', reason: 'stable_account_match' })],
+    });
+    expect(
+      collectText(findByTestId(completeWithTotal.renderer, 'credential-history-scope-note')[0])
+    ).toContain('complete_with_total_summary:total=10');
+    completeWithTotal.renderer.unmount();
 
     const failed = renderPanel(
       { state: 'failed', revision: 2, items: [] },
@@ -378,7 +505,9 @@ describe('CredentialHistoryPanel', () => {
     });
     const detail = findByTestId(renderer, 'credential-history-detail-unknown')[0];
     const detailText = collectText(detail);
-    expect(detailText).toContain('monitoring.credential_history.reason_unknown');
+    expect(collectText(findByTestId(renderer, 'credential-history-row-unknown')[0])).toContain(
+      'monitoring.credential_history.reason_unknown'
+    );
     expect(detailText).not.toContain('mystery_reason');
     expect(detailText).toContain('—');
     expect(detailText).not.toContain('#3');
@@ -420,16 +549,28 @@ describe('CredentialHistoryPanel', () => {
       items: [linkedItem, reviewItem],
     });
 
-    const linkedRowText = collectText(findByTestId(renderer, 'credential-history-row-linked-ag')[0]);
+    const linkedRowText = collectText(
+      findByTestId(renderer, 'credential-history-row-linked-ag')[0]
+    );
     expect(linkedRowText).toContain('180,310');
     expect(linkedRowText).toContain('36.4B');
     expect(linkedRowText).toContain('monitoring.credential_history.row_calls_linked_breakdown');
     expect(linkedRowText).toContain('Antigravity');
     expect(linkedRowText).not.toMatch(/\bstable_account_match\b/);
 
-    const reviewRowText = collectText(findByTestId(renderer, 'credential-history-row-review-cx')[0]);
-    expect(reviewRowText).toContain('monitoring.credential_history.usage_not_merged');
-    expect(reviewRowText).toContain('monitoring.credential_history.row_calls_unlinked_breakdown');
+    const reviewRowText = collectText(
+      findByTestId(renderer, 'credential-history-row-review-cx')[0]
+    );
+    for (const [segment, value] of [
+      ['legacy', '12'],
+      ['current', '40'],
+      ['legacy', '1.2K'],
+      ['current', '4.5K'],
+    ]) {
+      expect(reviewRowText).toContain(
+        `monitoring.credential_history.row_unlinked_${segment}_value:value=${value}`
+      );
+    }
     expect(reviewRowText).not.toContain('monitoring.credential_history.segment_total');
     expect(reviewRowText).not.toContain('5.7K');
 
@@ -563,26 +704,30 @@ describe('CredentialHistoryPanel', () => {
       items: all45,
     });
 
-    // Initial page size is 20 -> page 1 shows item-1..item-20.
+    // All conflicts are shown before linked rows; first page still contains exactly 20.
     expect(findRows(renderer)).toHaveLength(20);
-    expect(findByTestId(renderer, 'credential-history-row-item-1')).toHaveLength(1);
-    expect(findByTestId(renderer, 'credential-history-row-item-20')).toHaveLength(1);
-    expect(findByTestId(renderer, 'credential-history-row-item-21')).toHaveLength(0);
+    expect(findByTestId(renderer, 'credential-history-row-item-45')).toHaveLength(1);
+    expect(
+      findRows(renderer)
+        .slice(0, 15)
+        .every((row) => row.props['data-state'] === 'blocked')
+    ).toBe(true);
     expect(findByTestId(renderer, 'credential-history-pagination-prev')[0].props.disabled).toBe(
       true
     );
 
-    // Advance to page 3 (items 41..45).
+    // Advance to the last page; every row must appear exactly once across pages.
+    const rowIds = () => findRows(renderer).map((row) => row.props['data-testid']);
+    const seen = rowIds();
     act(() => {
       findByTestId(renderer, 'credential-history-pagination-next')[0].props.onClick();
     });
-    expect(findByTestId(renderer, 'credential-history-row-item-21')).toHaveLength(1);
+    seen.push(...rowIds());
     act(() => {
       findByTestId(renderer, 'credential-history-pagination-next')[0].props.onClick();
     });
     expect(findRows(renderer)).toHaveLength(5);
-    expect(findByTestId(renderer, 'credential-history-row-item-41')).toHaveLength(1);
-    expect(findByTestId(renderer, 'credential-history-row-item-45')).toHaveLength(1);
+    expect(new Set([...seen, ...rowIds()]).size).toBe(45);
     expect(findByTestId(renderer, 'credential-history-pagination-next')[0].props.disabled).toBe(
       true
     );
@@ -596,7 +741,7 @@ describe('CredentialHistoryPanel', () => {
     // Restore 45 items -> stays clamped on page 1 instead of jumping back to stale page 3.
     rerender({ status: { state: 'complete', revision: 12, items: all45 } });
     expect(findRows(renderer)).toHaveLength(20);
-    expect(findByTestId(renderer, 'credential-history-row-item-1')).toHaveLength(1);
+    expect(findByTestId(renderer, 'credential-history-row-item-45')).toHaveLength(1);
 
     // Switch page size to 10 -> shows 10 rows and resets to page 1.
     const pageSizeSelect = findSelectByAriaLabel(renderer, 'monitoring.page_size_label');
@@ -604,20 +749,20 @@ describe('CredentialHistoryPanel', () => {
       pageSizeSelect.props.onChange('10');
     });
     expect(findRows(renderer)).toHaveLength(10);
-    expect(findByTestId(renderer, 'credential-history-row-item-10')).toHaveLength(1);
+    expect(findRows(renderer).every((row) => row.props['data-state'] === 'blocked')).toBe(true);
 
     // Navigate to page 2, then apply a status filter -> page resets to 1 so matching rows are visible.
     act(() => {
       findByTestId(renderer, 'credential-history-pagination-next')[0].props.onClick();
     });
-    expect(findByTestId(renderer, 'credential-history-row-item-11')).toHaveLength(1);
+    expect(findRows(renderer).some((row) => row.props['data-state'] === 'auto_linked')).toBe(true);
     act(() => {
       findByTestId(renderer, 'credential-history-filter-blocked')[0].props.onClick();
     });
     expect(findRows(renderer)).toHaveLength(10);
-    expect(findByTestId(renderer, 'credential-history-row-item-3')).toHaveLength(1);
+    expect(findRows(renderer).every((row) => row.props['data-state'] === 'blocked')).toBe(true);
 
-    // Navigate to page 2 within blocked items (items 33, 36, 39, 42, 45), then search -> resets to page 1.
+    // Navigate to page 2 within blocked items, then search -> resets to page 1.
     act(() => {
       findByTestId(renderer, 'credential-history-pagination-next')[0].props.onClick();
     });

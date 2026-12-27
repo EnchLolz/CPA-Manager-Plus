@@ -704,6 +704,16 @@ func (s *Service) projectQuotaWindows(ctx context.Context, items []QueryItem, no
 				copy.PreviousStartMS, copy.PreviousEndMS = &prev.ActualStartMS, prev.ActualEndMS
 				w.AccountingCycle = &copy
 			}
+			if cycle := w.AccountingCycle; cycle != nil && cycle.PreviousPeriod != nil {
+				previous := cycle.PreviousPeriod
+				if previous.EndMS > nowMS ||
+					(cycle.PreviousStartMS != nil && *cycle.PreviousStartMS != previous.StartMS) ||
+					(cycle.PreviousEndMS != nil && *cycle.PreviousEndMS != previous.EndMS) {
+					copy := *cycle
+					copy.PreviousPeriod = nil
+					w.AccountingCycle = &copy
+				}
+			}
 			if w.ForecastSegment != nil && w.ForecastSegment.Eligible &&
 				(w.Stale || w.ForecastSegment.ObservedAtMS > nowMS || (w.AccountingCycle != nil && w.AccountingCycle.EndMS <= nowMS)) {
 				segment := *w.ForecastSegment

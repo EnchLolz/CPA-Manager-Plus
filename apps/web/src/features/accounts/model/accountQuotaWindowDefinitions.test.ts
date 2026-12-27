@@ -3,6 +3,8 @@ import type { AccountQuotaDisplayWindow } from './accountQuotaDisplayWindows';
 import {
   buildAccountQuotaUsageRanges,
   buildAccountQuotaWindowDefinitions,
+  isValidAccountingPreviousPeriod,
+  resolveAccountingPreviousUsageRange,
 } from './accountQuotaWindowDefinitions';
 import type { AccountQuotaCycleDefinition } from './accountQuotaWindowDefinitions';
 
@@ -581,6 +583,218 @@ describe('accountQuotaWindowDefinitions', () => {
       { period: 'current', fromMs: startMs, toMs: obsMs + 1, variant: 'observed' },
       { period: 'current', fromMs: refillAtMs + 1, toMs: obsMs + 1, variant: 'segment' },
       { period: 'previous', fromMs: histStartMs, toMs: histEndMs },
+    ]);
+  });
+
+  it('resolves accountingCycle.previousPeriod with native priority, strict end<=start, malformed fail-closed, and expired window handling', () => {
+    const startMs = 20_000_000;
+    const endMs = 38_000_000;
+    const nativePrevStartMs = 2_000_000;
+    const nativePrevEndMs = startMs;
+    const periodStartMs = 3_000_000;
+    const periodEndMs = 18_000_000;
+    const histStartMs = 4_000_000;
+    const histEndMs = 17_000_000;
+
+    expect(
+      isValidAccountingPreviousPeriod(
+        {
+          startMs: periodStartMs,
+          endMs: startMs,
+          endReason: 'scheduled',
+          boundaryAccuracy: 'derived',
+          refillCount: 0,
+        },
+        startMs
+      )
+    ).toBe(true);
+    expect(
+      isValidAccountingPreviousPeriod(
+        {
+          startMs: periodStartMs,
+          endMs: startMs + 1,
+          endReason: 'scheduled',
+          boundaryAccuracy: 'exact',
+          refillCount: 0,
+        },
+        startMs
+      )
+    ).toBe(false);
+
+    const [def] = buildAccountQuotaWindowDefinitions([makeWindow({})], 30_000_000);
+    def.currentCycle = makeCycle({
+      actualStartMs: startMs,
+      scheduledStartMs: startMs,
+      scheduledEndMs: endMs,
+    });
+
+    // Valid native previous range wins even when a different valid previousPeriod exists; only one previous request is emitted.
+    def.accountingCycle = {
+      startMs,
+      endMs,
+      refillCount: 0,
+      complete: true,
+      previousStartMs: nativePrevStartMs,
+      previousEndMs: nativePrevEndMs,
+      previousPeriod: {
+        startMs: periodStartMs,
+        endMs: periodEndMs,
+        scheduledStartMs: periodStartMs,
+        scheduledEndMs: startMs,
+        endReason: 'early_reset',
+        boundaryAccuracy: 'exact',
+        refillCount: 2,
+      },
+    };
+    expect(
+      resolveAccountingPreviousUsageRange(def.accountingCycle, def.currentCycle, def.previousCycle)
+    ).toEqual({
+      fromMs: nativePrevStartMs,
+      toMs: nativePrevEndMs,
+      historyOnly: false,
+      source: 'accounting_previous',
+    });
+    expect(buildAccountQuotaUsageRanges(def, 30_000_000)).toEqual([
+      { period: 'current', fromMs: startMs, toMs: 30_000_000 },
+      { period: 'previous', fromMs: nativePrevStartMs, toMs: nativePrevEndMs },
+    ]);
+
+    // Without native previous range, valid previousPeriod wins over historyOnly and ordinary refill fragments.
+    def.previousCycle = makeCycle({
+      id: 1,
+      state: 'closed',
+      actualStartMs: histStartMs,
+      actualEndMs: histEndMs,
+      boundaryAccuracy: 'exact',
+      endReason: 'early_reset',
+      forecastEligible: false,
+      historyOnly: true,
+    });
+    def.accountingCycle = {
+      startMs,
+      endMs,
+      refillCount: 1,
+      complete: true,
+      lastRefillAtMs: 24_000_000,
+      previousPeriod: {
+        startMs: periodStartMs,
+        endMs: periodEndMs,
+        scheduledStartMs: periodStartMs,
+        scheduledEndMs: startMs,
+        endReason: 'provider_reset',
+        boundaryAccuracy: 'derived',
+        refillCount: 1,
+      },
+    };
+    expect(
+      resolveAccountingPreviousUsageRange(def.accountingCycle, def.currentCycle, def.previousCycle)
+    ).toEqual({
+      fromMs: periodStartMs,
+      toMs: periodEndMs,
+      historyOnly: true,
+      source: 'accounting_previous_period',
+    });
+    expect(buildAccountQuotaUsageRanges(def, 30_000_000)).toEqual([
+      { period: 'current', fromMs: startMs, toMs: 30_000_000 },
+      { period: 'previous', fromMs: periodStartMs, toMs: periodEndMs },
+    ]);
+
+    // Expired window does not emit current usage query, while retaining reliable previousPeriod query.
+    def.stale = true;
+    expect(buildAccountQuotaUsageRanges(def, 40_000_000)).toEqual([
+      { period: 'previous', fromMs: periodStartMs, toMs: periodEndMs },
+    ]);
+    def.stale = false;
+
+    // Explicit malformed previousPeriod (null) fails closed and never falls back to refill fragment or historyOnly.
+    def.accountingCycle = {
+      startMs,
+      endMs,
+      refillCount: 1,
+      complete: true,
+      lastRefillAtMs: 24_000_000,
+      previousPeriod: null,
+    };
+    expect(
+      resolveAccountingPreviousUsageRange(def.accountingCycle, def.currentCycle, def.previousCycle)
+    ).toBeNull();
+    def.previousCycle = { ...def.previousCycle, historyOnly: false };
+    expect(buildAccountQuotaUsageRanges(def, 30_000_000)).toEqual([
+      { period: 'current', fromMs: startMs, toMs: 30_000_000 },
+    ]);
+
+    // Cross-window independence: another window without previousPeriod keeps history_only fallback.
+    const [other] = buildAccountQuotaWindowDefinitions(
+      [makeWindow({ key: 'seven-day', limitWindowSeconds: 7 * 24 * 3600 })],
+      30_000_000
+    );
+    other.currentCycle = makeCycle({
+      actualStartMs: startMs,
+      scheduledStartMs: startMs,
+      scheduledEndMs: endMs,
+    });
+    other.accountingCycle = { startMs, endMs, refillCount: 0, complete: true };
+    other.previousCycle = makeCycle({
+      id: 9,
+      state: 'closed',
+      actualStartMs: histStartMs,
+      actualEndMs: histEndMs,
+      boundaryAccuracy: 'exact',
+      endReason: 'scheduled',
+      forecastEligible: false,
+      historyOnly: true,
+    });
+    expect(
+      resolveAccountingPreviousUsageRange(
+        other.accountingCycle,
+        other.currentCycle,
+        other.previousCycle
+      )
+    ).toEqual({
+      fromMs: histStartMs,
+      toMs: histEndMs,
+      historyOnly: true,
+      source: 'history_only',
+    });
+
+    // Refill current/observed/segment ranges stay intact alongside independent previousPeriod.
+    const refillAtMs = 24_000_000;
+    const obsMs = 27_000_000;
+    def.currentCycle = makeCycle({
+      actualStartMs: refillAtMs,
+      scheduledStartMs: startMs,
+      scheduledEndMs: endMs,
+    });
+    def.accountingCycle = {
+      startMs,
+      endMs,
+      refillCount: 1,
+      complete: true,
+      lastRefillAtMs: refillAtMs,
+      previousPeriod: {
+        startMs: periodStartMs,
+        endMs: periodEndMs,
+        scheduledStartMs: periodStartMs,
+        scheduledEndMs: startMs,
+        endReason: 'early_reset',
+        boundaryAccuracy: 'exact',
+        refillCount: 2,
+      },
+    };
+    def.forecastSegment = {
+      startMs: refillAtMs,
+      baselineObservedAtMs: refillAtMs,
+      baselineUsedPercent: 4,
+      observedAtMs: obsMs,
+      usedPercent: 18,
+      transitionKind: 'quota_refill',
+      eligible: true,
+    };
+    expect(buildAccountQuotaUsageRanges(def, 30_000_000)).toEqual([
+      { period: 'current', fromMs: startMs, toMs: 30_000_000 },
+      { period: 'current', fromMs: startMs, toMs: obsMs + 1, variant: 'observed' },
+      { period: 'current', fromMs: refillAtMs + 1, toMs: obsMs + 1, variant: 'segment' },
+      { period: 'previous', fromMs: periodStartMs, toMs: periodEndMs },
     ]);
   });
 });

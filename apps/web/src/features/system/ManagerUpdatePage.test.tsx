@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import { Select } from '@/components/ui/Select';
+import { formatDateTime } from '@/utils/format';
 import { ManagerUpdatePage } from './ManagerUpdatePage';
 import { pickDefaultNativeAsset } from './ManagerUpdateDrawer';
 import type * as ManagerUpdateApiModule from './managerUpdateApi';
@@ -143,6 +144,7 @@ vi.mock('react-i18next', () => ({
       if (values?.image) return key + ':' + values.image;
       if (values?.seconds !== undefined) return key + ':' + values.seconds;
       if (values?.count !== undefined) return key + ':' + values.count;
+      if (values?.time !== undefined) return key + ':' + values.time;
       return key;
     },
     i18n: { language: 'en' },
@@ -394,7 +396,7 @@ describe('ManagerUpdatePage', () => {
       (node) => typeof node.props?.className === 'string' && node.props.className.includes('status-dot')
     );
     expect(headerDot.props.className).toContain('is-info');
-    expect(headerText).toContain('manager_updates.last_checked');
+    expect(headerText).not.toContain('manager_updates.last_successful_check');
     expect(headerText).not.toContain('manager_updates.not_checked');
     expect(headerText).not.toContain('manager_updates.open_offline_install');
     expect(headerText).not.toContain('manager_updates.open_settings');
@@ -408,9 +410,9 @@ describe('ManagerUpdatePage', () => {
     expect(cpampSection).toBeDefined();
     expect(cpaSection).toBeDefined();
 
-    // Single-authority check: neither card renders duplicate check buttons or duplicate timestamps.
-    expect(text(cpampSection)).not.toContain('manager_updates.last_checked');
-    expect(text(cpaSection)).not.toContain('manager_updates.last_checked');
+    // Checking remains a single page action; each timestamp belongs to its own card.
+    expect(text(cpampSection)).toContain(`manager_updates.last_successful_check:${formatDateTime(new Date('2026-11-25T08:00:00Z'), 'en')}`);
+    expect(text(cpaSection)).toContain(`manager_updates.last_successful_check:${formatDateTime(new Date('2026-11-25T09:00:00Z'), 'en')}`);
     expect(
       cpampSection.findAll(
         (node) => node.type === 'button' && text(node).includes('manager_updates.check_cpamp')
@@ -702,14 +704,13 @@ describe('ManagerUpdatePage', () => {
       (node) => typeof node.props?.className === 'string' && node.props.className.includes('status-dot')
     );
     expect(headerDot.props.className).not.toContain('is-warning');
-    expect(headerDot.props.className).toContain('is-success');
-    expect(text(pageHeader)).toContain('manager_updates.control_summary_all_normal');
+    expect(headerDot.props.className).toContain('is-neutral');
+    expect(text(pageHeader)).toContain('manager_updates.control_summary_channel_unpublished');
     expect(text(pageHeader)).not.toContain('manager_updates.control_summary_check_attention');
 
     const content = text(cpampCard());
-    expect(content).toContain('manager_updates.badge_latest');
-    expect(content).toContain('manager_updates.plaque_channel_no_newer');
-    expect(content).not.toContain('manager_updates.badge_channel_unpublished');
+    expect(content).toContain('manager_updates.badge_channel_unpublished');
+    expect(content).not.toContain('manager_updates.badge_latest');
     expect(content).not.toContain('manager_updates.badge_attention');
     expect(content).not.toContain('manager_updates.not_checked');
     expect(content).not.toContain('manager_updates.check_failed_index_not_found_title');
@@ -743,8 +744,8 @@ describe('ManagerUpdatePage', () => {
     };
     await renderPage();
     const indexMissingCard = text(cpampCard());
-    expect(indexMissingCard).toContain('manager_updates.badge_latest');
-    expect(indexMissingCard).toContain('manager_updates.plaque_channel_no_newer');
+    expect(indexMissingCard).toContain('manager_updates.badge_channel_unpublished');
+    expect(indexMissingCard).not.toContain('manager_updates.badge_latest');
     expect(
       renderer!.root.findAll(
         (node) => node.type === 'button' && text(node).includes('manager_updates.open_offline_install')
@@ -2241,7 +2242,8 @@ describe('ManagerUpdatePage', () => {
     // CPA controls are locked during recovery_required.
     expect(button('cpa_updates.update_now_action').props.disabled).toBe(true);
     // Duplicate header open_release_drawer is removed during recovery_required; only recovery banner button remains.
-    const releaseDrawerBtns = renderer!.root.findAll(
+    const cpampSection = renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
+    const releaseDrawerBtns = cpampSection.findAll(
       (node) => node.type === 'button' && text(node).includes('manager_updates.open_release_drawer')
     );
     expect(releaseDrawerBtns).toHaveLength(1);
@@ -4250,7 +4252,7 @@ describe('ManagerUpdatePage', () => {
     expect(crashText).toContain('manager_updates.trial_rollback_manage_staged');
     expect(crashText).not.toContain('manager_updates.slot_activate_cta:v2.0.0-beta.3');
     expect(crashText).not.toContain('manager_updates.check_failed_index_not_found_title');
-    expect(crashText).toContain('manager_updates.plaque_channel_no_newer');
+    expect(crashText).toContain('manager_updates.badge_channel_unpublished');
     expect(crashText).not.toContain('manager_updates.up_to_date');
 
     // Open drawer and verify v2.0.0-beta.3 is badged drawer_staged_failed (not drawer_staged_ready),
@@ -5107,7 +5109,7 @@ describe('ManagerUpdatePage', () => {
     expect(text(pageHeader)).toContain('manager_updates.control_summary_updates_available:2');
 
     // 3) First-run CPAMP index_not_found WITH backend's real stale: true (last_success_at zero)
-    //    + CPA up_to_date -> calm is-success + control_summary_all_normal (NOT is-warning).
+    //    + CPA up_to_date -> neutral and explicit about the unpublished channel.
     mocks.updates.status = {
       ...mocks.updates.status!,
       state: 'never_checked',
@@ -5127,12 +5129,12 @@ describe('ManagerUpdatePage', () => {
     headerDot = pageHeader.find(
       (node) => typeof node.props?.className === 'string' && node.props.className.includes('status-dot')
     );
-    expect(headerDot.props.className).toContain('is-success');
+    expect(headerDot.props.className).toContain('is-neutral');
     expect(headerDot.props.className).not.toContain('is-warning');
-    expect(text(pageHeader)).toContain('manager_updates.control_summary_all_normal');
+    expect(text(pageHeader)).toContain('manager_updates.control_summary_channel_unpublished');
 
     // 4) First-run CPAMP index_not_found (stale: true, zero cache) + first-run CPA never_checked (stale: true, zero cache)
-    //    -> calm is-neutral + not_checked_short (NOT is-warning and NOT claiming all_normal before CPA checks).
+    //    -> still neutral and explicit about the unpublished channel.
     mocks.cpa.status = {
       ...mocks.cpa.status,
       state: 'never_checked',
@@ -5147,7 +5149,7 @@ describe('ManagerUpdatePage', () => {
     );
     expect(headerDot.props.className).toContain('is-neutral');
     expect(headerDot.props.className).not.toContain('is-warning');
-    expect(text(pageHeader)).toContain('manager_updates.not_checked_short');
+    expect(text(pageHeader)).toContain('manager_updates.control_summary_channel_unpublished');
 
     // 4b) Previously verified CPAMP metadata that later turns 404 / stale -> is-warning + control_summary_check_attention!
     mocks.updates.status = {
@@ -5333,6 +5335,111 @@ describe('ManagerUpdatePage', () => {
     expect(headerDot.props.className).toContain('is-warning');
     expect(text(pageHeader)).toContain('manager_updates.slot_switch_ambiguous_title');
     expect(text(pageHeader)).not.toContain('manager_updates.control_summary_all_normal');
+  });
+
+  it('distinguishes a prepared CPA from a new release, external management, and an unchecked component', async () => {
+    const summary = () => text(renderer!.root.findByType('header'));
+    mocks.cpa.available = true;
+    mocks.cpa.initialized = true;
+    mocks.cpa.status = {
+      mode: 'embedded',
+      state: 'update_available',
+      current_version: '7.1.0',
+      target_version: '7.2.0',
+      last_success_at: '2026-11-25T09:00:00Z',
+      stale: false,
+      prepare_supported: true,
+      activate_supported: true,
+      actionable: true,
+    };
+    mocks.cpa.stage = 'prepared';
+    await renderPage();
+    expect(summary()).toContain('manager_updates.control_summary_updates_available:1');
+    expect(summary()).toContain('manager_updates.control_summary_ready_to_activate:1');
+
+    mocks.updates.status = { ...mocks.updates.status!, state: 'up_to_date', target: undefined };
+    await renderPage();
+    expect(summary()).toContain('manager_updates.control_summary_ready_to_activate:1');
+    expect(summary()).not.toContain('manager_updates.control_summary_updates_available');
+
+    mocks.cpa.stage = 'idle';
+    mocks.cpa.status = { ...mocks.cpa.status, mode: 'external', state: 'managed_externally' };
+    await renderPage();
+    expect(summary()).toContain('manager_updates.control_summary_external_cpa');
+    expect(summary()).not.toContain('manager_updates.control_summary_all_normal');
+
+    mocks.cpa.status = { ...mocks.cpa.status, mode: 'embedded', state: 'never_checked' };
+    await renderPage();
+    expect(summary()).toContain('manager_updates.control_summary_partial');
+    expect(summary()).not.toContain('manager_updates.control_summary_all_normal');
+  });
+
+  it('aligns top summary and CPAMP card badge to staged-ready when the discovered version is already staged', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      state: 'update_available',
+      target: release('v2.0.0-beta.2'),
+      self_update: {
+        supported: true,
+        state: 'none',
+        staged_slots: ['v2.0.0-beta.2'],
+      } as SelfUpdateStatus,
+    };
+    mocks.cpa.available = true;
+    mocks.cpa.initialized = true;
+    mocks.cpa.status = {
+      mode: 'embedded',
+      state: 'up_to_date',
+      current_version: '7.1.0',
+      target_version: '7.1.0',
+      last_success_at: '2026-11-25T09:00:00Z',
+      stale: false,
+      prepare_supported: true,
+      activate_supported: true,
+      actionable: false,
+    };
+    await renderPage();
+    const headerText = text(renderer!.root.findByType('header'));
+    expect(headerText).toContain('manager_updates.control_summary_ready_to_activate:1');
+    expect(headerText).not.toContain('manager_updates.control_summary_updates_available');
+    const cpampSection = renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
+    const cpampText = text(cpampSection);
+    expect(cpampText).toContain('manager_updates.badge_staged_ready');
+    expect(cpampText).not.toContain('manager_updates.available_badge');
+  });
+
+  it('shows a warning label when both status checks fail before loading snapshots', async () => {
+    mocks.updates.status = null;
+    mocks.updates.error = true;
+    mocks.cpa.available = true;
+    mocks.cpa.statusError = true;
+    await renderPage();
+    expect(text(renderer!.root.findByType('header'))).toContain('manager_updates.control_summary_check_attention');
+  });
+
+  it('does not treat an offline staged CPAMP package as a successful channel check', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      state: 'never_checked',
+      target: undefined,
+      last_success_at: '0001-01-01T00:00:00Z',
+      self_update: { supported: true, state: 'none', staged_slots: ['v2.0.0-beta.2'] } as SelfUpdateStatus,
+    };
+    mocks.cpa.available = true;
+    mocks.cpa.status = {
+      mode: 'embedded',
+      state: 'up_to_date',
+      current_version: '7.2.0',
+      last_success_at: '2026-11-25T09:00:00Z',
+      stale: false,
+      prepare_supported: true,
+      activate_supported: true,
+      actionable: false,
+    };
+    await renderPage();
+    const header = text(renderer!.root.findByType('header'));
+    expect(header).toContain('manager_updates.control_summary_ready_to_activate:1');
+    expect(header).toContain('manager_updates.control_summary_partial');
   });
 
   it('surfaces clean plaque rollback action without SectionActionFooter clutter when running an active slot', async () => {
@@ -9997,5 +10104,386 @@ describe('ManagerUpdatePage', () => {
     expect(text(renderer!.root)).toContain('database_maintenance.manual_summary_failed');
     expect(text(renderer!.root)).toContain('database_maintenance.action_retry');
     expect(mocks.maintenance.refresh).toHaveBeenCalled();
+  });
+
+  it('aligns inline maintenance controls, confirmation state, details disclosure, and deferred restore flow', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      state: 'up_to_date',
+      target: undefined,
+      self_update: undefined,
+    };
+    mocks.cpa = {
+      ...mocks.cpa,
+      available: true,
+      status: {
+        mode: 'embedded',
+        state: 'update_available',
+        current_version: '8.1.37',
+        target_version: '8.1.38',
+        last_success_at: '2026-12-26T07:56:42Z',
+        stale: false,
+        prepare_supported: true,
+        activate_supported: true,
+        actionable: true,
+      },
+    };
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        required: true,
+        performanceDegraded: true,
+        deferredIndexes: 3,
+        offlineJobs: 0,
+        reasons: ['deferred_indexes'],
+        execution: {
+          operationId: '',
+          state: 'idle',
+          mode: 'manual',
+          eligibility: 'manual_recommended',
+          onlineEligibleCount: 3,
+          offlineOnlyCount: 0,
+          dbSizeBytes: 2048,
+          walSizeBytes: 512,
+          diskSpaceOk: true,
+          subscribeGapWarning: true,
+          totalSteps: 3,
+          completedSteps: 0,
+          canStart: true,
+          canCancel: false,
+          cancelRequested: false,
+          blockedReasonCode: 'subscribe_mode',
+          lastErrorCode: '',
+          startedAtMs: 0,
+          updatedAtMs: 2,
+          finishedAtMs: 0,
+        },
+      },
+    };
+    await renderPage();
+
+    const actionButtons = renderer!.root
+      .findAllByType('button')
+      .filter((node) => {
+        const label = text(node);
+        return (
+          label.includes('database_maintenance.action_details') ||
+          label.includes('database_maintenance.action_later') ||
+          label.includes('database_maintenance.action_start')
+        );
+      });
+    expect(actionButtons.map((node) => text(node))).toEqual([
+      'database_maintenance.action_details',
+      'database_maintenance.action_later',
+      'database_maintenance.action_start',
+    ]);
+    expect(String(actionButtons[2].props.className)).toContain('btn-sm');
+    expect(String(actionButtons[2].props.className)).toContain('btn-secondary');
+    expect(text(renderer!.root)).toContain('database_maintenance.reason_subscribe_mode');
+
+    // Entering subscribe-gap confirmation hides Later and duplicate blocked reason, placing Cancel before Confirm.
+    await act(async () => {
+      button('database_maintenance.action_start').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.action_later');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.reason_subscribe_mode');
+    const confirmButtons = renderer!.root
+      .findAllByType('button')
+      .filter((node) => {
+        const label = text(node);
+        return (
+          label.includes('database_maintenance.action_cancel') ||
+          label.includes('database_maintenance.action_confirm_start')
+        );
+      });
+    expect(confirmButtons.map((node) => text(node))).toEqual([
+      'database_maintenance.action_cancel',
+      'database_maintenance.action_confirm_start',
+    ]);
+    expect(String(confirmButtons[1].props.className)).toContain('btn-primary');
+
+    // Cancelling confirmation returns to idle row; Details discloses metadata and offline steps.
+    await act(async () => {
+      button('database_maintenance.action_cancel').props.onClick();
+    });
+    await act(async () => {
+      button('database_maintenance.action_details').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('database_maintenance.detail_db_size');
+    expect(text(renderer!.root)).toContain('database_maintenance.offline_steps_title');
+
+    // Clicking Later collapses the inline block and exposes an inline restore trigger.
+    await act(async () => {
+      button('database_maintenance.action_later').props.onClick();
+    });
+    expect(text(renderer!.root)).not.toContain('database_maintenance.update_handoff_title');
+    expect(text(renderer!.root)).toContain('database_maintenance.action_show_deferred');
+    await act(async () => {
+      button('database_maintenance.action_show_deferred').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('database_maintenance.update_handoff_title');
+
+    // Without a competing CPA update CTA, Start uses primary emphasis; diskSpaceOk=false surfaces detail_disk_low;
+    // read-only users do not see Later or Start but keep Details.
+    mocks.cpa = {
+      ...mocks.cpa,
+      status: {
+        ...mocks.cpa.status!,
+        state: 'up_to_date',
+      },
+    };
+    await renderPage();
+    expect(String(button('database_maintenance.action_start').props.className)).toContain(
+      'btn-primary'
+    );
+
+    mocks.maintenance.canControl = false;
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        ...mocks.maintenance.status!.databaseMaintenance!,
+        offlineJobs: 1,
+        execution: {
+          ...mocks.maintenance.status!.databaseMaintenance!.execution!,
+          state: 'offline_only',
+          eligibility: 'offline_only',
+          onlineEligibleCount: 0,
+          offlineOnlyCount: 1,
+          diskSpaceOk: false,
+          canStart: false,
+        },
+      },
+    };
+    await renderPage();
+    expect(text(renderer!.root)).toContain('database_maintenance.detail_disk_low');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.action_later');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.action_start');
+    expect(text(renderer!.root)).toContain('database_maintenance.action_details');
+  });
+
+  it('clears stale subscribe confirmation when eligibility drops, disables Later while pending, and enforces read-only gating independently', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      state: 'up_to_date',
+      target: undefined,
+      self_update: undefined,
+    };
+    mocks.cpa = {
+      ...mocks.cpa,
+      available: true,
+      stage: 'outcome_unknown',
+      unresolved: true,
+      status: {
+        mode: 'embedded',
+        state: 'up_to_date',
+        current_version: '8.1.37',
+        last_success_at: '2026-12-26T07:56:42Z',
+        stale: false,
+        prepare_supported: true,
+        activate_supported: true,
+        actionable: false,
+      },
+    };
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        required: true,
+        performanceDegraded: true,
+        deferredIndexes: 2,
+        offlineJobs: 0,
+        reasons: ['deferred_indexes'],
+        execution: {
+          operationId: '',
+          state: 'idle',
+          mode: 'manual',
+          eligibility: 'manual_recommended',
+          onlineEligibleCount: 2,
+          offlineOnlyCount: 0,
+          dbSizeBytes: 2048,
+          walSizeBytes: 512,
+          diskSpaceOk: true,
+          subscribeGapWarning: true,
+          totalSteps: 2,
+          completedSteps: 0,
+          canStart: true,
+          canCancel: false,
+          cancelRequested: false,
+          blockedReasonCode: 'subscribe_mode',
+          lastErrorCode: '',
+          startedAtMs: 0,
+          updatedAtMs: 2,
+          finishedAtMs: 0,
+        },
+      },
+    };
+    await renderPage();
+    // CPA outcome_unknown renders a primary Requery CTA, so Start stays secondary.
+    expect(String(button('database_maintenance.action_start').props.className)).toContain(
+      'btn-secondary'
+    );
+
+    // Open Details AND confirm at the same time -> subscribe_mode reason is not repeated inside Details.
+    await act(async () => {
+      button('database_maintenance.action_details').props.onClick();
+    });
+    await act(async () => {
+      button('database_maintenance.action_start').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.reason_subscribe_mode');
+
+    // Temporarily losing canStart on the same operation key invalidates confirmation permanently until clicked again.
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        ...mocks.maintenance.status!.databaseMaintenance!,
+        execution: {
+          ...mocks.maintenance.status!.databaseMaintenance!.execution!,
+          canStart: false,
+        },
+      },
+    };
+    await renderPage();
+    expect(text(renderer!.root)).not.toContain('database_maintenance.subscribe_gap_confirm_text');
+
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        ...mocks.maintenance.status!.databaseMaintenance!,
+        execution: {
+          ...mocks.maintenance.status!.databaseMaintenance!.execution!,
+          canStart: true,
+        },
+      },
+    };
+    await renderPage();
+    expect(text(renderer!.root)).not.toContain('database_maintenance.subscribe_gap_confirm_text');
+
+    // Later is disabled while a maintenance mutation is pending.
+    mocks.maintenance.actionPending = true;
+    await renderPage();
+    expect(button('database_maintenance.action_later').props.disabled).toBe(true);
+
+    // Read-only users (canControl=false) cannot see Start or Later even when canStart=true.
+    mocks.maintenance.actionPending = false;
+    mocks.maintenance.canControl = false;
+    await renderPage();
+    expect(text(renderer!.root)).not.toContain('database_maintenance.action_start');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.action_later');
+    expect(text(renderer!.root)).toContain('database_maintenance.action_hide_details');
+  });
+
+  it('does not queue confirmation from a blocked Start response and treats CPA statusError Requery as primary', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      state: 'up_to_date',
+      target: undefined,
+      self_update: undefined,
+    };
+    mocks.cpa = {
+      ...mocks.cpa,
+      available: true,
+      stage: 'idle',
+      unresolved: false,
+      statusError: true,
+      canRetry: false,
+      canActivate: false,
+      status: {
+        mode: 'embedded',
+        state: 'up_to_date',
+        current_version: '8.1.37',
+        last_success_at: '2026-12-26T07:56:42Z',
+        stale: false,
+        prepare_supported: true,
+        activate_supported: true,
+        actionable: false,
+      },
+    };
+    const runMaintenance = vi.fn().mockResolvedValue({
+      required: true,
+      performanceDegraded: true,
+      deferredIndexes: 2,
+      offlineJobs: 0,
+      reasons: ['deferred_indexes'],
+      execution: {
+        operationId: '',
+        state: 'idle',
+        mode: 'manual',
+        eligibility: 'manual_recommended',
+        onlineEligibleCount: 2,
+        offlineOnlyCount: 0,
+        dbSizeBytes: 2048,
+        walSizeBytes: 512,
+        diskSpaceOk: true,
+        subscribeGapWarning: true,
+        totalSteps: 2,
+        completedSteps: 0,
+        canStart: false,
+        canCancel: false,
+        cancelRequested: false,
+        blockedReasonCode: 'subscribe_mode',
+        lastErrorCode: '',
+        startedAtMs: 0,
+        updatedAtMs: 3,
+        finishedAtMs: 0,
+      },
+    });
+    mocks.maintenance.canControl = true;
+    mocks.maintenance.actionPending = false;
+    mocks.maintenance.runMaintenance = runMaintenance;
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        required: true,
+        performanceDegraded: true,
+        deferredIndexes: 2,
+        offlineJobs: 0,
+        reasons: ['deferred_indexes'],
+        execution: {
+          operationId: '',
+          state: 'idle',
+          mode: 'manual',
+          eligibility: 'manual_recommended',
+          onlineEligibleCount: 2,
+          offlineOnlyCount: 0,
+          dbSizeBytes: 2048,
+          walSizeBytes: 512,
+          diskSpaceOk: true,
+          subscribeGapWarning: false,
+          totalSteps: 2,
+          completedSteps: 0,
+          canStart: true,
+          canCancel: false,
+          cancelRequested: false,
+          blockedReasonCode: '',
+          lastErrorCode: '',
+          startedAtMs: 0,
+          updatedAtMs: 2,
+          finishedAtMs: 0,
+        },
+      },
+    };
+    await renderPage();
+
+    // CPA statusError with no Retry/Activate renders a primary Requery CTA, so Start stays secondary.
+    expect(String(button('database_maintenance.action_start').props.className)).toContain(
+      'btn-secondary'
+    );
+
+    // Post-await Start response with subscribeGapWarning=true but canStart=false must not queue confirmation.
+    await act(async () => {
+      await button('database_maintenance.action_start').props.onClick();
+    });
+    expect(runMaintenance).toHaveBeenCalledTimes(1);
+    expect(text(renderer!.root)).not.toContain('database_maintenance.subscribe_gap_confirm_text');
+
+    // Even after a later refresh restores subscribeGapWarning=true and canStart=true on the same key, no stale confirm appears.
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        ...mocks.maintenance.status!.databaseMaintenance!,
+        execution: {
+          ...mocks.maintenance.status!.databaseMaintenance!.execution!,
+          subscribeGapWarning: true,
+          canStart: true,
+        },
+      },
+    };
+    await renderPage();
+    expect(text(renderer!.root)).not.toContain('database_maintenance.subscribe_gap_confirm_text');
   });
 });

@@ -1,5 +1,18 @@
 export type CredentialHistoryRunState = 'idle' | 'waiting' | 'scanning' | 'complete' | 'failed';
 
+export type CredentialHistoryWaitingReason = 'upgrade_verification' | 'awaiting_new_usage';
+
+export type CredentialHistoryGateReason = 'upgrade_incomplete' | 'backfill_incomplete';
+
+export type CredentialHistoryDisplayMode = 'masked' | 'full';
+
+export type CredentialHistoryScanSummary = {
+  totalFiles: number;
+  pendingFiles: number;
+  waitingUsageFiles: number;
+  completedFiles: number;
+  discovering?: boolean;
+};
 export type CredentialHistoryItemState =
   | 'auto_linked'
   | 'confirmed'
@@ -31,6 +44,7 @@ export type CredentialHistoryItem = {
   id: string;
   provider: string;
   account: string;
+  fullAccount?: string;
   oldIndex: string;
   newIndex: string;
   state: CredentialHistoryItemState | string;
@@ -48,10 +62,12 @@ export type CredentialHistoryItem = {
 
 export type CredentialHistoryStatus = {
   state: CredentialHistoryRunState | string;
+  waitingReason?: CredentialHistoryWaitingReason | string;
+  gateReason?: CredentialHistoryGateReason | string;
+  summary?: CredentialHistoryScanSummary;
   revision: number;
   items: CredentialHistoryItem[];
 };
-
 export type CredentialHistoryActionRequest = {
   id: string;
   revision: number;
@@ -145,10 +161,12 @@ export const normalizeCredentialHistoryItem = (raw: unknown): CredentialHistoryI
   const parsedRevision = readNonNegativeSafeInt(raw.revision);
   const revision = parsedRevision !== null && parsedRevision > 0 ? parsedRevision : null;
   if (!id || !state || revision === null) return null;
+  const fullAccount = readTrimmedString(raw.fullAccount);
   return {
     id,
     provider: readTrimmedString(raw.provider),
     account: readTrimmedString(raw.account),
+    ...(fullAccount ? { fullAccount } : {}),
     oldIndex: readTrimmedString(raw.oldIndex),
     newIndex: readTrimmedString(raw.newIndex),
     state,
@@ -178,13 +196,38 @@ export const normalizeCredentialHistoryStatus = (raw: unknown): CredentialHistor
     items.push(normalized);
   }
 
+  const waitingReason = readTrimmedString(raw.waitingReason);
+  const gateReason = readTrimmedString(raw.gateReason);
+  let summary: CredentialHistoryScanSummary | undefined;
+  if (isPlainRecord(raw.summary)) {
+    const totalFiles = readNonNegativeSafeInt(raw.summary.totalFiles);
+    const pendingFiles = readNonNegativeSafeInt(raw.summary.pendingFiles);
+    const waitingUsageFiles = readNonNegativeSafeInt(raw.summary.waitingUsageFiles);
+    const completedFiles = readNonNegativeSafeInt(raw.summary.completedFiles);
+    if (
+      totalFiles !== null &&
+      pendingFiles !== null &&
+      waitingUsageFiles !== null &&
+      completedFiles !== null
+    ) {
+      summary = {
+        totalFiles,
+        pendingFiles,
+        waitingUsageFiles,
+        completedFiles,
+        ...(raw.summary.discovering === true ? { discovering: true } : {}),
+      };
+    }
+  }
   return {
     state,
+    ...(waitingReason ? { waitingReason } : {}),
+    ...(gateReason ? { gateReason } : {}),
+    ...(summary ? { summary } : {}),
     revision,
     items,
   };
 };
-
 export const normalizeCredentialHistoryActionResponse = (
   raw: unknown
 ): CredentialHistoryActionResponse | null => {
@@ -204,10 +247,34 @@ export const isCredentialHistoryUnavailableOrUnauthorizedError = (error: unknown
   const status = error.status;
   return status === 401 || status === 403 || status === 404 || status === 405;
 };
+export const resolveCredentialHistoryWaitingReason = (
+  status: CredentialHistoryStatus | null | undefined
+): CredentialHistoryWaitingReason | null => {
+  if (status?.state !== 'waiting') return null;
+  if (status.waitingReason === 'upgrade_verification') return 'upgrade_verification';
+  if (status.waitingReason === 'awaiting_new_usage') return 'awaiting_new_usage';
+  return null;
+};
+
+export const isCredentialHistoryUpgradeWaiting = (
+  status: CredentialHistoryStatus | null | undefined
+): boolean => resolveCredentialHistoryWaitingReason(status) === 'upgrade_verification';
+
+export const stripCredentialHistoryFullFields = (
+  status: CredentialHistoryStatus
+): CredentialHistoryStatus => ({
+  ...status,
+  items: status.items.map((item) => {
+    if (!item.fullAccount) return item;
+    const next: CredentialHistoryItem = { ...item };
+    delete next.fullAccount;
+    return next;
+  }),
+});
+
 export const isCredentialHistoryRunActive = (
   status: CredentialHistoryStatus | null | undefined
 ): boolean => status?.state === 'waiting' || status?.state === 'scanning';
-
 const hasValidRevisionTarget = (item: CredentialHistoryItem): boolean =>
   Boolean(item.id.trim()) && Number.isSafeInteger(item.revision) && item.revision > 0;
 
@@ -331,6 +398,13 @@ export const isSameCredentialHistoryStatus = (
   if (!left || !right) return false;
   if (
     left.state !== right.state ||
+    (left.waitingReason ?? '') !== (right.waitingReason ?? '') ||
+    (left.gateReason ?? '') !== (right.gateReason ?? '') ||
+    (left.summary?.totalFiles ?? -1) !== (right.summary?.totalFiles ?? -1) ||
+    (left.summary?.pendingFiles ?? -1) !== (right.summary?.pendingFiles ?? -1) ||
+    (left.summary?.waitingUsageFiles ?? -1) !== (right.summary?.waitingUsageFiles ?? -1) ||
+    (left.summary?.completedFiles ?? -1) !== (right.summary?.completedFiles ?? -1) ||
+    Boolean(left.summary?.discovering) !== Boolean(right.summary?.discovering) ||
     left.revision !== right.revision ||
     left.items.length !== right.items.length
   ) {
@@ -343,6 +417,7 @@ export const isSameCredentialHistoryStatus = (
       a.id !== b.id ||
       a.provider !== b.provider ||
       a.account !== b.account ||
+      (a.fullAccount ?? '') !== (b.fullAccount ?? '') ||
       a.oldIndex !== b.oldIndex ||
       a.newIndex !== b.newIndex ||
       a.state !== b.state ||

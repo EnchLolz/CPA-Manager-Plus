@@ -55,6 +55,7 @@ func (h BootstrapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == bootstrap.FixedBootstrapUIPath {
 		index = bytes.ReplaceAll(index, []byte("__CPAMP_ROUTING_CONTEXT__"), []byte(`{"state":"bootstrap","bootstrap":true}`))
 		index = bytes.ReplaceAll(index, []byte(`"./assets/`), []byte(`"`+bootstrap.FixedBootstrapAssetsPath))
+		index = applyWebAppManifestLink(index, "", false)
 		index = applyEdgeAuthSameOriginCookiesMeta(index, h.EdgeAuthSameOriginCookies)
 		index, policy := applyAdminDocumentCSP(index)
 		w.Header().Set("Content-Security-Policy", policy)
@@ -146,5 +147,5 @@ func (h InitialHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	serveFullWebWithOptions(w, r, h.Target, h.Dist, h.API, []byte(`{"state":"initial_routing"}`), h.EdgeAuthSameOriginCookies)
+	serveFullWebWithOptions(w, r, h.Target, h.Dist, h.API, []byte(`{"state":"initial_routing"}`), h.EdgeAuthSameOriginCookies, false)
 }
