@@ -1,9 +1,12 @@
 package model
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 )
 
 // AccountQuotaObservation groups one provider quota inventory observation.
@@ -131,6 +134,131 @@ type AccountQuotaForecastSegment struct {
 // projections also use it to tell original timing evidence from geometry the
 // lifecycle writer inherited from another observation. Keep the payload stable.
 func QuotaSnapshotContentHash(snapshot AccountQuotaSnapshot) string {
+	return fmt.Sprintf("%x", sha256.Sum256(quotaSnapshotContentHashPayload(snapshot)))
+}
+
+// RecoverCanonicalizedQuotaSnapshotBoundary verifies whether a stored row whose
+// geometry was canonicalized by an older lifecycle writer originally supplied a
+// confirmed fixed/calendar boundary differing only by a uniform shift within
+// maxShiftMS (and optional exact<-derived accuracy canonicalization). It
+// returns the cryptographically verified original boundary or zeros.
+func RecoverCanonicalizedQuotaSnapshotBoundary(
+	snapshot AccountQuotaSnapshot,
+	maxShiftMS int64,
+	allowSubsecond bool,
+) (int64, int64, string, bool) {
+	if snapshot.ContentHash == "" || snapshot.CycleStartMS == nil || snapshot.CycleEndMS == nil ||
+		snapshot.DurationSeconds == nil || maxShiftMS <= 0 {
+		return 0, 0, "", false
+	}
+	decoded, err := hex.DecodeString(snapshot.ContentHash)
+	if err != nil || len(decoded) != sha256.Size {
+		return 0, 0, "", false
+	}
+	var want [sha256.Size]byte
+	copy(want[:], decoded)
+
+	var accuracies []string
+	switch snapshot.BoundaryAccuracy {
+	case "exact":
+		accuracies = []string{"exact", "derived"}
+	case "derived":
+		accuracies = []string{"derived"}
+	default:
+		return 0, 0, "", false
+	}
+
+	// Short-circuit inherited unknown/missing-timing snapshots before scanning shifts.
+	unknownBase := snapshot
+	unknownBase.CycleStartMS = nil
+	unknownBase.CycleEndMS = nil
+	unknownBase.BoundaryAccuracy = "unknown"
+	if sha256.Sum256(quotaSnapshotContentHashPayload(unknownBase)) == want {
+		return 0, 0, "", false
+	}
+	if unknownBase.WindowMode != "unknown" {
+		unknownBase.WindowMode = "unknown"
+		if sha256.Sum256(quotaSnapshotContentHashPayload(unknownBase)) == want {
+			return 0, 0, "", false
+		}
+	}
+
+	baseStart, baseEnd := *snapshot.CycleStartMS, *snapshot.CycleEndMS
+	marker := []byte(`,"CycleStartMS":0,"CycleEndMS":0,"DurationSeconds":`)
+	for _, acc := range accuracies {
+		templateSnap := snapshot
+		templateSnap.BoundaryAccuracy = acc
+		zero := int64(0)
+		templateSnap.CycleStartMS = &zero
+		templateSnap.CycleEndMS = &zero
+		base := quotaSnapshotContentHashPayload(templateSnap)
+		idx := bytes.Index(base, marker)
+		uniqueTemplate := idx >= 0 && bytes.Index(base[idx+len(marker):], marker) < 0
+
+		var prefix, mid, suffix, buf []byte
+		if uniqueTemplate {
+			prefix = append(append([]byte(nil), base[:idx]...), `,"CycleStartMS":`...)
+			mid = []byte(`,"CycleEndMS":`)
+			suffix = append([]byte(`,"DurationSeconds":`), base[idx+len(marker):]...)
+			buf = make([]byte, 0, len(base)+48)
+		}
+		tryDelta := func(delta int64) (int64, int64, bool) {
+			origStart, origEnd := baseStart+delta, baseEnd+delta
+			if origStart <= 0 || origEnd <= origStart {
+				return 0, 0, false
+			}
+			if uniqueTemplate {
+				buf = buf[:0]
+				buf = append(buf, prefix...)
+				buf = strconv.AppendInt(buf, origStart, 10)
+				buf = append(buf, mid...)
+				buf = strconv.AppendInt(buf, origEnd, 10)
+				buf = append(buf, suffix...)
+				if sha256.Sum256(buf) == want {
+					return origStart, origEnd, true
+				}
+				return 0, 0, false
+			}
+			candidate := templateSnap
+			candidate.CycleStartMS = &origStart
+			candidate.CycleEndMS = &origEnd
+			if sha256.Sum256(quotaSnapshotContentHashPayload(candidate)) == want {
+				return origStart, origEnd, true
+			}
+			return 0, 0, false
+		}
+
+		if acc != snapshot.BoundaryAccuracy {
+			if s, e, ok := tryDelta(0); ok {
+				return s, e, acc, true
+			}
+		}
+		for sec := int64(1000); sec <= maxShiftMS; sec += 1000 {
+			if s, e, ok := tryDelta(sec); ok {
+				return s, e, acc, true
+			}
+			if s, e, ok := tryDelta(-sec); ok {
+				return s, e, acc, true
+			}
+		}
+		if allowSubsecond {
+			for d := int64(1); d <= maxShiftMS; d++ {
+				if d%1000 == 0 {
+					continue
+				}
+				if s, e, ok := tryDelta(d); ok {
+					return s, e, acc, true
+				}
+				if s, e, ok := tryDelta(-d); ok {
+					return s, e, acc, true
+				}
+			}
+		}
+	}
+	return 0, 0, "", false
+}
+
+func quotaSnapshotContentHashPayload(snapshot AccountQuotaSnapshot) []byte {
 	payload, _ := json.Marshal(struct {
 		ProviderWindowID      string
 		WindowKind            string
@@ -186,5 +314,5 @@ func QuotaSnapshotContentHash(snapshot AccountQuotaSnapshot) string {
 		WindowLabel:           snapshot.WindowLabel,
 		Description:           snapshot.Description,
 	})
-	return fmt.Sprintf("%x", sha256.Sum256(payload))
+	return payload
 }

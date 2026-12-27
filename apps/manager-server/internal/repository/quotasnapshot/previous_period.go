@@ -38,13 +38,21 @@ func (r *repository) projectPreviousPeriods(ctx context.Context, tracks []projec
 	if err := r.loadPreviousPeriodSamples(ctx, tracks, history); err != nil {
 		return err
 	}
+	tails, err := r.loadLegacyAntigravityHistoryTails(ctx, tracks, history)
+	if err != nil {
+		return err
+	}
 	for i := range tracks {
 		t, h := &tracks[i], &history[i]
 		if h.through == 0 || h.exhausted {
 			continue
 		}
-		current, previous := t.cycles[:h.currentCount], t.cycles[h.currentCount:h.through]
 		p := projections[t.query].Accounting
+		t, h = t.withLegacyAntigravityHistory(h, &tails[i], p)
+		if h.through == 0 {
+			continue
+		}
+		current, previous := t.cycles[:h.currentCount], t.cycles[h.currentCount:h.through]
 		if _, ok := t.proveHistoryPeriod(current, h, p.StartMS, p.EndMS); !ok {
 			continue
 		}
@@ -55,6 +63,82 @@ func (r *repository) projectPreviousPeriods(ctx context.Context, tracks []projec
 		}
 	}
 	return nil
+}
+
+// Probe only a candidate extension. Keep its evidence and budget out of the
+// ordinary history proof, where a stale poll after the deadline is irrelevant.
+func (r *repository) loadLegacyAntigravityHistoryTails(ctx context.Context, tracks []projectionTrack, history []previousPeriodTrack) ([]previousPeriodTrack, error) {
+	tails := make([]previousPeriodTrack, len(tracks))
+	var args []any
+	for i := range tracks {
+		t, h := &tracks[i], &history[i]
+		j := h.currentCount
+		if t.selected.Provider != "antigravity" || h.through-j != 1 || h.exhausted {
+			continue
+		}
+		original := t.cycles[j]
+		corrected, _, ok := t.legacyAntigravityPeriod(original, h.samples, h.guards,
+			adjacentProjectionCycle(t.cycles, j+1), adjacentProjectionCycle(t.cycles, j-1))
+		if !ok || original.ActualEndMS == nil || corrected.ActualEndMS == nil || *corrected.ActualEndMS-*original.ActualEndMS <= 1 {
+			continue
+		}
+		from, through := *original.ActualEndMS+1, *corrected.ActualEndMS-1
+		ranges, err := json.Marshal([][2]int64{{from, through}})
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, i, t.selected.ID, t.query.WindowID, t.query.ActivationID, original.ID,
+			string(ranges), from, through, projectionLateLimit+1)
+	}
+	if len(args) > 0 {
+		if err := r.loadPreviousPeriodSampleWave(ctx, tracks, tails, args, projectionLateLimit); err != nil {
+			return nil, err
+		}
+	}
+	return tails, nil
+}
+
+// The initial plan bounds the evidence lookup using persisted geometry. After
+// checking the observations, re-run all history fences on a read-local copy.
+func (t *projectionTrack) withLegacyAntigravityHistory(h, tail *previousPeriodTrack, p *model.AccountQuotaAccountingCycle) (*projectionTrack, *previousPeriodTrack) {
+	if t.selected.Provider != "antigravity" {
+		return t, h
+	}
+	current, previous := h.currentCount, h.through-h.currentCount
+	var corrected *projectionTrack
+	samples := h.samples
+	apply := func(i int) {
+		input := samples
+		if i == current && len(tail.samples) > 0 {
+			input = append(append([]projectionSample(nil), samples...), tail.samples...)
+		}
+		c, fixed, ok := t.legacyAntigravityPeriod(t.cycles[i], input, h.guards,
+			adjacentProjectionCycle(t.cycles, i+1), adjacentProjectionCycle(t.cycles, i-1))
+		if !ok {
+			return
+		}
+		if corrected == nil {
+			copy := *t
+			copy.cycles = append([]projectionCycle(nil), t.cycles...)
+			corrected = &copy
+		}
+		corrected.cycles[i], samples = c, fixed
+	}
+	if current == 1 {
+		apply(0)
+	}
+	if previous == 1 && !tail.exhausted {
+		apply(current)
+	}
+	if corrected == nil {
+		return t, h
+	}
+	plan := corrected.planPreviousPeriod(p)
+	if plan.currentCount != current || plan.through != h.through {
+		return t, &previousPeriodTrack{}
+	}
+	plan.samples, plan.guards = samples, h.guards
+	return corrected, &plan
 }
 
 func (t *projectionTrack) planPreviousPeriod(accounting *model.AccountQuotaAccountingCycle) previousPeriodTrack {
@@ -252,14 +336,14 @@ func (r *repository) loadPreviousPeriodSamples(ctx context.Context, tracks []pro
 		if len(args) == 0 {
 			break
 		}
-		if err := r.loadPreviousPeriodSampleWave(ctx, tracks, history, args); err != nil {
+		if err := r.loadPreviousPeriodSampleWave(ctx, tracks, history, args, previousPeriodSampleLimit); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *repository) loadPreviousPeriodSampleWave(ctx context.Context, tracks []projectionTrack, history []previousPeriodTrack, args []any) error {
+func (r *repository) loadPreviousPeriodSampleWave(ctx context.Context, tracks []projectionTrack, history []previousPeriodTrack, args []any, sampleLimit int) error {
 	// Compact only reliable shared Claude headers in monotone runs with
 	// unchanged geometry. Unknown/partial, late, equal-clock and conflicting
 	// readings remain available to the proof, as do both sides of each drop.
@@ -326,7 +410,7 @@ func (r *repository) loadPreviousPeriodSampleWave(ctx context.Context, tracks []
 			return err
 		}
 		h := &history[i]
-		if len(h.samples) == previousPeriodSampleLimit {
+		if len(h.samples) == sampleLimit {
 			h.exhausted = true
 		} else {
 			h.samples = append(h.samples, sample)
@@ -372,12 +456,9 @@ func (t *projectionTrack) proveHistoryPeriod(cycles []projectionCycle, h *previo
 		byID[c.ID] = c
 	}
 	head, oldest := cycles[0], cycles[len(cycles)-1]
+	corroboratedZero := t.corroboratedAntigravityZeroCycles(head, byID, h.samples, true)
 	fits := func(s projectionSample) bool {
-		c, attached := byID[s.CycleID]
-		return !s.canonicalized && s.WindowMode == t.selected.WindowMode &&
-			confirmedProjectionBoundary(s.AccountQuotaSnapshot, attached && hasAnchoredZeroCycleKey(c.ProviderCycleKey)) &&
-			*s.DurationSeconds == *head.DurationSeconds && absInt64(*s.CycleEndMS-*head.ScheduledEndMS) <= t.jitterMS() &&
-			absInt64(*s.CycleStartMS-*head.ScheduledStartMS) <= t.jitterMS() && *s.CycleStartMS-s.ObservedAtMS <= t.jitterMS()
+		return t.fitsProjectionSample(s, head, byID, corroboratedZero, true)
 	}
 	var samples []projectionSample
 	opening := make(map[int64]bool, len(cycles))
@@ -411,7 +492,7 @@ func (t *projectionTrack) proveHistoryPeriod(cycles []projectionCycle, h *previo
 		for j < len(samples) && samples[j].ObservedAtMS == samples[i].ObservedAtMS {
 			j++
 		}
-		p, conflict := t.counterPoint(samples[i:j], fits, byID, 0)
+		p, conflict := t.counterPoint(samples[i:j], fits, byID, corroboratedZero, 0)
 		i = j
 		if conflict {
 			return 0, false
