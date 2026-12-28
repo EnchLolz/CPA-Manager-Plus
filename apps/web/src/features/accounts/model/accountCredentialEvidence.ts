@@ -37,6 +37,7 @@ type CodexQuotaEvidenceSource = 'provider' | 'header' | 'inspection';
 interface CodexQuotaEvidenceEvent {
   source: CodexQuotaEvidenceSource;
   atMs: number;
+  hasRecordedTimestamp: boolean;
   state: CodexQuotaState;
 }
 
@@ -258,26 +259,29 @@ export const getCodexQuotaEvidenceAtMs = (
 const stampQuotaEvidenceWindows = (
   state: CodexQuotaState,
   source: CodexQuotaEvidenceSource,
-  atMs: number
+  atMs: number | undefined
 ): CodexQuotaWindow[] =>
-  state.windows.map((window) => ({
-    ...window,
-    observationSource:
-      window.observationSource ??
-      (source === 'provider'
-        ? 'api_query'
-        : source === 'header'
-          ? 'response_header'
-          : 'inspection'),
-    observedAtMs: readFiniteTimestamp(window.observedAtMs) ?? atMs,
-  }));
-
+  state.windows.map((window) => {
+    const observedAtMs = readFiniteTimestamp(window.observedAtMs) ?? atMs;
+    return {
+      ...window,
+      observationSource:
+        window.observationSource ??
+        (source === 'provider'
+          ? 'api_query'
+          : source === 'header'
+            ? 'response_header'
+            : 'inspection'),
+      ...(observedAtMs !== undefined ? { observedAtMs } : {}),
+    };
+  });
 const toEvidenceEvent = (
   source: CodexQuotaEvidenceSource,
   state: CodexQuotaState | null | undefined,
   boundaryAtMs: number,
   authenticationBoundaryAtMs: number,
-  credentialRefreshAtMs: number
+  credentialRefreshAtMs: number,
+  datedAuthProofAtMs = 0
 ): CodexQuotaEvidenceEvent | null => {
   if (!state) return null;
   const recordedAtMs = getCodexQuotaEvidenceAtMs(state);
@@ -288,17 +292,23 @@ const toEvidenceEvent = (
   ) {
     return null;
   }
+  const effectiveDatedAuthProofAtMs =
+    datedAuthProofAtMs > 0 &&
+    (authenticationBoundaryAtMs <= 0 || datedAuthProofAtMs > authenticationBoundaryAtMs)
+      ? datedAuthProofAtMs
+      : 0;
+  const datedAuthCutoffAtMs = Math.max(authenticationBoundaryAtMs, effectiveDatedAuthProofAtMs);
   if (
-    authenticationBoundaryAtMs > 0 &&
+    datedAuthCutoffAtMs > 0 &&
     recordedAtMs !== null &&
-    recordedAtMs <= authenticationBoundaryAtMs &&
+    recordedAtMs <= datedAuthCutoffAtMs &&
     hasCodexAuthenticationErrorSignal(state)
   ) {
     return null;
   }
   const atMs = recordedAtMs ?? (source === 'provider' && boundaryAtMs === 0 ? 1 : null);
   if (atMs === null || atMs <= boundaryAtMs) return null;
-  return { source, atMs, state };
+  return { source, atMs, hasRecordedTimestamp: recordedAtMs !== null, state };
 };
 
 const evidenceSourceRank: Record<CodexQuotaEvidenceSource, number> = {
@@ -310,16 +320,27 @@ const evidenceSourceRank: Record<CodexQuotaEvidenceSource, number> = {
 const mergeQuotaErrorState = (
   current: CodexQuotaState | undefined,
   event: CodexQuotaEvidenceEvent
-): CodexQuotaState => ({
-  ...(current ?? {}),
-  ...event.state,
-  status: 'error',
-  windows:
-    event.state.windows.length > 0
-      ? stampQuotaEvidenceWindows(event.state, event.source, event.atMs)
-      : (current?.windows ?? []),
-  failedAtMs: event.atMs,
-});
+): CodexQuotaState => {
+  const next: CodexQuotaState = {
+    ...(current ?? {}),
+    ...event.state,
+    status: 'error',
+    windows:
+      event.state.windows.length > 0
+        ? stampQuotaEvidenceWindows(
+            event.state,
+            event.source,
+            event.hasRecordedTimestamp ? event.atMs : undefined
+          )
+        : (current?.windows ?? []),
+  };
+  if (event.hasRecordedTimestamp) {
+    next.failedAtMs = event.atMs;
+  } else {
+    delete next.failedAtMs;
+  }
+  return next;
+};
 
 const clearSupersededQuotaFailureMetadata = (state: CodexQuotaState): CodexQuotaState => {
   const next = { ...state };
@@ -700,6 +721,7 @@ export const reconcileCodexQuotaEvidence = ({
   boundaryAtMs = 0,
   authenticationBoundaryAtMs = 0,
   credentialRefreshAtMs = 0,
+  datedAuthProofAtMs = 0,
 }: {
   providerQuota?: CodexQuotaState;
   headerQuota?: CodexQuotaState;
@@ -707,28 +729,33 @@ export const reconcileCodexQuotaEvidence = ({
   boundaryAtMs?: number;
   authenticationBoundaryAtMs?: number;
   credentialRefreshAtMs?: number;
+  datedAuthProofAtMs?: number;
 }): CodexQuotaState | undefined => {
+  const normalizedDatedAuthProofAtMs = readFiniteTimestamp(datedAuthProofAtMs) ?? 0;
   const events = [
     toEvidenceEvent(
       'provider',
       providerQuota,
       boundaryAtMs,
       authenticationBoundaryAtMs,
-      credentialRefreshAtMs
+      credentialRefreshAtMs,
+      normalizedDatedAuthProofAtMs
     ),
     toEvidenceEvent(
       'header',
       headerQuota,
       boundaryAtMs,
       authenticationBoundaryAtMs,
-      credentialRefreshAtMs
+      credentialRefreshAtMs,
+      normalizedDatedAuthProofAtMs
     ),
     toEvidenceEvent(
       'inspection',
       inspectionQuota,
       boundaryAtMs,
       authenticationBoundaryAtMs,
-      credentialRefreshAtMs
+      credentialRefreshAtMs,
+      normalizedDatedAuthProofAtMs
     ),
   ]
     .filter((event): event is CodexQuotaEvidenceEvent => event !== null)
@@ -833,6 +860,7 @@ export const getAccountCredentialEvidenceCutoffs = ({
   boundaryAtMs = 0,
   authenticationBoundaryAtMs = 0,
   credentialRefreshAtMs = 0,
+  datedAuthProofAtMs = 0,
 }: {
   providerQuota?: CodexQuotaState;
   headerQuota?: CodexQuotaState;
@@ -840,6 +868,7 @@ export const getAccountCredentialEvidenceCutoffs = ({
   boundaryAtMs?: number;
   authenticationBoundaryAtMs?: number;
   credentialRefreshAtMs?: number;
+  datedAuthProofAtMs?: number;
 }): AccountCredentialEvidenceCutoffs => {
   let authenticationAtMs = Math.max(
     0,
@@ -847,6 +876,14 @@ export const getAccountCredentialEvidenceCutoffs = ({
     authenticationBoundaryAtMs,
     credentialRefreshAtMs
   );
+  const normalizedDatedAuthProofAtMs = readFiniteTimestamp(datedAuthProofAtMs) ?? 0;
+  if (
+    normalizedDatedAuthProofAtMs > 0 &&
+    (authenticationBoundaryAtMs <= 0 ||
+      normalizedDatedAuthProofAtMs > authenticationBoundaryAtMs)
+  ) {
+    authenticationAtMs = Math.max(authenticationAtMs, normalizedDatedAuthProofAtMs);
+  }
   let healthyQuotaAtMs = Math.max(0, boundaryAtMs);
   for (const [source, quota] of [
     ['provider', providerQuota],

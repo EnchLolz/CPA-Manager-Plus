@@ -15,6 +15,7 @@ import {
   buildAccountQuotaSnapshotQueryAccounts,
   buildAccountQuotaSnapshotWriteEntries,
   extractPlanTypeFromQuotaSnapshots,
+  getConfirmedApiQueryQuotaSnapshotAtMs,
   mergeCodexResetCreditsFromQuotaSnapshots,
   mergeAccountQuotaSnapshotWindows,
 } from './accountQuotaSnapshots';
@@ -4558,5 +4559,91 @@ describe('account quota snapshots', () => {
         previousPeriod: null,
       });
     });
+  });
+});
+
+describe('getConfirmedApiQueryQuotaSnapshotAtMs', () => {
+  it('returns the newest active api_query observation even when stale, and ignores header/history/inactive snapshots', () => {
+    expect(getConfirmedApiQueryQuotaSnapshotAtMs(undefined)).toBe(0);
+    expect(getConfirmedApiQueryQuotaSnapshotAtMs([])).toBe(0);
+
+    const result = getConfirmedApiQueryQuotaSnapshotAtMs([
+      makeSnapshot({
+        provider_window_id: 'five-hour',
+        source: 'api_query',
+        observed_at_ms: 5_000,
+        stale: true,
+      }),
+      makeSnapshot({
+        provider_window_id: 'seven-day',
+        source: 'response_header',
+        observed_at_ms: 9_000,
+      }),
+      makeSnapshot({
+        provider_window_id: 'history-only',
+        source: 'api_query',
+        observed_at_ms: 10_000,
+        current_cycle: makeSnapshotCycle({ history_only: true }),
+      }),
+      makeSnapshot({
+        provider_window_id: 'inactive-window',
+        source: 'api_query',
+        observed_at_ms: 11_000,
+        availability: 'inactive',
+      }),
+      makeSnapshot({
+        provider_window_id: 'pending-absent-window',
+        source: 'api_query',
+        observed_at_ms: 12_000,
+        availability: 'pending_absent',
+      }),
+      makeSnapshot({
+        provider_window_id: 'header-field-source',
+        source: 'api_query',
+        observed_at_ms: 13_000,
+        field_sources: {
+          quota: { source: 'response_header', observed_at_ms: 13_000 },
+        },
+      }),
+      makeSnapshot({
+        provider_window_id: 'explicit-api-query-field-source',
+        source: 'response_header',
+        observed_at_ms: 14_000,
+        field_sources: {
+          quota: { source: 'api_query', observed_at_ms: 7_500 },
+        },
+      }),
+    ]);
+    expect(result).toBe(7_500);
+  });
+
+  it('ignores invalid, zero, negative, or non-finite timestamps', () => {
+    expect(
+      getConfirmedApiQueryQuotaSnapshotAtMs([
+        makeSnapshot({ provider_window_id: 'zero', source: 'api_query', observed_at_ms: 0 }),
+        makeSnapshot({ provider_window_id: 'neg', source: 'api_query', observed_at_ms: -500 }),
+        makeSnapshot({ provider_window_id: 'nan', source: 'api_query', observed_at_ms: Number.NaN }),
+        makeSnapshot({
+          provider_window_id: 'inf',
+          source: 'api_query',
+          observed_at_ms: Number.POSITIVE_INFINITY,
+        }),
+        makeSnapshot({
+          provider_window_id: 'field-nan',
+          source: 'api_query',
+          observed_at_ms: Number.NEGATIVE_INFINITY,
+          field_sources: {
+            quota: { source: 'api_query', observed_at_ms: Number.NaN },
+          },
+        }),
+      ])
+    ).toBe(0);
+
+    expect(
+      getConfirmedApiQueryQuotaSnapshotAtMs([
+        makeSnapshot({ provider_window_id: 'nan', source: 'api_query', observed_at_ms: Number.NaN }),
+        makeSnapshot({ provider_window_id: 'valid', source: 'api_query', observed_at_ms: 8_200 }),
+      ])
+    ).toBe(8_200);
   });
 });

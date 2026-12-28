@@ -19,12 +19,9 @@ export function DatabaseMaintenanceOfflineSteps({
         <section className={styles.commandBlock}>
           <h3>{t('database_maintenance.docker_title')}</h3>
           <code>
-            <span>docker compose stop cpamp</span>
-            <span>docker compose run --rm --no-deps \</span>
             <span>
-              &nbsp;&nbsp;cpamp cleanup-derived --db-path /data/usage.sqlite
+              {`docker compose stop cpamp && docker compose run --rm --no-deps --user 10002:10002 --entrypoint /usr/local/bin/cpamp cpamp ${CLEANUP_COMMAND} --db-path /data/usage.sqlite && docker compose start cpamp`}
             </span>
-            <span>docker compose start cpamp</span>
           </code>
         </section>
         <section className={styles.commandBlock}>
@@ -36,6 +33,8 @@ export function DatabaseMaintenanceOfflineSteps({
         </section>
       </div>
       <p className={styles.stepsNote}>{t('database_maintenance.steps_note')}</p>
+      <p className={styles.stepsNote}>{t('database_maintenance.steps_docker_note')}</p>
+      <p className={styles.stepsNote}>{t('database_maintenance.steps_slot_note')}</p>
     </div>
   );
 }

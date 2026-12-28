@@ -153,6 +153,7 @@ import {
   isAccountCodexStatusFilter,
   normalizeAccountProvider,
   readAuthFileCredentialRefreshAtMs,
+  readAuthFileVerifiedAuthAtMs,
   readAuthFileUpdatedAtMs,
   sortAccountRows,
   type AccountQuotaBand,
@@ -268,6 +269,7 @@ import {
   buildAccountQuotaSnapshotQueryAccounts,
   buildAccountQuotaSnapshotWriteEntries,
   extractPlanTypeFromQuotaSnapshots,
+  getConfirmedApiQueryQuotaSnapshotAtMs,
   mergeCodexResetCreditsFromQuotaSnapshots,
   mergeAccountQuotaSnapshotWindows,
   resolveGenericQuotaSnapshotLabel,
@@ -337,6 +339,7 @@ import {
   getAuthFileCredentialStatusCodes,
   getAuthFileScopedCodexQuota,
   getFreshAuthFileCodexStatusSources,
+  hasActiveCodexInspectionAuthenticationFailure,
   hasPartialSharedAuthFileSelection,
   sanitizeSupersededAuthQuotaState,
   sanitizeSupersededAuthHeaderSnapshot,
@@ -4461,6 +4464,39 @@ export function AccountsPage() {
     },
     [requestEvidenceBySelectionKey]
   );
+  const persistedQuotaAuthAtMsByRowKeyRef = useRef<Map<string, number>>(new Map());
+  const persistedQuotaAuthAtMsByRowKey = useMemo(() => {
+    const prev = persistedQuotaAuthAtMsByRowKeyRef.current;
+    const next = new Map<string, number>();
+    quotaSnapshotWindowsByRowKey.forEach((windows, rowKey) => {
+      const confirmedAtMs = getConfirmedApiQueryQuotaSnapshotAtMs(windows);
+      if (confirmedAtMs > 0) {
+        next.set(rowKey, confirmedAtMs);
+      }
+    });
+    if (next.size === prev.size) {
+      let same = true;
+      for (const [key, value] of next.entries()) {
+        if (prev.get(key) !== value) {
+          same = false;
+          break;
+        }
+      }
+      if (same) {
+        return prev;
+      }
+    }
+    persistedQuotaAuthAtMsByRowKeyRef.current = next;
+    return next;
+  }, [quotaSnapshotWindowsByRowKey]);
+  const getDatedAuthProofAtMs = useCallback(
+    (file: AuthFileItem): number =>
+      Math.max(
+        persistedQuotaAuthAtMsByRowKey.get(getAuthFileSelectionKey(file)) ?? 0,
+        readAuthFileVerifiedAuthAtMs(file) ?? 0
+      ),
+    [persistedQuotaAuthAtMsByRowKey]
+  );
   const getEffectiveCodexHeaderSnapshot = useCallback(
     (file: AuthFileItem): UsageHeaderSnapshot | undefined => {
       const selectionKey = getAuthFileSelectionKey(file);
@@ -4468,7 +4504,7 @@ export function AccountsPage() {
         getCredentialEvidenceBoundary(file).authenticationAtMs,
         credentialStatusBoundaries.get(selectionKey)?.authenticationAtMs ?? 0
       );
-      const authenticationAtMs = Math.max(
+      const baseAuthenticationAtMs = Math.max(
         getAccountCredentialEvidenceCutoffs({
           providerQuota: getActiveCodexQuota(file),
           inspection: accountInspectionBySelectionKey.get(selectionKey),
@@ -4477,16 +4513,36 @@ export function AccountsPage() {
         }).authenticationAtMs,
         getLatestPositiveRequestAtMs(file) ?? 0
       );
-      return sanitizeSupersededAuthHeaderSnapshot(
+      const baseSnapshot = sanitizeSupersededAuthHeaderSnapshot(
         getFreshCodexHeaderSnapshot(file),
-        authenticationAtMs > 0 ? authenticationAtMs : undefined
+        baseAuthenticationAtMs > 0 ? baseAuthenticationAtMs : undefined
       );
+      if (!baseSnapshot) return undefined;
+      const datedAuthProofAtMs = getDatedAuthProofAtMs(file);
+      const effectiveDatedAuthProofAtMs =
+        datedAuthProofAtMs > 0 &&
+        (authenticationBoundaryAtMs <= 0 || datedAuthProofAtMs > authenticationBoundaryAtMs)
+          ? datedAuthProofAtMs
+          : 0;
+      if (
+        effectiveDatedAuthProofAtMs > 0 &&
+        baseSnapshot.timestamp_ms <= effectiveDatedAuthProofAtMs &&
+        (Boolean(baseSnapshot.response_metadata?.errors?.authorization_error?.trim()) ||
+          isObservedCodexAuthenticationError(
+            getHeaderSnapshotErrorKind(baseSnapshot),
+            getHeaderSnapshotErrorCode(baseSnapshot)
+          ))
+      ) {
+        return undefined;
+      }
+      return baseSnapshot;
     },
     [
       accountInspectionBySelectionKey,
       credentialStatusBoundaries,
       getActiveCodexQuota,
       getCredentialEvidenceBoundary,
+      getDatedAuthProofAtMs,
       getFreshCodexHeaderSnapshot,
       getLatestPositiveRequestAtMs,
     ]
@@ -4540,19 +4596,25 @@ export function AccountsPage() {
         boundary.authenticationAtMs,
         credentialStatusBoundaries.get(selectionKey)?.authenticationAtMs ?? 0
       );
+      const providerQuota = getActiveCodexQuota(file);
+      const credentialRefreshAtMs = readAuthFileCredentialRefreshAtMs(file) ?? 0;
+      const datedAuthProofAtMs = getDatedAuthProofAtMs(file);
       const reconciled = reconcileCodexQuotaEvidence({
-        providerQuota: getActiveCodexQuota(file),
+        providerQuota,
         headerQuota,
         inspectionQuota,
         authenticationBoundaryAtMs,
-        credentialRefreshAtMs: readAuthFileCredentialRefreshAtMs(file) ?? 0,
+        credentialRefreshAtMs,
+        datedAuthProofAtMs,
       });
       return (
         reconciled ??
         (boundary.localAtMs > 0 ||
         boundary.inspectionAtMs > 0 ||
         boundary.headerAtMs > 0 ||
-        authenticationBoundaryAtMs > 0
+        authenticationBoundaryAtMs > 0 ||
+        (providerQuota?.status === 'error' &&
+          (credentialRefreshAtMs > 0 || datedAuthProofAtMs > 0))
           ? { status: 'idle', windows: [] }
           : undefined)
       );
@@ -4563,6 +4625,7 @@ export function AccountsPage() {
       getActiveCodexQuota,
       getCredentialEvidenceBoundary,
       getFreshCodexHeaderQuota,
+      getDatedAuthProofAtMs,
     ]
   );
   const getDisplayCodexResetEvidenceQuota = useCallback(
@@ -4732,7 +4795,24 @@ export function AccountsPage() {
         providerQuota?.status === 'error' && providerQuota.errorStatus === 401
           ? getCodexQuotaEvidenceAtMs(providerQuota)
           : null;
-      if (Math.max(cutoffs.authenticationAtMs, provider401AtMs ?? 0) >= inspection.createdAtMs) {
+      const authenticationBoundaryAtMs = Math.max(
+        getCredentialEvidenceBoundary(file).authenticationAtMs,
+        credentialStatusBoundaries.get(selectionKey)?.authenticationAtMs ?? 0
+      );
+      const datedAuthProofAtMs = getDatedAuthProofAtMs(file);
+      const datedAuthInspectionCutoffAtMs =
+        hasActiveCodexInspectionAuthenticationFailure(inspection) &&
+        datedAuthProofAtMs > 0 &&
+        (authenticationBoundaryAtMs <= 0 || datedAuthProofAtMs > authenticationBoundaryAtMs)
+          ? datedAuthProofAtMs
+          : 0;
+      if (
+        Math.max(
+          cutoffs.authenticationAtMs,
+          provider401AtMs ?? 0,
+          datedAuthInspectionCutoffAtMs
+        ) >= inspection.createdAtMs
+      ) {
         fresh.delete(selectionKey);
       }
     });
@@ -4742,7 +4822,9 @@ export function AccountsPage() {
     credentialStatusBoundaries,
     files,
     getActiveCodexQuota,
+    getCredentialEvidenceBoundary,
     getFreshCodexHeaderQuota,
+    getDatedAuthProofAtMs,
   ]);
   const accountQuotaOverrides = useMemo(() => {
     const codexQuotaBySelectionKey = new Map<string, CodexQuotaState>();
@@ -4762,6 +4844,7 @@ export function AccountsPage() {
       codexQuotaBySelectionKey,
       codexHeaderSnapshotBySelectionKey,
       claudeQuotaSnapshotsBySelectionKey: quotaSnapshotWindowsByRowKey,
+      quotaSnapshotsBySelectionKey: quotaSnapshotWindowsByRowKey,
     };
   }, [files, getDisplayCodexHeaderSnapshot, getDisplayCodexQuota, quotaSnapshotWindowsByRowKey]);
 
@@ -4853,6 +4936,7 @@ export function AccountsPage() {
           statusBoundary?.authenticationAtMs ?? 0
         ),
         credentialRefreshAtMs: readAuthFileCredentialRefreshAtMs(row.raw) ?? 0,
+        datedAuthProofAtMs: getDatedAuthProofAtMs(row.raw),
       });
       const effectiveInspectionAction = getEffectiveAccountInspectionAction(row.inspection);
       const executedInspectionAction = row.inspection?.executedAction?.trim().toLowerCase() ?? '';
@@ -4933,6 +5017,7 @@ export function AccountsPage() {
     getActiveCodexQuota,
     getCredentialEvidenceBoundary,
     getFreshCodexHeaderQuota,
+    getDatedAuthProofAtMs,
     rows,
   ]);
   const quotaCooldownsByRowKey = useMemo(() => {

@@ -1689,12 +1689,13 @@ function Invoke-MigrateFromV1 {
   }
   $qTargetDb = Format-PowerShellSingleQuoted (Join-Path $targetDataDir 'usage.sqlite')
   Write-Host 'Manager data copy-in and reconciliation from 1.x to v2 completed.'
+  Write-Host "Target data directory: $targetDataDir"
   Write-Host "Backup bundle: $bundleDir"
   Write-Host "Migration state: $(Join-Path $stateDir 'migrate-from-v1-state.json')"
-  Write-Host 'Next steps to finish v2 activation (External CPA; legacy Managed CPA import is Linux-only):'
+  Write-Host 'Next steps to finish v2 activation (desktop migrate-from-v1 completes via these External CPA CLI steps, not Upgrade UI Managed import; legacy Managed CPA import is Linux-only):'
   Write-Host '  1. Connect your External CPA v8 instance (replace the URL and management key file path with your values):'
   Write-Host "     & $qMgr upgrade external-connect --cpa-base-url 'http://127.0.0.1:8317' --management-key-file 'C:\path\to\cpa-management.key' --legacy $qLegacy --target $qTarget --bundle $qBundle$scratchHint"
-  Write-Host '  2. Verify and commit the v2 management route:'
+  Write-Host '  2. Verify and commit the v2 management route (/console is an example control prefix - replace it with your own private canonical prefix before running verify; committed routes are protected after verify):'
   Write-Host "     & $qMgr upgrade verify --legacy $qLegacy --target $qTarget --bundle $qBundle$scratchHint --control-base-path /console"
   Write-Host '  3. Start v2 and inspect routes:'
   if (-not $DataDirIsDefault) {
