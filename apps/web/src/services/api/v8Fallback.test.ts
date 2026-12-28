@@ -26,6 +26,7 @@ import {
   runV8WithFallback,
   v8FirstGet,
   v8FirstGetRaw,
+  v8FirstPatch,
   withV0FallbackRequestConfig,
   withV8RequestConfig,
 } from './v8Fallback';
@@ -34,6 +35,15 @@ afterEach(() => {
   vi.unstubAllGlobals();
   adapter.mockReset();
 });
+
+// The web TypeScript target predates Promise.withResolvers.
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+};
 
 describe('v8Fallback error classification', () => {
   it('classifies route-missing 404/405 as safe to fall back while blocking non-404/405 and network errors', () => {
@@ -189,6 +199,46 @@ describe('v8Fallback error classification', () => {
     expect(v0).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { kind: 'omitted', version: '8.1.29' },
+    { kind: 'fallback-eligible', version: '7.9.0' },
+  ])('rejects a stale $kind error after asynchronous classification', async ({ version }) => {
+    const session = { apiBase: 'http://cpa.local:8317', managementKey: 'test-key' };
+    apiClient.setConfig(session);
+    const reading = deferred<void>();
+    const body = deferred<string>();
+    const v8Error = Object.assign(new Error('Not Found'), {
+      status: 404,
+      headers: { 'x-cpa-version': version },
+      details: {
+        size: 21,
+        text: () => {
+          reading.resolve();
+          return body.promise;
+        },
+      },
+    });
+    const v0 = vi.fn().mockResolvedValue('legacy');
+    const onOmittedConfigLeaf = vi.fn().mockReturnValue('default');
+    const rejected = expect(
+      runV8WithFallback({
+        v8: async () => {
+          throw v8Error;
+        },
+        v0,
+        isConfigLeaf: true,
+        onOmittedConfigLeaf,
+      })
+    ).rejects.toThrow('Connection changed');
+
+    await reading.promise;
+    apiClient.setConfig(session, { newSession: true });
+    body.resolve('{"error":"not_found"}');
+    await rejected;
+    expect(v0).not.toHaveBeenCalled();
+    expect(onOmittedConfigLeaf).not.toHaveBeenCalled();
+  });
+
   it('decodes Blob and raw JSON string error payloads before classifying 404s in runV8WithFallback', async () => {
     const blobErr = Object.assign(new Error('Request failed'), {
       status: 404,
@@ -309,6 +359,69 @@ describe('v8Fallback real ApiClient transport across Panel Lite and Full Web', (
       expect(seen[0]?.url).toBe('/server/latest-version');
       expect(seen[1]?.baseURL).toBe(expectedV0Base);
       expect(seen[1]?.url).toBe('/latest-version');
+    }
+  );
+
+  it.each(['v8', 'v0'])(
+    'checks session ownership before PATCH fallback, not after a confirmed write (%s)',
+    async (pendingNamespace) => {
+      const dispatchEvent = vi.fn();
+      vi.stubGlobal('window', { dispatchEvent, location: new URL('https://manager.example') });
+      const session = { apiBase: 'http://cpa.local:8317', managementKey: 'test-key' };
+      apiClient.setConfig(session);
+      const scope = createScopedApiRequestConfig(session);
+      const started = deferred<void>();
+      const finish = deferred<void>();
+      adapter.mockImplementation(async (config) => {
+        const isV8 = config.baseURL?.endsWith('/v8/management');
+        if (pendingNamespace === (isV8 ? 'v8' : 'v0')) {
+          started.resolve();
+          await finish.promise;
+        }
+        if (isV8) {
+          throw {
+            isAxiosError: true,
+            response: { status: 405, data: 'Method Not Allowed', headers: {} },
+            config,
+          };
+        }
+        return {
+          data: { status: 'ok' },
+          status: 200,
+          statusText: 'OK',
+          headers: { 'x-cpa-version': 'v7.9.0' },
+          config,
+        };
+      });
+      const write = v8FirstPatch(
+        '/config/requests/proxy-url', '/proxy-url', 'proxy', { value: 'proxy' },
+        { ...scope, headers: { ...scope.headers, 'If-Match': '"v8-etag"' } }
+      );
+      const outcome =
+        pendingNamespace === 'v8'
+          ? expect(write).rejects.toThrow('Connection changed')
+          : expect(write).resolves.toEqual({ status: 'ok' });
+
+      await started.promise;
+      apiClient.setConfig(session, { newSession: true });
+      finish.resolve();
+      await outcome;
+
+      expect(adapter.mock.calls[0]?.[0].headers.get('If-Match')).toBe('"v8-etag"');
+      expect(dispatchEvent).not.toHaveBeenCalled();
+      if (pendingNamespace === 'v8') {
+        expect(adapter).toHaveBeenCalledTimes(1);
+      } else {
+        expect(adapter).toHaveBeenCalledTimes(2);
+        const fallback = adapter.mock.calls[1]?.[0];
+        expect(fallback).toMatchObject({
+          baseURL: 'http://cpa.local:8317/v0/management',
+          url: '/proxy-url',
+          data: '{"value":"proxy"}',
+        });
+        expect(fallback?.headers.get('Authorization')).toBe('Bearer test-key');
+        expect(fallback?.headers.has('If-Match')).toBe(false);
+      }
     }
   );
 

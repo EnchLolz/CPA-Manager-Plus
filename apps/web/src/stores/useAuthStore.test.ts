@@ -117,7 +117,10 @@ describe('useAuthStore logout', () => {
       panelBase: '',
       panelHostMode: '',
     });
-    expect(apiClientSetConfig).toHaveBeenCalledWith({ apiBase: '', managementKey: '' });
+    expect(apiClientSetConfig).toHaveBeenCalledWith(
+      { apiBase: '', managementKey: '' },
+      { newSession: true }
+    );
     expect(useAuthStore.getState()).toMatchObject({
       isAuthenticated: false,
       apiBase: '',
@@ -463,10 +466,10 @@ describe('useAuthStore legacy cache session restoration', () => {
     ).resolves.toBe(false);
     expect(fetchConfigMock).toHaveBeenCalledWith(undefined, true);
     expect(usageServiceGetManagerConfigMock).not.toHaveBeenCalled();
-    expect(apiClientSetConfig).toHaveBeenLastCalledWith({
-      apiBase: 'http://legacy-cpa.test:8317',
-      managementKey: 'legacy-management-key',
-    });
+    expect(apiClientSetConfig).toHaveBeenLastCalledWith(
+      { apiBase: 'http://legacy-cpa.test:8317', managementKey: 'legacy-management-key' },
+      { newSession: true }
+    );
     expect(useAuthStore.getState()).toMatchObject({
       isAuthenticated: false,
       connectionStatus: 'error',
