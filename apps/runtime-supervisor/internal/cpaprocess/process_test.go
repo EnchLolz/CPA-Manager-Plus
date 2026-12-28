@@ -288,6 +288,9 @@ func TestStartFiltersOnlySupervisorPrivateEnvironment(t *testing.T) {
 		"CPAMP_RUNTIME_ADDR", "CPAMP_RUNTIME_GENERATION", "CPAMP_CPA_EXECUTABLE",
 		"CPAMP_CPA_ARTIFACT_MANIFEST", "CPAMP_RUNTIME_FUTURE_SECRET", "CPAMP_RUNTIME_CPA_ADDR",
 		"CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK", "MANAGEMENT_PASSWORD",
+		"CPAMP_DEPLOYMENT_SENTINEL", "CPAMP_CPA_EXECUTABLE_SUFFIX", "CPAMP_RUNTIME",
+		"CPAMP_ADMIN_KEY", "CPA_MANAGER_DATA_KEY", "CPA_MANAGEMENT_KEY",
+		"CPAMP_INGRESS_CONTROL_TOKEN", "MYSQL_DSN", "USAGE_MYSQL_DSN", "REDIS_PASSWORD",
 	}
 	for _, key := range private {
 		t.Setenv(key, "test-only-private-value")
@@ -296,7 +299,6 @@ func TestStartFiltersOnlySupervisorPrivateEnvironment(t *testing.T) {
 		"PATH", "TMP", "TEMP", "HOME", "TMPDIR", "USERPROFILE",
 		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
 		"TZ", "LANG", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "NORMAL_SENTINEL",
-		"CPAMP_DEPLOYMENT_SENTINEL", "CPAMP_CPA_EXECUTABLE_SUFFIX", "CPAMP_RUNTIME",
 	}
 	for _, key := range inherited {
 		t.Setenv(key, child.dir)
@@ -369,14 +371,15 @@ func TestChildEnvironmentFiltersSupervisorPrivateVariables(t *testing.T) {
 				"CPAMP_CPA_ARTIFACT_MANIFEST=/trusted/artifact.json",
 				"CPAMP_RUNTIME_CPA_ADDR=127.0.0.1:8317",
 				"CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK=1", "MANAGEMENT_PASSWORD=secret",
-				"cpamp_runtime_token=ordinary", "cpamp_cpa_executable=ordinary", "CPAMP_RUNTIME=ordinary",
-				"CPAMP_DEPLOYMENT_SENTINEL=ordinary", "CPAMP_CPA_EXECUTABLE_SUFFIX=ordinary",
+				"cpamp_runtime_token=ordinary", "cpamp_cpa_executable=ordinary",
+				"CPAMP_ADMIN_KEY=secret", "CPA_MANAGER_DATA_KEY=secret", "CPA_MANAGEMENT_KEY=secret",
+				"CPAMP_INGRESS_CONTROL_TOKEN=secret", "MYSQL_DSN=secret", "USAGE_MYSQL_DSN=secret",
+				"REDIS_PASSWORD=secret", "REDIS_URL=secret",
 				"NORMAL_SENTINEL=first", "CPAMP_RUNTIME_TOKEN=duplicate-secret", "NORMAL_SENTINEL=",
 				"PATH=/bin", "HOME=/home/cpa", "HTTP_PROXY=http://proxy.invalid:3128", "TEMP= /tmp/with=equals ",
 			},
 			want: []string{
-				"cpamp_runtime_token=ordinary", "cpamp_cpa_executable=ordinary", "CPAMP_RUNTIME=ordinary",
-				"CPAMP_DEPLOYMENT_SENTINEL=ordinary", "CPAMP_CPA_EXECUTABLE_SUFFIX=ordinary",
+				"cpamp_runtime_token=ordinary", "cpamp_cpa_executable=ordinary",
 				"NORMAL_SENTINEL=first", "NORMAL_SENTINEL=",
 				"PATH=/bin", "HOME=/home/cpa", "HTTP_PROXY=http://proxy.invalid:3128", "TEMP= /tmp/with=equals ",
 			},
@@ -390,13 +393,14 @@ func TestChildEnvironmentFiltersSupervisorPrivateVariables(t *testing.T) {
 				"CpAmP_RuNtImE_ToKeN=secret", "cpamp_runtime_future_secret=secret", "cpamp_cpa_executable=cpa.exe",
 				"CpAmP_RuNtImE_CpA_AdDr=127.0.0.1:8317",
 				"CpAmP_RuNtImE_CpA_LiStEn_LoOpBaCk=1", "MaNaGeMeNt_PaSsWoRd=secret",
-				"Cpamp_Deployment_Sentinel=ordinary", "Cpamp_Cpa_Executable_Suffix=ordinary", "CPAMP_RUNTIME=ordinary",
+				"cpamp_admin_key=secret", "cpa_manager_data_key=secret", "cpa_management_key=secret",
+				"cpamp_ingress_control_token=secret", "mysql_dsn=secret", "usage_db_path=secret",
+				"redis_password=secret", "redis_url=secret",
 				"Http_Proxy=http://proxy.invalid:3128", `=C:=C:\work`,
 			},
 			want: []string{
 				`Path=C:\bin`, `SystemRoot=C:\Windows`, `wInDiR=C:\Windows`, `UserProfile=C:\Users\cpa`,
 				`HomeDrive=C:`, `HomePath=\Users\cpa`, `tMp=C:\tmp`, `TeMp=C:\temp`,
-				"Cpamp_Deployment_Sentinel=ordinary", "Cpamp_Cpa_Executable_Suffix=ordinary", "CPAMP_RUNTIME=ordinary",
 				"Http_Proxy=http://proxy.invalid:3128", `=C:=C:\work`,
 			},
 		},

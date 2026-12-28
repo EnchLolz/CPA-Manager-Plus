@@ -272,25 +272,62 @@ var supervisorForwardedProxyEnvKeys = [...]string{
 
 const runtimeListenFDEnv = "CPAMP_RUNTIME_LISTEN_FD"
 
-func stripLauncherOnlyEnvVars(env map[string]string) {
+var launcherOnlyExactEnvKeys = [...]string{
+	runtimeListenFDEnv,
+	"CPAMP_TRIAL_HOLD",
+	"CPAMP_ACTIVE_SLOT",
+	"CPAMP_BASE_INSTALL_ROOT",
+	"CPAMP_BASE_VERSION",
+	"CPAMP_RUNNING_SLOT",
+	"CPAMP_STORAGE_ID",
+	"CPAMP_INGRESS_PUBLIC_URL",
+}
+
+func deleteEnvCaseInsensitive(env map[string]string, names ...string) {
 	for k := range env {
-		if strings.HasPrefix(k, "CPAMP_LAUNCHER_") || strings.HasPrefix(k, "CPAMP_BACKFILL_") || strings.EqualFold(k, runtimeListenFDEnv) {
-			delete(env, k)
+		for _, name := range names {
+			if strings.EqualFold(k, name) {
+				delete(env, k)
+				break
+			}
 		}
 	}
-	delete(env, "CPAMP_TRIAL_HOLD")
-	delete(env, "CPAMP_ACTIVE_SLOT")
-	delete(env, "CPAMP_BASE_INSTALL_ROOT")
-	delete(env, "CPAMP_BASE_VERSION")
-	delete(env, "CPAMP_RUNNING_SLOT")
-	delete(env, "CPAMP_STORAGE_ID")
-	delete(env, "CPAMP_INGRESS_PUBLIC_URL")
+}
+
+func deleteEnvPrefixesCaseInsensitive(env map[string]string, prefixes ...string) {
+	for k := range env {
+		upper := strings.ToUpper(k)
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(upper, prefix) {
+				delete(env, k)
+				break
+			}
+		}
+	}
+}
+
+func lookupEnvCaseInsensitive(env map[string]string, name string) (string, string, bool) {
+	if v, ok := env[name]; ok {
+		return name, v, true
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		if strings.EqualFold(k, name) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return "", "", false
+	}
+	sort.Strings(keys)
+	return keys[0], env[keys[0]], true
+}
+
+func stripLauncherOnlyEnvVars(env map[string]string) {
+	deleteEnvPrefixesCaseInsensitive(env, "CPAMP_LAUNCHER_", "CPAMP_BACKFILL_")
+	deleteEnvCaseInsensitive(env, launcherOnlyExactEnvKeys[:]...)
 }
 
 func stripBackfillEnvMap(env map[string]string) {
-	for k := range env {
-		if strings.HasPrefix(strings.ToUpper(k), "CPAMP_BACKFILL_") {
-			delete(env, k)
-		}
-	}
+	deleteEnvPrefixesCaseInsensitive(env, "CPAMP_BACKFILL_")
 }
