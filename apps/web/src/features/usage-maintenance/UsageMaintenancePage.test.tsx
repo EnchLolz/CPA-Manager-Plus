@@ -34,6 +34,8 @@ import { triggerHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { RouteActivityContext } from '@/router/routeActivity';
 import enLocale from '@/i18n/locales/en.json';
 import zhCNLocale from '@/i18n/locales/zh-CN.json';
+import zhTWLocale from '@/i18n/locales/zh-TW.json';
+import ruLocale from '@/i18n/locales/ru.json';
 import {
   getUsageServiceErrorCode,
   usageServiceApi,
@@ -705,6 +707,49 @@ describe('UsageMaintenancePage', () => {
     );
     expect(diagText).toContain(zhCNLocale.usage_maintenance.online_range_title);
     expect(diagText).toContain(zhCNLocale.usage_maintenance.advanced_retention_title);
+    expect(diagText).toContain(
+      'docker compose stop cpamp && docker compose run --rm --no-deps --user 10002:10002 --entrypoint /usr/local/bin/cpamp cpamp compact-usage --db-path /data/usage.sqlite && docker compose start cpamp'
+    );
+    expect(diagText).toContain(zhCNLocale.usage_maintenance.advanced_note_docker_compose);
+    expect(diagText).toContain(zhCNLocale.usage_maintenance.advanced_step_backup_desc);
+
+    await act(async () => {
+      renderer!.root
+        .findByProps({ id: 'usage-maintenance-compact-tabs-docker-run' })
+        .props.onClick();
+    });
+    const dockerRunDiagText = extractText(
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-compact-card' })
+    );
+    expect(dockerRunDiagText).toContain('CONTAINER_NAME=cpamp');
+    expect(dockerRunDiagText).toContain('DATA_MOUNT=REPLACE_WITH_DATA_VOLUME_OR_DIR');
+    expect(dockerRunDiagText).toContain('IMAGE=REPLACE_WITH_PINNED_V2_IMAGE');
+    expect(dockerRunDiagText).toContain(
+      'docker stop "$CONTAINER_NAME" && docker run --rm --user 10002:10002 --entrypoint /usr/local/bin/cpamp -v "$DATA_MOUNT:/data" "$IMAGE" compact-usage --db-path /data/usage.sqlite && docker start "$CONTAINER_NAME"'
+    );
+    expect(dockerRunDiagText).not.toContain('cpamp-data:/data');
+    expect(dockerRunDiagText).not.toContain('seakee/cpamp:latest');
+    const dockerRunCommand = extractText(
+      renderer!.root
+        .findByProps({ 'data-testid': 'usage-maintenance-compact-card' })
+        .findByType('pre')
+    );
+    expect(dockerRunCommand).not.toContain('<');
+    expect(dockerRunCommand).not.toContain('>');
+    expect(dockerRunDiagText).toContain(zhCNLocale.usage_maintenance.advanced_note_docker_run);
+    for (const locale of [enLocale, zhCNLocale, zhTWLocale, ruLocale]) {
+      expect(locale.usage_maintenance.advanced_note_docker_compose).toContain('-f');
+      expect(locale.usage_maintenance.advanced_note_docker_compose).toContain('--project-name');
+      expect(locale.usage_maintenance.advanced_note_docker_compose).toContain('--env-file');
+      expect(locale.usage_maintenance.advanced_note_docker_compose).toContain('--entrypoint');
+      expect(locale.usage_maintenance.advanced_note_docker_run).toContain('DATA_MOUNT');
+      expect(locale.usage_maintenance.advanced_note_docker_run).toContain('IMAGE');
+      expect(locale.usage_maintenance.advanced_note_docker_run).toContain('--entrypoint');
+      expect(locale.usage_maintenance.advanced_step_backup_desc).toContain('usage.sqlite.manager.lock');
+      expect(locale.usage_maintenance.advanced_step_backup_desc).toContain('/data/runtime-secret/');
+      expect(locale.usage_maintenance.advanced_step_backup_desc).toContain('/runtime');
+      expect(locale.usage_maintenance.advanced_backup_set).not.toMatch(/complete set|完整文件集合|完整檔案集合|полного набора/i);
+    }
   });
 
   it('renders >50MB reclaim banner, phase-specific resume label, and filtered pagination total', async () => {
