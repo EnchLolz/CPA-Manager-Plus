@@ -84,7 +84,9 @@ func mergeProjectedAccountWindowStats(ctx context.Context, tx *sql.Tx, windows [
 
 func mergeStoredAccountWindowStats(ctx context.Context, tx *sql.Tx, revision string, windows []AccountWindowUsageQuery, grouped usageevent.AccountWindowStatsAccumulator) error {
 	values := make([]string, 0, len(windows))
-	args := make([]any, 0, len(windows)*8+1)
+	args := make([]any, 0, len(windows)*8+3)
+	var minFullStartMS, maxFullEndMS int64
+	hasBounds := false
 	for _, window := range windows {
 		if !accountWindowCanUseDaily(window) {
 			continue
@@ -93,6 +95,17 @@ func mergeStoredAccountWindowStats(ctx context.Context, tx *sql.Tx, revision str
 		fullEndMS := floorDayMS(window.ToMS)
 		if fullStartMS >= fullEndMS {
 			continue
+		}
+		if !hasBounds {
+			minFullStartMS, maxFullEndMS = fullStartMS, fullEndMS
+			hasBounds = true
+		} else {
+			if fullStartMS < minFullStartMS {
+				minFullStartMS = fullStartMS
+			}
+			if fullEndMS > maxFullEndMS {
+				maxFullEndMS = fullEndMS
+			}
 		}
 		matchByKey := window.Lineage || normalizeWindowProvider(window.AuthProviderSnapshot) == "codex"
 		accountKey, legacyAccountKey := accountWindowKeys(window)
@@ -111,7 +124,7 @@ func mergeStoredAccountWindowStats(ctx context.Context, tx *sql.Tx, revision str
 	if len(values) == 0 {
 		return nil
 	}
-	args = append(args, revision)
+	args = append(args, revision, minFullStartMS, maxFullEndMS)
 	rows, err := tx.QueryContext(ctx, `with window_targets(
 	request_index, full_start_ms, full_end_ms, auth_file_snapshot, auth_index,
 	account_key, legacy_account_key, match_by_key
@@ -127,6 +140,7 @@ func mergeStoredAccountWindowStats(ctx context.Context, tx *sql.Tx, revision str
 		coalesce(sum(d.long_cache_creation_tokens), 0), coalesce(sum(d.total_tokens), 0), 0, max(d.last_seen_ms)
 	from window_targets w
 	join usage_monitoring_account_daily_rollups_v1 d on d.structure_revision = ?
+		and d.bucket_ms >= ? and d.bucket_ms < ?
 		and d.bucket_ms >= w.full_start_ms and d.bucket_ms < w.full_end_ms
 		and (
 			(
