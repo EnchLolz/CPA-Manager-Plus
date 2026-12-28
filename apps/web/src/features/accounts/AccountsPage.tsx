@@ -420,6 +420,7 @@ import {
   type MonitoringAnalyticsRecentFailure,
   type MonitoringAnalyticsSummary,
   type MonitoringAccountHistoryItem,
+  type MonitoringAccountHistoryResponse,
   type MonitoringAccountWindowUsageItem,
   type QuotaCooldownInfo,
   type UsageHeaderSnapshot,
@@ -1824,6 +1825,8 @@ export function AccountsPage() {
   const [detailTab, setDetailTab] = useState<AccountDetailActiveTab>(
     () => initialWorkspaceUrlState.detailTab
   );
+  const [quotaDetailSnapshotDowngradeRevision, setQuotaDetailSnapshotDowngradeRevision] =
+    useState(0);
   const [providerFilter, setProviderFilter] = useState(
     () => initialWorkspaceUrlState.providerFilter
   );
@@ -2122,6 +2125,10 @@ export function AccountsPage() {
   const accountWindowUsageReqIdRef = useRef(0);
   const accountWindowUsageAbortRef = useRef<AbortController | null>(null);
   const accountWindowUsageAutoLoadKeyRef = useRef<string | null>(null);
+  const isQuotaDetailDrawerOpenRef = useRef(false);
+  const selectedDetailRowKeyRef = useRef<string | null>(null);
+  isQuotaDetailDrawerOpenRef.current = detailTab === 'quota' && Boolean(selectedRowKey);
+  selectedDetailRowKeyRef.current = selectedRowKey;
   const listWindowUsageReqIdRef = useRef(0);
   const listWindowUsageAbortRef = useRef<AbortController | null>(null);
   const listWindowUsageAutoLoadKeyRef = useRef<string | null>(null);
@@ -2137,6 +2144,7 @@ export function AccountsPage() {
         connectionGen: number;
         startToken: number;
         signature: string;
+        includePreviousPeriodEvidence: boolean;
         batchAbortController: AbortController;
         batchEntries: Array<{ waiters: Set<symbol> }>;
         waiters: Set<symbol>;
@@ -2159,6 +2167,7 @@ export function AccountsPage() {
       }
     >
   >(new Map());
+  const quotaSnapshotLastWrittenSigRef = useRef<Map<string, string>>(new Map());
   const quotaRefreshBatchRef = useRef<{
     connectionFingerprint: string;
     generation: number;
@@ -2880,6 +2889,7 @@ export function AccountsPage() {
     });
     quotaSnapshotInFlightRef.current.clear();
     lastCommittedQuotaSnapshotRef.current.clear();
+    quotaSnapshotLastWrittenSigRef.current.clear();
     accountActionCandidatesRef.current = [];
     accountWindowUsageAutoLoadKeyRef.current = null;
     listWindowUsageAutoLoadKeyRef.current = null;
@@ -2942,6 +2952,7 @@ export function AccountsPage() {
         entry.batchAbortController.abort();
       });
       quotaSnapshotInFlightRef.current.clear();
+      quotaSnapshotLastWrittenSigRef.current.clear();
     },
     []
   );
@@ -7296,11 +7307,14 @@ export function AccountsPage() {
     async (
       rows: AccountRow[],
       controller: AbortController,
-      isCurrentRequest: () => boolean
+      isCurrentRequest: () => boolean,
+      options: { includePreviousPeriodEvidence?: boolean; allowUpgrade?: boolean } = {}
     ): Promise<{
       windowsByRowKey: Map<string, AccountQuotaSnapshotWindow[]>;
       degradedRowKeys: Set<string>;
     } | null> => {
+      const includePreviousPeriodEvidence = options.includePreviousPeriodEvidence !== false;
+      const allowUpgrade = options.allowUpgrade !== false;
       const MAX_WRITE_ENTRIES = 400;
       const MAX_WRITE_MUTATIONS = 400;
       const MAX_QUERY_ACCOUNTS = 200;
@@ -7390,6 +7404,7 @@ export function AccountsPage() {
         connectionGen: number;
         startToken: number;
         signature: string;
+        includePreviousPeriodEvidence: boolean;
         batchAbortController: AbortController;
         batchEntries: Array<{ waiters: Set<symbol> }>;
         waiters: Set<symbol>;
@@ -7405,10 +7420,16 @@ export function AccountsPage() {
       const batchAbortController = new AbortController();
       const batchEntries: Array<{ waiters: Set<symbol> }> = [];
 
+      const rowWriteSigByKey = new Map<string, string>();
       for (const row of uniqueRows) {
         const rowKey = row.selectionKey;
+        const writeEntries = rowWriteEntriesByKey.get(rowKey) ?? [];
+        const writeSig = writeEntries.length > 0 ? JSON.stringify(writeEntries) : '';
+        if (writeSig) {
+          rowWriteSigByKey.set(rowKey, writeSig);
+        }
         const signature = JSON.stringify({
-          writeEntries: rowWriteEntriesByKey.get(rowKey) ?? [],
+          writeEntries,
           queryAccount: queryAccountByRowKey.get(rowKey) ?? null,
         });
         const existing = quotaSnapshotInFlightRef.current.get(rowKey);
@@ -7432,6 +7453,7 @@ export function AccountsPage() {
           connectionGen,
           startToken,
           signature,
+          includePreviousPeriodEvidence,
           batchAbortController,
           batchEntries,
           waiters: new Set([waiterToken]),
@@ -7467,14 +7489,25 @@ export function AccountsPage() {
         void (async () => {
           const batchSignal = batchAbortController.signal;
           const isBatchActive = () => isBatchConnectionCurrent() && !batchSignal.aborted;
-          const batchWriteEntries = newRows.flatMap(
-            (row) => rowWriteEntriesByKey.get(row.selectionKey) ?? []
-          );
+          const rowsNeedingWrite = newRows.filter((row) => {
+            const writeSig = rowWriteSigByKey.get(row.selectionKey);
+            if (!writeSig) return false;
+            return quotaSnapshotLastWrittenSigRef.current.get(row.selectionKey) !== writeSig;
+          });
+          const expectedWriteEntriesByRowKey = new Map<string, number>();
+          const succeededWriteEntriesByRowKey = new Map<string, number>();
+          const rowHasWriteWindows = new Set<string>();
+          newRows.forEach((row) => {
+            const entries = rowWriteEntriesByKey.get(row.selectionKey) ?? [];
+            if (entries.some((entry) => entry.windows.length > 0)) {
+              rowHasWriteWindows.add(row.selectionKey);
+            }
+          });
           const failedWriteRowKeys = new Set<string>();
           const outcomes = new Map<string, Exclude<RowOutcome, null>>();
 
           try {
-            if (batchWriteEntries.length > 0) {
+            if (rowsNeedingWrite.length > 0) {
               let batch: AccountQuotaSnapshotWriteEntry[] = [];
               let batchMutations = 0;
               const flushWriteBatch = async () => {
@@ -7489,6 +7522,14 @@ export function AccountsPage() {
                     currentBatch,
                     batchSignal
                   );
+                  if (!isBatchActive()) return;
+                  currentBatch.forEach((entry) => {
+                    if (!entry.row_key) return;
+                    succeededWriteEntriesByRowKey.set(
+                      entry.row_key,
+                      (succeededWriteEntriesByRowKey.get(entry.row_key) ?? 0) + 1
+                    );
+                  });
                 } catch {
                   if (!isBatchActive()) return;
                   currentBatch.forEach((entry) => {
@@ -7500,24 +7541,55 @@ export function AccountsPage() {
                   // block reading previously persisted lifecycle evidence.
                 }
               };
-              for (const entry of batchWriteEntries) {
-                const entryMutations = Math.max(
-                  1,
-                  entry.windows.length + (entry.removed_windows?.length ?? 0)
+              for (const row of rowsNeedingWrite) {
+                const rowEntries = rowWriteEntriesByKey.get(row.selectionKey) ?? [];
+                if (rowEntries.length === 0) continue;
+                expectedWriteEntriesByRowKey.set(row.selectionKey, rowEntries.length);
+                const rowMutations = rowEntries.reduce(
+                  (sum, entry) =>
+                    sum + Math.max(1, entry.windows.length + (entry.removed_windows?.length ?? 0)),
+                  0
                 );
                 if (
                   batch.length > 0 &&
-                  (batch.length >= MAX_WRITE_ENTRIES ||
-                    batchMutations + entryMutations > MAX_WRITE_MUTATIONS)
+                  rowEntries.length <= MAX_WRITE_ENTRIES &&
+                  rowMutations <= MAX_WRITE_MUTATIONS &&
+                  (batch.length + rowEntries.length > MAX_WRITE_ENTRIES ||
+                    batchMutations + rowMutations > MAX_WRITE_MUTATIONS)
                 ) {
                   await flushWriteBatch();
                   if (!isBatchActive()) return;
                 }
-                batch.push(entry);
-                batchMutations += entryMutations;
+                for (const entry of rowEntries) {
+                  const entryMutations = Math.max(
+                    1,
+                    entry.windows.length + (entry.removed_windows?.length ?? 0)
+                  );
+                  if (
+                    batch.length > 0 &&
+                    (batch.length >= MAX_WRITE_ENTRIES ||
+                      batchMutations + entryMutations > MAX_WRITE_MUTATIONS)
+                  ) {
+                    await flushWriteBatch();
+                    if (!isBatchActive()) return;
+                  }
+                  batch.push(entry);
+                  batchMutations += entryMutations;
+                }
               }
               await flushWriteBatch();
               if (!isBatchActive()) return;
+              rowsNeedingWrite.forEach((row) => {
+                const rowKey = row.selectionKey;
+                const writeSig = rowWriteSigByKey.get(rowKey);
+                const expected = expectedWriteEntriesByRowKey.get(rowKey) ?? 0;
+                const succeeded = succeededWriteEntriesByRowKey.get(rowKey) ?? 0;
+                if (writeSig && expected > 0 && succeeded === expected && !failedWriteRowKeys.has(rowKey)) {
+                  quotaSnapshotLastWrittenSigRef.current.set(rowKey, writeSig);
+                } else {
+                  quotaSnapshotLastWrittenSigRef.current.delete(rowKey);
+                }
+              });
             }
 
             const batchQueryAccounts = newRows
@@ -7528,11 +7600,14 @@ export function AccountsPage() {
             for (let offset = 0; offset < batchQueryAccounts.length; offset += MAX_QUERY_ACCOUNTS) {
               const batch = batchQueryAccounts.slice(offset, offset + MAX_QUERY_ACCOUNTS);
               try {
+                const queryOptions = includePreviousPeriodEvidence
+                  ? { includeInactive: true }
+                  : { includeInactive: true, includePreviousPeriodEvidence: false };
                 const snapshotResponse = await accountQuotaSnapshotApi.query(
                   featureAvailability.managerServiceBase,
                   managementKey,
                   batch,
-                  { includeInactive: true },
+                  queryOptions,
                   batchSignal
                 );
                 if (!isBatchActive()) return;
@@ -7541,12 +7616,18 @@ export function AccountsPage() {
                     (candidate) => candidate.row_key === account.row_key
                   );
                   if (item) {
+                    if (item.windows.length === 0 && rowHasWriteWindows.has(account.row_key)) {
+                      quotaSnapshotLastWrittenSigRef.current.delete(account.row_key);
+                    }
                     outcomes.set(account.row_key, {
                       windows: item.windows,
                       hasItem: true,
                       degraded: failedWriteRowKeys.has(account.row_key),
                     });
                   } else {
+                    if (rowHasWriteWindows.has(account.row_key)) {
+                      quotaSnapshotLastWrittenSigRef.current.delete(account.row_key);
+                    }
                     // Missing row item preserves any cached evidence while
                     // preventing unverified extrapolation from reopening.
                     outcomes.set(account.row_key, {
@@ -7584,6 +7665,7 @@ export function AccountsPage() {
             const degradedDelta = new Map<string, boolean>();
             const resolvedOutcomes = new Map<string, RowOutcome>();
 
+            let downgradedSelectedDetailRow = false;
             newRowEntries.forEach(({ entry }, rowKey) => {
               const outcome = outcomes.get(rowKey);
               if (!outcome) {
@@ -7602,8 +7684,15 @@ export function AccountsPage() {
                   hasWindows,
                   degraded: outcome.degraded,
                 });
-                if (outcome.hasItem && outcome.windows) {
-                  windowsToCommit.set(rowKey, outcome.windows);
+                if (outcome.hasItem && resolvedWindows) {
+                  windowsToCommit.set(rowKey, resolvedWindows);
+                  if (
+                    !includePreviousPeriodEvidence &&
+                    rowKey === selectedDetailRowKeyRef.current
+                  ) {
+                    accountWindowUsageAutoLoadKeyRef.current = null;
+                    downgradedSelectedDetailRow = true;
+                  }
                 }
                 degradedDelta.set(rowKey, outcome.degraded);
                 resolvedOutcomes.set(rowKey, {
@@ -7638,6 +7727,9 @@ export function AccountsPage() {
                 });
                 return changed ? next : current;
               });
+            }
+            if (downgradedSelectedDetailRow) {
+              setQuotaDetailSnapshotDowngradeRevision((rev) => rev + 1);
             }
             if (degradedDelta.size > 0) {
               setQuotaSnapshotDegradedRowKeys((current) => {
@@ -7692,6 +7784,35 @@ export function AccountsPage() {
             degradedRowKeys.add(rowKey);
           }
         });
+        if (includePreviousPeriodEvidence && allowUpgrade) {
+          const rowsNeedingPreviousPeriod = uniqueRows.filter((row) =>
+            joinedEntries.some(
+              ({ rowKey, entry }) =>
+                rowKey === row.selectionKey && !entry.includePreviousPeriodEvidence
+            )
+          );
+          if (rowsNeedingPreviousPeriod.length > 0) {
+            const upgraded = await synchronizeAccountQuotaSnapshots(
+              rowsNeedingPreviousPeriod,
+              controller,
+              isCurrentRequest,
+              { includePreviousPeriodEvidence: true, allowUpgrade: false }
+            );
+            if (!upgraded || !isCurrentRequest() || !isBatchConnectionCurrent()) {
+              return null;
+            }
+            upgraded.windowsByRowKey.forEach((windows, rowKey) => {
+              windowsByRowKey.set(rowKey, windows);
+            });
+            rowsNeedingPreviousPeriod.forEach((row) => {
+              if (upgraded.degradedRowKeys.has(row.selectionKey)) {
+                degradedRowKeys.add(row.selectionKey);
+              } else {
+                degradedRowKeys.delete(row.selectionKey);
+              }
+            });
+          }
+        }
         return { windowsByRowKey, degradedRowKeys };
       } finally {
         controller.signal.removeEventListener('abort', releaseWaiter);
@@ -7974,8 +8095,83 @@ export function AccountsPage() {
         ? captureSwrWriteToken(capturedSwrScopeKey, capturedSwrQueryKey)
         : undefined;
       try {
-        const batches = buildAccountHistoryTargetBatches(entries);
-        const batchResults = await mapWithConcurrency(
+        const batches = (() => {
+          const visibleRowKeys = currentPageRowKeySetRef.current;
+          if (mergeResult || visibleRowKeys.size === 0 || entries.length <= 1) {
+            return buildAccountHistoryTargetBatches(entries);
+          }
+          const visibleEntries: AccountHistoryTargetEntry[] = [];
+          const backgroundEntries: AccountHistoryTargetEntry[] = [];
+          entries.forEach((entry) => {
+            if (visibleRowKeys.has(entry.rowKey)) {
+              visibleEntries.push(entry);
+            } else {
+              backgroundEntries.push(entry);
+            }
+          });
+          if (visibleEntries.length === 0 || backgroundEntries.length === 0) {
+            return buildAccountHistoryTargetBatches(entries);
+          }
+          return buildAccountHistoryTargetBatches([...visibleEntries, ...backgroundEntries]);
+        })();
+        const commitBatchOutcome = (
+          batch: AccountHistoryTargetEntry[],
+          response: MonitoringAccountHistoryResponse | null,
+          error: string
+        ) => {
+          if (controller.signal.aborted) return;
+          const batchHistory = response
+            ? buildAccountHistoryByRowKey(batch, response.items, response.generated_at_ms)
+            : null;
+          const currentHistory = accountHistoryByRowKeyRef.current;
+          const nextHistory = new Map(currentHistory);
+          let historyChanged = false;
+          batch.forEach((entry) => {
+            const requestVersion = requestVersions.get(entry.rowKey);
+            if (accountHistoryRequestVersionsRef.current.get(entry.rowKey) !== requestVersion) {
+              return;
+            }
+            if (!batchHistory) {
+              outcomes.set(entry.rowKey, { status: 'error', error });
+              return;
+            }
+            outcomes.set(entry.rowKey, { status: 'success' });
+            const nextItem = batchHistory.get(entry.rowKey);
+            if (nextItem) {
+              nextHistory.set(entry.rowKey, {
+                item: nextItem,
+                identitySignature: accountHistoryIdentityByRowKey.get(entry.rowKey) ?? '',
+              });
+              historyChanged = true;
+            } else if (nextHistory.delete(entry.rowKey)) {
+              historyChanged = true;
+            }
+          });
+          if (historyChanged) {
+            accountHistoryByRowKeyRef.current = nextHistory;
+            setAccountHistoryByRowKey(nextHistory);
+          }
+          setAccountHistoryErrorsByRowKey((current) => {
+            let changed = false;
+            const next = new Map(current);
+            batch.forEach((entry) => {
+              const requestVersion = requestVersions.get(entry.rowKey);
+              if (accountHistoryRequestVersionsRef.current.get(entry.rowKey) !== requestVersion) {
+                return;
+              }
+              if (!batchHistory) {
+                if (next.get(entry.rowKey) !== error) {
+                  next.set(entry.rowKey, error);
+                  changed = true;
+                }
+              } else if (next.delete(entry.rowKey)) {
+                changed = true;
+              }
+            });
+            return changed ? next : current;
+          });
+        };
+        await mapWithConcurrency(
           batches,
           MAX_CONCURRENT_ACCOUNT_HISTORY_REQUESTS,
           async (batch) => {
@@ -7988,61 +8184,17 @@ export function AccountsPage() {
                 },
                 controller.signal
               );
-              return { batch, response, error: '' };
+              commitBatchOutcome(batch, response, '');
             } catch (err: unknown) {
               if (controller.signal.aborted) throw err;
-              return {
-                batch,
-                response: null,
-                error:
-                  err instanceof Error && err.message ? err.message : t('notification.load_failed'),
-              };
+              const error =
+                err instanceof Error && err.message ? err.message : t('notification.load_failed');
+              commitBatchOutcome(batch, null, error);
             }
           }
         );
         if (controller.signal.aborted) return outcomes;
-        const nextHistory = new Map<string, MonitoringAccountHistoryItem>();
-        const failedRows = new Map<string, string>();
-        batchResults.forEach(({ batch, response, error }) => {
-          if (!response) {
-            batch.forEach((entry) => failedRows.set(entry.rowKey, error));
-            return;
-          }
-          buildAccountHistoryByRowKey(batch, response.items, response.generated_at_ms).forEach(
-            (item, rowKey) => nextHistory.set(rowKey, item)
-          );
-        });
-        const currentHistory = accountHistoryByRowKeyRef.current;
-        const merged = mergeResult
-          ? new Map(currentHistory)
-          : new Map<string, ScopedAccountHistory>();
-        entries.forEach((entry) => {
-          const requestVersion = requestVersions.get(entry.rowKey);
-          if (accountHistoryRequestVersionsRef.current.get(entry.rowKey) !== requestVersion) {
-            if (!mergeResult) {
-              const currentItem = currentHistory.get(entry.rowKey);
-              if (currentItem) merged.set(entry.rowKey, currentItem);
-            }
-            return;
-          }
-          if (failedRows.has(entry.rowKey)) {
-            if (!mergeResult) {
-              const currentItem = currentHistory.get(entry.rowKey);
-              if (currentItem) merged.set(entry.rowKey, currentItem);
-            }
-            return;
-          }
-          merged.delete(entry.rowKey);
-          const nextItem = nextHistory.get(entry.rowKey);
-          if (nextItem) {
-            merged.set(entry.rowKey, {
-              item: nextItem,
-              identitySignature: accountHistoryIdentityByRowKey.get(entry.rowKey) ?? '',
-            });
-          }
-        });
-        accountHistoryByRowKeyRef.current = merged;
-        setAccountHistoryByRowKey(merged);
+        const merged = accountHistoryByRowKeyRef.current;
         if (
           capturedCanUseSwrCache &&
           merged.size > 0 &&
@@ -8056,30 +8208,6 @@ export function AccountsPage() {
             swrWriteToken
           );
         }
-        setAccountHistoryErrorsByRowKey((current) => {
-          const next = new Map(current);
-          entries.forEach((entry) => {
-            const requestVersion = requestVersions.get(entry.rowKey);
-            if (accountHistoryRequestVersionsRef.current.get(entry.rowKey) !== requestVersion) {
-              return;
-            }
-            const error = failedRows.get(entry.rowKey);
-            if (error) {
-              next.set(entry.rowKey, error);
-            } else {
-              next.delete(entry.rowKey);
-            }
-          });
-          return next;
-        });
-        entries.forEach((entry) => {
-          const requestVersion = requestVersions.get(entry.rowKey);
-          if (accountHistoryRequestVersionsRef.current.get(entry.rowKey) !== requestVersion) {
-            return;
-          }
-          const error = failedRows.get(entry.rowKey);
-          outcomes.set(entry.rowKey, error ? { status: 'error', error } : { status: 'success' });
-        });
         return outcomes;
       } catch (err: unknown) {
         const requestWasAborted = controller.signal.aborted;
@@ -10322,6 +10450,7 @@ export function AccountsPage() {
     headerSnapshotLoadKey,
     headerSnapshotLoadedKey,
     loadAccountWindowUsage,
+    quotaDetailSnapshotDowngradeRevision,
     selectedRow,
     selectedRowKey,
   ]);
@@ -10413,11 +10542,46 @@ export function AccountsPage() {
         const listSnapshotSyncRows = scopeRows.filter((row) => shouldSyncListQuotaSnapshots(row));
         const effectiveListDefinitionsByRowKey = new Map(listQuotaWindowsByRowKey);
         if (listSnapshotSyncRows.length > 0) {
-          const snapshotSync = await synchronizeAccountQuotaSnapshots(
-            listSnapshotSyncRows,
-            controller,
-            isCurrentRequest
-          );
+          const activeQuotaDetailRowKey = isQuotaDetailDrawerOpenRef.current
+            ? selectedDetailRowKeyRef.current
+            : null;
+          const detailListRows = activeQuotaDetailRowKey
+            ? listSnapshotSyncRows.filter((row) => row.selectionKey === activeQuotaDetailRowKey)
+            : [];
+          const lightListRows = activeQuotaDetailRowKey
+            ? listSnapshotSyncRows.filter((row) => row.selectionKey !== activeQuotaDetailRowKey)
+            : listSnapshotSyncRows;
+          let snapshotSync: {
+            windowsByRowKey: Map<string, AccountQuotaSnapshotWindow[]>;
+            degradedRowKeys: Set<string>;
+          } | null = null;
+          if (detailListRows.length > 0 && lightListRows.length > 0) {
+            const [lightSync, detailSync] = await Promise.all([
+              synchronizeAccountQuotaSnapshots(lightListRows, controller, isCurrentRequest, {
+                includePreviousPeriodEvidence: false,
+              }),
+              synchronizeAccountQuotaSnapshots(detailListRows, controller, isCurrentRequest, {
+                includePreviousPeriodEvidence: true,
+              }),
+            ]);
+            if (!isCurrentRequest()) return;
+            if (lightSync || detailSync) {
+              const windowsByRowKey = new Map<string, AccountQuotaSnapshotWindow[]>();
+              const degradedRowKeys = new Set<string>();
+              lightSync?.windowsByRowKey.forEach((windows, key) => windowsByRowKey.set(key, windows));
+              detailSync?.windowsByRowKey.forEach((windows, key) => windowsByRowKey.set(key, windows));
+              lightSync?.degradedRowKeys.forEach((key) => degradedRowKeys.add(key));
+              detailSync?.degradedRowKeys.forEach((key) => degradedRowKeys.add(key));
+              snapshotSync = { windowsByRowKey, degradedRowKeys };
+            }
+          } else {
+            snapshotSync = await synchronizeAccountQuotaSnapshots(
+              listSnapshotSyncRows,
+              controller,
+              isCurrentRequest,
+              { includePreviousPeriodEvidence: detailListRows.length > 0 }
+            );
+          }
           if (!isCurrentRequest()) return;
           if (snapshotSync) {
             for (const row of listSnapshotSyncRows) {
