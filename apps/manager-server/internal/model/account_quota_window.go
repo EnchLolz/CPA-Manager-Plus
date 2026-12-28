@@ -2,6 +2,7 @@ package model
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -147,6 +148,22 @@ func RecoverCanonicalizedQuotaSnapshotBoundary(
 	maxShiftMS int64,
 	allowSubsecond bool,
 ) (int64, int64, string, bool) {
+	return RecoverCanonicalizedQuotaSnapshotBoundaryContext(context.Background(), snapshot, maxShiftMS, allowSubsecond)
+}
+
+func RecoverCanonicalizedQuotaSnapshotBoundaryContext(
+	ctx context.Context,
+	snapshot AccountQuotaSnapshot,
+	maxShiftMS int64,
+	allowSubsecond bool,
+	hintDeltas ...int64,
+) (int64, int64, string, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return 0, 0, "", false
+	}
 	if snapshot.ContentHash == "" || snapshot.CycleStartMS == nil || snapshot.CycleEndMS == nil ||
 		snapshot.DurationSeconds == nil || maxShiftMS <= 0 {
 		return 0, 0, "", false
@@ -185,7 +202,15 @@ func RecoverCanonicalizedQuotaSnapshotBoundary(
 
 	baseStart, baseEnd := *snapshot.CycleStartMS, *snapshot.CycleEndMS
 	marker := []byte(`,"CycleStartMS":0,"CycleEndMS":0,"DurationSeconds":`)
+	type accMatcher struct {
+		acc      string
+		tryDelta func(delta int64) (int64, int64, bool)
+	}
+	matchers := make([]accMatcher, 0, len(accuracies))
 	for _, acc := range accuracies {
+		if ctx.Err() != nil {
+			return 0, 0, "", false
+		}
 		templateSnap := snapshot
 		templateSnap.BoundaryAccuracy = acc
 		zero := int64(0)
@@ -227,13 +252,30 @@ func RecoverCanonicalizedQuotaSnapshotBoundary(
 			}
 			return 0, 0, false
 		}
-
 		if acc != snapshot.BoundaryAccuracy {
 			if s, e, ok := tryDelta(0); ok {
 				return s, e, acc, true
 			}
 		}
-		for sec := int64(1000); sec <= maxShiftMS; sec += 1000 {
+		for _, hint := range hintDeltas {
+			if hint == 0 || hint < -maxShiftMS || hint > maxShiftMS || (!allowSubsecond && hint%1000 != 0) {
+				continue
+			}
+			if s, e, ok := tryDelta(hint); ok {
+				return s, e, acc, true
+			}
+		}
+		matchers = append(matchers, accMatcher{acc: acc, tryDelta: tryDelta})
+	}
+	for _, m := range matchers {
+		acc, tryDelta := m.acc, m.tryDelta
+		if ctx.Err() != nil {
+			return 0, 0, "", false
+		}
+		for step, sec := 0, int64(1000); sec <= maxShiftMS; step, sec = step+1, sec+1000 {
+			if step&63 == 0 && ctx.Err() != nil {
+				return 0, 0, "", false
+			}
 			if s, e, ok := tryDelta(sec); ok {
 				return s, e, acc, true
 			}
@@ -242,7 +284,22 @@ func RecoverCanonicalizedQuotaSnapshotBoundary(
 			}
 		}
 		if allowSubsecond {
+			if rem := baseStart % 1000; rem != 0 {
+				if rem <= maxShiftMS {
+					if s, e, ok := tryDelta(-rem); ok {
+						return s, e, acc, true
+					}
+				}
+				if comp := 1000 - rem; comp <= maxShiftMS {
+					if s, e, ok := tryDelta(comp); ok {
+						return s, e, acc, true
+					}
+				}
+			}
 			for d := int64(1); d <= maxShiftMS; d++ {
+				if d&63 == 0 && ctx.Err() != nil {
+					return 0, 0, "", false
+				}
 				if d%1000 == 0 {
 					continue
 				}

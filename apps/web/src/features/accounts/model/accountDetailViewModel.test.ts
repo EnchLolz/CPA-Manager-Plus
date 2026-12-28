@@ -3440,10 +3440,10 @@ describe('pending_absent folding and generalized multi-group overview capacity',
           window_key: 'seven-day',
           from_ms: startMs,
           to_ms: nowMs,
-          total_requests: 130,
-          total_tokens: 1_300_000,
-          total_cost: 13,
-          last_seen_ms: nowMs - 1_000,
+          total_requests: 100,
+          total_tokens: 1_000_000,
+          total_cost: 10,
+          last_seen_ms: obsMs,
         }),
       ],
       [
@@ -3519,9 +3519,9 @@ describe('pending_absent folding and generalized multi-group overview capacity',
       basis: 'segment_delta',
     });
     expect(detailWindow.forecastRemaining).toEqual({
-      requests: 45,
-      tokens: 450_000,
-      cost: 4.5,
+      requests: 75,
+      tokens: 750_000,
+      cost: 7.5,
     });
 
     // coverage_incomplete propagates to currentUsage and suppresses forecast.

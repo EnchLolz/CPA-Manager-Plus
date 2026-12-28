@@ -15,6 +15,7 @@ import (
 const (
 	latestRequestAuthFileIndex   = "idx_usage_events_latest_request_auth_file"
 	latestRequestSourceIndex     = "idx_usage_events_latest_request_source"
+	latestRequestTimestampIndex  = "idx_usage_events_timestamp"
 	latestRequestTargetBatchSize = 100
 )
 
@@ -199,13 +200,20 @@ func (r *repository) recentAccountRequestsIndexed(
 		if err != nil {
 			return nil, err
 		}
+		legacyTarget := target
+		if len(snapshot) >= limit {
+			floorMS := snapshot[limit-1].TimestampMS
+			if legacyTarget.MinTimestampMS == nil || floorMS > *legacyTarget.MinTimestampMS {
+				legacyTarget.MinTimestampMS = &floorMS
+			}
+		}
 		legacy, err := r.recentAccountRequestsByPredicates(
 			ctx,
 			target.RequestIndex,
 			limit,
 			withLatestRequestIdentity(
 				legacyLatestRequestPredicates(authFileSnapshot, authIndex),
-				target,
+				legacyTarget,
 			),
 		)
 		if err != nil {
@@ -612,13 +620,40 @@ func hasLatestRequestHistory(targets []LatestAccountRequestQuery) bool {
 	return slices.ContainsFunc(targets, func(t LatestAccountRequestQuery) bool { return t.HistoryKey != "" })
 }
 
+func (r *repository) timestampIndexReady(ctx context.Context) (bool, error) {
+	var count int
+	err := r.db.QueryRowContext(ctx, `select count(*) from sqlite_master
+		where type = 'index'
+			and tbl_name = 'usage_events'
+			and name = ?`,
+		latestRequestTimestampIndex,
+	).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count == 1, nil
+}
+
 func (r *repository) recentAccountRequestsBatched(
 	ctx context.Context,
 	targets []LatestAccountRequestQuery,
 	limit int,
 ) ([]LatestAccountRequest, error) {
 	requests := newLatestRequestGroups()
-	for batch := range slices.Chunk(targets, latestRequestTargetBatchSize) {
+	var ordinary, history []LatestAccountRequestQuery
+	for _, target := range targets {
+		if target.HistoryKey != "" {
+			history = append(history, target)
+		} else {
+			ordinary = append(ordinary, target)
+		}
+	}
+	if len(ordinary) > 0 {
+		if err := r.recentAccountRequestsScan(ctx, ordinary, limit, requests); err != nil {
+			return nil, err
+		}
+	}
+	for batch := range slices.Chunk(history, latestRequestTargetBatchSize) {
 		rows, err := r.recentAccountRequestsBatch(ctx, batch, limit)
 		if err != nil {
 			return nil, err
@@ -634,6 +669,374 @@ func (r *repository) recentAccountRequestsBatched(
 		}
 	}
 	return requests.results(), nil
+}
+
+type latestScanTarget struct {
+	requestIndex     int
+	authFileLower    string
+	authIndexLower   string
+	provider         string
+	workspaceID      string
+	workspaceMarker  string
+	member           string
+	identityMode     int
+	minTimestampMS   *int64
+	maxTimestampMS   *int64
+	matchProvider    bool
+	isAuthIndexOnly  bool
+}
+
+func asciiLower(s string) string {
+	for i := range len(s) {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if b[j] >= 'A' && b[j] <= 'Z' {
+					b[j] += 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+func sqliteTrim(s string) string {
+	return strings.Trim(s, " ")
+}
+
+func normalizeLatestRequestProviderSQL(value string) string {
+	value = asciiLower(strings.ReplaceAll(sqliteTrim(value), "_", "-"))
+	switch value {
+	case "grok", "x-ai":
+		return "xai"
+	case "gemini-interactions", "interactions":
+		return "interactions"
+	case "vertex-compat", "vertex":
+		return "vertex"
+	case "openai", "openai-compatibility":
+		return "openai-compatibility"
+	default:
+		if strings.HasPrefix(value, "openai-compatible-") {
+			return "openai-compatibility"
+		}
+		return value
+	}
+}
+
+func normalizedEventProviderValue(authProviderSnapshot, provider string) string {
+	chosen := sqliteTrim(authProviderSnapshot)
+	if chosen == "" {
+		chosen = provider
+	}
+	return normalizeLatestRequestProviderSQL(chosen)
+}
+
+func matchesCodexScanIdentity(
+	target latestScanTarget,
+	provider, authProviderSnapshot, accountSnapshot, authAccountIDSnapshot, authProjectIDSnapshot string,
+) bool {
+	if target.provider != "codex" || target.identityMode == 0 {
+		return true
+	}
+	if target.identityMode != 1 {
+		return false
+	}
+	effProvider := sqliteTrim(authProviderSnapshot)
+	if effProvider == "" {
+		effProvider = provider
+	}
+	if asciiLower(strings.ReplaceAll(sqliteTrim(effProvider), "_", "-")) != "codex" {
+		return false
+	}
+	trimmedProvider := sqliteTrim(provider)
+	if trimmedProvider != "" && asciiLower(strings.ReplaceAll(trimmedProvider, "_", "-")) != "codex" {
+		return false
+	}
+	trimmedAuthProvider := sqliteTrim(authProviderSnapshot)
+	if trimmedAuthProvider != "" && asciiLower(strings.ReplaceAll(trimmedAuthProvider, "_", "-")) != "codex" {
+		return false
+	}
+	if asciiLower(sqliteTrim(accountSnapshot)) != target.member {
+		return false
+	}
+	trimmedAcctID := sqliteTrim(authAccountIDSnapshot)
+	trimmedProjID := sqliteTrim(authProjectIDSnapshot)
+	if trimmedAcctID == target.workspaceID {
+		return trimmedProjID == "" ||
+			!strings.HasPrefix(trimmedProjID, "codex-account-id:v1:") ||
+			trimmedProjID == target.workspaceMarker
+	}
+	return trimmedAcctID == "" && trimmedProjID == target.workspaceMarker
+}
+
+// recentAccountRequestsScan executes a single descending pass over usage_events
+// when the per-credential latest-request indexes are not yet created, matching
+// targets via O(1) lookup maps and stopping early once every group reaches limit.
+func (r *repository) recentAccountRequestsScan(
+	ctx context.Context,
+	targets []LatestAccountRequestQuery,
+	limit int,
+	requests *latestRequestGroups,
+) error {
+	compiled := make([]latestScanTarget, 0, len(targets))
+	byAuthFile := make(map[string][]int)
+	byAuthIndex := make(map[string][]int)
+	pendingGroups := make(map[int]struct{})
+
+	allHaveMin, allHaveMax := true, true
+	var globalMinTS, globalMaxTS int64
+	hasGlobalMin, hasGlobalMax := false, false
+
+	for _, target := range targets {
+		authFile := strings.TrimSpace(target.AuthFileSnapshot)
+		authIndex := strings.TrimSpace(target.AuthIndex)
+		provider := normalizeLatestRequestProvider(target.Provider)
+		if authFile == "" && (authIndex == "" || provider == "") {
+			continue
+		}
+		item := latestScanTarget{
+			requestIndex:   target.RequestIndex,
+			authFileLower:  asciiLower(authFile),
+			authIndexLower: asciiLower(authIndex),
+			provider:       provider,
+			minTimestampMS: target.MinTimestampMS,
+			maxTimestampMS: target.MaxTimestampMS,
+			matchProvider:  target.MatchProvider,
+			isAuthIndexOnly: authFile == "",
+		}
+		if provider == "codex" && authFile != "" {
+			workspaceID, member, identityOK, identityConflict := resolveLatestRequestCodexIdentity(target)
+			if identityConflict {
+				item.identityMode = 2
+			} else if identityOK {
+				item.identityMode = 1
+				item.workspaceID = workspaceID
+				item.workspaceMarker = usageidentity.CodexAccountIDSnapshot(workspaceID)
+				item.member = member
+				trimmedTargetProj := strings.TrimSpace(target.AuthProjectIDSnapshot)
+				if strings.HasPrefix(trimmedTargetProj, "codex-account-id:v1:") && trimmedTargetProj != item.workspaceMarker {
+					item.identityMode = 2
+				}
+			}
+		}
+		if item.identityMode == 2 {
+			continue
+		}
+		idx := len(compiled)
+		compiled = append(compiled, item)
+		pendingGroups[item.requestIndex] = struct{}{}
+		if item.isAuthIndexOnly {
+			byAuthIndex[item.authIndexLower] = append(byAuthIndex[item.authIndexLower], idx)
+		} else {
+			byAuthFile[item.authFileLower] = append(byAuthFile[item.authFileLower], idx)
+		}
+		if item.minTimestampMS == nil {
+			allHaveMin = false
+		} else if !hasGlobalMin || *item.minTimestampMS < globalMinTS {
+			globalMinTS = *item.minTimestampMS
+			hasGlobalMin = true
+		}
+		if item.maxTimestampMS == nil {
+			allHaveMax = false
+		} else if !hasGlobalMax || *item.maxTimestampMS > globalMaxTS {
+			globalMaxTS = *item.maxTimestampMS
+			hasGlobalMax = true
+		}
+	}
+	if len(compiled) == 0 {
+		return nil
+	}
+
+	useTimestampOrder, err := r.timestampIndexReady(ctx)
+	if err != nil {
+		return err
+	}
+
+	var where []string
+	var args []any
+	if allHaveMin && hasGlobalMin {
+		where = append(where, "timestamp_ms >= ?")
+		args = append(args, globalMinTS)
+	}
+	if allHaveMax && hasGlobalMax {
+		where = append(where, "timestamp_ms <= ?")
+		args = append(args, globalMaxTS)
+	}
+	query := `select
+		id,
+		timestamp_ms,
+		failed,
+		fail_status_code,
+		coalesce(fail_summary, ''),
+		coalesce(header_error_kind, ''),
+		coalesce(header_error_code, ''),
+		coalesce(header_trace_id, ''),
+		coalesce(auth_file_snapshot, ''),
+		coalesce(source, ''),
+		coalesce(auth_index, ''),
+		coalesce(provider, ''),
+		coalesce(auth_provider_snapshot, ''),
+		coalesce(account_snapshot, ''),
+		coalesce(auth_account_id_snapshot, ''),
+		coalesce(auth_project_id_snapshot, '')
+	from usage_events`
+	if len(where) > 0 {
+		query += " where " + strings.Join(where, " and ")
+	}
+	if useTimestampOrder {
+		query += " order by timestamp_ms desc, id desc"
+	} else {
+		query += " order by id desc"
+	}
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	remaining := len(pendingGroups)
+	doneGroups := make(map[int]bool, len(pendingGroups))
+	rowCount := 0
+scanLoop:
+	for rows.Next() {
+		rowCount++
+		if rowCount&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		var (
+			req                   rankedAccountRequest
+			failed                int
+			authFileSnapshot      string
+			source                string
+			authIndex             string
+			provider              string
+			authProviderSnapshot  string
+			accountSnapshot       string
+			authAccountIDSnapshot string
+			authProjectIDSnapshot string
+		)
+		if err := rows.Scan(
+			&req.id,
+			&req.TimestampMS,
+			&failed,
+			&req.FailStatusCode,
+			&req.FailSummary,
+			&req.HeaderErrorKind,
+			&req.HeaderErrorCode,
+			&req.HeaderTraceID,
+			&authFileSnapshot,
+			&source,
+			&authIndex,
+			&provider,
+			&authProviderSnapshot,
+			&accountSnapshot,
+			&authAccountIDSnapshot,
+			&authProjectIDSnapshot,
+		); err != nil {
+			return err
+		}
+		req.Failed = failed != 0
+
+		var candidates []int
+		if authFileSnapshot != "" {
+			candidates = byAuthFile[asciiLower(authFileSnapshot)]
+		} else {
+			if len(byAuthFile) > 0 && source != "" {
+				candidates = byAuthFile[asciiLower(source)]
+			}
+			if len(byAuthIndex) > 0 && authIndex != "" && sqliteTrim(authAccountIDSnapshot) == "" {
+				idxCandidates := byAuthIndex[asciiLower(authIndex)]
+				if len(candidates) == 0 {
+					candidates = idxCandidates
+				} else if len(idxCandidates) > 0 {
+					combined := make([]int, 0, len(candidates)+len(idxCandidates))
+					combined = append(combined, candidates...)
+					combined = append(combined, idxCandidates...)
+					candidates = combined
+				}
+			}
+		}
+		if len(candidates) == 0 {
+			continue
+		}
+		authIndexLower := asciiLower(authIndex)
+		var normProvider string
+		normProviderComputed := false
+		getNormProvider := func() string {
+			if !normProviderComputed {
+				normProvider = normalizedEventProviderValue(authProviderSnapshot, provider)
+				normProviderComputed = true
+			}
+			return normProvider
+		}
+		for _, targetIdx := range candidates {
+			t := compiled[targetIdx]
+			if useTimestampOrder && doneGroups[t.requestIndex] {
+				continue
+			}
+			if t.minTimestampMS != nil && req.TimestampMS < *t.minTimestampMS {
+				continue
+			}
+			if t.maxTimestampMS != nil && req.TimestampMS > *t.maxTimestampMS {
+				continue
+			}
+			if t.isAuthIndexOnly {
+				if authFileSnapshot != "" || sqliteTrim(authAccountIDSnapshot) != "" || authIndexLower != t.authIndexLower {
+					continue
+				}
+				if getNormProvider() != t.provider {
+					continue
+				}
+			} else {
+				if authIndexLower != t.authIndexLower {
+					continue
+				}
+				if t.matchProvider && getNormProvider() != t.provider {
+					continue
+				}
+				if !matchesCodexScanIdentity(t, provider, authProviderSnapshot, accountSnapshot, authAccountIDSnapshot, authProjectIDSnapshot) {
+					continue
+				}
+			}
+			matched := req
+			matched.RequestIndex = t.requestIndex
+			requests.add(t.requestIndex, limit, []rankedAccountRequest{matched})
+			if useTimestampOrder && !doneGroups[t.requestIndex] && len(requests.byIndex[t.requestIndex]) >= limit {
+				doneGroups[t.requestIndex] = true
+				remaining--
+				if remaining == 0 {
+					break scanLoop
+				}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	ordered := make([]int, 0, len(requests.order))
+	seenOrder := make(map[int]struct{}, len(requests.order))
+	for _, t := range compiled {
+		if _, ok := requests.byIndex[t.requestIndex]; !ok {
+			continue
+		}
+		if _, dup := seenOrder[t.requestIndex]; dup {
+			continue
+		}
+		seenOrder[t.requestIndex] = struct{}{}
+		ordered = append(ordered, t.requestIndex)
+	}
+	for _, idx := range requests.order {
+		if _, dup := seenOrder[idx]; !dup {
+			seenOrder[idx] = struct{}{}
+			ordered = append(ordered, idx)
+		}
+	}
+	requests.order = ordered
+	return nil
 }
 
 func (r *repository) recentAccountRequestsBatch(ctx context.Context, targets []LatestAccountRequestQuery, limit int) ([]rankedAccountRequest, error) {
@@ -877,8 +1280,32 @@ func (r *repository) recentAccountRequestBucketsBatch(
 	if !ok {
 		return nil, nil
 	}
+	hasSnapshotTargets := false
+	hasLegacyFileTargets := false
+	hasAuthIndexTargets := false
+	for _, target := range targets {
+		authFile := strings.TrimSpace(target.AuthFileSnapshot)
+		authIndex := strings.TrimSpace(target.AuthIndex)
+		provider := normalizeLatestRequestProvider(target.Provider)
+		if authFile != "" {
+			hasSnapshotTargets = true
+			if target.HistoryKey == "" {
+				hasLegacyFileTargets = true
+			}
+		} else if target.HistoryKey == "" && authIndex != "" && provider != "" {
+			hasAuthIndexTargets = true
+		}
+	}
+	if !hasSnapshotTargets && !hasLegacyFileTargets && !hasAuthIndexTargets {
+		return nil, nil
+	}
+
 	fileFilters := latestRequestBatchedFileFilters()
-	query := latestRequestTargetsCTE + `, snapshot_candidates as (
+	var cteParts []string
+	var unionParts []string
+	args := []any{encoded}
+	if hasSnapshotTargets {
+		cteParts = append(cteParts, `snapshot_candidates as (
 	select
 		t.request_index,
 		e.id,
@@ -890,10 +1317,15 @@ func (r *repository) recentAccountRequestBucketsBatch(
 		and e.timestamp_ms >= ?
 		and e.timestamp_ms < ?
 		and e.auth_file_snapshot collate nocase = t.auth_file_snapshot
-		and ` + latestRequestSnapshotFilter(`t.auth_index = ''
+		and `+latestRequestSnapshotFilter(`t.auth_index = ''
 			or (t.require_auth_index = 0 and coalesce(e.auth_index, '') = '')
-			or e.auth_index collate nocase = t.auth_index`, hasLatestRequestHistory(targets)) + `
-), legacy_source_candidates as (
+			or e.auth_index collate nocase = t.auth_index`, hasLatestRequestHistory(targets))+`
+)`)
+		unionParts = append(unionParts, `select request_index, id, timestamp_ms, failed from snapshot_candidates`)
+		args = append(args, fromMS, toMS)
+	}
+	if hasLegacyFileTargets {
+		cteParts = append(cteParts, `legacy_source_candidates as (
 	select
 		t.request_index,
 		e.id,
@@ -914,8 +1346,13 @@ func (r *repository) recentAccountRequestBucketsBatch(
 			or (t.require_auth_index = 0 and coalesce(e.auth_index, '') = '')
 			or e.auth_index collate nocase = t.auth_index
 		)
-		and ` + fileFilters + `
-), auth_index_candidates as (
+		and `+fileFilters+`
+)`)
+		unionParts = append(unionParts, `select request_index, id, timestamp_ms, failed from legacy_source_candidates`)
+		args = append(args, fromMS, toMS)
+	}
+	if hasAuthIndexTargets {
+		cteParts = append(cteParts, `auth_index_candidates as (
 	select
 		t.request_index,
 		e.id,
@@ -931,14 +1368,19 @@ func (r *repository) recentAccountRequestBucketsBatch(
 		and coalesce(e.auth_file_snapshot, '') = ''
 		and coalesce(trim(e.auth_account_id_snapshot), '') = ''
 		and e.auth_index collate nocase = t.auth_index
-		and ` + NormalizedEventProviderSQL("e.") + ` = t.provider
-		and ` + latestRequestBatchedBounds + `
-), deduped as (
-	select request_index, id, timestamp_ms, failed from snapshot_candidates
-	union
-	select request_index, id, timestamp_ms, failed from legacy_source_candidates
-	union
-	select request_index, id, timestamp_ms, failed from auth_index_candidates
+		and `+NormalizedEventProviderSQL("e.")+` = t.provider
+		and `+latestRequestBatchedBounds+`
+)`)
+		unionParts = append(unionParts, `select request_index, id, timestamp_ms, failed from auth_index_candidates`)
+		args = append(args, fromMS, toMS)
+	}
+	args = append(args, bucketMS)
+	dedupedBody := strings.Join(unionParts, "\n\tunion\n\t")
+	if len(unionParts) == 1 {
+		dedupedBody = strings.Replace(dedupedBody, "select ", "select distinct ", 1)
+	}
+	query := latestRequestTargetsCTE + `, ` + strings.Join(cteParts, `, `) + `, deduped as (
+	` + dedupedBody + `
 )
 select
 	request_index,
@@ -949,7 +1391,7 @@ from deduped
 group by request_index, bucket_id
 order by request_index asc, bucket_id asc`
 
-	rows, err := r.db.QueryContext(ctx, query, encoded, fromMS, toMS, fromMS, toMS, fromMS, toMS, bucketMS)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -29603,6 +29603,201 @@ describe('AccountsPage replacement flows', () => {
         vi.useRealTimers();
       }
     });
+
+    it('re-fetches full previous_period evidence when returning to Quota tab after an intervening lightweight list refresh', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-20T12:00:00Z');
+        vi.setSystemTime(nowMs);
+        const naturalSevenDayStartMs = nowMs - 5 * 24 * 3600 * 1000;
+        const sevenDayResetAtMs = nowMs + 2 * 24 * 3600 * 1000;
+        const { file, selectionKey } = arrangeClaudeListAccount({
+          nowMs,
+          fiveHourUsedPercent: 25,
+          sevenDayUsedPercent: 10,
+          sevenDayResetAtMs,
+          fiveHourResetAtMs: nowMs + 4 * 3600 * 1000,
+        });
+        const otherFile = {
+          ...file,
+          name: 'claude-other.json',
+          authIndex: 'claude-auth-2',
+          account: 'claude2@example.com',
+          email: 'claude2@example.com',
+        } as AuthFileItem;
+        mocks.files = [file, otherFile];
+        mocks.quotaState.claudeQuota = {
+          ...mocks.quotaState.claudeQuota,
+          ...buildCredentialScopedQuotaRecord(otherFile, {
+            status: 'success',
+            fetchedAtMs: nowMs,
+            windows: [
+              {
+                id: 'seven-day',
+                label: 'Weekly',
+                usedPercent: 5,
+                resetLabel: 'later',
+                resetAtMs: sevenDayResetAtMs,
+                limitWindowSeconds: 7 * 24 * 3600,
+              },
+            ],
+          }),
+        };
+        const prevPeriodStartMs = naturalSevenDayStartMs - 7 * 24 * 3600 * 1000;
+        const prevPeriodEndMs = naturalSevenDayStartMs;
+        vi.mocked(accountQuotaSnapshotApi.query).mockImplementation(
+          async (_base, _key, accounts, options) => ({
+            generated_at_ms: nowMs,
+            items: accounts.map((acc) => ({
+              row_key: acc.row_key,
+              account_key: acc.row_key,
+              provider: 'claude',
+              windows: [
+                {
+                  provider_window_id: 'seven-day',
+                  window_kind: 'weekly',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 7 * 24 * 3600,
+                  cycle_start_ms: naturalSevenDayStartMs,
+                  cycle_end_ms: sevenDayResetAtMs,
+                  remaining_percent: 90,
+                  used_percent: 10,
+                  stale: false,
+                  availability: 'active',
+                  accounting_cycle: {
+                    start_ms: naturalSevenDayStartMs,
+                    end_ms: sevenDayResetAtMs,
+                    refill_count: 0,
+                    complete: true,
+                    ...(options?.includePreviousPeriodEvidence === false
+                      ? {}
+                      : {
+                          previous_period: {
+                            start_ms: prevPeriodStartMs,
+                            end_ms: prevPeriodEndMs,
+                            display_start_ms: prevPeriodStartMs,
+                            display_end_ms: prevPeriodEndMs,
+                            refill_count: 0,
+                            boundary_accuracy: 'exact',
+                            end_reason: 'scheduled',
+                          },
+                        }),
+                  },
+                },
+              ],
+            })),
+          })
+        );
+        mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+          generated_at_ms: nowMs,
+          items: request.windows.map((w) => ({
+            request_key: w.request_key,
+            row_key: w.row_key,
+            window_key: w.window_key,
+            provider_window_id: w.provider_window_id,
+            period: w.period,
+            from_ms: w.from_ms,
+            to_ms: w.to_ms,
+            matched: true,
+            total_requests: 10,
+            success_calls: 10,
+            failure_calls: 0,
+            total_tokens: 100_000,
+            total_cost: 4.5,
+            success_rate: 1,
+            last_seen_ms: nowMs,
+            scope_match_status: 'complete',
+            unmatched_requests: 0,
+            sync_status: 'ready',
+          })),
+        }));
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        // 1. Open Quota detail tab -> triggers full evidence query (no includePreviousPeriodEvidence: false).
+        await act(async () => {
+          findAccountDetailRegion(renderer, selectionKey, 'quota').props.onClick({
+            stopPropagation: vi.fn(),
+          });
+        });
+        await flushPromises();
+        await flushPromises();
+        const fullCallsBefore = vi
+          .mocked(accountQuotaSnapshotApi.query)
+          .mock.calls.filter((call) => call[3]?.includePreviousPeriodEvidence !== false).length;
+        expect(fullCallsBefore).toBeGreaterThanOrEqual(1);
+
+        // 2. Switch to Overview tab without closing the drawer, then trigger a list-only refresh
+        // by updating only the OTHER row (leaving selected row 1's detail autoload key unchanged).
+        await act(async () => {
+          findHostButtonByText(renderer, 'accounts.detail_tab_overview').props.onClick();
+        });
+        await flushPromises();
+        await act(async () => {
+          vi.advanceTimersByTime(61_000);
+          mocks.quotaState.claudeQuota = {
+            ...mocks.quotaState.claudeQuota,
+            ...buildCredentialScopedQuotaRecord(otherFile, {
+              status: 'success',
+              fetchedAtMs: nowMs + 61_000,
+              windows: [
+                {
+                  id: 'seven-day',
+                  label: 'Weekly',
+                  usedPercent: 15,
+                  resetLabel: 'later',
+                  resetAtMs: sevenDayResetAtMs,
+                  limitWindowSeconds: 7 * 24 * 3600,
+                },
+              ],
+            }),
+          };
+          renderer.update(<AccountsPage />);
+        });
+        await flushPromises();
+        await flushPromises();
+
+        const lightCallsAfterOverview = vi
+          .mocked(accountQuotaSnapshotApi.query)
+          .mock.calls.filter((call) => call[3]?.includePreviousPeriodEvidence === false).length;
+        expect(lightCallsAfterOverview).toBeGreaterThanOrEqual(2);
+
+        // 3. Switch back to Quota tab -> must re-fetch full previous_period evidence.
+        await act(async () => {
+          findHostButtonByText(renderer, 'accounts.detail_tab_quota').props.onClick();
+        });
+        await flushPromises();
+        await flushPromises();
+        const fullCallsAfterReturn = vi
+          .mocked(accountQuotaSnapshotApi.query)
+          .mock.calls.filter((call) => call[3]?.includePreviousPeriodEvidence !== false).length;
+        expect(fullCallsAfterReturn).toBeGreaterThan(fullCallsBefore);
+        // Verify the restored previous_period range is actively requested and rendered in the Quota detail drawer.
+        const usageCallsAfterReturn = mocks.getAccountWindowUsage.mock.calls;
+        const lastUsageCall = usageCallsAfterReturn[usageCallsAfterReturn.length - 1];
+        expect(
+          lastUsageCall?.[2]?.windows.some(
+            (w) =>
+              w.row_key === selectionKey &&
+              w.period === 'previous' &&
+              w.from_ms === prevPeriodStartMs &&
+              w.to_ms === prevPeriodEndMs
+          )
+        ).toBe(true);
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   describe('Antigravity list quota lifecycle forecast consistency', () => {

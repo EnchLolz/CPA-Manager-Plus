@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"testing"
 )
 
@@ -149,4 +150,47 @@ func TestRecoverCanonicalizedQuotaSnapshotBoundary(t *testing.T) {
 			t.Fatal("accepted empty hash")
 		}
 	})
+}
+
+func TestRecoverCanonicalizedQuotaSnapshotBoundaryContext(t *testing.T) {
+	baseStart := int64(1_798_327_559_000)
+	duration := int64(5 * 3600)
+	baseEnd := baseStart + duration*1000
+	used := 17.7
+	origStart, origEnd := baseStart+222_000, baseEnd+222_000
+	orig := AccountQuotaSnapshot{
+		Provider:            "antigravity",
+		ProviderWindowID:    "gemini-models:gemini-5h",
+		WindowKind:          "five_hour",
+		WindowMode:          "fixed",
+		ModelScopeKind:      "family",
+		ModelScopeKey:       "gemini",
+		ScopeFingerprint:    "family:gemini",
+		InventoryScopeKey:   "antigravity:quota-windows",
+		Source:              "api_query",
+		SourceObservationID: "obs-hint",
+		ObservedAtMS:        baseStart + 3_600_000,
+		BoundaryAccuracy:    "exact",
+		CycleStartMS:        &origStart,
+		CycleEndMS:          &origEnd,
+		DurationSeconds:     &duration,
+		UsedPercent:         &used,
+	}
+	stored := orig
+	stored.CycleStartMS = &baseStart
+	stored.CycleEndMS = &baseEnd
+	stored.ContentHash = QuotaSnapshotContentHash(orig)
+
+	gotStart, gotEnd, gotAcc, ok := RecoverCanonicalizedQuotaSnapshotBoundaryContext(
+		context.Background(), stored, 15*60_000, false, 222_000,
+	)
+	if !ok || gotStart != origStart || gotEnd != origEnd || gotAcc != "exact" {
+		t.Fatalf("hint recovery failed: (%d, %d, %q, %v)", gotStart, gotEnd, gotAcc, ok)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, _, ok := RecoverCanonicalizedQuotaSnapshotBoundaryContext(canceledCtx, stored, 15*60_000, false); ok {
+		t.Fatal("canceled context must abort recovery")
+	}
 }
