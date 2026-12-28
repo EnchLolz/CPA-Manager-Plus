@@ -15,6 +15,7 @@ import {
   isAccountInspectionHealthyEvidence,
   isAccountInspectionStatusEvidenceCurrent,
   isAccountObservedDiagnosticProblemCurrent,
+  isAccountQuotaRefreshEvidenceSuperseded,
   isAccountQuotaRefreshProblemCurrent,
   isAccountRequestCredentialEvidenceCurrent,
   isAccountRequestHealthEvidenceCurrent,
@@ -1639,5 +1640,97 @@ describe('accountHealthEvidence', () => {
         })
       )
     ).toBe(false);
+  });
+
+  it('clears dated observed auth diagnostics and quota-refresh auth failures superseded by authenticationAtMs while preserving undated or quota diagnostics', () => {
+    const staleObservedAuth = makeRow({
+      authenticationAtMs: 5_000,
+      quota: {
+        ...makeRow().quota,
+        observedAtMs: 4_000,
+        observedErrorKind: 'auth',
+        observedErrorCode: 'token_revoked',
+      },
+    });
+    const newerObservedAuth = makeRow({
+      authenticationAtMs: 5_000,
+      quota: {
+        ...makeRow().quota,
+        observedAtMs: 6_000,
+        observedErrorKind: 'auth',
+        observedErrorCode: 'token_revoked',
+      },
+    });
+    const undatedObservedAuth = makeRow({
+      authenticationAtMs: 5_000,
+      quota: {
+        ...makeRow().quota,
+        observedAtMs: undefined,
+        observedErrorKind: 'auth',
+        observedErrorCode: 'token_revoked',
+      },
+    });
+    const quotaDiagnostic = makeRow({
+      authenticationAtMs: 5_000,
+      quota: {
+        ...makeRow().quota,
+        observedAtMs: 4_000,
+        observedErrorKind: 'rate_limit',
+        observedErrorCode: 'quota_exceeded',
+      },
+    });
+    const staleQuotaRefreshAuth = makeRow({
+      authenticationAtMs: 5_000,
+      quota: {
+        ...makeRow().quota,
+        status: 'error',
+        error: 'HTTP 401 token_revoked',
+        errorStatus: 401,
+        failedAtMs: 4_000,
+      },
+    });
+    const newerQuotaRefreshAuth = makeRow({
+      authenticationAtMs: 5_000,
+      quota: {
+        ...makeRow().quota,
+        status: 'error',
+        error: 'HTTP 401 token_revoked',
+        errorStatus: 401,
+        failedAtMs: 6_000,
+      },
+    });
+
+    const undatedQuotaRefreshAuth = makeRow({
+      authenticationAtMs: 5_000,
+      quota: {
+        ...makeRow().quota,
+        status: 'error',
+        error: 'HTTP 401 unauthorized',
+        errorStatus: 401,
+        failedAtMs: undefined,
+      },
+    });
+    const quotaRefreshRateLimit = makeRow({
+      authenticationAtMs: 5_000,
+      quota: {
+        ...makeRow().quota,
+        status: 'error',
+        error: 'HTTP 429 quota_exceeded',
+        errorStatus: 429,
+        failedAtMs: 4_000,
+      },
+    });
+
+    expect(isAccountObservedDiagnosticProblemCurrent(staleObservedAuth)).toBe(false);
+    expect(isAccountObservedDiagnosticProblemCurrent(newerObservedAuth)).toBe(true);
+    expect(isAccountObservedDiagnosticProblemCurrent(undatedObservedAuth)).toBe(true);
+    expect(isAccountObservedDiagnosticProblemCurrent(quotaDiagnostic)).toBe(true);
+    expect(isAccountQuotaRefreshEvidenceSuperseded(staleQuotaRefreshAuth, null)).toBe(true);
+    expect(isAccountQuotaRefreshEvidenceSuperseded(newerQuotaRefreshAuth, null)).toBe(false);
+    expect(isAccountQuotaRefreshEvidenceSuperseded(undatedQuotaRefreshAuth, null)).toBe(false);
+    expect(isAccountQuotaRefreshEvidenceSuperseded(quotaRefreshRateLimit, null)).toBe(false);
+    expect(isAccountQuotaRefreshProblemCurrent(staleQuotaRefreshAuth)).toBe(false);
+    expect(isAccountQuotaRefreshProblemCurrent(newerQuotaRefreshAuth)).toBe(true);
+    expect(isAccountQuotaRefreshProblemCurrent(undatedQuotaRefreshAuth)).toBe(true);
   });
 });

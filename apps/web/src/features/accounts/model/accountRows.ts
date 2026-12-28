@@ -23,6 +23,7 @@ import {
   normalizeAccountProvider,
   readAuthFileCreatedAtMs,
   readAuthFileCredentialRefreshAtMs,
+  readAuthFileVerifiedAuthAtMs,
   readAuthFileUpdatedAtMs,
   resolveAccountQuota,
   type AccountQuotaOverrides,
@@ -30,7 +31,9 @@ import {
   type AccountQuotaStores,
   type AccountQuotaSummary,
 } from '@/features/accounts/model/accountQuotaSummary';
+import { getConfirmedApiQueryQuotaSnapshotAtMs } from '@/features/accounts/model/accountQuotaSnapshots';
 import {
+  classifyRawCredentialStatusEvidence,
   getAccountRequestCredentialEvidence,
   hasAccountQuotaLimitEvidence,
   isAccountCredentialStatusProblemCurrent,
@@ -65,6 +68,7 @@ export {
   normalizeAccountProvider,
   readAuthFileCreatedAtMs,
   readAuthFileCredentialRefreshAtMs,
+  readAuthFileVerifiedAuthAtMs,
   readAuthFileUpdatedAtMs,
   resolveAccountQuota,
 };
@@ -385,9 +389,16 @@ export const buildAccountInspectionBySelectionKey = (
       return;
     }
     const credentialRefreshAtMs = readAuthFileCredentialRefreshAtMs(file) ?? 0;
+    const verifiedAuthAtMs = readAuthFileVerifiedAuthAtMs(file) ?? 0;
+    const effectiveVerifiedAuthAtMs =
+      verifiedAuthAtMs > 0 &&
+      (authenticationBoundaryAtMs <= 0 || verifiedAuthAtMs > authenticationBoundaryAtMs)
+        ? verifiedAuthAtMs
+        : 0;
+    const authCutoffAtMs = Math.max(credentialRefreshAtMs, effectiveVerifiedAuthAtMs);
     if (
-      credentialRefreshAtMs > 0 &&
-      inspection.createdAtMs <= credentialRefreshAtMs &&
+      authCutoffAtMs > 0 &&
+      inspection.createdAtMs <= authCutoffAtMs &&
       hasActiveCodexInspectionAuthenticationFailure(inspection)
     ) {
       return;
@@ -455,11 +466,20 @@ export const buildAccountRows = (
       evidenceBoundary?.authenticationAtMs ?? 0,
       statusBoundary?.authenticationAtMs ?? 0
     );
+    const persistedQuotaAuthAtMs = getConfirmedApiQueryQuotaSnapshotAtMs(
+      overrides?.quotaSnapshotsBySelectionKey?.get(selectionKey) ??
+        overrides?.claudeQuotaSnapshotsBySelectionKey?.get(selectionKey)
+    );
+    const datedAuthProofAtMs = Math.max(
+      persistedQuotaAuthAtMs,
+      readAuthFileVerifiedAuthAtMs(file) ?? 0
+    );
     const authenticationAtMs = getAccountCredentialEvidenceCutoffs({
       providerQuota: codexQuota,
       inspection,
       authenticationBoundaryAtMs: credentialAuthenticationBoundaryAtMs,
       credentialRefreshAtMs: readAuthFileCredentialRefreshAtMs(file) ?? 0,
+      datedAuthProofAtMs,
     }).authenticationAtMs;
     const rawStatusMessage = resolveStatusMessage(file);
     const rawStatusCodes = getAuthFileCredentialStatusCodes(file);
@@ -498,11 +518,26 @@ export const buildAccountRows = (
     const hasAuthenticationRecoveryBoundary = [evidenceBoundary, statusBoundary].some(
       (boundary) => (boundary?.authenticationAtMs ?? 0) > 0
     );
+    const rawTosAppealUrl =
+      provider === 'antigravity'
+        ? parseTrustedAntigravityActionUrl(
+            file.tos_appeal_url ?? file.tosAppealUrl,
+            'appeal'
+          )
+        : null;
+    const rawCredentialStatusKind = classifyRawCredentialStatusEvidence({
+      provider,
+      raw: file,
+      statusMessage: rawStatusMessage,
+      tosAppealUrl: rawTosAppealUrl ?? undefined,
+      updatedAtMs,
+    });
     const rawCredentialStatusSuperseded =
       boundarySupersedesRawStatus(evidenceBoundary) ||
       boundarySupersedesRawStatus(statusBoundary) ||
       (!hasCapturedRawStatusBoundary &&
         !hasAuthenticationRecoveryBoundary &&
+        rawCredentialStatusKind === 'credential_failure' &&
         authenticationAtMs > 0 &&
         updatedAtMs !== null &&
         authenticationAtMs >= updatedAtMs);
@@ -528,15 +563,9 @@ export const buildAccountRows = (
       runtimeOnly:
         file.runtimeOnly === true || file.runtimeOnly === 'true' || file.runtime_only === true,
       statusMessage: rawCredentialStatusSuperseded ? '' : rawStatusMessage,
-      ...(rawCredentialStatusSuperseded || provider !== 'antigravity'
+      ...(rawCredentialStatusSuperseded || !rawTosAppealUrl
         ? {}
-        : (() => {
-            const tosAppealUrl = parseTrustedAntigravityActionUrl(
-              file.tos_appeal_url ?? file.tosAppealUrl,
-              'appeal'
-            );
-            return tosAppealUrl ? { tosAppealUrl } : {};
-          })()),
+        : { tosAppealUrl: rawTosAppealUrl }),
       authIndex,
       ...(typeof (file.supportsQuota ?? file.supports_quota) === 'boolean'
         ? { supportsQuota: (file.supportsQuota ?? file.supports_quota) as boolean }

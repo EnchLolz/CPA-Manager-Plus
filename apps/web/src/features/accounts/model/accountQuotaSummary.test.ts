@@ -6,6 +6,8 @@ import { CODEX_SPARK_MODEL_ID } from '@/utils/quota/codexQuota';
 import { buildQuotaCredentialIdentity } from '@/utils/quota/credentialScope';
 import {
   hasConfirmedXaiBillingEntitlement,
+  readAuthFileCredentialRefreshAtMs,
+  readAuthFileVerifiedAuthAtMs,
   resolveAccountQuota,
   type AccountQuotaStores,
 } from './accountQuotaSummary';
@@ -728,5 +730,157 @@ describe('resolveAccountQuota passive Claude snapshots', () => {
       usedPercent: 12,
       remainingPercent: 88,
     });
+  });
+});
+
+describe('readAuthFileCredentialRefreshAtMs and readAuthFileVerifiedAuthAtMs', () => {
+  it('keeps readAuthFileCredentialRefreshAtMs restricted to explicit last_refresh fields', () => {
+    const explicitRefreshIso = '2026-12-27T11:00:00Z';
+    const explicitRefreshMs = Date.parse(explicitRefreshIso);
+    const verifiedIso = '2026-12-27T14:00:00Z';
+
+    expect(
+      readAuthFileCredentialRefreshAtMs({
+        name: 'codex-explicit-refresh.json',
+        type: 'codex',
+        status: 'error',
+        last_refresh: explicitRefreshIso,
+      })
+    ).toBe(explicitRefreshMs);
+
+    // Adoption, disk modtime, and verification timestamps never leak into explicit credentialRefreshAtMs.
+    expect(
+      readAuthFileCredentialRefreshAtMs({
+        name: 'codex-no-last-refresh.json',
+        type: 'codex',
+        status: 'active',
+        adopted: true,
+        adopted_at: verifiedIso,
+        modtime: verifiedIso,
+        updated_at: verifiedIso,
+        renewal_verified: true,
+        last_renewal_verified_at: verifiedIso,
+        inference_verified: true,
+        last_inference_verified_at: verifiedIso,
+      })
+    ).toBeNull();
+  });
+
+  it('does not infer verification from adopted_at or modtime across restarts, missing files, or metadata edits', () => {
+    const metadataEditIso = '2026-12-27T10:05:00Z';
+    const restartIso = '2026-12-27T10:10:00Z';
+
+    // Metadata-only edit after a failure followed by a CPA restart must never emit a cutoff.
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-meta-then-restart.json',
+        type: 'codex',
+        status: 'active',
+        source: 'file',
+        size: 1024,
+        adopted: true,
+        adopted_at: restartIso,
+        updated_at: restartIso,
+        modtime: metadataEditIso,
+      })
+    ).toBeNull();
+
+    // Missing or un-statted file on restart where CPA leaves modtime = runtime updated_at must fail closed.
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-unstat-restart.json',
+        type: 'codex',
+        status: 'active',
+        source: 'memory',
+        size: 0,
+        adopted: true,
+        adopted_at: restartIso,
+        updated_at: restartIso,
+        modtime: restartIso,
+      })
+    ).toBeNull();
+
+    // Unverified live adoption (even with matching modtime and adopted_at) does not claim verification.
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-adopted-only.json',
+        type: 'codex',
+        status: 'active',
+        source: 'file',
+        size: 1024,
+        adopted: true,
+        adopted_at: restartIso,
+        modtime: restartIso,
+      })
+    ).toBeNull();
+  });
+
+  it('returns the newest healthy CPA v8 renewal_verified or inference_verified timestamp', () => {
+    const renewalMs = Date.parse('2026-12-27T14:00:00Z');
+    const inferenceMs = Date.parse('2026-12-27T15:00:00Z');
+
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-renewed.json',
+        type: 'codex',
+        status: 'active',
+        renewal_verified: true,
+        last_renewal_verified_at: '2026-12-27T14:00:00Z',
+      })
+    ).toBe(renewalMs);
+
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-inferred.json',
+        type: 'codex',
+        status: 'active',
+        renewal_verified: 'true',
+        last_renewal_verified_at: '2026-12-27T14:00:00Z',
+        inference_verified: 'true',
+        last_inference_verified_at: '2026-12-27T15:00:00Z',
+      })
+    ).toBe(inferenceMs);
+
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-unverified.json',
+        type: 'codex',
+        status: 'active',
+        renewal_verified: false,
+        last_renewal_verified_at: '2026-12-27T14:00:00Z',
+        inference_verified: false,
+        last_inference_verified_at: '2026-12-27T15:00:00Z',
+      })
+    ).toBeNull();
+  });
+
+  it('ignores verification timestamps when credential reports unhealthy, sign-in-required, or credential_saved state', () => {
+    const base: AuthFileItem = {
+      name: 'codex-unhealthy.json',
+      type: 'codex',
+      status: 'active',
+      renewal_verified: true,
+      last_renewal_verified_at: '2026-12-27T12:00:05Z',
+      inference_verified: true,
+      last_inference_verified_at: '2026-12-27T12:00:06Z',
+    };
+
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, requires_sign_in: true })).toBeNull();
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, requires_sign_in: 'true' })).toBeNull();
+    expect(
+      readAuthFileVerifiedAuthAtMs({ ...base, recovery_stage: 'sign_in_required' })
+    ).toBeNull();
+    expect(
+      readAuthFileVerifiedAuthAtMs({ ...base, recovery_stage: 'credential_saved' })
+    ).toBeNull();
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, disabled: true })).toBeNull();
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, unavailable: true })).toBeNull();
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, status: 'error' })).toBeNull();
+    expect(
+      readAuthFileVerifiedAuthAtMs({ ...base, status_message: 'HTTP 401 token_revoked' })
+    ).toBeNull();
+    expect(
+      readAuthFileVerifiedAuthAtMs({ ...base, refresh_error: { code: 'token_revoked' } })
+    ).toBeNull();
   });
 });
