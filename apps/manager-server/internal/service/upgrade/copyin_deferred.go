@@ -685,7 +685,7 @@ func materializeThinTarget(
 				return "", false, moved, fmt.Errorf("inspect target usage-archives: %w", statErr)
 			}
 			stagedArchives := filepath.Join(deferredDir, archivesDirName)
-			if err := os.MkdirAll(stagedArchives, 0o755); err != nil {
+			if err := os.MkdirAll(stagedArchives, 0o700); err != nil {
 				return "", false, moved, fmt.Errorf("create staged usage-archives directory: %w", err)
 			}
 			for _, name := range archiveMembers {
@@ -695,10 +695,10 @@ func materializeThinTarget(
 				rel := strings.TrimPrefix(name, archivesDirName+"/")
 				srcPath := filepath.Join(bundleDir, filepath.FromSlash(name))
 				dstPath := filepath.Join(stagedArchives, filepath.FromSlash(rel))
-				if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+				if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
 					return "", false, moved, fmt.Errorf("create staged archive parent directory: %w", err)
 				}
-				copiedArchive, err := copyRegularFileWithDigest(ctx, srcPath, dstPath, 0o644)
+				copiedArchive, err := copyRegularFileWithDigest(ctx, srcPath, dstPath, 0o600)
 				if err != nil {
 					return "", false, moved, fmt.Errorf("stage archive member %s: %w", name, err)
 				}

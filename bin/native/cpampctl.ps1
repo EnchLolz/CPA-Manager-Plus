@@ -473,6 +473,20 @@ function Get-CurrentPowerShellPath {
   return 'powershell.exe'
 }
 
+function Format-WindowsProcessArgument {
+  param(
+    [AllowEmptyString()]
+    [string]$Value
+  )
+  if ($null -eq $Value -or $Value.Length -eq 0) {
+    return '""'
+  }
+  if ($Value -match '[\s"]') {
+    return '"' + ($Value -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+  }
+  return $Value
+}
+
 function Start-DetachedProcess {
   param(
     [string[]]$AppArgs,
@@ -509,7 +523,17 @@ try {
     PassThru               = $true
   }
   if ($arguments.Count -gt 0) {
-    $startInfo.ArgumentList = [string[]]$arguments
+    $quotedArguments = @(foreach ($arg in $arguments) {
+      $text = if ($null -eq $arg) { '' } else { [string]$arg }
+      if ($text.Length -eq 0) {
+        '""'
+      } elseif ($text -match '[\s"]') {
+        '"' + ($text -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+      } else {
+        $text
+      }
+    })
+    $startInfo.ArgumentList = [string[]]$quotedArguments
   }
 
   $process = Start-Process @startInfo
@@ -527,7 +551,7 @@ try {
   $config = [pscustomobject]@{
     binary           = $ExecutablePath
     workingDirectory = $WorkingDir
-    arguments        = @($AppArgs)
+    arguments        = @(if ($null -ne $AppArgs) { $AppArgs })
     logFile          = $LogFile
     errLogFile       = $ErrLogFile
     resultFile       = $resultFile
@@ -540,14 +564,16 @@ try {
   Set-Content -LiteralPath $launcherScript -Value $launcher
   Set-PrivateAcl -Path $launcherScript
 
-  $launcherProcess = Start-Process -FilePath $powerShellPath -ArgumentList @(
+  $launcherArgList = @(
     '-NoProfile',
     '-ExecutionPolicy',
     'Bypass',
     '-File',
     $launcherScript,
     $configFile
-  ) -WindowStyle Hidden -PassThru
+  ) | ForEach-Object { Format-WindowsProcessArgument -Value $_ }
+
+  $launcherProcess = Start-Process -FilePath $powerShellPath -ArgumentList $launcherArgList -WindowStyle Hidden -PassThru
 
   $deadline = (Get-Date).AddSeconds(10)
   while (-not (Test-Path -LiteralPath $resultFile)) {
@@ -1314,11 +1340,7 @@ function Invoke-CaptureNativeCommand {
     }
   } else {
     $escaped = foreach ($arg in $Arguments) {
-      if ($arg -match '[\s"]') {
-        '"' + ($arg -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
-      } else {
-        $arg
-      }
+      Format-WindowsProcessArgument -Value $arg
     }
     $psi.Arguments = $escaped -join ' '
   }

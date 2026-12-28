@@ -705,23 +705,61 @@ func removeWindowsRunStateFiles(runDir string) {
 	}
 }
 
-func buildWindowsSupervisorEnv(cfg windowsSupervisorConfig) []string {
-	env := make(map[string]string, len(cfg.EnvMap)+10)
-	for k, v := range cfg.EnvMap {
-		if k != "" {
+var windowsChildBaseEnvKeys = [...]string{
+	"SYSTEMROOT",
+	"WINDIR",
+	"COMSPEC",
+	"PATHEXT",
+	"PATH",
+	"TEMP",
+	"TMP",
+	"USERPROFILE",
+	"APPDATA",
+	"LOCALAPPDATA",
+	"PROGRAMDATA",
+	"SYSTEMDRIVE",
+	"HOMEDRIVE",
+	"HOMEPATH",
+	"OS",
+	"NUMBER_OF_PROCESSORS",
+	"PROCESSOR_ARCHITECTURE",
+	"TZ",
+	"SSL_CERT_FILE",
+	"SSL_CERT_DIR",
+}
+
+func baseWindowsScratchEnv(src map[string]string) map[string]string {
+	env := make(map[string]string, len(windowsChildBaseEnvKeys)+10)
+	for _, name := range windowsChildBaseEnvKeys {
+		if k, v, ok := lookupEnvCaseInsensitive(src, name); ok && v != "" {
 			env[k] = v
 		}
 	}
-	env["CPAMP_RUNTIME_ADDR"] = cfg.Paths.RuntimeAddr
-	env["CPAMP_RUNTIME_IDENTITY"] = firstNonEmptyString(strings.TrimSpace(cfg.EnvMap["CPAMP_RUNTIME_IDENTITY"]), DefaultRuntimeIdentity)
-	env["CPAMP_RUNTIME_TOKEN"] = cfg.RuntimeToken
-	env["CPAMP_RUNTIME_JOURNAL_PATH"] = cfg.Paths.JournalPath
-	env["CPAMP_CPA_EXECUTABLE"] = cfg.Bins.CPA
-	env["CPAMP_CPA_ARTIFACT_MANIFEST"] = cfg.Bins.CPAManifest
-	env["CPAMP_RUNTIME_CPA_ADDR"] = cfg.Paths.RuntimeCPAAddr
-	env["CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK"] = "1"
-	delete(env, "CPAMP_RUNTIME_CPA_UID")
-	delete(env, "CPAMP_RUNTIME_CPA_GID")
+	return env
+}
+
+func setEnvCaseInsensitive(env map[string]string, key, value string) {
+	deleteEnvCaseInsensitive(env, key)
+	env[key] = value
+}
+
+func buildWindowsSupervisorEnv(cfg windowsSupervisorConfig) []string {
+	env := baseWindowsScratchEnv(cfg.EnvMap)
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "GOMEMLIMIT", "CPAMP_RUNTIME_CPA_GOMEMLIMIT"} {
+		if k, v, ok := lookupEnvCaseInsensitive(cfg.EnvMap, name); ok && strings.TrimSpace(v) != "" {
+			env[k] = strings.TrimSpace(v)
+		}
+	}
+	_, identityVal, _ := lookupEnvCaseInsensitive(cfg.EnvMap, "CPAMP_RUNTIME_IDENTITY")
+	setEnvCaseInsensitive(env, "CPAMP_RUNTIME_ADDR", cfg.Paths.RuntimeAddr)
+	setEnvCaseInsensitive(env, "CPAMP_RUNTIME_IDENTITY", firstNonEmptyString(strings.TrimSpace(identityVal), DefaultRuntimeIdentity))
+	setEnvCaseInsensitive(env, "CPAMP_RUNTIME_TOKEN", cfg.RuntimeToken)
+	setEnvCaseInsensitive(env, "CPAMP_RUNTIME_JOURNAL_PATH", cfg.Paths.JournalPath)
+	setEnvCaseInsensitive(env, "CPAMP_CPA_EXECUTABLE", cfg.Bins.CPA)
+	setEnvCaseInsensitive(env, "CPAMP_CPA_ARTIFACT_MANIFEST", cfg.Bins.CPAManifest)
+	setEnvCaseInsensitive(env, "CPAMP_RUNTIME_CPA_ADDR", cfg.Paths.RuntimeCPAAddr)
+	setEnvCaseInsensitive(env, "CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK", "1")
+	deleteEnvCaseInsensitive(env, "CPAMP_RUNTIME_CPA_UID", "CPAMP_RUNTIME_CPA_GID")
 	stripLauncherOnlyEnvVars(env)
 	return formatEnvMap(env)
 }
@@ -733,51 +771,49 @@ func buildWindowsManagerEnv(cfg windowsSupervisorConfig) []string {
 			env[k] = v
 		}
 	}
-	env["CPAMP_DEPLOYMENT_VARIANT"] = "native"
-	env["CPAMP_DATA_DIR"] = cfg.Paths.DataDir
-	env["HTTP_ADDR"] = cfg.Paths.ManagerAddr
-	env["CPAMP_RUNTIME_URL"] = "http://" + cfg.Paths.RuntimeAddr
-	env["CPAMP_RUNTIME_TOKEN_FILE"] = cfg.Paths.TokenFile
+	deleteEnvPrefixesCaseInsensitive(env, "CPAMP_LAUNCHER_", "CPAMP_BACKFILL_")
+	deleteEnvCaseInsensitive(
+		env,
+		"CPAMP_RUNTIME_TOKEN",
+		"CPAMP_INGRESS_CONTROL_TOKEN",
+		"CPAMP_TRIAL_HOLD",
+		"CPAMP_STORAGE_ID",
+		"CPAMP_ACTIVE_SLOT",
+	)
+	setEnvCaseInsensitive(env, "CPAMP_DEPLOYMENT_VARIANT", "native")
+	setEnvCaseInsensitive(env, "CPAMP_DATA_DIR", cfg.Paths.DataDir)
+	setEnvCaseInsensitive(env, "HTTP_ADDR", cfg.Paths.ManagerAddr)
+	setEnvCaseInsensitive(env, "CPAMP_RUNTIME_URL", "http://"+cfg.Paths.RuntimeAddr)
+	setEnvCaseInsensitive(env, "CPAMP_RUNTIME_TOKEN_FILE", cfg.Paths.TokenFile)
 	gatewayAddr := strings.TrimSpace(cfg.Paths.RuntimeCPAAddr)
 	if gatewayAddr == "" {
 		gatewayAddr = DefaultRuntimeCPAAddr
 	}
-	env["CPAMP_GATEWAY_URL"] = "http://" + NormalizeTCPProbeAddr(gatewayAddr)
-	env["CPAMP_INGRESS_CONTROL_URL"] = "http://" + cfg.Paths.IngressControlAddr
-	env["CPAMP_INGRESS_PUBLIC_URL"] = "http://" + NormalizeTCPProbeAddr(cfg.Paths.IngressPublicAddr)
-	env["CPAMP_BASE_VERSION"] = Version
-	env["CPAMP_BASE_INSTALL_ROOT"] = cfg.Paths.HomeDir
-	env["CPAMP_RUNNING_SLOT"] = ""
-	delete(env, "CPAMP_LAUNCHER_CONTROL_URL")
-	delete(env, "CPAMP_LAUNCHER_TOKEN_FILE")
-	delete(env, "CPAMP_RUNTIME_TOKEN")
-	delete(env, "CPAMP_LAUNCHER_TOKEN")
-	delete(env, "CPAMP_LAUNCHER_CONTROL_ADDR")
-	delete(env, "CPAMP_TRIAL_HOLD")
-	delete(env, "CPAMP_STORAGE_ID")
-	delete(env, "CPAMP_ACTIVE_SLOT")
-	stripBackfillEnvMap(env)
+	setEnvCaseInsensitive(env, "CPAMP_GATEWAY_URL", "http://"+NormalizeTCPProbeAddr(gatewayAddr))
+	setEnvCaseInsensitive(env, "CPAMP_INGRESS_CONTROL_URL", "http://"+cfg.Paths.IngressControlAddr)
+	setEnvCaseInsensitive(env, "CPAMP_INGRESS_PUBLIC_URL", "http://"+NormalizeTCPProbeAddr(cfg.Paths.IngressPublicAddr))
+	setEnvCaseInsensitive(env, "CPAMP_BASE_VERSION", Version)
+	setEnvCaseInsensitive(env, "CPAMP_BASE_INSTALL_ROOT", cfg.Paths.HomeDir)
+	setEnvCaseInsensitive(env, "CPAMP_RUNNING_SLOT", "")
 	return formatEnvMap(env)
 }
 
 func buildWindowsIngressEnv(cfg windowsSupervisorConfig) []string {
-	env := make(map[string]string, len(cfg.EnvMap)+8)
-	for k, v := range cfg.EnvMap {
-		if k != "" {
-			env[k] = v
-		}
+	env := baseWindowsScratchEnv(cfg.EnvMap)
+	if k, v, ok := lookupEnvCaseInsensitive(cfg.EnvMap, "GOMEMLIMIT"); ok && strings.TrimSpace(v) != "" {
+		env[k] = strings.TrimSpace(v)
 	}
-	env["CPAMP_INGRESS_ADDR"] = cfg.Paths.IngressPublicAddr
-	env["CPAMP_INGRESS_CONTROL_ADDR"] = cfg.Paths.IngressControlAddr
-	env["CPAMP_MANAGER_URL"] = "http://" + cfg.Paths.ManagerAddr
-	env["CPAMP_GATEWAY_URL"] = "http://" + cfg.Paths.RuntimeCPAAddr
-	env["CPAMP_INGRESS_SHUTDOWN_TIMEOUT"] = boundedWindowsShutdownBudget(cfg.Timings.DrainTimeout, windowsMaxIngressShutdownBudget).String()
+	setEnvCaseInsensitive(env, "CPAMP_INGRESS_ADDR", cfg.Paths.IngressPublicAddr)
+	setEnvCaseInsensitive(env, "CPAMP_INGRESS_CONTROL_ADDR", cfg.Paths.IngressControlAddr)
+	setEnvCaseInsensitive(env, "CPAMP_MANAGER_URL", "http://"+cfg.Paths.ManagerAddr)
+	setEnvCaseInsensitive(env, "CPAMP_GATEWAY_URL", "http://"+cfg.Paths.RuntimeCPAAddr)
+	setEnvCaseInsensitive(env, "CPAMP_INGRESS_SHUTDOWN_TIMEOUT", boundedWindowsShutdownBudget(cfg.Timings.DrainTimeout, windowsMaxIngressShutdownBudget).String())
 	if tok := strings.TrimSpace(cfg.IngressControlToken); tok != "" {
-		env["CPAMP_INGRESS_CONTROL_TOKEN"] = tok
+		setEnvCaseInsensitive(env, "CPAMP_INGRESS_CONTROL_TOKEN", tok)
 	} else {
-		delete(env, "CPAMP_INGRESS_CONTROL_TOKEN")
+		deleteEnvCaseInsensitive(env, "CPAMP_INGRESS_CONTROL_TOKEN")
 	}
-	delete(env, "CPAMP_RUNTIME_TOKEN")
+	deleteEnvCaseInsensitive(env, "CPAMP_RUNTIME_TOKEN")
 	stripLauncherOnlyEnvVars(env)
 	return formatEnvMap(env)
 }
