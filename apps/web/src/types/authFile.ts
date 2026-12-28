@@ -62,6 +62,23 @@ export interface AuthFileItem {
   tosAppealUrl?: string;
   tos_appeal_url_text?: string;
   tosAppealUrlText?: string;
+  adopted?: boolean | string;
+  adopted_at?: string | number;
+  adoptedAt?: string | number;
+  renewal_verified?: boolean | string;
+  renewalVerified?: boolean | string;
+  last_renewal_verified_at?: string | number;
+  lastRenewalVerifiedAt?: string | number;
+  inference_verified?: boolean | string;
+  inferenceVerified?: boolean | string;
+  last_inference_verified_at?: string | number;
+  lastInferenceVerifiedAt?: string | number;
+  requires_sign_in?: boolean | string;
+  requiresSignIn?: boolean | string;
+  recovery_stage?: string;
+  recoveryStage?: string;
+  refresh_error?: unknown;
+  refreshError?: unknown;
   [key: string]: unknown;
 }
 
