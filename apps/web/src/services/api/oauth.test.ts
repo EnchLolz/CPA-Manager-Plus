@@ -276,4 +276,33 @@ describe('oauthApi v8-first + v0 fallback', () => {
       { cpampV8Namespace: true }
     );
   });
+
+  it('accepts http and https authorization URLs with query strings and rejects unsupported schemes', async () => {
+    const validHttps = 'https://auth.example/authorize?client_id=1&scope=openid%20email#frag';
+    const validHttp = 'http://localhost:8080/authorize?code=abc';
+    mocks.get
+      .mockResolvedValueOnce({ url: `  ${validHttps}  `, state: 's1' })
+      .mockResolvedValueOnce({ url: validHttp, state: 's2' });
+
+    await expect(oauthApi.startAuth('codex')).resolves.toEqual({
+      url: validHttps,
+      state: 's1',
+    });
+    await expect(oauthApi.startAuth('codex')).resolves.toEqual({
+      url: validHttp,
+      state: 's2',
+    });
+
+    for (const badUrl of [
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'file:///etc/passwd',
+      'custom-scheme://auth/start',
+    ]) {
+      mocks.get.mockResolvedValueOnce({ url: badUrl, state: 's-bad' });
+      await expect(oauthApi.startAuth('codex'), badUrl).rejects.toThrow(
+        'Invalid OAuth authorization URL'
+      );
+    }
+  });
 });

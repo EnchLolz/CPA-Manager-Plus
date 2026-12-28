@@ -13,6 +13,7 @@ import {
   IconRefreshCw,
 } from '@/components/ui/icons';
 import { copyToClipboard } from '@/utils/clipboard';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 import {
   isDeviceFlowSession,
   resolveFlowView,
@@ -278,7 +279,12 @@ export function OAuthFlowDialog({
                   <Button
                     variant="primary"
                     size="sm"
-                    onClick={() => window.open(state.url, '_blank', 'noopener,noreferrer')}
+                    disabled={!normalizeSafeHttpUrl(state.url)}
+                    onClick={() => {
+                      const safeUrl = normalizeSafeHttpUrl(state.url);
+                      if (!safeUrl) return;
+                      window.open(safeUrl, '_blank', 'noopener,noreferrer');
+                    }}
                   >
                     <IconExternalLink size={14} />
                     <span>{t('auth_login.oauth_open_link')}</span>

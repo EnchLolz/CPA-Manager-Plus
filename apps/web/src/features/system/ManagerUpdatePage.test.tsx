@@ -2678,6 +2678,19 @@ describe('ManagerUpdatePage', () => {
     expect(
       drawer().findAll((node) => node.type === 'a' && node.props.href === 'https://evil.example/phish')
     ).toHaveLength(0);
+
+    const jsGuideRelease = release('v2.0.0-beta.2');
+    jsGuideRelease.update.breaking = true;
+    jsGuideRelease.update.migration_required = true;
+    jsGuideRelease.update.upgrade_guide_url = 'javascript:alert(1)';
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      target: jsGuideRelease,
+    };
+    await renderPage();
+    expect(
+      renderer!.root.findAll((node) => node.type === 'a' && node.props.href === 'javascript:alert(1)')
+    ).toHaveLength(0);
   });
 
   it('keeps old launcher pending rollback and 90s reconnect timeout locked read-only until verified terminal outcome', async () => {
