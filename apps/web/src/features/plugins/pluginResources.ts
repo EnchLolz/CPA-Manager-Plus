@@ -78,7 +78,11 @@ export const buildRepositoryURL = (repository: string) => {
 
 export const OFFICIAL_PLUGIN_REPO_PREFIX = 'https://github.com/router-for-me/';
 export const DEFAULT_PLUGIN_STORE_SOURCE_ID = 'official';
-const DEFAULT_PLUGIN_STORE_SOURCE_NAME = 'official';
+export const DEFAULT_PLUGIN_STORE_SOURCE_URL =
+  'https://raw.githubusercontent.com/router-for-me/CLIProxyAPI-Plugins-Store/main/registry.json';
+export const DEFAULT_PLUGIN_STORE_SOURCE_URLS: readonly string[] = [
+  DEFAULT_PLUGIN_STORE_SOURCE_URL,
+];
 
 export const CPAMP_PLUGIN_STORE_OWNER = 'cpamp-hq';
 export const CPAMP_PLUGIN_STORE_SOURCE_NAME = 'CPAMP Plugins Store';
@@ -154,23 +158,49 @@ export const isCpampPluginStoreSource = (
 };
 
 export const isDefaultPluginStoreSource = (
-  entry: Pick<PluginStoreEntry, 'sourceId' | 'sourceName'>
-): boolean =>
-  (entry.sourceId ?? '').trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_ID ||
-  (entry.sourceName ?? '').trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_NAME;
+  entry: Pick<PluginStoreEntry, 'sourceId' | 'sourceName'> &
+    Partial<Pick<PluginStoreEntry, 'sourceUrl'>>
+): boolean => {
+  if ((entry.sourceId ?? '').trim().toLowerCase() !== DEFAULT_PLUGIN_STORE_SOURCE_ID) {
+    return false;
+  }
+  if (entry.sourceUrl === undefined || entry.sourceUrl === null) {
+    return true;
+  }
+  if (typeof entry.sourceUrl !== 'string') {
+    return false;
+  }
+  const rawSourceUrl = entry.sourceUrl.trim();
+  if (!rawSourceUrl) {
+    return true;
+  }
+  const normalized = normalizePluginStoreSourceURL(rawSourceUrl);
+  return Boolean(normalized) && DEFAULT_PLUGIN_STORE_SOURCE_URLS.includes(normalized);
+};
 
 export const getPluginRepositorySlug = (repository: string): string => {
   const trimmed = repository.trim();
   if (!trimmed) return '';
   const withoutHost = /^https?:\/\/[^/]+\/(.+)$/i.exec(trimmed)?.[1] ?? trimmed;
-  const [owner = '', repo = ''] = withoutHost.replace(/^\/+/, '').split('/');
+  const segments = withoutHost.split('/');
+  const owner = (segments[0] ?? '').trim();
   if (!owner) return '';
-  return repo ? `${owner}/${repo.replace(/\.git$/i, '')}` : owner;
+  if (segments.length === 1) return owner;
+  const repo = (segments[1] ?? '').trim().replace(/\.git$/i, '').trim();
+  if (!repo) return '';
+  return `${owner}/${repo}`;
 };
 
 const GITHUB_OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const GITHUB_REPO_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
 const STRICT_GITHUB_REPOSITORY_PREFIX = 'https://github.com/';
+
+export const isValidGitHubRepositoryOwnerAndRepo = (owner: string, repo: string): boolean =>
+  GITHUB_OWNER_PATTERN.test(owner) &&
+  GITHUB_REPO_PATTERN.test(repo) &&
+  repo !== '.' &&
+  repo !== '..' &&
+  !repo.includes('..');
 
 /**
  * 1:1 client mirror of the backend `CanonicalGitHubRepository` parser
@@ -210,10 +240,7 @@ const isStrictGitHubRepository = (repository: string, owner: string): boolean =>
   }
   if (
     rawRepo.toLowerCase().endsWith('.git') ||
-    !GITHUB_REPO_PATTERN.test(rawRepo) ||
-    rawRepo === '.' ||
-    rawRepo === '..' ||
-    rawRepo.includes('..')
+    !isValidGitHubRepositoryOwnerAndRepo(rawOwner, rawRepo)
   ) {
     return false;
   }
@@ -291,8 +318,7 @@ export const isTrustedOfficialStorePlugin = (entry: PluginStoreEntry): boolean =
 };
 
 export const isOfficialPlugin = (entry: PluginStoreEntry): boolean =>
-  entry.sourceId.trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_ID &&
-  isOfficialRepository(entry.repository);
+  isDefaultPluginStoreSource(entry) && isOfficialRepository(entry.repository);
 
 export const getPluginConfirmToken = (entry: PluginStoreEntry): string =>
   getPluginRepositorySlug(entry.repository) || entry.id;

@@ -73,6 +73,7 @@ import {
   type ReleaseInlineToken,
 } from './releaseNotesFormatter';
 import { isSafeGuideUrl, type SelfUpdateErrorGuidance } from './updateErrorClassifier';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 import styles from './ManagerUpdatePage.module.scss';
 
 export type ManagerUpdateDrawerTab = 'offline' | 'release' | 'settings';
@@ -501,7 +502,8 @@ function DrawerReleaseDetails({
     }
   }, [defaultManualExpanded]);
   const showManualUpgradeContent = !collapsibleManualUpgrade || manualExpanded;
-  const releaseUrl = buildDashboardVersionReleaseURL('manager', info.release.version);
+  const releaseUrl =
+    normalizeSafeHttpUrl(buildDashboardVersionReleaseURL('manager', info.release.version)) ?? '';
   const releaseTag = normalizeDashboardReleaseTag(info.release.version) || info.release.version;
   const dockerImages = info.distribution.docker.images ?? [];
   const registryRepo = dockerRegistry === 'ghcr' ? 'ghcr.io/cpamp-hq/cpamp' : 'seakee/cpamp';
@@ -524,8 +526,13 @@ function DrawerReleaseDetails({
   const summaryText = (info.content.summary[language] || info.content.summary.en || '').trim();
   const releaseNotes = (info.content.notes[language] || info.content.notes.en || '').trim();
   const isSingleLineNotesUrl = /^https?:\/\/\S+$/i.test(releaseNotes);
+  const safeUpgradeGuideUrl = isSafeGuideUrl(info.update.upgrade_guide_url)
+    ? normalizeSafeHttpUrl(info.update.upgrade_guide_url)
+    : null;
   const effectiveReleaseUrl =
-    isSingleLineNotesUrl && isSafeGuideUrl(releaseNotes) ? releaseNotes : releaseUrl;
+    normalizeSafeHttpUrl(
+      isSingleLineNotesUrl && isSafeGuideUrl(releaseNotes) ? releaseNotes : releaseUrl
+    ) ?? '';
   const visibleReleaseNotes = isSingleLineNotesUrl ? '' : releaseNotes;
   const summaryBlocks = useMemo(() => formatReleaseContent(summaryText), [summaryText]);
   const notesBlocks = useMemo(
@@ -597,7 +604,9 @@ function DrawerReleaseDetails({
   const activeAsset =
     selectedAsset && nativeAssets.includes(selectedAsset) ? selectedAsset : '';
   const assetDownloadUrl = activeAsset
-    ? `https://github.com/cpamp-hq/cpamp/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(activeAsset)}`
+    ? (normalizeSafeHttpUrl(
+        `https://github.com/cpamp-hq/cpamp/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(activeAsset)}`
+      ) ?? '')
     : '';
   const assetClassification = classifyNativeAsset(activeAsset);
   const parsedHostPlatform = parseHostPlatform(hostPlatform);
@@ -693,11 +702,11 @@ function DrawerReleaseDetails({
             <p>{t('manager_updates.migration')}</p>
           </DrawerNotice>
         )}
-        {upgradeAllowed && !direct && isSafeGuideUrl(info.update.upgrade_guide_url) && (
+        {upgradeAllowed && !direct && safeUpgradeGuideUrl && (
           <div className={styles.drawerActionRow}>
             <a
               className="btn btn-primary btn-sm"
-              href={info.update.upgrade_guide_url}
+              href={safeUpgradeGuideUrl}
               target="_blank"
               rel="noopener noreferrer"
             >
@@ -1029,10 +1038,10 @@ function DrawerReleaseDetails({
                 ) : null}
               </>
             )}
-            {isSafeGuideUrl(info.update.upgrade_guide_url) && (
+            {safeUpgradeGuideUrl && (
               <a
                 className={styles.guideLink}
-                href={info.update.upgrade_guide_url}
+                href={safeUpgradeGuideUrl}
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -1088,14 +1097,17 @@ export function OfflineSlotPackageGuide({
     };
   }, []);
 
-  const hasDirectDownload = Boolean(guidance.directDownloadUrl && guidance.matchedFilename);
+  const safeDirectDownloadUrl = normalizeSafeHttpUrl(guidance.directDownloadUrl);
+  const safeMirrorDownloadUrl = normalizeSafeHttpUrl(guidance.mirrorDownloadUrl);
+  const safeReleasesUrl = normalizeSafeHttpUrl(guidance.releasesUrl);
+  const hasDirectDownload = Boolean(safeDirectDownloadUrl && guidance.matchedFilename);
   const effectivePresets =
     cdnPresets && cdnPresets.length > 0 ? cdnPresets : DEFAULT_SLOT_CDN_PRESETS;
   const canCustomizeMirror = Boolean(hasDirectDownload && onCdnPrefixChange);
   const showMirrorEditor = Boolean(
     canCustomizeMirror && (mirrorEditorOpen || guidance.customPrefixInvalid)
   );
-  const copyTargetUrl = guidance.mirrorDownloadUrl || guidance.directDownloadUrl;
+  const copyTargetUrl = safeMirrorDownloadUrl || safeDirectDownloadUrl || '';
 
   const handleCopyDownloadLink = async () => {
     if (!copyTargetUrl) return;
@@ -1135,10 +1147,10 @@ export function OfflineSlotPackageGuide({
       </code>
 
       <div className={styles.offlinePackageActions}>
-        {hasDirectDownload && (
+        {hasDirectDownload && safeDirectDownloadUrl && (
           <a
             className="btn btn-secondary btn-xs"
-            href={guidance.directDownloadUrl}
+            href={safeDirectDownloadUrl}
             target="_blank"
             rel="noopener noreferrer"
           >
@@ -1146,10 +1158,10 @@ export function OfflineSlotPackageGuide({
             {t('manager_updates.offline_package_download_github')}
           </a>
         )}
-        {hasDirectDownload && guidance.mirrorDownloadUrl && (
+        {hasDirectDownload && safeMirrorDownloadUrl && (
           <a
             className="btn btn-secondary btn-xs"
-            href={guidance.mirrorDownloadUrl}
+            href={safeMirrorDownloadUrl}
             target="_blank"
             rel="noopener noreferrer"
           >
@@ -1197,15 +1209,17 @@ export function OfflineSlotPackageGuide({
             {t('manager_updates.offline_package_customize_mirror')}
           </button>
         )}
-        <a
-          className={styles.secondaryLink}
-          href={guidance.releasesUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          {t('manager_updates.offline_package_releases_link')}
-          <IconExternalLink size={13} aria-hidden="true" />
-        </a>
+        {safeReleasesUrl && (
+          <a
+            className={styles.secondaryLink}
+            href={safeReleasesUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {t('manager_updates.offline_package_releases_link')}
+            <IconExternalLink size={13} aria-hidden="true" />
+          </a>
+        )}
       </div>
 
       {showMirrorEditor && onCdnPrefixChange && (
@@ -1360,11 +1374,12 @@ export function ManagerUpdateDrawer({
   );
   const offlineVersionTrimmed = offlineVersion.trim();
   const displayVersion = runningVersion || currentVersion;
-  const currentRelease = buildDashboardVersionReleaseURL(
-    'manager',
-    runningVersion || status?.current_version
+  const currentRelease = normalizeSafeHttpUrl(
+    buildDashboardVersionReleaseURL('manager', runningVersion || status?.current_version)
   );
-  const panelRelease = buildDashboardVersionReleaseURL('manager', panelVersion);
+  const panelRelease = normalizeSafeHttpUrl(
+    buildDashboardVersionReleaseURL('manager', panelVersion)
+  );
   const normalizedServerTag = normalizeDashboardReleaseTag(
     runningVersion || status?.current_version
   );

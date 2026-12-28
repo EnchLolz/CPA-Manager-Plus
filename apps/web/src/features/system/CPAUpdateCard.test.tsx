@@ -196,6 +196,16 @@ describe('CPA update product controls', () => {
       (node) => node.type === 'a' && text(node) === en.cpa_updates.official_releases
     );
     expect(fallback.props.href).toBe('https://github.com/router-for-me/CLIProxyAPI/releases');
+    await render(
+      flowState({
+        status: updateStatus({
+          release_url: 'javascript:alert(1)',
+        }),
+      })
+    );
+    expect(
+      renderer!.root.findAll((node) => node.type === 'a' && node.props.href === 'javascript:alert(1)')
+    ).toHaveLength(0);
   });
 
   it('hides discovery metadata for version B when the prepared intent targets version A', async () => {

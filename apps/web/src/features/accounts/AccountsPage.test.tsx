@@ -28735,6 +28735,111 @@ describe('AccountsPage replacement flows', () => {
       expect(storage.getItem('accounts.oauthReauthSessions.v1')).toBeNull();
       expect(mocks.navigate).not.toHaveBeenCalled();
     });
+
+    it('unmounts AccountPluginTab when RouteActivityContext becomes inactive and remounts when active again', async () => {
+      vi.stubGlobal('window', {
+        location: { origin: 'http://cpa-a.local:8317', hash: '', pathname: '/accounts', search: '' },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      });
+      const wbFile = {
+        name: 'wb-activity.json',
+        type: 'wb',
+        provider: 'wb',
+        auth_index: 'auth-wb-activity',
+        account: 'wb-activity@example.com',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      } as AuthFileItem;
+      const wbKey = getAuthFileSelectionKey(wbFile);
+      const makeWbPlugin = (id: string) => ({
+        id,
+        priority: 10,
+        runtimeGeneration: 1,
+        artifactSha256: 'a'.repeat(64),
+        path: `plugins/${id}`,
+        configured: true,
+        registered: true,
+        enabled: true,
+        effectiveEnabled: true,
+        supportsOAuth: true,
+        oauthProvider: 'wb',
+        oauthProviders: ['wb'],
+        credentialProvider: 'wb',
+        logo: '',
+        configFields: [],
+        menus: [],
+        metadata: { name: id },
+      });
+      mocks.supportsPlugin = true;
+      mocks.files = [wbFile];
+      mocks.authFilesList.mockResolvedValue({ files: [wbFile] });
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [makeWbPlugin('wb-plugin-activity')],
+        manifestsByPluginId: {
+          'wb-plugin-activity': {
+            schemaVersion: 1,
+            drawerTabs: [
+              {
+                id: 'activity-tab',
+                target: 'account-detail',
+                label: { en: 'Activity Tab' },
+                providers: ['wb'],
+                entry: '/v0/resource/plugins/wb-plugin-activity/tabs/activity.html',
+                order: 10,
+              },
+            ],
+          },
+        },
+        status: 'loaded',
+        loading: false,
+        loaded: true,
+        error: null,
+        manifestsSettled: true,
+        ensureLoaded: vi.fn(async () => undefined),
+      };
+      mocks.location = {
+        pathname: '/accounts',
+        search: `?account=${encodeURIComponent(wbKey)}&tab=plugin%3Awb-plugin-activity%3Aactivity-tab`,
+      };
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <RouteActivityContext.Provider value={true}>
+            <AccountsPage />
+          </RouteActivityContext.Provider>
+        );
+        await flushPromises();
+      });
+      mountedAccountsRenderers.add(renderer);
+      await flushPromises();
+      expect(renderer.root.findAllByType(AccountPluginTab)).toHaveLength(1);
+
+      await act(async () => {
+        renderer.update(
+          <RouteActivityContext.Provider value={false}>
+            <AccountsPage />
+          </RouteActivityContext.Provider>
+        );
+        await flushPromises();
+      });
+      await flushPromises();
+      expect(renderer.root.findAllByType(AccountPluginTab)).toHaveLength(0);
+
+      await act(async () => {
+        renderer.update(
+          <RouteActivityContext.Provider value={true}>
+            <AccountsPage />
+          </RouteActivityContext.Provider>
+        );
+        await flushPromises();
+      });
+      await flushPromises();
+      expect(renderer.root.findAllByType(AccountPluginTab)).toHaveLength(1);
+    });
   });
 
   describe('Claude list quota lifecycle forecast consistency', () => {
