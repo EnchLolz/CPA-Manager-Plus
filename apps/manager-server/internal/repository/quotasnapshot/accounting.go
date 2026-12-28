@@ -3,7 +3,9 @@ package quotasnapshot
 import (
 	"context"
 	"database/sql"
+	"math"
 	"strings"
+	"sync"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 )
@@ -37,6 +39,18 @@ type projectionCycle struct {
 	closedObservedMS int64 // lifecycle closure witness, scoped to the field source
 }
 
+type legacyRecoveryKey struct {
+	snapshotID int64
+	bound      int64
+}
+
+type legacyRecoveryResult struct {
+	start int64
+	end   int64
+	acc   string
+	ok    bool
+}
+
 type projectionTrack struct {
 	query                          QuotaProjectionQuery
 	selected                       model.AccountQuotaSnapshot
@@ -45,27 +59,152 @@ type projectionTrack struct {
 	incomplete, previousIncomplete bool
 	samples, previousSamples       []projectionSample
 	legacyOpeningBlocked           bool
+	legacyRecoveryMemo             map[legacyRecoveryKey]legacyRecoveryResult
 }
 
 type projectionSample struct {
 	model.AccountQuotaSnapshot
-	late                 bool // cannot establish a refill or a forecast baseline
-	canonicalized        bool // stored geometry did not match the input fingerprint
-	linkedHistoryOpening bool // late Codex header explicitly linked by the cycle's first observation
+	late                  bool // cannot establish a refill or a forecast baseline
+	canonicalized         bool // stored geometry did not match the input fingerprint
+	canonicalizationReady bool // canonicalization check has completed after rows.Close()
+	linkedHistoryOpening  bool // late Codex header explicitly linked by the cycle's first observation
 }
 
+type canonicalRecoveryKey struct {
+	id                int64
+	contentHash       string
+	provider          string
+	providerWindowID  string
+	windowMode        string
+	boundaryAccuracy  string
+	source            string
+	inventoryScopeKey string
+	hasStart          bool
+	cycleStartMS      int64
+	hasEnd            bool
+	cycleEndMS        int64
+	hasDuration       bool
+	durationSeconds   int64
+	hasUsed           bool
+	usedBits          uint64
+	hasRemaining      bool
+	remainingBits     uint64
+}
+
+type canonicalRecoveryEntry struct {
+	canonicalized bool
+	recovered     bool
+	origStart     int64
+	origEnd       int64
+	origAccuracy  string
+}
+
+type canonicalRecoveryCache struct {
+	mu    sync.RWMutex
+	limit int
+	curr  map[canonicalRecoveryKey]canonicalRecoveryEntry
+	prev  map[canonicalRecoveryKey]canonicalRecoveryEntry
+}
+
+func newCanonicalRecoveryCache(limit int) *canonicalRecoveryCache {
+	if limit <= 0 {
+		limit = 16384
+	}
+	half := max(limit/2, 1)
+	return &canonicalRecoveryCache{
+		limit: half,
+		curr:  make(map[canonicalRecoveryKey]canonicalRecoveryEntry, min(half, 1024)),
+		prev:  make(map[canonicalRecoveryKey]canonicalRecoveryEntry),
+	}
+}
+
+func (c *canonicalRecoveryCache) get(key canonicalRecoveryKey) (canonicalRecoveryEntry, bool) {
+	if c == nil {
+		return canonicalRecoveryEntry{}, false
+	}
+	c.mu.RLock()
+	if entry, ok := c.curr[key]; ok {
+		c.mu.RUnlock()
+		return entry, true
+	}
+	entry, ok := c.prev[key]
+	c.mu.RUnlock()
+	if !ok {
+		return canonicalRecoveryEntry{}, false
+	}
+	c.put(key, entry)
+	return entry, true
+}
+
+func (c *canonicalRecoveryCache) put(key canonicalRecoveryKey, entry canonicalRecoveryEntry) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if len(c.curr) >= c.limit {
+		c.prev = c.curr
+		c.curr = make(map[canonicalRecoveryKey]canonicalRecoveryEntry, min(c.limit, 1024))
+	}
+	c.curr[key] = entry
+	c.mu.Unlock()
+}
+
+func makeCanonicalRecoveryKey(s model.AccountQuotaSnapshot) canonicalRecoveryKey {
+	key := canonicalRecoveryKey{
+		id:                s.ID,
+		contentHash:       s.ContentHash,
+		provider:          s.Provider,
+		providerWindowID:  s.ProviderWindowID,
+		windowMode:        s.WindowMode,
+		boundaryAccuracy:  s.BoundaryAccuracy,
+		source:            s.Source,
+		inventoryScopeKey: s.InventoryScopeKey,
+	}
+	if s.CycleStartMS != nil {
+		key.hasStart = true
+		key.cycleStartMS = *s.CycleStartMS
+	}
+	if s.CycleEndMS != nil {
+		key.hasEnd = true
+		key.cycleEndMS = *s.CycleEndMS
+	}
+	if s.DurationSeconds != nil {
+		key.hasDuration = true
+		key.durationSeconds = *s.DurationSeconds
+	}
+	if s.UsedPercent != nil {
+		key.hasUsed = true
+		key.usedBits = math.Float64bits(*s.UsedPercent)
+	}
+	if s.RemainingPercent != nil {
+		key.hasRemaining = true
+		key.remainingBits = math.Float64bits(*s.RemainingPercent)
+	}
+	return key
+}
 const projectionFingerprintColumns = `, s.content_hash, s.window_kind, s.model_scope_kind,
 	coalesce(s.model_scope_key, ''), coalesce(s.model_ids_json, ''), s.scope_fingerprint,
 	coalesce(o.inventory_scope_key, ''), coalesce(s.source_observation_id, ''),
 	s.used_value, s.limit_value, coalesce(s.quota_unit, ''), s.reset_credits_available,
 	coalesce(s.reset_credits_json, ''), coalesce(s.plan_type, ''), coalesce(s.window_label, ''), coalesce(s.description, '')`
 
+type QuotaProjectionOptions struct {
+	SkipPreviousPeriodEvidence bool
+}
+
 // ProjectQuotaWindows reconstructs current accounting and forecast views from
 // existing evidence. Each batch uses bounded indexed lookups; it does not read
 // every row in an account and does not consult ancestor cycles for a local row.
 func (r *repository) ProjectQuotaWindows(ctx context.Context, queries []QuotaProjectionQuery) (map[QuotaProjectionQuery]QuotaProjection, error) {
+	return r.ProjectQuotaWindowsWithOptions(ctx, queries, QuotaProjectionOptions{})
+}
+
+func (r *repository) ProjectQuotaWindowsWithOptions(ctx context.Context, queries []QuotaProjectionQuery, opts QuotaProjectionOptions) (map[QuotaProjectionQuery]QuotaProjection, error) {
 	result := make(map[QuotaProjectionQuery]QuotaProjection, len(queries))
 	for from := 0; from < len(queries); from += projectionBatchSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		tracks, err := r.loadProjectionTracks(ctx, queries[from:min(from+projectionBatchSize, len(queries))])
 		if err != nil {
 			return nil, err
@@ -83,12 +222,21 @@ func (r *repository) ProjectQuotaWindows(ctx context.Context, queries []QuotaPro
 			return nil, err
 		}
 		for i := range tracks {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if track := &tracks[i]; track.selected.ID != 0 {
-				result[track.query] = track.project()
+				proj, projErr := track.project(ctx)
+				if projErr != nil {
+					return nil, projErr
+				}
+				result[track.query] = proj
 			}
 		}
-		if err := r.projectPreviousPeriods(ctx, tracks, result); err != nil {
-			return nil, err
+		if !opts.SkipPreviousPeriodEvidence {
+			if err := r.projectPreviousPeriods(ctx, tracks, result); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return result, nil
@@ -247,7 +395,7 @@ func (r *repository) loadProjectionSamples(ctx context.Context, tracks []project
 		if err != nil {
 			return err
 		}
-		if err := collectProjectionSamples(rows, tracks); err != nil {
+		if err := r.collectProjectionSamples(ctx, rows, tracks); err != nil {
 			return err
 		}
 	}
@@ -269,8 +417,11 @@ func (r *repository) rejectLegacyActiveOpeningConflicts(ctx context.Context, tra
 		if floor >= cycle.firstObservedMS {
 			continue
 		}
-		if _, _, ok := t.legacyAntigravityPeriod(cycle, t.samples, t.samples, t.previousHead(), nil); ok {
+		if _, _, ok := t.legacyAntigravityPeriod(ctx, cycle, t.samples, t.samples, t.previousHead(), nil); ok {
 			args = append(args, i, t.selected.ID, floor, cycle.firstObservedMS-1)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 	if len(args) == 0 {
@@ -324,10 +475,14 @@ func (r *repository) loadLateProjectionSamples(ctx context.Context, tracks []pro
 	if err != nil {
 		return err
 	}
-	return collectProjectionSamples(rows, tracks)
+	return r.collectProjectionSamples(ctx, rows, tracks)
 }
 
 func (r *repository) queryLateProjectionSamples(ctx context.Context, args []any, limit int) (*sql.Rows, error) {
+	cyclePred := `+h.cycle_id is null`
+	if r.hasUnassignedWindowIndex(ctx) {
+		cyclePred = `h.cycle_id is null`
+	}
 	return r.db.QueryContext(ctx, `with requests(k, snapshot, from_ms, through_ms) as (values `+projectionValues(len(args)/4, 4)+`)
 		select q.k, -1, s.id, 0, s.observed_at_ms, s.source, s.window_mode, s.boundary_accuracy,
 			s.cycle_start_ms, s.cycle_end_ms, s.duration_seconds, s.used_percent, s.remaining_percent, 1`+projectionFingerprintColumns+`
@@ -339,7 +494,7 @@ func (r *repository) queryLateProjectionSamples(ctx context.Context, args []any,
 				and h.provider_window_id = seed.provider_window_id and h.model_scope_kind = seed.model_scope_kind
 				and h.model_scope_key is seed.model_scope_key and h.scope_fingerprint = seed.scope_fingerprint
 				and h.observed_at_ms between max(q.from_ms,a.activated_at_ms) and q.through_ms
-				and h.cycle_id is null and h.activation_id is null and h.observation_id is not null
+				and `+cyclePred+` and h.activation_id is null and h.observation_id is not null
 				and h.boundary_accuracy in ('exact','derived')
 				and exists (select 1 from account_quota_observations o
 					where o.id = h.observation_id and o.inventory_scope_key = (
@@ -350,13 +505,12 @@ func (r *repository) queryLateProjectionSamples(ctx context.Context, args []any,
 		order by q.k, s.observed_at_ms desc, s.id desc`, append(args, limit+1)...)
 }
 
-func collectProjectionSamples(rows *sql.Rows, tracks []projectionTrack) error {
-	defer rows.Close()
+func (r *repository) collectProjectionSamples(ctx context.Context, rows *sql.Rows, tracks []projectionTrack) error {
 	lastTrack, lastFragment, n := -1, -2, 0
 	for rows.Next() {
-		var i, fragment int
 		i, fragment, s, err := scanProjectionSample(rows, tracks, false)
 		if err != nil {
+			_ = rows.Close()
 			return err
 		}
 		if i != lastTrack || fragment != lastFragment {
@@ -384,7 +538,23 @@ func collectProjectionSamples(rows *sql.Rows, tracks []projectionTrack) error {
 			t.previousSamples = append(t.previousSamples, s)
 		}
 	}
-	return rows.Err()
+	rowsErr := rows.Err()
+	closeErr := rows.Close()
+	if rowsErr != nil {
+		return rowsErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	for i := range tracks {
+		if err := r.resolveProjectionSamplesCanonicalization(ctx, tracks[i].samples); err != nil {
+			return err
+		}
+		if err := r.resolveProjectionSamplesCanonicalization(ctx, tracks[i].previousSamples); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func scanProjectionSample(rows *sql.Rows, tracks []projectionTrack, includeHistoryOpening bool) (i, fragment int, s projectionSample, err error) {
@@ -405,39 +575,196 @@ func scanProjectionSample(rows *sql.Rows, tracks []projectionTrack, includeHisto
 	s.Provider, s.ProviderWindowID = tracks[i].selected.Provider, tracks[i].selected.ProviderWindowID
 	s.CycleStartMS, s.CycleEndMS, s.DurationSeconds = int64Pointer(start), int64Pointer(end), int64Pointer(duration)
 	s.UsedPercent, s.RemainingPercent = float64Pointer(used), float64Pointer(remaining)
-	if !s.late && (s.Provider == "antigravity" || (s.Provider == "claude" && !isClaudeSharedSnapshot(s.AccountQuotaSnapshot))) {
+	if needsCanonicalizationCheck(s) {
 		s.UsedValue, s.LimitValue = float64Pointer(usedValue), float64Pointer(limitValue)
 		s.ResetCreditsAvailable = int64Pointer(resetCredits)
+	} else {
+		s.canonicalizationReady = true
+	}
+	return
+}
+
+func needsCanonicalizationCheck(s projectionSample) bool {
+	return !s.late && (s.Provider == "antigravity" || (s.Provider == "claude" && !isClaudeSharedSnapshot(s.AccountQuotaSnapshot)))
+}
+
+func (r *repository) resolveProjectionSamplesCanonicalization(ctx context.Context, samples []projectionSample) error {
+	if len(samples) == 0 {
+		return nil
+	}
+	var cycleHints map[int64][]int64
+	var cycleMisses map[int64]int
+	var outsideShiftByCycle map[int64]int64
+	var outsideShiftProbed map[int64]bool
+
+	for idx := range samples {
+		s := &samples[idx]
+		if s.canonicalizationReady || !needsCanonicalizationCheck(*s) {
+			s.canonicalizationReady = true
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// Shared Claude snapshots already preserve original input timing.
 		// Other refill providers could have canonicalized geometry in earlier
 		// versions; require either an exact fingerprint match or a verified
 		// small-jitter shift witness before trusting stored timing.
 		if s.ContentHash == "" {
 			s.canonicalized = true
-		} else if model.QuotaSnapshotContentHash(s.AccountQuotaSnapshot) != s.ContentHash {
-			s.canonicalized = !recoverCanonicalizedProjectionSample(&s)
+			s.canonicalizationReady = true
+			continue
+		}
+		cacheKey := makeCanonicalRecoveryKey(s.AccountQuotaSnapshot)
+		if entry, ok := r.canonicalCache.get(cacheKey); ok {
+			s.canonicalized = entry.canonicalized
+			if entry.recovered {
+				origStart, origEnd := entry.origStart, entry.origEnd
+				s.CycleStartMS = &origStart
+				s.CycleEndMS = &origEnd
+				s.BoundaryAccuracy = entry.origAccuracy
+			}
+			s.canonicalizationReady = true
+			continue
+		}
+		if model.QuotaSnapshotContentHash(s.AccountQuotaSnapshot) == s.ContentHash {
+			s.canonicalized = false
+			s.canonicalizationReady = true
+			r.canonicalCache.put(cacheKey, canonicalRecoveryEntry{canonicalized: false})
+			continue
+		}
+		if legacySnapshotContentHash(s.AccountQuotaSnapshot) == s.ContentHash {
+			s.canonicalized = true
+			s.canonicalizationReady = true
+			r.canonicalCache.put(cacheKey, canonicalRecoveryEntry{canonicalized: true})
+			continue
+		}
+		if outsideShift, hasOutside := outsideShiftByCycle[s.CycleID]; hasOutside && matchesExactShift(s.AccountQuotaSnapshot, outsideShift) {
+			s.canonicalized = true
+			s.canonicalizationReady = true
+			r.canonicalCache.put(cacheKey, canonicalRecoveryEntry{canonicalized: true})
+			continue
+		}
+		var hints []int64
+		if cycleHints != nil {
+			hints = cycleHints[s.CycleID]
+		}
+		recovered, delta, err := recoverCanonicalizedProjectionSample(ctx, s, hints)
+		if err != nil {
+			return err
+		}
+		if recovered {
+			s.canonicalized = false
+			s.canonicalizationReady = true
+			r.canonicalCache.put(cacheKey, canonicalRecoveryEntry{
+				canonicalized: false,
+				recovered:     true,
+				origStart:     *s.CycleStartMS,
+				origEnd:       *s.CycleEndMS,
+				origAccuracy:  s.BoundaryAccuracy,
+			})
+			if delta != 0 {
+				if cycleHints == nil {
+					cycleHints = make(map[int64][]int64)
+				}
+				cycleHints[s.CycleID] = appendUniqueDeltaHint(cycleHints[s.CycleID], delta)
+			}
+			continue
+		}
+		s.canonicalized = true
+		s.canonicalizationReady = true
+		r.canonicalCache.put(cacheKey, canonicalRecoveryEntry{canonicalized: true})
+		if s.Provider == "antigravity" && isReliableLifecycleBoundary(s.AccountQuotaSnapshot) {
+			if cycleMisses == nil {
+				cycleMisses = make(map[int64]int)
+			}
+			cycleMisses[s.CycleID]++
+			if cycleMisses[s.CycleID] >= 2 && !outsideShiftProbed[s.CycleID] {
+				if outsideShiftProbed == nil {
+					outsideShiftProbed = make(map[int64]bool)
+				}
+				outsideShiftProbed[s.CycleID] = true
+				origStart, _, _, ok := model.RecoverCanonicalizedQuotaSnapshotBoundaryContext(
+					ctx,
+					s.AccountQuotaSnapshot,
+					legacyAntigravityIdleShiftMS,
+					false,
+				)
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if ok {
+					if shift := origStart - *s.CycleStartMS; absInt64(shift) > projectionRoundingJitterMS {
+						if outsideShiftByCycle == nil {
+							outsideShiftByCycle = make(map[int64]int64)
+						}
+						outsideShiftByCycle[s.CycleID] = shift
+					}
+				}
+			}
 		}
 	}
-	return
+	return nil
 }
 
-func recoverCanonicalizedProjectionSample(s *projectionSample) bool {
-	if !isReliableLifecycleBoundary(s.AccountQuotaSnapshot) {
+func appendUniqueDeltaHint(hints []int64, delta int64) []int64 {
+	for _, existing := range hints {
+		if existing == delta {
+			return hints
+		}
+	}
+	if len(hints) >= 4 {
+		copy(hints[1:], hints[:3])
+		hints[0] = delta
+		return hints
+	}
+	return append(hints, delta)
+}
+
+func matchesExactShift(snapshot model.AccountQuotaSnapshot, shiftMS int64) bool {
+	if snapshot.ContentHash == "" || snapshot.CycleStartMS == nil || snapshot.CycleEndMS == nil {
 		return false
 	}
-	allowSubsecond := s.Provider == "claude" || *s.CycleStartMS%1000 != 0 || *s.CycleEndMS%1000 != 0
-	origStart, origEnd, origAccuracy, ok := model.RecoverCanonicalizedQuotaSnapshotBoundary(
+	origStart, origEnd := *snapshot.CycleStartMS+shiftMS, *snapshot.CycleEndMS+shiftMS
+	if origStart <= 0 || origEnd <= origStart {
+		return false
+	}
+	candidate := snapshot
+	candidate.CycleStartMS = &origStart
+	candidate.CycleEndMS = &origEnd
+	if model.QuotaSnapshotContentHash(candidate) == snapshot.ContentHash {
+		return true
+	}
+	if candidate.BoundaryAccuracy == "exact" {
+		candidate.BoundaryAccuracy = "derived"
+		return model.QuotaSnapshotContentHash(candidate) == snapshot.ContentHash
+	}
+	return false
+}
+
+func recoverCanonicalizedProjectionSample(ctx context.Context, s *projectionSample, hints []int64) (bool, int64, error) {
+	if !isReliableLifecycleBoundary(s.AccountQuotaSnapshot) {
+		return false, 0, nil
+	}
+	baseStart := *s.CycleStartMS
+	allowSubsecond := s.Provider == "claude" || baseStart%1000 != 0 || *s.CycleEndMS%1000 != 0
+	origStart, origEnd, origAccuracy, ok := model.RecoverCanonicalizedQuotaSnapshotBoundaryContext(
+		ctx,
 		s.AccountQuotaSnapshot,
 		projectionRoundingJitterMS,
 		allowSubsecond,
+		hints...,
 	)
+	if err := ctx.Err(); err != nil {
+		return false, 0, err
+	}
 	if !ok {
-		return false
+		return false, 0, nil
 	}
 	s.CycleStartMS = &origStart
 	s.CycleEndMS = &origEnd
 	s.BoundaryAccuracy = origAccuracy
-	return true
+	return true, origStart - baseStart, nil
 }
 
 func (t *projectionTrack) lateBelongsTo(s projectionSample, c projectionCycle) bool {

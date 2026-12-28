@@ -1,6 +1,10 @@
 package quotasnapshot
 
-import "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+import (
+	"context"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+)
 
 // Bound compatibility work to a short idle transition; do not reinterpret
 // arbitrary mid-period changes or search a complete provider window.
@@ -22,7 +26,7 @@ func (t *projectionTrack) legacyActiveTailGuard(s projectionSample) bool {
 // confirm the same later boundary; every remaining attached row is then checked
 // against it. Missing boundaries, refills and conflicting samples are left to
 // the normal proof rules. Neither cycle records nor snapshots are rewritten.
-func (t *projectionTrack) legacyAntigravityPeriod(c projectionCycle, samples, guards []projectionSample, older, newer *projectionCycle) (projectionCycle, []projectionSample, bool) {
+func (t *projectionTrack) legacyAntigravityPeriod(ctx context.Context, c projectionCycle, samples, guards []projectionSample, older, newer *projectionCycle) (projectionCycle, []projectionSample, bool) {
 	if t.selected.Provider != "antigravity" || t.selected.WindowMode != "fixed" || !validProjectionCycle(c) ||
 		c.ActualStartMS != *c.ScheduledStartMS || (c.State != "active" && c.EndReason != "scheduled") {
 		return c, samples, false
@@ -73,10 +77,26 @@ func (t *projectionTrack) legacyAntigravityPeriod(c projectionCycle, samples, gu
 		if newStart != start || newEnd != end || first.ContentHash == "" {
 			return c, samples, false
 		}
-		var ok bool
-		newStart, newEnd, _, ok = model.RecoverCanonicalizedQuotaSnapshotBoundary(first.AccountQuotaSnapshot, bound, false)
-		if !ok {
-			return c, samples, false
+		memoKey := legacyRecoveryKey{snapshotID: first.ID, bound: bound}
+		if res, cached := t.legacyRecoveryMemo[memoKey]; cached {
+			if !res.ok {
+				return c, samples, false
+			}
+			newStart, newEnd = res.start, res.end
+		} else {
+			var origAcc string
+			var ok bool
+			newStart, newEnd, origAcc, ok = model.RecoverCanonicalizedQuotaSnapshotBoundaryContext(ctx, first.AccountQuotaSnapshot, bound, false)
+			if ctx.Err() != nil {
+				return c, samples, false
+			}
+			if t.legacyRecoveryMemo == nil {
+				t.legacyRecoveryMemo = make(map[legacyRecoveryKey]legacyRecoveryResult)
+			}
+			t.legacyRecoveryMemo[memoKey] = legacyRecoveryResult{start: newStart, end: newEnd, acc: origAcc, ok: ok}
+			if !ok {
+				return c, samples, false
+			}
 		}
 	}
 	if shift := newStart - start; shift <= t.jitterMS() || shift > bound || newEnd-end != shift ||

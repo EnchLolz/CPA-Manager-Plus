@@ -1083,6 +1083,7 @@ func TestMigrateCreatesAccountQuotaSnapshotSchema(t *testing.T) {
 		"idx_quota_snapshots_observation",
 		"idx_quota_snapshots_window_cycle",
 		"idx_quota_snapshots_cycle_evidence",
+		"idx_quota_snapshots_unassigned_window_observed",
 	} {
 		var count int
 		if err := db.QueryRow(`select count(*) from sqlite_master where type = 'index' and name = ?`, name).Scan(&count); err != nil {
@@ -1121,6 +1122,7 @@ func TestMigrateCreatesAccountQuotaSnapshotSchema(t *testing.T) {
 		"idx_quota_snapshots_observation",
 		"idx_quota_snapshots_window_cycle",
 		"idx_quota_snapshots_cycle_evidence",
+		"idx_quota_snapshots_unassigned_window_observed",
 	} {
 		if !indexes[name] {
 			t.Fatalf("account quota snapshot indexes = %#v, missing %s", indexes, name)

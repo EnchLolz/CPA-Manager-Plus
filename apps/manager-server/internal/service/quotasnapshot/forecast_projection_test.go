@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
 
 const projectionTestBase = quotaLifecycleBaseMS
@@ -963,5 +964,100 @@ func TestQuotaProjectionDerivedBatchKeepsReportedBoundaries(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestQuotaProjectionCodexIdleGapPreviousAndApiQueryAfterHeaderJitter(t *testing.T) {
+	const duration = codexWeekSeconds
+	const id = "weekly"
+	oldStart := projectionTestBase
+	oldEnd := oldStart + duration*1000
+	scheduledStart := oldEnd + 2*projectionTestHour // 2h idle gap (> 60s jitter)
+	requestAt := scheduledStart - 1155              // PHX response_header jitter
+	s := newQuotaSnapshotTestService(t, scheduledStart+duration*1000)
+	a := QueryAccount{RowKey: "codex", Provider: "codex", Account: quotaSnapshotTestAccount()}
+
+	writeCodexInspectionWindows(t, s, oldStart+60_000, codexInspectionWindow(id, oldStart, duration, 75, nil))
+	// Idle 0% poll after previous cycle expired keeps AccountingCycle nil and PreviousCycle forecastEligible.
+	writeCodexInspectionWindows(t, s, oldEnd+projectionTestHour, codexInspectionWindow(id, oldEnd+projectionTestHour, duration, 0, nil))
+	idle := queryProjection(t, s, a, oldEnd+projectionTestHour, id)
+	if idle.AccountingCycle != nil || idle.ForecastSegment == nil || idle.ForecastSegment.TransitionKind != "provisional" ||
+		idle.PreviousCycle == nil || !idle.PreviousCycle.ForecastEligible || idle.PreviousCycle.EndReason != "scheduled" {
+		t.Fatalf("idle codex state unexpected: accounting=%+v forecast=%+v previous=%+v", idle.AccountingCycle, idle.ForecastSegment, idle.PreviousCycle)
+	}
+
+	// Opening header starts the new weekly cycle with -1155ms jitter and exposes the complete scheduled prior across the 2h idle gap.
+	if err := s.WriteUsageEvents(context.Background(), []usage.Event{{
+		TimestampMS: requestAt, Provider: "codex", Model: "gpt-5.6-sol", AnalyticsModel: "gpt-5.6-sol",
+		AuthFileSnapshot: a.Account.AuthFileSnapshot, AuthProviderSnapshot: "codex", AuthIndex: a.Account.AuthIndex,
+		AccountSnapshot: a.Account.AccountSnapshot, RequestID: "codex-weekly-open",
+		ResponseMetadata: &usage.ResponseHeaderMetadata{Quota: &usage.HeaderQuotaMetadata{
+			PlanType: "pro", Secondary: &usage.HeaderQuotaWindow{
+				UsedPercent: float64Pointer(0), ResetAtMS: scheduledStart + duration*1000, WindowMinutes: float64Pointer(10080),
+			},
+		}},
+	}}); err != nil {
+		t.Fatalf("write codex weekly header: %v", err)
+	}
+	// Later api_query/inspection refresh at 11% must keep the jittered cycle confirmed (never demote to provisional).
+	writeCodexInspectionWindows(t, s, scheduledStart+10*60_000, codexInspectionWindow(id, scheduledStart, duration, 11, nil))
+	w := queryProjection(t, s, a, scheduledStart+10*60_000, id)
+	if c, f := w.AccountingCycle, w.ForecastSegment; c == nil || !c.Complete || c.PreviousStartMS == nil || c.PreviousEndMS == nil ||
+		*c.PreviousStartMS != oldStart || *c.PreviousEndMS != oldEnd ||
+		f == nil || !f.Eligible || f.TransitionKind != "scheduled" || f.UsedPercent != 11 {
+		t.Fatalf("codex idle-gap prior or post-header inspection regressed: accounting=%+v forecast=%+v", c, f)
+	}
+
+	// List-mode skip of previous_period evidence preserves AccountingCycle (with PreviousStartMS/EndMS) and ForecastSegment.
+	skip := false
+	res, err := s.Query(context.Background(), QueryRequest{
+		Accounts:                      []QueryAccount{a},
+		NowMS:                         scheduledStart + 10*60_000,
+		IncludePreviousPeriodEvidence: &skip,
+	})
+	if err != nil || len(res.Items) != 1 || len(res.Items[0].Windows) != 1 {
+		t.Fatalf("query without previous_period evidence failed: res=%+v err=%v", res, err)
+	}
+	listWin := res.Items[0].Windows[0]
+	if listWin.AccountingCycle == nil || listWin.AccountingCycle.PreviousPeriod != nil ||
+		listWin.AccountingCycle.PreviousStartMS == nil || *listWin.AccountingCycle.PreviousStartMS != oldStart ||
+		listWin.ForecastSegment == nil || !listWin.ForecastSegment.Eligible {
+		t.Fatalf("list-mode skip broke accounting/forecast: %+v", listWin)
+	}
+
+	// Exercise the codex five-hour response_header jitter pull (c.ActualStartMS == requestAt != scheduledStart)
+	// and verify a subsequent api_query/inspection poll keeps AccountingCycle and ForecastSegment confirmed,
+	// and that IncludePreviousPeriodEvidence=true populates PreviousPeriod while false omits only PreviousPeriod.
+	const fiveH = codexFiveHourSeconds
+	fiveOldStart := projectionTestBase
+	fiveOldEnd := fiveOldStart + fiveH*1000
+	fiveSchedStart := fiveOldEnd + 2*projectionTestHour
+	fiveReqAt := fiveSchedStart - 1155
+	s5 := newQuotaSnapshotTestService(t, fiveSchedStart+fiveH*1000)
+	writeCodexFiveHourHeader(t, s5, fiveOldStart+60_000, fiveOldStart, 60, nil)
+	writeCodexFiveHourHeader(t, s5, fiveReqAt, fiveSchedStart, 0, nil)
+	writeCodexInspectionWindows(t, s5, fiveSchedStart+10*60_000, codexInspectionWindow("five-hour", fiveSchedStart, fiveH, 11, nil))
+	w5Full := queryProjection(t, s5, a, fiveSchedStart+10*60_000, "five-hour")
+	if c, f := w5Full.AccountingCycle, w5Full.ForecastSegment; c == nil || !c.Complete ||
+		c.StartMS != fiveReqAt || c.PreviousStartMS == nil || *c.PreviousStartMS != fiveOldStart ||
+		c.PreviousPeriod == nil || c.PreviousPeriod.StartMS != fiveOldStart || c.PreviousPeriod.EndMS != fiveOldEnd ||
+		f == nil || !f.Eligible || f.TransitionKind != "scheduled" || f.UsedPercent != 11 {
+		t.Fatalf("codex 5h post-header inspection or full previous_period failed: accounting=%+v forecast=%+v", c, f)
+	}
+	skip5 := false
+	res5Light, err := s5.Query(context.Background(), QueryRequest{
+		Accounts:                      []QueryAccount{a},
+		NowMS:                         fiveSchedStart + 10*60_000,
+		IncludePreviousPeriodEvidence: &skip5,
+	})
+	if err != nil || len(res5Light.Items) != 1 || len(res5Light.Items[0].Windows) != 1 {
+		t.Fatalf("codex 5h light query failed: res=%+v err=%v", res5Light, err)
+	}
+	w5Light := res5Light.Items[0].Windows[0]
+	if w5Light.AccountingCycle == nil || w5Light.AccountingCycle.PreviousPeriod != nil ||
+		w5Light.AccountingCycle.StartMS != fiveReqAt ||
+		w5Light.AccountingCycle.PreviousStartMS == nil || *w5Light.AccountingCycle.PreviousStartMS != fiveOldStart ||
+		w5Light.ForecastSegment == nil || !w5Light.ForecastSegment.Eligible {
+		t.Fatalf("codex 5h light query parity failed: %+v", w5Light)
 	}
 }

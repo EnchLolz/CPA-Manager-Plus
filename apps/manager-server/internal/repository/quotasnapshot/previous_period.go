@@ -43,12 +43,18 @@ func (r *repository) projectPreviousPeriods(ctx context.Context, tracks []projec
 		return err
 	}
 	for i := range tracks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		t, h := &tracks[i], &history[i]
 		if h.through == 0 || h.exhausted {
 			continue
 		}
 		p := projections[t.query].Accounting
-		t, h = t.withLegacyAntigravityHistory(h, &tails[i], p)
+		t, h = t.withLegacyAntigravityHistory(ctx, h, &tails[i], p)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if h.through == 0 {
 			continue
 		}
@@ -71,14 +77,20 @@ func (r *repository) loadLegacyAntigravityHistoryTails(ctx context.Context, trac
 	tails := make([]previousPeriodTrack, len(tracks))
 	var args []any
 	for i := range tracks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		t, h := &tracks[i], &history[i]
 		j := h.currentCount
 		if t.selected.Provider != "antigravity" || h.through-j != 1 || h.exhausted {
 			continue
 		}
 		original := t.cycles[j]
-		corrected, _, ok := t.legacyAntigravityPeriod(original, h.samples, h.guards,
+		corrected, _, ok := t.legacyAntigravityPeriod(ctx, original, h.samples, h.guards,
 			adjacentProjectionCycle(t.cycles, j+1), adjacentProjectionCycle(t.cycles, j-1))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !ok || original.ActualEndMS == nil || corrected.ActualEndMS == nil || *corrected.ActualEndMS-*original.ActualEndMS <= 1 {
 			continue
 		}
@@ -100,7 +112,7 @@ func (r *repository) loadLegacyAntigravityHistoryTails(ctx context.Context, trac
 
 // The initial plan bounds the evidence lookup using persisted geometry. After
 // checking the observations, re-run all history fences on a read-local copy.
-func (t *projectionTrack) withLegacyAntigravityHistory(h, tail *previousPeriodTrack, p *model.AccountQuotaAccountingCycle) (*projectionTrack, *previousPeriodTrack) {
+func (t *projectionTrack) withLegacyAntigravityHistory(ctx context.Context, h, tail *previousPeriodTrack, p *model.AccountQuotaAccountingCycle) (*projectionTrack, *previousPeriodTrack) {
 	if t.selected.Provider != "antigravity" {
 		return t, h
 	}
@@ -108,11 +120,14 @@ func (t *projectionTrack) withLegacyAntigravityHistory(h, tail *previousPeriodTr
 	var corrected *projectionTrack
 	samples := h.samples
 	apply := func(i int) {
+		if ctx.Err() != nil {
+			return
+		}
 		input := samples
 		if i == current && len(tail.samples) > 0 {
 			input = append(append([]projectionSample(nil), samples...), tail.samples...)
 		}
-		c, fixed, ok := t.legacyAntigravityPeriod(t.cycles[i], input, h.guards,
+		c, fixed, ok := t.legacyAntigravityPeriod(ctx, t.cycles[i], input, h.guards,
 			adjacentProjectionCycle(t.cycles, i+1), adjacentProjectionCycle(t.cycles, i-1))
 		if !ok {
 			return
@@ -403,10 +418,12 @@ func (r *repository) loadPreviousPeriodSampleWave(ctx context.Context, tracks []
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	touched := make([]int, 0, len(history))
+	touchedSeen := make([]bool, len(history))
 	for rows.Next() {
 		i, _, sample, err := scanProjectionSample(rows, tracks, true)
 		if err != nil {
+			_ = rows.Close()
 			return err
 		}
 		h := &history[i]
@@ -414,9 +431,26 @@ func (r *repository) loadPreviousPeriodSampleWave(ctx context.Context, tracks []
 			h.exhausted = true
 		} else {
 			h.samples = append(h.samples, sample)
+			if !touchedSeen[i] {
+				touchedSeen[i] = true
+				touched = append(touched, i)
+			}
 		}
 	}
-	return rows.Err()
+	rowsErr := rows.Err()
+	closeErr := rows.Close()
+	if rowsErr != nil {
+		return rowsErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	for _, i := range touched {
+		if err := r.resolveProjectionSamplesCanonicalization(ctx, history[i].samples); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *repository) loadPreviousPeriodGuards(ctx context.Context, tracks []projectionTrack, history []previousPeriodTrack) error {

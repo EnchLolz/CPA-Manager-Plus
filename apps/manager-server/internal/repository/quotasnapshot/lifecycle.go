@@ -2922,6 +2922,7 @@ func (r *repository) listWindowStates(
 			&state.ContainerProviderWindowID, &state.Availability, &state.Generation,
 			&state.FirstSeenAtMS, &state.LastSeenAtMS, &missingSince, &deactivatedAt,
 		); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		state.MissingSinceMS = int64Pointer(missingSince)
@@ -2935,6 +2936,7 @@ func (r *repository) listWindowStates(
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
+	hasUnassignedIndex := r.hasUnassignedWindowIndex(ctx)
 	cycleAliases := make(map[int64]int64)
 	for index := range states {
 		state := &states[index]
@@ -2949,7 +2951,7 @@ func (r *repository) listWindowStates(
 				return nil, currentErr
 			}
 			if currentErr == nil {
-				normalizedCurrent, normalizedPrevious, aliases, normalizeErr := normalizeCycleView(ctx, r.db, *state, activationID, current)
+				normalizedCurrent, normalizedPrevious, aliases, normalizeErr := normalizeCycleView(ctx, r.db, *state, activationID, current, hasUnassignedIndex)
 				if normalizeErr != nil {
 					return nil, normalizeErr
 				}
@@ -2964,7 +2966,7 @@ func (r *repository) listWindowStates(
 					return nil, err
 				}
 				if err == nil {
-					if err := setPreviousCycleDiscontinuity(ctx, r.db, *state, activationID, &previous); err != nil {
+					if err := setPreviousCycleDiscontinuity(ctx, r.db, *state, activationID, &previous, hasUnassignedIndex); err != nil {
 						return nil, err
 					}
 					state.PreviousCycle = &previous
@@ -3064,6 +3066,7 @@ func normalizeCycleView(
 	state model.AccountQuotaWindowState,
 	activationID int64,
 	current model.AccountQuotaCycle,
+	hasUnassignedIndex bool,
 ) (model.AccountQuotaCycle, *model.AccountQuotaCycle, map[int64]int64, error) {
 	currentOnlyProvisional, err := cycleHasOnlyProvisionalZeroBoundaries(ctx, db, current, false)
 	if err != nil {
@@ -3164,12 +3167,12 @@ func normalizeCycleView(
 			previousResult = &fallback
 		}
 	}
-	currentDiscontinuous, err := cycleHasCounterDiscontinuity(ctx, db, state, collapsedCycles)
+	currentDiscontinuous, err := cycleHasCounterDiscontinuity(ctx, db, state, collapsedCycles, hasUnassignedIndex)
 	if err != nil {
 		return model.AccountQuotaCycle{}, nil, nil, err
 	}
 	current.CounterDiscontinuous = currentDiscontinuous
-	if err := setPreviousCycleDiscontinuity(ctx, db, state, activationID, previousResult); err != nil {
+	if err := setPreviousCycleDiscontinuity(ctx, db, state, activationID, previousResult, hasUnassignedIndex); err != nil {
 		return model.AccountQuotaCycle{}, nil, nil, err
 	}
 	aliases := make(map[int64]int64)
@@ -3183,11 +3186,11 @@ func normalizeCycleView(
 	return current, previousResult, aliases, nil
 }
 
-func setPreviousCycleDiscontinuity(ctx context.Context, db *sql.DB, state model.AccountQuotaWindowState, activationID int64, previous *model.AccountQuotaCycle) error {
+func setPreviousCycleDiscontinuity(ctx context.Context, db *sql.DB, state model.AccountQuotaWindowState, activationID int64, previous *model.AccountQuotaCycle, hasUnassignedIndex bool) error {
 	if previous == nil || previous.EndReason != "scheduled" {
 		return nil
 	}
-	discontinuous, err := cycleHasCounterDiscontinuity(ctx, db, state, []model.AccountQuotaCycle{*previous})
+	discontinuous, err := cycleHasCounterDiscontinuity(ctx, db, state, []model.AccountQuotaCycle{*previous}, hasUnassignedIndex)
 	if err != nil {
 		return err
 	}
@@ -3246,6 +3249,7 @@ func cycleHasCounterDiscontinuity(
 	db *sql.DB,
 	state model.AccountQuotaWindowState,
 	cycles []model.AccountQuotaCycle,
+	hasUnassignedIndex bool,
 ) (bool, error) {
 	if len(cycles) == 0 {
 		return false, nil
@@ -3311,13 +3315,19 @@ func cycleHasCounterDiscontinuity(
 			if frag.ActualEndMS != nil && *frag.ActualEndMS < upperBoundMS {
 				upperBoundMS = *frag.ActualEndMS
 			}
+			cyclePred := `+cycle_id is null`
+			extraPred := ` and model_scope_kind = ?`
+			if hasUnassignedIndex {
+				cyclePred = `cycle_id is null`
+				extraPred = ``
+			}
 			lateQuery := `select observed_at_ms, id, used_percent,
 					cycle_start_ms, cycle_end_ms, duration_seconds, coalesce(boundary_accuracy, '')
 				from account_quota_snapshots
-				where cycle_id is null
+				where ` + cyclePred + `
 					and account_key = ?
 					and provider = ?
-					and provider_window_id = ?
+					and provider_window_id = ?` + extraPred + `
 					and scope_fingerprint = ?
 					and used_percent is not null
 					and observed_at_ms >= ?
@@ -3336,6 +3346,11 @@ func cycleHasCounterDiscontinuity(
 				state.AccountKey,
 				state.Provider,
 				state.ProviderWindowID,
+			}
+			if !hasUnassignedIndex {
+				lateArgs = append(lateArgs, state.ModelScopeKind)
+			}
+			lateArgs = append(lateArgs,
 				state.ScopeFingerprint,
 				frag.ActualStartMS,
 				upperBoundMS,
@@ -3345,7 +3360,7 @@ func cycleHasCounterDiscontinuity(
 				quotaBoundaryJitterMS,
 				*frag.ScheduledEndMS,
 				quotaBoundaryJitterMS,
-			}
+			)
 			if frag.DurationSeconds != nil {
 				lateQuery += ` and (duration_seconds is null or duration_seconds = ?)`
 				lateArgs = append(lateArgs, *frag.DurationSeconds)
@@ -3387,6 +3402,10 @@ func cycleHasCounterDiscontinuity(
 			}
 		}
 	}
+	return samplesHaveCounterDiscontinuity(ctx, samples)
+}
+
+func samplesHaveCounterDiscontinuity(ctx context.Context, samples []cycleCounterSample) (bool, error) {
 	if len(samples) < 2 {
 		return false, nil
 	}
@@ -3397,25 +3416,30 @@ func cycleHasCounterDiscontinuity(
 		return samples[i].id < samples[j].id
 	})
 
-	hasBoundaryAssistedReset := func(prior, next cycleCounterSample) bool {
-		return quotaLowUsageBoundaryResetValues(
-			prior.usedPercent,
-			next.usedPercent,
-			prior.cycleStartMS,
-			prior.cycleEndMS,
-			prior.durationSeconds,
-			prior.boundaryAccuracy,
-			next.cycleStartMS,
-			next.cycleEndMS,
-			next.durationSeconds,
-			next.boundaryAccuracy,
-		)
+	type lowUsagePoint struct {
+		groupIdx    int
+		accuracyVal int
+		startMS     int64
+		endMS       int64
+		spanMS      int64
+		usedPercent float64
 	}
+	type durBucket struct {
+		points      []lowUsagePoint
+		hasNearZero bool
+	}
+
+	derivedAcc := boundaryAccuracyValue("derived")
+	exactAcc := boundaryAccuracyValue("exact")
+	byDur := make(map[int64]*durBucket)
 
 	var peak float64
 	hasPeak := false
-	priorSamples := make([]cycleCounterSample, 0, len(samples))
+	groupIdx := 0
 	for i := 0; i < len(samples); {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		ts := samples[i].observedAtMS
 		minAtTS := samples[i].usedPercent
 		maxAtTS := samples[i].usedPercent
@@ -3429,37 +3453,319 @@ func cycleHasCounterDiscontinuity(
 			}
 			j++
 		}
-		if quotaCounterDiscontinuity(maxAtTS, minAtTS) {
+		if quotaCounterDiscontinuity(maxAtTS, minAtTS) || (hasPeak && quotaCounterDiscontinuity(peak, minAtTS)) {
 			return true, nil
-		}
-		// Check unresolved boundary-assisted low-usage resets within same-ms ties
-		// (e.g. 2.9% and 1.0% with shifted boundary at the same millisecond).
-		for a := i; a < j; a++ {
-			for b := i; b < j; b++ {
-				if a != b && hasBoundaryAssistedReset(samples[a], samples[b]) {
-					return true, nil
-				}
-			}
-		}
-		if hasPeak && quotaCounterDiscontinuity(peak, minAtTS) {
-			return true, nil
-		}
-		for b := i; b < j; b++ {
-			if samples[b].usedPercent > quotaResetNearZeroPercent {
-				continue
-			}
-			for _, prior := range priorSamples {
-				if hasBoundaryAssistedReset(prior, samples[b]) {
-					return true, nil
-				}
-			}
 		}
 		if !hasPeak || maxAtTS > peak {
 			peak = maxAtTS
 			hasPeak = true
 		}
-		priorSamples = append(priorSamples, samples[i:j]...)
+		for k := i; k < j; k++ {
+			s := samples[k]
+			if s.usedPercent >= quotaResetMinimumPriorPercent ||
+				s.cycleStartMS == nil || s.cycleEndMS == nil || s.durationSeconds == nil {
+				continue
+			}
+			acc := boundaryAccuracyValue(s.boundaryAccuracy)
+			if acc < derivedAcc {
+				continue
+			}
+			dur := *s.durationSeconds
+			b := byDur[dur]
+			if b == nil {
+				b = &durBucket{}
+				byDur[dur] = b
+			}
+			start, end := *s.cycleStartMS, *s.cycleEndMS
+			b.points = append(b.points, lowUsagePoint{
+				groupIdx:    groupIdx,
+				accuracyVal: acc,
+				startMS:     start,
+				endMS:       end,
+				spanMS:      end - start,
+				usedPercent: s.usedPercent,
+			})
+			if s.usedPercent <= quotaResetNearZeroPercent {
+				b.hasNearZero = true
+			}
+		}
+		groupIdx++
 		i = j
+	}
+
+	mergeUniqueSorted := func(a, b []int64) []int64 {
+		out := make([]int64, 0, len(a)+len(b))
+		i, j := 0, 0
+		for i < len(a) && j < len(b) {
+			var v int64
+			if a[i] < b[j] {
+				v = a[i]
+				i++
+			} else if b[j] < a[i] {
+				v = b[j]
+				j++
+			} else {
+				v = a[i]
+				i++
+				j++
+			}
+			if len(out) == 0 || out[len(out)-1] != v {
+				out = append(out, v)
+			}
+		}
+		for ; i < len(a); i++ {
+			if len(out) == 0 || out[len(out)-1] != a[i] {
+				out = append(out, a[i])
+			}
+		}
+		for ; j < len(b); j++ {
+			if len(out) == 0 || out[len(out)-1] != b[j] {
+				out = append(out, b[j])
+			}
+		}
+		return out
+	}
+
+	// 2D orthogonal range tree (outer segment tree over prior spanMS, inner Fenwick prefix-max
+	// over prior startMS storing max endMS) enforces the joint predicate:
+	//   |span_p - span_n| <= J  AND  S_p < S_n - J  AND  E_p > S_n + J
+	// on the SAME prior sample with U_p > U_n in worst-case O((P+Q) log^2 P).
+	type rangeNode struct {
+		starts []int64
+		bit    []int64
+	}
+	checkCrossAcc := func(priors, nexts []lowUsagePoint) bool {
+		if len(priors) == 0 || len(nexts) == 0 {
+			return false
+		}
+		maxPriorU := priors[0].usedPercent
+		for _, p := range priors[1:] {
+			if p.usedPercent > maxPriorU {
+				maxPriorU = p.usedPercent
+			}
+		}
+		minNextU := nexts[0].usedPercent
+		for _, n := range nexts[1:] {
+			if n.usedPercent < minNextU {
+				minNextU = n.usedPercent
+			}
+		}
+		if maxPriorU <= minNextU {
+			return false
+		}
+		pSorted := make([]lowUsagePoint, 0, len(priors))
+		for _, p := range priors {
+			if p.usedPercent > minNextU {
+				pSorted = append(pSorted, p)
+			}
+		}
+		if len(pSorted) == 0 {
+			return false
+		}
+		nSorted := append([]lowUsagePoint(nil), nexts...)
+		sort.Slice(pSorted, func(a, b int) bool { return pSorted[a].usedPercent > pSorted[b].usedPercent })
+		sort.Slice(nSorted, func(a, b int) bool { return nSorted[a].usedPercent > nSorted[b].usedPercent })
+
+		spans := make([]int64, len(pSorted))
+		for i, p := range pSorted {
+			spans[i] = p.spanMS
+		}
+		sort.Slice(spans, func(a, b int) bool { return spans[a] < spans[b] })
+		uniqSpans := spans[:0]
+		for _, s := range spans {
+			if len(uniqSpans) == 0 || uniqSpans[len(uniqSpans)-1] != s {
+				uniqSpans = append(uniqSpans, s)
+			}
+		}
+		segSize := 1
+		for segSize < len(uniqSpans) {
+			segSize <<= 1
+		}
+		nodes := make([]rangeNode, segSize*2)
+		for _, p := range pSorted {
+			sp := sort.Search(len(uniqSpans), func(i int) bool { return uniqSpans[i] >= p.spanMS })
+			nodes[segSize+sp].starts = append(nodes[segSize+sp].starts, p.startMS)
+		}
+		for i := range len(uniqSpans) {
+			st := nodes[segSize+i].starts
+			sort.Slice(st, func(a, b int) bool { return st[a] < st[b] })
+			uniq := st[:0]
+			for _, v := range st {
+				if len(uniq) == 0 || uniq[len(uniq)-1] != v {
+					uniq = append(uniq, v)
+				}
+			}
+			nodes[segSize+i].starts = uniq
+		}
+		for v := segSize - 1; v >= 1; v-- {
+			left, right := nodes[v<<1].starts, nodes[v<<1|1].starts
+			if len(left) == 0 {
+				nodes[v].starts = right
+			} else if len(right) == 0 {
+				nodes[v].starts = left
+			} else {
+				nodes[v].starts = mergeUniqueSorted(left, right)
+			}
+		}
+		for v := 1; v < len(nodes); v++ {
+			if len(nodes[v].starts) == 0 {
+				continue
+			}
+			bit := make([]int64, len(nodes[v].starts)+1)
+			for k := range bit {
+				bit[k] = math.MinInt64
+			}
+			nodes[v].bit = bit
+		}
+
+		update := func(spanPos int, startMS, endMS int64) {
+			for v := spanPos + segSize; v > 0; v >>= 1 {
+				n := &nodes[v]
+				pos := sort.Search(len(n.starts), func(i int) bool { return n.starts[i] >= startMS }) + 1
+				for ; pos <= len(n.starts); pos += pos & -pos {
+					if endMS > n.bit[pos] {
+						n.bit[pos] = endMS
+					}
+				}
+			}
+		}
+		queryNode := func(n *rangeNode, upperStart int64) int64 {
+			if len(n.starts) == 0 {
+				return math.MinInt64
+			}
+			cnt := sort.Search(len(n.starts), func(i int) bool { return n.starts[i] >= upperStart })
+			best := int64(math.MinInt64)
+			for pos := cnt; pos > 0; pos -= pos & -pos {
+				if n.bit[pos] > best {
+					best = n.bit[pos]
+				}
+			}
+			return best
+		}
+		query := func(loSpan, hiSpan int, upperStart int64) int64 {
+			best := int64(math.MinInt64)
+			for l, r := loSpan+segSize, hiSpan+segSize; l < r; l, r = l>>1, r>>1 {
+				if l&1 == 1 {
+					if v := queryNode(&nodes[l], upperStart); v > best {
+						best = v
+					}
+					l++
+				}
+				if r&1 == 1 {
+					r--
+					if v := queryNode(&nodes[r], upperStart); v > best {
+						best = v
+					}
+				}
+			}
+			return best
+		}
+
+		pIdx := 0
+		for _, nxt := range nSorted {
+			for pIdx < len(pSorted) && pSorted[pIdx].usedPercent > nxt.usedPercent {
+				pr := pSorted[pIdx]
+				sp := sort.Search(len(uniqSpans), func(i int) bool { return uniqSpans[i] >= pr.spanMS })
+				update(sp, pr.startMS, pr.endMS)
+				pIdx++
+			}
+			if pIdx == 0 {
+				continue
+			}
+			loSpan := sort.Search(len(uniqSpans), func(i int) bool { return uniqSpans[i] >= nxt.spanMS-quotaBoundaryJitterMS })
+			hiSpan := sort.Search(len(uniqSpans), func(i int) bool { return uniqSpans[i] > nxt.spanMS+quotaBoundaryJitterMS })
+			if loSpan < hiSpan && query(loSpan, hiSpan, nxt.startMS-quotaBoundaryJitterMS) > nxt.startMS+quotaBoundaryJitterMS {
+				return true
+			}
+		}
+		return false
+	}
+
+	checkCross := func(priors, nexts []lowUsagePoint) bool {
+		if len(priors) == 0 || len(nexts) == 0 {
+			return false
+		}
+		var exactPriors, derivedPriors, derivedNexts []lowUsagePoint
+		for _, p := range priors {
+			if p.accuracyVal >= exactAcc {
+				exactPriors = append(exactPriors, p)
+			} else {
+				derivedPriors = append(derivedPriors, p)
+			}
+		}
+		if len(exactPriors) > 0 && checkCrossAcc(exactPriors, nexts) {
+			return true
+		}
+		if len(derivedPriors) == 0 {
+			return false
+		}
+		for _, n := range nexts {
+			if n.accuracyVal <= derivedAcc {
+				derivedNexts = append(derivedNexts, n)
+			}
+		}
+		return checkCrossAcc(derivedPriors, derivedNexts)
+	}
+
+	// CDQ divide-and-conquer over distinct timestamp runs gives a proven O(n log^3 n) worst-case
+	// bound across all time, usage, span, start, and end dimensions simultaneously.
+	type tsRun struct {
+		start int
+		end   int
+	}
+	for _, b := range byDur {
+		if !b.hasNearZero || len(b.points) < 2 {
+			continue
+		}
+		pts := b.points
+		runs := make([]tsRun, 0, len(pts))
+		for i := 0; i < len(pts); {
+			j := i + 1
+			for j < len(pts) && pts[j].groupIdx == pts[i].groupIdx {
+				j++
+			}
+			runs = append(runs, tsRun{start: i, end: j})
+			i = j
+		}
+		var solve func(l, r int) (bool, error)
+		solve = func(l, r int) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if r-l == 1 {
+				run := runs[l]
+				if run.end-run.start < 2 {
+					return false, nil
+				}
+				priors := pts[run.start:run.end]
+				var nexts []lowUsagePoint
+				for _, p := range priors {
+					if p.usedPercent <= quotaResetNearZeroPercent {
+						nexts = append(nexts, p)
+					}
+				}
+				return checkCross(priors, nexts), nil
+			}
+			mid := l + (r-l)/2
+			if found, err := solve(l, mid); err != nil || found {
+				return found, err
+			}
+			if found, err := solve(mid, r); err != nil || found {
+				return found, err
+			}
+			priors := pts[runs[l].start:runs[mid-1].end]
+			rightPts := pts[runs[mid].start:runs[r-1].end]
+			var nexts []lowUsagePoint
+			for _, p := range rightPts {
+				if p.usedPercent <= quotaResetNearZeroPercent {
+					nexts = append(nexts, p)
+				}
+			}
+			return checkCross(priors, nexts), nil
+		}
+		if found, err := solve(0, len(runs)); err != nil || found {
+			return found, err
+		}
 	}
 	return false, nil
 }

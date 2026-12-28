@@ -204,6 +204,7 @@ var derivedIndexStatements = []struct {
 	{"idx_quota_snapshots_observation", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_observation on account_quota_snapshots(observation_id)`},
 	{"idx_quota_snapshots_window_cycle", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_window_cycle on account_quota_snapshots(logical_window_id, cycle_id, observed_at_ms desc)`},
 	{"idx_quota_snapshots_cycle_evidence", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_cycle_evidence on account_quota_snapshots(cycle_id, observed_at_ms, id)`},
+	{"idx_quota_snapshots_unassigned_window_observed", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_unassigned_window_observed on account_quota_snapshots(cycle_id, account_key, provider, provider_window_id, scope_fingerprint, observed_at_ms desc, id desc) where cycle_id is null`},
 	{"idx_quota_snapshots_legacy_migration", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_legacy_migration on account_quota_snapshots(
 		account_key, provider, observed_at_ms,
 		case lower(trim(source))
