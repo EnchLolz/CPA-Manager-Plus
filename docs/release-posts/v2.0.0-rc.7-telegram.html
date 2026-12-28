@@ -1,0 +1,21 @@
+🚀 <b>12 月 28 日 · v2.0.0-rc.7（v2 第七个候选版）</b>
+
+✨ <b>更新内容</b>
+
+• 大幅优化账号历史与配额快照查询速度，修复 Antigravity、Claude 与 Codex 在周期切换、空闲间隙及边界抖动后的上周期统计与预测展示，并在新用量超过上次观测时自动隐藏过时外推结果（#1573、#1580）。
+• 修复凭据已通过运行态验证或持久化配额查询确认正常后，列表与详情仍残留陈旧「需重新登录」提示的问题（#1577，关联 #1570）。
+• 修复升级后打开用量页面误改运行中外部采集器配置的问题，并在调整轮询间隔时校验 CPA 队列保留时长（#1558，感谢 <a href="https://github.com/benjipeng">@benjipeng</a>）。
+• 对齐 Web 离线维护命令、Linux/macOS/Windows 原生迁移脚本与 Docker <code>--status</code> 检查流程（#1578）。
+• 收口外部 HTTP(S) 链接与 API 路径校验、插件页面生命周期、原生启动器子进程环境隔离、<code>cpamp reset-admin-key</code> 校验与代理路由边界（#1582、#1583）。
+• 统一 Full Web 端 API Keys 列表卡片行视觉风格（#1569）。
+
+⚠️ <b>注意事项</b>
+
+• <b>Beta 与 RC 更新通道均可收到此版本</b>；1.x 生产稳定版与 <code>seakee/cpa-manager-plus:latest</code> 完全不受影响。
+• 升级前请停写并完整备份数据目录、数据库、<code>data.key</code>、配置与认证文件；回退须恢复升级前的同一套完整备份，1.x 用户请按<a href="https://cpamp-docs.seakee.dev/next/">迁移指南</a>操作。
+• RC 仅发布精确镜像标签 <code>2.0.0-rc.7</code> 与 <code>2.0.0-rc.7-full</code>（不更新 <code>:beta</code> / <code>:latest</code>），内置 CPA 继续为 <code>v8.1.29</code>。
+
+💬 <b>欢迎体验与反馈</b>
+• 问题与建议：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a> · <a href="https://t.me/cpa_mp">Telegram 群</a> · <a href="https://qm.qq.com/q/p75iBd47Xc">QQ 群</a>
+
+📖 <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.7/docs/release-notes/v2.0.0-rc.7-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.7/docs/release-notes/v2.0.0-rc.7-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.7/docs/release-notes/v2.0.0-rc.7-ja.md">日本語</a> · <a href="https://cpamp-docs.seakee.dev/next/">v2 文档</a>
