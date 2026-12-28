@@ -355,8 +355,8 @@ func (s *Service) ProxyPluginResourceWithCallerAuth(w http.ResponseWriter, r *ht
 // request is forwarded with its own (absent) authorization and never borrows the
 // saved CPA management key.
 func (s *Service) admitPluginResource(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) bool {
-	if !IsCanonicalProxyRequest(r) || !IsCPAPluginResourcePath(r.URL.Path) {
-		rejectNonCanonicalRequest(w, writeError, errors.New("proxy path must be under /v0/resource/plugins/"))
+	if !IsCanonicalPluginResourceRequest(r) {
+		rejectNonCanonicalRequest(w, writeError, errors.New("proxy path must be under /v0/resource/plugins/<id>"))
 		return false
 	}
 	if !pluginResourceRequestAllowed(r) {
@@ -369,7 +369,7 @@ func (s *Service) admitPluginResource(w http.ResponseWriter, r *http.Request, wr
 // proxyPluginResource proxies one admitted plugin resource request and applies
 // response header normalization while confining redirects to the plugin prefix.
 func (s *Service) proxyPluginResource(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), useSavedManagementKey bool) {
-	if !IsCanonicalProxyRequest(r) {
+	if !IsCanonicalPluginResourceRequest(r) {
 		rejectNonCanonicalRequest(w, writeError, errNonCanonicalProxyRequestPath)
 		return
 	}
@@ -553,7 +553,7 @@ func (s *Service) ProxyV8PluginRoute(w http.ResponseWriter, r *http.Request, wri
 	})
 }
 func (s *Service) proxyToSavedSetup(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), useSavedManagementKey bool, rewritePluginOrigin bool) {
-	if !IsCanonicalProxyRequest(r) {
+	if !IsCanonicalProxyRequest(r) || IsNonCanonicalProxyNamespaceRequest(r) || IsCPAPluginResourcePath(r.URL.Path) {
 		rejectNonCanonicalRequest(w, writeError, errNonCanonicalProxyRequestPath)
 		return
 	}
@@ -564,7 +564,7 @@ func (s *Service) proxyToSavedSetup(w http.ResponseWriter, r *http.Request, writ
 // step. The hook runs before the ownership bookkeeping so a rejected response
 // cannot be mistaken for a successful mutation.
 func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), useSavedManagementKey bool, rewritePluginOrigin bool, isPluginResource bool, rewriteResponse func(*http.Response) error) {
-	if !IsCanonicalProxyRequest(r) {
+	if !IsCanonicalProxyRequest(r) || IsNonCanonicalProxyNamespaceRequest(r) || isPluginResource != IsCPAPluginResourcePath(r.URL.Path) {
 		rejectNonCanonicalRequest(w, writeError, errNonCanonicalProxyRequestPath)
 		return
 	}
@@ -573,7 +573,7 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if !ok {
+	if !ok || (useSavedManagementKey && strings.TrimSpace(setup.ManagementKey) == "") {
 		writeError(w, http.StatusPreconditionRequired, errors.New("usage service is not configured"))
 		return
 	}
@@ -3360,6 +3360,9 @@ func cleanRequestPath(requestPath string) string {
 func (s *Service) resolveSetup(ctx context.Context) (store.Setup, bool, error) {
 	if override, ok := savedSetupOverride(ctx); ok {
 		return override, true, nil
+	}
+	if upstreamURL, ok := upstreamURLOverride(ctx); ok {
+		return store.Setup{CPAUpstreamURL: upstreamURL}, true, nil
 	}
 	return s.managerConfigService.ResolveSetup(ctx)
 }

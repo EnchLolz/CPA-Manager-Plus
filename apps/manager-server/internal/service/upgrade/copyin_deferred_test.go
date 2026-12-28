@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1663,4 +1664,60 @@ func TestMaterializeThinTargetVerifiesDigestAndRejectsSymlink(t *testing.T) {
 
 	_ = manifest
 	_ = manifestSHA
+}
+
+func TestMaterializeThinTargetSetsOwnerOnlyArchivePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission mode bits do not apply on Windows")
+	}
+
+	ctx := context.Background()
+	volume := newLegacyVolume(t)
+	ref := thinDatabaseRefForVolume(t, volume)
+	bundleDir := filepath.Join(canonicalTempDir(t), "perm-bundle")
+	manifest, manifestSHA, err := CreateThinReferenceBackup(ctx, volume.root, bundleDir, ref)
+	if err != nil {
+		t.Fatalf("CreateThinReferenceBackup: %v", err)
+	}
+	archiveMembers := sortedThinArchiveMembers(manifest)
+	if len(archiveMembers) == 0 {
+		t.Fatal("expected at least one archive member in legacy volume")
+	}
+
+	targetRoot := canonicalTempDir(t)
+	paths := newTargetPaths(targetRoot)
+	if _, _, _, err := materializeThinTarget(ctx, paths, bundleDir, manifest, manifestSHA, Result{
+		SourceKind:              SourceKindUpgradedLegacy,
+		SourceFingerprintBefore: "fp-before",
+		SourceFingerprintAfter:  "fp-before",
+	}); err != nil {
+		t.Fatalf("materializeThinTarget: %v", err)
+	}
+
+	rootInfo, err := os.Stat(paths.Archives)
+	if err != nil {
+		t.Fatalf("stat usage-archives: %v", err)
+	}
+	if perm := rootInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("usage-archives dir mode = %04o, want 0700", perm)
+	}
+
+	for _, member := range archiveMembers {
+		rel := strings.TrimPrefix(member, archivesDirName+"/")
+		dstPath := filepath.Join(paths.Archives, filepath.FromSlash(rel))
+		dirInfo, err := os.Stat(filepath.Dir(dstPath))
+		if err != nil {
+			t.Fatalf("stat archive subdir for %s: %v", member, err)
+		}
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("archive subdir %s mode = %04o, want 0700", filepath.Dir(dstPath), perm)
+		}
+		fileInfo, err := os.Stat(dstPath)
+		if err != nil {
+			t.Fatalf("stat archive file %s: %v", dstPath, err)
+		}
+		if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("archive file %s mode = %04o, want 0600", dstPath, perm)
+		}
+	}
 }

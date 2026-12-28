@@ -46,6 +46,21 @@ describe('plugin release version helpers', () => {
     );
     expect(getGitHubRepositorySlug('https://github.com.evil.test/router-for-me/demo')).toBe('');
     expect(getGitHubRepositorySlug('router-for-me')).toBe('');
+    expect(getGitHubRepositorySlug('router-for-me/../other')).toBe('');
+    expect(getGitHubRepositorySlug('router-for-me/demo/../../other')).toBe('');
+    expect(getGitHubRepositorySlug('router-for-me/demo/extra')).toBe('');
+    expect(getGitHubRepositorySlug('router-for-me/demo?tab=1')).toBe('');
+    expect(getGitHubRepositorySlug('router-for-me/demo#readme')).toBe('');
+    expect(getGitHubRepositorySlug('router-for-me\\demo')).toBe('');
+    expect(getGitHubRepositorySlug('https://github.com/router-for-me/../other')).toBe('');
+    expect(getGitHubRepositorySlug('https://github.com/router-for-me/./demo')).toBe('');
+    expect(getGitHubRepositorySlug('https://github.com/router-for-me/demo/tree/main')).toBe('');
+    expect(getGitHubRepositorySlug('https://github.com/router-for-me/demo?tab=1')).toBe('');
+    expect(getGitHubRepositorySlug('https://github.com/router-for-me/demo#readme')).toBe('');
+    expect(getGitHubRepositorySlug('https://github.com/router-for-me\\demo')).toBe('');
+    expect(getGitHubRepositorySlug('https://github.com/router-for-me/%2e%2e')).toBe('');
+    expect(getGitHubRepositorySlug('router-for-me/.')).toBe('');
+    expect(getGitHubRepositorySlug('router-for-me/..')).toBe('');
   });
 
   it('builds GitHub releases URLs only for GitHub repositories', () => {

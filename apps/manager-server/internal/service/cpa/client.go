@@ -345,6 +345,11 @@ func ValidateCollectorConfig(ctx context.Context, baseURL string, key string, po
 	if err != nil {
 		return err
 	}
+	return usageCfg.ValidatePollInterval(pollIntervalMS)
+}
+
+// ValidatePollInterval checks a previously observed queue without reading CPA again.
+func (usageCfg UsageConfig) ValidatePollInterval(pollIntervalMS int) error {
 	if usageCfg.RedisUsageQueueRetentionSeconds <= 0 {
 		return errors.New("CPA redis-usage-queue-retention-seconds must be greater than 0")
 	}

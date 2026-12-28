@@ -7970,6 +7970,7 @@ func TestAntigravityPostExpiryAttachedSampleDoesNotDisqualifyCleanScheduledPrevi
 	if win.PreviousCycle == nil || win.PreviousCycle.EndReason != "scheduled" || !win.PreviousCycle.ForecastEligible {
 		t.Fatalf("clean scheduled previous cycle with post-expiry attached sample = %#v, want scheduled with ForecastEligible=true", win.PreviousCycle)
 	}
+	requireDisplayPeriod(t, win, mondayMS, weekEndMS, mondayMS, weekEndMS, "scheduled", "exact", 0)
 }
 
 func TestAntigravitySameTimestampLowUsageBoundaryTieSuppressesForecast(t *testing.T) {
@@ -8439,15 +8440,15 @@ func TestCodexZeroHeaderSurvivesIdleDriftBeforePrecisionUpgrade(t *testing.T) {
 func TestCodexIdleInspectionSkewAndScopedWindows(t *testing.T) {
 	const base = quotaLifecycleBaseMS
 	for _, tc := range []struct {
-		name           string
-		offsetMS       int64
-		resetAfter     *float64
-		wantActive     bool
+		name       string
+		offsetMS   int64
+		resetAfter *float64
+		wantActive bool
 	}{
-		{name: "fast host five minutes", offsetMS: 300_000, resetAfter: new(float64(codexFiveHourSeconds-30))},
+		{name: "fast host five minutes", offsetMS: 300_000, resetAfter: new(float64(codexFiveHourSeconds - 30))},
 		{name: "slow host ninety seconds without remaining seconds", offsetMS: -90_000},
 		{name: "slow host ninety seconds with remaining seconds", offsetMS: -90_000, resetAfter: new(float64(codexFiveHourSeconds))},
-		{name: "slow host cannot discredit anchored zero", offsetMS: -90_000, resetAfter: new(float64(codexFiveHourSeconds-120)), wantActive: true},
+		{name: "slow host cannot discredit anchored zero", offsetMS: -90_000, resetAfter: new(float64(codexFiveHourSeconds - 120)), wantActive: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service := newQuotaSnapshotTestService(t, base+quotaLifecycleHourMS)
@@ -8641,9 +8642,9 @@ func TestCodexFirstCallAfterEarlierInspectionCommitOpensCycleInBothOrders(t *tes
 	const base = quotaLifecycleBaseMS
 	const scheduledEnd = base + codexFiveHourSeconds*1000
 	for _, tc := range []struct {
-		name              string
-		inspectionFirst   bool
-		inspectionOffset  int64
+		name             string
+		inspectionFirst  bool
+		inspectionOffset int64
 	}{
 		{name: "same-ms inspection before header", inspectionFirst: true, inspectionOffset: 0},
 		{name: "same-ms header before inspection", inspectionFirst: false, inspectionOffset: 0},

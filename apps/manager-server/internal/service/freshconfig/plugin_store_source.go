@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/pluginstore"
 )
@@ -61,6 +62,11 @@ func (s *Service) ReconcileManagedCPAMPStoreSource(ctx context.Context, enabled 
 	if !changed {
 		return nil
 	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return nil
+	}
+	defer done()
 	return WritePluginStoreSources(ctx, auth.wire, auth.secret, next)
 }
 
@@ -119,8 +125,14 @@ func (s *Service) ReadCPAMPStoreSourceStatus(ctx context.Context, preference boo
 		current := ExtractPluginStoreSources(doc)
 		next, changed := pluginstore.ReconcileStoreSources(current, preference)
 		if changed {
-			if writeErr := WritePluginStoreSources(ctx, auth.wire, auth.secret, next); writeErr == nil {
-				current = next
+			done, blocked := middleware.BeginBackgroundMutation()
+			if !blocked {
+				func() {
+					defer done()
+					if writeErr := WritePluginStoreSources(ctx, auth.wire, auth.secret, next); writeErr == nil {
+						current = next
+					}
+				}()
 			}
 		}
 		status.Configured = HasConfiguredCPAMPStoreSource(current)

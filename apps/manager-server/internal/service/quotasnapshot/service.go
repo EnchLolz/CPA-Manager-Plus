@@ -147,9 +147,10 @@ type QueryAccount struct {
 }
 
 type QueryRequest struct {
-	Accounts        []QueryAccount `json:"accounts"`
-	NowMS           int64          `json:"now_ms,omitempty"`
-	IncludeInactive bool           `json:"include_inactive,omitempty"`
+	Accounts                      []QueryAccount `json:"accounts"`
+	NowMS                         int64          `json:"now_ms,omitempty"`
+	IncludeInactive               bool           `json:"include_inactive,omitempty"`
+	IncludePreviousPeriodEvidence *bool          `json:"include_previous_period_evidence,omitempty"`
 }
 
 type FieldSource struct {
@@ -461,7 +462,9 @@ func (s *Service) stabilizeNewDerivedFixedBoundaries(
 	for writeIndex := range writes {
 		for snapshotIndex := range writes[writeIndex].Snapshots {
 			snapshot := writes[writeIndex].Snapshots[snapshotIndex]
-			if !isDerivedResponseHeaderFixedBoundary(snapshot) || isClaudeSharedWindow(snapshot) {
+			// Lifecycle can stabilize the cycle without changing the reported
+			// boundary used by Claude and Antigravity projection proofs.
+			if !isDerivedResponseHeaderFixedBoundary(snapshot) || snapshot.Provider == "claude" || snapshot.Provider == "antigravity" {
 				continue
 			}
 			key := snapshotAccountProviderKey{
@@ -640,7 +643,8 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 			Windows: windows,
 		})
 	}
-	if err := s.projectQuotaWindows(ctx, items, nowMS); err != nil {
+	skipPreviousPeriodEvidence := req.IncludePreviousPeriodEvidence != nil && !*req.IncludePreviousPeriodEvidence
+	if err := s.projectQuotaWindows(ctx, items, nowMS, skipPreviousPeriodEvidence); err != nil {
 		return QueryResponse{}, err
 	}
 	if len(pending) > 0 {
@@ -663,7 +667,7 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 	return QueryResponse{GeneratedAtMS: nowMS, Items: items}, nil
 }
 
-func (s *Service) projectQuotaWindows(ctx context.Context, items []QueryItem, nowMS int64) error {
+func (s *Service) projectQuotaWindows(ctx context.Context, items []QueryItem, nowMS int64, skipPreviousPeriodEvidence bool) error {
 	queries := make([]quotasnapshotrepo.QuotaProjectionQuery, 0)
 	seen := make(map[quotasnapshotrepo.QuotaProjectionQuery]struct{})
 	for _, item := range items {
@@ -681,7 +685,9 @@ func (s *Service) projectQuotaWindows(ctx context.Context, items []QueryItem, no
 	if len(queries) == 0 {
 		return nil
 	}
-	projections, err := s.store.QuotaSnapshots.ProjectQuotaWindows(ctx, queries)
+	projections, err := s.store.QuotaSnapshots.ProjectQuotaWindowsWithOptions(ctx, queries, quotasnapshotrepo.QuotaProjectionOptions{
+		SkipPreviousPeriodEvidence: skipPreviousPeriodEvidence,
+	})
 	if err != nil {
 		return err
 	}
@@ -690,15 +696,24 @@ func (s *Service) projectQuotaWindows(ctx context.Context, items []QueryItem, no
 			w := &item.Windows[i]
 			p := projections[w.projectionQuery]
 			w.AccountingCycle, w.ForecastSegment = p.Accounting, p.Forecast
+			if corrected := p.CorrectedActiveCycle; corrected != nil && w.CurrentCycle != nil && corrected.ID == w.CurrentCycle.ID {
+				w.CurrentCycle.ScheduledStartMS = copyInt64Pointer(corrected.ScheduledStartMS)
+				w.CurrentCycle.ScheduledEndMS = copyInt64Pointer(corrected.ScheduledEndMS)
+				w.CurrentCycle.ActualStartMS = corrected.ActualStartMS
+				w.CurrentCycle.BoundaryAccuracy, w.BoundaryAccuracy = corrected.BoundaryAccuracy, corrected.BoundaryAccuracy
+				start := corrected.ActualStartMS
+				w.CycleStartMS, w.CycleEndMS = &start, copyInt64Pointer(corrected.ScheduledEndMS)
+				w.Stale = *w.CycleEndMS <= nowMS || w.Availability == "pending_absent" || w.Availability == "inactive"
+			}
 			// Only the service can see an already-vetted, full scheduled predecessor
 			// from a different activation. Do not share it with other rows.
 			if prev, cycle := w.PreviousCycle, w.AccountingCycle; cycle != nil && cycle.Complete && cycle.RefillCount == 0 &&
 				cycle.PreviousStartMS == nil && prev != nil && w.CurrentCycle != nil && prev.ActivationID != w.CurrentCycle.ActivationID &&
-				prev.ForecastEligible && prev.EndReason == "scheduled" && prev.ActualEndMS != nil && prev.DurationSeconds != nil &&
+				prev.ForecastEligible && !prev.HistoryOnly && prev.EndReason == "scheduled" && prev.ActualEndMS != nil && prev.DurationSeconds != nil &&
 				w.CurrentCycle.DurationSeconds != nil && *prev.DurationSeconds == *w.CurrentCycle.DurationSeconds &&
 				prev.ScheduledStartMS != nil && prev.ScheduledEndMS != nil && prev.ActualStartMS == *prev.ScheduledStartMS &&
 				*prev.ActualEndMS == *prev.ScheduledEndMS && *prev.ActualEndMS-prev.ActualStartMS == *prev.DurationSeconds*1000 &&
-				*prev.ActualEndMS >= cycle.StartMS-quotasnapshotrepo.PreviousCycleOverlapJitterMS &&
+				(normalizeProvider(item.Provider) == "codex" || *prev.ActualEndMS >= cycle.StartMS-quotasnapshotrepo.PreviousCycleOverlapJitterMS) &&
 				*prev.ActualEndMS <= cycle.StartMS+quotasnapshotrepo.PreviousCycleOverlapJitterMS {
 				copy := *cycle
 				copy.PreviousStartMS, copy.PreviousEndMS = &prev.ActualStartMS, prev.ActualEndMS

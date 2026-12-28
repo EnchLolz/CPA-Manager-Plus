@@ -40,7 +40,7 @@ func TestRunGeneratesAdminKey(t *testing.T) {
 
 func TestRunUsesProvidedAdminKeyWithoutEchoingIt(t *testing.T) {
 	dbPath := newCommandTestDB(t)
-	const adminKey = "cpamp_from_cli"
+	const adminKey = "cpamp_FromCli_ResetKey_2026!"
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
@@ -119,7 +119,7 @@ func TestRunRejectsActiveManagerWithoutChangingAdminKey(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = databaseLock.Close() })
 
-	const replacementKey = "cpamp_replacement"
+	const replacementKey = "cpamp_ReplacementKey_2026!"
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	err = Run(context.Background(), []string{"--db-path", dbPath, "--admin-key", replacementKey}, &stdout, &stderr)

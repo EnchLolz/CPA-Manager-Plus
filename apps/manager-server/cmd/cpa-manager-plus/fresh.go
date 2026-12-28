@@ -1208,8 +1208,14 @@ func (a *freshApplication) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.legacy != nil && r != nil && r.URL != nil && pluginResourceRequest(r) {
 		// Plugin pages must not be answered by the Full Web document handler:
-		// they are proxied so ProxyPluginResource can enforce the opaque-origin
-		// sandbox contract on every response.
+		// they are proxied so ProxyPluginResource enforces same-origin plugin
+		// document proxying with response-header filtering, Fetch Metadata
+		// checks, and route-shim injection for CPAMC compatibility.
+		op, err := a.current(r.Context())
+		if err != nil || !op.Routing.Committed || !op.ProductComplete {
+			http.NotFound(w, r)
+			return
+		}
 		a.legacy.ServeHTTP(w, r)
 		return
 	}
@@ -1218,9 +1224,9 @@ func (a *freshApplication) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	protect := routing.ProtectFixedBootstrap(http.HandlerFunc(a.canonical), a.fixed)
-	// The canonical surface is Full Web's admin API. A sandboxed plugin document
-	// is a cross-site fetch client, so it is refused here as well as in the
-	// legacy router that serves the Foundation-era pages.
+	// The canonical admin API applies the same cross-site request checks as
+	// the legacy router. Canonical plugin resources are served by the proxy
+	// above and follow its own Fetch Metadata rules.
 	httpapi.ProtectBrandResources(middleware.RejectCrossSiteAdmin(protect, proxysvc.IsCanonicalPluginResourceRequest)).ServeHTTP(w, r)
 	if r != nil && r.Method == http.MethodPost && r.URL != nil && r.URL.Path == bootstrap.FixedBootstrapAPIPath+"routing/activate" && !a.routingCommitted.Load() {
 		_, _ = a.current(r.Context())

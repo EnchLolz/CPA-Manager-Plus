@@ -28,6 +28,7 @@ import {
 import { buildDashboardVersionReleaseURL } from '@/features/dashboard/versionReleaseLinks';
 import { copyToClipboard } from '@/utils/clipboard';
 import { formatDateTime } from '@/utils/format';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 import {
   buildOfflineCPADownloadGuidance,
   CPA_RELEASES_URL,
@@ -173,8 +174,11 @@ export function CPAUpdateCard({
       }),
     [status?.target_version, hostPlatform, effectiveCdnPresets, trimmedPrefix]
   );
+  const safeDirectDownloadUrl = normalizeSafeHttpUrl(offlineGuidance.directDownloadUrl);
+  const safeMirrorDownloadUrl = normalizeSafeHttpUrl(offlineGuidance.mirrorDownloadUrl);
+  const safeOfflineReleasesUrl = normalizeSafeHttpUrl(offlineGuidance.releasesUrl);
   const hasDirectOfflineDownload = Boolean(
-    offlineGuidance.directDownloadUrl && offlineGuidance.matchedFilename
+    safeDirectDownloadUrl && offlineGuidance.matchedFilename
   );
   if (offlineGuidance.customPrefixInvalid !== prevOfflineCustomPrefixInvalid) {
     setPrevOfflineCustomPrefixInvalid(offlineGuidance.customPrefixInvalid);
@@ -186,8 +190,7 @@ export function CPAUpdateCard({
   const showOfflineMirrorEditor = Boolean(
     hasDirectOfflineDownload && (mirrorEditorOpen || offlineGuidance.customPrefixInvalid)
   );
-  const offlineCopyTargetUrl =
-    offlineGuidance.mirrorDownloadUrl || offlineGuidance.directDownloadUrl;
+  const offlineCopyTargetUrl = safeMirrorDownloadUrl || safeDirectDownloadUrl || '';
 
   const handleCopyOfflineDownloadLink = async () => {
     if (!offlineCopyTargetUrl) return;
@@ -446,15 +449,18 @@ export function CPAUpdateCard({
   const showTransitionArrow = Boolean(
     transitionTarget && status?.current_version && transitionTarget !== status.current_version
   );
-  const currentReleaseUrl = buildDashboardVersionReleaseURL('core', status?.current_version);
+  const currentReleaseUrl = normalizeSafeHttpUrl(
+    buildDashboardVersionReleaseURL('core', status?.current_version)
+  );
   const hasReleaseTarget = Boolean(transitionTarget && transitionTarget !== status?.current_version);
   const canonicalTargetReleaseUrl = hasReleaseTarget
     ? buildDashboardVersionReleaseURL('core', transitionTarget)
     : '';
-  const targetReleaseUrl =
+  const targetReleaseUrl = normalizeSafeHttpUrl(
     canonicalTargetReleaseUrl && status?.release_url?.trim() === canonicalTargetReleaseUrl
       ? status.release_url.trim()
-      : canonicalTargetReleaseUrl;
+      : canonicalTargetReleaseUrl
+  );
   const targetMatchesDiscovery = Boolean(
     transitionTarget && status?.target_version && transitionTarget === status.target_version
   );
@@ -984,10 +990,10 @@ export function CPAUpdateCard({
                           : offlineGuidance.expectedPattern}
                       </code>
                       <div className={styles.offlinePackageActions}>
-                        {hasDirectOfflineDownload && (
+                        {hasDirectOfflineDownload && safeDirectDownloadUrl && (
                           <a
                             className="btn btn-secondary btn-xs"
-                            href={offlineGuidance.directDownloadUrl}
+                            href={safeDirectDownloadUrl}
                             target="_blank"
                             rel="noopener noreferrer"
                           >
@@ -995,10 +1001,10 @@ export function CPAUpdateCard({
                             {t('cpa_updates.offline_package_download_github')}
                           </a>
                         )}
-                        {hasDirectOfflineDownload && offlineGuidance.mirrorDownloadUrl && (
+                        {hasDirectOfflineDownload && safeMirrorDownloadUrl && (
                           <a
                             className="btn btn-secondary btn-xs"
-                            href={offlineGuidance.mirrorDownloadUrl}
+                            href={safeMirrorDownloadUrl}
                             target="_blank"
                             rel="noopener noreferrer"
                           >
@@ -1048,15 +1054,17 @@ export function CPAUpdateCard({
                             {t('cpa_updates.offline_package_customize_mirror')}
                           </button>
                         )}
-                        <a
-                          className={styles.secondaryLink}
-                          href={offlineGuidance.releasesUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          {t('cpa_updates.offline_package_releases_link')}
-                          <IconExternalLink size={13} aria-hidden="true" />
-                        </a>
+                        {safeOfflineReleasesUrl && (
+                          <a
+                            className={styles.secondaryLink}
+                            href={safeOfflineReleasesUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {t('cpa_updates.offline_package_releases_link')}
+                            <IconExternalLink size={13} aria-hidden="true" />
+                          </a>
+                        )}
                       </div>
                       {showOfflineMirrorEditor && (
                         <div id={mirrorPanelId} className={styles.offlineMirrorEditor}>

@@ -6,7 +6,14 @@ import type { ReactNode } from 'react';
 import { Select } from '@/components/ui/Select';
 import { formatDateTime } from '@/utils/format';
 import { ManagerUpdatePage } from './ManagerUpdatePage';
-import { pickDefaultNativeAsset } from './ManagerUpdateDrawer';
+import {
+  buildDarwinNativeDownloadCommand,
+  buildLinuxNativeUpgradeCommand,
+  buildWindowsNativeDownloadCommand,
+  classifyNativeAsset,
+  pickDefaultNativeAsset,
+  sanitizeShellArg,
+} from './ManagerUpdateDrawer';
 import type * as ManagerUpdateApiModule from './managerUpdateApi';
 import {
   ManagerSelfUpdateError,
@@ -814,6 +821,7 @@ describe('ManagerUpdatePage', () => {
       expect(text(renderer!.root)).toContain(
         'docker compose pull cpamp && docker compose up -d cpamp'
       );
+      expect(text(renderer!.root)).toContain('manager_updates.docker_update_scope_note');
       const targetInput = renderer!.root.findByProps({ id: 'manager-docker-target' });
       await act(async () => {
         targetInput.props.onChange({ target: { value: 'cpamp-prod' } });
@@ -966,16 +974,148 @@ describe('ManagerUpdatePage', () => {
       renderer!.root.findByProps({ id: 'manager-deployment-native' }).props.onClick();
     });
     const nativeText = text(renderer!.root);
-    expect(nativeText).toContain(
-      "curl -fLO 'https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.2/cpamp'\\''(bad)_linux_amd64.tar.gz'"
-    );
-    expect(nativeText).toContain(
-      "tar -xzf 'cpamp'\\''(bad)_linux_amd64.tar.gz'"
-    );
-    expect(nativeText).toContain(
-      "sudo ./'cpamp'\\''(bad)_linux_amd64'/cpampctl upgrade --home /opt/cpamp"
-    );
+    expect(nativeText).toContain('manager_updates.native_unknown_asset_hint');
+    expect(nativeText).not.toContain('sudo ');
+    expect(nativeText).not.toContain('cpampctl upgrade');
+    expect(nativeText).not.toContain('curl -fLO');
+    expect(nativeText).not.toContain('tar -xzf');
     expect(nativeText).not.toContain('systemctl start');
+  });
+
+  it('classifies canonical native assets strictly and keeps shell quoting unit coverage', () => {
+    expect(classifyNativeAsset('cpamp-native-v2_v2.0.0-rc.4_linux_amd64.tar.gz')).toEqual({
+      kind: 'linux-tarball',
+      extractedDir: 'cpamp-native-v2_v2.0.0-rc.4_linux_amd64',
+      os: 'linux',
+      arch: 'amd64',
+    });
+    expect(classifyNativeAsset('cpamp-native-v2_v2.0.0-rc.4_darwin_arm64.tar.gz')).toEqual({
+      kind: 'darwin-tarball',
+      extractedDir: 'cpamp-native-v2_v2.0.0-rc.4_darwin_arm64',
+      os: 'darwin',
+      arch: 'arm64',
+    });
+    expect(classifyNativeAsset('cpamp-native-v2_v2.0.0-rc.4_windows_amd64.zip')).toEqual({
+      kind: 'windows-zip',
+      extractedDir: 'cpamp-native-v2_v2.0.0-rc.4_windows_amd64',
+      os: 'windows',
+      arch: 'amd64',
+    });
+    for (const invalidAsset of [
+      "cpamp'(bad)_linux_amd64.tar.gz",
+      'cpamp-native-v2_v2.0.0_linux_amd64.zip',
+      'cpamp-native-v2_v2.0.0_darwin_amd64.zip',
+      'cpamp-native-v2_v2.0.0_windows_amd64.tar.gz',
+      'cpamp-native-v2_v2.0..0_linux_amd64.tar.gz',
+      'cpamp-native-v2_v2.0.0_freebsd_amd64.tar.gz',
+      'cpamp-native-v2_v2.0.0$(id)_linux_amd64.tar.gz',
+      'cpa-manager-plus_v2.0.0_linux_amd64.tar.gz',
+    ]) {
+      expect(classifyNativeAsset(invalidAsset), invalidAsset).toEqual({ kind: 'unknown' });
+    }
+
+    expect(sanitizeShellArg("cpamp'(bad)_linux_amd64")).toBe("'cpamp'\\''(bad)_linux_amd64'");
+    expect(
+      buildLinuxNativeUpgradeCommand(
+        "https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.2/cpamp'(bad)_linux_amd64.tar.gz",
+        "cpamp'(bad)_linux_amd64.tar.gz",
+        "cpamp'(bad)_linux_amd64"
+      )
+    ).toBe(
+      "curl -fLO 'https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.2/cpamp'\\''(bad)_linux_amd64.tar.gz' && tar -xzf 'cpamp'\\''(bad)_linux_amd64.tar.gz' && sudo ./'cpamp'\\''(bad)_linux_amd64'/cpampctl upgrade --home /opt/cpamp"
+    );
+    expect(
+      buildDarwinNativeDownloadCommand(
+        'https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.2/cpamp-native-v2_v2.0.0-beta.2_darwin_arm64.tar.gz',
+        'cpamp-native-v2_v2.0.0-beta.2_darwin_arm64.tar.gz'
+      )
+    ).toBe(
+      'curl -fLO https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.2/cpamp-native-v2_v2.0.0-beta.2_darwin_arm64.tar.gz && tar -xzf cpamp-native-v2_v2.0.0-beta.2_darwin_arm64.tar.gz'
+    );
+    expect(
+      buildWindowsNativeDownloadCommand(
+        'https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.2/cpamp-native-v2_v2.0.0-beta.2_windows_amd64.zip',
+        'cpamp-native-v2_v2.0.0-beta.2_windows_amd64.zip'
+      )
+    ).toBe(
+      "Invoke-WebRequest -Uri 'https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.2/cpamp-native-v2_v2.0.0-beta.2_windows_amd64.zip' -OutFile 'cpamp-native-v2_v2.0.0-beta.2_windows_amd64.zip'; if ($?) { Expand-Archive -Path 'cpamp-native-v2_v2.0.0-beta.2_windows_amd64.zip' -DestinationPath '.' -Force }"
+    );
+  });
+
+  it('renders non-root darwin instructions and PowerShell windows instructions based on selected native asset', async () => {
+    const target = release('v2.0.0-beta.2');
+    target.distribution.native.assets = [
+      'cpamp-native-v2_v2.0.0-beta.2_linux_amd64.tar.gz',
+      'cpamp-native-v2_v2.0.0-beta.2_darwin_arm64.tar.gz',
+      'cpamp-native-v2_v2.0.0-beta.2_windows_amd64.zip',
+    ];
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      deployment_variant: 'native',
+      host_platform: 'linux/amd64',
+      target,
+    };
+    await renderPage();
+    await act(async () => {
+      button('manager_updates.open_release_drawer').props.onClick();
+    });
+
+    const assetSelect = renderer!.root.findByProps({ id: 'manager-native-asset' });
+
+    await act(async () => {
+      assetSelect.props.onChange('cpamp-native-v2_v2.0.0-beta.2_darwin_arm64.tar.gz');
+    });
+    const darwinText = text(drawer());
+    expect(darwinText).toContain('manager_updates.native_darwin_command_hint');
+    expect(darwinText).toContain(
+      'curl -fLO https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.2/cpamp-native-v2_v2.0.0-beta.2_darwin_arm64.tar.gz && tar -xzf cpamp-native-v2_v2.0.0-beta.2_darwin_arm64.tar.gz'
+    );
+    expect(darwinText).not.toContain('sudo ');
+    expect(darwinText).not.toContain('cpampctl upgrade');
+
+    await act(async () => {
+      assetSelect.props.onChange('cpamp-native-v2_v2.0.0-beta.2_windows_amd64.zip');
+    });
+    const windowsText = text(drawer());
+    expect(windowsText).toContain('manager_updates.native_windows_command_hint');
+    expect(windowsText).toContain('Invoke-WebRequest -Uri ');
+    expect(windowsText).toContain('Expand-Archive -Path ');
+    expect(windowsText).not.toContain('curl -fLO');
+    expect(windowsText).not.toContain('tar -xzf');
+    expect(windowsText).not.toContain('sudo ');
+    expect(windowsText).not.toContain('cpampctl upgrade');
+  });
+
+  it('suppresses privileged Linux upgrade command when selected Linux archive mismatches known host platform', async () => {
+    const target = release('v2.0.0-beta.2');
+    target.distribution.native.assets = [
+      'cpamp-native-v2_v2.0.0-beta.2_linux_amd64.tar.gz',
+      'cpamp-native-v2_v2.0.0-beta.2_linux_arm64.tar.gz',
+    ];
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      deployment_variant: 'native',
+      host_platform: 'linux/amd64',
+      target,
+    };
+    await renderPage();
+    await act(async () => {
+      button('manager_updates.open_release_drawer').props.onClick();
+    });
+
+    const assetSelect = renderer!.root.findByProps({ id: 'manager-native-asset' });
+    await act(async () => {
+      assetSelect.props.onChange('cpamp-native-v2_v2.0.0-beta.2_linux_arm64.tar.gz');
+    });
+    const content = text(drawer());
+    const links = drawer().findAllByType('a').map((el) => String(el.props.href ?? ''));
+    expect(
+      links.some((href) => href.includes('cpamp-native-v2_v2.0.0-beta.2_linux_arm64.tar.gz'))
+    ).toBe(true);
+    expect(content).toContain('manager_updates.native_direct_download');
+    expect(content).toContain('manager_updates.native_platform_mismatch_hint');
+    expect(content).not.toContain('sudo ');
+    expect(content).not.toContain('cpampctl upgrade');
   });
 
   it('falls back safely when dockerTarget starts with a hyphen or contains invalid compose service characters', async () => {
@@ -2537,6 +2677,19 @@ describe('ManagerUpdatePage', () => {
     });
     expect(
       drawer().findAll((node) => node.type === 'a' && node.props.href === 'https://evil.example/phish')
+    ).toHaveLength(0);
+
+    const jsGuideRelease = release('v2.0.0-beta.2');
+    jsGuideRelease.update.breaking = true;
+    jsGuideRelease.update.migration_required = true;
+    jsGuideRelease.update.upgrade_guide_url = 'javascript:alert(1)';
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      target: jsGuideRelease,
+    };
+    await renderPage();
+    expect(
+      renderer!.root.findAll((node) => node.type === 'a' && node.props.href === 'javascript:alert(1)')
     ).toHaveLength(0);
   });
 

@@ -47,6 +47,35 @@ type PublicManagerCPAConnectionConfig struct {
 	ManagementKeyConfigured bool   `json:"managementKeyConfigured"`
 }
 
+// ErrCollectorProbeStale indicates that the host's external credential or
+// refusal snapshot changed between Probe and Lock acquisition, so the caller
+// must release Lock and run Probe again.
+var ErrCollectorProbeStale = errors.New("collector retention probe snapshot is stale")
+
+const maxCollectorGuardReprobes = 3
+
+// CollectorMutationGuard coordinates host-owned External Upgrade collector
+// mutations across effective-state reads, CPA retention probes, and SQLite
+// writes without holding the local mutation lock across network I/O.
+type CollectorMutationGuard struct {
+	// Lock serializes local collector config reads and writes. It must never be
+	// held across Probe calls or other network I/O.
+	Lock func() (unlock func())
+	// Probe reads the verified External CPA's queue retention outside Lock and
+	// returns a pure-local validation function to run inside Lock against the
+	// freshly read database state. Returning ErrCollectorProbeStale from validate
+	// releases Lock and re-runs Probe before committing.
+	Probe func(ctx context.Context) (validate func(ctx context.Context, candidatePollMS *int) error, err error)
+}
+
+func (g *CollectorMutationGuard) withLock(fn func() error) error {
+	if g != nil && g.Lock != nil {
+		unlock := g.Lock()
+		defer unlock()
+	}
+	return fn()
+}
+
 type Service struct {
 	cfg                        config.Config
 	store                      *store.Store
@@ -54,6 +83,7 @@ type Service struct {
 	externalCollectorLifecycle bool
 	collectorMu                sync.Mutex
 	cpaUsageProbeAllowed       func(context.Context) bool
+	collectorMutationGuard     *CollectorMutationGuard
 	retentionChangedNotifier   func()
 	runtimeModeResolver        func(context.Context) (model.RuntimeMode, error)
 }
@@ -85,6 +115,17 @@ func (s *Service) UseExternalCollectorLifecycle() {
 func (s *Service) SetCPAUsageProbeAllowed(allow func(context.Context) bool) {
 	if s != nil {
 		s.cpaUsageProbeAllowed = allow
+	}
+}
+
+// SetCollectorMutationGuard configures host-owned serialization and retention
+// validation used when cpaUsageProbeAllowed disables direct CPA probes (for
+// example on External Upgrade, where outbound checks route through the verified
+// target and credential gate and concurrent enable/config PATCHes must
+// serialize across read, validation, and SQLite persistence).
+func (s *Service) SetCollectorMutationGuard(guard *CollectorMutationGuard) {
+	if s != nil {
+		s.collectorMutationGuard = guard
 	}
 }
 
@@ -368,60 +409,117 @@ func (s *Service) SetCollectorEnabled(ctx context.Context, enabled bool) (Respon
 	if err != nil {
 		return Response{}, err
 	}
-	current, source, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
-	if err != nil {
-		return Response{}, err
-	}
-	if source == SourceEnv && ManagerCollectorEnabled(current) != enabled {
-		return Response{}, errors.New("connection setup is managed by environment variables")
-	}
-	connection := ConnectionComplete(current)
 	probeAllowed := s.cpaUsageProbeAllowed == nil || s.cpaUsageProbeAllowed(ctx)
 	embedded := runtimeMode == model.RuntimeModeEmbedded
-	if enabled {
-		if err := validateEnabledCollectorBoundsForMode(current.Collector, embedded); err != nil {
+	if !probeAllowed && s.collectorMutationGuard != nil {
+		guard := s.collectorMutationGuard
+		var validate func(context.Context, *int) error
+		probed := false
+		for attempt := 0; ; attempt++ {
+			needProbe := false
+			err := guard.withLock(func() error {
+				current, source, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
+				if err != nil {
+					return err
+				}
+				if source == SourceEnv && ManagerCollectorEnabled(current) != enabled {
+					return errors.New("connection setup is managed by environment variables")
+				}
+				if enabled {
+					if err := validateEnabledCollectorBoundsForMode(current.Collector, embedded); err != nil {
+						return err
+					}
+					if !probed && guard.Probe != nil {
+						needProbe = true
+						return nil
+					}
+					if validate != nil {
+						if err := validate(ctx, nil); err != nil {
+							if errors.Is(err, ErrCollectorProbeStale) && guard.Probe != nil {
+								needProbe = true
+								return nil
+							}
+							return err
+						}
+					}
+				}
+				if source != SourceEnv {
+					if _, err := s.store.PatchManagerCollectorEnabled(ctx, enabled); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return Response{}, err
+			}
+			if !needProbe {
+				break
+			}
+			if attempt >= maxCollectorGuardReprobes {
+				return Response{}, ErrCollectorProbeStale
+			}
+			// Run the upstream CPA probe outside guard.Lock.
+			validate, err = guard.Probe(ctx)
+			if err != nil {
+				return Response{}, err
+			}
+			probed = true
+		}
+	} else {
+		current, source, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
+		if err != nil {
 			return Response{}, err
 		}
-		if !s.externalCollectorLifecycle {
-			if !connection {
-				return Response{}, errors.New("cpaBaseUrl and managementKey are required when request monitoring is enabled")
+		if source == SourceEnv && ManagerCollectorEnabled(current) != enabled {
+			return Response{}, errors.New("connection setup is managed by environment variables")
+		}
+		connection := ConnectionComplete(current)
+		if enabled {
+			if err := validateEnabledCollectorBoundsForMode(current.Collector, embedded); err != nil {
+				return Response{}, err
 			}
-			// Enabling is proven against the CPA before anything is stored: the
-			// Collector would otherwise run against a CPA that records nothing.
-			if probeAllowed {
-				if err := cpa.ValidateManagementAPI(ctx, current.CPAConnection.CPABaseURL, current.CPAConnection.ManagementKey); err != nil {
+			if !s.externalCollectorLifecycle {
+				if !connection {
+					return Response{}, errors.New("cpaBaseUrl and managementKey are required when request monitoring is enabled")
+				}
+				// Enabling is proven against the CPA before anything is stored: the
+				// Collector would otherwise run against a CPA that records nothing.
+				if probeAllowed {
+					if err := cpa.ValidateManagementAPI(ctx, current.CPAConnection.CPABaseURL, current.CPAConnection.ManagementKey); err != nil {
+						return Response{}, err
+					}
+				}
+			}
+			if connection && probeAllowed {
+				validationPollMS := current.Collector.PollIntervalMS
+				if embedded {
+					validationPollMS = 0
+				}
+				if err := cpa.ValidateCollectorConfig(
+					ctx,
+					current.CPAConnection.CPABaseURL,
+					current.CPAConnection.ManagementKey,
+					validationPollMS,
+				); err != nil {
+					return Response{}, err
+				}
+			}
+			if !s.externalCollectorLifecycle && probeAllowed {
+				if err := cpa.SetUsageStatisticsEnabled(
+					ctx,
+					current.CPAConnection.CPABaseURL,
+					current.CPAConnection.ManagementKey,
+					true,
+				); err != nil {
 					return Response{}, err
 				}
 			}
 		}
-		if connection && probeAllowed {
-			validationPollMS := current.Collector.PollIntervalMS
-			if embedded {
-				validationPollMS = 0
-			}
-			if err := cpa.ValidateCollectorConfig(
-				ctx,
-				current.CPAConnection.CPABaseURL,
-				current.CPAConnection.ManagementKey,
-				validationPollMS,
-			); err != nil {
+		if source != SourceEnv {
+			if _, err := s.store.PatchManagerCollectorEnabled(ctx, enabled); err != nil {
 				return Response{}, err
 			}
-		}
-		if !s.externalCollectorLifecycle && probeAllowed {
-			if err := cpa.SetUsageStatisticsEnabled(
-				ctx,
-				current.CPAConnection.CPABaseURL,
-				current.CPAConnection.ManagementKey,
-				true,
-			); err != nil {
-				return Response{}, err
-			}
-		}
-	}
-	if source != SourceEnv {
-		if _, err := s.store.PatchManagerCollectorEnabled(ctx, enabled); err != nil {
-			return Response{}, err
 		}
 	}
 	next, nextSource, err := s.reconcileStandaloneCollectorForMode(ctx, runtimeMode)
@@ -514,23 +612,72 @@ func (s *Service) PatchCollector(ctx context.Context, patch store.ManagerCollect
 		nextCollector.TLSSkipVerify = skip
 	}
 
-	if (s.cpaUsageProbeAllowed == nil || s.cpaUsageProbeAllowed(ctx)) && ConnectionComplete(current) && ManagerCollectorEnabled(current) && patch.PollIntervalMS != nil {
-		validationPollMS := nextCollector.PollIntervalMS
-		if embedded {
-			validationPollMS = 0
+	probeAllowed := s.cpaUsageProbeAllowed == nil || s.cpaUsageProbeAllowed(ctx)
+	if !probeAllowed && s.collectorMutationGuard != nil {
+		guard := s.collectorMutationGuard
+		var validate func(context.Context, *int) error
+		probed := false
+		for attempt := 0; ; attempt++ {
+			needProbe := false
+			err := guard.withLock(func() error {
+				live, liveSource, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
+				if err != nil {
+					return err
+				}
+				if liveSource == SourceEnv {
+					return errors.New("connection setup is managed by environment variables")
+				}
+				needsRetentionCheck := ManagerCollectorEnabled(live) && normalized.PollIntervalMS != nil
+				if needsRetentionCheck && !probed && guard.Probe != nil {
+					needProbe = true
+					return nil
+				}
+				if needsRetentionCheck && validate != nil {
+					if err := validate(ctx, normalized.PollIntervalMS); err != nil {
+						if errors.Is(err, ErrCollectorProbeStale) && guard.Probe != nil {
+							needProbe = true
+							return nil
+						}
+						return err
+					}
+				}
+				_, err = s.store.PatchManagerCollectorConfig(ctx, normalized)
+				return err
+			})
+			if err != nil {
+				return Response{}, err
+			}
+			if !needProbe {
+				break
+			}
+			if attempt >= maxCollectorGuardReprobes {
+				return Response{}, ErrCollectorProbeStale
+			}
+			// Run the upstream CPA probe outside guard.Lock.
+			validate, err = guard.Probe(ctx)
+			if err != nil {
+				return Response{}, err
+			}
+			probed = true
 		}
-		if err := cpa.ValidateCollectorConfig(
-			ctx,
-			current.CPAConnection.CPABaseURL,
-			current.CPAConnection.ManagementKey,
-			validationPollMS,
-		); err != nil {
+	} else {
+		if probeAllowed && ConnectionComplete(current) && ManagerCollectorEnabled(current) && patch.PollIntervalMS != nil {
+			validationPollMS := nextCollector.PollIntervalMS
+			if embedded {
+				validationPollMS = 0
+			}
+			if err := cpa.ValidateCollectorConfig(
+				ctx,
+				current.CPAConnection.CPABaseURL,
+				current.CPAConnection.ManagementKey,
+				validationPollMS,
+			); err != nil {
+				return Response{}, err
+			}
+		}
+		if _, err := s.store.PatchManagerCollectorConfig(ctx, normalized); err != nil {
 			return Response{}, err
 		}
-	}
-
-	if _, err := s.store.PatchManagerCollectorConfig(ctx, normalized); err != nil {
-		return Response{}, err
 	}
 
 	next, nextSource, err := s.reconcileStandaloneCollectorForMode(ctx, runtimeMode)
