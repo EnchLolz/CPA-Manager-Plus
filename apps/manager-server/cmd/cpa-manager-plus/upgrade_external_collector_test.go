@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,11 +21,13 @@ import (
 	collectorsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
+	managerconfigsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/worker"
 )
 
 type externalCollectorFixture struct {
+	ctx      context.Context
 	upstream *mockUpgradeUsageCPA
 	store    *store.Store
 	manager  *collector.Manager
@@ -79,11 +83,11 @@ func newExternalCollectorFixture(t *testing.T, env bool, poll time.Duration, ena
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return &externalCollectorFixture{upstream, st, manager, w, owner, app.Handler(), adminKey}
+	return &externalCollectorFixture{t.Context(), upstream, st, manager, w, owner, app.Handler(), adminKey}
 }
 
 func (f *externalCollectorFixture) do(method, path, body string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(method, "/ext-console/api/v2/"+path, strings.NewReader(body))
+	req := httptest.NewRequestWithContext(f.ctx, method, "/ext-console/api/v2/"+path, strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+f.adminKey)
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
@@ -91,6 +95,17 @@ func (f *externalCollectorFixture) do(method, path, body string) *httptest.Respo
 	rec := httptest.NewRecorder()
 	f.handler.ServeHTTP(rec, req)
 	return rec
+}
+
+func waitRecorder(t *testing.T, ch <-chan *httptest.ResponseRecorder, label string) *httptest.ResponseRecorder {
+	t.Helper()
+	select {
+	case rec := <-ch:
+		return rec
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s timed out waiting for HTTP response", label)
+		return nil
+	}
 }
 
 func (f *externalCollectorFixture) request(t *testing.T, method, path, body string, want int) *httptest.ResponseRecorder {
@@ -590,6 +605,19 @@ func TestUpgradeExternalCollectorConcurrentEnableAndOverRetentionPatchStayConsis
 	// once unlocked, the PATCH re-reads enabled=true, probes CPA, and returns 400 without writing.
 	t.Run("waiting disabled PATCH sees enabled=true after mutation lock release and rejects 400", func(t *testing.T) {
 		f := newDisabledFixture(t)
+		lockRequested := make(chan struct{}, 1)
+		f.owner.appCtx.ManagerConfigService.SetCollectorMutationGuard(&managerconfigsvc.CollectorMutationGuard{
+			Lock: func() func() {
+				select {
+				case lockRequested <- struct{}{}:
+				default:
+				}
+				f.owner.collectorMutationMu.Lock()
+				return f.owner.collectorMutationMu.Unlock
+			},
+			Probe: f.owner.probeExternalCollectorRetention,
+		})
+
 		f.owner.collectorMutationMu.Lock()
 
 		editDone := make(chan int, 1)
@@ -597,8 +625,12 @@ func TestUpgradeExternalCollectorConcurrentEnableAndOverRetentionPatchStayConsis
 			editDone <- f.do(http.MethodPatch, configPath, `{"collector":{"pollIntervalMs":15000,"batchSize":42}}`).Code
 		}()
 
-		// Give the PATCH goroutine a moment to park on collectorMutationMu, then commit enabled=true.
-		time.Sleep(30 * time.Millisecond)
+		select {
+		case <-lockRequested:
+		case <-time.After(5 * time.Second):
+			f.owner.collectorMutationMu.Unlock()
+			t.Fatal("waiting PATCH did not reach collectorMutationMu")
+		}
 		if _, err := f.store.PatchManagerCollectorEnabled(t.Context(), true); err != nil {
 			f.owner.collectorMutationMu.Unlock()
 			t.Fatal(err)
@@ -676,4 +708,816 @@ func TestUpgradeExternalCollectorConcurrentEnableAndOverRetentionPatchStayConsis
 			}
 		})
 	}
+}
+
+func TestUpgradeExternalCollectorPatchReprobesAcrossConcurrentRebind(t *testing.T) {
+	const configPath = "cpamp/usage-service/config"
+
+	t.Run("latched refusal probe becomes stale after concurrent rebind and rejects over-retention PATCH", func(t *testing.T) {
+		f := newExternalCollectorFixture(t, false, 15*time.Second, true)
+		f.upstream.mu.Lock()
+		f.upstream.retentionSeconds = 10
+		f.upstream.mu.Unlock()
+		initial := f.saved(t)
+		initial.Collector.PollIntervalMS = 2500
+		initial.Collector.BatchSize = 17
+		if err := f.store.SaveManagerConfig(t.Context(), initial); err != nil {
+			t.Fatal(err)
+		}
+		f.worker.Start(t.Context())
+		waitForCondition(t, func() bool { return f.manager.Status().Collector == "running" })
+
+		// Latch a 401 refusal on the initial credential.
+		f.upstream.mu.Lock()
+		f.upstream.rejectAuth = true
+		f.upstream.mu.Unlock()
+		f.request(t, http.MethodGet, "external/usage", "", http.StatusConflict)
+
+		probeReturned := make(chan struct{})
+		proceedToLock := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseBarrier := func() { releaseOnce.Do(func() { close(proceedToLock) }) }
+		t.Cleanup(releaseBarrier)
+		var probeCalls atomic.Int32
+		f.owner.appCtx.ManagerConfigService.SetCollectorMutationGuard(&managerconfigsvc.CollectorMutationGuard{
+			Lock: func() func() {
+				f.owner.collectorMutationMu.Lock()
+				return f.owner.collectorMutationMu.Unlock
+			},
+			Probe: func(ctx context.Context) (func(context.Context, *int) error, error) {
+				fn, err := f.owner.probeExternalCollectorRetention(ctx)
+				if probeCalls.Add(1) == 1 {
+					close(probeReturned)
+					select {
+					case <-proceedToLock:
+					case <-ctx.Done():
+					}
+				}
+				return fn, err
+			},
+		})
+
+		patchRes := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			patchRes <- f.do(http.MethodPatch, configPath, `{"collector":{"pollIntervalMs":15000,"batchSize":42}}`)
+		}()
+
+		select {
+		case <-probeReturned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("PATCH probe did not reach barrier")
+		}
+
+		// Concurrent rebind clears refusal on a new key and starts a healthy 2500ms collector.
+		newKey := strings.Repeat("c", 64)
+		f.upstream.mu.Lock()
+		f.upstream.rejectAuth = false
+		f.upstream.management = newKey
+		f.upstream.mu.Unlock()
+		rebindBody, err := json.Marshal(map[string]string{
+			"requestId":     strings.Repeat("1", 32),
+			"managementKey": newKey,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.request(t, http.MethodPost, "external/rebind", string(rebindBody), http.StatusOK)
+		waitForCondition(t, func() bool {
+			cfg, ok := f.manager.ActiveRuntimeConfig()
+			return ok && cfg.ManagementKey == newKey && cfg.PollInterval == 2500*time.Millisecond
+		})
+		startsAfterRebind := f.manager.StartCount()
+
+		releaseBarrier()
+		var rec *httptest.ResponseRecorder
+		select {
+		case rec = <-patchRes:
+		case <-time.After(5 * time.Second):
+			t.Fatal("PATCH deadlocked or timed out after concurrent rebind")
+		}
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "poll_interval_exceeds_retention") {
+			t.Fatalf("stale-refusal PATCH returned %d %s, want 400 poll_interval_exceeds_retention", rec.Code, rec.Body.String())
+		}
+		if probeCalls.Load() < 2 {
+			t.Fatalf("expected re-probe after concurrent rebind, got %d probe calls", probeCalls.Load())
+		}
+		savedAfter := f.saved(t).Collector
+		if savedAfter.PollIntervalMS != 2500 || savedAfter.BatchSize != 17 {
+			t.Fatalf("stale PATCH mutated SQLite: poll=%d batch=%d", savedAfter.PollIntervalMS, savedAfter.BatchSize)
+		}
+		activeAfter, active := f.manager.ActiveRuntimeConfig()
+		if !active || activeAfter.ManagementKey != newKey || activeAfter.PollInterval != 2500*time.Millisecond || f.manager.StartCount() != startsAfterRebind {
+			t.Fatalf("stale PATCH disturbed healthy rebound collector: active=%t poll=%v starts=%d want %d", active, activeAfter.PollInterval, f.manager.StartCount(), startsAfterRebind)
+		}
+		f.request(t, http.MethodGet, "external/usage", "", http.StatusOK)
+	})
+
+	t.Run("PATCH enabled=true reprobes after concurrent rebind lowers retention and rejects 400", func(t *testing.T) {
+		f := newExternalCollectorFixture(t, false, 15*time.Second, false)
+		f.upstream.mu.Lock()
+		f.upstream.retentionSeconds = 60
+		f.upstream.mu.Unlock()
+		initial := f.saved(t)
+		initial.Collector.PollIntervalMS = 15000
+		if err := f.store.SaveManagerConfig(t.Context(), initial); err != nil {
+			t.Fatal(err)
+		}
+
+		probeReturned := make(chan struct{})
+		proceedToLock := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseBarrier := func() { releaseOnce.Do(func() { close(proceedToLock) }) }
+		t.Cleanup(releaseBarrier)
+		var probeCalls atomic.Int32
+		f.owner.appCtx.ManagerConfigService.SetCollectorMutationGuard(&managerconfigsvc.CollectorMutationGuard{
+			Lock: func() func() {
+				f.owner.collectorMutationMu.Lock()
+				return f.owner.collectorMutationMu.Unlock
+			},
+			Probe: func(ctx context.Context) (func(context.Context, *int) error, error) {
+				fn, err := f.owner.probeExternalCollectorRetention(ctx)
+				if probeCalls.Add(1) == 1 {
+					close(probeReturned)
+					select {
+					case <-proceedToLock:
+					case <-ctx.Done():
+					}
+				}
+				return fn, err
+			},
+		})
+
+		enableRes := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			enableRes <- f.do(http.MethodPatch, configPath, `{"enabled":true}`)
+		}()
+
+		select {
+		case <-probeReturned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("PATCH enabled=true probe did not reach barrier")
+		}
+
+		newKey := strings.Repeat("d", 64)
+		f.upstream.mu.Lock()
+		f.upstream.management = newKey
+		f.upstream.retentionSeconds = 10
+		f.upstream.mu.Unlock()
+		rebindBody, err := json.Marshal(map[string]string{
+			"requestId":     strings.Repeat("2", 32),
+			"managementKey": newKey,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.request(t, http.MethodPost, "external/rebind", string(rebindBody), http.StatusOK)
+
+		releaseBarrier()
+		var rec *httptest.ResponseRecorder
+		select {
+		case rec = <-enableRes:
+		case <-time.After(5 * time.Second):
+			t.Fatal("PATCH enabled=true deadlocked or timed out after concurrent rebind")
+		}
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "poll_interval_exceeds_retention") {
+			t.Fatalf("stale-probe enable returned %d %s, want 400 poll_interval_exceeds_retention", rec.Code, rec.Body.String())
+		}
+		if probeCalls.Load() < 2 {
+			t.Fatalf("expected re-probe after concurrent rebind, got %d probe calls", probeCalls.Load())
+		}
+		if collectorsvc.ManagerCollectorEnabled(f.saved(t)) || f.manager.StartCount() != 0 {
+			t.Fatalf("stale-probe enable persisted enabled=true or started collector: enabled=%t starts=%d", collectorsvc.ManagerCollectorEnabled(f.saved(t)), f.manager.StartCount())
+		}
+	})
+
+	t.Run("same-key reverify between Probe and Lock forces reprobe and rejects over-retention PATCH", func(t *testing.T) {
+		f := newExternalCollectorFixture(t, false, 15*time.Second, true)
+		f.upstream.mu.Lock()
+		f.upstream.retentionSeconds = 10
+		f.upstream.mu.Unlock()
+		initial := f.saved(t)
+		initial.Collector.PollIntervalMS = 2500
+		initial.Collector.BatchSize = 17
+		if err := f.store.SaveManagerConfig(t.Context(), initial); err != nil {
+			t.Fatal(err)
+		}
+		origKey := initial.CPAConnection.ManagementKey
+		f.upstream.mu.Lock()
+		f.upstream.rejectAuth = true
+		f.upstream.mu.Unlock()
+		f.request(t, http.MethodGet, "external/usage", "", http.StatusConflict)
+
+		probeReturned := make(chan struct{})
+		proceedToLock := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseBarrier := func() { releaseOnce.Do(func() { close(proceedToLock) }) }
+		t.Cleanup(releaseBarrier)
+		var probeCalls atomic.Int32
+		f.owner.appCtx.ManagerConfigService.SetCollectorMutationGuard(&managerconfigsvc.CollectorMutationGuard{
+			Lock: func() func() {
+				f.owner.collectorMutationMu.Lock()
+				return f.owner.collectorMutationMu.Unlock
+			},
+			Probe: func(ctx context.Context) (func(context.Context, *int) error, error) {
+				fn, err := f.owner.probeExternalCollectorRetention(ctx)
+				if probeCalls.Add(1) == 1 {
+					close(probeReturned)
+					select {
+					case <-proceedToLock:
+					case <-ctx.Done():
+					}
+				}
+				return fn, err
+			},
+		})
+
+		patchRes := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			patchRes <- f.do(http.MethodPatch, configPath, `{"collector":{"pollIntervalMs":15000,"batchSize":42}}`)
+		}()
+		select {
+		case <-probeReturned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("PATCH probe did not reach barrier")
+		}
+
+		// Same-key reverify clears the refusal and starts the healthy 2500ms collector.
+		f.upstream.mu.Lock()
+		f.upstream.rejectAuth = false
+		f.upstream.mu.Unlock()
+		reverifyBody, err := json.Marshal(map[string]string{
+			"requestId":     strings.Repeat("4", 32),
+			"managementKey": origKey,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recRev := f.request(t, http.MethodPost, "external/rebind", string(reverifyBody), http.StatusOK)
+		if !strings.Contains(recRev.Body.String(), `"status":"reverified"`) {
+			t.Fatalf("expected reverified status, got %s", recRev.Body.String())
+		}
+		releaseBarrier()
+
+		rec := waitRecorder(t, patchRes, "same-key reverify PATCH")
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "poll_interval_exceeds_retention") {
+			t.Fatalf("PATCH after same-key reverify returned %d %s, want 400 poll_interval_exceeds_retention", rec.Code, rec.Body.String())
+		}
+		if probeCalls.Load() < 2 {
+			t.Fatalf("expected reprobe after same-key reverify, got %d probe calls", probeCalls.Load())
+		}
+		if f.saved(t).Collector.PollIntervalMS != 2500 {
+			t.Fatalf("rejected PATCH mutated SQLite: poll=%d", f.saved(t).Collector.PollIntervalMS)
+		}
+	})
+
+	t.Run("same-key reverify without refusal change invalidates healthy probe for pollIntervalMs and enabled=true", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			enabled     bool
+			initialPoll int
+			body        string
+		}{
+			{
+				name:        "pollIntervalMs_patch",
+				enabled:     true,
+				initialPoll: 2500,
+				body:        `{"collector":{"pollIntervalMs":15000,"batchSize":42}}`,
+			},
+			{
+				name:        "enabled_true_patch",
+				enabled:     false,
+				initialPoll: 15000,
+				body:        `{"enabled":true}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newExternalCollectorFixture(t, false, 15*time.Second, tc.enabled)
+				f.upstream.mu.Lock()
+				f.upstream.retentionSeconds = 60
+				f.upstream.mu.Unlock()
+				initial := f.saved(t)
+				initial.Collector.PollIntervalMS = tc.initialPoll
+				initial.Collector.BatchSize = 17
+				if err := f.store.SaveManagerConfig(t.Context(), initial); err != nil {
+					t.Fatal(err)
+				}
+				origKey := initial.CPAConnection.ManagementKey
+
+				probeReturned := make(chan struct{})
+				proceedToLock := make(chan struct{})
+				var releaseOnce sync.Once
+				releaseBarrier := func() { releaseOnce.Do(func() { close(proceedToLock) }) }
+				t.Cleanup(releaseBarrier)
+				var probeCalls atomic.Int32
+				f.owner.appCtx.ManagerConfigService.SetCollectorMutationGuard(&managerconfigsvc.CollectorMutationGuard{
+					Lock: func() func() {
+						f.owner.collectorMutationMu.Lock()
+						return f.owner.collectorMutationMu.Unlock
+					},
+					Probe: func(ctx context.Context) (func(context.Context, *int) error, error) {
+						fn, err := f.owner.probeExternalCollectorRetention(ctx)
+						if probeCalls.Add(1) == 1 {
+							close(probeReturned)
+							select {
+							case <-proceedToLock:
+							case <-ctx.Done():
+							}
+						}
+						return fn, err
+					},
+				})
+
+				patchRes := make(chan *httptest.ResponseRecorder, 1)
+				go func() {
+					patchRes <- f.do(http.MethodPatch, configPath, tc.body)
+				}()
+				select {
+				case <-probeReturned:
+				case <-time.After(5 * time.Second):
+					t.Fatal("PATCH probe did not reach barrier")
+				}
+
+				// Upstream retention lowers while refusal remains false, followed by a same-key reverify.
+				f.upstream.mu.Lock()
+				f.upstream.retentionSeconds = 10
+				f.upstream.mu.Unlock()
+				reverifyBody, err := json.Marshal(map[string]string{
+					"requestId":     strings.Repeat("7", 32),
+					"managementKey": origKey,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				recRev := f.request(t, http.MethodPost, "external/rebind", string(reverifyBody), http.StatusOK)
+				if !strings.Contains(recRev.Body.String(), `"status":"reverified"`) {
+					t.Fatalf("expected reverified status, got %s", recRev.Body.String())
+				}
+
+				releaseBarrier()
+				rec := waitRecorder(t, patchRes, tc.name)
+				if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "poll_interval_exceeds_retention") {
+					t.Fatalf("%s after unchanged-refusal reverify returned %d %s, want 400 poll_interval_exceeds_retention", tc.name, rec.Code, rec.Body.String())
+				}
+				if probeCalls.Load() < 2 {
+					t.Fatalf("%s expected reprobe after same-key reverify, got %d probe calls", tc.name, probeCalls.Load())
+				}
+				savedAfter := f.saved(t)
+				if savedAfter.Collector.PollIntervalMS != tc.initialPoll || savedAfter.Collector.BatchSize != 17 || collectorsvc.ManagerCollectorEnabled(savedAfter) != tc.enabled {
+					t.Fatalf("%s mutated SQLite: poll=%d batch=%d enabled=%t", tc.name, savedAfter.Collector.PollIntervalMS, savedAfter.Collector.BatchSize, collectorsvc.ManagerCollectorEnabled(savedAfter))
+				}
+				if !tc.enabled && f.manager.StartCount() != 0 {
+					t.Fatalf("rejected enabled=true started collector: starts=%d", f.manager.StartCount())
+				}
+			})
+		}
+	})
+
+	t.Run("rebind and reverify cannot commit between PATCH snapshot validation and SQLite persistence", func(t *testing.T) {
+		for _, rotating := range []bool{true, false} {
+			name := "same_key_reverify"
+			if rotating {
+				name = "rotating_rebind"
+			}
+			t.Run(name, func(t *testing.T) {
+				f := newExternalCollectorFixture(t, false, 15*time.Second, true)
+				f.upstream.mu.Lock()
+				f.upstream.retentionSeconds = 10
+				f.upstream.mu.Unlock()
+				initial := f.saved(t)
+				initial.Collector.PollIntervalMS = 2500
+				if err := f.store.SaveManagerConfig(t.Context(), initial); err != nil {
+					t.Fatal(err)
+				}
+				origKey := initial.CPAConnection.ManagementKey
+				f.upstream.mu.Lock()
+				f.upstream.rejectAuth = true
+				f.upstream.mu.Unlock()
+				f.request(t, http.MethodGet, "external/usage", "", http.StatusConflict)
+
+				validatedInsideLock := make(chan struct{})
+				proceedToPersist := make(chan struct{})
+				var releaseOnce sync.Once
+				releasePersist := func() { releaseOnce.Do(func() { close(proceedToPersist) }) }
+				t.Cleanup(releasePersist)
+				var patchInsideLock atomic.Bool
+				var overlapDetected atomic.Bool
+				var rebindEnteredLock atomic.Bool
+				var pollSeenByRebind atomic.Int32
+				f.owner.appCtx.ManagerConfigService.SetCollectorMutationGuard(&managerconfigsvc.CollectorMutationGuard{
+					Lock: func() func() {
+						f.owner.collectorMutationMu.Lock()
+						patchInsideLock.Store(true)
+						return func() {
+							patchInsideLock.Store(false)
+							f.owner.collectorMutationMu.Unlock()
+						}
+					},
+					Probe: func(ctx context.Context) (func(context.Context, *int) error, error) {
+						fn, err := f.owner.probeExternalCollectorRetention(ctx)
+						if err != nil || fn == nil {
+							return fn, err
+						}
+						return func(checkCtx context.Context, poll *int) error {
+							if err := fn(checkCtx, poll); err != nil {
+								return err
+							}
+							close(validatedInsideLock)
+							select {
+							case <-proceedToPersist:
+							case <-checkCtx.Done():
+							}
+							return nil
+						}, nil
+					},
+				})
+
+				patchDone := make(chan *httptest.ResponseRecorder, 1)
+				go func() {
+					patchDone <- f.do(http.MethodPatch, configPath, `{"collector":{"pollIntervalMs":15000}}`)
+				}()
+
+				select {
+				case <-validatedInsideLock:
+				case <-time.After(5 * time.Second):
+					t.Fatal("PATCH did not reach post-validation/pre-persist barrier")
+				}
+
+				// Launch rebind/reverify while PATCH holds collectorMutationMu between validate and commit.
+				targetKey := origKey
+				if rotating {
+					targetKey = strings.Repeat("b", 64)
+				}
+				f.upstream.mu.Lock()
+				f.upstream.rejectAuth = false
+				f.upstream.management = targetKey
+				f.upstream.mu.Unlock()
+				rebindBody, err := json.Marshal(map[string]string{
+					"requestId":     strings.Repeat("5", 32),
+					"managementKey": targetKey,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rebindAtCommitLock := make(chan struct{}, 1)
+				f.owner.testBeforeRebindCommitLock = func() {
+					select {
+					case rebindAtCommitLock <- struct{}{}:
+					default:
+					}
+				}
+				f.owner.testOnRebindCommitLocked = func() {
+					if patchInsideLock.Load() {
+						overlapDetected.Store(true)
+					}
+					rebindEnteredLock.Store(true)
+					if cfg, ok, err := f.store.LoadManagerConfig(t.Context()); err == nil && ok {
+						pollSeenByRebind.Store(int32(cfg.Collector.PollIntervalMS))
+					}
+				}
+				t.Cleanup(func() {
+					f.owner.testBeforeRebindCommitLock = nil
+					f.owner.testOnRebindCommitLocked = nil
+				})
+
+				rebindDone := make(chan *httptest.ResponseRecorder, 1)
+				go func() {
+					rebindDone <- f.do(http.MethodPost, "external/rebind", string(rebindBody))
+				}()
+				select {
+				case <-rebindAtCommitLock:
+				case <-time.After(5 * time.Second):
+					t.Fatal("rebind did not reach collectorMutationMu commit boundary")
+				}
+				// Deterministically release PATCH once rebind has reached the exact lock boundary;
+				// rebind must not overlap with PATCH's critical section and must observe PATCH's
+				// persisted 15000ms value upon entering the lock.
+				releasePersist()
+				pRec := waitRecorder(t, patchDone, "serialized PATCH")
+				rRec := waitRecorder(t, rebindDone, "serialized rebind")
+				if pRec.Code != http.StatusOK || rRec.Code != http.StatusOK {
+					t.Fatalf("expected serialized 200 outcomes: patch=%d (%s) rebind=%d (%s)", pRec.Code, pRec.Body.String(), rRec.Code, rRec.Body.String())
+				}
+				if overlapDetected.Load() {
+					t.Fatal("rebind entered commit critical section while PATCH still held collectorMutationMu")
+				}
+				if !rebindEnteredLock.Load() {
+					t.Fatal("rebind did not execute commit lock hook")
+				}
+				if got := pollSeenByRebind.Load(); got != 15000 {
+					t.Fatalf("rebind observed pollIntervalMs=%d at commit lock entry, want 15000 committed by PATCH first", got)
+				}
+				// Because PATCH committed 15000ms BEFORE rebind ran reconcile, rebind sees 15000ms > 10s
+				// and refuses to start an invalid collector.
+				if activeCfg, active := f.manager.ActiveRuntimeConfig(); active {
+					t.Fatalf("invalid collector started after serialized PATCH+rebind: poll=%v", activeCfg.PollInterval)
+				}
+			})
+		}
+	})
+
+	t.Run("exhausted stale reprobes return 409 collector_probe_stale without mutating SQLite", func(t *testing.T) {
+		f := newExternalCollectorFixture(t, false, 15*time.Second, true)
+		initial := f.saved(t)
+		initial.Collector.PollIntervalMS = 2500
+		if err := f.store.SaveManagerConfig(t.Context(), initial); err != nil {
+			t.Fatal(err)
+		}
+		var probeCalls atomic.Int32
+		f.owner.appCtx.ManagerConfigService.SetCollectorMutationGuard(&managerconfigsvc.CollectorMutationGuard{
+			Lock: func() func() {
+				f.owner.collectorMutationMu.Lock()
+				return f.owner.collectorMutationMu.Unlock
+			},
+			Probe: func(context.Context) (func(context.Context, *int) error, error) {
+				probeCalls.Add(1)
+				return func(context.Context, *int) error {
+					return managerconfigsvc.ErrCollectorProbeStale
+				}, nil
+			},
+		})
+		rec := f.request(t, http.MethodPatch, configPath, `{"collector":{"pollIntervalMs":5000}}`, http.StatusConflict)
+		if !strings.Contains(rec.Body.String(), "collector_probe_stale") {
+			t.Fatalf("exhausted stale PATCH = %s, want collector_probe_stale", rec.Body.String())
+		}
+		if got := probeCalls.Load(); got != 3 {
+			t.Fatalf("expected exact 3 bounded probe attempts, got %d", got)
+		}
+		if f.saved(t).Collector.PollIntervalMS != 2500 {
+			t.Fatalf("exhausted stale PATCH mutated SQLite: poll=%d", f.saved(t).Collector.PollIntervalMS)
+		}
+	})
+}
+
+func TestUpgradeExternalRebindStopsOldCredentialCollectorWhenReconcileFailsOrCancelled(t *testing.T) {
+	t.Run("stops old-credential collector before replacement CPA probe even when reconcile fails 500", func(t *testing.T) {
+		f := newExternalCollectorFixture(t, true, 500*time.Millisecond, true)
+		f.worker.Start(t.Context())
+		waitForCondition(t, func() bool { return f.manager.Status().Collector == "running" })
+		prevPolls := f.upstream.queueOKPolls.Load()
+		waitForCondition(t, func() bool { return f.upstream.queueOKPolls.Load() > prevPolls })
+		oldRunID := f.manager.StartCount()
+		oldCfg, active := f.manager.ActiveRunConfig(oldRunID)
+		if !active {
+			t.Fatalf("expected initial run %d to be active", oldRunID)
+		}
+		oldKey := oldCfg.ManagementKey
+
+		newKey := strings.Repeat("e", 64)
+		var configGets atomic.Int32
+		var oldRunActiveAtReconcileProbe atomic.Bool
+		oldRunActiveAtReconcileProbe.Store(true)
+		// Keep oldKey accepted with 200 OK on the queue route so the old collector
+		// cannot self-stop on 401; only stopMismatchedExternalCollector can cancel it.
+		f.upstream.mu.Lock()
+		f.upstream.management = newKey
+		f.upstream.extraQueueKey = oldKey
+		f.upstream.onConfigGet = func() {
+			if configGets.Add(1) == 2 {
+				// First GET inside post-commit reconcile: prove old run was ALREADY cancelled
+				// before reconcile contacted CPA, then fail the reconcile probe with 500.
+				_, stillActive := f.manager.ActiveRunConfig(oldRunID)
+				oldRunActiveAtReconcileProbe.Store(stillActive)
+				f.upstream.mu.Lock()
+				f.upstream.failConfig = true
+				f.upstream.mu.Unlock()
+			}
+		}
+		f.upstream.mu.Unlock()
+
+		body, err := json.Marshal(map[string]string{
+			"requestId":     strings.Repeat("3", 32),
+			"managementKey": newKey,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.request(t, http.MethodPost, "external/rebind", string(body), http.StatusOK)
+		if configGets.Load() < 2 {
+			t.Fatalf("expected pre-commit + post-commit config probes, got %d", configGets.Load())
+		}
+		if oldRunActiveAtReconcileProbe.Load() {
+			t.Fatalf("old-credential run %d was still active when post-commit reconcile started probing CPA", oldRunID)
+		}
+		if _, stillActive := f.manager.ActiveRunConfig(oldRunID); stillActive {
+			t.Fatalf("old-credential run %d remained active after failing reconcile", oldRunID)
+		}
+		if activeCfg, active := f.manager.ActiveRuntimeConfig(); active {
+			t.Fatalf("collector stayed active after failing reconcile: poll=%v", activeCfg.PollInterval)
+		}
+		if f.manager.StartCount() != oldRunID {
+			t.Fatalf("unexpected collector restart: starts=%d want %d", f.manager.StartCount(), oldRunID)
+		}
+		if got := f.upstream.queueAuthPolls.Load(); got != 0 {
+			t.Fatalf("unexpected %d auth-rejected queue polls (old collector may have self-stopped instead of explicit stop)", got)
+		}
+		// Drain any in-flight HTTP request already on the wire before asserting no new old-key polls arrive.
+		if err := f.manager.StopAndWait(t.Context()); err != nil {
+			t.Fatalf("StopAndWait after explicit stop: %v", err)
+		}
+		oldPollsAfterStop := f.upstream.extraQueueKeyPolls.Load()
+		time.Sleep(650 * time.Millisecond)
+		if got := f.upstream.extraQueueKeyPolls.Load(); got != oldPollsAfterStop {
+			t.Fatalf("stopped old-credential run sent %d new queue polls after rotation, want 0", got-oldPollsAfterStop)
+		}
+		if got := f.upstream.queueAuthPolls.Load(); got != 0 {
+			t.Fatalf("unexpected %d auth-rejected queue polls after stop", got)
+		}
+	})
+
+	t.Run("real rebind handler stops old-credential collector and finishes detached reconcile when request cancels after commit", func(t *testing.T) {
+		f := newExternalCollectorFixture(t, false, 500*time.Millisecond, true)
+		saved := f.saved(t)
+		saved.Collector.PollIntervalMS = 500
+		if err := f.store.SaveManagerConfig(t.Context(), saved); err != nil {
+			t.Fatal(err)
+		}
+		f.worker.Start(t.Context())
+		waitForCondition(t, func() bool { return f.manager.Status().Collector == "running" })
+		prevPolls := f.upstream.queueOKPolls.Load()
+		waitForCondition(t, func() bool { return f.upstream.queueOKPolls.Load() > prevPolls })
+		oldRunID := f.manager.StartCount()
+		oldCfg, active := f.manager.ActiveRunConfig(oldRunID)
+		if !active {
+			t.Fatalf("expected initial run %d to be active", oldRunID)
+		}
+		oldKey := oldCfg.ManagementKey
+
+		newKey := strings.Repeat("9", 64)
+		reqCtx, cancelReq := context.WithCancel(t.Context())
+		defer cancelReq()
+
+		var configGets atomic.Int32
+		var oldRunActiveBeforeReconcileProbe atomic.Bool
+		oldRunActiveBeforeReconcileProbe.Store(true)
+		// Keep oldKey accepted with 200 OK on the queue route so only explicit cancellation can stop oldRunID.
+		f.upstream.mu.Lock()
+		f.upstream.management = newKey
+		f.upstream.extraQueueKey = oldKey
+		f.upstream.onConfigGet = func() {
+			if configGets.Add(1) == 2 {
+				// Rebind has already committed and explicitly stopped oldRunID.
+				// Cancel the client request mid-reconcile and verify detached reconcile still completes.
+				_, stillActive := f.manager.ActiveRunConfig(oldRunID)
+				oldRunActiveBeforeReconcileProbe.Store(stillActive)
+				cancelReq()
+			}
+		}
+		f.upstream.mu.Unlock()
+
+		body, err := json.Marshal(map[string]string{
+			"requestId":     strings.Repeat("6", 32),
+			"managementKey": newKey,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/ext-console/api/v2/external/rebind", strings.NewReader(string(body)))
+		req.Header.Set("Authorization", "Bearer "+f.adminKey)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		f.handler.ServeHTTP(rec, req)
+
+		if configGets.Load() < 2 {
+			t.Fatalf("expected pre-commit + post-commit config probes, got %d", configGets.Load())
+		}
+		if oldRunActiveBeforeReconcileProbe.Load() {
+			t.Fatalf("old-credential run %d was still active before post-commit reconcile probe", oldRunID)
+		}
+		if _, stillActive := f.manager.ActiveRunConfig(oldRunID); stillActive {
+			t.Fatalf("old-credential run %d stayed active after rotation", oldRunID)
+		}
+		// Detached reconcile should complete with a new run using the rotated key despite client disconnect.
+		newRunID := f.manager.StartCount()
+		if newRunID <= oldRunID {
+			t.Fatalf("expected detached reconcile to start a new run > %d, got %d", oldRunID, newRunID)
+		}
+		activeCfg, active := f.manager.ActiveRunConfig(newRunID)
+		if !active || activeCfg.ManagementKey != newKey {
+			t.Fatalf("detached reconcile did not replace collector with rotated key: active=%t", active)
+		}
+		// Wait for at least two new-key polls (> 500ms) while confirming zero 401 self-stops and no ongoing old-key polls.
+		baseNewPolls := f.upstream.queueOKPolls.Load()
+		waitForCondition(t, func() bool { return f.upstream.queueOKPolls.Load() >= baseNewPolls+1 })
+		oldPollsAfterFirstNewTick := f.upstream.extraQueueKeyPolls.Load()
+		waitForCondition(t, func() bool { return f.upstream.queueOKPolls.Load() >= baseNewPolls+2 })
+		if got := f.upstream.extraQueueKeyPolls.Load(); got != oldPollsAfterFirstNewTick {
+			t.Fatalf("old-credential run %d sent %d queue polls after replacement run %d started, want 0", oldRunID, got-oldPollsAfterFirstNewTick, newRunID)
+		}
+		if got := f.upstream.queueAuthPolls.Load(); got != 0 {
+			t.Fatalf("unexpected %d auth-rejected queue polls across rotation", got)
+		}
+	})
+}
+
+func TestUpgradeExternalCollectorPatchErrorAndEdgeContracts(t *testing.T) {
+	const configPath = "cpamp/usage-service/config"
+
+	t.Run("WriteBlocked CPA rejects enabled pollIntervalMs and enabled=true with 409 while allowing disable", func(t *testing.T) {
+		f := newExternalCollectorFixture(t, false, 15*time.Second, true)
+		initial := f.saved(t)
+		initial.Collector.PollIntervalMS = 2500
+		if err := f.store.SaveManagerConfig(t.Context(), initial); err != nil {
+			t.Fatal(err)
+		}
+		f.worker.Start(t.Context())
+		waitForCondition(t, func() bool { return f.manager.Status().Collector == "running" })
+
+		f.upstream.mu.Lock()
+		f.upstream.versionHeader = "v7.9.0"
+		f.upstream.mu.Unlock()
+
+		rec := f.request(t, http.MethodPatch, configPath, `{"collector":{"pollIntervalMs":15000}}`, http.StatusConflict)
+		if !strings.Contains(rec.Body.String(), "external_cpa_version_unsupported") {
+			t.Fatalf("WriteBlocked poll PATCH = %s, want external_cpa_version_unsupported", rec.Body.String())
+		}
+		if f.saved(t).Collector.PollIntervalMS != 2500 {
+			t.Fatalf("WriteBlocked PATCH mutated SQLite: poll=%d", f.saved(t).Collector.PollIntervalMS)
+		}
+
+		// Disabling collector still succeeds locally without probing CPA.
+		f.request(t, http.MethodPatch, configPath, `{"enabled":false}`, http.StatusOK)
+		if collectorsvc.ManagerCollectorEnabled(f.saved(t)) {
+			t.Fatal("expected enabled=false to persist under WriteBlocked CPA")
+		}
+
+		// Re-enabling under WriteBlocked fails with 409 before persisting.
+		recEnable := f.request(t, http.MethodPatch, configPath, `{"enabled":true}`, http.StatusConflict)
+		if !strings.Contains(recEnable.Body.String(), "external_cpa_version_unsupported") {
+			t.Fatalf("WriteBlocked enable PATCH = %s, want external_cpa_version_unsupported", recEnable.Body.String())
+		}
+		if collectorsvc.ManagerCollectorEnabled(f.saved(t)) {
+			t.Fatal("WriteBlocked enable PATCH persisted enabled=true")
+		}
+	})
+
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(fmt.Sprintf("first-time_%d_rejection_during_PATCH_probe_latches_refusal_and_saves_locally", status), func(t *testing.T) {
+			f := newExternalCollectorFixture(t, false, 15*time.Second, true)
+			initial := f.saved(t)
+			initial.Collector.PollIntervalMS = 5000
+			if err := f.store.SaveManagerConfig(t.Context(), initial); err != nil {
+				t.Fatal(err)
+			}
+			f.worker.Start(t.Context())
+			waitForCondition(t, func() bool { return f.manager.Status().Collector == "running" })
+			waitForCondition(t, func() bool { return f.upstream.queueOKPolls.Load() >= 1 })
+
+			f.upstream.mu.Lock()
+			f.upstream.rejectAuth = true
+			f.upstream.rejectStatus = status
+			f.upstream.mu.Unlock()
+
+			beforePatch := f.upstream.mgmtRequests.Load()
+			f.request(t, http.MethodPatch, configPath, `{"collector":{"pollIntervalMs":15000,"batchSize":33}}`, http.StatusOK)
+			if got := f.upstream.mgmtRequests.Load(); got <= beforePatch {
+				t.Fatalf("expected PATCH probe to contact CPA before latching %d refusal: before=%d after=%d", status, beforePatch, got)
+			}
+			saved := f.saved(t).Collector
+			if saved.PollIntervalMS != 15000 || saved.BatchSize != 33 {
+				t.Fatalf("local save under %d failed: poll=%d batch=%d", status, saved.PollIntervalMS, saved.BatchSize)
+			}
+			if _, active := f.manager.ActiveRuntimeConfig(); active {
+				t.Fatalf("collector remained active after %d rejection during PATCH probe", status)
+			}
+
+			// Subsequent read must honor the latched refusal with zero upstream CPA calls.
+			before := f.upstream.mgmtRequests.Load()
+			f.request(t, http.MethodGet, "external/usage", "", http.StatusConflict)
+			if got := f.upstream.mgmtRequests.Load(); got != before {
+				t.Fatalf("latched refusal after %d leaked %d CPA calls", status, got-before)
+			}
+		})
+	}
+
+	t.Run("CPA 500 during PATCH probe returns 502 without persisting", func(t *testing.T) {
+		f := newExternalCollectorFixture(t, false, 15*time.Second, true)
+		initial := f.saved(t)
+		initial.Collector.PollIntervalMS = 2500
+		if err := f.store.SaveManagerConfig(t.Context(), initial); err != nil {
+			t.Fatal(err)
+		}
+		f.upstream.mu.Lock()
+		f.upstream.failConfig = true
+		f.upstream.mu.Unlock()
+
+		rec := f.request(t, http.MethodPatch, configPath, `{"collector":{"pollIntervalMs":5000}}`, http.StatusBadGateway)
+		if !strings.Contains(rec.Body.String(), "management_api_config_failed") {
+			t.Fatalf("CPA 500 PATCH = %s, want management_api_config_failed", rec.Body.String())
+		}
+		if f.saved(t).Collector.PollIntervalMS != 2500 {
+			t.Fatalf("CPA 500 PATCH mutated SQLite: poll=%d", f.saved(t).Collector.PollIntervalMS)
+		}
+	})
+
+	t.Run("combined enabled and collector PATCH is rejected 400 before probing CPA", func(t *testing.T) {
+		f := newExternalCollectorFixture(t, false, 15*time.Second, false)
+		before := f.upstream.mgmtRequests.Load()
+		f.request(t, http.MethodPatch, configPath, `{"enabled":true,"collector":{"pollIntervalMs":15000}}`, http.StatusBadRequest)
+		if got := f.upstream.mgmtRequests.Load(); got != before {
+			t.Fatalf("combined PATCH probed CPA %d times, want 0", got-before)
+		}
+		if collectorsvc.ManagerCollectorEnabled(f.saved(t)) || f.saved(t).Collector.PollIntervalMS == 15000 {
+			t.Fatal("combined PATCH mutated SQLite")
+		}
+	})
 }

@@ -47,6 +47,13 @@ type PublicManagerCPAConnectionConfig struct {
 	ManagementKeyConfigured bool   `json:"managementKeyConfigured"`
 }
 
+// ErrCollectorProbeStale indicates that the host's external credential or
+// refusal snapshot changed between Probe and Lock acquisition, so the caller
+// must release Lock and run Probe again.
+var ErrCollectorProbeStale = errors.New("collector retention probe snapshot is stale")
+
+const maxCollectorGuardReprobes = 3
+
 // CollectorMutationGuard coordinates host-owned External Upgrade collector
 // mutations across effective-state reads, CPA retention probes, and SQLite
 // writes without holding the local mutation lock across network I/O.
@@ -56,8 +63,8 @@ type CollectorMutationGuard struct {
 	Lock func() (unlock func())
 	// Probe reads the verified External CPA's queue retention outside Lock and
 	// returns a pure-local validation function to run inside Lock against the
-	// freshly read database state (nil when validation is skipped, such as under
-	// a latched credential refusal).
+	// freshly read database state. Returning ErrCollectorProbeStale from validate
+	// releases Lock and re-runs Probe before committing.
 	Probe func(ctx context.Context) (validate func(ctx context.Context, candidatePollMS *int) error, err error)
 }
 
@@ -407,50 +414,57 @@ func (s *Service) SetCollectorEnabled(ctx context.Context, enabled bool) (Respon
 	if !probeAllowed && s.collectorMutationGuard != nil {
 		guard := s.collectorMutationGuard
 		var validate func(context.Context, *int) error
-		if enabled {
-			current, source, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
-			if err != nil {
-				return Response{}, err
-			}
-			if source == SourceEnv && ManagerCollectorEnabled(current) != enabled {
-				return Response{}, errors.New("connection setup is managed by environment variables")
-			}
-			if err := validateEnabledCollectorBoundsForMode(current.Collector, embedded); err != nil {
-				return Response{}, err
-			}
-			if guard.Probe != nil {
-				validate, err = guard.Probe(ctx)
+		probed := false
+		for attempt := 0; ; attempt++ {
+			needProbe := false
+			err := guard.withLock(func() error {
+				current, source, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
 				if err != nil {
-					return Response{}, err
-				}
-			}
-		}
-		if err := guard.withLock(func() error {
-			current, source, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
-			if err != nil {
-				return err
-			}
-			if source == SourceEnv && ManagerCollectorEnabled(current) != enabled {
-				return errors.New("connection setup is managed by environment variables")
-			}
-			if enabled {
-				if err := validateEnabledCollectorBoundsForMode(current.Collector, embedded); err != nil {
 					return err
 				}
-				if validate != nil {
-					if err := validate(ctx, nil); err != nil {
+				if source == SourceEnv && ManagerCollectorEnabled(current) != enabled {
+					return errors.New("connection setup is managed by environment variables")
+				}
+				if enabled {
+					if err := validateEnabledCollectorBoundsForMode(current.Collector, embedded); err != nil {
+						return err
+					}
+					if !probed && guard.Probe != nil {
+						needProbe = true
+						return nil
+					}
+					if validate != nil {
+						if err := validate(ctx, nil); err != nil {
+							if errors.Is(err, ErrCollectorProbeStale) && guard.Probe != nil {
+								needProbe = true
+								return nil
+							}
+							return err
+						}
+					}
+				}
+				if source != SourceEnv {
+					if _, err := s.store.PatchManagerCollectorEnabled(ctx, enabled); err != nil {
 						return err
 					}
 				}
+				return nil
+			})
+			if err != nil {
+				return Response{}, err
 			}
-			if source != SourceEnv {
-				if _, err := s.store.PatchManagerCollectorEnabled(ctx, enabled); err != nil {
-					return err
-				}
+			if !needProbe {
+				break
 			}
-			return nil
-		}); err != nil {
-			return Response{}, err
+			if attempt >= maxCollectorGuardReprobes {
+				return Response{}, ErrCollectorProbeStale
+			}
+			// Run the upstream CPA probe outside guard.Lock.
+			validate, err = guard.Probe(ctx)
+			if err != nil {
+				return Response{}, err
+			}
+			probed = true
 		}
 	} else {
 		current, source, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
@@ -603,7 +617,7 @@ func (s *Service) PatchCollector(ctx context.Context, patch store.ManagerCollect
 		guard := s.collectorMutationGuard
 		var validate func(context.Context, *int) error
 		probed := false
-		for {
+		for attempt := 0; ; attempt++ {
 			needProbe := false
 			err := guard.withLock(func() error {
 				live, liveSource, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
@@ -620,6 +634,10 @@ func (s *Service) PatchCollector(ctx context.Context, patch store.ManagerCollect
 				}
 				if needsRetentionCheck && validate != nil {
 					if err := validate(ctx, normalized.PollIntervalMS); err != nil {
+						if errors.Is(err, ErrCollectorProbeStale) && guard.Probe != nil {
+							needProbe = true
+							return nil
+						}
 						return err
 					}
 				}
@@ -631,6 +649,9 @@ func (s *Service) PatchCollector(ctx context.Context, patch store.ManagerCollect
 			}
 			if !needProbe {
 				break
+			}
+			if attempt >= maxCollectorGuardReprobes {
+				return Response{}, ErrCollectorProbeStale
 			}
 			// Run the upstream CPA probe outside guard.Lock.
 			validate, err = guard.Probe(ctx)

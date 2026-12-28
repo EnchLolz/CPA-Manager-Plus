@@ -54,20 +54,23 @@ type upgradeCanonicalServer struct {
 	gatewayAuthority func(context.Context) bool
 	publicOrigin     string
 
-	hostCtx            context.Context
-	protector          *security.Protector
-	workspace          *upgradeKeyWorkspace
-	runtime            runtimeservice.RuntimeClient
-	artifact           *runtimeservice.ArtifactClient
-	runtimeExternal    *runtimeservice.ExternalClient
-	runtimeJournal     *freshRuntimeJournal
-	updates            *updatecheck.Service
-	configService      *upgradeConfigService
-	runtimeLifecycleMu runtimeLifecycleMutex
-	pluginCapability   *pluginCapabilityProbe
-	managedLifecycleEpoch atomic.Uint64
+	hostCtx                       context.Context
+	protector                     *security.Protector
+	workspace                     *upgradeKeyWorkspace
+	runtime                       runtimeservice.RuntimeClient
+	artifact                      *runtimeservice.ArtifactClient
+	runtimeExternal               *runtimeservice.ExternalClient
+	runtimeJournal                *freshRuntimeJournal
+	updates                       *updatecheck.Service
+	configService                 *upgradeConfigService
+	runtimeLifecycleMu            runtimeLifecycleMutex
+	pluginCapability              *pluginCapabilityProbe
+	managedLifecycleEpoch         atomic.Uint64
 	reconcileMu                   sync.Mutex
 	collectorMutationMu           sync.Mutex
+	externalRebindEpoch           atomic.Uint64
+	testBeforeRebindCommitLock    func()
+	testOnRebindCommitLocked      func()
 	managedCollectorWaitMu        sync.Mutex
 	managedCollectorWaitID        uint64
 	managedCollectorWaitCancel    context.CancelFunc
@@ -157,7 +160,7 @@ func loadCompletedUpgradeRouting(ctx context.Context, repo *upgradeoperation.Rep
 	if !op.RoutingCommitted || strings.TrimSpace(op.ControlBasePath) == "" {
 		return completedUpgradeRouting{
 			failureCode: string(upgradeservice.UpgradeErrorVerifyAccessPrefixRequired),
-			err: errors.New("completed upgrade operation has no committed access routing; run 'cpamp upgrade verify --control-base-path <path> [--inference-base-path <path>]' to commit missing prefixes"),
+			err:         errors.New("completed upgrade operation has no committed access routing; run 'cpamp upgrade verify --control-base-path <path> [--inference-base-path <path>]' to commit missing prefixes"),
 		}
 	}
 	if err := validateCompletedUpgradeRoutingRow(op, evidence.TargetMode); err != nil {

@@ -49,21 +49,25 @@ import (
 const upgradeUsageStartupTestAdminKey = "cpamp_Startup_Migration_Test_7391_Strong_Key"
 
 type mockUpgradeUsageCPA struct {
-	mu               sync.Mutex
-	management       string
-	usageEnabled     bool
-	retentionSeconds int
-	failQueue        bool
-	rejectAuth       bool
-	failConfig       bool
-	keys             []string
-	queue            []string
-	mgmtRequests     atomic.Int32
-	queueOKPolls     atomic.Int32
-	queueAuthPolls   atomic.Int32
-	onConfigGet      func()
-	respSrv          *testutil.MockRESPServer
-	server           struct{ URL string }
+	mu                 sync.Mutex
+	management         string
+	extraQueueKey      string
+	usageEnabled       bool
+	retentionSeconds   int
+	versionHeader      string
+	failQueue          bool
+	rejectAuth         bool
+	rejectStatus       int
+	failConfig         bool
+	keys               []string
+	queue              []string
+	mgmtRequests       atomic.Int32
+	queueOKPolls       atomic.Int32
+	queueAuthPolls     atomic.Int32
+	extraQueueKeyPolls atomic.Int32
+	onConfigGet        func()
+	respSrv            *testutil.MockRESPServer
+	server             struct{ URL string }
 }
 
 func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...string) *mockUpgradeUsageCPA {
@@ -92,24 +96,44 @@ func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...s
 			m.mgmtRequests.Add(1)
 			m.mu.Lock()
 			expectedAuth := "Bearer " + m.management
+			extraQueueAuth := ""
+			if m.extraQueueKey != "" {
+				extraQueueAuth = "Bearer " + m.extraQueueKey
+			}
 			reject := m.rejectAuth
+			rejectStatus := m.rejectStatus
 			m.mu.Unlock()
 			isQueuePoll := r.URL.Path == "/v0/management/usage-queue" || r.URL.Path == "/v8/management/observability/usage/queue"
-			if reject || r.Header.Get("Authorization") != expectedAuth {
+			authHeader := r.Header.Get("Authorization")
+			matchedExtraQueue := isQueuePoll && extraQueueAuth != "" && authHeader == extraQueueAuth
+			if reject || (authHeader != expectedAuth && !matchedExtraQueue) {
 				if isQueuePoll {
 					m.queueAuthPolls.Add(1)
 				}
+				if rejectStatus == 0 {
+					rejectStatus = http.StatusUnauthorized
+				}
 				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusUnauthorized)
+				w.WriteHeader(rejectStatus)
 				_, _ = w.Write([]byte(`{"error":"invalid management key"}`))
 				return
 			}
 			if isQueuePoll {
-				m.queueOKPolls.Add(1)
+				if matchedExtraQueue && authHeader != expectedAuth {
+					m.extraQueueKeyPolls.Add(1)
+				} else {
+					m.queueOKPolls.Add(1)
+				}
 			}
 		}
 
-		w.Header().Set("X-CPA-Version", "v8.0.13")
+		m.mu.Lock()
+		versionHeader := m.versionHeader
+		m.mu.Unlock()
+		if versionHeader == "" {
+			versionHeader = "v8.0.13"
+		}
+		w.Header().Set("X-CPA-Version", versionHeader)
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/config":
@@ -168,15 +192,17 @@ func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...s
 			_ = json.NewEncoder(w).Encode(raw)
 		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
 			m.mu.Lock()
-			failCfg := m.failConfig
 			onConfigGet := m.onConfigGet
+			m.mu.Unlock()
+			if onConfigGet != nil {
+				onConfigGet()
+			}
+			m.mu.Lock()
+			failCfg := m.failConfig
 			m.mu.Unlock()
 			if failCfg {
 				http.Error(w, "config failed", http.StatusInternalServerError)
 				return
-			}
-			if onConfigGet != nil {
-				onConfigGet()
 			}
 			_, _ = w.Write(m.v8Document())
 		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config.yaml":

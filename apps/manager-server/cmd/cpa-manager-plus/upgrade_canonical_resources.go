@@ -4051,16 +4051,31 @@ func (u *upgradeCanonicalServer) serveExternalRebind(w http.ResponseWriter, r *h
 	}
 
 	if !rotating {
-		if err := u.alignStoredExternalConnection(rebindCtx, canonicalURL, candidateKey); err != nil {
-			u.writeUpgradeRebindFailure(w, err)
+		var alignErr, clearErr error
+		if u.testBeforeRebindCommitLock != nil {
+			u.testBeforeRebindCommitLock()
+		}
+		u.collectorMutationMu.Lock()
+		if u.testOnRebindCommitLocked != nil {
+			u.testOnRebindCommitLocked()
+		}
+		alignErr = u.alignStoredExternalConnection(rebindCtx, canonicalURL, candidateKey)
+		if alignErr == nil {
+			u.externalRebindEpoch.Add(1)
+			clearErr = u.workspace.rejection.clear(rebindCtx)
+		}
+		u.collectorMutationMu.Unlock()
+		if alignErr != nil {
+			u.writeUpgradeRebindFailure(w, alignErr)
 			return
 		}
-		clearErr := u.workspace.rejection.clear(rebindCtx)
-		u.reconcileCollectorBestEffort(withUpgradeExternalHoldInstall(rebindCtx, freshkeyapply.ExternalInstall{
+		reconcileCtx, cancelReconcile := u.detachedReconcileContext(rebindCtx)
+		u.reconcileCollectorBestEffort(withUpgradeExternalHoldInstall(reconcileCtx, freshkeyapply.ExternalInstall{
 			Identity:      binding.Identity,
 			BaseURL:       canonicalURL,
 			ManagementKey: candidateKey,
 		}))
+		cancelReconcile()
 		if clearErr != nil {
 			u.writeUpgradeRebindFailure(w, clearErr)
 			return
@@ -4091,45 +4106,72 @@ func (u *upgradeCanonicalServer) serveExternalRebind(w http.ResponseWriter, r *h
 			return
 		}
 	}
-	tx, err := u.db.SQLDB().BeginTx(rebindCtx, nil)
-	if err != nil {
-		u.writeUpgradeRebindFailure(w, err)
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	updatedOp, updatedBinding, err := upgradeoperation.RebindCompletedExternalConnectionTx(
-		rebindCtx,
-		tx,
-		binding.ObservedAtMS,
-		sealedKey,
-		report.Version,
-		string(report.Support),
+	var (
+		updatedOp      model.UpgradeOperation
+		updatedBinding upgradeoperation.ExternalBinding
+		clearErr       error
 	)
-	if err != nil {
-		if errors.Is(err, upgradeoperation.ErrConflict) {
-			u.writeUpgradeRebindFailure(w, freshkeyapply.ErrGeneration)
-			return
+	rebindCommitErr := func() error {
+		// Serialize binding commit + refusal clear against collectorMutationMu
+		// (strictly local SQLite/rejection work, zero network I/O, released before
+		// reconcileMu) so a concurrent collector PATCH cannot commit against a
+		// stale credential or refusal snapshot.
+		if u.testBeforeRebindCommitLock != nil {
+			u.testBeforeRebindCommitLock()
 		}
-		u.writeUpgradeRebindFailure(w, err)
+		u.collectorMutationMu.Lock()
+		defer u.collectorMutationMu.Unlock()
+		if u.testOnRebindCommitLocked != nil {
+			u.testOnRebindCommitLocked()
+		}
+		tx, err := u.db.SQLDB().BeginTx(rebindCtx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		updatedOp, updatedBinding, err = upgradeoperation.RebindCompletedExternalConnectionTx(
+			rebindCtx,
+			tx,
+			binding.ObservedAtMS,
+			sealedKey,
+			report.Version,
+			string(report.Support),
+		)
+		if err != nil {
+			if errors.Is(err, upgradeoperation.ErrConflict) {
+				return freshkeyapply.ErrGeneration
+			}
+			return err
+		}
+		if err := u.alignStoredExternalConnectionTx(rebindCtx, tx, canonicalURL, candidateKey); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		u.syncOp(updatedOp)
+		u.externalRebindEpoch.Add(1)
+		u.pluginCapability.forget()
+		clearErr = u.workspace.rejection.clear(rebindCtx)
+		return nil
+	}()
+	if rebindCommitErr != nil {
+		u.writeUpgradeRebindFailure(w, rebindCommitErr)
 		return
 	}
-	if err := u.alignStoredExternalConnectionTx(rebindCtx, tx, canonicalURL, candidateKey); err != nil {
-		u.writeUpgradeRebindFailure(w, err)
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		u.writeUpgradeRebindFailure(w, err)
-		return
-	}
-	u.syncOp(updatedOp)
-	u.pluginCapability.forget()
-	clearErr := u.workspace.rejection.clear(rebindCtx)
-	u.reconcileCollectorBestEffort(withUpgradeExternalHoldInstall(rebindCtx, freshkeyapply.ExternalInstall{
+	reboundInstall := freshkeyapply.ExternalInstall{
 		Identity:      updatedBinding.Identity,
 		BaseURL:       canonicalURL,
 		ManagementKey: candidateKey,
-	}))
+	}
+	// Stop any active collector running against the previous target/credential
+	// unconditionally after the new binding commits, independent of request
+	// cancellation or best-effort replacement failures.
+	u.stopMismatchedExternalCollector(reboundInstall)
+	reconcileCtx, cancelReconcile := u.detachedReconcileContext(rebindCtx)
+	u.reconcileCollectorBestEffort(withUpgradeExternalHoldInstall(reconcileCtx, reboundInstall))
+	cancelReconcile()
 	if clearErr != nil {
 		u.writeUpgradeRebindFailure(w, clearErr)
 		return
@@ -4957,14 +4999,46 @@ func copyUpgradeHeaders(dst, src http.Header) {
 
 // --- Collector Reconciliation Bound Strictly to Verified Target ---
 
+type externalCollectorProbeSnapshot struct {
+	identity   string
+	credDigest string
+	baseURL    string
+	refused    bool
+	epoch      uint64
+}
+
+func (u *upgradeCanonicalServer) captureExternalCollectorProbeSnapshot(
+	ctx context.Context,
+) (freshkeyapply.ExternalInstall, externalCollectorProbeSnapshot, error) {
+	if u == nil || u.workspace == nil {
+		return freshkeyapply.ExternalInstall{}, externalCollectorProbeSnapshot{}, freshkeyapply.ErrExternalUnavailable
+	}
+	install, credDigest, err := u.loadFencedExternalInstall(ctx)
+	if err != nil {
+		return freshkeyapply.ExternalInstall{}, externalCollectorProbeSnapshot{}, err
+	}
+	refused, err := u.workspace.rejection.check(ctx, install.Identity, credDigest)
+	if err != nil {
+		return freshkeyapply.ExternalInstall{}, externalCollectorProbeSnapshot{}, cpa.ErrExternalRejectionUnavailable
+	}
+	return install, externalCollectorProbeSnapshot{
+		identity:   install.Identity,
+		credDigest: credDigest,
+		baseURL:    install.BaseURL,
+		refused:    refused,
+		epoch:      u.externalRebindEpoch.Load(),
+	}, nil
+}
+
 // probeExternalCollectorRetention reads the verified External CPA's queue
 // retention outside collectorMutationMu (under credentialGate and
 // precheckExternalCredential) and returns a pure-local validation function to
-// run inside collectorMutationMu against the freshly read SQLite state. A
-// latched credential refusal makes zero upstream CPA calls and returns a nil
-// validator so existing local-save refusal behavior is preserved.
+// run inside collectorMutationMu against the freshly read SQLite state. Both
+// latched-refusal skip decisions and observed retention intervals are bound to
+// the observed credential/refusal snapshot so a concurrent rebind forces a
+// fresh probe outside collectorMutationMu.
 //
-// Lock hierarchy: credentialGate -> reconcileMu -> collectorMutationMu.
+// Lock hierarchy: credentialGate -> reconcileMu -> collectorMutationMu -> rejection.
 // collectorMutationMu is strictly local (SQLite read/validate/write only) and
 // is never held across network I/O.
 //
@@ -4987,20 +5061,29 @@ func (u *upgradeCanonicalServer) probeExternalCollectorRetention(
 		}
 		defer u.workspace.credentialGate.release()
 	}
-	install, credDigest, err := u.precheckExternalCredential(ctx)
+	install, snap, err := u.captureExternalCollectorProbeSnapshot(ctx)
 	if err != nil {
-		if errors.Is(err, cpa.ErrManagementRejected) {
-			if u.appCtx.Collector != nil {
-				u.appCtx.Collector.Stop()
-			}
-			return nil, nil
-		}
 		return nil, err
+	}
+	if snap.refused {
+		if u.appCtx.Collector != nil {
+			u.appCtx.Collector.Stop()
+		}
+		return func(checkCtx context.Context, _ *int) error {
+			_, liveSnap, err := u.captureExternalCollectorProbeSnapshot(checkCtx)
+			if err != nil {
+				return err
+			}
+			if liveSnap != snap {
+				return managerconfigsvc.ErrCollectorProbeStale
+			}
+			return nil
+		}, nil
 	}
 
 	probeCtx := ctx
 	var recordedRejection atomic.Bool
-	if u.workspace.rejection != nil && install.Identity != "" && credDigest != "" {
+	if u.workspace.rejection != nil && install.Identity != "" && snap.credDigest != "" {
 		probeCtx = cpa.WithExternalHeaderObserver(ctx, func(statusCode int, _ bool) {
 			if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
 				if recordedRejection.CompareAndSwap(false, true) {
@@ -5008,7 +5091,7 @@ func (u *upgradeCanonicalServer) probeExternalCollectorRetention(
 					if statusCode == http.StatusForbidden {
 						errForStatus = cpa.ErrManagementClientForbidden
 					}
-					u.recordExternalAuthFailureIfMatching(ctx, install, credDigest, errForStatus)
+					u.recordExternalAuthFailureIfMatching(ctx, install, snap.credDigest, errForStatus)
 				}
 			}
 		})
@@ -5017,21 +5100,49 @@ func (u *upgradeCanonicalServer) probeExternalCollectorRetention(
 	if verErr != nil {
 		rejected := recordedRejection.Load() || errors.Is(verErr, cpa.ErrManagementRejected) || errors.Is(verErr, cpa.ErrManagementClientForbidden)
 		if !recordedRejection.Load() {
-			u.recordExternalAuthFailureIfMatching(ctx, install, credDigest, verErr)
+			u.recordExternalAuthFailureIfMatching(ctx, install, snap.credDigest, verErr)
 		}
 		if rejected {
 			if u.appCtx.Collector != nil {
 				u.appCtx.Collector.Stop()
 			}
-			return nil, nil
+			_, postSnap, postErr := u.captureExternalCollectorProbeSnapshot(ctx)
+			if postErr != nil {
+				return nil, postErr
+			}
+			if postSnap.identity != snap.identity || postSnap.credDigest != snap.credDigest || postSnap.baseURL != snap.baseURL || postSnap.epoch != snap.epoch {
+				return func(context.Context, *int) error {
+					return managerconfigsvc.ErrCollectorProbeStale
+				}, nil
+			}
+			return func(checkCtx context.Context, _ *int) error {
+				_, liveSnap, err := u.captureExternalCollectorProbeSnapshot(checkCtx)
+				if err != nil {
+					return err
+				}
+				if liveSnap != postSnap {
+					return managerconfigsvc.ErrCollectorProbeStale
+				}
+				return nil
+			}, nil
 		}
 		return nil, fmt.Errorf("management API config request failed: %w", verErr)
 	}
 	if report.WriteBlocked {
-		return nil, nil
+		if u.appCtx.Collector != nil {
+			u.appCtx.Collector.Stop()
+		}
+		return nil, cpa.ErrExternalVersionUnsupported
 	}
 	return func(checkCtx context.Context, candidatePollMS *int) error {
-		return u.validateExternalCollectorConfigWithUsage(checkCtx, install, usage, candidatePollMS)
+		liveInstall, liveSnap, err := u.captureExternalCollectorProbeSnapshot(checkCtx)
+		if err != nil {
+			return err
+		}
+		if liveSnap != snap {
+			return managerconfigsvc.ErrCollectorProbeStale
+		}
+		return u.validateExternalCollectorConfigWithUsage(checkCtx, liveInstall, usage, candidatePollMS)
 	}, nil
 }
 
@@ -5072,6 +5183,12 @@ func (u *upgradeCanonicalServer) enableAndReconcileExternalCollector(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if u.targetMode == model.UpgradeTargetExternal && u.workspace != nil && !hasUpgradeExternalHold(ctx) {
+		if !u.workspace.credentialGate.acquire(ctx) {
+			return errExternalCredentialWaitCancelled
+		}
+		defer u.workspace.credentialGate.release()
+	}
 	if probe == nil {
 		report, usage, err := cpa.ObserveExternalUsageAuthority(ctx, install.BaseURL, install.ManagementKey)
 		if err != nil {
@@ -5085,12 +5202,6 @@ func (u *upgradeCanonicalServer) enableAndReconcileExternalCollector(
 			return err
 		}
 		probe = &externalUsageProbe{report: report, usage: usage, enabled: enabled}
-	}
-	if u.targetMode == model.UpgradeTargetExternal && u.workspace != nil && !hasUpgradeExternalHold(ctx) {
-		if !u.workspace.credentialGate.acquire(ctx) {
-			return errExternalCredentialWaitCancelled
-		}
-		defer u.workspace.credentialGate.release()
 	}
 	// Serialize validation and the enabled-only write under collectorMutationMu
 	// (strictly inside reconcileMu) so concurrent collector PATCHes cannot commit
@@ -5255,6 +5366,18 @@ func (u *upgradeCanonicalServer) detachedReconcileContext(reqCtx context.Context
 		}
 	}
 	return ctx, cancel
+}
+
+func (u *upgradeCanonicalServer) stopMismatchedExternalCollector(install freshkeyapply.ExternalInstall) {
+	if u == nil || u.appCtx == nil || u.appCtx.Collector == nil {
+		return
+	}
+	u.reconcileMu.Lock()
+	defer u.reconcileMu.Unlock()
+	if activeCfg, active := u.appCtx.Collector.ActiveRuntimeConfig(); active &&
+		!matchesUpgradeExternalInstall(activeCfg.CPAUpstreamURL, activeCfg.ManagementKey, install) {
+		u.appCtx.Collector.Stop()
+	}
 }
 
 func (u *upgradeCanonicalServer) reconcileCollector(ctx context.Context) error {
