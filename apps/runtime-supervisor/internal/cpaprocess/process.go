@@ -272,7 +272,7 @@ func (target *ownedStopTarget) Release() {
 	}
 }
 
-// childEnvironment strips CPAMP/Manager/database/cache namespaces and
+// childEnvironment strips CPAMP, database, and cache namespaces and
 // executable settings. Other entries retain their names, values and order.
 func childEnvironment(parent []string, windows bool) []string {
 	cpaGoMemLimit := ""
@@ -300,11 +300,8 @@ func childEnvironment(parent []string, windows bool) []string {
 			matchKey = strings.ToUpper(key)
 		}
 		if strings.HasPrefix(matchKey, "CPAMP_") ||
-			strings.HasPrefix(matchKey, "CPA_MANAGER_") ||
-			strings.HasPrefix(matchKey, "USAGE_") ||
 			strings.HasPrefix(matchKey, "MYSQL_") ||
 			strings.HasPrefix(matchKey, "REDIS_") ||
-			matchKey == "CPA_MANAGEMENT_KEY" ||
 			matchKey == "MANAGEMENT_PASSWORD" {
 			continue
 		}

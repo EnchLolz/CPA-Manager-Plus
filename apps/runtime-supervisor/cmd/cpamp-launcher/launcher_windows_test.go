@@ -415,10 +415,8 @@ func TestBuildWindowsEnvContracts(t *testing.T) {
 			"CPAMP_LAUNCHER_TOKEN":         "secret-launcher-token-value",
 			"cpamp_launcher_token":         "lowercase-launcher-token",
 			"cpamp_trial_hold":             "1",
-			"CPAMP_ADMIN_KEY":              "manager-admin-key-value",
-			"CPA_MANAGER_ADMIN_KEY":        "legacy-admin-key-value",
-			"CPAMP_DATA_KEY":               "manager-data-key-value",
-			"CPA_MANAGEMENT_KEY":           "cpa-management-key-value",
+			"CPAMP_CUSTOM_SECRET":          "unlisted-cpamp-value",
+			"UNLISTED_HOST_SECRET":         "unlisted-host-value",
 			"MYSQL_DSN":                    "user:pass@tcp(127.0.0.1:3306)/cpamp",
 			"REDIS_PASSWORD":               "redis-secret-value",
 			"cpamp_ingress_control_token":  "inherited-ingress-token",
@@ -458,10 +456,8 @@ func TestBuildWindowsEnvContracts(t *testing.T) {
 		t.Fatalf("supervisor env missing expected runtime fields: %#v", supEnv)
 	}
 	for _, forbidden := range []string{
-		"CPAMP_ADMIN_KEY",
-		"CPA_MANAGER_ADMIN_KEY",
-		"CPAMP_DATA_KEY",
-		"CPA_MANAGEMENT_KEY",
+		"CPAMP_CUSTOM_SECRET",
+		"UNLISTED_HOST_SECRET",
 		"MYSQL_DSN",
 		"REDIS_PASSWORD",
 		"CPAMP_LAUNCHER_TOKEN",
@@ -490,10 +486,8 @@ func TestBuildWindowsEnvContracts(t *testing.T) {
 	for _, forbidden := range []string{
 		"CPAMP_RUNTIME_TOKEN",
 		"cpamp_runtime_token",
-		"CPAMP_ADMIN_KEY",
-		"CPA_MANAGER_ADMIN_KEY",
-		"CPAMP_DATA_KEY",
-		"CPA_MANAGEMENT_KEY",
+		"CPAMP_CUSTOM_SECRET",
+		"UNLISTED_HOST_SECRET",
 		"MYSQL_DSN",
 		"REDIS_PASSWORD",
 		"cpamp_ingress_control_token",
