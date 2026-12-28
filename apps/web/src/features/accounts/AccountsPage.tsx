@@ -17035,6 +17035,9 @@ export function AccountsPage() {
 
     const renderActiveDetail = () => {
       if (parsePluginDetailTabId(detailTab)) {
+        if (!isRouteActive) {
+          return null;
+        }
         const matchedPluginTab = selectedPluginTabs.find((tab) => tab.fullTabId === detailTab);
         if (matchedPluginTab) {
           return (

@@ -1,5 +1,6 @@
 import { apiCallApi, getApiCallErrorMessage } from '@/services/api';
 import { isRecord } from '@/utils/helpers';
+import { isValidGitHubRepositoryOwnerAndRepo } from './pluginResources';
 
 export interface PluginReleaseVersion {
   tagName: string;
@@ -21,24 +22,69 @@ const stripGitSuffix = (value: string) => value.replace(/\.git$/i, '');
 
 export const getGitHubRepositorySlug = (repository: string): string => {
   const trimmed = repository.trim();
-  if (!trimmed) return '';
+  if (
+    !trimmed ||
+    /\s/.test(trimmed) ||
+    trimmed.includes('\\') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#') ||
+    trimmed.includes('%') ||
+    trimmed.includes('..')
+  ) {
+    return '';
+  }
+
+  let owner = '';
+  let rawRepo = '';
 
   if (/^https?:\/\//i.test(trimmed)) {
+    let url: URL;
     try {
-      const url = new URL(trimmed);
-      if (!GITHUB_HOSTS.has(url.hostname.toLowerCase())) return '';
-      const [owner = '', repo = ''] = url.pathname.replace(/^\/+/, '').split('/');
-      if (!owner || !repo) return '';
-      return `${owner}/${stripGitSuffix(repo)}`;
+      url = new URL(trimmed);
     } catch {
       return '';
     }
+    if (
+      !GITHUB_HOSTS.has(url.hostname.toLowerCase()) ||
+      url.username !== '' ||
+      url.password !== '' ||
+      url.port !== '' ||
+      url.search !== '' ||
+      url.hash !== ''
+    ) {
+      return '';
+    }
+    const afterScheme = trimmed.slice(trimmed.indexOf('://') + 3);
+    const slashIndex = afterScheme.indexOf('/');
+    if (slashIndex === -1) return '';
+    const rawPath = afterScheme.slice(slashIndex);
+    if (url.pathname !== rawPath) return '';
+    const normalizedPath = rawPath.slice(1).replace(/\/$/, '');
+    const segments = normalizedPath.split('/');
+    if (segments.some((segment) => !segment || segment === '.' || segment === '..')) {
+      return '';
+    }
+    if (segments.length === 2 || (segments.length === 3 && segments[2].toLowerCase() === 'releases')) {
+      [owner = '', rawRepo = ''] = segments;
+    } else {
+      return '';
+    }
+  } else {
+    if (trimmed.startsWith('/') || trimmed.endsWith('/')) return '';
+    const withoutHost = trimmed.replace(/^github\.com\//i, '');
+    const segments = withoutHost.split('/');
+    if (segments.length !== 2) return '';
+    if (segments.some((segment) => !segment || segment === '.' || segment === '..')) {
+      return '';
+    }
+    [owner = '', rawRepo = ''] = segments;
   }
 
-  const withoutHost = trimmed.replace(/^github\.com\//i, '').replace(/^\/+/, '');
-  const [owner = '', repo = ''] = withoutHost.split('/');
-  if (!owner || !repo) return '';
-  return `${owner}/${stripGitSuffix(repo)}`;
+  const repo = stripGitSuffix(rawRepo);
+  if (!isValidGitHubRepositoryOwnerAndRepo(owner, repo)) {
+    return '';
+  }
+  return `${owner}/${repo}`;
 };
 
 export const buildGitHubReleasesPageURL = (repository: string): string => {

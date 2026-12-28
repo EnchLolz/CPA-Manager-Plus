@@ -6,6 +6,7 @@ import {
   type ScopedApiRequestConfig,
 } from './client';
 import { runV8WithFallback, v8FirstDelete, v8FirstGet, v8FirstPost } from './v8Fallback';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 
 export type BuiltInOAuthProvider =
   | 'codex'
@@ -91,6 +92,20 @@ const WEBUI_SUPPORTED: Record<string, true> = {
   devin: true,
 };
 
+const validateOAuthStartResponse = (response: OAuthStartResponse): OAuthStartResponse => {
+  const rawUrl = response?.url;
+  if (typeof rawUrl === 'string' && rawUrl.trim() !== '') {
+    const safeUrl = normalizeSafeHttpUrl(rawUrl);
+    if (!safeUrl) {
+      throw new Error('Invalid OAuth authorization URL');
+    }
+    if (safeUrl !== rawUrl) {
+      return { ...response, url: safeUrl };
+    }
+  }
+  return response;
+};
+
 export const oauthApi = {
   startAuth: (
     provider: OAuthProvider,
@@ -123,7 +138,7 @@ export const oauthApi = {
           ? apiClient.get<OAuthStartResponse>(`/${v0Provider}-auth-url`, v0Config)
           : apiClient.get<OAuthStartResponse>(`/${v0Provider}-auth-url`);
       },
-    });
+    }).then(validateOAuthStartResponse);
   },
 
   getAuthStatus: (
