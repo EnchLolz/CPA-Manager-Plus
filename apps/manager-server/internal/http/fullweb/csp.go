@@ -10,8 +10,9 @@ import (
 
 // The admin document is the one page in the deployment that holds Admin
 // authority. It is served with a nonce-based CSP so plugin-authored content can
-// never execute inside it, while a plugin page itself is confined to an
-// opaque-origin sandbox document by the proxy package's plugin isolation.
+// never execute inside it, while plugin resource documents are served via
+// same-origin proxying with response-header filtering, Fetch Metadata checks,
+// and route-shim injection for CPAMC compatibility.
 //
 // The policy is built from the Console's real transport: Full Web always derives
 // its API base from window.location and never configures a cross-origin Manager,

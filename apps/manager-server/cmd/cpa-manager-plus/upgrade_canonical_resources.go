@@ -2453,6 +2453,11 @@ func (s *upgradeConfigService) ReconcileManagedCPAMPStoreSource(ctx context.Cont
 	if !changed {
 		return nil
 	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return nil
+	}
+	defer done()
 	return freshconfig.WritePluginStoreSources(ctx, auth.transport, auth.secret, next)
 }
 
@@ -2511,8 +2516,14 @@ func (s *upgradeConfigService) ReadCPAMPStoreSourceStatus(ctx context.Context, p
 		current := freshconfig.ExtractPluginStoreSources(doc)
 		next, changed := pluginstore.ReconcileStoreSources(current, preference)
 		if changed {
-			if writeErr := freshconfig.WritePluginStoreSources(ctx, auth.transport, auth.secret, next); writeErr == nil {
-				current = next
+			done, blocked := middleware.BeginBackgroundMutation()
+			if !blocked {
+				func() {
+					defer done()
+					if writeErr := freshconfig.WritePluginStoreSources(ctx, auth.transport, auth.secret, next); writeErr == nil {
+						current = next
+					}
+				}()
 			}
 		}
 		st.Configured = freshconfig.HasConfiguredCPAMPStoreSource(current)
@@ -4449,16 +4460,37 @@ func (u *upgradeCanonicalServer) servePluginResource(w http.ResponseWriter, r *h
 		writeUpgradeAuthorityUnavailable(w)
 		return
 	}
-	if !authorized {
-		u.inner.ServeHTTP(w, r)
-		return
-	}
 	if _, err := u.loadCurrentOp(r.Context()); err != nil {
 		writeUpgradeAuthorityUnavailable(w)
 		return
 	}
-	if _, ev, ok, err := loadVerifiedCompletedUpgradeOperation(r.Context(), upgradeoperation.New(u.db.SQLDB())); err != nil || !ok || ev.TargetMode != u.targetMode {
-		writeUpgradeAuthorityUnavailable(w)
+	if !authorized {
+		if u.targetMode == model.UpgradeTargetExternal {
+			install, _, err := u.precheckExternalCredential(r.Context())
+			if err != nil {
+				w.Header().Set("Cache-Control", "no-store")
+				u.writeExternalBridgePrecheckFailure(w, err)
+				return
+			}
+			overrideCtx := proxysvc.WithUpstreamURLOverride(r.Context(), install.BaseURL)
+			u.inner.ServeHTTP(w, r.WithContext(overrideCtx))
+			return
+		}
+		if u.workspace == nil || u.runtime == nil {
+			writeUpgradeAuthorityUnavailable(w)
+			return
+		}
+		rec, _, err := u.workspace.loadManagedDestination(r.Context())
+		if err != nil {
+			writeUpgradeAuthorityUnavailable(w)
+			return
+		}
+		if _, _, _, err := verifyUpgradeManagedLiveRuntime(r.Context(), u.runtime, rec); err != nil {
+			writeUpgradeAuthorityUnavailable(w)
+			return
+		}
+		overrideCtx := proxysvc.WithUpstreamURLOverride(r.Context(), rec.BaseURL)
+		u.inner.ServeHTTP(w, r.WithContext(overrideCtx))
 		return
 	}
 	if u.targetMode == model.UpgradeTargetExternal {
