@@ -1080,6 +1080,7 @@ func TestMigrateCreatesAccountQuotaSnapshotSchema(t *testing.T) {
 	}
 	for _, name := range []string{
 		"idx_quota_snapshots_latest",
+		"idx_quota_snapshots_candidates",
 		"idx_quota_snapshots_observation",
 		"idx_quota_snapshots_window_cycle",
 		"idx_quota_snapshots_cycle_evidence",
@@ -1119,6 +1120,7 @@ func TestMigrateCreatesAccountQuotaSnapshotSchema(t *testing.T) {
 	}
 	for _, name := range []string{
 		"idx_quota_snapshots_latest",
+		"idx_quota_snapshots_candidates",
 		"idx_quota_snapshots_observation",
 		"idx_quota_snapshots_window_cycle",
 		"idx_quota_snapshots_cycle_evidence",

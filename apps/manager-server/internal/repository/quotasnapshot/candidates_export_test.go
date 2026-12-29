@@ -1,0 +1,3 @@
+package quotasnapshot
+
+var BuildIndexedCandidatesQueryForTest = buildIndexedCandidatesQuery

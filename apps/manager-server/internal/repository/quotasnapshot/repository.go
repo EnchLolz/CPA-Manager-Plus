@@ -82,6 +82,8 @@ type repository struct {
 	canonicalCache       *canonicalRecoveryCache
 	unassignedIndexMu    sync.RWMutex
 	unassignedIndexReady bool
+	candidateIndexMu     sync.RWMutex
+	candidateIndexReady  bool
 }
 
 func New(db *sql.DB) Repository {
@@ -592,88 +594,20 @@ func (r *repository) listCandidates(
 	if minObservedMS != nil && maxObservedMS != nil && *minObservedMS > *maxObservedMS {
 		return []model.AccountQuotaSnapshot{}, nil
 	}
-	where := []string{
-		`s.account_key = ?`,
-		`s.provider = ?`,
-		excludeLegacyCodexWorkspaceSnapshotSQL("s"),
-		`(s.observation_id is null or (s.logical_window_id is not null and observation.lifecycle_applied = 1))`,
-		`not (
-			s.cycle_id is null
-			and s.provider = 'codex'
-			and s.source = 'response_header'
-			and s.cycle_end_ms is not null
-			and s.duration_seconds is not null
-			and exists (
-				select 1 from account_quota_cycles ac
-				where ac.activation_id = s.activation_id
-					and ac.state = 'active'
-					and ac.scheduled_end_ms is not null
-					and ac.duration_seconds = s.duration_seconds
-					and s.cycle_end_ms < ac.scheduled_end_ms - 60000
-			)
-		)`,
+	trimmedAccountKey := strings.TrimSpace(accountKey)
+	trimmedProvider := strings.TrimSpace(provider)
+	indexed, err := r.hasCandidateIndex(ctx)
+	if err != nil {
+		return nil, err
 	}
-	args := []any{strings.TrimSpace(accountKey), strings.TrimSpace(provider)}
-	if minObservedMS != nil {
-		where = append(where, `s.observed_at_ms >= ?`)
-		args = append(args, *minObservedMS)
+	var query string
+	var args []any
+	if indexed {
+		query, args = buildIndexedCandidatesQuery(trimmedAccountKey, trimmedProvider, minObservedMS, maxObservedMS, limit)
+	} else {
+		query, args = buildFallbackCandidatesQuery(trimmedAccountKey, trimmedProvider, minObservedMS, maxObservedMS, limit)
 	}
-	if maxObservedMS != nil {
-		where = append(where, `s.observed_at_ms <= ?`)
-		args = append(args, *maxObservedMS)
-	}
-	args = append(args, candidateRowsPerSource, limit)
-	rows, err := r.db.QueryContext(ctx, `with ranked as (
-	select
-		s.id, coalesce(s.observation_id, 0) as observation_id,
-		coalesce(s.logical_window_id, 0) as logical_window_id,
-		coalesce(s.activation_id, 0) as activation_id,
-		coalesce(s.cycle_id, 0) as cycle_id,
-		s.account_key, s.provider, s.provider_window_id, s.window_kind, s.window_mode,
-		s.model_scope_kind, coalesce(s.model_scope_key, '') as model_scope_key,
-		coalesce(s.model_ids_json, '') as model_ids_json,
-		coalesce(s.scope_fingerprint, '') as scope_fingerprint,
-		coalesce(s.content_hash, '') as content_hash,
-		s.source, coalesce(s.source_observation_id, '') as source_observation_id, s.observed_at_ms,
-		s.boundary_accuracy, s.cycle_start_ms, s.cycle_end_ms, s.duration_seconds,
-		s.used_percent, s.remaining_percent, s.used_value, s.limit_value,
-		coalesce(s.quota_unit, '') as quota_unit, s.reset_credits_available,
-		coalesce(s.reset_credits_json, '') as reset_credits_json,
-		coalesce(s.plan_type, '') as plan_type,
-		coalesce(s.window_label, '') as window_label, coalesce(s.description, '') as description, s.created_at_ms,
-		row_number() over (
-			partition by coalesce(
-				cast(s.logical_window_id as text),
-				'legacy:' || s.provider_window_id || char(0) || s.model_scope_kind ||
-				char(0) || coalesce(s.model_scope_key, '') || char(0) ||
-				coalesce(s.model_ids_json, '')
-			), s.source,
-			case when s.provider = 'claude' and s.model_scope_kind = 'all' and s.provider_window_id in ('five-hour', 'seven-day')
-				then 2 * (s.cycle_end_ms is not null) + (s.used_percent is not null or s.remaining_percent is not null or s.used_value is not null or s.limit_value is not null)
-				else 0 end
-			order by s.observed_at_ms desc, s.id desc
-		) as source_rank
-		from account_quota_snapshots s
-		left join account_quota_observations observation on observation.id = s.observation_id
-		where `+strings.Join(where, "\n\t\t\tand ")+`
-	)
-	select
-		ranked.id, ranked.observation_id, ranked.logical_window_id,
-		ranked.activation_id, ranked.cycle_id,
-		ranked.account_key, ranked.provider, ranked.provider_window_id, ranked.window_kind, ranked.window_mode,
-		ranked.model_scope_kind, ranked.model_scope_key, ranked.model_ids_json,
-		ranked.scope_fingerprint, ranked.content_hash,
-		ranked.source, ranked.source_observation_id, ranked.observed_at_ms,
-		ranked.boundary_accuracy, ranked.cycle_start_ms, ranked.cycle_end_ms, ranked.duration_seconds,
-		ranked.used_percent, ranked.remaining_percent, ranked.used_value, ranked.limit_value,
-		ranked.quota_unit, ranked.reset_credits_available,
-		ranked.reset_credits_json, ranked.plan_type, ranked.window_label, ranked.description, ranked.created_at_ms
-	from ranked
-	left join account_quota_windows window on window.id = ranked.logical_window_id
-	where ranked.source_rank <= ?
-	order by case when ranked.observation_id = 0 then 0 else case coalesce(window.availability, 'inactive') when 'active' then 0 when 'pending_absent' then 1 else 2 end end,
-		ranked.source_rank, ranked.observed_at_ms desc, ranked.id desc
-	limit ?`, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
