@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"sort"
 	"strings"
@@ -705,7 +706,9 @@ func (s *Service) reconcileStandaloneCollectorForMode(ctx context.Context, runti
 	if ConnectionComplete(resolved) && ManagerCollectorEnabled(resolved) {
 		_ = s.collector.Start(context.Background(), resolved)
 	} else {
-		_ = s.collector.Stop(context.Background())
+		if err := s.collector.StopAndFlush(context.Background()); err != nil {
+			log.Printf("managerconfig: collector stop flush did not complete cleanly: %v", err)
+		}
 	}
 	return resolved, resolvedSource, nil
 }

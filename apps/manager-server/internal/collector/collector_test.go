@@ -4240,8 +4240,8 @@ func TestReconcileBlockedDeadLetterWhileStoppedAndNonBlockedNoSpin(t *testing.T)
 	t.Run("non_blocked_persist_does_not_spin_until_ctx_expires", func(t *testing.T) {
 		db := newTestStore(t)
 		manager := NewManager(testConfig(t, "http"), db)
-		manager.pendingMu.Lock()
-		defer manager.pendingMu.Unlock()
+		manager.lockPending()
+		defer manager.unlockPending()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
