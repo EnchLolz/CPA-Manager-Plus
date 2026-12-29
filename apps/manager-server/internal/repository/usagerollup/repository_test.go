@@ -801,3 +801,44 @@ func assertEquivalentAccountHistoryRows(t *testing.T, got, want []AccountHistory
 		t.Fatalf("account history rows = %#v, want %#v", got, want)
 	}
 }
+
+func TestCatchUpAccountHistorySkipsWriteLockWhenAlreadyCaughtUp(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "usage.sqlite")
+	db, err := sqliterepo.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	repo := New(db)
+	ctx := context.Background()
+
+	// First catch-up initializes the checkpoint row inside a write transaction.
+	if _, err := repo.CatchUpAccountHistory(ctx, 100, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("initial CatchUpAccountHistory: %v", err)
+	}
+
+	// Hold an exclusive SQLite write transaction from a second connection.
+	// If the caught-up CatchUpAccountHistory attempted BEGIN IMMEDIATE, it would
+	// block until busy_timeout / return SQLITE_BUSY.
+	blocker, err := sqliterepo.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open blocker db: %v", err)
+	}
+	t.Cleanup(func() { _ = blocker.Close() })
+	tx, err := blocker.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin blocker tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	quickCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	res, err := repo.CatchUpAccountHistory(quickCtx, 100, time.Now().UnixMilli())
+	if err != nil {
+		t.Fatalf("caught-up CatchUpAccountHistory acquired write lock unexpectedly: %v", err)
+	}
+	if res.Pending || res.Processed != 0 {
+		t.Fatalf("unexpected caught-up result: %+v", res)
+	}
+}
