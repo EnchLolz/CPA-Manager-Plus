@@ -3071,7 +3071,7 @@ describe('usage anomaly drilldown', () => {
         cacheStatus: 'hit',
       })
     ).toBe(
-      `/monitoring?from_ms=${NOW_MS}&to_ms=${NOW_MS + HOUR_MS}&model=gpt-4o&api_key_hash=abcdef1234&provider=openai&auth_file=codex-auth.json&project_id=project-1&request_type=codex&status=failed&search=req-42&min_latency_ms=10000&cache_status=hit`
+      `/monitoring?from_ms=${NOW_MS}&to_ms=${NOW_MS + HOUR_MS}&model=gpt-4o&api_key_hashes=abcdef1234&provider=openai&auth_file=codex-auth.json&project_id=project-1&request_type=codex&status=failed&search=req-42&min_latency_ms=10000&cache_status=hit`
     );
   });
 
@@ -3413,6 +3413,18 @@ describe('monitoring deep-link helpers', () => {
     expect(params.get('auth_index')).toBe('auth-idx-9');
     expect(params.get('client_category')).toBe('ide');
     expect(params.get('fail_code')).toBe('rate_limit');
+  });
+
+  it('carries every manually selected hash and other filters to monitoring', () => {
+    const url = buildMonitoringDetailUrl(null, {
+      apiKeyHash: 'hash-a', apiKeyHashes: ['hash-a', 'hash-b'],
+      model: 'gpt-4o', provider: 'OpenAI', status: 'failed',
+    });
+    const params = new URLSearchParams(url.slice(url.indexOf('?')));
+    expect(params.getAll('api_key_hashes')).toEqual(['hash-a', 'hash-b']);
+    expect(params.get('model')).toBe('gpt-4o');
+    expect(params.get('provider')).toBe('openai');
+    expect(params.get('status')).toBe('failed');
   });
 
   it('fails closed on sentinel apiKey scopes that have no resolvable apiKeyId', () => {

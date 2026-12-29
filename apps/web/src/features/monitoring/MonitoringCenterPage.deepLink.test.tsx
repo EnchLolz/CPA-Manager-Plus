@@ -43,6 +43,8 @@ const mocks = vi.hoisted(() => ({
   navigate: vi.fn(),
   lastClearFilters: undefined as (() => void) | undefined,
   lastApiKeyChange: undefined as ((value: string) => void) | undefined,
+  lastApiKeyHashesChange: undefined as ((values: string[]) => void) | undefined,
+  lastSelectedApiKeyHashes: undefined as readonly string[] | undefined,
   lastTimeRangeChange: undefined as ((value: string) => void) | undefined,
   lastCustomRangeApply: undefined as ((value: { startMs: number; endMs: number }) => void) | undefined,
   lastModelChange: undefined as ((value: string) => void) | undefined,
@@ -276,6 +278,7 @@ vi.mock('@/features/monitoring/components/MonitoringFiltersPanel', () => ({
   MonitoringFiltersPanel: (props: {
     selectedAccount?: string;
     selectedChannel?: string;
+    selectedApiKeyHashes?: readonly string[];
     activeDrilldownFilters?: Array<{
       key: string;
       label: string;
@@ -285,16 +288,19 @@ vi.mock('@/features/monitoring/components/MonitoringFiltersPanel', () => ({
     combinedError?: string;
     onClearFilters?: () => void;
     onApiKeyChange?: (value: string) => void;
+    onApiKeyHashesChange?: (values: string[]) => void;
     onTimeRangeChange?: (value: string) => void;
     onCustomRangeApply?: (value: { startMs: number; endMs: number }) => void;
     onModelChange?: (value: string) => void;
   }) => {
     mocks.lastSelectedAccount = props.selectedAccount || '';
     mocks.lastSelectedChannel = props.selectedChannel || '';
+    mocks.lastSelectedApiKeyHashes = props.selectedApiKeyHashes;
     mocks.lastActiveDrilldownFilters = props.activeDrilldownFilters ?? [];
     mocks.lastCombinedError = props.combinedError || '';
     mocks.lastClearFilters = props.onClearFilters;
     mocks.lastApiKeyChange = props.onApiKeyChange;
+    mocks.lastApiKeyHashesChange = props.onApiKeyHashesChange;
     mocks.lastTimeRangeChange = props.onTimeRangeChange;
     mocks.lastCustomRangeApply = props.onCustomRangeApply;
     mocks.lastModelChange = props.onModelChange;
@@ -931,6 +937,117 @@ describe('MonitoringCenterPage ?apiKeyId deep link', () => {
       ).toEqual({
         providers: ['unknown'],
       });
+    });
+
+    it('reads repeated api_key_hashes deep links, protects saved state, syncs URL updates, and clears cleanly', async () => {
+      mocks.navigate.mockReset();
+      mocks.navigate.mockImplementation((to: { search?: string } | string) => {
+        if (typeof to === 'object' && to !== null) {
+          mocks.search = to.search ?? '';
+        }
+      });
+      const saved = {
+        activeDataTab: 'accounts',
+        timeRange: 'this_week',
+        selectedAccount: 'all',
+        selectedProvider: 'all',
+        selectedModel: 'all',
+        selectedChannel: 'all',
+        selectedApiKeyHash: 'hash-saved',
+        selectedApiKeyHashes: ['hash-saved', 'hash-saved-2'],
+        selectedHeaderTraceId: 'all',
+        selectedStatus: 'all',
+        apiKeyPageSize: 12,
+        realtimePageSize: 20,
+      };
+      store.set('monitoring.centerUiState', JSON.stringify(saved));
+      mocks.search = '?api_key_hashes=hash-a&api_key_hashes=hash-b';
+
+      await act(async () => {
+        renderer = create(<MonitoringCenterPage />);
+        await Promise.resolve();
+      });
+
+      expect(mocks.lastActiveDataTab).toBe('realtime');
+      expect(mocks.lastScopeApiKeyHash).toBe('hash-a');
+      expect(mocks.lastScopeApiKeyHashes).toEqual(['hash-a', 'hash-b']);
+      expect(mocks.lastSelectedApiKeyHashes).toEqual(['hash-a', 'hash-b']);
+      expect(
+        buildAnalyticsFilters(
+          { apiKeyHash: mocks.lastScopeApiKeyHash, apiKeyHashes: mocks.lastScopeApiKeyHashes },
+          new Map(),
+          []
+        )
+      ).toEqual({ api_key_hashes: ['hash-a', 'hash-b'] });
+      expect(JSON.parse(store.get('monitoring.centerUiState') ?? '{}')).toMatchObject({
+        selectedApiKeyHash: 'hash-saved',
+        selectedApiKeyHashes: ['hash-saved', 'hash-saved-2'],
+      });
+
+      await act(async () => {
+        mocks.lastRealtimePageSizeChange?.(50);
+        await Promise.resolve();
+      });
+      expect(JSON.parse(store.get('monitoring.centerUiState') ?? '{}')).toMatchObject({
+        selectedApiKeyHash: 'hash-saved',
+        selectedApiKeyHashes: ['hash-saved', 'hash-saved-2'],
+        realtimePageSize: 50,
+      });
+
+      await act(async () => {
+        mocks.lastApiKeyHashesChange?.(['HASH-C', 'hash-d', 'hash-c']);
+        await Promise.resolve();
+      });
+      expect(new URLSearchParams(mocks.search).getAll('api_key_hashes')).toEqual([
+        'hash-c',
+        'hash-d',
+      ]);
+      expect(mocks.lastScopeApiKeyHash).toBe('hash-c');
+      expect(mocks.lastScopeApiKeyHashes).toEqual(['hash-c', 'hash-d']);
+      expect(JSON.parse(store.get('monitoring.centerUiState') ?? '{}')).toMatchObject({
+        selectedApiKeyHash: 'hash-c',
+        selectedApiKeyHashes: ['hash-c', 'hash-d'],
+      });
+
+      await act(async () => {
+        mocks.lastClearFilters?.();
+        await Promise.resolve();
+      });
+      expect(new URLSearchParams(mocks.search).has('api_key_hashes')).toBe(false);
+      expect(mocks.lastScopeApiKeyHash).toBe('all');
+      expect(mocks.lastScopeApiKeyHashes).toBeUndefined();
+      const clearedStored = JSON.parse(store.get('monitoring.centerUiState') ?? '{}');
+      expect(clearedStored.selectedApiKeyHash).toBe('all');
+      expect(clearedStored.selectedApiKeyHashes).toBeUndefined();
+    });
+
+    it('replaces ?apiKeyId= with repeated api_key_hashes when the multi-select changes', async () => {
+      mocks.navigate.mockReset();
+      mocks.navigate.mockImplementation((to: { search?: string } | string) => {
+        if (typeof to === 'object' && to !== null) {
+          mocks.search = to.search ?? '';
+        }
+      });
+      mocks.search = '?apiKeyId=key_prod&model=gpt-4o';
+
+      await act(async () => {
+        renderer = create(<MonitoringCenterPage />);
+        await Promise.resolve();
+      });
+      expect(mocks.lastSelectedApiKeyHashes).toEqual(['hash-old-rotated', 'hash-active-current']);
+
+      await act(async () => {
+        mocks.lastApiKeyHashesChange?.(['hash-active-current', 'hash-other']);
+        await Promise.resolve();
+      });
+      const updatedParams = new URLSearchParams(mocks.search);
+      expect(updatedParams.has('apiKeyId')).toBe(false);
+      expect(updatedParams.get('model')).toBe('gpt-4o');
+      expect(updatedParams.getAll('api_key_hashes')).toEqual([
+        'hash-active-current',
+        'hash-other',
+      ]);
+      expect(mocks.lastScopeApiKeyHashes).toEqual(['hash-active-current', 'hash-other']);
     });
   });
 });
