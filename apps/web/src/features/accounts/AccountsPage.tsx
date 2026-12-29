@@ -242,6 +242,7 @@ import {
   buildAccountHistoryByRowKey,
   buildAccountHistoryTargetBatches,
   buildAccountHistoryTargetEntries,
+  partitionAccountHistoryTargetBatches,
   retainAccountHistoryRowKeys,
   type AccountHistoryTargetEntry,
 } from '@/features/accounts/model/accountHistoryRows';
@@ -1815,6 +1816,7 @@ export function AccountsPage() {
   const [historyRefreshing, setHistoryRefreshing] = useState(false);
   const [accountHistoryRefreshRevision, setAccountHistoryRefreshRevision] = useState(0);
   const [accountHistoryAutoRefreshRevision, setAccountHistoryAutoRefreshRevision] = useState(0);
+  const [accountHistoryManualRefreshRevision, setAccountHistoryManualRefreshRevision] = useState(0);
   const [accountQuotaRefreshRevision, setAccountQuotaRefreshRevision] = useState(0);
   const [listWindowUsageRefreshRevision, setListWindowUsageRefreshRevision] = useState(0);
   const [suppressedInspectionResultKeys, setSuppressedInspectionResultKeys] = useState<Set<string>>(
@@ -2992,10 +2994,13 @@ export function AccountsPage() {
           : loadFiles({ force: true }),
       loadHeaderSnapshots(),
     ]);
-    if (canUseAccountHistorySwrCache && activeCredentialEvidenceScopeKeyRef.current === refreshScopeKey) {
-      invalidateSwr(ACCOUNT_HISTORY_SWR_PREFIX, accountHistorySwrScopeKey);
+    if (activeCredentialEvidenceScopeKeyRef.current === refreshScopeKey) {
+      if (canUseAccountHistorySwrCache) {
+        invalidateSwr(ACCOUNT_HISTORY_SWR_PREFIX, accountHistorySwrScopeKey);
+      }
+      setAccountHistoryManualRefreshRevision((current) => current + 1);
+      setAccountHistoryAutoRefreshRevision((current) => current + 1);
     }
-    setAccountHistoryAutoRefreshRevision((current) => current + 1);
   }, [
     accountHistorySwrScopeKey,
     canUseAccountHistorySwrCache,
@@ -5298,10 +5303,12 @@ export function AccountsPage() {
         managerServiceBase: featureAvailability.managerServiceBase,
         managementKey,
         managerConnectionFingerprint,
+        manualRefreshRevision: accountHistoryManualRefreshRevision,
         requestMonitoringAvailable: featureAvailability.requestMonitoringAvailable,
         targets: accountHistoryTargets.map((entry) => entry.target),
       }),
     [
+      accountHistoryManualRefreshRevision,
       accountHistoryTargets,
       connectionFingerprint,
       featureAvailability.checking,
@@ -8180,25 +8187,21 @@ export function AccountsPage() {
         ? captureSwrWriteToken(capturedSwrScopeKey, capturedSwrQueryKey)
         : undefined;
       try {
-        const batches = (() => {
-          const visibleRowKeys = currentPageRowKeySetRef.current;
-          if (mergeResult || visibleRowKeys.size === 0 || entries.length <= 1) {
-            return buildAccountHistoryTargetBatches(entries);
+        const priorityRowKeys = (() => {
+          const detailKey = selectedDetailRowKeyRef.current;
+          if (!detailKey || currentPageRowKeySetRef.current.has(detailKey)) {
+            return currentPageRowKeySetRef.current;
           }
-          const visibleEntries: AccountHistoryTargetEntry[] = [];
-          const backgroundEntries: AccountHistoryTargetEntry[] = [];
-          entries.forEach((entry) => {
-            if (visibleRowKeys.has(entry.rowKey)) {
-              visibleEntries.push(entry);
-            } else {
-              backgroundEntries.push(entry);
-            }
-          });
-          if (visibleEntries.length === 0 || backgroundEntries.length === 0) {
-            return buildAccountHistoryTargetBatches(entries);
-          }
-          return buildAccountHistoryTargetBatches([...visibleEntries, ...backgroundEntries]);
+          const combined = new Set(currentPageRowKeySetRef.current);
+          combined.add(detailKey);
+          return combined;
         })();
+        const { visibleBatches, backgroundBatches } = mergeResult
+          ? {
+              visibleBatches: buildAccountHistoryTargetBatches(entries),
+              backgroundBatches: [] as AccountHistoryTargetEntry[][],
+            }
+          : partitionAccountHistoryTargetBatches(entries, priorityRowKeys);
         const commitBatchOutcome = (
           batch: AccountHistoryTargetEntry[],
           response: MonitoringAccountHistoryResponse | null,
@@ -8256,28 +8259,33 @@ export function AccountsPage() {
             return changed ? next : current;
           });
         };
-        await mapWithConcurrency(
-          batches,
-          MAX_CONCURRENT_ACCOUNT_HISTORY_REQUESTS,
-          async (batch) => {
-            try {
-              const response = await monitoringAnalyticsApi.getAccountHistory(
-                managerServiceBase,
-                managementKey,
-                {
-                  accounts: batch.map((entry) => entry.target),
-                },
-                controller.signal
-              );
-              commitBatchOutcome(batch, response, '');
-            } catch (err: unknown) {
-              if (controller.signal.aborted) throw err;
-              const error =
-                err instanceof Error && err.message ? err.message : t('notification.load_failed');
-              commitBatchOutcome(batch, null, error);
+        const runBatches = async (targetBatches: AccountHistoryTargetEntry[][]) => {
+          if (targetBatches.length === 0 || controller.signal.aborted) return;
+          await mapWithConcurrency(
+            targetBatches,
+            MAX_CONCURRENT_ACCOUNT_HISTORY_REQUESTS,
+            async (batch) => {
+              try {
+                const response = await monitoringAnalyticsApi.getAccountHistory(
+                  managerServiceBase,
+                  managementKey,
+                  {
+                    accounts: batch.map((entry) => entry.target),
+                  },
+                  controller.signal
+                );
+                commitBatchOutcome(batch, response, '');
+              } catch (err: unknown) {
+                if (controller.signal.aborted) throw err;
+                const error =
+                  err instanceof Error && err.message ? err.message : t('notification.load_failed');
+                commitBatchOutcome(batch, null, error);
+              }
             }
-          }
-        );
+          );
+        };
+        await runBatches(visibleBatches);
+        await runBatches(backgroundBatches);
         if (controller.signal.aborted) return outcomes;
         const merged = accountHistoryByRowKeyRef.current;
         if (

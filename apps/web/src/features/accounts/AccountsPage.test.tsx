@@ -4262,7 +4262,8 @@ describe('AccountsPage replacement flows', () => {
       requestMonitoringAvailable: true,
       serverCodexInspectionAvailable: false,
     };
-    const firstBatches = [
+    const visibleBatch = createDeferred<AccountHistoryResponseForTest>();
+    const backgroundBatches = [
       createDeferred<AccountHistoryResponseForTest>(),
       createDeferred<AccountHistoryResponseForTest>(),
     ];
@@ -4270,26 +4271,36 @@ describe('AccountsPage replacement flows', () => {
     mocks.getAccountHistory.mockImplementation(() => {
       const currentIndex = requestIndex;
       requestIndex += 1;
-      return currentIndex < firstBatches.length
-        ? firstBatches[currentIndex].promise
-        : Promise.resolve(makeAccountHistoryResponse([]));
+      if (currentIndex === 0) return visibleBatch.promise;
+      if (currentIndex - 1 < backgroundBatches.length) {
+        return backgroundBatches[currentIndex - 1].promise;
+      }
+      return Promise.resolve(makeAccountHistoryResponse([]));
     });
 
     await renderAccountsPage();
     await flushPromises();
 
-    expect(mocks.getAccountHistory).toHaveBeenCalledTimes(2);
-    const initialSignals = mocks.getAccountHistory.mock.calls.map((call) => call[3] as AbortSignal);
+    expect(mocks.getAccountHistory).toHaveBeenCalledTimes(1);
+    const visibleSignal = mocks.getAccountHistory.mock.calls[0][3] as AbortSignal;
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60_000);
     });
 
-    expect(mocks.getAccountHistory).toHaveBeenCalledTimes(2);
-    expect(initialSignals.every((signal) => signal.aborted === false)).toBe(true);
+    expect(mocks.getAccountHistory).toHaveBeenCalledTimes(1);
+    expect(visibleSignal.aborted).toBe(false);
 
     await act(async () => {
-      firstBatches.forEach((batch) => batch.resolve(makeAccountHistoryResponse([])));
+      visibleBatch.resolve(makeAccountHistoryResponse([]));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await flushPromises();
+    expect(mocks.getAccountHistory).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      backgroundBatches.forEach((batch) => batch.resolve(makeAccountHistoryResponse([])));
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -5154,12 +5165,23 @@ describe('AccountsPage replacement flows', () => {
     await renderAccountsPage();
     await flushPromises();
 
-    expect(mocks.getAccountHistory).toHaveBeenCalledTimes(2);
-    expect(peakActiveRequests).toBe(2);
+    // Visible page rows launch first in their own dedicated batch before background batches.
+    expect(mocks.getAccountHistory).toHaveBeenCalledTimes(1);
+    expect(peakActiveRequests).toBe(1);
 
     await act(async () => {
       batchResponses[0].resolve(makeAccountHistoryResponse([]));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await flushPromises();
+
+    expect(mocks.getAccountHistory).toHaveBeenCalledTimes(3);
+    expect(peakActiveRequests).toBe(2);
+
+    await act(async () => {
       batchResponses[1].resolve(makeAccountHistoryResponse([]));
+      batchResponses[2].resolve(makeAccountHistoryResponse([]));
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -5169,7 +5191,6 @@ describe('AccountsPage replacement flows', () => {
     expect(peakActiveRequests).toBe(2);
 
     await act(async () => {
-      batchResponses[2].resolve(makeAccountHistoryResponse([]));
       batchResponses[3].resolve(makeAccountHistoryResponse([]));
       await Promise.resolve();
       await Promise.resolve();
@@ -5179,9 +5200,79 @@ describe('AccountsPage replacement flows', () => {
     const requests = mocks.getAccountHistory.mock.calls.map(
       (call) => call[2] as AccountHistoryRequestForTest
     );
-    expect(requests.map((request) => request.accounts.length)).toEqual([200, 200, 200, 1]);
+    const visibleCount = requests[0].accounts.length;
+    expect(visibleCount).toBeGreaterThan(0);
+    expect(visibleCount).toBeLessThan(200);
+    expect(requests.map((request) => request.accounts.length)).toEqual([
+      visibleCount,
+      200,
+      200,
+      601 - visibleCount - 400,
+    ]);
     expect(activeRequests).toBe(0);
     expect(peakActiveRequests).toBe(2);
+  });
+
+  it('commits visible page history before a slow background batch resolves', async () => {
+    mocks.files = Array.from({ length: 30 }, (_, index) =>
+      makeCodexFile(
+        `credential-${String(index + 1).padStart(3, '0')}.json`,
+        `auth-${index + 1}`,
+        `account-${index + 1}@example.com`
+      )
+    );
+    mocks.panelFeatureAvailability = {
+      checking: false,
+      managerServiceBase: 'http://manager.local:18317',
+      requestMonitoringAvailable: true,
+      serverCodexInspectionAvailable: false,
+    };
+    const firstRowKey = getAuthFileSelectionKey(mocks.files[0]);
+    const backgroundDeferred = createDeferred<AccountHistoryResponseForTest>();
+    let callCount = 0;
+    mocks.getAccountHistory.mockImplementation(
+      (_base, _managementKey, request: AccountHistoryRequestForTest) => {
+        callCount += 1;
+        if (callCount === 1) {
+          return Promise.resolve(
+            makeAccountHistoryResponse([
+              {
+                row_key: firstRowKey,
+                account_key: 'visible-account',
+                matched: true,
+                total_requests: 42,
+                success_calls: 42,
+                failure_calls: 0,
+                total_tokens: 120_000,
+                total_cost: 1.25,
+                success_rate: 100,
+                first_seen_ms: 1_000,
+                last_seen_ms: 2_000,
+                sync_status: 'ready',
+              },
+            ])
+          );
+        }
+        expect(
+          (request.accounts as Array<{ row_key?: string }>).some(
+            (target) => target.row_key === firstRowKey
+          )
+        ).toBe(false);
+        return backgroundDeferred.promise;
+      }
+    );
+
+    const renderer = await renderAccountsPage();
+    await flushPromises();
+
+    expect(mocks.getAccountHistory).toHaveBeenCalledTimes(2);
+    expect(getAccountListItemTexts(renderer).join('\n')).toContain('$1.25');
+
+    await act(async () => {
+      backgroundDeferred.resolve(makeAccountHistoryResponse([]));
+      await Promise.resolve();
+    });
+    await flushPromises();
   });
 
   it('offers and applies the unknown plan filter', async () => {

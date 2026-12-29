@@ -147,31 +147,18 @@ func (r *repository) recentAccountRequestsIndexed(
 	limit int,
 ) ([]LatestAccountRequest, error) {
 	requests := newLatestRequestGroups()
+	var historyTargets []LatestAccountRequestQuery
 	for _, target := range targets {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if target.HistoryKey != "" {
+			historyTargets = append(historyTargets, target)
+			continue
+		}
 		authFileSnapshot := strings.TrimSpace(target.AuthFileSnapshot)
 		authIndex := strings.TrimSpace(target.AuthIndex)
 		provider := normalizeLatestRequestProvider(target.Provider)
-		if target.HistoryKey != "" {
-			provider = credentiallineage.NormalizeProvider(target.Provider)
-			if authFileSnapshot == "" || authIndex == "" || provider == "" || target.MinTimestampMS == nil || target.MaxTimestampMS == nil {
-				continue
-			}
-			predicates := []latestRequestPredicate{{
-				sql: `e.auth_file_snapshot collate nocase = ? and ` + exactHistoryEventMatchSQL("e.", "?", "?", "?") +
-					` and ` + historyReadFenceSQL("?", "?", "?", "?"),
-				args: []any{authFileSnapshot, authFileSnapshot, strings.ToLower(authIndex), provider,
-					authFileSnapshot, target.HistoryKey, *target.MinTimestampMS, *target.MaxTimestampMS},
-			}}
-			rows, err := r.recentAccountRequestsByPredicates(ctx, target.RequestIndex, limit, withLatestRequestBounds(predicates, target))
-			if err != nil {
-				return nil, err
-			}
-			requests.add(target.RequestIndex, limit, rows)
-			continue
-		}
 		if authFileSnapshot == "" {
 			if authIndex == "" || provider == "" {
 				continue
@@ -220,6 +207,31 @@ func (r *repository) recentAccountRequestsIndexed(
 			return nil, err
 		}
 		requests.add(target.RequestIndex, limit, snapshot, legacy)
+	}
+	for _, target := range historyTargets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		authFileSnapshot := strings.TrimSpace(target.AuthFileSnapshot)
+		authIndex := strings.TrimSpace(target.AuthIndex)
+		provider := credentiallineage.NormalizeProvider(target.Provider)
+		if authFileSnapshot == "" || authIndex == "" || provider == "" || target.MinTimestampMS == nil || target.MaxTimestampMS == nil {
+			continue
+		}
+		if requests.isSatisfiedAbove(target.RequestIndex, limit, *target.MaxTimestampMS) {
+			continue
+		}
+		predicates := []latestRequestPredicate{{
+			sql: `e.auth_file_snapshot collate nocase = ? and ` + exactHistoryEventMatchSQL("e.", "?", "?", "?") +
+				` and ` + historyReadFenceSQL("?", "?", "?", "?"),
+			args: []any{authFileSnapshot, authFileSnapshot, strings.ToLower(authIndex), provider,
+				authFileSnapshot, target.HistoryKey, *target.MinTimestampMS, *target.MaxTimestampMS},
+		}}
+		rows, err := r.recentAccountRequestsByPredicates(ctx, target.RequestIndex, limit, withLatestRequestBounds(predicates, target))
+		if err != nil {
+			return nil, err
+		}
+		requests.add(target.RequestIndex, limit, rows)
 	}
 	return requests.results(), nil
 }
@@ -653,7 +665,14 @@ func (r *repository) recentAccountRequestsBatched(
 			return nil, err
 		}
 	}
-	for batch := range slices.Chunk(history, latestRequestTargetBatchSize) {
+	filteredHistory := history[:0]
+	for _, target := range history {
+		if target.MaxTimestampMS != nil && requests.isSatisfiedAbove(target.RequestIndex, limit, *target.MaxTimestampMS) {
+			continue
+		}
+		filteredHistory = append(filteredHistory, target)
+	}
+	for batch := range slices.Chunk(filteredHistory, latestRequestTargetBatchSize) {
 		rows, err := r.recentAccountRequestsBatch(ctx, batch, limit)
 		if err != nil {
 			return nil, err
@@ -1171,6 +1190,11 @@ type latestRequestGroups struct {
 
 func newLatestRequestGroups() *latestRequestGroups {
 	return &latestRequestGroups{byIndex: make(map[int][]rankedAccountRequest)}
+}
+
+func (g *latestRequestGroups) isSatisfiedAbove(index, limit int, maxTS int64) bool {
+	rows := g.byIndex[index]
+	return len(rows) >= limit && rows[limit-1].TimestampMS > maxTS
 }
 
 func (g *latestRequestGroups) add(index, limit int, parts ...[]rankedAccountRequest) {

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	lineage "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/credentiallineage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
@@ -77,6 +78,154 @@ func BenchmarkAccountHistoryServiceCatchUp(b *testing.B) {
 		}
 		if resp.Checkpoint.Processed != batchSize {
 			b.Fatalf("processed = %d, want %d", resp.Checkpoint.Processed, batchSize)
+		}
+	}
+}
+
+func BenchmarkAccountHistoryServiceWithHistoryLink(b *testing.B) {
+	ctx := context.Background()
+	st, closeStore := openAccountHistoryBenchmarkStore(b)
+	defer closeStore()
+	saveAccountHistoryBenchmarkPrices(b, ctx, st)
+
+	const (
+		oldEventsCount = 25000
+		newEventsCount = 2000
+		fileName       = "antigravity-history-bench@example.com.json"
+		oldAuthIndex   = "3c012db33202d39f"
+		newAuthIndex   = "00feaeac2573cb67"
+	)
+	events := make([]usage.Event, 0, oldEventsCount+newEventsCount)
+	var oldTokens int64
+	oldFirstMS := accountHistoryBenchmarkBaseMS
+	oldLastMS := oldFirstMS + int64(oldEventsCount-1)*1000
+	for i := range oldEventsCount {
+		ts := oldFirstMS + int64(i)*1000
+		modelIndex := i % accountHistoryBenchmarkModelCount
+		totalTokens := int64(155)
+		oldTokens += totalTokens
+		events = append(events, usage.Event{
+			EventHash:            testCanonicalHash(fmt.Sprintf("hist-old-%08d", i)),
+			TimestampMS:          ts,
+			Timestamp:            time.UnixMilli(ts).UTC().Format(time.RFC3339Nano),
+			Provider:             "antigravity",
+			Model:                fmt.Sprintf("alias-%02d", modelIndex),
+			ResolvedModel:        fmt.Sprintf("resolved-%02d", modelIndex),
+			Endpoint:             "POST /v1/chat/completions",
+			Method:               "POST",
+			Path:                 "/v1/chat/completions",
+			AuthIndex:            oldAuthIndex,
+			Source:               fileName,
+			SourceHash:           "source-hist-old",
+			AccountSnapshot:      "history-bench@example.com",
+			AuthType:             "oauth",
+			AuthFileSnapshot:     fileName,
+			AuthProviderSnapshot: "antigravity",
+			InputTokens:          100,
+			OutputTokens:         50,
+			CachedTokens:         5,
+			TotalTokens:          totalTokens,
+			CreatedAtMS:          ts,
+		})
+	}
+	cutMS := oldLastMS + 30_000
+	newFirstMS := cutMS + 30_000
+	newLastMS := newFirstMS + int64(newEventsCount-1)*1000
+	for i := range newEventsCount {
+		ts := newFirstMS + int64(i)*1000
+		modelIndex := i % accountHistoryBenchmarkModelCount
+		events = append(events, usage.Event{
+			EventHash:            testCanonicalHash(fmt.Sprintf("hist-new-%08d", i)),
+			TimestampMS:          ts,
+			Timestamp:            time.UnixMilli(ts).UTC().Format(time.RFC3339Nano),
+			Provider:             "antigravity",
+			Model:                fmt.Sprintf("alias-%02d", modelIndex),
+			ResolvedModel:        fmt.Sprintf("resolved-%02d", modelIndex),
+			Endpoint:             "POST /v1/chat/completions",
+			Method:               "POST",
+			Path:                 "/v1/chat/completions",
+			AuthIndex:            newAuthIndex,
+			AuthType:             "oauth",
+			Source:               fileName,
+			SourceHash:           "source-hist-new",
+			AccountSnapshot:      "history-bench@example.com",
+			AuthFileSnapshot:     fileName,
+			AuthProviderSnapshot: "antigravity",
+			InputTokens:          100,
+			OutputTokens:         50,
+			CachedTokens:         5,
+			TotalTokens:          155,
+			CreatedAtMS:          ts,
+		})
+	}
+	if _, err := st.SQLDB().ExecContext(ctx,
+		`insert into upgrade_operations(id,stage,domains_done,source_kind,source_version,source_fingerprint_before,source_fingerprint_after,backup_manifest_sha256,created_at_ms,updated_at_ms) values(1,'complete','["source_copy"]','upgraded-legacy','v1.14.14','before','after','manifest',?,?)`,
+		cutMS, cutMS+50); err != nil {
+		b.Fatalf("insert upgrade op: %v", err)
+	}
+	if _, err := st.SQLDB().ExecContext(ctx,
+		`update upgrade_operations set domains_done='["source_copy","cpa_config"]',verification=? where id=1`,
+		fmt.Sprintf(`{"targetMode":"managed","sourceFingerprint":"after","domains":["source_copy","cpa_config"],"observedAtMs":%d}`, cutMS+20)); err != nil {
+		b.Fatalf("update upgrade op: %v", err)
+	}
+	if _, err := st.SQLDB().ExecContext(ctx,
+		`insert into gateway_credential_identities(id,revision,lifecycle,created_at_ms,updated_at_ms) values('cred-bench',1,'active',?,?)`,
+		cutMS, cutMS); err != nil {
+		b.Fatalf("insert gateway identity: %v", err)
+	}
+	if _, err := st.SQLDB().ExecContext(ctx,
+		`insert into gateway_credential_source_bindings(credential_id,runtime_identity,source_auth_id,auth_index,provider,physical_name,account_snapshot,first_seen_at_ms,last_seen_at_ms) values('cred-bench','managed',?,?,'antigravity',?,?,?,?)`,
+		fileName, newAuthIndex, fileName, "history-bench@example.com", cutMS+1, newLastMS); err != nil {
+		b.Fatalf("insert gateway source binding: %v", err)
+	}
+	insertAccountHistoryBenchmarkEvents(b, ctx, st, events)
+	catchUpAccountHistoryBenchmarkRollups(b, ctx, st, len(events))
+	for {
+		projRes, err := st.CatchUpUsageMonitoringProjection(ctx, 10000, time.Now().UnixMilli())
+		if err != nil {
+			b.Fatalf("catch up monitoring projection: %v", err)
+		}
+		if !projRes.Pending {
+			break
+		}
+	}
+	if _, err := st.SQLDB().ExecContext(ctx, `create index if not exists idx_usage_events_latest_request_auth_file on usage_events(auth_file_snapshot collate nocase, auth_index collate nocase, timestamp_ms desc, id desc)`); err != nil {
+		b.Fatalf("create latest auth_file index: %v", err)
+	}
+	if _, err := st.SQLDB().ExecContext(ctx, `create index if not exists idx_usage_events_latest_request_source on usage_events(source collate nocase, auth_index collate nocase, timestamp_ms desc, id desc)`); err != nil {
+		b.Fatalf("create latest source index: %v", err)
+	}
+	lineageSvc := lineage.New(st.CredentialLineage, time.Now)
+	for range 16 {
+		more, err := lineageSvc.HistoryStep(ctx)
+		if err != nil {
+			b.Fatalf("history step: %v", err)
+		}
+		if !more {
+			break
+		}
+	}
+	_ = oldTokens
+
+	service := New(st)
+	req := AccountHistoryRequest{
+		Accounts: []AccountHistoryTarget{{
+			RowKey:               fileName,
+			AuthFileSnapshot:     fileName,
+			AuthProviderSnapshot: "antigravity",
+			AuthIndex:            newAuthIndex,
+			AccountSnapshot:      "history-bench@example.com",
+		}},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		resp, err := service.AccountHistory(ctx, req)
+		if err != nil {
+			b.Fatalf("account history: %v", err)
+		}
+		if len(resp.Items) != 1 || resp.Items[0].TotalRequests != oldEventsCount+newEventsCount {
+			b.Fatalf("unexpected items: %+v", resp.Items)
 		}
 	}
 }

@@ -19,14 +19,130 @@ export const retainAccountHistoryRowKeys = <T>(
   return new Map(Array.from(current.entries()).filter(([rowKey]) => activeRowKeys.has(rowKey)));
 };
 
-export const buildAccountHistoryTargetBatches = (
+const groupLinkedAccountHistoryEntries = (
   entries: AccountHistoryTargetEntry[]
 ): AccountHistoryTargetEntry[][] => {
+  if (entries.length === 0) return [];
+  const parent = entries.map((_, idx) => idx);
+  const find = (x: number): number => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const union = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+  const firstByKey = new Map<string, number>();
+  entries.forEach((entry, idx) => {
+    const file = entry.target.auth_file_snapshot?.trim().toLowerCase();
+    if (file) {
+      const k = `f:${file}`;
+      const prev = firstByKey.get(k);
+      if (prev !== undefined) union(prev, idx);
+      else firstByKey.set(k, idx);
+    }
+    const provider = entry.target.auth_provider_snapshot?.trim().toLowerCase();
+    const account = entry.target.account_snapshot?.trim().toLowerCase();
+    if (provider && account) {
+      const k = `a:${provider}\u0000${account}`;
+      const prev = firstByKey.get(k);
+      if (prev !== undefined) union(prev, idx);
+      else firstByKey.set(k, idx);
+    }
+  });
+  const groupsByRoot = new Map<number, AccountHistoryTargetEntry[]>();
+  const orderedGroups: AccountHistoryTargetEntry[][] = [];
+  entries.forEach((entry, idx) => {
+    const root = find(idx);
+    let group = groupsByRoot.get(root);
+    if (!group) {
+      group = [];
+      groupsByRoot.set(root, group);
+      orderedGroups.push(group);
+    }
+    group.push(entry);
+  });
+  return orderedGroups;
+};
+
+const packGroupedAccountHistoryBatches = (
+  orderedGroups: AccountHistoryTargetEntry[][],
+  batchSize: number
+): AccountHistoryTargetEntry[][] => {
+  const safeBatchSize = Math.max(1, Math.floor(batchSize));
   const batches: AccountHistoryTargetEntry[][] = [];
-  for (let index = 0; index < entries.length; index += ACCOUNT_HISTORY_TARGET_BATCH_SIZE) {
-    batches.push(entries.slice(index, index + ACCOUNT_HISTORY_TARGET_BATCH_SIZE));
+  let current: AccountHistoryTargetEntry[] = [];
+  for (const group of orderedGroups) {
+    if (group.length > safeBatchSize) {
+      if (current.length > 0) {
+        batches.push(current);
+        current = [];
+      }
+      for (let i = 0; i < group.length; i += safeBatchSize) {
+        batches.push(group.slice(i, i + safeBatchSize));
+      }
+      continue;
+    }
+    if (current.length > 0 && current.length + group.length > safeBatchSize) {
+      batches.push(current);
+      current = [];
+    }
+    current.push(...group);
+  }
+  if (current.length > 0) {
+    batches.push(current);
   }
   return batches;
+};
+
+export const buildAccountHistoryTargetBatches = (
+  entries: AccountHistoryTargetEntry[],
+  batchSize = ACCOUNT_HISTORY_TARGET_BATCH_SIZE
+): AccountHistoryTargetEntry[][] => {
+  const safeBatchSize = Math.max(1, Math.floor(batchSize));
+  if (entries.length <= safeBatchSize) {
+    return entries.length > 0 ? [entries] : [];
+  }
+  return packGroupedAccountHistoryBatches(groupLinkedAccountHistoryEntries(entries), safeBatchSize);
+};
+
+export interface PartitionedAccountHistoryTargetBatches {
+  visibleBatches: AccountHistoryTargetEntry[][];
+  backgroundBatches: AccountHistoryTargetEntry[][];
+}
+
+export const partitionAccountHistoryTargetBatches = (
+  entries: AccountHistoryTargetEntry[],
+  visibleRowKeys: ReadonlySet<string>,
+  batchSize = ACCOUNT_HISTORY_TARGET_BATCH_SIZE
+): PartitionedAccountHistoryTargetBatches => {
+  if (entries.length === 0) {
+    return { visibleBatches: [], backgroundBatches: [] };
+  }
+  if (visibleRowKeys.size === 0 || entries.length <= 1) {
+    return {
+      visibleBatches: buildAccountHistoryTargetBatches(entries, batchSize),
+      backgroundBatches: [],
+    };
+  }
+  const orderedGroups = groupLinkedAccountHistoryEntries(entries);
+  const visibleGroups: AccountHistoryTargetEntry[][] = [];
+  const backgroundGroups: AccountHistoryTargetEntry[][] = [];
+  for (const group of orderedGroups) {
+    if (group.some((entry) => visibleRowKeys.has(entry.rowKey))) {
+      visibleGroups.push(group);
+    } else {
+      backgroundGroups.push(group);
+    }
+  }
+  return {
+    visibleBatches: packGroupedAccountHistoryBatches(visibleGroups, batchSize),
+    backgroundBatches: packGroupedAccountHistoryBatches(backgroundGroups, batchSize),
+  };
 };
 
 const readString = (value: unknown): string => {

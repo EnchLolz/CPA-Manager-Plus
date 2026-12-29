@@ -3,6 +3,7 @@ package monitoring
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -158,5 +159,130 @@ func TestAccountWindowUsageProjectedHistoryScopeSparseArchive(t *testing.T) {
 		if item.WindowKey != windows[i].WindowKey || item.CoverageIncomplete != wantIncomplete || item.TotalRequests != wantRequests[i] || item.TotalTokens != 100*wantRequests[i] {
 			t.Errorf("%s: got %+v, want incomplete=%v requests=%d", windows[i].WindowKey, item, wantIncomplete, wantRequests[i])
 		}
+	}
+}
+
+func TestHistoryEvidencePricingRollupFastPathAndSafetyFallbacks(t *testing.T) {
+	ctx := context.Background()
+	cut := time.Now().UnixMilli() - 30_000
+	db, c := newHistoryAutolinkFixture(t, cut)
+
+	events := []usage.Event{
+		c.event("old-1", cut-2000, true),
+		c.event("old-2", cut-1000, true),
+		c.event("new-1", cut+200, false),
+	}
+	for i := range events {
+		events[i].AuthType = "oauth"
+	}
+	if err := db.SaveModelPrices(ctx, map[string]store.ModelPrice{
+		events[0].Model: {Prompt: 2.0, Completion: 8.0},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents(ctx, events); err != nil {
+		t.Fatal(err)
+	}
+	catchUpMonitoringArchiveDeleteReadiness(t, ctx, db)
+	svc := lineage.New(db.CredentialLineage, nil)
+	scanHistoryAutolink(t, ctx, svc)
+
+	mon := New(db)
+	query := AccountHistoryRequest{
+		Accounts: []AccountHistoryTarget{{
+			RowKey:               c.newFile,
+			AuthFileSnapshot:     c.newFile,
+			AuthProviderSnapshot: c.provider,
+			AuthIndex:            c.newIndex,
+			AccountSnapshot:      c.account,
+		}},
+	}
+
+	// Fast-path active: rollup totals must match raw history fold (3 calls, 300 tokens).
+	res, err := mon.AccountHistory(ctx, query)
+	if err != nil || len(res.Items) != 1 || res.Items[0].TotalRequests != 3 || res.Items[0].TotalTokens != 300 {
+		t.Fatalf("fast-path active = %+v, err = %v", res, err)
+	}
+	if res.Items[0].TotalCost == nil || *res.Items[0].TotalCost <= 0 {
+		t.Fatalf("expected positive pricing cost on fast-path, got %v", res.Items[0].TotalCost)
+	}
+
+	// Verify raw fallback equivalence when monitoring projection is not caught up.
+	if _, err := db.SQLDB().ExecContext(ctx, `update usage_monitoring_rollup_state set coverage_event_id = 0`); err != nil {
+		t.Fatal(err)
+	}
+	resFallback, err := mon.AccountHistory(ctx, query)
+	if err != nil || len(resFallback.Items) != 1 {
+		t.Fatalf("fallback = %+v, err = %v", resFallback, err)
+	}
+	if resFallback.Items[0].TotalRequests != res.Items[0].TotalRequests ||
+		resFallback.Items[0].TotalTokens != res.Items[0].TotalTokens ||
+		resFallback.Items[0].TotalCost == nil || *resFallback.Items[0].TotalCost != *res.Items[0].TotalCost {
+		t.Fatalf("fast-path vs raw fallback mismatch: fast=%+v fallback=%+v", res.Items[0], resFallback.Items[0])
+	}
+
+	// Restore monitoring projection, then insert an extra old-era event to bump usage_revision:
+	// the fast-path fence must immediately drop the stale link back to 1 call.
+	catchUpMonitoringArchiveDeleteReadiness(t, ctx, db)
+	extra := c.event("old-late", cut-500, true)
+	extra.AuthType = "oauth"
+	if _, err := db.InsertEvents(ctx, []usage.Event{extra}); err != nil {
+		t.Fatal(err)
+	}
+	resStale, err := mon.AccountHistory(ctx, query)
+	if err != nil || len(resStale.Items) != 1 || resStale.Items[0].TotalRequests != 1 {
+		t.Fatalf("stale usage_revision should fence history link to 1 call, got %+v, err = %v", resStale, err)
+	}
+}
+
+func TestHistoryEvidenceRollupRejectsMismatchedSetWithEqualAggregates(t *testing.T) {
+	ctx := context.Background()
+	cut := time.Now().UnixMilli() - 30_000
+	db, c := newHistoryAutolinkFixture(t, cut)
+
+	// Adversarial counterexample:
+	// - 2 exact lowercase vertex endpoint events (success, 100 tokens each)
+	// - 1 exact-provider padded uppercase middle event (" ABCD... ", success, 100 tokens)
+	// - 1 unrelated-provider lowercase middle event (failed, 100 tokens)
+	// Both the rollup set R (2 exact + 1 foreign-provider) and the history set H
+	// (2 exact + 1 padded uppercase) have calls=3, tokens=300, identical min/max ts,
+	// yet different failure counts! Exact set-equality proof MUST reject R and fall back
+	// to raw so FailureCalls == 0 (not 1).
+	e1 := c.event("old-start", cut-3000, true)
+	e2 := c.event("old-end", cut-1000, true)
+	paddedUpper := c.event("old-padded-upper", cut-2000, true)
+	paddedUpper.AuthIndex = " " + strings.ToUpper(c.oldIndex) + " "
+	foreignProvider := c.event("old-foreign-provider", cut-2000, true)
+	foreignProvider.AuthProviderSnapshot = "vertex-compat"
+	foreignProvider.Provider = "vertex-compat"
+	foreignProvider.Failed = true
+	newEv := c.event("new-1", cut+200, false)
+
+	events := []usage.Event{e1, paddedUpper, foreignProvider, e2, newEv}
+	for i := range events {
+		events[i].AuthType = "oauth"
+	}
+	if _, err := db.InsertEvents(ctx, events); err != nil {
+		t.Fatal(err)
+	}
+	catchUpMonitoringArchiveDeleteReadiness(t, ctx, db)
+	svc := lineage.New(db.CredentialLineage, nil)
+	scanHistoryAutolink(t, ctx, svc)
+
+	mon := New(db)
+	res, err := mon.AccountHistory(ctx, AccountHistoryRequest{
+		Accounts: []AccountHistoryTarget{{
+			RowKey:               c.newFile,
+			AuthFileSnapshot:     c.newFile,
+			AuthProviderSnapshot: c.provider,
+			AuthIndex:            c.newIndex,
+			AccountSnapshot:      c.account,
+		}},
+	})
+	if err != nil || len(res.Items) != 1 {
+		t.Fatalf("account history = %+v, err = %v", res, err)
+	}
+	if res.Items[0].TotalRequests != 4 || res.Items[0].FailureCalls != 0 {
+		t.Fatalf("expected 4 successful requests (no foreign-provider failure leakage), got %+v", res.Items[0])
 	}
 }
