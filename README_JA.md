@@ -53,7 +53,7 @@
 </div>
 
 > [!IMPORTANT]
-> CPAMP v2 は GA（`v2.0.0`）として正式リリースされ、主ベースラインとなりました。GitHub `releases/latest` は v2 を指し、`seakee/cpamp` / `ghcr.io/cpamp-hq/cpamp` は **`slim`**（CPA 同梱なし）の `:2.0.0` / `:latest` / `:slim` / `:2` / `:2.0` と、**`full`**（CPA `v8.1.29` 同梱）の `:2.0.0-full` / `:full` を公開します。**1.x 安定版（`maint/1.14`）** は v2.0.0 GA から 90 日間の限定保守ウィンドウに入り、`:1` / `:1.14` は旧 1.x リポジトリ `seakee/cpa-manager-plus`（Docker Hub）および `ghcr.io/seakee/cpa-manager-plus`（GHCR）で 1.x の保守リリースを追跡します（`seakee/cpamp` ではありません）。`seakee/cpa-manager-plus` の `:latest` は 1.x のまま凍結され、v2 へは移行されません（[CPA バージョンポリシー](https://cpamp-docs.seakee.dev/en/reference/releases.html#cpa-version-policy)）。
+> CPAMP v2 は GA（`v2.0.0`）として正式リリースされ、主ベースラインとなりました。GitHub `releases/latest` は v2 を指し、`seakee/cpamp` / `ghcr.io/cpamp-hq/cpamp` は **`slim`**（CPA 同梱なし）の `:2.0.0` / `:latest` / `:slim` / `:2` / `:2.0` と、**`full`**（CPA `v8.1.29` 同梱）の `:2.0.0-full` / `:full` を公開します。**1.x 安定版（`maint/1.14`）** は `2027-03-30` までの 90 日間の限定保守ウィンドウに入り、`:1` / `:1.14` は旧 1.x リポジトリ `seakee/cpa-manager-plus`（Docker Hub）および `ghcr.io/seakee/cpa-manager-plus`（GHCR）で 1.x の保守リリースを追跡します（`seakee/cpamp` ではありません）。`seakee/cpa-manager-plus` の `:latest` は 1.x のまま凍結され、v2 へは移行されません（[CPA バージョンポリシー](https://cpamp-docs.seakee.dev/en/reference/releases.html#cpa-version-policy)）。
 
 ## CPAMP v2 とは？
 

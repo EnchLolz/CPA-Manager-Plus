@@ -53,7 +53,7 @@
 </div>
 
 > [!IMPORTANT]
-> CPAMP v2 已正式发布 GA（`v2.0.0`）并成为主基线：GitHub `releases/latest` 指向 v2，`seakee/cpamp` / `ghcr.io/cpamp-hq/cpamp` 仓库发布 **`slim`** 镜像（不含内置 CPA）的 `:2.0.0` / `:latest` / `:slim` / `:2` / `:2.0`，以及 **`full`** 镜像（内置 CPA `v8.1.29`）的 `:2.0.0-full` / `:full`。**1.x 稳定版（`maint/1.14`）** 自 v2.0.0 GA 起进入 90 天有限维护窗口：`:1` / `:1.14` 在旧版 1.x 仓库 `seakee/cpa-manager-plus`（Docker Hub）与 `ghcr.io/seakee/cpa-manager-plus`（GHCR）跟随 1.x 维护版本，而非 `seakee/cpamp`；`seakee/cpa-manager-plus` 上的 `:latest` 仍冻结在 1.x，不会迁移至 v2（详见[CPA 版本策略](https://cpamp-docs.seakee.dev/reference/releases.html#cpa-version-policy)）。
+> CPAMP v2 已正式发布 GA（`v2.0.0`）并成为主基线：GitHub `releases/latest` 指向 v2，`seakee/cpamp` / `ghcr.io/cpamp-hq/cpamp` 仓库发布 **`slim`** 镜像（不含内置 CPA）的 `:2.0.0` / `:latest` / `:slim` / `:2` / `:2.0`，以及 **`full`** 镜像（内置 CPA `v8.1.29`）的 `:2.0.0-full` / `:full`。**1.x 稳定版（`maint/1.14`）** 进入 90 天有限维护窗口（至 `2027-03-30`）：`:1` / `:1.14` 在旧版 1.x 仓库 `seakee/cpa-manager-plus`（Docker Hub）与 `ghcr.io/seakee/cpa-manager-plus`（GHCR）跟随 1.x 维护版本，而非 `seakee/cpamp`；`seakee/cpa-manager-plus` 上的 `:latest` 仍冻结在 1.x，不会迁移至 v2（详见[CPA 版本策略](https://cpamp-docs.seakee.dev/reference/releases.html#cpa-version-policy)）。
 
 ## CPAMP v2 是什么？
 
