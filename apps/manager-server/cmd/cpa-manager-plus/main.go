@@ -527,10 +527,13 @@ func runServerWithOptions(options legacypreflight.Options) {
 	)
 	accountHistoryRollupWorker := worker.NewAccountHistoryRollupWorker(db)
 	accountHistoryRollupWorker.SetInitialDelay(0)
+	accountHistoryRollupWorker.SetWritePressureFunc(manager.WritePressureActive)
 	usageDerivedRollupWorker := worker.NewUsagePricingRollupWorker(db)
 	usageDerivedRollupWorker.SetInitialDelay(3 * time.Second)
+	usageDerivedRollupWorker.SetWritePressureFunc(manager.WritePressureActive)
 	usageAnalyticsCubeWorker := worker.NewUsageAnalyticsCubeWorker(db)
 	usageAnalyticsCubeWorker.SetInitialDelay(10 * time.Second)
+	usageAnalyticsCubeWorker.SetWritePressureFunc(manager.WritePressureActive)
 	serverApp.AppContext().ModelPriceService.SetPricesChangedNotifier(func() {
 		usageDerivedRollupWorker.Wake()
 		usageAnalyticsCubeWorker.Wake()
@@ -539,6 +542,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 	if cfg.DashboardHourlyRollupEnabled {
 		usageHourlyAggregateWorker = worker.NewUsageHourlyAggregateWorker(db)
 		usageHourlyAggregateWorker.SetInitialDelay(6 * time.Second)
+		usageHourlyAggregateWorker.SetWritePressureFunc(manager.WritePressureActive)
 	}
 	identityProjectionWorker := identityprojectionapp.NewWorker(db.IdentityProjections)
 	identityProjectionWorker.SetPeriodicPhaseOffset(9 * time.Second)
@@ -641,6 +645,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 		usageAnalyticsCubeWorker.Start(ctx)
 		identityProjectionWorker.Start(ctx)
 		db.SetDerivedMaintenanceInitialDelay(18 * time.Second)
+		db.SetDerivedMaintenanceWritePressureFunc(manager.WritePressureActive)
 		db.StartDerivedMaintenance(ctx)
 		collectorWorker.Start(ctx)
 		legacyQuotaSnapshotMigrationWorker := worker.NewLegacyQuotaSnapshotMigrationWorker(db)

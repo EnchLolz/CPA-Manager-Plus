@@ -1137,3 +1137,48 @@ func TestStartDerivedMaintenanceTrackedWithInitialDelay(t *testing.T) {
 		t.Fatal("stale rows were not cleaned after initialDelay elapsed")
 	})
 }
+
+func TestCleanupStaleDerivedTargetSkipsWriteLockWhenScannedZeroAndCursorMatches(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "usage.sqlite")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	ctx := context.Background()
+	// Prime cleanup cursors so every target has an initialized matching token.
+	if _, err := cleanupDerivedUntilIdle(ctx, db); err != nil {
+		t.Fatalf("initial cleanupDerivedUntilIdle: %v", err)
+	}
+
+	// Hold a BEGIN IMMEDIATE write transaction on a separate connection.
+	// With read-only precheck, every idle target with matching cursor/token and
+	// zero rows past last_rowid must complete without acquiring a write lock.
+	blocker, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open blocker sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = blocker.Close() })
+	tx, err := blocker.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin blocker tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	targets, err := staleDerivedCleanupTargets(ctx, db)
+	if err != nil {
+		t.Fatalf("staleDerivedCleanupTargets: %v", err)
+	}
+	quickCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	for _, target := range targets {
+		processed, pending, err := cleanupStaleDerivedTargetBatch(quickCtx, db, target, derivedCleanupBatchLimit)
+		if err != nil {
+			t.Fatalf("idle target %s acquired write lock unexpectedly: %v", target.name, err)
+		}
+		if processed != 0 || pending {
+			t.Fatalf("idle target %s = (processed=%d, pending=%v), want (0, false)", target.name, processed, pending)
+		}
+	}
+}
