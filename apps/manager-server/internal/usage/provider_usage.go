@@ -84,10 +84,30 @@ func ProviderUsageMetadataFromRecord(record map[string]any, base time.Time) *Pro
 	if !base.IsZero() {
 		metadata.ObservedAtMS = base.UnixMilli()
 	}
-	if match := xaiUsageModelPattern.FindStringSubmatch(body); len(match) == 2 {
+	var message string
+	if response, ok := decoded.(map[string]any); ok {
+		switch detail := response["error"].(type) {
+		case string:
+			message = detail
+		case map[string]any:
+			message, _ = detail["message"].(string)
+		}
+		if message == "" {
+			message, _ = response["message"].(string)
+		}
+	}
+	findUsageMatch := func(pattern *regexp.Regexp) []string {
+		if message != "" {
+			if match := pattern.FindStringSubmatch(message); match != nil {
+				return match
+			}
+		}
+		return pattern.FindStringSubmatch(body)
+	}
+	if match := findUsageMatch(xaiUsageModelPattern); len(match) == 2 {
 		metadata.Model = strings.TrimSpace(match[1])
 	}
-	if match := xaiUsageTokensPattern.FindStringSubmatch(body); len(match) == 3 {
+	if match := findUsageMatch(xaiUsageTokensPattern); len(match) == 3 {
 		actual, actualOK := parseProviderUsageCount(match[1])
 		limit, limitOK := parseProviderUsageCount(match[2])
 		if actualOK && limitOK && limit > 0 {
