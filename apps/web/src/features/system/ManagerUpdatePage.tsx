@@ -86,6 +86,7 @@ import {
   isSafeGuideUrl,
   resolveSelfUpdateErrorGuidance,
 } from './updateErrorClassifier';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 import { useCPAUpdateFlow } from './useCPAUpdateFlow';
 import { CPAUpdateCard } from './CPAUpdateCard';
 import styles from './ManagerUpdatePage.module.scss';
@@ -3772,9 +3773,8 @@ export function ManagerUpdatePage({
 
   const isRollbackReconnect = reconnect?.action === 'rollback';
   const displayRunningVersion = effectiveRunningVersion || currentVersion;
-  const runningReleaseUrl = buildDashboardVersionReleaseURL(
-    'manager',
-    effectiveRunningVersion || status?.current_version
+  const runningReleaseUrl = normalizeSafeHttpUrl(
+    buildDashboardVersionReleaseURL('manager', effectiveRunningVersion || status?.current_version)
   );
   const channelOptions = CHANNELS.map((c) => ({
     value: c,
@@ -5078,13 +5078,15 @@ export function ManagerUpdatePage({
                           </p>
                         )}
                       </div>
-                      {upgradeAllowed && isSafeGuideUrl(info.update.upgrade_guide_url) && (
-                        <a
-                          className="btn btn-secondary btn-sm"
-                          href={info.update.upgrade_guide_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
+                      {upgradeAllowed &&
+                        isSafeGuideUrl(info.update.upgrade_guide_url) &&
+                        normalizeSafeHttpUrl(info.update.upgrade_guide_url) && (
+                          <a
+                            className="btn btn-secondary btn-sm"
+                            href={normalizeSafeHttpUrl(info.update.upgrade_guide_url)!}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
                           {t('manager_updates.migration_guide')}
                           <IconExternalLink size={14} aria-hidden="true" />
                         </a>

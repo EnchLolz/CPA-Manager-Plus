@@ -13,9 +13,13 @@ type CompactDeploymentType = 'docker-compose' | 'docker-run' | 'binary';
 
 const COMPACT_BINARY_COMMAND = 'cpamp compact-usage --db-path /path/to/usage.sqlite';
 const COMPACT_DOCKER_COMPOSE_COMMAND =
-  'docker compose stop cpamp && \\\n  docker compose run --rm --no-deps cpamp compact-usage --db-path /data/usage.sqlite && \\\n  docker compose start cpamp';
-const COMPACT_DOCKER_RUN_COMMAND =
-  'docker stop cpamp && \\\n  docker run --rm -v cpamp-data:/data seakee/cpamp:latest compact-usage --db-path /data/usage.sqlite && \\\n  docker start cpamp';
+  'docker compose stop cpamp && docker compose run --rm --no-deps --user 10002:10002 --entrypoint /usr/local/bin/cpamp cpamp compact-usage --db-path /data/usage.sqlite && docker compose start cpamp';
+const COMPACT_DOCKER_RUN_COMMAND = [
+  'CONTAINER_NAME=cpamp',
+  'DATA_MOUNT=REPLACE_WITH_DATA_VOLUME_OR_DIR',
+  'IMAGE=REPLACE_WITH_PINNED_V2_IMAGE',
+  'docker stop "$CONTAINER_NAME" && docker run --rm --user 10002:10002 --entrypoint /usr/local/bin/cpamp -v "$DATA_MOUNT:/data" "$IMAGE" compact-usage --db-path /data/usage.sqlite && docker start "$CONTAINER_NAME"',
+].join('\n');
 const BACKUP_FILES = [
   'usage.sqlite',
   'usage.sqlite-wal',
@@ -457,6 +461,7 @@ export function UsageMaintenanceDiagnosticsSection({
           </p>
 
           <p className={styles.flatRowMeta}>{t('usage_maintenance.advanced_command_note')}</p>
+          <p className={styles.flatRowMeta}>{t('usage_maintenance.advanced_step_backup_desc')}</p>
         </div>
 
         <div className={styles.panelFooter}>

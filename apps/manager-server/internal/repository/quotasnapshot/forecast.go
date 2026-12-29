@@ -1,6 +1,7 @@
 package quotasnapshot
 
 import (
+	"context"
 	"math"
 	"sort"
 	"strings"
@@ -50,7 +51,7 @@ func (t *projectionTrack) partitionCycles() {
 		return
 	}
 	head := t.cycles[0]
-	if head.ID != t.query.CurrentCycleID || head.ID != t.selected.CycleID || !validProjectionCycle(head) ||
+	if head.ID != t.selected.CycleID || !validProjectionCycle(head) ||
 		absInt64(*head.ScheduledEndMS-t.query.CurrentEndMS) > t.jitterMS() ||
 		(head.ActualEndMS != nil && t.selected.ObservedAtMS >= *head.ActualEndMS) ||
 		(head.firstObservedMS > t.selected.ObservedAtMS) ||
@@ -61,9 +62,36 @@ func (t *projectionTrack) partitionCycles() {
 		return
 	}
 	// A Codex rollover is a new accounting cycle, never an in-period refill.
-	// Do not replay a high-volume week of per-request header observations.
+	// Only already-persisted same-period stale-pollution fragments chain back
+	// to recover the cycle's real start without replaying per-request headers.
 	if t.selected.Provider == "codex" {
-		t.currentCount = 1
+		if head.stalePollutionTruncated {
+			return
+		}
+		count := 1
+		queryMatched := head.ID == t.query.CurrentCycleID
+		for count < len(t.cycles) &&
+			t.samePeriod(head, t.cycles[count]) &&
+			t.cycles[count].stalePollution &&
+			t.cycles[count].ActualEndMS != nil &&
+			*t.cycles[count].ActualEndMS == t.cycles[count-1].ActualStartMS {
+			if count >= projectionCycleLimit {
+				// Chain exceeds the projection lookahead window: fail closed
+				// rather than emitting a truncated cycle as complete.
+				return
+			}
+			if t.cycles[count].ID == t.query.CurrentCycleID {
+				queryMatched = true
+			}
+			count++
+		}
+		if !queryMatched {
+			return
+		}
+		t.currentCount = count
+		return
+	}
+	if head.ID != t.query.CurrentCycleID {
 		return
 	}
 	t.currentCount = 1
@@ -126,10 +154,10 @@ func projectionUsed(s model.AccountQuotaSnapshot) (float64, bool) {
 	return used, !math.IsNaN(used) && used >= 0 && used <= 100
 }
 
-func (t *projectionTrack) project() QuotaProjection {
+func (t *projectionTrack) project(ctx context.Context) (QuotaProjection, error) {
 	used, hasCounter := projectionUsed(t.selected)
 	if !projectionProvider(t.selected) {
-		return QuotaProjection{}
+		return QuotaProjection{}, nil
 	}
 	var out QuotaProjection
 	if hasCounter {
@@ -139,7 +167,7 @@ func (t *projectionTrack) project() QuotaProjection {
 		}
 	}
 	if t.currentCount == 0 {
-		return out
+		return out, nil
 	}
 	early := false
 	if p := t.previousHead(); p != nil && validProjectionCycle(*p) && t.contiguousFragment(*p, t.cycles[t.currentCount-1]) &&
@@ -149,41 +177,57 @@ func (t *projectionTrack) project() QuotaProjection {
 	}
 	if t.selected.Provider == "codex" {
 		c := t.cycles[0]
-		start := c.ActualStartMS
+		oldest := t.cycles[t.currentCount-1]
+		start := oldest.ActualStartMS
 		if !hasCounter || !confirmedProjectionBoundary(t.selected, hasAnchoredZeroCycleKey(c.ProviderCycleKey)) ||
 			start <= 0 || start < t.query.ValidFromMS || (t.query.ValidUntilMS > 0 && t.query.CurrentEndMS > t.query.ValidUntilMS) ||
 			absInt64(*t.selected.CycleEndMS-t.query.CurrentEndMS) > t.jitterMS() || *t.selected.DurationSeconds != *c.DurationSeconds ||
-			absInt64(start-*c.ScheduledStartMS) > t.jitterMS() || absInt64(start-*t.selected.CycleStartMS) > t.jitterMS() ||
-			(start != *c.ScheduledStartMS && t.selected.Source != "response_header" && c.BoundaryAccuracy != "exact") {
-			return out
+			absInt64(start-*c.ScheduledStartMS) > t.jitterMS() || absInt64(start-*t.selected.CycleStartMS) > t.jitterMS() {
+			return out, nil
 		}
 		out.Accounting = &model.AccountQuotaAccountingCycle{StartMS: start, EndMS: t.query.CurrentEndMS, Complete: true}
 		kind := "scheduled"
 		if early {
 			kind = "early_reset"
-		} else if p := t.previousHead(); p != nil && validProjectionCycle(*p) && p.EndReason == "scheduled" && p.ActualEndMS != nil &&
-			*p.DurationSeconds == *c.DurationSeconds && p.ActualStartMS >= t.query.ValidFromMS &&
-			absInt64(p.ActualStartMS-*p.ScheduledStartMS) <= t.jitterMS() && absInt64(*p.ActualEndMS-*p.ScheduledEndMS) <= t.jitterMS() &&
-			absInt64(*p.ActualEndMS-start) <= t.jitterMS() {
-			out.Accounting.PreviousStartMS, out.Accounting.PreviousEndMS = &p.ActualStartMS, p.ActualEndMS
+		} else if p := t.previousHead(); p != nil && t.currentCount < projectionCycleLimit &&
+			validProjectionCycle(*p) && p.EndReason == "scheduled" && p.ActualEndMS != nil &&
+			*p.DurationSeconds == *c.DurationSeconds && absInt64(*p.ActualEndMS-*p.ScheduledEndMS) <= t.jitterMS() &&
+			*p.ActualEndMS <= start+t.jitterMS() {
+			pStart := p.ActualStartMS
+			truncated := p.stalePollutionTruncated
+			for j := t.currentCount + 1; j < len(t.cycles) &&
+				t.cycles[j].stalePollution && t.samePeriod(*p, t.cycles[j]) &&
+				t.cycles[j].ActualEndMS != nil && *t.cycles[j].ActualEndMS == t.cycles[j-1].ActualStartMS; j++ {
+				if j >= projectionCycleLimit {
+					truncated = true
+					break
+				}
+				pStart = t.cycles[j].ActualStartMS
+			}
+			if !truncated && pStart >= t.query.ValidFromMS && absInt64(pStart-*p.ScheduledStartMS) <= t.jitterMS() {
+				out.Accounting.PreviousStartMS, out.Accounting.PreviousEndMS = &pStart, p.ActualEndMS
+			}
 		}
 		out.Forecast = &model.AccountQuotaForecastSegment{StartMS: start, BaselineObservedAtMS: start,
 			ObservedAtMS: t.selected.ObservedAtMS, UsedPercent: used, TransitionKind: kind, Eligible: t.selected.ObservedAtMS >= start}
-		return out
+		return out, nil
 	}
 	provisional := out
 	currentCycles, currentSamples := t.cycles[:t.currentCount], t.samples
 	currentEnd := t.query.CurrentEndMS
 	var corrected *projectionCycle
 	if t.currentCount == 1 && !t.incomplete && !early && !t.legacyOpeningBlocked {
-		if c, samples, ok := t.legacyAntigravityPeriod(currentCycles[0], currentSamples, currentSamples, t.previousHead(), nil); ok {
+		if c, samples, ok := t.legacyAntigravityPeriod(ctx, currentCycles[0], currentSamples, currentSamples, t.previousHead(), nil); ok {
 			currentCycles, currentSamples = []projectionCycle{c}, samples
 			currentEnd = *c.ScheduledEndMS
 			corrected = &c
 		}
+		if err := ctx.Err(); err != nil {
+			return QuotaProjection{}, err
+		}
 	}
 	if corrected != nil && t.selected.ObservedAtMS >= currentEnd || corrected == nil && t.inLegacyActiveTail(currentCycles[0], t.selected.ObservedAtMS) {
-		return out
+		return out, nil
 	}
 	if corrected == nil && len(currentSamples) > 0 && t.selected.Provider == "antigravity" {
 		// The extra late guards are only relevant to a proven extension.
@@ -197,7 +241,7 @@ func (t *projectionTrack) project() QuotaProjection {
 	}
 	current := t.readPeriod(currentCycles, currentSamples, t.incomplete, early, t.selected.ID, corrected != nil)
 	if current.accounting == nil {
-		return out
+		return out, nil
 	}
 	out.Accounting = current.accounting
 	if current.forecast != nil {
@@ -211,7 +255,7 @@ func (t *projectionTrack) project() QuotaProjection {
 	} else if corrected != nil {
 		// Do not publish a different interval when conflicting or truncated
 		// evidence prevents publishing the corresponding active boundary.
-		return provisional
+		return provisional, nil
 	}
 	if t.previousCount > 0 && out.Accounting.Complete && !early {
 		previous := t.readPeriod(t.cycles[t.currentCount:t.currentCount+t.previousCount], t.previousSamples, t.previousIncomplete, false, 0, false)
@@ -221,7 +265,7 @@ func (t *projectionTrack) project() QuotaProjection {
 			out.Accounting.PreviousEndMS = &p.EndMS
 		}
 	}
-	return out
+	return out, nil
 }
 
 type projectionPeriod struct {

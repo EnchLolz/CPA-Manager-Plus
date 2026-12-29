@@ -18,6 +18,10 @@ import (
 
 type Event struct {
 	RequestID         string `json:"request_id,omitempty"`
+	// ExecutionID is the per-attempt identifier emitted by CPA (execution_id).
+	// It is used only when computing EventHash so concurrent attempts sharing
+	// a request_id or millisecond timestamp do not collide; never exported.
+	ExecutionID       string `json:"-"`
 	EventHash         string `json:"event_hash"`
 	TimestampMS       int64  `json:"timestamp_ms"`
 	Timestamp         string `json:"timestamp"`
@@ -1004,6 +1008,7 @@ func NormalizeRaw(raw []byte) (Event, error) {
 
 	event := Event{
 		RequestID:                     readString(record, "request_id", "requestId", "id"),
+		ExecutionID:                   readString(record, "execution_id", "executionId"),
 		TimestampMS:                   timestampMS,
 		Timestamp:                     timestamp,
 		Provider:                      provider,
@@ -1894,6 +1899,9 @@ func buildEventHash(event Event) string {
 	}
 	if event.LatencyMS != nil {
 		parts = append(parts, strconv.FormatInt(*event.LatencyMS, 10))
+	}
+	if execID := strings.TrimSpace(event.ExecutionID); execID != "" {
+		parts = append(parts, "exec:"+execID)
 	}
 	return hashString(strings.Join(parts, "|"))
 }

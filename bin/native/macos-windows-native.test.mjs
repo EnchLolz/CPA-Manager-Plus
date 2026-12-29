@@ -69,11 +69,14 @@ test('bin/native/cpampctl.ps1 contains v2 mode, DataDir initialization, strong P
   const safeCheckIdx = migrateBody[0].indexOf('Assert-SafeRuntimeDirectory -Path $targetDataDir');
   const stoppingIdx = migrateBody[0].indexOf("-Status 'stopping_v1'");
   assert.ok(safeCheckIdx > 0 && stoppingIdx > safeCheckIdx, 'existing targetDataDir must be validated before stopping_v1');
+  assert.match(migrateBody[0], /Write-Host "Target data directory: \$targetDataDir"/);
+  assert.match(migrateBody[0], /desktop migrate-from-v1 completes via these External CPA CLI steps, not Upgrade UI Managed import/);
+  assert.match(migrateBody[0], /\/console is an example control prefix - replace it with your own private canonical prefix before running verify; committed routes are protected after verify/);
   assert.match(migrateBody[0], /USAGE_DATA_DIR = \$qTarget; & \$qCtl start/);
   assert.match(migrateBody[0], /& \$qMgr access show --db-path \$qTargetDb/);
   assert.doesNotMatch(migrateBody[0], /& \$qCtl access show/);
-  assert.doesNotMatch(migrateBody[0], /<URL>|<KEY_FILE>|<YYYY-MM-DD>/);
-  assert.match(content, /'--from-cpa-version'/);
+  assert.doesNotMatch(migrateBody[0], /OPERATIONS\.txt/);
+  assert.doesNotMatch(migrateBody[0], /<URL>|<KEY_FILE>|<YYYY-MM-DD>|<\.\.\.>/);
   assert.match(content, /'--cpa-version'/);
   assert.match(content, /--from-cpa-version \/ --cpa-version is not supported/);
   assert.match(content, /'--from-cpa-service'/);
@@ -331,15 +334,21 @@ test('macOS cpampctl.sh migrate-from-v1 enforces path/JSON contracts and keeps u
       [ctlPath, 'migrate-from-v1', '--from-dir', fromDir, '--home', homeDir, '--scratch-dir', scratchDir, '--confirm'],
       { encoding: 'utf8', env: { ...process.env, CPAMP_TEST_PREFLIGHT_STDERR: '1' } },
     );
+    const expectedTargetDataDir = path.join(realpathSync(homeDir), 'data');
     assert.match(out, /Manager data copy-in and reconciliation from 1\.x to v2 completed/);
+    assert.match(out, new RegExp(`Target data directory: ${expectedTargetDataDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    assert.match(out, /Backup bundle: /);
+    assert.match(out, /Migration state: /);
+    assert.match(out, /desktop migrate-from-v1 completes via these External CPA CLI steps, not Upgrade UI Managed import/);
+    assert.match(out, /\/console is an example control prefix — replace it with your own private canonical prefix before running verify; committed routes are protected after verify/);
     assert.match(out, /upgrade external-connect/);
     assert.doesNotMatch(out, /upgrade cpa-import/);
-    assert.doesNotMatch(out, /<URL>|<KEY_FILE>|<YYYY-MM-DD>/);
+    assert.doesNotMatch(out, /<[A-Za-z0-9_-]+>/);
     assert.match(out, /--scratch-dir '/);
     assert.match(out, /upgrade verify .*--control-base-path \/console/);
     assert.match(out, /'[^']*v2 home\/bin\/cpamp' upgrade external-connect/);
-
-    // Execute the printed external-connect and verify continuation commands verbatim and assert exact argv
+    assert.equal(existsSync(path.join(homeDir, 'OPERATIONS.txt')), false);
+    assert.equal(existsSync(path.join(expectedTargetDataDir, 'OPERATIONS.txt')), false);
     const extCmdLine = out.split('\n').find((line) => line.includes('upgrade external-connect'))?.trim();
     const verifyCmdLine = out.split('\n').find((line) => line.includes('upgrade verify'))?.trim();
     assert.ok(extCmdLine, 'printed external-connect command missing');
@@ -371,6 +380,44 @@ test('macOS cpampctl.sh migrate-from-v1 enforces path/JSON contracts and keeps u
     assert.match(calls[1], /^upgrade run --legacy .* --target .* --bundle .* --scratch-dir /);
     assert.match(calls[2], /^upgrade reconcile --legacy .* --target .* --bundle .* --json --scratch-dir /);
 
+
+    // 6b. Custom USAGE_DATA_DIR with spaces prints exact Target data directory and executable Bash continuation commands
+    const customDataParent = path.join(tmpDir, 'custom data root');
+    const customDataHome = path.join(tmpDir, 'v2 custom data home');
+    const customTargetData = path.join(customDataParent, 'target data');
+    mkdirSync(path.join(customDataHome, 'bin'), { recursive: true });
+    mkdirSync(customDataParent, { recursive: true, mode: 0o700 });
+    chmodSync(customDataParent, 0o700);
+    copyFileSync(shScript, path.join(customDataHome, 'cpampctl'));
+    chmodSync(path.join(customDataHome, 'cpampctl'), 0o755);
+    copyFileSync(fakeManager, path.join(customDataHome, 'bin', 'cpamp'));
+    chmodSync(path.join(customDataHome, 'bin', 'cpamp'), 0o755);
+    const customOut = execFileSync(
+      'bash',
+      [path.join(customDataHome, 'cpampctl'), 'migrate-from-v1', '--from-dir', fromDir, '--home', customDataHome, '--confirm'],
+      { encoding: 'utf8', env: { ...process.env, USAGE_DATA_DIR: customTargetData } },
+    );
+    const expectedCustomDataDir = path.join(realpathSync(customDataParent), 'target data');
+    assert.match(customOut, new RegExp(`Target data directory: ${expectedCustomDataDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    assert.match(customOut, /USAGE_DATA_DIR='[^']*\/target data' '[^']*\/cpampctl' start/);
+    assert.match(customOut, /USAGE_DATA_DIR='[^']*\/target data' '[^']*\/cpampctl' access show/);
+    assert.doesNotMatch(customOut, /<[A-Za-z0-9_-]+>/);
+    assert.equal(existsSync(path.join(customDataHome, 'OPERATIONS.txt')), false);
+    assert.equal(existsSync(path.join(expectedCustomDataDir, 'OPERATIONS.txt')), false);
+    const customExtCmd = customOut.split('\n').find((line) => line.includes('upgrade external-connect'))?.trim();
+    const customVerifyCmd = customOut.split('\n').find((line) => line.includes('upgrade verify'))?.trim();
+    assert.ok(customExtCmd && customVerifyCmd, 'custom USAGE_DATA_DIR continuation commands missing');
+    writeFileSync(argvLogFile, '');
+    execFileSync('bash', ['-c', customExtCmd], { encoding: 'utf8' });
+    execFileSync('bash', ['-c', customVerifyCmd], { encoding: 'utf8' });
+    const customArgvs = readFileSync(argvLogFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.equal(customArgvs.length, 2);
+    assert.ok(customArgvs[0].includes(expectedCustomDataDir));
+    assert.ok(customArgvs[1].includes(expectedCustomDataDir));
+    assert.ok(customArgvs[1].includes('/console'));
     const stateFile = path.join(homeDir, 'upgrade-state', 'migrate-from-v1-state.json');
     const bundleParent = path.join(homeDir, 'upgrade-backups');
     const bundleDir = path.join(bundleParent, 'upgrade-bundle');

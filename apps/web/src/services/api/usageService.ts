@@ -4009,17 +4009,30 @@ export const accountQuotaSnapshotApi = {
     base: string,
     managementKey: string | undefined,
     accounts: AccountQuotaSnapshotQueryAccount[],
-    options: { nowMs?: number; includeInactive?: boolean } = {},
+    options: {
+      nowMs?: number;
+      includeInactive?: boolean;
+      includePreviousPeriodEvidence?: boolean;
+    } = {},
     signal?: AbortSignal
   ): Promise<AccountQuotaSnapshotQueryResponse> => {
     return withUsageServiceError(async () => {
+      const payload: {
+        accounts: AccountQuotaSnapshotQueryAccount[];
+        now_ms?: number;
+        include_inactive?: boolean;
+        include_previous_period_evidence?: boolean;
+      } = {
+        accounts,
+        now_ms: options.nowMs,
+        include_inactive: options.includeInactive,
+      };
+      if (options.includePreviousPeriodEvidence !== undefined) {
+        payload.include_previous_period_evidence = options.includePreviousPeriodEvidence;
+      }
       const response = await usageAxios.post<AccountQuotaSnapshotQueryResponse>(
         buildUrl(base, '/v0/management/quota-snapshots/query'),
-        {
-          accounts,
-          now_ms: options.nowMs,
-          include_inactive: options.includeInactive,
-        },
+        payload,
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),

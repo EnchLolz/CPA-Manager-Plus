@@ -405,8 +405,21 @@ func TestBuildWindowsEnvContracts(t *testing.T) {
 		RuntimeToken:        "secret-runtime-token-value",
 		IngressControlToken: "secret-ingress-control-token",
 		EnvMap: map[string]string{
-			"CPAMP_RUNTIME_TOKEN":  "secret-runtime-token-value",
-			"CPAMP_LAUNCHER_TOKEN": "secret-launcher-token-value",
+			"SystemRoot":                   `C:\Windows`,
+			"Path":                         `C:\Windows\System32`,
+			"HTTP_PROXY":                   "http://proxy.internal:3128",
+			"GOMEMLIMIT":                   "128MiB",
+			"CPAMP_RUNTIME_CPA_GOMEMLIMIT": "256MiB",
+			"CPAMP_RUNTIME_TOKEN":          "secret-runtime-token-value",
+			"cpamp_runtime_token":          "lowercase-runtime-token",
+			"CPAMP_LAUNCHER_TOKEN":         "secret-launcher-token-value",
+			"cpamp_launcher_token":         "lowercase-launcher-token",
+			"cpamp_trial_hold":             "1",
+			"CPAMP_CUSTOM_SECRET":          "unlisted-cpamp-value",
+			"UNLISTED_HOST_SECRET":         "unlisted-host-value",
+			"MYSQL_DSN":                    "user:pass@tcp(127.0.0.1:3306)/cpamp",
+			"REDIS_PASSWORD":               "redis-secret-value",
+			"cpamp_ingress_control_token":  "inherited-ingress-token",
 		},
 		Timings: TimingConfig{
 			DrainTimeout: 15 * time.Second,
@@ -429,14 +442,38 @@ func TestBuildWindowsEnvContracts(t *testing.T) {
 	if emptyGatewayEnv["CPAMP_GATEWAY_URL"] != "http://"+DefaultRuntimeCPAAddr {
 		t.Fatalf("expected empty RuntimeCPAAddr CPAMP_GATEWAY_URL=%q, got %q", "http://"+DefaultRuntimeCPAAddr, emptyGatewayEnv["CPAMP_GATEWAY_URL"])
 	}
-	if _, leaked := mgrEnv["CPAMP_RUNTIME_TOKEN"]; leaked {
-		t.Fatalf("CPAMP_RUNTIME_TOKEN must not be exposed to manager")
+	for _, forbidden := range []string{"CPAMP_RUNTIME_TOKEN", "cpamp_runtime_token", "CPAMP_LAUNCHER_TOKEN", "cpamp_launcher_token", "cpamp_trial_hold", "cpamp_ingress_control_token"} {
+		if _, present := mgrEnv[forbidden]; present {
+			t.Fatalf("%s must not be exposed to manager", forbidden)
+		}
 	}
-	if _, leaked := mgrEnv["CPAMP_LAUNCHER_TOKEN"]; leaked {
-		t.Fatalf("CPAMP_LAUNCHER_TOKEN must not be exposed to manager")
+
+	supEnv := envSliceToMapForTest(buildWindowsSupervisorEnv(cfg))
+	if supEnv["SystemRoot"] != `C:\Windows` || supEnv["HTTP_PROXY"] != "http://proxy.internal:3128" {
+		t.Fatalf("supervisor env missing expected OS/proxy allowlist entries: %#v", supEnv)
+	}
+	if supEnv["CPAMP_RUNTIME_TOKEN"] != cfg.RuntimeToken || supEnv["CPAMP_RUNTIME_CPA_GOMEMLIMIT"] != "256MiB" {
+		t.Fatalf("supervisor env missing expected runtime fields: %#v", supEnv)
+	}
+	for _, forbidden := range []string{
+		"CPAMP_CUSTOM_SECRET",
+		"UNLISTED_HOST_SECRET",
+		"MYSQL_DSN",
+		"REDIS_PASSWORD",
+		"CPAMP_LAUNCHER_TOKEN",
+		"cpamp_launcher_token",
+		"cpamp_trial_hold",
+		"cpamp_ingress_control_token",
+	} {
+		if _, present := supEnv[forbidden]; present {
+			t.Fatalf("%s must not be exposed to runtime-supervisor", forbidden)
+		}
 	}
 
 	ingEnv := envSliceToMapForTest(buildWindowsIngressEnv(cfg))
+	if ingEnv["SystemRoot"] != `C:\Windows` || ingEnv["GOMEMLIMIT"] != "128MiB" {
+		t.Fatalf("ingress env missing expected OS/runtime allowlist entries: %#v", ingEnv)
+	}
 	if ingEnv["CPAMP_INGRESS_ADDR"] != cfg.Paths.IngressPublicAddr {
 		t.Fatalf("expected CPAMP_INGRESS_ADDR=%q, got %q", cfg.Paths.IngressPublicAddr, ingEnv["CPAMP_INGRESS_ADDR"])
 	}
@@ -446,8 +483,26 @@ func TestBuildWindowsEnvContracts(t *testing.T) {
 	if ingEnv["CPAMP_INGRESS_CONTROL_TOKEN"] != cfg.IngressControlToken {
 		t.Fatalf("expected CPAMP_INGRESS_CONTROL_TOKEN=%q, got %q", cfg.IngressControlToken, ingEnv["CPAMP_INGRESS_CONTROL_TOKEN"])
 	}
-	if _, leaked := ingEnv["CPAMP_RUNTIME_TOKEN"]; leaked {
-		t.Fatalf("CPAMP_RUNTIME_TOKEN must not be exposed to ingress")
+	for _, forbidden := range []string{
+		"CPAMP_RUNTIME_TOKEN",
+		"cpamp_runtime_token",
+		"CPAMP_CUSTOM_SECRET",
+		"UNLISTED_HOST_SECRET",
+		"MYSQL_DSN",
+		"REDIS_PASSWORD",
+		"cpamp_ingress_control_token",
+		"CPAMP_RUNTIME_CPA_GOMEMLIMIT",
+	} {
+		if _, present := ingEnv[forbidden]; present {
+			t.Fatalf("%s must not be exposed to ingress", forbidden)
+		}
+	}
+
+	noTokCfg := cfg
+	noTokCfg.IngressControlToken = ""
+	noTokIngEnv := envSliceToMapForTest(buildWindowsIngressEnv(noTokCfg))
+	if _, present := noTokIngEnv["CPAMP_INGRESS_CONTROL_TOKEN"]; present {
+		t.Fatalf("CPAMP_INGRESS_CONTROL_TOKEN must not be inherited when config token is empty")
 	}
 }
 

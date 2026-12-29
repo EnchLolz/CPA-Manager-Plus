@@ -777,4 +777,41 @@ describe('CodexReauthDialog connection lifecycle', () => {
 
     act(() => renderer.unmount());
   });
+
+  it('disables and skips window.open for non-http(s) authorization URLs', async () => {
+    const openSpy = vi.fn();
+    vi.stubGlobal('open', openSpy);
+    mocks.startAuth.mockResolvedValue({
+      url: 'javascript:alert(1)',
+      state: 'state-bad',
+    });
+
+    let renderer!: ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = create(
+          <CodexReauthDialog
+            open
+            target={TARGET}
+            requestScope={REQUEST_SCOPE}
+            onClose={vi.fn()}
+          />
+        );
+      });
+      await flushEffects();
+
+      const openButton = renderer.root.findAllByType('button').find((btn) =>
+        textContent(btn).includes('codex_reauth.open_link')
+      );
+      expect(openButton).toBeDefined();
+      expect(openButton!.props.disabled).toBe(true);
+      act(() => {
+        openButton!.props.onClick?.();
+      });
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      act(() => renderer?.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
 });

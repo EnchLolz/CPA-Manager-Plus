@@ -281,7 +281,10 @@ const createMockNativeHome = (baseDir) => {
     '  if (hostMatch) host = hostMatch[1];',
     '}',
     'if (!port) { process.exit(2); }',
-    'const eventLog = process.env.MOCK_EVENT_LOG || "";',
+    'const path = require("node:path");',
+    'let mockCfg = {};',
+    'try { mockCfg = JSON.parse(fs.readFileSync(path.resolve(__dirname, "..", ".mock-harness-env.json"), "utf8")); } catch {}',
+    'const eventLog = process.env.MOCK_EVENT_LOG || mockCfg.MOCK_EVENT_LOG || "";',
     'const record = (event) => {',
     '  if (eventLog) {',
     '    fs.appendFileSync(eventLog, JSON.stringify({ ts: Date.now(), role: "cpa", pid: process.pid, event }) + "\\n");',
@@ -324,14 +327,21 @@ const createMockNativeHome = (baseDir) => {
   writeFileSync(
     mockServiceJs,
     [
-      'import { appendFileSync, writeFileSync } from "node:fs";',
+      'import { appendFileSync, readFileSync, writeFileSync } from "node:fs";',
       'import { spawn } from "node:child_process";',
       'import http from "node:http";',
       'import path from "node:path";',
+      'import { fileURLToPath } from "node:url";',
       '',
       'const role = process.argv[2];',
-      'const eventLog = process.env.MOCK_EVENT_LOG || "";',
-      'const envDumpDir = process.env.MOCK_ENV_DUMP_DIR || "";',
+      'let mockCfg = {};',
+      'try {',
+      '  const cfgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".mock-harness-env.json");',
+      '  mockCfg = JSON.parse(readFileSync(cfgPath, "utf8"));',
+      '} catch {}',
+      'const mockVal = (key) => process.env[key] || mockCfg[key] || "";',
+      'const eventLog = mockVal("MOCK_EVENT_LOG");',
+      'const envDumpDir = mockVal("MOCK_ENV_DUMP_DIR");',
       'const recordEvent = (event) => {',
       '  if (eventLog) {',
       '    appendFileSync(eventLog, JSON.stringify({ ts: Date.now(), role, pid: process.pid, event }) + "\\n");',
@@ -343,13 +353,13 @@ const createMockNativeHome = (baseDir) => {
       '  writeFileSync(path.join(envDumpDir, `${role}-env.json`), JSON.stringify({ pid: process.pid, cwd: process.cwd(), env: process.env }, null, 2));',
       '}',
       '',
-      'const failRole = process.env.MOCK_FAIL_ROLE || "";',
+      'const failRole = mockVal("MOCK_FAIL_ROLE");',
       'if (failRole === role) {',
       '  recordEvent("forced-failure");',
       '  process.exit(1);',
       '}',
       '',
-      'const delayMs = Number(process.env[`MOCK_DELAY_${role.toUpperCase().replace(/-/g, "_")}_MS`] || "0");',
+      'const delayMs = Number(mockVal(`MOCK_DELAY_${role.toUpperCase().replace(/-/g, "_")}_MS`) || "0");',
       'let ready = delayMs <= 0;',
       'if (!ready) {',
       '  setTimeout(() => {',
@@ -388,18 +398,19 @@ const createMockNativeHome = (baseDir) => {
       '  servers.push(srv);',
       '  // Mirrors the real Supervisor: CPA is a direct child started with',
       '  // `-config <gateway>/config.yaml`, and Close never stops it.',
-      '  if (process.env.MOCK_SUPERVISOR_SPAWN_CPA === "1") {',
+      '  if (mockVal("MOCK_SUPERVISOR_SPAWN_CPA") === "1") {',
       '    const configPath = path.join(process.cwd(), "config.yaml");',
-      '    const cpaExec = process.env.MOCK_CPA_SPAWN_EXECUTABLE || process.env.CPAMP_CPA_EXECUTABLE;',
+      '    const cpaExec = mockVal("MOCK_CPA_SPAWN_EXECUTABLE") || process.env.CPAMP_CPA_EXECUTABLE;',
       '    const child = spawn(cpaExec, ["-config", configPath], { stdio: "ignore" });',
       '    recordEvent("cpa-spawn:" + child.pid);',
-      '    if (process.env.MOCK_CPA_PID_FILE) {',
-      '      writeFileSync(process.env.MOCK_CPA_PID_FILE, String(child.pid));',
+      '    const cpaPidFile = mockVal("MOCK_CPA_PID_FILE");',
+      '    if (cpaPidFile) {',
+      '      writeFileSync(cpaPidFile, String(child.pid));',
       '    }',
       '  }',
       '} else if (role === "manager") {',
       '  const { host, port } = parseHostPort(process.env.HTTP_ADDR);',
-      '  const discoveryOnly = process.env.MOCK_MANAGER_DISCOVERY_ONLY === "1";',
+      '  const discoveryOnly = mockVal("MOCK_MANAGER_DISCOVERY_ONLY") === "1";',
       '  const srv = http.createServer((req, res) => {',
       '    if (!ready) { res.writeHead(503); res.end("starting"); return; }',
       '    if (req.url === "/health") {',
@@ -449,7 +460,7 @@ const createMockNativeHome = (baseDir) => {
       '  if (shuttingDown) return;',
       '  shuttingDown = true;',
       '  recordEvent(`sig:${sig}`);',
-      '  const drainMs = role === "ingress" ? Number(process.env.MOCK_INGRESS_DRAIN_MS || 0) : 0;',
+      '  const drainMs = role === "ingress" ? Number(mockVal("MOCK_INGRESS_DRAIN_MS") || 0) : 0;',
       '  setTimeout(() => {',
       '    Promise.all(servers.map((s) => new Promise((r) => s.close(() => r())))).finally(() => {',
       '      recordEvent("exit");',
@@ -481,9 +492,26 @@ const createMockNativeHome = (baseDir) => {
   return { homeDir, binDir, dataDir, runDir, logDir, cpaBin, cpaSha };
 };
 
+const writeMockHarnessConfig = (homeDir, overrides = {}) => {
+  if (!homeDir || !existsSync(homeDir)) return;
+  const cfgPath = path.join(homeDir, '.mock-harness-env.json');
+  const mockEntries = {};
+  for (const [key, val] of Object.entries(overrides)) {
+    if (key.startsWith('MOCK_') && val !== undefined && val !== '') {
+      mockEntries[key] = String(val);
+    }
+  }
+  if (Object.keys(mockEntries).length > 0) {
+    writeFileSync(cfgPath, JSON.stringify(mockEntries), { mode: 0o600 });
+  } else {
+    rmSync(cfgPath, { force: true });
+  }
+};
+
 const buildPortEnv = async (homeDir, overrides = {}) => {
   const [ingressPort, runtimePort, managerPort, controlPort, cpaPort] =
     await allocateLoopbackPorts(5);
+  writeMockHarnessConfig(homeDir, overrides);
   return {
     ...process.env,
     CPAMP_HOME: homeDir,
@@ -949,7 +977,16 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
     const envDumpDir = path.join(baseDir, 'env-dumps');
     mkdirSync(envDumpDir, { recursive: true });
 
-    const rawEnv = await buildPortEnv(homeDir, { MOCK_ENV_DUMP_DIR: envDumpDir });
+    const rawEnv = await buildPortEnv(homeDir, {
+      MOCK_ENV_DUMP_DIR: envDumpDir,
+      HTTP_PROXY: 'http://proxy.internal:3128',
+      CPAMP_ADMIN_KEY: 'manager-admin-key-fixture',
+      CPA_MANAGER_ADMIN_KEY: 'legacy-admin-key-fixture',
+      CPAMP_DATA_KEY: 'manager-data-key-fixture',
+      CPA_MANAGEMENT_KEY: 'cpa-management-key-fixture',
+      MYSQL_DSN: 'user:pass@tcp(127.0.0.1:3306)/cpamp',
+      REDIS_PASSWORD: 'redis-password-fixture',
+    });
     const { _ports: ports, ...env } = rawEnv;
 
     const proc = spawn('bash', [path.join(binDir, 'cpamp-native-launcher')], {
@@ -1008,6 +1045,17 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
       runtimeDump.env.CPAMP_CPA_ARTIFACT_MANIFEST,
       path.join(homeDir, 'share/cpamp/runtime/cpa-artifact.json')
     );
+    assert.equal(runtimeDump.env.HTTP_PROXY, 'http://proxy.internal:3128');
+    for (const key of [
+      'CPAMP_ADMIN_KEY',
+      'CPA_MANAGER_ADMIN_KEY',
+      'CPAMP_DATA_KEY',
+      'CPA_MANAGEMENT_KEY',
+      'MYSQL_DSN',
+      'REDIS_PASSWORD',
+    ]) {
+      assert.equal(runtimeDump.env[key], undefined, `${key} must not enter runtime-supervisor`);
+    }
 
     // Verify Manager Server env wiring
     assert.equal(managerDump.env.HTTP_ADDR, `127.0.0.1:${ports.managerPort}`);
@@ -1035,6 +1083,17 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
     assert.equal(ingressDump.env.CPAMP_INGRESS_CONTROL_ADDR, `127.0.0.1:${ports.controlPort}`);
     assert.equal(ingressDump.env.CPAMP_RUNTIME_TOKEN, undefined);
     assert.equal(ingressDump.env.CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK, undefined);
+    for (const key of [
+      'CPAMP_ADMIN_KEY',
+      'CPA_MANAGER_ADMIN_KEY',
+      'CPAMP_DATA_KEY',
+      'CPA_MANAGEMENT_KEY',
+      'MYSQL_DSN',
+      'REDIS_PASSWORD',
+    ]) {
+      assert.equal(managerDump.env[key], env[key], `${key} should reach manager`);
+      assert.equal(ingressDump.env[key], undefined, `${key} must not enter ingress`);
+    }
 
     // The bootstrap Gateway seed must never disable CPA client authentication.
     const gatewayConfig = readFileSync(
@@ -1720,6 +1779,7 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
 
     // 2. Startup failure rollback: if manager fails during startup, runtime-supervisor is stopped cleanly
     const eventLog = path.join(baseDir, 'rollback-events.jsonl');
+    writeMockHarnessConfig(homeDir, { MOCK_FAIL_ROLE: 'manager', MOCK_EVENT_LOG: eventLog });
     const failRes = spawnSync('bash', [path.join(binDir, 'cpamp-native-launcher')], {
       env: { ...env1, MOCK_FAIL_ROLE: 'manager', MOCK_EVENT_LOG: eventLog },
       encoding: 'utf8',
@@ -1747,6 +1807,7 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
       MOCK_MANAGER_DISCOVERY_ONLY: '1',
     };
     delete env2.HTTP_ADDR;
+    writeMockHarnessConfig(homeDir, env2);
 
     const proc = spawn('bash', [path.join(binDir, 'cpamp-native-launcher')], {
       env: env2,
@@ -4162,6 +4223,7 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
         MOCK_CPA_SPAWN_EXECUTABLE: unkillableCpa,
         MOCK_CPA_PID_FILE: cpaPid2,
       };
+      writeMockHarnessConfig(homeDir, env2);
       execFileSync('bash', [path.join(homeDir, 'cpampctl'), 'start'], { env: env2, encoding: 'utf8' });
       assert.equal(await waitForFile(cpaPid2), true);
       const pinnedPid2 = Number(readFileSync(cpaPid2, 'utf8').trim());
