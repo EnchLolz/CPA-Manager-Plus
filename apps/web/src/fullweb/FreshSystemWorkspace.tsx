@@ -1405,7 +1405,7 @@ export function FreshSystemWorkspace({
           <p>
             <a
               href={
-                'https://cpamp-docs.seakee.dev/next/' +
+                'https://cpamp-docs.seakee.dev/' +
                 docsLanguage +
                 'operations/reset-admin-key.html'
               }
