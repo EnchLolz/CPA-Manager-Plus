@@ -439,12 +439,16 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	}
 	a.legacyStore = legacyStore
 	legacyStore.SetDerivedMaintenanceInitialDelay(18 * time.Second)
+	legacyStore.SetDerivedMaintenanceWritePressureFunc(legacyCollector.WritePressureActive)
 	a.accountHistoryRollupWorker = worker.NewAccountHistoryRollupWorker(legacyStore)
 	a.accountHistoryRollupWorker.SetInitialDelay(0)
+	a.accountHistoryRollupWorker.SetWritePressureFunc(legacyCollector.WritePressureActive)
 	a.usageDerivedRollupWorker = worker.NewUsagePricingRollupWorker(legacyStore)
 	a.usageDerivedRollupWorker.SetInitialDelay(3 * time.Second)
+	a.usageDerivedRollupWorker.SetWritePressureFunc(legacyCollector.WritePressureActive)
 	a.usageAnalyticsCubeWorker = worker.NewUsageAnalyticsCubeWorker(legacyStore)
 	a.usageAnalyticsCubeWorker.SetInitialDelay(10 * time.Second)
+	a.usageAnalyticsCubeWorker.SetWritePressureFunc(legacyCollector.WritePressureActive)
 	if legacyContext.ModelPriceService != nil {
 		legacyContext.ModelPriceService.SetPricesChangedNotifier(func() {
 			a.usageDerivedRollupWorker.Wake()
@@ -454,6 +458,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	if cfg.DashboardHourlyRollupEnabled {
 		a.usageHourlyAggregateWorker = worker.NewUsageHourlyAggregateWorker(legacyStore)
 		a.usageHourlyAggregateWorker.SetInitialDelay(6 * time.Second)
+		a.usageHourlyAggregateWorker.SetWritePressureFunc(legacyCollector.WritePressureActive)
 	}
 	if cfg.DashboardHourlyRollupEnabled && legacyContext.UsageService != nil && legacyContext.ManagerConfigService != nil {
 		initialDays := 0
