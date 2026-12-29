@@ -51,7 +51,7 @@ func (t *projectionTrack) partitionCycles() {
 		return
 	}
 	head := t.cycles[0]
-	if head.ID != t.query.CurrentCycleID || head.ID != t.selected.CycleID || !validProjectionCycle(head) ||
+	if head.ID != t.selected.CycleID || !validProjectionCycle(head) ||
 		absInt64(*head.ScheduledEndMS-t.query.CurrentEndMS) > t.jitterMS() ||
 		(head.ActualEndMS != nil && t.selected.ObservedAtMS >= *head.ActualEndMS) ||
 		(head.firstObservedMS > t.selected.ObservedAtMS) ||
@@ -62,9 +62,36 @@ func (t *projectionTrack) partitionCycles() {
 		return
 	}
 	// A Codex rollover is a new accounting cycle, never an in-period refill.
-	// Do not replay a high-volume week of per-request header observations.
+	// Only already-persisted same-period stale-pollution fragments chain back
+	// to recover the cycle's real start without replaying per-request headers.
 	if t.selected.Provider == "codex" {
-		t.currentCount = 1
+		if head.stalePollutionTruncated {
+			return
+		}
+		count := 1
+		queryMatched := head.ID == t.query.CurrentCycleID
+		for count < len(t.cycles) &&
+			t.samePeriod(head, t.cycles[count]) &&
+			t.cycles[count].stalePollution &&
+			t.cycles[count].ActualEndMS != nil &&
+			*t.cycles[count].ActualEndMS == t.cycles[count-1].ActualStartMS {
+			if count >= projectionCycleLimit {
+				// Chain exceeds the projection lookahead window: fail closed
+				// rather than emitting a truncated cycle as complete.
+				return
+			}
+			if t.cycles[count].ID == t.query.CurrentCycleID {
+				queryMatched = true
+			}
+			count++
+		}
+		if !queryMatched {
+			return
+		}
+		t.currentCount = count
+		return
+	}
+	if head.ID != t.query.CurrentCycleID {
 		return
 	}
 	t.currentCount = 1
@@ -150,7 +177,8 @@ func (t *projectionTrack) project(ctx context.Context) (QuotaProjection, error) 
 	}
 	if t.selected.Provider == "codex" {
 		c := t.cycles[0]
-		start := c.ActualStartMS
+		oldest := t.cycles[t.currentCount-1]
+		start := oldest.ActualStartMS
 		if !hasCounter || !confirmedProjectionBoundary(t.selected, hasAnchoredZeroCycleKey(c.ProviderCycleKey)) ||
 			start <= 0 || start < t.query.ValidFromMS || (t.query.ValidUntilMS > 0 && t.query.CurrentEndMS > t.query.ValidUntilMS) ||
 			absInt64(*t.selected.CycleEndMS-t.query.CurrentEndMS) > t.jitterMS() || *t.selected.DurationSeconds != *c.DurationSeconds ||
@@ -161,11 +189,24 @@ func (t *projectionTrack) project(ctx context.Context) (QuotaProjection, error) 
 		kind := "scheduled"
 		if early {
 			kind = "early_reset"
-		} else if p := t.previousHead(); p != nil && validProjectionCycle(*p) && p.EndReason == "scheduled" && p.ActualEndMS != nil &&
-			*p.DurationSeconds == *c.DurationSeconds && p.ActualStartMS >= t.query.ValidFromMS &&
-			absInt64(p.ActualStartMS-*p.ScheduledStartMS) <= t.jitterMS() && absInt64(*p.ActualEndMS-*p.ScheduledEndMS) <= t.jitterMS() &&
+		} else if p := t.previousHead(); p != nil && t.currentCount < projectionCycleLimit &&
+			validProjectionCycle(*p) && p.EndReason == "scheduled" && p.ActualEndMS != nil &&
+			*p.DurationSeconds == *c.DurationSeconds && absInt64(*p.ActualEndMS-*p.ScheduledEndMS) <= t.jitterMS() &&
 			*p.ActualEndMS <= start+t.jitterMS() {
-			out.Accounting.PreviousStartMS, out.Accounting.PreviousEndMS = &p.ActualStartMS, p.ActualEndMS
+			pStart := p.ActualStartMS
+			truncated := p.stalePollutionTruncated
+			for j := t.currentCount + 1; j < len(t.cycles) &&
+				t.cycles[j].stalePollution && t.samePeriod(*p, t.cycles[j]) &&
+				t.cycles[j].ActualEndMS != nil && *t.cycles[j].ActualEndMS == t.cycles[j-1].ActualStartMS; j++ {
+				if j >= projectionCycleLimit {
+					truncated = true
+					break
+				}
+				pStart = t.cycles[j].ActualStartMS
+			}
+			if !truncated && pStart >= t.query.ValidFromMS && absInt64(pStart-*p.ScheduledStartMS) <= t.jitterMS() {
+				out.Accounting.PreviousStartMS, out.Accounting.PreviousEndMS = &pStart, p.ActualEndMS
+			}
 		}
 		out.Forecast = &model.AccountQuotaForecastSegment{StartMS: start, BaselineObservedAtMS: start,
 			ObservedAtMS: t.selected.ObservedAtMS, UsedPercent: used, TransitionKind: kind, Eligible: t.selected.ObservedAtMS >= start}

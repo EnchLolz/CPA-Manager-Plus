@@ -597,6 +597,21 @@ func (r *repository) listCandidates(
 		`s.provider = ?`,
 		excludeLegacyCodexWorkspaceSnapshotSQL("s"),
 		`(s.observation_id is null or (s.logical_window_id is not null and observation.lifecycle_applied = 1))`,
+		`not (
+			s.cycle_id is null
+			and s.provider = 'codex'
+			and s.source = 'response_header'
+			and s.cycle_end_ms is not null
+			and s.duration_seconds is not null
+			and exists (
+				select 1 from account_quota_cycles ac
+				where ac.activation_id = s.activation_id
+					and ac.state = 'active'
+					and ac.scheduled_end_ms is not null
+					and ac.duration_seconds = s.duration_seconds
+					and s.cycle_end_ms < ac.scheduled_end_ms - 60000
+			)
+		)`,
 	}
 	args := []any{strings.TrimSpace(accountKey), strings.TrimSpace(provider)}
 	if minObservedMS != nil {

@@ -1212,31 +1212,46 @@ func selectWindows(
 			result = append(result, selectClaudeSharedWindow(group, state.CurrentCycle, nowMS))
 			continue
 		}
+		candidatesForSelection := filterStalePredecessorCandidates(group, state, hasLifecycleState)
 		lastSeenAtMS := state.LastSeenAtMS
 		selectionWatermarkMS := lastSeenAtMS
 		if hasLifecycleState {
-			for _, candidate := range group {
+			watermarkMatchesCandidate := false
+			for _, candidate := range candidatesForSelection {
+				if candidate.ObservedAtMS == selectionWatermarkMS {
+					watermarkMatchesCandidate = true
+				}
 				if candidate.ObservationID == 0 && candidate.ObservedAtMS > selectionWatermarkMS {
 					selectionWatermarkMS = candidate.ObservedAtMS
+					watermarkMatchesCandidate = true
+				}
+			}
+			if !watermarkMatchesCandidate {
+				selectionWatermarkMS = 0
+				for _, candidate := range candidatesForSelection {
+					if candidate.ObservedAtMS > selectionWatermarkMS {
+						selectionWatermarkMS = candidate.ObservedAtMS
+					}
 				}
 			}
 		}
-		sort.SliceStable(group, func(i, j int) bool {
-			leftCurrent := hasLifecycleState && group[i].ObservedAtMS == selectionWatermarkMS
-			rightCurrent := hasLifecycleState && group[j].ObservedAtMS == selectionWatermarkMS
+		sort.SliceStable(candidatesForSelection, func(i, j int) bool {
+			leftCurrent := hasLifecycleState && candidatesForSelection[i].ObservedAtMS == selectionWatermarkMS
+			rightCurrent := hasLifecycleState && candidatesForSelection[j].ObservedAtMS == selectionWatermarkMS
 			if leftCurrent != rightCurrent {
 				return leftCurrent
 			}
-			leftRank := candidateRank(group[i], nowMS)
-			rightRank := candidateRank(group[j], nowMS)
+			leftRank := candidateRank(candidatesForSelection[i], nowMS)
+			rightRank := candidateRank(candidatesForSelection[j], nowMS)
 			if leftRank != rightRank {
 				return leftRank > rightRank
 			}
-			if group[i].ObservedAtMS != group[j].ObservedAtMS {
-				return group[i].ObservedAtMS > group[j].ObservedAtMS
+			if candidatesForSelection[i].ObservedAtMS != candidatesForSelection[j].ObservedAtMS {
+				return candidatesForSelection[i].ObservedAtMS > candidatesForSelection[j].ObservedAtMS
 			}
-			return group[i].ID > group[j].ID
+			return candidatesForSelection[i].ID > candidatesForSelection[j].ID
 		})
+		group = candidatesForSelection
 		selected := group[0]
 		if isZeroOnlyHeaderPlaceholder(selected) {
 			continue
@@ -1323,6 +1338,36 @@ func selectWindows(
 	}
 	sortWindows(result)
 	return result
+}
+
+func filterStalePredecessorCandidates(
+	group []model.AccountQuotaSnapshot,
+	state model.AccountQuotaWindowState,
+	hasLifecycleState bool,
+) []model.AccountQuotaSnapshot {
+	if !hasLifecycleState || state.CurrentCycle == nil || state.CurrentCycle.State != "active" ||
+		state.CurrentCycle.ScheduledEndMS == nil || state.CurrentCycle.DurationSeconds == nil {
+		return group
+	}
+	const jitterMS = int64(60 * time.Second / time.Millisecond)
+	activeEndMS := *state.CurrentCycle.ScheduledEndMS
+	activeDuration := *state.CurrentCycle.DurationSeconds
+	filtered := make([]model.AccountQuotaSnapshot, 0, len(group))
+	for _, candidate := range group {
+		if candidate.CycleID == 0 &&
+			candidate.Provider == "codex" &&
+			candidate.Source == "response_header" &&
+			candidate.CycleEndMS != nil && candidate.DurationSeconds != nil &&
+			*candidate.DurationSeconds == activeDuration &&
+			*candidate.CycleEndMS < activeEndMS-jitterMS {
+			continue
+		}
+		filtered = append(filtered, candidate)
+	}
+	if len(filtered) == 0 {
+		return group
+	}
+	return filtered
 }
 
 func isClaudeSharedWindow(snapshot model.AccountQuotaSnapshot) bool {

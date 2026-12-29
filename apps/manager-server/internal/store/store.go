@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -1004,6 +1005,182 @@ func (s *Store) LoadUsagePricingAccountSnapshot(ctx context.Context, accountKeys
 		PricingIncompleteAccountKeys: incomplete,
 		Prices:                       prices,
 	}, nil
+}
+
+type HistoryEvidenceRollupQuery struct {
+	QueryIndex          int
+	AccountKey          string
+	AuthFile            string
+	AuthIndex           string
+	ExactProvider       string
+	HistoryKey          string
+	OldFirstMS          int64
+	OldLastMS           int64
+	ExcludedAccountKeys []string
+}
+
+type HistoryEvidenceRollupResult struct {
+	RowsByQueryIndex map[int][]UsagePricingAccountRow
+	FallbackIndices  []int
+}
+
+// LoadHistoryEvidencePricingRows serves full-era history-link totals from
+// pre-aggregated pricing rollups only when the same read snapshot proves exact
+// row-set equality R == H:
+//   - no deleted archives exist (so rollups, projection, and live usage_events cover identical rows),
+//   - account_history rollup, pricing rollup, and monitoring projection are caught up to latestEventID,
+//   - |R| == coreCalls == oldCalls == |H| (from the active revision-fenced link),
+//   - |R ∩ H| == oldCalls via ExactHistoryEventMatchSQL over usage_monitoring_event_projection_v1
+//     for account_key = q.AccountKey within [OldFirstMS, OldLastMS].
+// Since R and H are finite sets with |R| = |H| = |R ∩ H|, R == H is exact.
+// Any query that cannot prove R == H falls back to the raw MergeHistoryAccountWindowStats path.
+func (s *Store) LoadHistoryEvidencePricingRows(
+	ctx context.Context,
+	queries []HistoryEvidenceRollupQuery,
+) (HistoryEvidenceRollupResult, error) {
+	result := HistoryEvidenceRollupResult{
+		RowsByQueryIndex: make(map[int][]UsagePricingAccountRow, len(queries)),
+	}
+	if len(queries) == 0 {
+		return result, nil
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return HistoryEvidenceRollupResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var checkpointLastID, latestEventID int64
+	if err := tx.QueryRowContext(ctx,
+		`select coalesce((select last_event_id from usage_rollup_checkpoints where name = 'account_history'), 0),
+			coalesce((select max(id) from usage_events), 0)`).Scan(&checkpointLastID, &latestEventID); err != nil {
+		return HistoryEvidenceRollupResult{}, err
+	}
+	rollupCaughtUp := checkpointLastID >= latestEventID
+
+	var projStatus string
+	var projCoverageID int64
+	projErr := tx.QueryRowContext(ctx,
+		`select status, coverage_event_id from usage_monitoring_rollup_state where rollup_name = ?`,
+		usagemonitoring.ProjectionRollupName,
+	).Scan(&projStatus, &projCoverageID)
+	projectionCaughtUp := projErr == nil && projStatus == "ready" && projCoverageID >= latestEventID
+	if projErr != nil && !errors.Is(projErr, sql.ErrNoRows) {
+		return HistoryEvidenceRollupResult{}, projErr
+	}
+
+	var hasDeletedArchive int
+	if err := tx.QueryRowContext(ctx, `with recursive runs(run_id) as (
+		select min(run_id) from usage_archive_event_refs
+		union all
+		select (select min(run_id) from usage_archive_event_refs where run_id > runs.run_id)
+		from runs
+		where run_id is not null
+	)
+	select exists (
+		select 1 from runs
+		where run_id is not null
+			and exists (
+				select 1 from usage_archive_event_refs archived
+				where archived.run_id = runs.run_id
+					and archived.raw_deleted_at_ms is not null
+			)
+	)`).Scan(&hasDeletedArchive); err != nil {
+		return HistoryEvidenceRollupResult{}, err
+	}
+
+	exactProjMatchSQL := `select count(*)
+		from usage_monitoring_event_projection_v1 p
+		where p.account_key = ?
+			and p.timestamp_ms >= ? and p.timestamp_ms <= ?
+			and ` + usageevent.ExactHistoryEventMatchSQL("p.", "?", "?", "?")
+
+	const fileIndexPrefix = "usage-account-history:3:file-index:"
+	for _, q := range queries {
+		var oldCalls, oldTokens int64
+		fenceErr := tx.QueryRowContext(ctx, `select c.old_calls, c.old_tokens
+			from upgrade_credential_history_links l
+			join upgrade_credential_autolink_candidates c on c.id = l.candidate_id
+			join upgrade_credential_autolink_runs r on r.file collate binary = ?
+			where c.pair_key = ? and c.old_first_ms = ? and c.old_last_ms = ?
+				and l.status = 'active' and json_extract(c.evidence, '$.Version') = 1
+				and json_extract(c.evidence, '$.UsageRevision') = r.usage_revision
+				and json_extract(c.evidence, '$.BindingRevision') = r.binding_revision
+			limit 1`,
+			q.AuthFile, q.HistoryKey, q.OldFirstMS, q.OldLastMS,
+		).Scan(&oldCalls, &oldTokens)
+		if errors.Is(fenceErr, sql.ErrNoRows) {
+			// Link is revoked or revision-stale in this snapshot: zero rows, no fallback.
+			result.RowsByQueryIndex[q.QueryIndex] = nil
+			continue
+		}
+		if fenceErr != nil {
+			return HistoryEvidenceRollupResult{}, fenceErr
+		}
+
+		excluded := false
+		for _, key := range q.ExcludedAccountKeys {
+			if key == q.AccountKey {
+				excluded = true
+				break
+			}
+		}
+		if !rollupCaughtUp || !projectionCaughtUp || hasDeletedArchive != 0 ||
+			oldCalls <= 0 || excluded || q.ExactProvider == "" ||
+			!strings.HasPrefix(q.AccountKey, fileIndexPrefix) {
+			result.FallbackIndices = append(result.FallbackIndices, q.QueryIndex)
+			continue
+		}
+
+		coreRows, err := s.UsageRollups.AccountHistoryRowsTx(ctx, tx, []string{q.AccountKey})
+		if err != nil {
+			return HistoryEvidenceRollupResult{}, err
+		}
+		var coreCalls, coreTokens, coreFirstMS, coreLastMS int64
+		for _, row := range coreRows {
+			coreCalls += row.Calls
+			coreTokens += row.TotalTokens
+			if coreFirstMS == 0 || (row.FirstSeenMS > 0 && row.FirstSeenMS < coreFirstMS) {
+				coreFirstMS = row.FirstSeenMS
+			}
+			if row.LastSeenMS > coreLastMS {
+				coreLastMS = row.LastSeenMS
+			}
+		}
+		if coreCalls != oldCalls || coreTokens != oldTokens ||
+			coreFirstMS != q.OldFirstMS || coreLastMS != q.OldLastMS {
+			result.FallbackIndices = append(result.FallbackIndices, q.QueryIndex)
+			continue
+		}
+
+		pricingRows, _, pricingAvailable, err := s.UsagePricing.LoadAccountRowsTx(ctx, tx, []string{q.AccountKey})
+		if err != nil {
+			return HistoryEvidenceRollupResult{}, err
+		}
+		if !pricingAvailable || len(accountPricingCoverageIncompleteKeys(coreRows, pricingRows)) > 0 {
+			result.FallbackIndices = append(result.FallbackIndices, q.QueryIndex)
+			continue
+		}
+
+		var matchedInR int64
+		if err := tx.QueryRowContext(ctx, exactProjMatchSQL,
+			q.AccountKey, q.OldFirstMS, q.OldLastMS,
+			q.AuthFile, strings.ToLower(strings.TrimSpace(q.AuthIndex)), q.ExactProvider,
+		).Scan(&matchedInR); err != nil {
+			return HistoryEvidenceRollupResult{}, err
+		}
+		if matchedInR != oldCalls {
+			result.FallbackIndices = append(result.FallbackIndices, q.QueryIndex)
+			continue
+		}
+
+		result.RowsByQueryIndex[q.QueryIndex] = pricingRows
+	}
+
+	if err := tx.Commit(); err != nil {
+		return HistoryEvidenceRollupResult{}, err
+	}
+	return result, nil
 }
 
 func (s *Store) CatchUpAccountHistoryRollups(ctx context.Context, limit int, nowMS int64) (UsageRollupCatchUpResult, error) {
