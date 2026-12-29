@@ -13,6 +13,7 @@ import {
 import { createPortal } from 'react-dom';
 import { useIsRouteActive } from '@/router/routeActivity';
 import { IconCheck, IconChevronDown, IconX } from './icons';
+import { isImeComposingKeyEvent } from './imeGuard';
 import styles from './MultiSelect.module.scss';
 
 export interface MultiSelectOption {
@@ -178,6 +179,7 @@ export function MultiSelect({
 
     const handleDocumentKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (event.defaultPrevented || isImeComposingKeyEvent(event)) return;
         event.preventDefault();
         event.stopPropagation();
         closeDropdown(true);
