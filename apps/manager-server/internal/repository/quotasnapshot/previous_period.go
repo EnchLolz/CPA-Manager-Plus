@@ -232,7 +232,7 @@ func (t *projectionTrack) historyGroupEnd(start int) (int, bool) {
 		if *head.ScheduledEndMS-*older.ScheduledEndMS > t.jitterMS() {
 			return i, true // the lookahead row can bound the chain, but cannot enter it
 		}
-		if i >= projectionCycleLimit || t.selected.Provider == "codex" || !t.samePeriod(head, older) ||
+		if i >= projectionCycleLimit || (t.selected.Provider == "codex" && !older.stalePollution) || !t.samePeriod(head, older) ||
 			!t.historyClosure(older) || !isEarlyQuotaReset(older.AccountQuotaCycle) ||
 			*older.ActualEndMS != newer.ActualStartMS {
 			return 0, false
@@ -540,10 +540,19 @@ func (t *projectionTrack) proveHistoryPeriod(cycles []projectionCycle, h *previo
 		newFragment := p.cycle != 0 && !seen[p.cycle]
 		drop := last.exists && last.used-p.used >= projectionDeltaPP-projectionPercentEpsilon
 		if drop || newFragment {
-			if t.selected.Provider == "codex" || !drop || !last.real || !last.confirmed || !p.real || !p.confirmed {
-				return 0, false
+			codexPollutionTransition := t.selected.Provider == "codex" &&
+				newFragment && !drop &&
+				last.exists && byID[last.cycle].stalePollution &&
+				last.real && last.confirmed && p.real && p.confirmed &&
+				p.used <= quotaResetNearZeroPercent
+			if codexPollutionTransition {
+				// Collapsed Codex stale-pollution fragments belong to one logical cycle, not a refill.
+			} else {
+				if t.selected.Provider == "codex" || !drop || !last.real || !last.confirmed || !p.real || !p.confirmed {
+					return 0, false
+				}
+				refills++
 			}
-			refills++
 		}
 		if p.real {
 			seen[p.cycle] = true
