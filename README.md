@@ -53,7 +53,7 @@
 </div>
 
 > [!IMPORTANT]
-> CPAMP v2 is now GA (`v2.0.0`) and the primary baseline: `releases/latest` tracks v2, and `seakee/cpamp` / `ghcr.io/cpamp-hq/cpamp` publish `:2.0.0` / `:latest` / `:slim` / `:2` / `:2.0` for the **`slim`** image (no bundled CPA) plus `:2.0.0-full` / `:full` for the **`full`** image (bundled CPA `v8.1.29`). **1.x Stable (`maint/1.14`)** enters a 90-day limited maintenance window from v2.0.0 GA and remains published as `:1` / `:1.14` on the legacy 1.x repositories `seakee/cpa-manager-plus` (Docker Hub) and `ghcr.io/seakee/cpa-manager-plus` (GHCR) — not on `seakee/cpamp` ([CPA version policy](https://cpamp-docs.seakee.dev/en/reference/releases.html#cpa-version-policy)).
+> CPAMP v2 is now GA (`v2.0.0`) and the primary baseline: `releases/latest` tracks v2, and `seakee/cpamp` / `ghcr.io/cpamp-hq/cpamp` publish `:2.0.0` / `:latest` / `:slim` / `:2` / `:2.0` for the **`slim`** image (no bundled CPA) plus `:2.0.0-full` / `:full` for the **`full`** image (bundled CPA `v8.1.29`). **1.x Stable (`maint/1.14`)** enters a 90-day limited maintenance window from v2.0.0 GA: `:1` / `:1.14` track 1.x maintenance releases on the legacy 1.x repositories `seakee/cpa-manager-plus` (Docker Hub) and `ghcr.io/seakee/cpa-manager-plus` (GHCR) — not on `seakee/cpamp` — while `:latest` on `seakee/cpa-manager-plus` stays frozen on 1.x and is not moved to v2 ([CPA version policy](https://cpamp-docs.seakee.dev/en/reference/releases.html#cpa-version-policy)).
 
 ## What Is CPAMP v2?
 
