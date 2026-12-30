@@ -79,6 +79,15 @@ func TestV2HandlerRejectsNonCanonicalPathsBeforeAuthClassificationAcrossAllAuthC
 		{"management_plugin_pct_dot_escape", http.MethodGet, "/v0/management/codex-invite/%2e%2e/auth-files", handler.Management},
 		{"management_builtin_pct_char", http.MethodDelete, "/v0/management/%61uth-files?all=true", handler.Management},
 		{"management_rejects_plugin_resource_bypass", http.MethodGet, "/v0/resource/plugins/demo/index.html", handler.Management},
+		{"cpa_resource_bare_prefix", http.MethodGet, "/v0/resource/plugins", handler.CPAResource},
+		{"cpa_resource_bare_slash", http.MethodGet, "/v0/resource/plugins/", handler.CPAResource},
+		{"cpa_resource_trailing_slash_id", http.MethodGet, "/v0/resource/plugins/demo/", handler.CPAResource},
+		{"cpa_resource_invalid_id_dot", http.MethodGet, "/v0/resource/plugins/.hidden/index.html", handler.CPAResource},
+		{"cpa_resource_trailing_slash_trace_404_before_405", "TRACE", "/v0/resource/plugins/demo/", handler.CPAResource},
+		{"management_config_trailing_slash", http.MethodGet, "/v0/management/config/", handler.Management},
+		{"management_config_yaml_trailing_slash", http.MethodGet, "/v0/management/config.yaml/", handler.Management},
+		{"management_vertex_import_trailing_slash", http.MethodPost, "/v0/management/vertex/import/", handler.Management},
+		{"management_oauth_callback_trailing_slash", http.MethodPost, "/v0/management/oauth-callback/", handler.Management},
 		{"cpa_resource_pct_dot_escape", http.MethodGet, "/v0/resource/plugins/demo/%2e%2e/%2e%2e/%2e%2e/v0/management/auth-files", handler.CPAResource},
 		{"cpa_resource_trace_still_404_before_405", "TRACE", "/v0/resource/plugins/demo/%2e%2e/index.html", handler.CPAResource},
 		{"model_list_pct_char_before_405", http.MethodPost, "/v1/%6dodels", handler.ModelList},
@@ -113,5 +122,18 @@ func TestV2HandlerRejectsNonCanonicalPathsBeforeAuthClassificationAcrossAllAuthC
 				}
 			})
 		}
+	}
+}
+
+func TestCPAResourcePreservesMethodAndFetchMetadataResponsesOnCanonicalPath(t *testing.T) {
+	handler := &Handler{
+		App: &app.Context{},
+	}
+
+	traceReq := httptest.NewRequest("TRACE", "/v0/resource/plugins/demo/index.html", nil)
+	traceRec := httptest.NewRecorder()
+	handler.CPAResource(traceRec, traceReq)
+	if traceRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("TRACE canonical plugin resource status = %d, want 405", traceRec.Code)
 	}
 }

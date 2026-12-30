@@ -2691,3 +2691,46 @@ func TestUsageMonitoringWhitespaceProviderSnapshotFallsBackToProvider(t *testing
 		t.Fatalf("codex events page available=%v items=%#v", available, codexPage.Items)
 	}
 }
+func TestAccountWindowDailyBatchUsesBucketIndexAt100Targets(t *testing.T) {
+	sqlDB, _ := newMonitoringRepositoryStore(t)
+	ctx := context.Background()
+	if err := sqliterepo.RunDerivedStartupMaintenance(ctx, sqlDB); err != nil {
+		t.Fatalf("run derived startup maintenance: %v", err)
+	}
+
+	var values []string
+	args := make([]any, 0, 100*3+3)
+	baseDay := int64(1_798_000_000_000)
+	for i := range 100 {
+		values = append(values, "(?, ?, ?)")
+		args = append(args, i, baseDay, baseDay+7*testDayMS)
+	}
+	args = append(args, "rev-1", baseDay, baseDay+7*testDayMS)
+
+	query := `with targets(idx, from_ms, to_ms) as (values ` + strings.Join(values, ",") + `)
+		select t.idx, d.model, sum(d.calls)
+		from targets t
+		join usage_monitoring_account_daily_rollups_v1 d
+			on d.structure_revision = ?
+			and d.bucket_ms >= ? and d.bucket_ms < ?
+			and d.bucket_ms >= t.from_ms and d.bucket_ms < t.to_ms
+		group by t.idx, d.model`
+	rows, err := sqlDB.QueryContext(ctx, "explain query plan "+query, args...)
+	if err != nil {
+		t.Fatalf("explain 100-target daily query: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan explain row: %v", err)
+		}
+		details = append(details, detail)
+	}
+	plan := strings.Join(details, " | ")
+	if !strings.Contains(plan, "idx_usage_monitoring_account_daily_bucket") {
+		t.Fatalf("expected idx_usage_monitoring_account_daily_bucket at 100 targets, got: %s", plan)
+	}
+}

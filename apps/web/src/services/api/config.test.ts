@@ -193,6 +193,8 @@ describe('configApi.getConfig', () => {
     );
 
     const oldRequest = configApi.getConfig();
+    // Let the base config finish; only the parallel ETag probe belongs to the late response.
+    await vi.waitFor(() => expect(mocks.get).toHaveBeenCalledWith('/config'));
     mocks.epoch = 1;
     providersApi.setLatestV8ConfigEtag('"new-target-etag"');
 

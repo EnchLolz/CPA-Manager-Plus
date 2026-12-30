@@ -2,8 +2,16 @@ import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent } from 'r
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
+import { Drawer } from '@/components/ui/Drawer';
 import { Modal } from '@/components/ui/Modal';
 import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
+import {
+  DRAWER_WIDTH,
+  DrawerBodyShell,
+  DrawerIdentityHeader,
+  DrawerSectionCard,
+  DrawerStatusPill,
+} from '@/components/common/WorkspaceDrawer';
 import {
   IconArrowUpFromLine,
   IconCheck,
@@ -17,16 +25,21 @@ import {
   IconSlidersHorizontal,
   IconTriangleAlert,
 } from '@/components/ui/icons';
+import { buildDashboardVersionReleaseURL } from '@/features/dashboard/versionReleaseLinks';
 import { copyToClipboard } from '@/utils/clipboard';
 import { formatDateTime } from '@/utils/format';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 import {
   buildOfflineCPADownloadGuidance,
+  CPA_RELEASES_URL,
   CPA_UPDATE_MAX_UPLOAD_BYTES,
   DEFAULT_CPA_CDN_PRESETS,
   isValidHttpsCDNPrefix,
   normalizeCPAHostPlatform,
 } from './cpaUpdateApi';
 import type { CPAUpdateIntent, CPAUpdateRecordSnapshot } from './cpaUpdateIntentStorage';
+import { ReleaseNotesContent } from './ManagerUpdateDrawer';
+import { formatReleaseContent } from './releaseNotesFormatter';
 import type { CPAUpdateFlow } from './useCPAUpdateFlow';
 import styles from './ManagerUpdatePage.module.scss';
 
@@ -64,6 +77,7 @@ export function CPAUpdateCard({
   const [sourceMode, setSourceMode] = useState<'github' | 'cdn' | 'upload'>('github');
   const [cdnPrefix, setCdnPrefix] = useState('');
   const [mirrorEditorOpen, setMirrorEditorOpen] = useState(false);
+  const [releaseDrawerTarget, setReleaseDrawerTarget] = useState<string | null>(null);
   const [prevOfflineCustomPrefixInvalid, setPrevOfflineCustomPrefixInvalid] = useState(false);
   const [copyLinkState, setCopyLinkState] = useState<'idle' | 'copied' | 'copy_failed'>('idle');
   const copyLinkTimerRef = useRef<number | undefined>(undefined);
@@ -160,8 +174,11 @@ export function CPAUpdateCard({
       }),
     [status?.target_version, hostPlatform, effectiveCdnPresets, trimmedPrefix]
   );
+  const safeDirectDownloadUrl = normalizeSafeHttpUrl(offlineGuidance.directDownloadUrl);
+  const safeMirrorDownloadUrl = normalizeSafeHttpUrl(offlineGuidance.mirrorDownloadUrl);
+  const safeOfflineReleasesUrl = normalizeSafeHttpUrl(offlineGuidance.releasesUrl);
   const hasDirectOfflineDownload = Boolean(
-    offlineGuidance.directDownloadUrl && offlineGuidance.matchedFilename
+    safeDirectDownloadUrl && offlineGuidance.matchedFilename
   );
   if (offlineGuidance.customPrefixInvalid !== prevOfflineCustomPrefixInvalid) {
     setPrevOfflineCustomPrefixInvalid(offlineGuidance.customPrefixInvalid);
@@ -173,8 +190,7 @@ export function CPAUpdateCard({
   const showOfflineMirrorEditor = Boolean(
     hasDirectOfflineDownload && (mirrorEditorOpen || offlineGuidance.customPrefixInvalid)
   );
-  const offlineCopyTargetUrl =
-    offlineGuidance.mirrorDownloadUrl || offlineGuidance.directDownloadUrl;
+  const offlineCopyTargetUrl = safeMirrorDownloadUrl || safeDirectDownloadUrl || '';
 
   const handleCopyOfflineDownloadLink = async () => {
     if (!offlineCopyTargetUrl) return;
@@ -261,7 +277,9 @@ export function CPAUpdateCard({
       return {
         tone: 'is-warning' as const,
         title: t('cpa_updates.recovery_title_attention'),
-        text: t('cpa_updates.recovery_guide_status_error'),
+        text: checkedTime
+          ? `${t('cpa_updates.recovery_guide_status_error')} ${t('manager_updates.cached_check_result')}`
+          : t('cpa_updates.recovery_guide_status_error'),
       };
     }
     if (!intent || !flow.unresolved) return null;
@@ -431,26 +449,55 @@ export function CPAUpdateCard({
   const showTransitionArrow = Boolean(
     transitionTarget && status?.current_version && transitionTarget !== status.current_version
   );
-
-  const standaloneMetaSuffix =
-    !hideHeaderCheck && !external && flow.available && flow.initialized
-      ? ` · ${
-          checkedTime
-            ? t('manager_updates.last_checked', { time: checkedTime })
-            : t('manager_updates.not_checked')
-        }`
+  const currentReleaseUrl = normalizeSafeHttpUrl(
+    buildDashboardVersionReleaseURL('core', status?.current_version)
+  );
+  const hasReleaseTarget = Boolean(transitionTarget && transitionTarget !== status?.current_version);
+  const canonicalTargetReleaseUrl = hasReleaseTarget
+    ? buildDashboardVersionReleaseURL('core', transitionTarget)
+    : '';
+  const targetReleaseUrl = normalizeSafeHttpUrl(
+    canonicalTargetReleaseUrl && status?.release_url?.trim() === canonicalTargetReleaseUrl
+      ? status.release_url.trim()
+      : canonicalTargetReleaseUrl
+  );
+  const targetMatchesDiscovery = Boolean(
+    transitionTarget && status?.target_version && transitionTarget === status.target_version
+  );
+  const releaseNotesBlocks = useMemo(
+    () => formatReleaseContent(targetMatchesDiscovery ? (status?.release_notes ?? '') : ''),
+    [status?.release_notes, targetMatchesDiscovery]
+  );
+  const publishedDate =
+    targetMatchesDiscovery && status?.published_at ? new Date(status.published_at) : null;
+  const publishedTime =
+    publishedDate && !Number.isNaN(publishedDate.getTime()) && publishedDate.getUTCFullYear() > 1
+      ? formatDateTime(publishedDate, i18n.language)
       : '';
+  const canOpenReleaseDrawer = Boolean(
+    !external && hasReleaseTarget && (releaseNotesBlocks.length > 0 || targetReleaseUrl)
+  );
+  const isReleaseDrawerOpen = Boolean(
+    canOpenReleaseDrawer && releaseDrawerTarget && releaseDrawerTarget === transitionTarget
+  );
+  const checkMetaSuffix = !external && flow.available && flow.initialized
+    ? checkedTime
+      ? ` · ${t('manager_updates.last_successful_check', { time: checkedTime })}`
+      : !hideHeaderCheck && !flow.statusError
+        ? ` · ${t('manager_updates.not_checked')}`
+        : ''
+    : '';
 
   const suppressStateInSubtitle = Boolean(
     isStreamingFlow || flow.unresolved || flow.storageError || flow.statusError
   );
   const plaqueSubtitleText = !status
-    ? `${t('cpa_updates.' + state)}${standaloneMetaSuffix}`
+    ? `${t('cpa_updates.' + state)}${checkMetaSuffix}`
     : external
       ? `${t('cpa_updates.external')} · ${t('cpa_updates.managed_externally')} — ${t('cpa_updates.external_hint')}`
       : suppressStateInSubtitle
-        ? `${t('cpa_updates.embedded')} · ${t('manager_updates.stable')}${standaloneMetaSuffix}`
-        : `${t('cpa_updates.embedded')} · ${t('manager_updates.stable')} · ${t('cpa_updates.' + state)}${standaloneMetaSuffix}`;
+        ? `${t('cpa_updates.embedded')} · ${t('manager_updates.stable')}${checkMetaSuffix}`
+        : `${t('cpa_updates.embedded')} · ${t('manager_updates.stable')} · ${t('cpa_updates.' + state)}${checkMetaSuffix}`;
 
   const liveStepLabel =
     intent?.phase === 'activate'
@@ -479,12 +526,35 @@ export function CPAUpdateCard({
                     showTransitionArrow ? styles['is-transition'] : ''
                   }`}
                 >
-                  {showTransitionArrow ? `${currentVer} → ${transitionTarget}` : currentVer}
+                  {currentReleaseUrl ? (
+                    <a
+                      className={styles.versionExternalLink}
+                      href={currentReleaseUrl}
+                      aria-label={t('cpa_updates.current_release_notes', { version: currentVer })}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {currentVer}
+                      <IconExternalLink size={12} aria-hidden="true" />
+                    </a>
+                  ) : currentVer}
+                  {showTransitionArrow && <span>{` → ${transitionTarget}`}</span>}
                 </span>
                 <span className={`status-pill ${pillTone} ${styles.plaqueStatus}`}>
                   <span className={`status-dot ${pillTone}`} aria-hidden="true" />
                   {pillLabel}
                 </span>
+                {!hasReleaseTarget && Boolean(status && !currentReleaseUrl) && (
+                  <a
+                    className={styles.secondaryLink}
+                    href={CPA_RELEASES_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    {t('cpa_updates.official_releases')}
+                    <IconExternalLink size={12} aria-hidden="true" />
+                  </a>
+                )}
               </div>
               <p className={styles.plaqueSubtitle} aria-live="polite" aria-atomic="true">
                 {plaqueSubtitleText}
@@ -535,6 +605,7 @@ export function CPAUpdateCard({
             {showCheckWarning && (
               <p className={styles.warning} role="status">
                 {t(status?.last_error ? 'cpa_updates.check_failed' : 'cpa_updates.stale')}
+                {checkedTime && ` · ${t('manager_updates.cached_check_result')}`}
               </p>
             )}
 
@@ -621,6 +692,17 @@ export function CPAUpdateCard({
                       </strong>
                     </div>
                     <p className={styles.calloutDesc}>{t('cpa_updates.recovery_guide_prepared')}</p>
+                    {canOpenReleaseDrawer && (
+                      <div>
+                        <button
+                          type="button"
+                          className={styles.inlineTextButton}
+                          onClick={() => setReleaseDrawerTarget(transitionTarget)}
+                        >
+                          {t('manager_updates.open_release_drawer')}
+                        </button>
+                      </div>
+                    )}
                   </div>
                   <div className={styles.calloutActions}>
                     <Button
@@ -771,12 +853,36 @@ export function CPAUpdateCard({
                       </strong>
                     </div>
                     <p className={styles.calloutDesc}>{t('cpa_updates.callout_available_hint')}</p>
+                    {releaseNotesBlocks.length === 0 &&
+                      (canOpenReleaseDrawer ? (
+                        <div>
+                          <button
+                            type="button"
+                            className={styles.inlineTextButton}
+                            onClick={() => setReleaseDrawerTarget(transitionTarget)}
+                          >
+                            {t('manager_updates.open_release_drawer')}
+                          </button>
+                        </div>
+                      ) : hasReleaseTarget ? (
+                        <div>
+                          <a
+                            className={styles.secondaryLink}
+                            href={CPA_RELEASES_URL}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {t('cpa_updates.official_releases')}
+                            <IconExternalLink size={12} aria-hidden="true" />
+                          </a>
+                        </div>
+                      ) : null)}
                   </div>
                   <div className={styles.calloutActions}>
                     <SegmentedTabs
                       idBase="cpa-prepare-source"
                       variant="joined"
-                      responsiveFullWidth={false}
+                      responsiveFullWidth
                       items={[
                         { id: 'github', label: t('cpa_updates.source_github') },
                         { id: 'cdn', label: t('cpa_updates.source_cdn') },
@@ -804,6 +910,20 @@ export function CPAUpdateCard({
                     </Button>
                   </div>
                 </div>
+                {releaseNotesBlocks.length > 0 && (
+                  <div className={styles.calloutSummaryCard}>
+                    <ReleaseNotesContent blocks={releaseNotesBlocks} compact maxListItems={3} />
+                    <div className={styles.calloutSummaryFooter}>
+                      <button
+                        type="button"
+                        className={styles.inlineTextButton}
+                        onClick={() => setReleaseDrawerTarget(transitionTarget)}
+                      >
+                        {t('manager_updates.open_release_drawer')}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {sourceMode === 'cdn' && (
                   <div className={styles.calloutSourceFields}>
@@ -870,10 +990,10 @@ export function CPAUpdateCard({
                           : offlineGuidance.expectedPattern}
                       </code>
                       <div className={styles.offlinePackageActions}>
-                        {hasDirectOfflineDownload && (
+                        {hasDirectOfflineDownload && safeDirectDownloadUrl && (
                           <a
                             className="btn btn-secondary btn-xs"
-                            href={offlineGuidance.directDownloadUrl}
+                            href={safeDirectDownloadUrl}
                             target="_blank"
                             rel="noopener noreferrer"
                           >
@@ -881,10 +1001,10 @@ export function CPAUpdateCard({
                             {t('cpa_updates.offline_package_download_github')}
                           </a>
                         )}
-                        {hasDirectOfflineDownload && offlineGuidance.mirrorDownloadUrl && (
+                        {hasDirectOfflineDownload && safeMirrorDownloadUrl && (
                           <a
                             className="btn btn-secondary btn-xs"
-                            href={offlineGuidance.mirrorDownloadUrl}
+                            href={safeMirrorDownloadUrl}
                             target="_blank"
                             rel="noopener noreferrer"
                           >
@@ -934,15 +1054,17 @@ export function CPAUpdateCard({
                             {t('cpa_updates.offline_package_customize_mirror')}
                           </button>
                         )}
-                        <a
-                          className={styles.secondaryLink}
-                          href={offlineGuidance.releasesUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          {t('cpa_updates.offline_package_releases_link')}
-                          <IconExternalLink size={13} aria-hidden="true" />
-                        </a>
+                        {safeOfflineReleasesUrl && (
+                          <a
+                            className={styles.secondaryLink}
+                            href={safeOfflineReleasesUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {t('cpa_updates.offline_package_releases_link')}
+                            <IconExternalLink size={13} aria-hidden="true" />
+                          </a>
+                        )}
                       </div>
                       {showOfflineMirrorEditor && (
                         <div id={mirrorPanelId} className={styles.offlineMirrorEditor}>
@@ -1138,6 +1260,62 @@ export function CPAUpdateCard({
           )}
         </p>
       </Modal>
+
+      <Drawer
+        open={isReleaseDrawerOpen}
+        onClose={() => setReleaseDrawerTarget(null)}
+        width={DRAWER_WIDTH.MD}
+        title={
+          <DrawerIdentityHeader
+            icon={<IconModelCluster size={18} />}
+            iconBoxed
+            title={t('cpa_updates.release_drawer_title')}
+            titleTrailing={
+              transitionTarget ? (
+                <DrawerStatusPill tone="info" dot>
+                  <span className={styles.monoText}>{transitionTarget}</span>
+                </DrawerStatusPill>
+              ) : undefined
+            }
+            metaItems={[t('cpa_updates.embedded'), t('manager_updates.stable')]}
+          />
+        }
+      >
+        <DrawerBodyShell>
+          <DrawerSectionCard
+            title={<span className={styles.monoText}>{transitionTarget}</span>}
+            titleBadge={
+              <span className={styles.drawerReleaseBadges}>
+                <DrawerStatusPill tone="info">{t('manager_updates.stable')}</DrawerStatusPill>
+                {publishedTime && (
+                  <span className={styles.drawerReleaseMeta}>
+                    {t('cpa_updates.published_at', { time: publishedTime })}
+                  </span>
+                )}
+              </span>
+            }
+            metaActions={
+              <a
+                className={styles.secondaryLink}
+                href={targetReleaseUrl || CPA_RELEASES_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {t(targetReleaseUrl ? 'manager_updates.release_notes' : 'cpa_updates.official_releases')}
+                <IconExternalLink size={14} aria-hidden="true" />
+              </a>
+            }
+          >
+            {releaseNotesBlocks.length > 0 ? (
+              <div className={styles.drawerNotesBody}>
+                <ReleaseNotesContent blocks={releaseNotesBlocks} />
+              </div>
+            ) : (
+              <p className={styles.calloutDesc}>{t('cpa_updates.release_notes_empty')}</p>
+            )}
+          </DrawerSectionCard>
+        </DrawerBodyShell>
+      </Drawer>
     </section>
   );
 }

@@ -34,4 +34,27 @@ describe('connection base normalization', () => {
       expect(computeV8ApiUrl(candidate), candidate).toBe('');
     }
   });
+
+  it('rejects backslash authority prefixes and query/hash/backslash characters in relative and absolute bases', () => {
+    for (const candidate of [
+      '/\\evil.com',
+      '\\evil.com',
+      '\\\\evil.com',
+      '\\/evil.com',
+      '  /\\evil.com/v0/management  ',
+      '/prefix\\evil',
+      '/prefix?a=1',
+      '/prefix#frag',
+      '/v0/management?a=1',
+      'http://127.0.0.1:8317\\evil',
+      'https://manager.example/control/api/v2/settings?x=/api/v2/cpamp',
+      'https://manager.example/control/api/v2/settings#x=/api/v2/cpamp',
+      'http://cpa:8317/other?x=',
+      'http://cpa:8317/other#frag',
+    ]) {
+      expect(normalizeApiBase(candidate), candidate).toBe('');
+      expect(computeApiUrl(candidate), candidate).toBe('');
+      expect(computeV8ApiUrl(candidate), candidate).toBe('');
+    }
+  });
 });

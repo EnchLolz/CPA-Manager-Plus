@@ -122,6 +122,11 @@ func TestServeRejectsSymlinkParentAndOccupiedFile(t *testing.T) {
 }
 
 func TestEndToEndWorkerBackfillOverRealUnixSocketAndRetire(t *testing.T) {
+	t.Run("healthy", func(t *testing.T) { runSocketBackfill(t, false) })
+	t.Run("pause and repair", func(t *testing.T) { runSocketBackfill(t, true) })
+}
+
+func runSocketBackfill(t *testing.T, exerciseRetry bool) {
 	sourceDir := t.TempDir()
 	targetDir := t.TempDir()
 
@@ -198,7 +203,68 @@ func TestEndToEndWorkerBackfillOverRealUnixSocketAndRetire(t *testing.T) {
 	})
 	workerCtx, cancelWorker := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelWorker()
+	if exerciseRetry {
+		if err := os.Rename(sourcePath, sourcePath+".good"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.SQLDB().Exec(`create trigger pause_batch before insert on usage_events
+			when new.timestamp_ms = ` + strconv.FormatInt(day1Base+7000, 10) + `
+			begin select raise(abort, 'batch interrupted'); end`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	w.Start(workerCtx)
+	if exerciseRetry {
+		defer func() { cancelWorker(); w.Wait() }()
+		repo := upgradebackfill.New(st.SQLDB())
+		// FailedAttempts spans faults until a batch commits. Require a further
+		// failure after the first matching pause for each fault, not just a total.
+		waitPaused := func(cursor int64, message string) {
+			t.Helper()
+			firstAttempts := -1
+			for {
+				rec, found, err := repo.Get(workerCtx)
+				if err != nil || !found || rec.Status == model.UpgradeBackfillStatusFailed || svc.Retired() {
+					t.Fatalf("waiting for %q: status=%s err=%v", message, rec.Status, err)
+				}
+				if rec.Status == model.UpgradeBackfillStatusPaused && strings.Contains(rec.LastError, message) {
+					if rec.CursorSourceEventID != cursor || rec.VerifiedAtMS != nil || completedCalled.Load() {
+						t.Fatalf("unexpected progress during %q: cursor=%d", message, rec.CursorSourceEventID)
+					}
+					if firstAttempts < 0 {
+						firstAttempts = rec.FailedAttempts
+					} else if rec.FailedAttempts > firstAttempts {
+						return
+					}
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+		waitPaused(0, worker.ErrBackfillSourceUnavailable.Error())
+		if err := os.WriteFile(sourcePath+"-wal", []byte("nonempty"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(sourcePath, []byte("changed"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitPaused(0, worker.ErrBackfillSourceSidecarPresent.Error())
+		if err := os.Remove(sourcePath + "-wal"); err != nil {
+			t.Fatal(err)
+		}
+		waitPaused(0, worker.ErrBackfillSourceChanged.Error())
+		if err := os.Rename(sourcePath+".good", sourcePath); err != nil {
+			t.Fatal(err)
+		}
+		waitPaused(4, "batch interrupted")
+		var rows, ledger int
+		if err := st.SQLDB().QueryRow(`select (select count(*) from usage_events),
+			(select count(*) from usage_event_identity_ledger)`).Scan(&rows, &ledger); err != nil || rows != 4 || ledger != 4 {
+			t.Fatalf("partial batch: rows=%d ledger=%d err=%v", rows, ledger, err)
+		}
+		if _, err := st.SQLDB().Exec(`drop trigger pause_batch`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	w.Wait()
 
 	if !completedCalled.Load() {

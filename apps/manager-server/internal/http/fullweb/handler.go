@@ -41,14 +41,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Revision                    uint64                `json:"revision"`
 		InferenceCompletionRequired bool                  `json:"inferenceCompletionRequired,omitempty"`
 	}{h.Snapshot.State, prefix, h.Snapshot.Revision, h.Snapshot.MissingInferenceCompletionRequired})
-	serveFullWebWithOptions(w, r, prefix, h.Dist, routing.PublicAPIHandler{Snapshot: h.Snapshot, Active: h.API}, context, h.EdgeAuthSameOriginCookies)
+	serveFullWebWithOptions(w, r, prefix, h.Dist, routing.PublicAPIHandler{Snapshot: h.Snapshot, Active: h.API}, context, h.EdgeAuthSameOriginCookies, true)
 }
 
-func serveFullWeb(w http.ResponseWriter, r *http.Request, prefix string, dist fs.FS, api http.Handler, context []byte) {
-	serveFullWebWithOptions(w, r, prefix, dist, api, context, false)
-}
-
-func serveFullWebWithOptions(w http.ResponseWriter, r *http.Request, prefix string, dist fs.FS, api http.Handler, context []byte, edgeAuthSameOriginCookies bool) {
+func serveFullWebWithOptions(w http.ResponseWriter, r *http.Request, prefix string, dist fs.FS, api http.Handler, context []byte, edgeAuthSameOriginCookies bool, exposeManifest bool) {
 	middleware.SetNoIndexHeader(w)
 	w.Header().Set("Cache-Control", "no-cache")
 	if r == nil || r.URL == nil {
@@ -95,6 +91,14 @@ func serveFullWebWithOptions(w http.ResponseWriter, r *http.Request, prefix stri
 		Handler{Dist: dist}.serveAsset(w, r, suffix)
 		return
 	}
+	if suffix == webAppManifestFilename || strings.HasPrefix(suffix, webAppManifestFilename+"/") {
+		if !exposeManifest || suffix != webAppManifestFilename || dist == nil {
+			http.NotFound(w, r)
+			return
+		}
+		serveWebAppManifest(w, r, prefix)
+		return
+	}
 	// Only HTML navigation can receive SPA fallback. File-like and missing
 	// asset requests never become HTML success, regardless of Accept.
 	if path.Ext(suffix) != "" || !strings.Contains(r.Header.Get("Accept"), "text/html") {
@@ -114,6 +118,11 @@ func serveFullWebWithOptions(w http.ResponseWriter, r *http.Request, prefix stri
 	// Vite base './' keeps lazy imports relative to their module, while entry
 	// references are rebound once here for pathname deep-link refresh.
 	data = bytes.ReplaceAll(data, []byte(`"./assets/`), []byte(`"`+html.EscapeString(prefix)+`/assets/`))
+	if exposeManifest {
+		data = applyWebAppManifestLink(data, prefix, edgeAuthSameOriginCookies)
+	} else {
+		data = applyWebAppManifestLink(data, "", false)
+	}
 	data = applyEdgeAuthSameOriginCookiesMeta(data, edgeAuthSameOriginCookies)
 	data, policy := applyAdminDocumentCSP(data)
 	w.Header().Set("Content-Security-Policy", policy)

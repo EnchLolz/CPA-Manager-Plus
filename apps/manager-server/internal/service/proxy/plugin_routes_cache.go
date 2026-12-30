@@ -275,7 +275,7 @@ func (s *Service) admitRegisteredPluginManagementRoute(
 		writeError(w, http.StatusInternalServerError, err)
 		return false
 	}
-	if !configured {
+	if !configured || strings.TrimSpace(setup.ManagementKey) == "" {
 		writeError(w, http.StatusPreconditionRequired, errors.New("usage service is not configured"))
 		return false
 	}

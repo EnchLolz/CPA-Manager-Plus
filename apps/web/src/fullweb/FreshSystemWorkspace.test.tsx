@@ -112,7 +112,7 @@ describe('FreshSystemWorkspace component', () => {
     expect(JSON.stringify(renderer.toJSON())).toContain('cpamp reset-admin-key');
     // The v2 docs live in cpamp-hq/docs: the guide follows the UI language.
     expect(recoveryModal.findByType('a').props.href).toMatch(
-      /^https:\/\/cpamp-docs\.seakee\.dev\/next\/(?:en\/)?operations\/reset-admin-key\.html$/
+      /^https:\/\/cpamp-docs\.seakee\.dev\/(?:en\/)?operations\/reset-admin-key\.html$/
     );
     const closeBtn = renderer.root.findByProps({ 'data-testid': 'close-recovery-btn' });
     await act(async () => closeBtn.props.onClick());

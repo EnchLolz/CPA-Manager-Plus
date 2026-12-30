@@ -55,6 +55,28 @@ vi.mock('@/components/ui/Modal', () => ({
       </div>
     ) : null,
 }));
+vi.mock('@/components/ui/Drawer', () => ({
+  Drawer: ({
+    open,
+    title,
+    children,
+    onClose,
+  }: {
+    open: boolean;
+    title: ReactNode;
+    children: ReactNode;
+    onClose: () => void;
+  }) =>
+    open ? (
+      <aside data-testid="cpa-release-drawer">
+        <button type="button" data-testid="cpa-release-drawer-close" onClick={onClose}>
+          Close
+        </button>
+        {title}
+        {children}
+      </aside>
+    ) : null,
+}));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let renderer: ReactTestRenderer | undefined;
 const text = (node: ReactTestInstance): string =>
@@ -111,6 +133,162 @@ afterEach(async () => {
 });
 
 describe('CPA update product controls', () => {
+  it('links installed version, renders compact inline release summary, and opens the CPA release notes drawer', async () => {
+    await render(
+      flowState({
+        status: updateStatus({
+          release_notes:
+            "## What's Changed\n* fix: preserve stream retry\n* feat: lower memory usage\n* perf: faster boot\n* chore: extra fourth item",
+          release_url: 'https://github.com/router-for-me/CLIProxyAPI/releases/tag/v7.2.0',
+          published_at: '2026-12-25T18:30:00Z',
+        }),
+      })
+    );
+    const links = renderer!.root.findAllByType('a');
+    expect(links.map((link) => link.props.href)).toEqual([
+      'https://github.com/router-for-me/CLIProxyAPI/releases/tag/v7.1.0',
+    ]);
+    expect(text(links[0])).toBe('7.1.0');
+
+    // Compact summary shows up to 3 bullets inside calloutSummaryCard; 4th bullet stays inside the drawer.
+    const pageText = text(renderer!.root);
+    expect(pageText).toContain('fix: preserve stream retry');
+    expect(pageText).toContain('perf: faster boot');
+    expect(pageText).not.toContain('chore: extra fourth item');
+
+    const openDrawerBtn = renderer!.root.find(
+      (node) => node.type === 'button' && text(node) === en.manager_updates.open_release_drawer
+    );
+    await act(async () => {
+      openDrawerBtn.props.onClick();
+    });
+    const drawer = renderer!.root.findByProps({ 'data-testid': 'cpa-release-drawer' });
+    const drawerText = text(drawer);
+    expect(drawerText).toContain(en.cpa_updates.release_drawer_title);
+    expect(drawerText).toContain('chore: extra fourth item');
+    expect(drawerText).toContain(
+      en.cpa_updates.published_at.replace(
+        '{{time}}',
+        formatDateTime(new Date('2026-12-25T18:30:00Z'), 'en')
+      )
+    );
+    const fullLink = drawer.findByType('a');
+    expect(fullLink.props.href).toBe('https://github.com/router-for-me/CLIProxyAPI/releases/tag/v7.2.0');
+    expect(fullLink.props.target).toBe('_blank');
+  });
+
+  it('opens the release drawer with an empty notice when inline release notes are absent, and falls back to the release list for unrecognized targets', async () => {
+    await render(flowState());
+    const openDrawerBtn = renderer!.root.find(
+      (node) => node.type === 'button' && text(node) === en.manager_updates.open_release_drawer
+    );
+    await act(async () => {
+      openDrawerBtn.props.onClick();
+    });
+    const drawer = renderer!.root.findByProps({ 'data-testid': 'cpa-release-drawer' });
+    expect(text(drawer)).toContain(en.cpa_updates.release_notes_empty);
+    expect(drawer.findByType('a').props.href).toBe(
+      'https://github.com/router-for-me/CLIProxyAPI/releases/tag/v7.2.0'
+    );
+
+    await render(flowState({ status: updateStatus({ target_version: 'custom-build' }) }));
+    const fallback = renderer!.root.find(
+      (node) => node.type === 'a' && text(node) === en.cpa_updates.official_releases
+    );
+    expect(fallback.props.href).toBe('https://github.com/router-for-me/CLIProxyAPI/releases');
+    await render(
+      flowState({
+        status: updateStatus({
+          release_url: 'javascript:alert(1)',
+        }),
+      })
+    );
+    expect(
+      renderer!.root.findAll((node) => node.type === 'a' && node.props.href === 'javascript:alert(1)')
+    ).toHaveLength(0);
+  });
+
+  it('hides discovery metadata for version B when the prepared intent targets version A', async () => {
+    await render(
+      flowState({
+        stage: 'prepared',
+        unresolved: true,
+        canPrepare: false,
+        canActivate: true,
+        intent: updateIntent({ target_version: '7.2.0' }),
+        status: updateStatus({
+          target_version: '7.3.0',
+          release_notes: '## 7.3.0 Notes\n* feat: version B only change',
+          release_url: 'https://github.com/router-for-me/CLIProxyAPI/releases/tag/v7.3.0',
+          published_at: '2026-12-26T06:00:00Z',
+        }),
+      })
+    );
+    const pageText = text(renderer!.root);
+    expect(pageText).not.toContain('version B only change');
+
+    const openDrawerBtn = renderer!.root.find(
+      (node) => node.type === 'button' && text(node) === en.manager_updates.open_release_drawer
+    );
+    await act(async () => {
+      openDrawerBtn.props.onClick();
+    });
+    const drawer = renderer!.root.findByProps({ 'data-testid': 'cpa-release-drawer' });
+    const drawerText = text(drawer);
+    expect(drawerText).toContain('7.2.0');
+    expect(drawerText).toContain(en.cpa_updates.release_notes_empty);
+    expect(drawerText).not.toContain('version B only change');
+    expect(drawerText).not.toContain(
+      en.cpa_updates.published_at.replace(
+        '{{time}}',
+        formatDateTime(new Date('2026-12-26T06:00:00Z'), 'en')
+      )
+    );
+    const links = drawer.findAllByType('a');
+    expect(links.map((link) => link.props.href)).toEqual([
+      'https://github.com/router-for-me/CLIProxyAPI/releases/tag/v7.2.0',
+    ]);
+  });
+
+  it('offers only the installed release link for an external CPA despite retained discovery notes', async () => {
+    await render(
+      flowState({
+        status: updateStatus({
+          mode: 'external',
+          state: 'managed_externally',
+          release_notes: '* hidden note',
+        }),
+      })
+    );
+    const links = renderer!.root.findAllByType('a');
+    expect(links.map((link) => link.props.href)).toEqual([
+      'https://github.com/router-for-me/CLIProxyAPI/releases/tag/v7.1.0',
+    ]);
+    expect(text(renderer!.root)).not.toContain('hidden note');
+    expect(text(renderer!.root)).not.toContain(en.cpa_updates.update_now_action);
+  });
+
+  it('labels the retained candidate as a previous result after a transport failure while keeping release notes accessible', async () => {
+    await render(
+      flowState({
+        statusError: true,
+        canPrepare: false,
+        status: updateStatus({ release_notes: '* fix: retained note' }),
+      })
+    );
+    expect(text(renderer!.root)).toContain(en.manager_updates.cached_check_result);
+    expect(text(renderer!.root)).toContain('fix: retained note');
+    const openDrawerBtn = renderer!.root.find(
+      (node) => node.type === 'button' && text(node) === en.manager_updates.open_release_drawer
+    );
+    await act(async () => {
+      openDrawerBtn.props.onClick();
+    });
+    const drawer = renderer!.root.findByProps({ 'data-testid': 'cpa-release-drawer' });
+    expect(drawer.findByType('a').props.href).toBe(
+      'https://github.com/router-for-me/CLIProxyAPI/releases/tag/v7.2.0'
+    );
+  });
   it.each([
     'never_checked',
     'up_to_date',
@@ -640,12 +818,12 @@ describe('CPA update product controls', () => {
     ).toHaveLength(0);
   });
 
-  it('displays formatted last_checked in standalone mode, omits it when hideHeaderCheck is set, and hides check in external mode', async () => {
+  it('shows the successful check time in both embedded layouts, but not for external CPA', async () => {
     const validTimestamp = '2026-09-18T12:00:00Z';
     const expectedFormatted = formatDateTime(new Date(validTimestamp), 'en');
     await render(flowState({ status: updateStatus({ last_success_at: validTimestamp }) }));
     expect(text(renderer!.root)).toContain(
-      en.manager_updates.last_checked.replace('{{time}}', expectedFormatted)
+      en.manager_updates.last_successful_check.replace('{{time}}', expectedFormatted)
     );
 
     await act(async () => {
@@ -656,14 +834,14 @@ describe('CPA update product controls', () => {
         />
       );
     });
-    expect(text(renderer!.root)).not.toContain(expectedFormatted);
+    expect(text(renderer!.root)).toContain(expectedFormatted);
     expect(renderer!.root.findAllByType('button').map(text)).not.toContain(en.cpa_updates.check);
 
     await render(
       flowState({ status: updateStatus({ last_success_at: '0001-01-01T00:00:00Z' }) })
     );
     expect(text(renderer!.root)).toContain(en.manager_updates.not_checked);
-    expect(text(renderer!.root)).not.toContain('Last checked:');
+    expect(text(renderer!.root)).not.toContain('Last successful check:');
 
     await render(flowState({ status: updateStatus({ last_success_at: '' }) }));
     expect(text(renderer!.root)).toContain(en.manager_updates.not_checked);

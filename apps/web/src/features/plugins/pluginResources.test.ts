@@ -4,6 +4,7 @@ import {
   classifyPluginStoreOrigin,
   collectPluginResourceEntries,
   CPAMP_PLUGIN_STORE_SOURCE_NAME,
+  DEFAULT_PLUGIN_STORE_SOURCE_URL,
   CPAMP_PLUGIN_STORE_SOURCE_URL,
   CPAMP_PLUGIN_STORE_SOURCE_URLS,
   getPluginConfirmToken,
@@ -53,7 +54,7 @@ const createStoreEntry = (patch: Partial<PluginStoreEntry> = {}): PluginStoreEnt
   storeId: 'official/demo-plugin',
   sourceId: 'official',
   sourceName: 'official',
-  sourceUrl: 'https://example.test/registry.json',
+  sourceUrl: DEFAULT_PLUGIN_STORE_SOURCE_URL,
   id: 'demo-plugin',
   name: 'Demo Plugin',
   description: '',
@@ -198,10 +199,18 @@ describe('plugin resource helpers', () => {
     });
   });
 
-  it('normalizes repository slugs for plugin install confirmation', () => {
+  it('normalizes repository slugs for plugin install confirmation and rejects whitespace-only segments', () => {
     expect(getPluginRepositorySlug('router-for-me/demo.git')).toBe('router-for-me/demo');
     expect(getPluginRepositorySlug('https://github.com/owner/repo.git')).toBe('owner/repo');
+    expect(getPluginRepositorySlug('  owner / repo.git  ')).toBe('owner/repo');
+    expect(getPluginRepositorySlug('   /repo')).toBe('');
+    expect(getPluginRepositorySlug('owner/   ')).toBe('');
+    expect(getPluginRepositorySlug('   /   ')).toBe('');
+    expect(getPluginRepositorySlug('https://github.com/ /repo')).toBe('');
+    expect(getPluginRepositorySlug('https://github.com/owner/   ')).toBe('');
+    expect(getPluginRepositorySlug('owner/.git')).toBe('');
     expect(getPluginConfirmToken(createStoreEntry({ repository: '' }))).toBe('demo-plugin');
+    expect(getPluginConfirmToken(createStoreEntry({ repository: 'owner/   ' }))).toBe('demo-plugin');
   });
 
   it('detects only official router-for-me GitHub repositories as first-party', () => {
@@ -237,15 +246,78 @@ describe('plugin resource helpers', () => {
     expect(isOfficialPlugin(createStoreEntry())).toBe(true);
     expect(isOfficialPlugin(createStoreEntry({ sourceId: 'third-party' }))).toBe(false);
     expect(isOfficialPlugin(createStoreEntry({ repository: 'other/demo' }))).toBe(false);
+    expect(
+      isOfficialPlugin(
+        createStoreEntry({
+          sourceId: 'official',
+          sourceName: 'official',
+          sourceUrl: 'https://example.test/registry.json',
+        })
+      )
+    ).toBe(false);
   });
-  it('recognizes the default plugin store source', () => {
-    expect(isDefaultPluginStoreSource(createStoreEntry({ sourceId: 'official' }))).toBe(true);
-    expect(isDefaultPluginStoreSource(createStoreEntry({ sourceId: '', sourceName: 'Official' }))).toBe(
+  it('recognizes the default plugin store source only with sourceId official and empty or canonical URL', () => {
+    expect(isDefaultPluginStoreSource(createStoreEntry({ sourceId: 'official', sourceUrl: '' }))).toBe(
       true
     );
+    expect(
+      isDefaultPluginStoreSource(
+        createStoreEntry({ sourceId: 'official', sourceUrl: DEFAULT_PLUGIN_STORE_SOURCE_URL })
+      )
+    ).toBe(true);
+    expect(
+      isDefaultPluginStoreSource(
+        createStoreEntry({
+          sourceId: 'official',
+          sourceUrl: 'https://RAW.githubusercontent.com/router-for-me/CLIProxyAPI-Plugins-Store/main/registry.json',
+        })
+      )
+    ).toBe(true);
+    expect(
+      isDefaultPluginStoreSource(
+        createStoreEntry({ sourceId: '', sourceName: 'Official', sourceUrl: '' })
+      )
+    ).toBe(false);
+    expect(
+      isDefaultPluginStoreSource(
+        createStoreEntry({
+          sourceId: 'custom',
+          sourceName: 'official',
+          sourceUrl: DEFAULT_PLUGIN_STORE_SOURCE_URL,
+        })
+      )
+    ).toBe(false);
+    expect(
+      isDefaultPluginStoreSource(
+        createStoreEntry({
+          sourceId: 'official',
+          sourceName: 'official',
+          sourceUrl: 'https://example.test/registry.json',
+        })
+      )
+    ).toBe(false);
+    expect(
+      isDefaultPluginStoreSource(
+        createStoreEntry({
+          sourceId: 'official',
+          sourceName: 'official',
+          sourceUrl: `${DEFAULT_PLUGIN_STORE_SOURCE_URL}?ref=1`,
+        })
+      )
+    ).toBe(false);
     expect(isDefaultPluginStoreSource(createStoreEntry({ sourceId: 'custom', sourceName: 'Custom' }))).toBe(
       false
     );
+    expect(
+      classifyPluginStoreOrigin(
+        createStoreEntry({
+          sourceId: 'official',
+          sourceName: 'official',
+          sourceUrl: 'https://example.test/registry.json',
+          repository: 'https://github.com/router-for-me/plugin-a',
+        })
+      )
+    ).toBe('third-party');
   });
 });
 
