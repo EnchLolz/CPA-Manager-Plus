@@ -2,10 +2,12 @@
  * 全局样式
  */
 
+$include-wrapped: true !default;
+
 @use './variables.scss' as *;
 @use './mixins.scss' as *;
 @use './reset.scss';
-@use './themes.scss';
+@use './themes.scss' with ($include-wrapped: $include-wrapped);
 @use './components.scss';
 @use './layout.scss';
 

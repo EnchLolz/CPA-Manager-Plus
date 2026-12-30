@@ -26,6 +26,7 @@ export interface MonitoringAnalyticsQueryOptions<TReq, TRes> {
   ) => Promise<TRes>;
   enabled?: boolean;
   allowWhenDisabled?: boolean;
+  allowStoredData?: boolean;
   paused?: boolean;
   keepPreviousData?: boolean;
   securityScopeKey?: string;
@@ -57,6 +58,7 @@ export function useMonitoringAnalyticsQuery<TReq, TRes>({
   fetcher,
   enabled: callerEnabled = true,
   allowWhenDisabled = false,
+  allowStoredData = false,
   paused = false,
   keepPreviousData = false,
   securityScopeKey = '',
@@ -68,9 +70,8 @@ export function useMonitoringAnalyticsQuery<TReq, TRes>({
   const serviceBase = availability.serviceBase;
   const analyticsReadable =
     availability.available ||
-    (allowWhenDisabled &&
-      availability.managerServiceAvailable &&
-      availability.reason === 'monitoring_disabled');
+    (availability.managerServiceAvailable &&
+      (allowStoredData || (allowWhenDisabled && availability.reason === 'monitoring_disabled')));
   const enabled = Boolean(callerEnabled && analyticsReadable && serviceBase && request);
   const connectionScope = JSON.stringify([apiBase, serviceBase, managementKey]);
   const swrScopeKey = useMemo(

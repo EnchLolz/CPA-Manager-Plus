@@ -349,6 +349,12 @@ function MainLayoutContent({
   const location = useLocation();
   const navigate = useNavigate();
   const routePathname = stripRouteBase(location.pathname, routeBase);
+  const isShellFreeAnnualReview =
+    !__PANEL_LITE__ &&
+    (routePathname === '/annual-review' ||
+      routePathname === '/annual-review/' ||
+      routePathname === '/annual-story' ||
+      routePathname === '/annual-story/');
 
   const logout = useAuthStore((state) => state.logout);
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
@@ -451,6 +457,9 @@ function MainLayoutContent({
 
   // 将顶部悬浮控制区高度写入 CSS 变量，供移动端粘性元素和浮层避让。
   useLayoutEffect(() => {
+    if (isShellFreeAnnualReview) {
+      return;
+    }
     const updateHeaderHeight = () => {
       const height = headerRef.current?.offsetHeight;
       if (height) {
@@ -476,10 +485,12 @@ function MainLayoutContent({
       }
       window.removeEventListener('resize', updateHeaderHeight);
     };
-  }, []);
-
+  }, [isShellFreeAnnualReview]);
   // 将主内容区的中心点写入 CSS 变量，供底部浮层（配置面板操作栏、提供商导航）对齐到内容区
   useLayoutEffect(() => {
+    if (isShellFreeAnnualReview) {
+      return;
+    }
     const updateContentCenter = () => {
       const el = contentRef.current;
       if (!el) return;
@@ -508,7 +519,7 @@ function MainLayoutContent({
       window.removeEventListener('resize', updateContentCenter);
       document.documentElement.style.removeProperty('--content-center-x');
     };
-  }, []);
+  }, [isShellFreeAnnualReview]);
 
   useEffect(() => {
     if (!languageMenuOpen) {
@@ -1272,6 +1283,19 @@ function MainLayoutContent({
       </div>
     );
   };
+
+  if (isShellFreeAnnualReview) {
+    return (
+      <>
+        {renderRouteElement(location)}
+        {contentFooter ? (
+          <div hidden aria-hidden="true">
+            {contentFooter}
+          </div>
+        ) : null}
+      </>
+    );
+  }
 
   return (
     <div

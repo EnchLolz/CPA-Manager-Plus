@@ -205,6 +205,11 @@ export function DashboardPage() {
       useApiBaseAsCpaBase={useApiBaseAsCpaBase}
       isFullWebHost={isFullWebHost}
       modelPricesAvailable={featureAvailability.modelPricesAvailable}
+      annualReviewAvailable={
+        featureAvailability.requestMonitoringAvailable ||
+        featureAvailability.managerServiceAvailable ||
+        featureAvailability.reason === 'monitoring_disabled'
+      }
     />
   );
 }
@@ -213,10 +218,12 @@ function DashboardPageContent({
   useApiBaseAsCpaBase,
   isFullWebHost,
   modelPricesAvailable,
+  annualReviewAvailable,
 }: {
   useApiBaseAsCpaBase: boolean;
   isFullWebHost: boolean;
   modelPricesAvailable: boolean;
+  annualReviewAvailable: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const isRouteActive = useIsRouteActive();
@@ -1106,6 +1113,17 @@ function DashboardPageContent({
               <IconClock size={14} aria-hidden="true" />
               <span>{t('dashboard.last_refreshed_at', { time: formattedRefreshedTime })}</span>
             </span>
+            {!__PANEL_LITE__ && annualReviewAvailable ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => navigate('/annual-review', { state: { from: '/dashboard' } })}
+                title={t('wrapped.entry_button_tooltip')}
+              >
+                <span>{t('wrapped.entry_button_label')}</span>
+              </Button>
+            ) : null}
             <Button
               variant="secondary"
               size="sm"

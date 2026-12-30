@@ -53,6 +53,16 @@ export default defineConfig(({ mode }) => {
       ...(panelBuild
         ? [
             {
+              name: 'panel-lite-locales',
+              enforce: 'pre' as const,
+              transform(source: string, id: string) {
+                if (!/\/src\/i18n\/locales\/[^/]+\.json$/.test(id)) return;
+                const panelMessages = JSON.parse(source);
+                delete panelMessages.wrapped;
+                return { code: JSON.stringify(panelMessages), map: null };
+              },
+            },
+            {
               name: 'panel-lite-artifact',
               apply: 'build' as const,
               closeBundle() {
@@ -100,7 +110,7 @@ export default defineConfig(({ mode }) => {
       },
       preprocessorOptions: {
         scss: {
-          additionalData: `@use "@/styles/variables" as *;\n@use "@/styles/mixins" as *;\n`,
+          additionalData: `${panelBuild ? '$include-wrapped: false;\n' : ''}@use "@/styles/variables" as *;\n@use "@/styles/mixins" as *;\n`,
         },
       },
     },

@@ -1,0 +1,2381 @@
+import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
+import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import type { AudioEnergy } from './afterEnterScore';
+import {
+  createAttributionArcMaterial,
+  createCometRibbonMaterial,
+  createCosmicHorizonMaterial,
+  createLightNeedleMaterial,
+  createMachinedGlassPrismMaterial,
+  createOpticalPrismMaterial,
+  createOrbitalArcMaterial,
+  createPrecisionLaserMaterial,
+  createPrismBeamMaterial,
+  createRingStardustMaterial,
+  createShockwaveRingMaterial,
+  createSingularityCoreMaterial,
+  createSoftSparkMaterial,
+  createSupernovaCoreMaterial,
+  createTheaterWashMaterial,
+  createWarpStarfieldMaterial,
+} from './afterEnterShaders';
+import type {
+  AfterEnterModel,
+  AfterEnterSceneId,
+  KeycapMaterialId,
+} from './storyModel';
+
+export type ScaleLensId = 'total' | 'cache' | 'input' | 'output' | 'reasoning';
+export type VisualDirectionId = 'prism' | 'orbital' | 'signal';
+
+export interface AfterEnterStageProps {
+  model: AfterEnterModel;
+  scene: AfterEnterSceneId;
+  /** Overarching visual direction: Optical Prism | Precision Orbit | Live Signal */
+  visualDirection?: VisualDirectionId;
+  /** 0..1 trigger progress during Act 00 start */
+  keycapPress: number;
+  /** A preview changes illumination only; only a committed lens changes the ring geometry. */
+  scaleLens?: ScaleLensId;
+  scalePreviewLens?: ScaleLensId | null;
+  scaleRingHitRef?: RefObject<((x: number, y: number) => ScaleLensId | null) | null>;
+  firstLightExitStartedAt?: number | null;
+  firstLightPeakRef?: RefObject<{ x: number; y: number } | null>;
+  /** Act 03: non-null once user clicks a ticket to reveal real model shares */
+  guessedModel?: string | null;
+  /** Act 03: name of model currently auditioned via solo button */
+  soloModelName?: string | null;
+  /** Act 03: incremented each time user clicks a model solo button */
+  soloPulseNonce?: number;
+  /** Act 04: selected hour 0..23 on peak day card — glides 3D 24h sundial beam */
+  selectedDayHour?: number;
+  /** Act 06: true when user reveals public pricing estimate on receipt */
+  receiptPricingRevealed?: boolean;
+  /** Act 07: incremented when user replays the 8-band circadian audio signature */
+  signaturePlayNonce?: number;
+  /** Zero-allocation audio FFT energy sampler from Opus score engine */
+  sampleAudioEnergy?: (out: AudioEnergy) => AudioEnergy;
+  /** True when Act 05 climax drop has exploded into the 3D Comet Supernova */
+  climaxBloomed: boolean;
+  /** True while user holds slow-motion on Act 05 */
+  slowMo: boolean;
+  /** Active collectible finish in Act 07 / 08 */
+  keycapMaterial: KeycapMaterialId;
+  /** Drag yaw/pitch in radians when inspecting the centerpiece in Act 00 / 07 */
+  orbitAngles: { yaw: number; pitch: number };
+  /** Respect reduced-motion preference */
+  reducedMotion: boolean;
+  className?: string;
+}
+
+/**
+ * CPAMP Native 6-Color Dark Prism Palette (mirrored from styles/themes.scss).
+ */
+const CPAMP_PRISM = {
+  blue: 0x60a5fa,
+  cyan: 0x22d3ee,
+  emerald: 0x34d399,
+  violet: 0xa78bfa,
+  amber: 0xfbbf24,
+  rose: 0xf472b6,
+} as const;
+
+const CPAMP_SPECTRUM_HEX = [
+  CPAMP_PRISM.blue,
+  CPAMP_PRISM.cyan,
+  CPAMP_PRISM.emerald,
+  CPAMP_PRISM.violet,
+  CPAMP_PRISM.amber,
+  CPAMP_PRISM.rose,
+] as const;
+
+/** Circadian 8-slot colors: Midnight (Violet/Blue) -> Dawn (Emerald) -> Noon (Cyan/Amber) -> Evening (Rose/Violet) */
+const CIRCADIAN_8_HEX = [
+  CPAMP_PRISM.violet, // 00-03
+  CPAMP_PRISM.blue,   // 03-06
+  CPAMP_PRISM.emerald,// 06-09
+  CPAMP_PRISM.cyan,   // 09-12
+  CPAMP_PRISM.amber,  // 12-15
+  CPAMP_PRISM.rose,   // 15-18
+  CPAMP_PRISM.violet, // 18-21
+  CPAMP_PRISM.blue,   // 21-24
+] as const;
+
+interface SceneCameraTarget {
+  pos: [number, number, number];
+  look: [number, number, number];
+  fov: number;
+  bgHex: number;
+  fogHex: number;
+  fogDensity: number;
+  bloomStrength: number;
+}
+
+export const FIRST_LIGHT_HANDOFF_MS = 560;
+const SCALE_RING_REVEAL_S = 0.08;
+const SCALE_RING_INNER = 2.88;
+const SCALE_RING_OUTER = 3.36;
+
+const SCENE_RIGS: Record<AfterEnterSceneId, SceneCameraTarget> = {
+  overture: {
+    pos: [0, 0.05, 10.6],
+    look: [0, -0.04, 0],
+    fov: 40,
+    bgHex: 0x03050a,
+    fogHex: 0x03050a,
+    fogDensity: 0.016,
+    bloomStrength: 0.22,
+  },
+  first_light: {
+    pos: [0, 0.62, 10.6],
+    look: [0, -0.58, 0],
+    fov: 40,
+    bgHex: 0x03050a,
+    fogHex: 0x03050a,
+    fogDensity: 0.014,
+    bloomStrength: 0.34,
+  },
+  scale: {
+    pos: [0, 0.14, 10.65],
+    look: [0, 0.14, -0.8],
+    fov: 42,
+    bgHex: 0x03050a,
+    fogHex: 0x03050a,
+    fogDensity: 0.014,
+    bloomStrength: 0.24,
+  },
+  guess_lead: {
+    pos: [0, 0.9, 13.0],
+    look: [0, 0.35, 0],
+    fov: 42,
+    bgHex: 0x080614,
+    fogHex: 0x0d091c,
+    fogDensity: 0.024,
+    bloomStrength: 0.3,
+  },
+  remember_day: {
+    pos: [0, 1.1, 13.4],
+    look: [0, 0.2, 0],
+    fov: 42,
+    bgHex: 0x100b07,
+    fogHex: 0x150e09,
+    fogDensity: 0.024,
+    bloomStrength: 0.26,
+  },
+  polyphony: {
+    pos: [0, 0.55, 13.2],
+    look: [0, 0, -2.0],
+    fov: 52,
+    bgHex: 0x05040e,
+    fogHex: 0x080616,
+    fogDensity: 0.022,
+    bloomStrength: 0.4,
+  },
+  receipt: {
+    pos: [0, 0.5, 12.6],
+    look: [0, 0, 0],
+    fov: 42,
+    bgHex: 0x040b12,
+    fogHex: 0x06101a,
+    fogDensity: 0.026,
+    bloomStrength: 0.24,
+  },
+  identity: {
+    pos: [0, 1.1, 11.4],
+    look: [0, -0.1, 0],
+    fov: 39,
+    bgHex: 0x040814,
+    fogHex: 0x040814,
+    fogDensity: 0.022,
+    bloomStrength: 0.32,
+  },
+  after_enter: {
+    pos: [0, 1.15, 12.2],
+    look: [0, 0.15, 0],
+    fov: 40,
+    bgHex: 0x040711,
+    fogHex: 0x050a18,
+    fogDensity: 0.021,
+    bloomStrength: 0.32,
+  },
+};
+
+function getCenterpiecePalette(mat: KeycapMaterialId) {
+  if (mat === 'amber') {
+    return {
+      colorA: CPAMP_PRISM.amber,
+      colorB: CPAMP_PRISM.rose,
+      colorC: CPAMP_PRISM.violet,
+      rim: 0xfffbeb,
+    };
+  }
+  if (mat === 'titanium') {
+    return {
+      colorA: CPAMP_PRISM.blue,
+      colorB: CPAMP_PRISM.cyan,
+      colorC: CPAMP_PRISM.emerald,
+      rim: 0xf8fafc,
+    };
+  }
+  return {
+    colorA: CPAMP_PRISM.blue,
+    colorB: CPAMP_PRISM.cyan,
+    colorC: CPAMP_PRISM.violet,
+    rim: CPAMP_PRISM.amber,
+  };
+}
+
+function hash01(i: number, salt: number): number {
+  const s = Math.sin(i * 127.1 + salt * 311.7) * 43758.5453123;
+  return s - Math.floor(s);
+}
+
+/** Computes visual arc angles for the 4 real Token categories (preserving dominance while keeping small slices legible). */
+function computeTokenArcLayout(model: AfterEnterModel): Array<{
+  id: ScaleLensId | 'other';
+  colorHex: number;
+  startAngle: number;
+  arcAngle: number;
+  midAngle: number;
+}> {
+  const total = Math.max(1, model.totalTokens);
+  const rawCache = Math.max(0, model.cacheReadTokens);
+  const rawOutput = Math.max(0, model.regularOutputTokens);
+  const rawReason = Math.max(0, model.reasoningTokens);
+  const rawOther = Math.max(0, total - rawCache - rawOutput - rawReason);
+
+  // Counter-clockwise from 12 o'clock: cache fills the main sweep while top reads left->right as
+  // input (amber) -> output (cyan) -> reasoning (violet), matching the center lens pills 1-to-1.
+  const items: Array<{ id: ScaleLensId | 'other'; colorHex: number; val: number }> = [
+    { id: 'cache', colorHex: CPAMP_PRISM.blue, val: rawCache },
+    { id: 'reasoning', colorHex: CPAMP_PRISM.violet, val: rawReason },
+    { id: 'output', colorHex: CPAMP_PRISM.cyan, val: rawOutput },
+    { id: 'input', colorHex: CPAMP_PRISM.amber, val: rawOther },
+  ];
+
+  // Tight minimum sliver (2.8%) keeps 0.3% slices legible while preserving clear visual contrast against 6.4%
+  const activeCount = items.filter((it) => it.val > 0).length;
+  const MIN_FRAC = activeCount > 0 ? 0.028 : 0.25;
+  const rawSum = items.reduce((acc, it) => acc + it.val, 0) || 1;
+  const weights = items.map((it) => (it.val > 0 ? Math.max(MIN_FRAC, it.val / rawSum) : 0));
+  const weightSum = weights.reduce((a, b) => a + b, 0) || 1;
+
+  const GAP = 0.042; // clean straight radial gap between flat silk-glass donut segments
+  const activeSegs = weights.filter((w) => w > 0).length;
+  const usableCircle = Math.max(0.5, Math.PI * 2 - activeSegs * GAP);
+
+  let cursor = Math.PI * 0.5; // start cleanly at 12 o'clock
+  return items.map((it, idx) => {
+    const frac = weights[idx] / weightSum;
+    const arc = frac > 0 ? usableCircle * frac : 0;
+    const startAngle = cursor;
+    const midAngle = startAngle + arc * 0.5;
+    if (arc > 0) cursor += arc + GAP;
+    return {
+      id: it.id,
+      colorHex: it.colorHex,
+      startAngle,
+      arcAngle: arc,
+      midAngle,
+    };
+  });
+}
+
+/**
+ * Clean 2D Canvas fallback when WebGL is unavailable.
+ */
+function render2DFallback(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  t: number,
+  scene: AfterEnterSceneId,
+  scaleLens: ScaleLensId
+) {
+  ctx.clearRect(0, 0, w, h);
+  const bg = ctx.createRadialGradient(w * 0.5, h * 0.45, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.8);
+  bg.addColorStop(0, scene === 'remember_day' ? '#1c1209' : scene === 'guess_lead' ? '#120922' : '#081020');
+  bg.addColorStop(1, '#040710');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, h);
+
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+  const r = Math.min(w, h) * 0.24;
+  ctx.strokeStyle =
+    scaleLens === 'cache'
+      ? '#60a5fa'
+      : scaleLens === 'reasoning'
+        ? '#a78bfa'
+        : scaleLens === 'output'
+          ? '#22d3ee'
+          : scaleLens === 'input'
+            ? '#fbbf24'
+            : '#60a5fa';
+  ctx.lineWidth = 2.5;
+  ctx.globalAlpha = 0.55;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, t * 0.15, t * 0.15 + Math.PI * 1.4);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+
+export function AfterEnterStage(props: AfterEnterStageProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const propsRef = useRef<AfterEnterStageProps>(props);
+
+  useLayoutEffect(() => {
+    propsRef.current = props;
+  });
+
+  useEffect(() => {
+    const host = containerRef.current;
+    if (!host) return;
+
+    const mount2DFallback = () => {
+      const canvas = document.createElement('canvas');
+      canvas.style.width = '100%';
+      canvas.style.height = '100%';
+      canvas.style.display = 'block';
+      host.innerHTML = '';
+      host.appendChild(canvas);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return () => {};
+      let raf = 0;
+      const start = performance.now();
+      const draw = (now: number) => {
+        raf = window.requestAnimationFrame(draw);
+        const w = canvas.clientWidth || window.innerWidth;
+        const h = canvas.clientHeight || window.innerHeight;
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        const cur = propsRef.current;
+        render2DFallback(ctx, w, h, (now - start) / 1000, cur.scene, cur.scalePreviewLens ?? cur.scaleLens ?? 'total');
+      };
+      raf = window.requestAnimationFrame(draw);
+      return () => {
+        window.cancelAnimationFrame(raf);
+        if (canvas.parentNode === host) host.removeChild(canvas);
+      };
+    };
+
+    let renderer: THREE.WebGLRenderer | null = null;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: false,
+        powerPreference: 'high-performance',
+        preserveDrawingBuffer: true,
+      });
+    } catch {
+      return mount2DFallback();
+    }
+
+    const gl = renderer.getContext();
+    if (!gl) {
+      renderer.dispose();
+      return mount2DFallback();
+    }
+
+    const width = Math.max(1, host.clientWidth || window.innerWidth);
+    const height = Math.max(1, host.clientHeight || window.innerHeight);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    renderer.setPixelRatio(dpr);
+    renderer.setSize(width, height, false);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.04;
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+    renderer.domElement.style.display = 'block';
+    host.innerHTML = '';
+    host.appendChild(renderer.domElement);
+
+    const scene3d = new THREE.Scene();
+    scene3d.background = new THREE.Color(SCENE_RIGS.overture.bgHex);
+    const fog = new THREE.FogExp2(SCENE_RIGS.overture.fogHex, SCENE_RIGS.overture.fogDensity);
+    scene3d.fog = fog;
+
+    const camera = new THREE.PerspectiveCamera(SCENE_RIGS.overture.fov, width / height, 0.1, 140);
+    camera.position.set(...SCENE_RIGS.overture.pos);
+    const currentLook = new THREE.Vector3(...SCENE_RIGS.overture.look);
+    camera.lookAt(currentLook);
+
+    const disposables: Array<{ dispose: () => void }> = [];
+    const track = <T extends { dispose: () => void }>(res: T): T => {
+      disposables.push(res);
+      return res;
+    };
+
+    let composer: EffectComposer | null = null;
+    let bloomPass: UnrealBloomPass | null = null;
+    try {
+      // Enable 4x hardware MSAA on the EffectComposer target in WebGL2 so curved
+      // 3D rings & optical hairlines stay laser-smooth without jagged stair-stepping.
+      let composerTarget: THREE.WebGLRenderTarget | undefined;
+      if (renderer.capabilities.isWebGL2) {
+        composerTarget = track(
+          new THREE.WebGLRenderTarget(
+            Math.max(1, Math.round(width * dpr)),
+            Math.max(1, Math.round(height * dpr)),
+            {
+              type: THREE.HalfFloatType,
+              samples: 4,
+            }
+          )
+        );
+      }
+      composer = new EffectComposer(renderer, composerTarget);
+      composer.setPixelRatio(dpr);
+      composer.setSize(width, height);
+      composer.addPass(new RenderPass(scene3d, camera));
+      bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(width, height),
+        SCENE_RIGS.overture.bloomStrength,
+        0.5,
+        0.52
+      );
+      composer.addPass(bloomPass);
+      composer.addPass(new OutputPass());
+    } catch {
+      composer = null;
+      bloomPass = null;
+    }
+
+    const initModel = propsRef.current.model;
+
+    // =========================================================================
+    // AMBIENT CONTINUOUS COSMOS: CPAMP 6-COLOR WARP STARFIELD + MIRROR HORIZON
+    // =========================================================================
+    const starCount = 2200;
+    const starPos = new Float32Array(starCount * 3);
+    const starCol = new Float32Array(starCount * 3);
+    const starScale = new Float32Array(starCount);
+    const starPhase = new Float32Array(starCount);
+    const starTmpCol = new THREE.Color();
+
+    for (let i = 0; i < starCount; i++) {
+      const r = 9 + hash01(i, 1) * 44;
+      const theta = hash01(i, 2) * Math.PI * 2;
+      const phi = Math.acos(2 * hash01(i, 3) - 1);
+      starPos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+      starPos[i * 3 + 1] = r * Math.cos(phi) * 0.65 + 1.2;
+      starPos[i * 3 + 2] = (hash01(i, 8) - 0.5) * 60;
+      starScale[i] = 0.4 + hash01(i, 5) * 1.2;
+      starPhase[i] = hash01(i, 6) * Math.PI * 2;
+
+      const pick = hash01(i, 4);
+      if (pick < 0.42) {
+        starTmpCol.setHex(0xe2e8f0);
+      } else {
+        const hex = CPAMP_SPECTRUM_HEX[Math.floor(hash01(i, 9) * CPAMP_SPECTRUM_HEX.length)];
+        starTmpCol.setHex(hex).lerp(new THREE.Color(0xffffff), 0.34);
+      }
+      starCol[i * 3] = starTmpCol.r;
+      starCol[i * 3 + 1] = starTmpCol.g;
+      starCol[i * 3 + 2] = starTmpCol.b;
+    }
+
+    const starGeo = track(new THREE.BufferGeometry());
+    starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+    starGeo.setAttribute('aColor', new THREE.BufferAttribute(starCol, 3));
+    starGeo.setAttribute('aScale', new THREE.BufferAttribute(starScale, 1));
+    starGeo.setAttribute('aPhase', new THREE.BufferAttribute(starPhase, 1));
+    const starMat = track(createWarpStarfieldMaterial());
+    const stars = new THREE.Points(starGeo, starMat);
+    scene3d.add(stars);
+
+    // Direction A volumetric dark theater spotlight & atmospheric wash
+    const theaterWashGeo = track(new THREE.PlaneGeometry(1, 1));
+    const theaterWashMat = track(createTheaterWashMaterial());
+    const theaterWashMesh = new THREE.Mesh(theaterWashGeo, theaterWashMat);
+    theaterWashMesh.frustumCulled = false;
+    theaterWashMesh.renderOrder = -10;
+    scene3d.add(theaterWashMesh);
+
+    const horizonGeo = track(new THREE.PlaneGeometry(58, 58, 1, 1));
+    const horizonMat = track(createCosmicHorizonMaterial());
+    const horizonMesh = new THREE.Mesh(horizonGeo, horizonMat);
+    horizonMesh.rotation.x = -Math.PI / 2;
+    horizonMesh.position.y = -3.1;
+    scene3d.add(horizonMesh);
+
+    const overtureWaveGeo = track(new THREE.PlaneGeometry(2.2, 2.2));
+    const overtureWaveMat = track(createShockwaveRingMaterial(0x2580ff));
+    const overtureWave = new THREE.Mesh(overtureWaveGeo, overtureWaveMat);
+    overtureWave.visible = false;
+    scene3d.add(overtureWave);
+
+    // =========================================================================
+    // ACT 00 / 07 / 08: THREE PURE VISUAL DIRECTIONS (NO COMPETING OVERLAYS!)
+    //   1. prism   — Machined Dark-Obsidian Equilateral Prism + 6 Sharp CPAMP Lasers
+    //   2. orbital — Swiss Astronomical Armillary Dial + 4 Hairline Satellite Orbits
+    //   3. signal  — 6-Channel Live Precision Oscilloscope + Sweeping Playhead
+    // =========================================================================
+    const coreGroup = new THREE.Group();
+    scene3d.add(coreGroup);
+
+    // --- DIRECTION 1: OPTICAL PRISM (Machined dark glass triangle + precision lasers) ---
+    const prismDirGroup = new THREE.Group();
+    coreGroup.add(prismDirGroup);
+
+    const triShape = new THREE.Shape();
+    const triR = 1.04;
+    const triVerts = [
+      new THREE.Vector2(0, triR),
+      new THREE.Vector2(-triR * 0.866, -triR * 0.5),
+      new THREE.Vector2(triR * 0.866, -triR * 0.5),
+    ];
+    const cornerR = 0.085;
+    for (let i = 0; i < 3; i++) {
+      const prev = triVerts[(i + 2) % 3];
+      const curr = triVerts[i];
+      const next = triVerts[(i + 1) % 3];
+      const d1 = new THREE.Vector2().subVectors(prev, curr).normalize();
+      const d2 = new THREE.Vector2().subVectors(next, curr).normalize();
+      const p1 = new THREE.Vector2().copy(curr).addScaledVector(d1, cornerR);
+      const p2 = new THREE.Vector2().copy(curr).addScaledVector(d2, cornerR);
+      if (i === 0) triShape.moveTo(p1.x, p1.y);
+      else triShape.lineTo(p1.x, p1.y);
+      triShape.quadraticCurveTo(curr.x, curr.y, p2.x, p2.y);
+    }
+    triShape.closePath();
+
+    const prismGeo = track(
+      new THREE.ExtrudeGeometry(triShape, {
+        depth: 0.86,
+        bevelEnabled: true,
+        bevelThickness: 0.048,
+        bevelSize: 0.048,
+        bevelSegments: 5,
+        curveSegments: 16,
+      })
+    );
+    prismGeo.center();
+    prismGeo.computeVertexNormals();
+    const prismMat = track(createMachinedGlassPrismMaterial());
+    const prismMesh = new THREE.Mesh(prismGeo, prismMat);
+    prismMesh.renderOrder = 30;
+    prismDirGroup.add(prismMesh);
+
+    // Act 00 Precision Laser Beam & 6-Color CPAMP Dispersion Fan (NO blown-out blob!)
+    const fanGroup = new THREE.Group();
+    prismDirGroup.add(fanGroup);
+
+    const inBeamGeo = track(new THREE.PlaneGeometry(7.2, 0.14));
+    const inBeamMat = track(createPrecisionLaserMaterial(0xe0f2fe, 0.72, 'in'));
+    const inBeam = new THREE.Mesh(inBeamGeo, inBeamMat);
+    inBeam.position.set(-3.92, -0.26, -0.05);
+    inBeam.rotation.z = 0.09;
+    fanGroup.add(inBeam);
+
+    const spectralRays: Array<{ mat: THREE.ShaderMaterial }> = [];
+    const rayAngles = [0.165, 0.095, 0.025, -0.045, -0.115, -0.185];
+    CPAMP_SPECTRUM_HEX.forEach((hex, idx) => {
+      const rayGeo = track(new THREE.PlaneGeometry(7.6, 0.125));
+      const rayMat = track(createPrecisionLaserMaterial(hex, 0.68, 'out'));
+      const rayMesh = new THREE.Mesh(rayGeo, rayMat);
+      const ang = rayAngles[idx];
+      const originX = 0.36;
+      const originY = 0.04 - idx * 0.022;
+      rayMesh.position.set(
+        originX + Math.cos(ang) * 3.8,
+        originY + Math.sin(ang) * 3.8,
+        -0.08 + idx * 0.015
+      );
+      rayMesh.rotation.z = ang;
+      fanGroup.add(rayMesh);
+      spectralRays.push({ mat: rayMat });
+    });
+
+    // --- DIRECTION 2: PRECISION ORBITAL OBSERVATORY (Swiss hairline dial, ZERO solid blocks) ---
+    const orbitalDirGroup = new THREE.Group();
+    coreGroup.add(orbitalDirGroup);
+
+    const obsOuterGeo = track(new THREE.TorusGeometry(1.26, 0.0055, 8, 128));
+    const obsOuterMat = track(
+      new THREE.MeshBasicMaterial({
+        color: 0x94a3b8,
+        transparent: true,
+        opacity: 0.45,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    const obsOuterRing = new THREE.Mesh(obsOuterGeo, obsOuterMat);
+    orbitalDirGroup.add(obsOuterRing);
+
+    const obsInnerDialGeo = track(new THREE.TorusGeometry(1.18, 0.0035, 8, 128));
+    const obsInnerDialMat = track(
+      new THREE.MeshBasicMaterial({
+        color: CPAMP_PRISM.blue,
+        transparent: true,
+        opacity: 0.28,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    orbitalDirGroup.add(new THREE.Mesh(obsInnerDialGeo, obsInnerDialMat));
+
+    // 60 Precision radial ticks (12 monthly major + 48 fine minor) + delicate crosshairs
+    const tickVerts: number[] = [];
+    for (let i = 0; i < 60; i++) {
+      const a = (i / 60) * Math.PI * 2;
+      const isMajor = i % 5 === 0;
+      const r0 = 1.26;
+      const r1 = isMajor ? 1.37 : 1.31;
+      tickVerts.push(Math.cos(a) * r0, Math.sin(a) * r0, 0, Math.cos(a) * r1, Math.sin(a) * r1, 0);
+    }
+    // Whisper-thin crosshair axes
+    tickVerts.push(-1.68, 0, 0, -1.42, 0, 0, 1.42, 0, 0, 1.68, 0, 0);
+    tickVerts.push(0, -1.52, 0, 0, -1.4, 0, 0, 1.4, 0, 0, 1.52, 0);
+    const obsTicksGeo = track(new THREE.BufferGeometry());
+    obsTicksGeo.setAttribute('position', new THREE.Float32BufferAttribute(tickVerts, 3));
+    const obsTicksMat = track(
+      new THREE.LineBasicMaterial({
+        color: 0xcbd5e1,
+        transparent: true,
+        opacity: 0.42,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    orbitalDirGroup.add(new THREE.LineSegments(obsTicksGeo, obsTicksMat));
+
+    // 4 Nested tilted hairline CPAMP orbits + satellite beads
+    const obsSatGeo = track(new THREE.SphereGeometry(0.036, 12, 12));
+    const obsOrbits: Array<{
+      mesh: THREE.Mesh;
+      mat: THREE.ShaderMaterial;
+      sat: THREE.Mesh;
+      satMat: THREE.MeshBasicMaterial;
+      radius: number;
+      speed: number;
+      phase: number;
+    }> = [];
+    const obsSpecs = [
+      { r: 1.06, hex: CPAMP_PRISM.blue, span: 0.42, speed: 0.14, rx: 0.42, ry: 0.25 },
+      { r: 0.85, hex: CPAMP_PRISM.cyan, span: 0.36, speed: -0.18, rx: -0.52, ry: 0.65 },
+      { r: 0.64, hex: CPAMP_PRISM.emerald, span: 0.48, speed: 0.22, rx: 0.32, ry: -0.55 },
+      { r: 0.44, hex: CPAMP_PRISM.violet, span: 0.34, speed: -0.26, rx: -0.28, ry: -0.32 },
+    ];
+    obsSpecs.forEach((sp, idx) => {
+      const geo = track(new THREE.TorusGeometry(sp.r, 0.0068, 8, 108));
+      const mat = track(createOrbitalArcMaterial(sp.hex, sp.span, idx * 0.27, sp.speed));
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.rotation.set(sp.rx, sp.ry, idx * 0.4);
+      orbitalDirGroup.add(mesh);
+
+      const satMat = track(
+        new THREE.MeshBasicMaterial({
+          color: sp.hex,
+          transparent: true,
+          opacity: 0.9,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        })
+      );
+      const sat = new THREE.Mesh(obsSatGeo, satMat);
+      orbitalDirGroup.add(sat);
+      obsOrbits.push({
+        mesh,
+        mat,
+        sat,
+        satMat,
+        radius: sp.r,
+        speed: sp.speed,
+        phase: idx * 1.6,
+      });
+    });
+
+    // Quiet central star singularity
+    const obsStarGeo = track(new THREE.SphereGeometry(0.058, 16, 16));
+    const obsStarMat = track(
+      new THREE.MeshBasicMaterial({
+        color: 0xf8fafc,
+        transparent: true,
+        opacity: 0.95,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    orbitalDirGroup.add(new THREE.Mesh(obsStarGeo, obsStarMat));
+
+    const obsHaloGeo = track(new THREE.SphereGeometry(0.19, 24, 24));
+    const obsHaloMat = track(createSupernovaCoreMaterial());
+    const obsHalo = new THREE.Mesh(obsHaloGeo, obsHaloMat);
+    orbitalDirGroup.add(obsHalo);
+
+    // --- DIRECTION 3: LIVE PRECISION OSCILLOSCOPE (6-channel CPAMP telemetry waveforms) ---
+    const signalDirGroup = new THREE.Group();
+    coreGroup.add(signalDirGroup);
+
+    const SIG_W = 11.4;
+    const SIG_SEGS = 148;
+    // Hardware graticule: zero baseline + ±0.74 reference hairlines + 13 vertical division ticks
+    const gratVerts: number[] = [
+      -SIG_W * 0.5, 0, -0.1, SIG_W * 0.5, 0, -0.1,
+      -SIG_W * 0.5, 0.72, -0.1, SIG_W * 0.5, 0.72, -0.1,
+      -SIG_W * 0.5, -0.72, -0.1, SIG_W * 0.5, -0.72, -0.1,
+    ];
+    for (let i = 0; i <= 12; i++) {
+      const gx = -SIG_W * 0.5 + (i / 12) * SIG_W;
+      const tickH = i % 3 === 0 ? 0.14 : 0.06;
+      gratVerts.push(gx, -tickH, -0.1, gx, tickH, -0.1);
+    }
+    const gratGeo = track(new THREE.BufferGeometry());
+    gratGeo.setAttribute('position', new THREE.Float32BufferAttribute(gratVerts, 3));
+    const gratMat = track(
+      new THREE.LineBasicMaterial({
+        color: 0x64748b,
+        transparent: true,
+        opacity: 0.24,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    signalDirGroup.add(new THREE.LineSegments(gratGeo, gratMat));
+
+    // Precompute real annual monthly envelope (12 normalized points) to shape the live signal
+    const annualEnv = new Float32Array(SIG_SEGS + 1);
+    const srcTowers = initModel.cityTowers;
+    for (let i = 0; i <= SIG_SEGS; i++) {
+      const u = i / SIG_SEGS;
+      const edgeEnv = Math.sin(u * Math.PI);
+      const tIdx = srcTowers.length > 0 ? Math.min(srcTowers.length - 1, Math.floor(u * srcTowers.length)) : 0;
+      const dataMag = srcTowers.length > 0 ? 0.34 + Math.min(1, srcTowers[tIdx].heightNorm) * 0.66 : 0.55;
+      annualEnv[i] = Math.pow(edgeEnv, 0.68) * dataMag;
+    }
+    // Smooth the annual envelope into silky analog oscilloscope flow
+    for (let pass = 0; pass < 4; pass++) {
+      for (let i = 1; i < SIG_SEGS; i++) {
+        annualEnv[i] = annualEnv[i - 1] * 0.25 + annualEnv[i] * 0.5 + annualEnv[i + 1] * 0.25;
+      }
+    }
+
+    const sigWaveDotGeo = track(new THREE.SphereGeometry(0.038, 12, 12));
+    const signalChannels: Array<{
+      line: THREE.Line;
+      positions: Float32Array;
+      mat: THREE.LineBasicMaterial;
+      dot: THREE.Mesh;
+      dotMat: THREE.MeshBasicMaterial;
+      freq: number;
+      speed: number;
+      phase: number;
+      amp: number;
+      yOff: number;
+    }> = [];
+
+    CPAMP_SPECTRUM_HEX.forEach((hex, idx) => {
+      const positions = new Float32Array((SIG_SEGS + 1) * 3);
+      for (let i = 0; i <= SIG_SEGS; i++) {
+        positions[i * 3] = -SIG_W * 0.5 + (i / SIG_SEGS) * SIG_W;
+        positions[i * 3 + 1] = 0;
+        positions[i * 3 + 2] = (idx - 2.5) * 0.04;
+      }
+      const geo = track(new THREE.BufferGeometry());
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      const mat = track(
+        new THREE.LineBasicMaterial({
+          color: hex,
+          transparent: true,
+          opacity: idx === 1 || idx === 2 || idx === 4 ? 0.88 : 0.72,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        })
+      );
+      const line = new THREE.Line(geo, mat);
+      signalDirGroup.add(line);
+
+      const dotMat = track(
+        new THREE.MeshBasicMaterial({
+          color: hex,
+          transparent: true,
+          opacity: 0.95,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        })
+      );
+      const dot = new THREE.Mesh(sigWaveDotGeo, dotMat);
+      signalDirGroup.add(dot);
+
+      signalChannels.push({
+        line,
+        positions,
+        mat,
+        dot,
+        dotMat,
+        freq: 2.1 + idx * 0.65,
+        speed: 1.05 + idx * 0.24,
+        phase: idx * 1.15,
+        amp: 0.32 + (idx % 3) * 0.14,
+        yOff: (idx - 2.5) * 0.14,
+      });
+    });
+
+    // Sweeping vertical playhead hairline
+    const playheadGeo = track(new THREE.BufferGeometry());
+    playheadGeo.setAttribute('position', new THREE.Float32BufferAttribute([0, -0.84, 0.14, 0, 0.84, 0.14], 3));
+    const playheadMat = track(
+      new THREE.LineBasicMaterial({
+        color: 0xe0f2fe,
+        transparent: true,
+        opacity: 0.55,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    const playheadLine = new THREE.Line(playheadGeo, playheadMat);
+    signalDirGroup.add(playheadLine);
+
+    // Act 02 Signal-Mode 4-Channel Attribution Lanes (replaces Ring when visualDirection === 'signal')
+    const signalAttrGroup = new THREE.Group();
+    scene3d.add(signalAttrGroup);
+    const attrSigLanes: Array<{
+      id: ScaleLensId | 'other';
+      line: THREE.Line;
+      positions: Float32Array;
+      mat: THREE.LineBasicMaterial;
+      shareWeight: number;
+      baseY: number;
+      focusSmooth: number;
+    }> = [];
+    const totalTokSafe = Math.max(1, initModel.totalTokens);
+    const laneDefs: Array<{ id: ScaleLensId | 'other'; hex: number; val: number; baseY: number }> = [
+      { id: 'cache', hex: CPAMP_PRISM.emerald, val: initModel.cacheReadTokens, baseY: 1.55 },
+      { id: 'output', hex: CPAMP_PRISM.cyan, val: initModel.regularOutputTokens, baseY: 0.55 },
+      { id: 'reasoning', hex: CPAMP_PRISM.violet, val: initModel.reasoningTokens, baseY: -0.55 },
+      {
+        id: 'other',
+        hex: CPAMP_PRISM.amber,
+        val: Math.max(0, totalTokSafe - initModel.cacheReadTokens - initModel.regularOutputTokens - initModel.reasoningTokens),
+        baseY: -1.55,
+      },
+    ];
+    laneDefs.forEach((ld) => {
+      const positions = new Float32Array((SIG_SEGS + 1) * 3);
+      const geo = track(new THREE.BufferGeometry());
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      const mat = track(
+        new THREE.LineBasicMaterial({
+          color: ld.hex,
+          transparent: true,
+          opacity: 0.85,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        })
+      );
+      const line = new THREE.Line(geo, mat);
+      signalAttrGroup.add(line);
+      attrSigLanes.push({
+        id: ld.id,
+        line,
+        positions,
+        mat,
+        shareWeight: Math.max(0.14, Math.sqrt(Math.max(0, ld.val) / totalTokSafe)),
+        baseY: ld.baseY,
+        focusSmooth: 1.0,
+      });
+    });
+
+    // Act 07 / 08: 8 Real 3-Hour Circadian Time-Band Orbital Tracks (00-03 .. 21-24)
+    const circadianGroup = new THREE.Group();
+    coreGroup.add(circadianGroup);
+
+    const nodeGeo = track(new THREE.SphereGeometry(0.068, 10, 10));
+    const sigOrbits: Array<{
+      mesh: THREE.Mesh;
+      mat: THREE.ShaderMaterial;
+      node: THREE.Mesh;
+      nodeMat: THREE.MeshBasicMaterial;
+      radius: number;
+      speed: number;
+      phase: number;
+      intensity: number;
+      bucket: number;
+    }> = [];
+
+    initModel.signatureSlots.forEach((slot, idx) => {
+      const hex = CIRCADIAN_8_HEX[slot.bucket % CIRCADIAN_8_HEX.length];
+      const radius = 1.9 + idx * 0.24;
+      const arcSpan = 0.24 + slot.intensity * 0.55;
+      const phase = idx / 8 + slot.noteDegree * 0.05;
+      const speed = (idx % 2 === 0 ? 1 : -1) * (0.08 + slot.intensity * 0.14);
+      const tiltX = 0.28 + (idx % 4) * 0.26;
+      const tiltY = (idx * Math.PI) / 4;
+
+      const geo = track(new THREE.TorusGeometry(radius, 0.011 + slot.intensity * 0.01, 8, 96));
+      const mat = track(createOrbitalArcMaterial(hex, arcSpan, phase, speed));
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.rotation.set(tiltX, tiltY, idx * 0.35);
+      circadianGroup.add(mesh);
+
+      const nodeMat = track(
+        new THREE.MeshBasicMaterial({
+          color: hex,
+          transparent: true,
+          opacity: 0.85,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        })
+      );
+      const node = new THREE.Mesh(nodeGeo, nodeMat);
+      circadianGroup.add(node);
+
+      sigOrbits.push({
+        mesh,
+        mat,
+        node,
+        nodeMat,
+        radius,
+        speed,
+        phase: phase * Math.PI * 2,
+        intensity: slot.intensity,
+        bucket: slot.bucket,
+      });
+    });
+
+    // =========================================================================
+    // ACT 02 (SCALE): LIVE 3D PROPORTIONAL TOKEN RING + ACT 01->02 SINGULARITY BURST
+    // =========================================================================
+    const SCALE_RING_Y = 0.14;
+    const SCALE_RING_Z = -0.8;
+
+    const attributionGroup = new THREE.Group();
+    attributionGroup.position.set(0, SCALE_RING_Y, SCALE_RING_Z);
+    scene3d.add(attributionGroup);
+
+    // 72-tick precision optical observatory dial cleanly framing the outer perimeter (no competing rails)
+    const TICK_COUNT = 72;
+    const tickPositions = new Float32Array(TICK_COUNT * 2 * 3);
+    for (let i = 0; i < TICK_COUNT; i++) {
+      const a = (i / TICK_COUNT) * Math.PI * 2;
+      const isMajor = i % 6 === 0;
+      const r0 = isMajor ? 3.74 : 3.78;
+      const r1 = isMajor ? 3.9 : 3.84;
+      const base = i * 6;
+      tickPositions[base] = Math.cos(a) * r0;
+      tickPositions[base + 1] = Math.sin(a) * r0;
+      tickPositions[base + 2] = 0;
+      tickPositions[base + 3] = Math.cos(a) * r1;
+      tickPositions[base + 4] = Math.sin(a) * r1;
+      tickPositions[base + 5] = 0;
+    }
+    const attrDialGeo = track(new THREE.BufferGeometry());
+    attrDialGeo.setAttribute('position', new THREE.BufferAttribute(tickPositions, 3));
+    const attrDialMat = track(
+      new THREE.LineBasicMaterial({
+        color: 0x7dd3fc,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    const attrDialTicks = new THREE.LineSegments(attrDialGeo, attrDialMat);
+    attributionGroup.add(attrDialTicks);
+
+    const attrSectorPlaneGeo = track(new THREE.PlaneGeometry(9.2, 9.2));
+    const attrLayout = computeTokenArcLayout(initModel);
+    const attrArcs: Array<{
+      id: ScaleLensId | 'other';
+      mesh: THREE.Mesh;
+      mat: THREE.ShaderMaterial;
+      startAngle: number;
+      arcAngle: number;
+      midAngle: number;
+      colorHex: number;
+      focusSmooth: number;
+      activeSmooth: number;
+      innerRSmooth: number;
+      outerRSmooth: number;
+      revealDelay: number;
+      revealSmooth: number;
+    }> = [];
+
+    attrLayout.forEach((seg, idx) => {
+      if (seg.arcAngle <= 0.005) return;
+      const innerColorHex =
+        seg.id === 'cache'
+          ? 0x2563eb
+          : seg.id === 'input'
+            ? 0xf59e0b
+            : seg.id === 'reasoning'
+              ? 0x8b5cf6
+              : 0x06b6d4;
+      const outerColorHex =
+        seg.id === 'cache'
+          ? CPAMP_PRISM.blue
+          : seg.id === 'input'
+            ? CPAMP_PRISM.amber
+            : seg.id === 'reasoning'
+              ? CPAMP_PRISM.violet
+              : CPAMP_PRISM.cyan;
+
+      const mat = track(
+        createAttributionArcMaterial(innerColorHex, outerColorHex, seg.startAngle, seg.arcAngle, SCALE_RING_INNER, SCALE_RING_OUTER)
+      );
+      const mesh = new THREE.Mesh(attrSectorPlaneGeo, mat);
+      mesh.renderOrder = 1;
+      attributionGroup.add(mesh);
+
+      attrArcs.push({
+        id: seg.id,
+        mesh,
+        mat,
+        startAngle: seg.startAngle,
+        arcAngle: seg.arcAngle,
+        midAngle: seg.midAngle,
+        colorHex: outerColorHex,
+        focusSmooth: 1.0,
+        activeSmooth: 0.0,
+        innerRSmooth: SCALE_RING_INNER,
+        outerRSmooth: SCALE_RING_OUTER,
+        revealDelay: idx * 0.075,
+        revealSmooth: 1.0,
+      });
+    });
+
+    const ringRaycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+    const inverseRingTransform = new THREE.Matrix4();
+    const localRay = new THREE.Ray();
+    const ringPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+    const localHit = new THREE.Vector3();
+    const ringHitRef = propsRef.current.scaleRingHitRef;
+    if (ringHitRef) {
+      ringHitRef.current = (clientX, clientY) => {
+        if (propsRef.current.scene !== 'scale' || !attributionGroup.visible || attrAlpha < 0.3) return null;
+        const rect = host.getBoundingClientRect();
+        pointerNdc.set(((clientX - rect.left) / rect.width) * 2 - 1, 1 - ((clientY - rect.top) / rect.height) * 2);
+        ringRaycaster.setFromCamera(pointerNdc, camera);
+        inverseRingTransform.copy(attributionGroup.matrixWorld).invert();
+        localRay.copy(ringRaycaster.ray).applyMatrix4(inverseRingTransform);
+        if (!localRay.intersectPlane(ringPlane, localHit)) return null;
+        const radius = Math.hypot(localHit.x, localHit.y);
+        const angle = Math.atan2(localHit.y, localHit.x);
+        for (const arc of attrArcs) {
+          if (arc.id === 'other' || arc.revealSmooth <= 0.02) continue;
+          if (radius < arc.innerRSmooth - 0.14 || radius > arc.outerRSmooth + 0.18) continue;
+          const offset = THREE.MathUtils.euclideanModulo(angle - arc.startAngle, Math.PI * 2);
+          const span = arc.arcAngle * arc.revealSmooth;
+          if (offset <= span || offset >= Math.PI * 2 - 0.018 || offset <= span + 0.018) return arc.id;
+        }
+        return null;
+      };
+    }
+
+    // Free-floating optical stardust particles inside/around the silk-glass ring (Act 01 visual continuity)
+    const RING_DUST_TOTAL = 620;
+    const totalArcSpan = Math.max(0.01, attrArcs.reduce((acc, a) => acc + a.arcAngle, 0));
+    const ringDustMeta: Array<{
+      arcIdx: number;
+      angFrac: number;
+      radFrac: number;
+      isOuterMist: boolean;
+      phase: number;
+      speed: number;
+      baseAlpha: number;
+    }> = [];
+
+    const dustPositionsList: number[] = [];
+    const dustColorsList: number[] = [];
+    const dustSizesList: number[] = [];
+    const dustAlphasList: number[] = [];
+    const dustColTmp = new THREE.Color();
+    const dustIceCol = new THREE.Color(0xf0f9ff);
+
+    attrArcs.forEach((arc, arcIdx) => {
+      const share = arc.arcAngle / totalArcSpan;
+      const count = Math.max(26, Math.round(RING_DUST_TOTAL * share));
+      for (let j = 0; j < count; j++) {
+        const seed = arcIdx * 1009 + j;
+        const isOuterMist = hash01(seed, 71) > 0.86;
+        // Keep a clean margin inside each segment's straight cut ends so black gaps stay crisp
+        const angFrac = 0.04 + hash01(seed, 72) * 0.92;
+        const radFrac = isOuterMist
+          ? 1.01 + hash01(seed, 73) * 0.24
+          : 0.16 + Math.pow(hash01(seed, 73), 0.72) * 0.82;
+        const phase = hash01(seed, 74) * Math.PI * 2;
+        const speed = 0.45 + hash01(seed, 75) * 1.15;
+        const isBrightStar = hash01(seed, 76) > 0.84;
+        const size = isOuterMist
+          ? 1.1 + hash01(seed, 77) * 1.5
+          : isBrightStar
+            ? 2.2 + hash01(seed, 77) * 1.9
+            : 1.0 + hash01(seed, 77) * 1.6;
+        const baseAlpha = isOuterMist
+          ? 0.2 + hash01(seed, 78) * 0.3
+          : isBrightStar
+            ? 0.56 + hash01(seed, 78) * 0.36
+            : 0.24 + hash01(seed, 78) * 0.42;
+
+        dustColTmp.setHex(arc.colorHex);
+        if (isBrightStar) dustColTmp.lerp(dustIceCol, 0.42);
+
+        const ang = arc.startAngle + angFrac * arc.arcAngle;
+        const rInit = arc.innerRSmooth + radFrac * (arc.outerRSmooth - arc.innerRSmooth);
+        dustPositionsList.push(Math.cos(ang) * rInit, Math.sin(ang) * rInit, (hash01(seed, 79) - 0.5) * 0.06);
+        dustColorsList.push(dustColTmp.r, dustColTmp.g, dustColTmp.b);
+        dustSizesList.push(size);
+        dustAlphasList.push(baseAlpha);
+        ringDustMeta.push({ arcIdx, angFrac, radFrac, isOuterMist, phase, speed, baseAlpha });
+      }
+    });
+
+    const ringDustPosArr = new Float32Array(dustPositionsList);
+    const ringDustAlphaArr = new Float32Array(dustAlphasList);
+    const ringDustGeo = track(new THREE.BufferGeometry());
+    ringDustGeo.setAttribute('position', new THREE.BufferAttribute(ringDustPosArr, 3));
+    ringDustGeo.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(dustColorsList), 3));
+    ringDustGeo.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(dustSizesList), 1));
+    ringDustGeo.setAttribute('aAlpha', new THREE.BufferAttribute(ringDustAlphaArr, 1));
+    const ringDustMat = track(createRingStardustMaterial());
+    const ringDustPts = new THREE.Points(ringDustGeo, ringDustMat);
+    ringDustPts.renderOrder = 2;
+    attributionGroup.add(ringDustPts);
+
+    // The same light travels from the Act 01 summit and opens the Act 02 ring.
+    const scaleIntroGroup = new THREE.Group();
+    scaleIntroGroup.position.z = SCALE_RING_Z;
+    scaleIntroGroup.visible = false;
+    scene3d.add(scaleIntroGroup);
+
+    const scaleCoreMat = track(createSingularityCoreMaterial());
+    const scaleCoreMesh = new THREE.Mesh(track(new THREE.PlaneGeometry(3.2, 2.2)), scaleCoreMat);
+    scaleIntroGroup.add(scaleCoreMesh);
+    const handoffProjection = new THREE.Vector3();
+    const handoffOrigin = new THREE.Vector3();
+
+    const scaleWaveMat = track(createShockwaveRingMaterial(CPAMP_PRISM.blue));
+    const scaleWave = new THREE.Mesh(track(new THREE.PlaneGeometry(2, 2)), scaleWaveMat);
+    scaleIntroGroup.add(scaleWave);
+
+    // =========================================================================
+    // ACT 03 (GUESS THE LEAD): 3D MODEL-SHARE GRAVITY ORBS ALIGNED ABOVE TICKETS
+    // =========================================================================
+    const duelGroup = new THREE.Group();
+    scene3d.add(duelGroup);
+
+    const duelCoreRaw = new THREE.OctahedronGeometry(0.55, 0);
+    const duelCoreGeo = track(duelCoreRaw.toNonIndexed());
+    duelCoreRaw.dispose();
+    duelCoreGeo.computeVertexNormals();
+    const duelRingGeo = track(new THREE.TorusGeometry(0.95, 0.018, 10, 80));
+    const duelCrownGeo = track(new THREE.TorusGeometry(1.26, 0.015, 8, 96));
+    const duelPulseGeo = track(new THREE.PlaneGeometry(2.2, 2.2));
+
+    const duelOrbs: Array<{
+      name: string;
+      isWinner: boolean;
+      sharePct: number;
+      group: THREE.Group;
+      core: THREE.Mesh;
+      coreMat: THREE.ShaderMaterial;
+      ring: THREE.Mesh;
+      ringMat: THREE.ShaderMaterial;
+      crown: THREE.Mesh;
+      crownMat: THREE.ShaderMaterial;
+      pulseMesh: THREE.Mesh;
+      pulseMat: THREE.ShaderMaterial;
+      baseX: number;
+      pulseAge: number;
+    }> = [];
+
+    const candidates = initModel.ticketCandidates.slice(0, 3);
+    const orbXSlots = candidates.length === 1 ? [0] : candidates.length === 2 ? [-2.7, 2.7] : [-4.1, 0, 4.1];
+
+    candidates.forEach((cand, idx) => {
+      const grp = new THREE.Group();
+      const baseX = orbXSlots[idx] ?? 0;
+      grp.position.set(baseX, 2.35, -0.5);
+      duelGroup.add(grp);
+
+      const hex = new THREE.Color(cand.colorHex).getHex();
+      const coreMat = track(createOpticalPrismMaterial());
+      (coreMat.uniforms.uColorA.value as THREE.Color).setHex(hex);
+      (coreMat.uniforms.uColorB.value as THREE.Color).setHex(cand.isWinner ? CPAMP_PRISM.amber : CPAMP_PRISM.cyan);
+      (coreMat.uniforms.uColorC.value as THREE.Color).setHex(hex);
+      const core = new THREE.Mesh(duelCoreGeo, coreMat);
+      grp.add(core);
+
+      const ringMat = track(createOrbitalArcMaterial(hex, 0.62, idx * 0.3, 0.14));
+      const ring = new THREE.Mesh(duelRingGeo, ringMat);
+      ring.rotation.x = 0.55;
+      grp.add(ring);
+
+      const crownMat = track(createOrbitalArcMaterial(CPAMP_PRISM.amber, 0.85, 0, -0.1));
+      const crown = new THREE.Mesh(duelCrownGeo, crownMat);
+      crown.rotation.x = 0.35;
+      grp.add(crown);
+
+      const pulseMat = track(createShockwaveRingMaterial(hex));
+      const pulseMesh = new THREE.Mesh(duelPulseGeo, pulseMat);
+      pulseMesh.visible = false;
+      grp.add(pulseMesh);
+
+      duelOrbs.push({
+        name: cand.model.name,
+        isWinner: cand.isWinner,
+        sharePct: cand.model.share_pct,
+        group: grp,
+        core,
+        coreMat,
+        ring,
+        ringMat,
+        crown,
+        crownMat,
+        pulseMesh,
+        pulseMat,
+        baseX,
+        pulseAge: 99,
+      });
+    });
+
+    // =========================================================================
+    // ACT 04 (REMEMBER THE DAY): INTERACTIVE 24-HOUR CELESTIAL SUNDIAL ARCH
+    // =========================================================================
+    const sundialGroup = new THREE.Group();
+    sundialGroup.position.set(0, -0.95, -1.5);
+    scene3d.add(sundialGroup);
+
+    const ARCH_R = 4.45;
+    const archRailGeo = track(new THREE.TorusGeometry(ARCH_R, 0.016, 8, 96, Math.PI));
+    const archRailMat = track(createOrbitalArcMaterial(CPAMP_PRISM.amber, 0.92, 0, 0.02));
+    const archRail = new THREE.Mesh(archRailGeo, archRailMat);
+    sundialGroup.add(archRail);
+
+    const hourNeedleGeo = track(new THREE.BoxGeometry(0.065, 1.0, 0.065));
+    const sundialNeedles: Array<{
+      pivot: THREE.Group;
+      mesh: THREE.Mesh;
+      mat: THREE.ShaderMaterial;
+      hour: number;
+      baseLen: number;
+    }> = [];
+
+    const maxPeakDayH = Math.max(1, ...initModel.peakDayHourly);
+    for (let hour = 0; hour < 24; hour++) {
+      // 00:00 on left (PI) -> 12:00 at top (PI/2) -> 23:00 on right (0)
+      const angle = Math.PI * (1 - hour / 23);
+      const val = initModel.hasPeakDayHourly ? initModel.peakDayHourly[hour] ?? 0 : 0;
+      const norm = val > 0 ? Math.pow(val / maxPeakDayH, 0.65) : 0;
+      const isPeakH = initModel.hasPeakDayHourly && hour === initModel.peakDayHourPeak && val > 0;
+      const baseLen = val > 0 ? 0.28 + norm * 1.15 : 0.12;
+      const hex = isPeakH ? CPAMP_PRISM.amber : val > 0 ? CPAMP_PRISM.rose : CPAMP_PRISM.blue;
+
+      const pivot = new THREE.Group();
+      pivot.position.set(Math.cos(angle) * ARCH_R, Math.sin(angle) * ARCH_R, 0);
+      pivot.rotation.z = angle - Math.PI / 2;
+      sundialGroup.add(pivot);
+
+      const mat = track(createLightNeedleMaterial(hex, isPeakH));
+      const mesh = new THREE.Mesh(hourNeedleGeo, mat);
+      mesh.position.y = baseLen * 0.5;
+      mesh.scale.y = baseLen;
+      pivot.add(mesh);
+
+      sundialNeedles.push({ pivot, mesh, mat, hour, baseLen });
+    }
+
+    // Interactive warm spotlight beam locking to selectedDayHour (0..23)
+    const sunBeaconPivot = new THREE.Group();
+    sundialGroup.add(sunBeaconPivot);
+    const sunRayGeo = track(new THREE.PlaneGeometry(5.2, 0.72));
+    const sunRayMat = track(createPrismBeamMaterial(CPAMP_PRISM.amber, 0.52));
+    const sunRayMesh = new THREE.Mesh(sunRayGeo, sunRayMat);
+    sunRayMesh.position.set(-2.6, 0, -0.05);
+    sunBeaconPivot.add(sunRayMesh);
+
+    const sunDotGeo = track(new THREE.SphereGeometry(0.11, 14, 14));
+    const sunDotMat = track(
+      new THREE.MeshBasicMaterial({
+        color: CPAMP_PRISM.amber,
+        transparent: true,
+        opacity: 0.95,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    const sunDot = new THREE.Mesh(sunDotGeo, sunDotMat);
+    sunBeaconPivot.add(sunDot);
+
+    // =========================================================================
+    // ACT 05 (POLYPHONY): PURE OBSIDIAN REAL-MODEL 6-COLOR COMET SUPERNOVA
+    // =========================================================================
+    const burstGroup = new THREE.Group();
+    scene3d.add(burstGroup);
+
+    const supernovaCoreGeo = track(new THREE.SphereGeometry(0.9, 32, 32));
+    const supernovaCoreMat = track(createSupernovaCoreMaterial());
+    const supernovaCore = new THREE.Mesh(supernovaCoreGeo, supernovaCoreMat);
+    burstGroup.add(supernovaCore);
+
+    const shockRings: Array<{ mesh: THREE.Mesh; mat: THREE.ShaderMaterial; delay: number }> = [];
+    const shockGeo = track(new THREE.PlaneGeometry(2.2, 2.2));
+    [CPAMP_PRISM.amber, CPAMP_PRISM.rose, CPAMP_PRISM.cyan].forEach((hex, idx) => {
+      const sMat = track(createShockwaveRingMaterial(hex));
+      const sMesh = new THREE.Mesh(shockGeo, sMat);
+      sMesh.visible = false;
+      burstGroup.add(sMesh);
+      shockRings.push({ mesh: sMesh, mat: sMat, delay: idx * 0.16 });
+    });
+
+    interface BurstCometItem {
+      mat: THREE.ShaderMaterial;
+      headSprite: THREE.Points;
+      headMat: THREE.ShaderMaterial;
+      curve: THREE.CatmullRomCurve3;
+      activeAtPeak: boolean;
+      delay: number;
+    }
+
+    const burstComets: BurstCometItem[] = [];
+    const traces = initModel.burstTracks.slice(0, 72);
+    const burstCount = Math.max(24, traces.length);
+
+    for (let i = 0; i < burstCount; i++) {
+      const trace = traces[i];
+      const activeAtPeak = trace ? trace.activeAtPeak : i < Math.max(8, initModel.peakConcurrency);
+      const goldenAngle = i * 2.399963229728653;
+      const phi = Math.acos(1 - (2 * (i + 0.5)) / burstCount);
+      const dir = new THREE.Vector3(
+        Math.sin(phi) * Math.cos(goldenAngle),
+        Math.cos(phi) * 0.85,
+        Math.sin(phi) * Math.sin(goldenAngle)
+      ).normalize();
+
+      const len = activeAtPeak ? 4.9 + hash01(i, 11) * 3.8 : 2.8 + hash01(i, 12) * 2.5;
+      const tangent = new THREE.Vector3(-dir.z, 0.25, dir.x).normalize();
+      const bitangent = new THREE.Vector3().crossVectors(dir, tangent).normalize();
+      const swirl = (activeAtPeak ? 0.92 : 1.32) * (i % 2 === 0 ? 1 : -1);
+
+      const p0 = dir.clone().multiplyScalar(0.18);
+      const p1 = dir.clone().multiplyScalar(len * 0.34).addScaledVector(tangent, swirl * 0.45);
+      const p2 = dir.clone().multiplyScalar(len * 0.72).addScaledVector(tangent, swirl * 0.72).addScaledVector(bitangent, swirl * 0.28);
+      const p3 = dir.clone().multiplyScalar(len).addScaledVector(tangent, swirl * 0.35);
+
+      const curve = new THREE.CatmullRomCurve3([p0, p1, p2, p3]);
+      const tubeGeo = track(new THREE.TubeGeometry(curve, 24, activeAtPeak ? 0.026 : 0.014, 6, false));
+
+      // Color each comet strictly by its REAL model color from burstTracks!
+      const colorHex = trace
+        ? new THREE.Color(trace.colorHex).getHex()
+        : CPAMP_SPECTRUM_HEX[i % CPAMP_SPECTRUM_HEX.length];
+      const mat = track(createCometRibbonMaterial(new THREE.Color(colorHex), activeAtPeak, hash01(i, 17)));
+      const mesh = new THREE.Mesh(tubeGeo, mat);
+      burstGroup.add(mesh);
+
+      const headGeo = track(new THREE.BufferGeometry());
+      headGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([p3.x, p3.y, p3.z]), 3));
+      headGeo.setAttribute('aScale', new THREE.BufferAttribute(new Float32Array([activeAtPeak ? 1.2 : 0.72]), 1));
+      const headMat = track(createSoftSparkMaterial(colorHex, activeAtPeak ? 0.65 : 0.38, activeAtPeak ? 0.78 : 0.36));
+      const headSprite = new THREE.Points(headGeo, headMat);
+      burstGroup.add(headSprite);
+
+      burstComets.push({
+        mat,
+        headSprite,
+        headMat,
+        curve,
+        activeAtPeak,
+        delay: (i % 14) * 0.022,
+      });
+    }
+
+    // =========================================================================
+    // ACT 06 (RECEIPT): CLEAN HORIZONTAL ATTRIBUTION LIGHT-RIBBONS
+    // =========================================================================
+    const receiptGroup = new THREE.Group();
+    receiptGroup.position.set(0, 0.1, -1.6);
+    scene3d.add(receiptGroup);
+
+    const receiptBars: Array<{ mat: THREE.ShaderMaterial; isGoldAccent: boolean }> = [];
+    const barSpecs = [
+      { y: 1.55, w: 7.2 + initModel.cacheHitRatio * 6.5, hex: CPAMP_PRISM.emerald, gold: false },
+      ...initModel.models.slice(0, 3).map((m, idx) => ({
+        y: 0.45 - idx * 1.05,
+        w: 5.5 + (m.share_pct / 100) * 9.0,
+        hex: CPAMP_SPECTRUM_HEX[idx % CPAMP_SPECTRUM_HEX.length],
+        gold: idx === 0,
+      })),
+    ];
+    barSpecs.forEach((spec) => {
+      const geo = track(new THREE.PlaneGeometry(spec.w, 0.28));
+      const mat = track(createPrismBeamMaterial(spec.hex, 0.4));
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(0, spec.y, 0);
+      receiptGroup.add(mesh);
+      receiptBars.push({ mat, isGoldAccent: spec.gold });
+    });
+
+    // =========================================================================
+    // CONTINUOUS CROSS-FADE & LIVE DATA-ATTRIBUTION ANIMATION LOOP
+    // =========================================================================
+    let rafId = 0;
+    let lastTime = performance.now();
+    let elapsed = 0;
+    let smoothedYaw = 0;
+    let smoothedPitch = 0;
+    let collapseProgress = 0;
+    let burstAge = 0;
+    let prevBloomed = false;
+    let prevScene: AfterEnterSceneId = propsRef.current.scene;
+    const initScene = propsRef.current.scene;
+    let prevLens: ScaleLensId = propsRef.current.scaleLens ?? 'total';
+    let prevSoloNonce = propsRef.current.soloPulseNonce ?? 0;
+    let prevSigNonce = propsRef.current.signaturePlayNonce ?? 0;
+    let prevRevealed = Boolean(propsRef.current.guessedModel);
+    let prevKeycapPress = 0;
+    let lensWaveAge = 99;
+    let overtureBurstAge = 99;
+    let sigCascadeAge = 99;
+    let warpPulse = 0;
+
+    const isTheaterScene = (sc: AfterEnterSceneId) =>
+      sc === 'overture' || sc === 'first_light' || sc === 'scale' || sc === 'remember_day' || sc === 'polyphony';
+
+    // Continuous per-layer alphas (ZERO boolean pops!)
+    const initDir: VisualDirectionId = propsRef.current.visualDirection ?? 'orbital';
+    let theaterWashAlpha = isTheaterScene(initScene) ? 1 : 0;
+    let starOpacity =
+      initScene === 'overture' || initScene === 'first_light'
+        ? 0.36
+        : isTheaterScene(initScene)
+          ? 0.14
+          : 0.85;
+    let spotX = 0.5;
+    let spotY = 0.52;
+    let coneMode =
+      initScene === 'overture' || initScene === 'first_light'
+        ? 3
+        : initScene === 'remember_day'
+          ? 1
+          : initScene === 'polyphony'
+            ? 2
+            : 0;
+    const initColorA =
+      initScene === 'overture' || initScene === 'first_light'
+        ? 0x3b82f6
+        : initScene === 'remember_day'
+          ? CPAMP_PRISM.amber
+          : CPAMP_PRISM.blue;
+    const initColorB =
+      initScene === 'overture' || initScene === 'first_light'
+        ? 0x0a5eff
+        : initScene === 'remember_day'
+          ? CPAMP_PRISM.blue
+          : CPAMP_PRISM.cyan;
+    const theaterColorA = new THREE.Color(initColorA);
+    const theaterColorB = new THREE.Color(initColorB);
+    const targetTheaterA = new THREE.Color(initColorA);
+    const targetTheaterB = new THREE.Color(initColorB);
+
+    // Pre-seed theater wash uniforms before frame 1 so loading -> Act 00 never sweeps across Mode 1/2 spotlights
+    theaterWashMat.uniforms.uConeMode.value = coneMode;
+    theaterWashMat.uniforms.uOpacity.value = theaterWashAlpha;
+    (theaterWashMat.uniforms.uColorA.value as THREE.Color).copy(theaterColorA);
+    (theaterWashMat.uniforms.uColorB.value as THREE.Color).copy(theaterColorB);
+    theaterWashMat.uniforms.uSpotX.value = spotX;
+    theaterWashMat.uniforms.uSpotY.value = spotY;
+    theaterWashMesh.visible = theaterWashAlpha > 0.004;
+
+    let coreAlpha = initScene === 'identity' || initScene === 'after_enter' ? 1 : 0;
+    let prismDirAlpha = initDir === 'prism' ? 1 : 0;
+    let orbitalDirAlpha = initDir === 'orbital' ? 1 : 0;
+    let signalDirAlpha = initDir === 'signal' ? 1 : 0;
+    let fanAlpha = 0;
+    let circadianAlpha = initScene === 'identity' || initScene === 'after_enter' ? 1 : 0;
+    let attrAlpha = 0;
+    let signalAttrAlpha = 0;
+
+    let scaleIntroStartMs = initScene === 'scale' ? performance.now() : -1;
+    let duelAlpha = initScene === 'guess_lead' ? 1 : 0;
+    let sundialAlpha = 0;
+    let burstAlpha = 0;
+    let receiptAlpha = initScene === 'receipt' ? 1 : 0;
+    let horizonAlpha = isTheaterScene(initScene) ? 0 : 0.62;
+    let attrRotZ = 0;
+    let smoothedHourAngle = Math.PI * (1 - (propsRef.current.selectedDayHour ?? initModel.peakDayHourPeak) / 23);
+
+    const rawAudio: AudioEnergy = { bass: 0, mid: 0, high: 0, overall: 0, active: false };
+    const smoothAudio: AudioEnergy = { bass: 0, mid: 0, high: 0, overall: 0, active: false };
+
+    const targetBg = new THREE.Color();
+    const targetFog = new THREE.Color();
+    const targetCamPos = new THREE.Vector3();
+    const targetLookVec = new THREE.Vector3();
+    const tmpColA = new THREE.Color();
+    const tmpColB = new THREE.Color();
+    const tmpColC = new THREE.Color();
+    const tmpRim = new THREE.Color();
+    const tmpAccent = new THREE.Color(CPAMP_PRISM.blue);
+    const headPt = new THREE.Vector3();
+    const selectedWashColor = new THREE.Color();
+
+    const animate = (now: number) => {
+      rafId = window.requestAnimationFrame(animate);
+      const rawDt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+      lastTime = now;
+
+      const cur = propsRef.current;
+      const motionScale = cur.reducedMotion ? 0.15 : cur.slowMo ? 0.18 : 1.0;
+      const dt = rawDt * motionScale;
+      elapsed += dt;
+
+      if (cur.sampleAudioEnergy && !cur.reducedMotion) {
+        cur.sampleAudioEnergy(rawAudio);
+        const atk = 1 - Math.exp(-16 * rawDt);
+        const rel = 1 - Math.exp(-5.5 * rawDt);
+        smoothAudio.bass += (rawAudio.bass - smoothAudio.bass) * (rawAudio.bass > smoothAudio.bass ? atk : rel);
+        smoothAudio.mid += (rawAudio.mid - smoothAudio.mid) * (rawAudio.mid > smoothAudio.mid ? atk : rel);
+        smoothAudio.high += (rawAudio.high - smoothAudio.high) * (rawAudio.high > smoothAudio.high ? atk : rel);
+        smoothAudio.overall += (rawAudio.overall - smoothAudio.overall) * (rawAudio.overall > smoothAudio.overall ? atk : rel);
+        smoothAudio.active = rawAudio.active;
+      } else {
+        smoothAudio.bass *= 0.88;
+        smoothAudio.mid *= 0.88;
+        smoothAudio.high *= 0.88;
+        smoothAudio.overall *= 0.88;
+        smoothAudio.active = false;
+      }
+
+      // Scene transition triggers
+      if (prevScene !== cur.scene) {
+        if (cur.scene === 'scale') {
+          scaleIntroStartMs = performance.now();
+          attrRotZ = 0;
+        }
+        if (!cur.reducedMotion) {
+          const isCalmHandoff =
+            (prevScene === 'overture' && cur.scene === 'first_light') ||
+            (prevScene === 'first_light' && cur.scene === 'scale');
+          if (!isCalmHandoff) {
+            warpPulse = Math.min(0.85, warpPulse + 0.48);
+            lensWaveAge = 0;
+          }
+          if (cur.scene === 'identity') {
+            sigCascadeAge = 0;
+          }
+        }
+        prevScene = cur.scene;
+      }
+
+      const activeLens: ScaleLensId = cur.scaleLens ?? 'total';
+      if (prevLens !== activeLens) {
+        prevLens = activeLens;
+        if (!cur.reducedMotion) lensWaveAge = 0;
+      }
+
+      // Act 03 solo / reveal pulse triggers
+      const isDuelRevealed = Boolean(cur.guessedModel) || cur.model.guessMode === 'solo';
+      if (isDuelRevealed && !prevRevealed) {
+        prevRevealed = true;
+        duelOrbs.forEach((orb) => {
+          if (orb.isWinner) orb.pulseAge = 0;
+        });
+      } else if (!isDuelRevealed) {
+        prevRevealed = false;
+      }
+      if ((cur.soloPulseNonce ?? 0) !== prevSoloNonce) {
+        prevSoloNonce = cur.soloPulseNonce ?? 0;
+        duelOrbs.forEach((orb) => {
+          if (orb.name === cur.soloModelName) orb.pulseAge = 0;
+        });
+      }
+
+      // Act 07 signature replay 8-band cascade trigger
+      if ((cur.signaturePlayNonce ?? 0) !== prevSigNonce) {
+        prevSigNonce = cur.signaturePlayNonce ?? 0;
+        sigCascadeAge = 0;
+      }
+
+      // Subtle serene forward breath the instant user clicks Enter on Act 00 (zero jarring shockwave flash)
+      if (cur.scene === 'overture' && cur.keycapPress > 0.01 && prevKeycapPress <= 0.01) {
+        if (!cur.reducedMotion) {
+          warpPulse = Math.max(warpPulse, 0.24);
+        }
+      }
+      prevKeycapPress = cur.scene === 'overture' ? cur.keycapPress : 0;
+
+      if (lensWaveAge < 3.0) lensWaveAge += rawDt;
+      if (overtureBurstAge < 3.0) overtureBurstAge += rawDt;
+      if (sigCascadeAge < 5.0) sigCascadeAge += rawDt;
+      warpPulse *= Math.exp(-2.4 * rawDt);
+
+      const targetCollapse = cur.scene === 'overture' ? cur.keycapPress : 0;
+      collapseProgress +=
+        (targetCollapse - collapseProgress) * (cur.reducedMotion ? 0.5 : 1 - Math.exp(-7.2 * rawDt));
+
+      const rig = SCENE_RIGS[cur.scene];
+      const camDamp = cur.reducedMotion ? 0.45 : 1 - Math.exp(-3.2 * rawDt);
+      const fadeDamp = cur.reducedMotion ? 0.55 : 1 - Math.exp(-4.4 * rawDt);
+      const dragDamp = cur.reducedMotion ? 0.5 : 1 - Math.exp(-8.5 * rawDt);
+      smoothedYaw += (cur.orbitAngles.yaw - smoothedYaw) * dragDamp;
+      smoothedPitch += (cur.orbitAngles.pitch - smoothedPitch) * dragDamp;
+
+      targetBg.setHex(rig.bgHex);
+      targetFog.setHex(rig.fogHex);
+      (scene3d.background as THREE.Color).lerp(targetBg, camDamp);
+      fog.color.lerp(targetFog, camDamp);
+      fog.density += (rig.fogDensity - fog.density) * camDamp;
+
+      const scaleIntroAge =
+        cur.scene === 'scale'
+          ? cur.reducedMotion
+            ? 10.0
+            : scaleIntroStartMs > 0
+              ? Math.max(0, (now - scaleIntroStartMs) / 1000)
+              : 10.0
+          : 0;
+      if (bloomPass) {
+        const extraClimax = cur.scene === 'polyphony' && cur.climaxBloomed ? 0.06 : 0;
+        const extraCollapse = cur.scene === 'overture' ? collapseProgress * 0.03 : 0;
+        const extraAudio = smoothAudio.bass * 0.06;
+        const targetStrength = cur.reducedMotion
+          ? Math.min(0.28, rig.bloomStrength)
+          : rig.bloomStrength + extraClimax + extraCollapse + extraAudio;
+        bloomPass.strength += (targetStrength - bloomPass.strength) * camDamp;
+      }
+
+      // Smooth cinematic camera glide
+      targetCamPos.set(...rig.pos);
+      targetLookVec.set(...rig.look);
+      let targetFov = rig.fov;
+      if (!cur.reducedMotion) {
+        if (cur.scene === 'overture') {
+          const cEase = collapseProgress * collapseProgress;
+          targetCamPos.x += Math.sin(elapsed * 0.2) * 0.14 * (1 - cEase);
+          targetCamPos.y += Math.cos(elapsed * 0.17) * 0.07 * (1 - cEase);
+          // Smooth continuous glide straight into first_light's z=9.9 (zero lunge-and-rebound)
+          targetCamPos.z = THREE.MathUtils.lerp(targetCamPos.z, 10.0, cEase);
+          targetFov = rig.fov;
+        } else if (cur.scene === 'first_light') {
+          targetCamPos.x += Math.sin(elapsed * 0.14) * 0.2;
+          targetCamPos.y += Math.cos(elapsed * 0.12) * 0.06;
+        } else if (cur.scene === 'polyphony') {
+          if (cur.climaxBloomed) {
+            const a = elapsed * 0.28;
+            const r = 11.2 - smoothAudio.bass * 0.42;
+            targetCamPos.set(Math.sin(a) * r, 1.6 + Math.sin(a * 0.65) * 1.0, Math.cos(a) * r);
+            targetLookVec.set(0, 0, 0);
+          } else {
+            targetCamPos.x = Math.sin(elapsed * 0.85) * 0.6;
+            targetCamPos.y = Math.cos(elapsed * 0.65) * 0.42;
+          }
+        } else if (cur.scene === 'after_enter') {
+          targetCamPos.x += Math.sin(elapsed * 0.18) * 0.65;
+        }
+      }
+      camera.position.lerp(targetCamPos, camDamp);
+      currentLook.lerp(targetLookVec, camDamp);
+      camera.lookAt(currentLook);
+      if (Math.abs(camera.fov - targetFov) > 0.04) {
+        camera.fov += (targetFov - camera.fov) * camDamp;
+        camera.updateProjectionMatrix();
+      }
+
+      const activeDir: VisualDirectionId = cur.visualDirection ?? 'orbital';
+      const dirDamp = cur.reducedMotion ? 0.65 : 1 - Math.exp(-6.2 * rawDt);
+      prismDirAlpha += ((activeDir === 'prism' ? 1 : 0) - prismDirAlpha) * dirDamp;
+      orbitalDirAlpha += ((activeDir === 'orbital' ? 1 : 0) - orbitalDirAlpha) * dirDamp;
+      signalDirAlpha += ((activeDir === 'signal' ? 1 : 0) - signalDirAlpha) * dirDamp;
+
+      const inTheater = isTheaterScene(cur.scene);
+      theaterWashAlpha += ((inTheater ? 1 : 0) - theaterWashAlpha) * fadeDamp;
+      const targetStarOpacity =
+        cur.scene === 'overture'
+          ? THREE.MathUtils.lerp(0.36, 0.44, collapseProgress)
+          : cur.scene === 'first_light' || cur.scene === 'scale'
+            ? 0.34
+            : inTheater
+              ? 0.13
+              : 0.78;
+      starOpacity += (targetStarOpacity - starOpacity) * fadeDamp;
+
+      // Continuous per-layer cross-fade alphas (Act 01 renders via full-bleed FirstLightLiquidCanvas)
+      coreAlpha += ((cur.scene === 'identity' || cur.scene === 'after_enter' ? 1 : 0) - coreAlpha) * fadeDamp;
+      fanAlpha += (0 - fanAlpha) * fadeDamp;
+      circadianAlpha += ((cur.scene === 'identity' || cur.scene === 'after_enter' ? 1 : 0) - circadianAlpha) * fadeDamp;
+      const scaleRingReady = cur.scene === 'scale' && (cur.reducedMotion || scaleIntroAge >= SCALE_RING_REVEAL_S);
+      attrAlpha += ((scaleRingReady ? 1 : 0) - attrAlpha) * (scaleRingReady ? 1 - Math.exp(-6.5 * rawDt) : fadeDamp);
+      signalAttrAlpha += (0 - signalAttrAlpha) * fadeDamp;
+      duelAlpha += ((cur.scene === 'guess_lead' ? 1 : 0) - duelAlpha) * fadeDamp;
+      sundialAlpha += (0 - sundialAlpha) * fadeDamp;
+      burstAlpha += (0 - burstAlpha) * fadeDamp;
+      receiptAlpha += ((cur.scene === 'receipt' ? 1 : 0) - receiptAlpha) * fadeDamp;
+      horizonAlpha += ((inTheater ? 0 : 0.56) - horizonAlpha) * fadeDamp;
+
+      // Direction A Volumetric Dark Theater Spotlight targets (strict CPAMP 6-color semantics)
+      let targetSpotX = 0.5;
+      let targetSpotY = 0.54;
+      let targetConeMode = 0;
+      if (cur.scene === 'overture' || cur.scene === 'first_light' || cur.scene === 'scale') {
+        targetSpotX = 0.5 + Math.sin(elapsed * 0.16) * 0.03;
+        targetSpotY = cur.scene === 'overture' ? 0.52 : 0.72;
+        targetConeMode = 3;
+        targetTheaterA.setHex(0x3b82f6);
+        targetTheaterB.setHex(0x0a5eff);
+        if (cur.scene === 'scale') {
+          const tint = attrArcs.find((arc) => arc.id === activeLens);
+          if (tint) targetTheaterA.lerp(selectedWashColor.setHex(tint.colorHex), 0.1);
+        }
+      } else if (cur.scene === 'remember_day') {
+        const hourNorm = Math.max(0, Math.min(23, cur.selectedDayHour ?? cur.model.peakDayHourPeak)) / 23;
+        // Map 0..23 horizontally onto the stage's 24h timeline footprint (~0.16..0.84)
+        targetSpotX = 0.16 + hourNorm * 0.68;
+        targetSpotY = 0.48;
+        targetConeMode = 1;
+        targetTheaterA.setHex(CPAMP_PRISM.amber);
+        targetTheaterB.setHex(CPAMP_PRISM.blue);
+      } else if (cur.scene === 'polyphony') {
+        const burstWin = Math.max(1, cur.model.burstWindowEndMs - cur.model.burstWindowStartMs);
+        const peakFrac =
+          cur.model.burstWindowStartMs > 0 && cur.model.peakConcurrencyAtMs > 0
+            ? Math.max(0.08, Math.min(0.92, (cur.model.peakConcurrencyAtMs - cur.model.burstWindowStartMs) / burstWin))
+            : 0.5;
+        targetSpotX = 0.15 + peakFrac * 0.7;
+        targetSpotY = 0.5;
+        targetConeMode = 2;
+        if (cur.climaxBloomed) {
+          targetTheaterA.setHex(CPAMP_PRISM.rose);
+          targetTheaterB.setHex(CPAMP_PRISM.amber);
+        } else {
+          targetTheaterA.setHex(CPAMP_PRISM.blue);
+          targetTheaterB.setHex(CPAMP_PRISM.rose);
+        }
+      }
+
+      const spotDamp = cur.reducedMotion ? 0.65 : 1 - Math.exp(-5.4 * rawDt);
+      spotX += (targetSpotX - spotX) * spotDamp;
+      spotY += (targetSpotY - spotY) * spotDamp;
+      // Snap across non-adjacent discrete spotlight modes so jumps never flash intermediate Mode 1/2 beams
+      if (Math.abs(targetConeMode - coneMode) > 1.05 || theaterWashAlpha < 0.05) {
+        coneMode = targetConeMode;
+      } else {
+        coneMode += (targetConeMode - coneMode) * spotDamp;
+      }
+      theaterColorA.lerp(targetTheaterA, spotDamp);
+      theaterColorB.lerp(targetTheaterB, spotDamp);
+
+      theaterWashMesh.visible = theaterWashAlpha > 0.004;
+      if (theaterWashMesh.visible) {
+        theaterWashMat.uniforms.uTime.value = elapsed;
+        theaterWashMat.uniforms.uOpacity.value = theaterWashAlpha;
+        (theaterWashMat.uniforms.uColorA.value as THREE.Color).copy(theaterColorA);
+        (theaterWashMat.uniforms.uColorB.value as THREE.Color).copy(theaterColorB);
+        theaterWashMat.uniforms.uSpotX.value = spotX;
+        theaterWashMat.uniforms.uSpotY.value = spotY;
+        theaterWashMat.uniforms.uConeMode.value = coneMode;
+        theaterWashMat.uniforms.uBurst.value = 0;
+        theaterWashMat.uniforms.uAudio.value = smoothAudio.overall;
+      }
+
+      // Ambient accent tint
+      tmpAccent.setHex(
+        cur.scene === 'remember_day'
+          ? CPAMP_PRISM.amber
+          : cur.scene === 'receipt' || (cur.scene === 'scale' && activeLens === 'cache')
+            ? CPAMP_PRISM.emerald
+            : cur.scene === 'guess_lead' || (cur.scene === 'scale' && activeLens === 'reasoning')
+              ? CPAMP_PRISM.violet
+              : cur.scene === 'polyphony'
+                ? CPAMP_PRISM.rose
+                : CPAMP_PRISM.blue
+      );
+
+      // Update Warp Starfield + Horizon
+      starMat.uniforms.uTime.value = elapsed;
+      starMat.uniforms.uWarp.value = warpPulse;
+      starMat.uniforms.uAudioHigh.value = smoothAudio.high;
+      starMat.uniforms.uOpacity.value = starOpacity;
+      stars.rotation.y = elapsed * 0.01 + smoothedYaw * 0.05;
+
+      horizonMesh.visible = horizonAlpha > 0.004;
+      if (horizonMesh.visible) {
+        horizonMat.uniforms.uTime.value = elapsed;
+        horizonMat.uniforms.uAudioBass.value = smoothAudio.bass;
+        horizonMat.uniforms.uOpacity.value = horizonAlpha;
+        (horizonMat.uniforms.uAccent.value as THREE.Color).lerp(tmpAccent, camDamp);
+        if (lensWaveAge < 2.1) {
+          horizonMat.uniforms.uWaveRadius.value = lensWaveAge * 13.0;
+          horizonMat.uniforms.uWaveStrength.value = Math.max(0, 1 - lensWaveAge / 2.1);
+        } else {
+          horizonMat.uniforms.uWaveStrength.value = 0;
+        }
+      }
+
+      if (overtureBurstAge < 1.5) {
+        const t = overtureBurstAge / 1.5;
+        const ease = 1 - Math.pow(1 - t, 3);
+        overtureWave.visible = true;
+        overtureWave.position.set(0, 0.1, 0);
+        overtureWave.lookAt(camera.position);
+        overtureWave.scale.setScalar(0.6 + ease * 11.2);
+        overtureWaveMat.uniforms.uOpacity.value = Math.pow(1 - t, 1.8) * 0.58;
+        overtureWaveMat.uniforms.uTime.value = elapsed;
+      } else {
+        overtureWave.visible = false;
+      }
+
+      // -----------------------------------------------------------------------
+      // ACT 00 / 07 / 08: THREE PURE VISUAL DIRECTIONS (SAFE-ZONE BOUNDED)
+      // -----------------------------------------------------------------------
+      coreGroup.visible = coreAlpha > 0.004;
+      if (coreGroup.visible) {
+        const pal = getCenterpiecePalette(cur.scene === 'overture' ? 'prism' : cur.keycapMaterial);
+        tmpColA.setHex(pal.colorA);
+        tmpColB.setHex(pal.colorB);
+        tmpColC.setHex(pal.colorC);
+        tmpRim.setHex(pal.rim);
+
+        const targetCoreY =
+          cur.scene === 'after_enter'
+            ? -0.18 + Math.sin(elapsed * 0.9) * 0.04
+            : cur.scene === 'identity'
+              ? -0.4 + Math.sin(elapsed * 1.1) * 0.04
+              : -0.04 + Math.sin(elapsed * 0.95) * 0.03;
+        const baseScale =
+          cur.scene === 'after_enter'
+            ? 0.76
+            : cur.scene === 'identity'
+              ? 0.68
+              : 0.96 * (1 + collapseProgress * 0.12);
+
+        coreGroup.position.y += (targetCoreY + (1 - coreAlpha) * 0.28 - coreGroup.position.y) * camDamp;
+        coreGroup.scale.setScalar(baseScale * (0.9 + 0.1 * coreAlpha) * (1 + smoothAudio.bass * 0.02));
+
+        // 1. DIRECTION: OPTICAL PRISM (Machined dark-obsidian glass triangle + sharp CPAMP lasers)
+        const pAlpha = coreAlpha * prismDirAlpha;
+        prismDirGroup.visible = pAlpha > 0.004;
+        if (prismDirGroup.visible) {
+          (prismMat.uniforms.uColorA.value as THREE.Color).lerp(tmpColA, camDamp);
+          (prismMat.uniforms.uColorB.value as THREE.Color).lerp(tmpColB, camDamp);
+          (prismMat.uniforms.uColorC.value as THREE.Color).lerp(tmpColC, camDamp);
+          (prismMat.uniforms.uRimColor.value as THREE.Color).lerp(tmpRim, camDamp);
+          prismMat.uniforms.uTime.value = elapsed;
+          prismMat.uniforms.uSurge.value = collapseProgress;
+          prismMat.uniforms.uAudioBass.value = smoothAudio.bass;
+          prismMat.uniforms.uAudioHigh.value = smoothAudio.high;
+          prismMat.uniforms.uOpacity.value = 0.96 * pAlpha;
+
+          if (cur.scene === 'overture') {
+            prismMesh.rotation.set(
+              0.14 + smoothedPitch * 0.35,
+              0.38 + Math.sin(elapsed * 0.42) * 0.14 + smoothedYaw * 0.55 + collapseProgress * 1.4,
+              -0.04
+            );
+          } else {
+            prismMesh.rotation.set(
+              0.16 + smoothedPitch * 0.45,
+              elapsed * 0.28 + smoothedYaw,
+              -0.05
+            );
+          }
+
+          const laserAlpha = pAlpha * fanAlpha;
+          fanGroup.visible = laserAlpha > 0.004;
+          if (fanGroup.visible) {
+            inBeamMat.uniforms.uTime.value = elapsed;
+            inBeamMat.uniforms.uSurge.value = collapseProgress;
+            inBeamMat.uniforms.uAudio.value = smoothAudio.overall;
+            inBeamMat.uniforms.uLayerAlpha.value = laserAlpha;
+            spectralRays.forEach((sr, idx) => {
+              sr.mat.uniforms.uTime.value = elapsed + idx * 0.18;
+              sr.mat.uniforms.uSurge.value = collapseProgress;
+              sr.mat.uniforms.uAudio.value = smoothAudio.high + smoothAudio.mid * 0.4;
+              sr.mat.uniforms.uLayerAlpha.value = laserAlpha;
+            });
+          }
+        }
+
+        // 2. DIRECTION: PRECISION ORBITAL OBSERVATORY (Swiss hairline dial + 4 tilted orbits)
+        const oAlpha = coreAlpha * orbitalDirAlpha;
+        orbitalDirGroup.visible = oAlpha > 0.004;
+        if (orbitalDirGroup.visible) {
+          orbitalDirGroup.rotation.set(
+            0.18 + smoothedPitch * 0.42 + Math.sin(elapsed * 0.28) * 0.04,
+            smoothedYaw * 0.55 + Math.cos(elapsed * 0.22) * 0.06,
+            0
+          );
+          obsOuterRing.rotation.z = elapsed * 0.025;
+          obsOuterMat.opacity = 0.46 * oAlpha;
+          obsInnerDialMat.opacity = 0.28 * oAlpha;
+          obsTicksMat.opacity = 0.42 * oAlpha;
+          obsStarMat.opacity = 0.94 * oAlpha;
+          obsHaloMat.uniforms.uTime.value = elapsed;
+          obsHaloMat.uniforms.uLayerAlpha.value = 0.62 * oAlpha;
+          obsHaloMat.uniforms.uAudio.value = smoothAudio.bass;
+          obsHaloMat.uniforms.uBloom.value = 0.28 + collapseProgress * 0.55;
+
+          obsOrbits.forEach((ob, idx) => {
+            ob.mesh.rotation.z += dt * (idx % 2 === 0 ? 0.06 : -0.055);
+            ob.mat.uniforms.uTime.value = elapsed;
+            ob.mat.uniforms.uLayerAlpha.value = oAlpha * 0.92;
+            ob.mat.uniforms.uPulse.value = smoothAudio.mid * 0.55 + collapseProgress * 0.7;
+            const a = elapsed * ob.speed * 3.8 + ob.phase;
+            ob.sat.position
+              .set(Math.cos(a) * ob.radius, Math.sin(a) * ob.radius, 0)
+              .applyEuler(ob.mesh.rotation);
+            ob.satMat.opacity = 0.9 * oAlpha;
+          });
+        }
+
+        // 3. DIRECTION: LIVE PRECISION OSCILLOSCOPE (6-channel CPAMP telemetry waves + playhead)
+        const sAlpha = coreAlpha * signalDirAlpha;
+        signalDirGroup.visible = sAlpha > 0.004;
+        if (signalDirGroup.visible) {
+          signalDirGroup.rotation.set(smoothedPitch * 0.14, smoothedYaw * 0.16, 0);
+          gratMat.opacity = 0.24 * sAlpha;
+          playheadMat.opacity = 0.52 * sAlpha;
+
+          const scanU = (elapsed * 0.16) % 1;
+          const scanX = -SIG_W * 0.5 + scanU * SIG_W;
+          playheadLine.position.x = scanX;
+          const scanIdx = Math.min(SIG_SEGS, Math.max(0, Math.round(scanU * SIG_SEGS)));
+          const activeBeatPos = sigCascadeAge / 0.34;
+
+          signalChannels.forEach((ch, idx) => {
+            const arr = ch.positions;
+            const beatBoost =
+              cur.scene !== 'overture' && sigCascadeAge < 3.6
+                ? Math.exp(-Math.pow((activeBeatPos - idx) * 1.4, 2)) * 0.55
+                : 0;
+            const dynamicAmp =
+              ch.amp * (0.78 + smoothAudio.mid * 0.42 + collapseProgress * 0.5 + beatBoost);
+
+            for (let i = 0; i <= SIG_SEGS; i++) {
+              const u = i / SIG_SEGS;
+              const env = annualEnv[i];
+              const w1 = Math.sin(u * Math.PI * 2 * ch.freq - elapsed * ch.speed + ch.phase);
+              const w2 = Math.sin(u * Math.PI * 2 * (ch.freq * 2.15) + elapsed * (ch.speed * 0.72) - ch.phase) * 0.35;
+              const scanGlow = Math.exp(-Math.pow((u - scanU) * 14.0, 2)) * 0.16;
+              arr[i * 3 + 1] = ch.yOff + (w1 + w2) * dynamicAmp * env * (1 + scanGlow);
+            }
+            (ch.line.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+            ch.mat.opacity = ((idx === 1 || idx === 2 || idx === 4 ? 0.9 : 0.74) + beatBoost * 0.3) * sAlpha;
+
+            ch.dot.position.set(scanX, arr[scanIdx * 3 + 1], arr[scanIdx * 3 + 2] + 0.08);
+            ch.dot.scale.setScalar((0.85 + smoothAudio.high * 0.5 + beatBoost) * sAlpha);
+            ch.dotMat.opacity = 0.95 * sAlpha;
+          });
+        }
+
+        // Act 07 / 08: 8 Real 3-Hour Circadian Tracks (shown in Prism & Orbital directions)
+        const cOrbAlpha = circadianAlpha * (1 - signalDirAlpha * 0.88);
+        circadianGroup.visible = cOrbAlpha > 0.004;
+        if (circadianGroup.visible) {
+          circadianGroup.rotation.set(smoothedPitch * 0.45, smoothedYaw * 0.55, 0);
+          const activeBeatPos = sigCascadeAge / 0.34;
+          sigOrbits.forEach((so, idx) => {
+            so.mesh.rotation.z += dt * (idx % 2 === 0 ? 0.075 : -0.065);
+            so.mat.uniforms.uTime.value = elapsed;
+            so.mat.uniforms.uLayerAlpha.value = cOrbAlpha * (0.42 + so.intensity * 0.58);
+            const cascadeGlow =
+              sigCascadeAge < 3.6 ? Math.exp(-Math.pow((activeBeatPos - so.bucket) * 1.45, 2)) : 0;
+            so.mat.uniforms.uSpotlight.value = cascadeGlow;
+            so.mat.uniforms.uPulse.value = smoothAudio.mid * 0.75 + cascadeGlow * 0.65;
+
+            const a = elapsed * so.speed * 4.2 + so.phase;
+            so.node.position
+              .set(Math.cos(a) * so.radius, Math.sin(a) * so.radius, 0)
+              .applyEuler(so.mesh.rotation);
+            so.node.scale.setScalar((0.75 + so.intensity * 0.55 + cascadeGlow * 0.95) * cOrbAlpha);
+            so.nodeMat.opacity = (0.48 + so.intensity * 0.4 + cascadeGlow * 0.5) * cOrbAlpha;
+          });
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // ACT 01 -> ACT 02: the summit light settles at the ring center, then opens one soft wave.
+      // -----------------------------------------------------------------------
+      const departureAge = cur.scene === 'first_light' && cur.firstLightExitStartedAt != null
+        ? THREE.MathUtils.clamp((now - cur.firstLightExitStartedAt) / FIRST_LIGHT_HANDOFF_MS, 0, 1)
+        : null;
+      scaleIntroGroup.visible = !cur.reducedMotion && (departureAge !== null || (cur.scene === 'scale' && scaleIntroAge < 1.16));
+      if (scaleIntroGroup.visible) {
+        scaleIntroGroup.position.y = camera.aspect < 0.78 ? SCALE_RING_Y + 0.82 : SCALE_RING_Y;
+        scaleCoreMesh.position.set(0, 0, 0);
+        if (departureAge !== null && cur.firstLightPeakRef?.current) {
+          const peak = cur.firstLightPeakRef.current;
+          const rect = host.getBoundingClientRect();
+          camera.updateMatrixWorld();
+          handoffProjection.copy(scaleIntroGroup.position).project(camera);
+          handoffOrigin.set(
+            ((peak.x - rect.left) / rect.width) * 2 - 1,
+            1 - ((peak.y - rect.top) / rect.height) * 2,
+            handoffProjection.z
+          ).unproject(camera).sub(scaleIntroGroup.position);
+          scaleCoreMesh.position.copy(handoffOrigin).multiplyScalar(1 - THREE.MathUtils.smoothstep(departureAge, 0, 1));
+          scaleCoreMesh.position.y += Math.sin(departureAge * Math.PI) * 0.38;
+        }
+        const release = departureAge === null ? THREE.MathUtils.smoothstep(scaleIntroAge, 0, 0.62) : 0;
+        const lift = departureAge === null ? 1 : THREE.MathUtils.smoothstep(departureAge, 0, 0.14);
+        scaleCoreMesh.visible = release < 1;
+        scaleCoreMesh.scale.setScalar(0.48 + release * 0.35);
+        scaleCoreMat.uniforms.uTime.value = elapsed;
+        scaleCoreMat.uniforms.uOpacity.value = lift * (1 - release) * 0.83;
+        scaleCoreMat.uniforms.uCharge.value = 0.13 + release * 0.23;
+
+        const waveP = departureAge === null ? THREE.MathUtils.smoothstep(scaleIntroAge, SCALE_RING_REVEAL_S, 1.12) : 0;
+        scaleWave.visible = departureAge === null && waveP > 0 && waveP < 1;
+        scaleWave.scale.setScalar((0.3 + waveP * 4.15) * (camera.aspect < 0.78 ? Math.min(1, camera.aspect / 0.67) : 1));
+        scaleWaveMat.uniforms.uTime.value = elapsed;
+        scaleWaveMat.uniforms.uOpacity.value = Math.sin(waveP * Math.PI) * 0.21;
+      }
+
+      // -----------------------------------------------------------------------
+      // ACT 02 (SIGNAL DIRECTION): 4-CHANNEL LIVE TOKEN ATTRIBUTION LANES
+      // -----------------------------------------------------------------------
+      signalAttrGroup.visible = signalAttrAlpha > 0.004;
+      if (signalAttrGroup.visible) {
+        attrSigLanes.forEach((lane, idx) => {
+          const isAll = activeLens === 'total';
+          const isSel = lane.id === activeLens;
+          const targetFocus = isAll ? 0.9 : isSel ? 1.25 : 0.16;
+          lane.focusSmooth += (targetFocus - lane.focusSmooth) * camDamp;
+          const arr = lane.positions;
+          const amp = (0.24 + lane.shareWeight * 0.58) * lane.focusSmooth * (1 + smoothAudio.bass * 0.25);
+          for (let i = 0; i <= SIG_SEGS; i++) {
+            const u = i / SIG_SEGS;
+            const x = -SIG_W * 0.54 + u * SIG_W * 1.08;
+            const env = Math.pow(Math.sin(u * Math.PI), 0.55);
+            const yWave =
+              Math.sin(u * Math.PI * 2 * (2.6 + idx * 0.9) - elapsed * (1.2 + idx * 0.35)) * amp * env +
+              Math.sin(u * Math.PI * 2 * (6.0 + idx) + elapsed * 1.6) * amp * 0.22 * env;
+            arr[i * 3] = x;
+            arr[i * 3 + 1] = (isSel ? 0.0 : lane.baseY) + yWave;
+            arr[i * 3 + 2] = isSel ? 0.35 : -0.2;
+          }
+          (lane.line.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+          lane.mat.opacity = Math.min(0.95, lane.focusSmooth * 0.82) * signalAttrAlpha;
+        });
+      }
+
+      // -----------------------------------------------------------------------
+      // ACT 02: LIVE 3D PROPORTIONAL TOKEN RING (REACTING TO REAL LENS & AUDIO)
+      // -----------------------------------------------------------------------
+      attributionGroup.visible = attrAlpha > 0.004;
+      if (attributionGroup.visible) {
+        const unfoldAge = cur.reducedMotion ? 10 : Math.max(0, scaleIntroAge - SCALE_RING_REVEAL_S);
+        const unfold = THREE.MathUtils.smoothstep(unfoldAge, 0, 0.95);
+        const unfurlScale = 0.48 + 0.52 * unfold;
+        const burstSurge = (1 - unfold) * 0.35;
+        const previewLens = cur.scalePreviewLens;
+        const displayLens = previewLens ?? activeLens;
+        const lensDamp = cur.reducedMotion ? 1 : 1 - Math.exp(-6.5 * rawDt);
+
+        // Only a committed selection rotates to 12 o'clock; stay still while inspected.
+        let targetRotZ = attrRotZ;
+        if (activeLens === 'total' && previewLens == null && !cur.reducedMotion && unfold >= 1) {
+          targetRotZ += dt * 0.045 / lensDamp;
+        }
+        if (activeLens !== 'total') {
+          const sel = attrArcs.find((a) => a.id === activeLens);
+          if (sel) {
+            targetRotZ = Math.PI * 0.5 - sel.midAngle;
+          }
+        }
+        let dRot = targetRotZ - attrRotZ;
+        while (dRot > Math.PI) dRot -= Math.PI * 2;
+        while (dRot < -Math.PI) dRot += Math.PI * 2;
+        attrRotZ += dRot * lensDamp;
+
+        const ringCamDist = Math.max(4, camera.position.z - attributionGroup.position.z);
+        const ringVisH = 2 * ringCamDist * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+        const ringVisW = ringVisH * Math.max(0.42, camera.aspect);
+        const isPortraitRing = camera.aspect < 0.78;
+        const responsiveRingScale = isPortraitRing
+          ? Math.min(0.9, (ringVisW * 0.455) / 3.92)
+          : Math.min(0.9, (ringVisW * 0.42) / 3.92, (ringVisH * 0.378) / 3.92);
+
+        attributionGroup.position.y = isPortraitRing ? SCALE_RING_Y + 0.82 : SCALE_RING_Y;
+        attributionGroup.rotation.z = attrRotZ;
+        attributionGroup.scale.setScalar(responsiveRingScale * unfurlScale * (0.9 + 0.1 * attrAlpha));
+
+        attrDialTicks.rotation.z = cur.reducedMotion ? 0 : -elapsed * 0.022;
+        attrDialMat.opacity = attrAlpha * 0.25 * THREE.MathUtils.smoothstep(unfoldAge, 0.14, 0.9);
+
+        attrArcs.forEach((arc) => {
+          const isAll = displayLens === 'total';
+          const isSelected = arc.id === activeLens;
+          const isLit = arc.id === displayLens;
+          const targetFocus = isAll ? 0.98 : isLit ? 1.05 : 0.46;
+          const targetActive = isLit ? (isSelected ? 1 : 0.56) : 0;
+          // Float the active silk ribbon cleanly outward at nearly constant thickness instead of thickening into a wedge
+          const targetInnerR = SCALE_RING_INNER + (isSelected ? 0.065 : 0);
+          const targetOuterR = SCALE_RING_OUTER + (isSelected ? 0.085 : 0);
+
+          arc.focusSmooth += (targetFocus - arc.focusSmooth) * lensDamp;
+          arc.activeSmooth += (targetActive - arc.activeSmooth) * lensDamp;
+          arc.innerRSmooth += (targetInnerR - arc.innerRSmooth) * lensDamp;
+          arc.outerRSmooth += (targetOuterR - arc.outerRSmooth) * lensDamp;
+
+          const arcRevRaw = cur.reducedMotion
+            ? 1.0
+            : THREE.MathUtils.clamp((unfoldAge - arc.revealDelay) / 0.76, 0, 1);
+          const arcReveal = THREE.MathUtils.smoothstep(arcRevRaw, 0, 1);
+          arc.revealSmooth = arcReveal;
+          const burstVal = burstSurge * (isAll || isSelected ? 1.0 : 0.25);
+
+          arc.mat.uniforms.uTime.value = elapsed;
+          arc.mat.uniforms.uInnerR.value = arc.innerRSmooth;
+          arc.mat.uniforms.uOuterR.value = arc.outerRSmooth;
+          arc.mat.uniforms.uFocus.value = arc.focusSmooth;
+          arc.mat.uniforms.uActive.value = arc.activeSmooth;
+          arc.mat.uniforms.uLayerAlpha.value = attrAlpha;
+          arc.mat.uniforms.uAudioBass.value = smoothAudio.bass;
+          arc.mat.uniforms.uReveal.value = arcReveal;
+          arc.mat.uniforms.uBurstGlow.value = burstVal;
+        });
+
+        // Update living stardust particles organically with each segment's live expansion & reveal
+        ringDustMat.uniforms.uLayerAlpha.value = attrAlpha;
+        ringDustMat.uniforms.uPixelRatio.value = Math.min(window.devicePixelRatio || 1, 2);
+        const dustPosAttr = ringDustGeo.getAttribute('position') as THREE.BufferAttribute;
+        const dustAlphaAttr = ringDustGeo.getAttribute('aAlpha') as THREE.BufferAttribute;
+        const pulseAngNow = ((-elapsed * 0.96) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2);
+
+        for (let i = 0; i < ringDustMeta.length; i++) {
+          const dm = ringDustMeta[i];
+          const arc = attrArcs[dm.arcIdx];
+          if (!arc) continue;
+          const bandW = arc.outerRSmooth - arc.innerRSmooth;
+          const driftAng = cur.reducedMotion ? 0 : Math.sin(elapsed * dm.speed * 0.45 + dm.phase) * 0.012;
+          const gatherAng = (0.5 - dm.angFrac) * arc.activeSmooth * 0.14;
+          const clampedFrac = THREE.MathUtils.clamp(dm.angFrac + driftAng + gatherAng, 0.03, 0.97);
+          const ang = arc.startAngle + clampedFrac * arc.arcAngle;
+          const driftR = cur.reducedMotion ? 0 : Math.cos(elapsed * dm.speed * 0.65 + dm.phase) * (dm.isOuterMist ? 0.05 : 0.028);
+          const gatherR = (dm.isOuterMist ? 0.04 : 0.08 * (0.78 - dm.radFrac)) * arc.activeSmooth;
+          const r = arc.innerRSmooth + (dm.radFrac + gatherR) * bandW + driftR;
+
+          ringDustPosArr[i * 3] = Math.cos(ang) * r;
+          ringDustPosArr[i * 3 + 1] = Math.sin(ang) * r;
+
+          const revealed = clampedFrac <= arc.revealSmooth ? 1.0 : 0.0;
+          const twinkle = cur.reducedMotion ? 0.85 : 0.56 + 0.44 * Math.sin(elapsed * (1.2 + dm.speed) + dm.phase);
+          const dPulse = Math.abs(Math.atan2(Math.sin(ang - pulseAngNow), Math.cos(ang - pulseAngNow)));
+          const shimmerBoost = 1.0 + Math.exp(-Math.pow(dPulse / 0.28, 2)) * 0.65;
+          const focusDust = THREE.MathUtils.clamp(arc.focusSmooth, 0.2, 1.15);
+          ringDustAlphaArr[i] = dm.baseAlpha * twinkle * shimmerBoost * focusDust * revealed * (1 + arc.activeSmooth * 0.32);
+        }
+        dustPosAttr.needsUpdate = true;
+        dustAlphaAttr.needsUpdate = true;
+      }
+
+      // -----------------------------------------------------------------------
+      // ACT 03: 3D MODEL-SHARE GRAVITY ORBS (MORPHS TO REAL SHARE ON REVEAL!)
+      // -----------------------------------------------------------------------
+      duelGroup.visible = duelAlpha > 0.004;
+      if (duelGroup.visible) {
+        const maxShare = Math.max(1, ...duelOrbs.map((o) => o.sharePct));
+        duelOrbs.forEach((orb, idx) => {
+          if (orb.pulseAge < 2.0) orb.pulseAge += rawDt;
+
+          const relShare = orb.sharePct / maxShare;
+          const targetScale = isDuelRevealed
+            ? orb.isWinner
+              ? 1.12
+              : 0.52 + relShare * 0.38
+            : 0.78;
+          const targetY = isDuelRevealed
+            ? orb.isWinner
+              ? 3.22
+              : 2.85
+            : 3.02 + Math.sin(elapsed * 1.4 + idx * 1.9) * 0.08;
+
+          orb.group.position.y += (targetY - orb.group.position.y) * camDamp;
+          const nextS = orb.group.scale.x + (targetScale * (0.85 + 0.15 * duelAlpha) - orb.group.scale.x) * camDamp;
+          orb.group.scale.setScalar(nextS);
+
+          const pulseBoost = orb.pulseAge < 1.3 ? Math.sin((1 - orb.pulseAge / 1.3) * Math.PI * 0.5) : 0;
+          orb.core.rotation.y += dt * (orb.isWinner && isDuelRevealed ? 0.65 : 0.35);
+          orb.core.rotation.x = 0.25;
+          orb.coreMat.uniforms.uTime.value = elapsed;
+          orb.coreMat.uniforms.uSurge.value = pulseBoost * 0.85;
+          orb.coreMat.uniforms.uAudioBass.value = smoothAudio.bass;
+          orb.coreMat.uniforms.uOpacity.value = duelAlpha * (isDuelRevealed && !orb.isWinner ? 0.62 : 0.94);
+
+          orb.ring.rotation.z += dt * (idx % 2 === 0 ? 0.45 : -0.38);
+          orb.ringMat.uniforms.uTime.value = elapsed;
+          orb.ringMat.uniforms.uLayerAlpha.value = duelAlpha * (isDuelRevealed && !orb.isWinner ? 0.45 : 0.9);
+          orb.ringMat.uniforms.uSpotlight.value = pulseBoost + (orb.isWinner && isDuelRevealed ? 0.45 : 0);
+
+          orb.crown.rotation.z -= dt * 0.32;
+          orb.crownMat.uniforms.uTime.value = elapsed;
+          orb.crownMat.uniforms.uLayerAlpha.value = duelAlpha * (orb.isWinner && isDuelRevealed ? 0.92 : 0.0);
+
+          if (orb.pulseAge < 1.4 && !cur.reducedMotion) {
+            const pt = orb.pulseAge / 1.4;
+            orb.pulseMesh.visible = true;
+            orb.pulseMesh.lookAt(camera.position);
+            orb.pulseMesh.scale.setScalar(0.5 + (1 - Math.pow(1 - pt, 3)) * 2.8);
+            orb.pulseMat.uniforms.uOpacity.value = Math.pow(1 - pt, 1.8) * 0.72 * duelAlpha;
+            orb.pulseMat.uniforms.uTime.value = elapsed;
+          } else {
+            orb.pulseMesh.visible = false;
+          }
+        });
+      }
+
+      // -----------------------------------------------------------------------
+      // ACT 04: INTERACTIVE 24-HOUR CELESTIAL SUNDIAL ARCH
+      // -----------------------------------------------------------------------
+      sundialGroup.visible = sundialAlpha > 0.004;
+      if (sundialGroup.visible) {
+        const selHour = Math.max(0, Math.min(23, cur.selectedDayHour ?? cur.model.peakDayHourPeak));
+        const targetAngle = Math.PI * (1 - selHour / 23);
+        smoothedHourAngle += (targetAngle - smoothedHourAngle) * camDamp;
+
+        archRailMat.uniforms.uTime.value = elapsed;
+        archRailMat.uniforms.uLayerAlpha.value = sundialAlpha * 0.55;
+
+        sundialNeedles.forEach((sn) => {
+          const isSel = sn.hour === selHour;
+          sn.mat.uniforms.uSelected.value = isSel ? 1.0 : 0.0;
+          sn.mat.uniforms.uAudioBass.value = smoothAudio.bass;
+          sn.mat.uniforms.uLayerAlpha.value = sundialAlpha;
+          const targetLen = sn.baseLen * (isSel ? 1.38 : 1.0);
+          sn.mesh.scale.y += (targetLen - sn.mesh.scale.y) * camDamp;
+          sn.mesh.position.y = sn.mesh.scale.y * 0.5;
+        });
+
+        // Position spotlight beacon smoothly along the 24h arch pointing inward toward the calendar card
+        sunBeaconPivot.position.set(
+          Math.cos(smoothedHourAngle) * ARCH_R,
+          Math.sin(smoothedHourAngle) * ARCH_R,
+          0.1
+        );
+        sunBeaconPivot.rotation.z = smoothedHourAngle;
+        sunRayMat.uniforms.uTime.value = elapsed;
+        sunRayMat.uniforms.uAudio.value = smoothAudio.overall;
+        sunRayMat.uniforms.uLayerAlpha.value = sundialAlpha * 0.72;
+        sunDotMat.opacity = sundialAlpha * 0.95;
+      }
+
+      // -----------------------------------------------------------------------
+      // ACT 05: PURE OBSIDIAN REAL-MODEL 6-COLOR COMET SUPERNOVA
+      // -----------------------------------------------------------------------
+      burstGroup.visible = burstAlpha > 0.004;
+      if (burstGroup.visible) {
+        if (cur.climaxBloomed && !prevBloomed) {
+          burstAge = 0;
+        } else if (!cur.climaxBloomed) {
+          burstAge = 0;
+        }
+        prevBloomed = cur.climaxBloomed;
+        if (cur.climaxBloomed) burstAge += dt;
+
+        const bloomVal = cur.climaxBloomed ? 1.0 : 0.0;
+        burstGroup.rotation.y += dt * (cur.climaxBloomed ? 0.16 : 0.34);
+        burstGroup.scale.setScalar(0.86 + 0.14 * burstAlpha);
+
+        supernovaCoreMat.uniforms.uTime.value = elapsed;
+        supernovaCoreMat.uniforms.uBloom.value += (bloomVal - (supernovaCoreMat.uniforms.uBloom.value as number)) * camDamp;
+        supernovaCoreMat.uniforms.uAudio.value = smoothAudio.bass;
+        supernovaCoreMat.uniforms.uLayerAlpha.value = burstAlpha;
+        supernovaCore.scale.setScalar((cur.climaxBloomed ? 0.7 : 0.54) + smoothAudio.bass * 0.24);
+
+        shockRings.forEach((sr) => {
+          const ringT = burstAge - sr.delay;
+          if (cur.climaxBloomed && !cur.reducedMotion && ringT > 0 && ringT < 1.8) {
+            const norm = ringT / 1.8;
+            const ease = 1 - Math.pow(1 - norm, 3);
+            sr.mesh.visible = true;
+            sr.mesh.lookAt(camera.position);
+            sr.mesh.scale.setScalar(0.7 + ease * 8.6);
+            sr.mat.uniforms.uOpacity.value = Math.pow(1 - norm, 1.8) * 0.55 * burstAlpha;
+            sr.mat.uniforms.uTime.value = elapsed;
+          } else {
+            sr.mesh.visible = false;
+          }
+        });
+
+        burstComets.forEach((bc) => {
+          let targetProgress = 0.16;
+          if (cur.climaxBloomed) {
+            if (cur.reducedMotion) {
+              targetProgress = 1.0;
+            } else {
+              const localT = Math.max(0, burstAge - bc.delay);
+              targetProgress = Math.min(1.0, 0.14 + (1 - Math.pow(1 - Math.min(1, localT / 1.15), 3)) * 0.86);
+            }
+          }
+          const curProg = bc.mat.uniforms.uProgress.value as number;
+          const nextProg = curProg + (targetProgress - curProg) * (cur.reducedMotion ? 0.4 : 0.16);
+          bc.mat.uniforms.uProgress.value = nextProg;
+          bc.mat.uniforms.uTime.value = elapsed;
+          bc.mat.uniforms.uBloom.value = bloomVal;
+          bc.mat.uniforms.uAudio.value = smoothAudio.overall;
+          bc.mat.uniforms.uLayerAlpha.value = burstAlpha;
+
+          bc.curve.getPoint(Math.max(0.05, Math.min(1.0, nextProg)), headPt);
+          const posAttr = bc.headSprite.geometry.attributes.position as THREE.BufferAttribute;
+          posAttr.setXYZ(0, headPt.x, headPt.y, headPt.z);
+          posAttr.needsUpdate = true;
+          bc.headMat.uniforms.uPulse.value = smoothAudio.high;
+          bc.headMat.uniforms.uOpacity.value = (bc.activeAtPeak ? 0.78 : 0.36) * burstAlpha;
+        });
+      }
+
+      // -----------------------------------------------------------------------
+      // ACT 06: CLEAN HORIZONTAL ATTRIBUTION LIGHT-RIBBONS
+      // -----------------------------------------------------------------------
+      receiptGroup.visible = receiptAlpha > 0.004;
+      if (receiptGroup.visible) {
+        const pricingBoost = cur.receiptPricingRevealed ? 0.48 : 0.0;
+        receiptBars.forEach((rb, idx) => {
+          rb.mat.uniforms.uTime.value = elapsed + idx * 0.4;
+          rb.mat.uniforms.uSurge.value = rb.isGoldAccent ? pricingBoost : pricingBoost * 0.35;
+          rb.mat.uniforms.uAudio.value = smoothAudio.mid;
+          rb.mat.uniforms.uLayerAlpha.value = receiptAlpha * 0.68;
+        });
+      }
+
+      if (composer) {
+        composer.render();
+      } else {
+        renderer!.render(scene3d, camera);
+      }
+    };
+
+    rafId = window.requestAnimationFrame(animate);
+
+    const handleResize = () => {
+      if (!host || !renderer) return;
+      const nw = Math.max(1, host.clientWidth || window.innerWidth);
+      const nh = Math.max(1, host.clientHeight || window.innerHeight);
+      camera.aspect = nw / nh;
+      camera.updateProjectionMatrix();
+      renderer.setSize(nw, nh, false);
+      if (composer) {
+        composer.setSize(nw, nh);
+      }
+    };
+
+    window.addEventListener('resize', handleResize);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
+    ro?.observe(host);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', handleResize);
+      ro?.disconnect();
+      if (ringHitRef) ringHitRef.current = null;
+      disposables.forEach((d) => d.dispose());
+      composer?.dispose();
+      renderer?.dispose();
+      if (renderer?.domElement.parentNode === host) {
+        host.removeChild(renderer.domElement);
+      }
+    };
+  }, [props.model.snapshotId]);
+
+  return <div ref={containerRef} className={props.className} aria-hidden="true" />;
+}

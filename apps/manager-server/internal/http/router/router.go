@@ -203,6 +203,18 @@ func rootHandler(
 			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsTelemetry)(w, r)
 			return
 		}
+		if cleanMonitoringPath == "/v0/management/monitoring/analytics/wrapped/summary" {
+			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsWrappedSummary)(w, r)
+			return
+		}
+		if cleanMonitoringPath == "/v0/management/monitoring/analytics/wrapped/highlights" {
+			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsWrappedHighlights)(w, r)
+			return
+		}
+		if cleanMonitoringPath == "/v0/management/monitoring/analytics/wrapped/story" {
+			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsWrappedStory)(w, r)
+			return
+		}
 		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/monitoring") {
 			middleware.WithCORS(appCtx.Config, monitoringHandler.Handle)(w, r)
 			return
