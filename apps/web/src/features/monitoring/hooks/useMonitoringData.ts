@@ -1315,6 +1315,8 @@ export function useMonitoringData({
     coverage: presentationSnapshot.coverage,
     lastRefreshedAt: presentationSnapshot.lastRefreshedAt,
     isTransitioningScope: analytics.dataStale,
+    analyticsInvalidated: Boolean(analytics.invalidated),
+    analyticsError: analytics.error,
     hasPresentationSnapshot: presentationResolution.hasPresentationSnapshot,
     refreshMeta,
     refreshInvalidatedAnalytics,
