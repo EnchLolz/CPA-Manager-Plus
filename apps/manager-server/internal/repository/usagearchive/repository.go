@@ -627,6 +627,17 @@ func segmentsQuery(ctx context.Context, query interface {
 }
 
 func (r *Repository) RawCoverage(ctx context.Context, fromTimestampMS, toTimestampMS int64) (RawCoverage, error) {
+	return r.rawCoverage(ctx, fromTimestampMS, toTimestampMS, true)
+}
+
+// RawCoverageBounds reads deletion counts, bounds and incomplete days in one
+// snapshot without counting retained events. RawCoverage counts them only
+// when deletions exist; use RawEventCount for an unconditional count.
+func (r *Repository) RawCoverageBounds(ctx context.Context, fromTimestampMS, toTimestampMS int64) (RawCoverage, error) {
+	return r.rawCoverage(ctx, fromTimestampMS, toTimestampMS, false)
+}
+
+func (r *Repository) rawCoverage(ctx context.Context, fromTimestampMS, toTimestampMS int64, includeRawCount bool) (RawCoverage, error) {
 	if fromTimestampMS <= 0 || toTimestampMS <= fromTimestampMS {
 		return RawCoverage{}, fmt.Errorf("invalid usage coverage range")
 	}
@@ -635,7 +646,7 @@ func (r *Repository) RawCoverage(ctx context.Context, fromTimestampMS, toTimesta
 		return RawCoverage{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	coverage, err := r.RawCoverageTx(ctx, tx, fromTimestampMS, toTimestampMS)
+	coverage, err := r.rawCoverageTx(ctx, tx, fromTimestampMS, toTimestampMS, includeRawCount)
 	if err != nil {
 		return RawCoverage{}, err
 	}
@@ -646,6 +657,10 @@ func (r *Repository) RawCoverage(ctx context.Context, fromTimestampMS, toTimesta
 }
 
 func (r *Repository) RawCoverageTx(ctx context.Context, tx *sql.Tx, fromTimestampMS, toTimestampMS int64) (RawCoverage, error) {
+	return r.rawCoverageTx(ctx, tx, fromTimestampMS, toTimestampMS, true)
+}
+
+func (r *Repository) rawCoverageTx(ctx context.Context, tx *sql.Tx, fromTimestampMS, toTimestampMS int64, includeRawCount bool) (RawCoverage, error) {
 	if fromTimestampMS <= 0 || toTimestampMS <= fromTimestampMS {
 		return RawCoverage{}, fmt.Errorf("invalid usage coverage range")
 	}
@@ -682,7 +697,7 @@ func (r *Repository) RawCoverageTx(ctx context.Context, tx *sql.Tx, fromTimestam
 	); err != nil {
 		return RawCoverage{}, err
 	}
-	if coverage.RawDeletedEventCount > 0 {
+	if includeRawCount && coverage.RawDeletedEventCount > 0 {
 		if err := tx.QueryRowContext(ctx, `select count(*) from usage_events
 			where timestamp_ms >= ? and timestamp_ms < ?`, fromTimestampMS, toTimestampMS).Scan(&coverage.RawEventCount); err != nil {
 			return RawCoverage{}, err
@@ -704,8 +719,13 @@ func (r *Repository) RawCoverageTx(ctx context.Context, tx *sql.Tx, fromTimestam
 	return coverage, nil
 }
 
-// HasDeletedRaw is used only for partial-hour routing after the enclosing
-// request has already established that deleted raw exists somewhere in range.
+// RawCoverageBoundsTx reads deletion bounds and incomplete days without counting
+// retained events. Callers can check ambiguous ranges in the same snapshot.
+func (r *Repository) RawCoverageBoundsTx(ctx context.Context, tx *sql.Tx, fromTimestampMS, toTimestampMS int64) (RawCoverage, error) {
+	return r.rawCoverageTx(ctx, tx, fromTimestampMS, toTimestampMS, false)
+}
+
+// HasDeletedRaw checks for at least one deleted raw event in [from, to).
 func (r *Repository) HasDeletedRaw(ctx context.Context, fromTimestampMS, toTimestampMS int64) (bool, error) {
 	return hasDeletedRawOn(ctx, r.db, fromTimestampMS, toTimestampMS)
 }

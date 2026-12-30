@@ -307,3 +307,95 @@ func TestRunRollupLoopWithInitialDelay(t *testing.T) {
 		}
 	})
 }
+
+func TestRollupLoopWakeRespectsBusyCooldownAndAntiStarvationFloor(t *testing.T) {
+	t.Run("wake does not bypass shared BUSY cooldown", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		wake := make(chan struct{}, 1)
+		var busy atomic.Bool
+		var runs atomic.Int32
+		hits := make(chan time.Time, 8)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runRollupLoopWithOptions(ctx, wake, rollupLoopOptions{
+				checkInterval:     time.Hour,
+				continuationDelay: 10 * time.Millisecond,
+				busyBackoffBase:   160 * time.Millisecond,
+				busyBackoffMax:    320 * time.Millisecond,
+				lastRunWasBusy:    busy.Load,
+			}, func(context.Context) bool {
+				n := runs.Add(1)
+				hits <- time.Now()
+				if n == 1 {
+					busy.Store(true)
+					return true
+				}
+				busy.Store(false)
+				return false
+			})
+		}()
+
+		wake <- struct{}{}
+		first := <-hits
+		// Send repeated Wakes during the 160ms BUSY cooldown; none may bypass it.
+		for range 4 {
+			time.Sleep(15 * time.Millisecond)
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
+		select {
+		case second := <-hits:
+			if delta := second.Sub(first); delta < 120*time.Millisecond {
+				t.Fatalf("Wake bypassed BUSY cooldown: delta=%v, want >= 120ms", delta)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for post-cooldown retry")
+		}
+		cancel()
+		<-done
+	})
+
+	t.Run("sustained write pressure yields then hits anti-starvation progress floor", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		wake := make(chan struct{}, 1)
+		hits := make(chan time.Time, 4)
+		done := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(done)
+			runRollupLoopWithOptions(ctx, wake, rollupLoopOptions{
+				checkInterval:      time.Hour,
+				continuationDelay:  10 * time.Millisecond,
+				pressureYieldDelay: 25 * time.Millisecond,
+				maxPressureDefer:   120 * time.Millisecond,
+				writePressure:      func() bool { return true },
+			}, func(context.Context) bool {
+				hits <- time.Now()
+				return false
+			})
+		}()
+
+		wake <- struct{}{}
+		select {
+		case hit := <-hits:
+			elapsed := hit.Sub(start)
+			if elapsed < 90*time.Millisecond {
+				t.Fatalf("ran too early under write pressure: elapsed=%v, want >= 90ms", elapsed)
+			}
+			if elapsed > 1*time.Second {
+				t.Fatalf("anti-starvation floor took too long: elapsed=%v", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("background worker starved indefinitely under sustained write pressure")
+		}
+		cancel()
+		<-done
+	})
+}

@@ -72,6 +72,16 @@ describe('accepted CPA update HTTP contract', () => {
 
     request.mockResolvedValueOnce(response({ ...status, release_notes: 123 }));
     await expect(cpaUpdateApi.status(connection)).rejects.toThrow();
+
+    request.mockResolvedValueOnce(response({ ...status, release_url: 'javascript:alert(1)' }));
+    const sanitized = await cpaUpdateApi.status(connection);
+    expect(sanitized.release_url).toBeUndefined();
+
+    request.mockResolvedValueOnce(
+      response({ ...status, release_url: 'data:text/html,<script>alert(1)</script>' })
+    );
+    const sanitizedData = await cpaUpdateApi.status(connection);
+    expect(sanitizedData.release_url).toBeUndefined();
   });
 
   it.each([

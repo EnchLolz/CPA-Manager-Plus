@@ -62,6 +62,7 @@ import { isOwnedPluginImageSource, resolveOwnedPluginImageURL } from '@/utils/pl
 import { triggerHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { useSwrActivity } from '@/hooks/useSwrQuery';
+import { apiClient } from '@/services/api/client';
 import {
   NAV_HOVER_INTENT_MS,
   prefetchRouteData,
@@ -417,6 +418,13 @@ function MainLayoutContent({
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
   const visualEffectsMenuRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
+  const refreshOwnerRef = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    refreshOwnerRef.current = {};
+    return () => {
+      refreshOwnerRef.current = null;
+    };
+  }, []);
 
   const fullBrandName = 'CPAMP';
   const isLogsPage = routePathname.startsWith('/logs');
@@ -818,6 +826,10 @@ function MainLayoutContent({
   }, []);
 
   const handleRefreshAll = async () => {
+    const owner = refreshOwnerRef.current;
+    const { isAuthenticated, connectionStatus, supportsPlugin } = useAuthStore.getState();
+    if (!owner || !isAuthenticated || connectionStatus === 'connecting') return;
+    const connectionEpoch = apiClient.getConnectionEpoch();
     const results = await Promise.allSettled([
       fetchConfig(undefined, true),
       connectionStatus === 'connected' && supportsPlugin
@@ -825,6 +837,13 @@ function MainLayoutContent({
         : Promise.resolve(),
       triggerHeaderRefresh(),
     ]);
+    if (
+      refreshOwnerRef.current !== owner ||
+      apiClient.getConnectionEpoch() !== connectionEpoch ||
+      !useAuthStore.getState().isAuthenticated
+    ) {
+      return;
+    }
     const rejected = results.find((result) => result.status === 'rejected');
     if (rejected && rejected.status === 'rejected') {
       const reason = rejected.reason;

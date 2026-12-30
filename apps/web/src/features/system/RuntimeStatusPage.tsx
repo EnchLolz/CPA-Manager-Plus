@@ -26,10 +26,10 @@ import {
   IconX,
 } from '@/components/ui/icons';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
+import i18nGlobal from '@/i18n';
 import type { LocalizedText } from '@/i18n/localizedText';
 import { formatLocalizedText } from '@/i18n/localizedText';
-import { apiKeysApi } from '@/services/api/apiKeys';
-import { isGatewayPendingError, modelsApi } from '@/services/api/models';
+import { isGatewayPendingError } from '@/services/api/models';
 import {
   getUsageServiceErrorCode,
   usageServiceApi,
@@ -46,6 +46,11 @@ import {
 } from '@/services/cache/swrCache';
 import { invalidateRuntimeCaches } from '@/services/cache/swrInvalidation';
 import { useAuthStore, useConfigStore, useModelsStore, useNotificationStore } from '@/stores';
+import {
+  normalizeModelKeys,
+  type ModelSyncNotificationOutcome,
+} from '@/stores/useModelsStore';
+import type { AuthSessionMode, AuthState, ConnectionStatus } from '@/types';
 import { copyToClipboard } from '@/utils/clipboard';
 import { resolveCollectorErrorHintKey } from '@/utils/collectorErrorHint';
 import { formatFileSize } from '@/utils/format';
@@ -225,6 +230,105 @@ function buildUnreachableRuntimeStatus(
   };
 }
 
+let nextRuntimeSwrSeq = 0;
+const latestRuntimeStatusSwrSeq = new Map<string, number>();
+const latestRuntimeUsageSwrSeq = new Map<string, number>();
+
+function claimLatestRuntimeSwrSeq(map: Map<string, number>, scopeKey: string): number {
+  const seq = ++nextRuntimeSwrSeq;
+  if (!map.has(scopeKey) && map.size >= 64) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
+  map.set(scopeKey, seq);
+  return seq;
+}
+
+function getStatusAuthSignature(
+  authState: Pick<AuthState, 'apiBase' | 'isAuthenticated' | 'managementKey'> & {
+    connectionStatus: ConnectionStatus;
+    sessionMode: AuthSessionMode | '';
+  },
+  propCredential?: string
+): string {
+  return JSON.stringify([
+    Boolean(authState.isAuthenticated),
+    authState.connectionStatus,
+    authState.apiBase,
+    authState.sessionMode,
+    authState.managementKey,
+    propCredential ?? '',
+  ]);
+}
+
+const getModelConfigStatus = ({
+  config,
+  loading,
+  error,
+}: {
+  config: unknown;
+  loading: boolean;
+  error: string | null;
+}) => (config || error !== null ? 'ready' : loading ? 'loading' : 'idle');
+
+function notifyModelSyncOutcome(result: ModelSyncNotificationOutcome): void {
+  const { showNotification } = useNotificationStore.getState();
+  const translate = i18nGlobal.t.bind(i18nGlobal);
+  if (result.kind === 'readback') {
+    if (result.outcome.status === 'ok') {
+      showNotification(
+        translate('system_info.models_sync_upstream_success', {
+          count: result.outcome.models.length,
+        }),
+        'success'
+      );
+    } else if (result.outcome.status !== 'aborted') {
+      showNotification(translate('system_info.models_error'), 'error');
+    }
+    return;
+  }
+
+  const err = result.error;
+  let status: number | undefined;
+  if (err && typeof err === 'object') {
+    if (
+      'response' in err &&
+      err.response &&
+      typeof err.response === 'object' &&
+      'status' in err.response &&
+      typeof err.response.status === 'number'
+    ) {
+      status = err.response.status;
+    } else if ('status' in err && typeof err.status === 'number') {
+      status = err.status;
+    }
+  }
+  if (status === 404 || status === 405) {
+    showNotification(translate('system_info.models_sync_upstream_unsupported'), 'warning');
+  } else if (isGatewayPendingError(err) || status === 503) {
+    showNotification(translate('system_info.models_gateway_pending'), 'warning');
+  } else {
+    const code = getUsageServiceErrorCode(err);
+    const detail = code
+      ? formatLocalizedText(
+          {
+            key: `usage_service_errors.${code}`,
+            fallbackKey: 'usage_service_errors.request_failed',
+          },
+          translate
+        )
+      : err instanceof Error
+        ? err.message
+        : String(err);
+    showNotification(
+      translate('system_info.models_sync_upstream_failed', { error: detail }),
+      'error'
+    );
+  }
+}
+
 export function RuntimeStatusPage({
   client = defaultClient,
   credential,
@@ -239,11 +343,17 @@ export function RuntimeStatusPage({
   const isRouteActive = useIsRouteActive();
   const auth = useAuthStore();
   const config = useConfigStore((state) => state.config);
+  const configStatus = useConfigStore(getModelConfigStatus);
   const models = useModelsStore((state) => state.models);
   const modelsLoading = useModelsStore((state) => state.loading);
   const modelsError = useModelsStore((state) => state.error);
   const modelsCache = useModelsStore((state) => state.cache);
-  const fetchModelsFromStore = useModelsStore((state) => state.fetchModels);
+  const modelsSyncing = useModelsStore((state) => state.syncing);
+  const modelsForcePending = useModelsStore((state) => state.forcePending);
+  const modelsLastFailure = useModelsStore((state) => state.lastFailure);
+  const pendingSyncOpen = useModelsStore((state) => state.pendingSyncOpen);
+  const modelSessionEpoch = useModelsStore((state) => state.sessionEpoch);
+  const consumePendingSyncOpen = useModelsStore((state) => state.consumePendingSyncOpen);
   const featureAvailability = usePanelFeatureAvailability();
   const { showConfirmation, hideConfirmation, showNotification } = useNotificationStore();
   const managerCredential = credential || auth.managementKey;
@@ -323,11 +433,19 @@ export function RuntimeStatusPage({
     [hideConfirmation]
   );
   const prevRuntimeScopeKeyRef = useRef(runtimeScopeKey);
+  const statusSessionIdRef = useRef(0);
+  const statusAuthSigRef = useRef<string | null>(null);
+  if (statusAuthSigRef.current === null) {
+    statusAuthSigRef.current = getStatusAuthSignature(auth, credential);
+  }
+  const maintenanceRefreshRef = useRef(refreshMaintenance);
+
   useLayoutEffect(() => {
     if (prevRuntimeScopeKeyRef.current === runtimeScopeKey) {
       return;
     }
     prevRuntimeScopeKeyRef.current = runtimeScopeKey;
+    statusSessionIdRef.current += 1;
     requestRef.current += 1;
     usageRequestRef.current += 1;
     operationSeqRef.current += 1;
@@ -356,21 +474,25 @@ export function RuntimeStatusPage({
     setCollapsedAnomalyKey(null);
   }, [closeOwnedConfirmation, runtimeScopeKey]);
   const [modelsOpen, setModelsOpen] = useState(false);
-  const [modelsSyncing, setModelsSyncing] = useState(false);
   const [modelQuery, setModelQuery] = useState('');
   const [copiedModel, setCopiedModel] = useState<string | null>(null);
   const [copiedArtifact, setCopiedArtifact] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [copiedDetails, setCopiedDetails] = useState(false);
-  const [modelsErrorState, setModelsErrorState] = useState<{
-    hidden?: boolean;
-    detail?: LocalizedText;
-  } | null>(null);
   const [collapsedAnomalyKey, setCollapsedAnomalyKey] = useState<string | null>(null);
 
   const requestRef = useRef(0);
   const usageRequestRef = useRef(0);
-  const refreshModelsSeqRef = useRef(0);
+  const modelScope =
+    auth.connectionStatus === 'connected' && auth.apiBase
+      ? JSON.stringify([
+          auth.apiBase,
+          auth.sessionMode,
+          auth.managementKey,
+          credential || auth.managementKey,
+          Boolean(auth.isAuthenticated),
+        ])
+      : null;
   const busyRef = useRef(false);
   const copyTimerRef = useRef<number | null>(null);
   const modelCopyTimerRef = useRef<number | null>(null);
@@ -393,16 +515,59 @@ export function RuntimeStatusPage({
     }
   }, [closeOwnedConfirmation, status]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
+    const syncStatusSession = () => {
+      const nextSig = getStatusAuthSignature(useAuthStore.getState(), credential);
+      if (nextSig !== statusAuthSigRef.current) {
+        statusAuthSigRef.current = nextSig;
+        statusSessionIdRef.current += 1;
+      }
+    };
+    syncStatusSession();
+    const unsubscribe = useAuthStore.subscribe(syncStatusSession);
     return () => {
       mountedRef.current = false;
-      requestRef.current += 1;
-      usageRequestRef.current += 1;
-      refreshModelsSeqRef.current += 1;
       operationSeqRef.current += 1;
       busyRef.current = false;
       closeOwnedConfirmation();
+      unsubscribe();
+    };
+  }, [closeOwnedConfirmation, credential]);
+
+  const statusAuthSignature = getStatusAuthSignature(auth, credential);
+  const capturePageOwner = useCallback(() => {
+    if (!mountedRef.current || statusAuthSigRef.current !== statusAuthSignature ||
+      prevRuntimeScopeKeyRef.current !== runtimeScopeKey) return null;
+    const sessionId = statusSessionIdRef.current;
+    return () => mountedRef.current && statusSessionIdRef.current === sessionId;
+  }, [runtimeScopeKey, statusAuthSignature]);
+
+  useLayoutEffect(() => {
+    maintenanceRefreshRef.current = refreshMaintenance;
+  }, [refreshMaintenance]);
+
+  useLayoutEffect(() => {
+    useModelsStore.getState().notifyRuntimeConsumerMounted(true);
+    return () => useModelsStore.getState().notifyRuntimeConsumerMounted(false);
+  }, []);
+
+  const configApiKeysKey = useMemo(
+    () => JSON.stringify(normalizeModelKeys(config?.apiKeys)),
+    [config?.apiKeys]
+  );
+
+  useLayoutEffect(() => {
+    useModelsStore.getState().setSessionRouteActive(isRouteActive, credential);
+  }, [credential, isRouteActive, modelScope, modelSessionEpoch]);
+
+  useLayoutEffect(() => {
+    if (pendingSyncOpen && consumePendingSyncOpen()) {
+      setModelsOpen(true);
+    }
+  }, [consumePendingSyncOpen, pendingSyncOpen]);
+  useEffect(
+    () => () => {
       if (copyTimerRef.current !== null) {
         globalThis.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -415,8 +580,9 @@ export function RuntimeStatusPage({
         globalThis.clearTimeout(artifactCopyTimerRef.current);
         artifactCopyTimerRef.current = null;
       }
-    };
-  }, [closeOwnedConfirmation]);
+    },
+    []
+  );
 
   const otherLabel = useMemo(() => t('system_info.models_group_unclassified'), [t]);
   const groupedModels = useMemo(() => classifyModels(models, { otherLabel }), [models, otherLabel]);
@@ -444,17 +610,9 @@ export function RuntimeStatusPage({
     [filteredModelGroups]
   );
 
-  const configApiKeysKey = useMemo(
-    () =>
-      JSON.stringify(
-        Array.isArray(config?.apiKeys)
-          ? config.apiKeys.map((k) => String(k ?? '').trim()).filter(Boolean)
-          : []
-      ),
-    [config?.apiKeys]
-  );
-
   const refreshUsageStatus = useCallback(async () => {
+      const ownsPage = capturePageOwner();
+      if (!ownsPage) return;
       if (
         !featureAvailability.managerServiceAvailable ||
         !featureAvailability.managerServiceBase ||
@@ -468,6 +626,8 @@ export function RuntimeStatusPage({
         DEFAULT_SWR_STALE_TIME_MS
       );
       const reqId = ++usageRequestRef.current;
+      const swrSeq = claimLatestRuntimeSwrSeq(latestRuntimeUsageSwrSeq, runtimeScopeKey);
+      const isCurrentUsageRequest = () => ownsPage() && reqId === usageRequestRef.current;
       const swrWriteToken = captureSwrWriteToken(runtimeScopeKey, ['runtime-usage-status']);
       if (!cached) {
         setUsageStatusLoading(true);
@@ -477,21 +637,23 @@ export function RuntimeStatusPage({
         const next = await trackSwrActivity(
           usageServiceApi.getStatus(featureAvailability.managerServiceBase, managerCredential)
         );
-        if (reqId === usageRequestRef.current) {
-          setUsageStatus(next);
+        if (!isCurrentUsageRequest()) return;
+        setUsageStatus(next);
+        if (latestRuntimeUsageSwrSeq.get(runtimeScopeKey) === swrSeq) {
           writeSwrSnapshot(runtimeScopeKey, ['runtime-usage-status'], next, swrWriteToken);
         }
       } catch (err) {
-        if (reqId === usageRequestRef.current) {
+        if (isCurrentUsageRequest()) {
           setUsageStatusError(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (reqId === usageRequestRef.current) {
+        if (isCurrentUsageRequest()) {
           setUsageStatusLoading(false);
         }
       }
     },
     [
+      capturePageOwner,
       featureAvailability.managerServiceAvailable,
       featureAvailability.managerServiceBase,
       managerCredential,
@@ -499,147 +661,23 @@ export function RuntimeStatusPage({
     ]
   );
 
-  const refreshModels = useCallback(
-    async (forceRefresh = false) => {
-      if (auth.connectionStatus !== 'connected' || !auth.apiBase) {
-        setModelsErrorState(null);
-        return;
-      }
-      const seq = ++refreshModelsSeqRef.current;
-      try {
-        const modelManagerCredential =
-          auth.sessionMode === 'manager_embedded' && /\/api\/v2\/cpamp$/i.test(auth.apiBase)
-            ? auth.managementKey || credential
-            : undefined;
-        let apiKeys: string[] = (JSON.parse(configApiKeysKey) as string[]).filter(
-          (item) => typeof item === 'string' && !item.includes('…') && !item.includes('***')
-        );
-        if (!apiKeys.length && !modelManagerCredential) {
-          try {
-            const list = await apiKeysApi.list();
-            if (Array.isArray(list)) {
-              apiKeys = list
-                .map((item) =>
-                  typeof item === 'string'
-                    ? item.trim()
-                    : String((item as Record<string, unknown>)?.['api-key'] ?? '').trim()
-                )
-                .filter(
-                  (item) => Boolean(item) && !item.includes('…') && !item.includes('***')
-                );
-            }
-          } catch {
-            apiKeys = [];
-          }
-        }
-        if (seq !== refreshModelsSeqRef.current) return;
-        const firstKey = apiKeys[0];
-        if (!firstKey && !modelManagerCredential) {
-          setModelsErrorState(null);
-          return;
-        }
-        setModelsErrorState(null);
-        await fetchModelsFromStore(
-          auth.apiBase,
-          firstKey || undefined,
-          forceRefresh,
-          modelManagerCredential
-        );
-        if (seq !== refreshModelsSeqRef.current) return;
-        setModelsErrorState(null);
-      } catch (err: unknown) {
-        if (seq !== refreshModelsSeqRef.current) return;
-        const code = getUsageServiceErrorCode(err);
-        if (
-          auth.sessionMode === 'manager_embedded' &&
-          !useModelsStore.getState().cache &&
-          (code === 'invalid_admin_key' || code === 'unauthorized')
-        ) {
-          setModelsErrorState({ hidden: true });
-          return;
-        }
-        const detail: LocalizedText | undefined = isGatewayPendingError(err)
-          ? { key: 'system_info.models_gateway_pending' }
-          : code
-            ? {
-                key: `usage_service_errors.${code}`,
-                fallbackKey: 'usage_service_errors.request_failed',
-              }
-            : err instanceof Error
-              ? { text: err.message }
-              : typeof err === 'string'
-                ? { text: err }
-                : undefined;
-        setModelsErrorState({ detail });
-      }
-    },
-    [
-      auth.apiBase,
-      auth.connectionStatus,
-      auth.managementKey,
-      auth.sessionMode,
-      configApiKeysKey,
-      credential,
-      fetchModelsFromStore,
-    ]
+  const requestModelRefresh = useCallback(
+    () => useModelsStore.getState().requestSessionModelRefresh({ credential }),
+    [credential]
   );
 
-  const syncUpstreamModels = useCallback(async () => {
-    if (auth.connectionStatus !== 'connected' || !auth.apiBase || !managerCredential || modelsSyncing) {
-      return;
-    }
-    setModelsSyncing(true);
-    try {
-      await modelsApi.refreshUpstreamModels(auth.apiBase, managerCredential);
-      await refreshModels(true);
-      setModelsOpen(true);
-      showNotification(
-        t('system_info.models_sync_upstream_success', {
-          count: useModelsStore.getState().models.length,
-        }),
-        'success'
-      );
-    } catch (err: unknown) {
-      const status =
-        err && typeof err === 'object'
-          ? ((err as { status?: number; response?: { status?: number } }).response?.status ??
-            (err as { status?: number }).status)
-          : undefined;
-      if (status === 404 || status === 405) {
-        showNotification(t('system_info.models_sync_upstream_unsupported'), 'warning');
-      } else if (isGatewayPendingError(err) || status === 503) {
-        showNotification(t('system_info.models_gateway_pending'), 'warning');
-      } else {
-        const code = getUsageServiceErrorCode(err);
-        const detail = code
-          ? formatLocalizedText(
-              {
-                key: `usage_service_errors.${code}`,
-                fallbackKey: 'usage_service_errors.request_failed',
-              },
-              t
-            )
-          : err instanceof Error
-            ? err.message
-            : String(err);
-        showNotification(
-          t('system_info.models_sync_upstream_failed', { error: detail }),
-          'error'
-        );
-      }
-    } finally {
-      setModelsSyncing(false);
-    }
-  }, [
-    auth.apiBase,
-    auth.connectionStatus,
-    managerCredential,
-    modelsSyncing,
-    refreshModels,
-    showNotification,
-    t,
-  ]);
+  const syncUpstreamModels = useCallback(
+    () =>
+      useModelsStore.getState().syncUpstreamModels({
+        credential,
+        onNotify: notifyModelSyncOutcome,
+      }),
+    [credential]
+  );
+
   const refresh = useCallback(async () => {
+      const ownsPage = capturePageOwner();
+      if (!ownsPage) return;
       const scopeKey = runtimeScopeKey;
       if (!managerCredential) {
         closeOwnedConfirmation();
@@ -647,10 +685,11 @@ export function RuntimeStatusPage({
         return;
       }
       lastPollAtRef.current = Date.now();
-      void refreshUsageStatus();
+      const usage = refreshUsageStatus();
       const requestId = ++requestRef.current;
-      const isCurrentRequest = () =>
-        mountedRef.current &&
+      const swrSeq = claimLatestRuntimeSwrSeq(latestRuntimeStatusSwrSeq, scopeKey);
+      const isCurrentStatusRequest = () =>
+        ownsPage() &&
         requestId === requestRef.current &&
         runtimeScopeKeyRef.current === scopeKey;
       let activeWriteToken: SwrWriteToken | null = captureSwrWriteToken(scopeKey, [
@@ -660,7 +699,7 @@ export function RuntimeStatusPage({
         nextStatus: RuntimeStatusResponse,
         nextArtifact: Pick<ArtifactStatus, 'active' | 'required'> | null
       ) => {
-        if (!activeWriteToken) {
+        if (!activeWriteToken || latestRuntimeStatusSwrSeq.get(scopeKey) !== swrSeq) {
           return;
         }
         if (
@@ -702,7 +741,7 @@ export function RuntimeStatusPage({
       let artifactSettled = false;
       let resolvedArtifact: Pick<ArtifactStatus, 'active' | 'required'> | null = null;
       let publishedStatus: RuntimeStatusResponse | null = null;
-      void trackSwrActivity(
+      const artifactPromise = trackSwrActivity(
         client.get<unknown>('runtime/artifact', adminCredential).then(
           (raw) => parseEngineArtifact(raw),
           () => null
@@ -710,7 +749,7 @@ export function RuntimeStatusPage({
       ).then((nextArtifact) => {
         artifactSettled = true;
         resolvedArtifact = nextArtifact;
-        if (!isCurrentRequest() || !publishedStatus) {
+        if (!isCurrentStatusRequest() || !publishedStatus) {
           return;
         }
         artifactRef.current = nextArtifact;
@@ -721,12 +760,12 @@ export function RuntimeStatusPage({
         const next = await trackSwrActivity(
           client.get<RuntimeStatusResponse>('runtime/status', adminCredential)
         );
-        if (!isCurrentRequest()) return;
+        if (!isCurrentStatusRequest()) return;
         unauthorizedScopeRef.current = null;
         publishedStatus = next;
         publishRuntimeStatus(next, artifactSettled ? resolvedArtifact : artifactRef.current);
       } catch (error) {
-        if (!isCurrentRequest()) return;
+        if (!isCurrentStatusRequest()) return;
         closeOwnedConfirmation();
         if (error instanceof PublicApiError && error.kind === 'authentication') {
           unauthorizedScopeRef.current = scopeKey;
@@ -735,10 +774,12 @@ export function RuntimeStatusPage({
           publishRuntimeStatus(buildUnreachableRuntimeStatus(statusRef.current), null);
         }
       } finally {
-        if (isCurrentRequest()) setLoading(false);
+        if (isCurrentStatusRequest()) setLoading(false);
+        await Promise.allSettled([usage, artifactPromise]);
       }
     },
     [
+      capturePageOwner,
       client,
       closeOwnedConfirmation,
       managerCredential,
@@ -770,14 +811,81 @@ export function RuntimeStatusPage({
   }, [isRouteActive, refresh]);
 
   useEffect(() => {
-    if (!isRouteActive) return;
-    void refreshModels(false);
-  }, [isRouteActive, refreshModels]);
+    const store = useModelsStore.getState();
+    const autoState = store.getSessionAutoState(credential);
+    if (modelScope === null || autoState.scope !== modelScope) return;
+    // A pending sync owns revalidation, including re-entry while its POST is pending.
+    if (!isRouteActive || store.forcePending || store.syncing) return;
+    if (autoState.initialReadStarted) {
+      if (autoState.autoKeys === configApiKeysKey) return;
+      void store.readSessionModels({
+        credential,
+        keysHint: configApiKeysKey,
+      });
+      return;
+    }
+
+    let cancelled = false;
+    const readFirst = () => {
+      if (cancelled) return;
+      const latestStore = useModelsStore.getState();
+      const latestState = latestStore.getSessionAutoState(credential);
+      if (
+        latestState.scope !== modelScope ||
+        latestState.epoch !== autoState.epoch ||
+        latestState.initialReadStarted ||
+        latestStore.forcePending ||
+        latestStore.syncing
+      ) {
+        return;
+      }
+      const current = useConfigStore.getState();
+      if (getModelConfigStatus(current) === 'loading') return;
+      const resolvedKeys = JSON.stringify(normalizeModelKeys(current.config?.apiKeys));
+      void latestStore.readSessionModels({
+        credential,
+        keysHint: resolvedKeys,
+      });
+    };
+    const currentConfigStatus = getModelConfigStatus(useConfigStore.getState());
+    if (currentConfigStatus === 'ready') readFirst();
+    // Child effects can run before MainLayout starts its initial config request.
+    else if (currentConfigStatus === 'idle') void Promise.resolve().then(readFirst);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    configApiKeysKey,
+    configStatus,
+    credential,
+    isRouteActive,
+    modelScope,
+    modelSessionEpoch,
+    modelsForcePending,
+    modelsSyncing,
+  ]);
 
   const handleHeaderRefresh = useCallback(async () => {
-    const [, , scopedStatus] = await Promise.all([refresh(), refreshModels(true), refreshMaintenance()]);
-    if (scopedStatus === null) throw new Error(t('usage_service_errors.request_failed'));
-  }, [refresh, refreshModels, refreshMaintenance, t]);
+    const ownsBatch = capturePageOwner();
+    if (!ownsBatch) return;
+    const [statusRead, modelRead, maintenanceRead] = await Promise.allSettled([
+      refresh(),
+      useModelsStore.getState().requestSessionModelRefresh({ credential }),
+      refreshMaintenance(),
+    ]);
+    // Model failure may settle first, but only the original page/session may
+    // report a failure once the status/artifact and maintenance reads settle.
+    if (!ownsBatch()) return;
+    if (maintenanceRead.status === 'fulfilled' && maintenanceRead.value === null &&
+      maintenanceRefreshRef.current === refreshMaintenance) {
+      throw new Error(t('usage_service_errors.request_failed'));
+    }
+    if (modelRead.status === 'fulfilled' && modelRead.value.status === 'failed') {
+      throw new Error(t('system_info.models_error'));
+    }
+    const rejected = [statusRead, modelRead, maintenanceRead].find((result) => result.status === 'rejected');
+    if (rejected?.status === 'rejected') throw rejected.reason;
+  }, [capturePageOwner, credential, refresh, refreshMaintenance, t]);
   useHeaderRefresh(handleHeaderRefresh, !busy);
 
   const isLifecycleActionEligible = useCallback(
@@ -789,10 +897,11 @@ export function RuntimeStatusPage({
   );
 
   const isOperationActive = useCallback(
-    (opSeq: number, scopeKey: string) =>
+    (opSeq: number, scopeKey: string, ownsOperation?: () => boolean) =>
       mountedRef.current &&
       operationSeqRef.current === opSeq &&
-      runtimeScopeKeyRef.current === scopeKey,
+      runtimeScopeKeyRef.current === scopeKey &&
+      (ownsOperation ? ownsOperation() : true),
     []
   );
 
@@ -801,14 +910,15 @@ export function RuntimeStatusPage({
       requestId: string,
       opSeq: number,
       scopeKey: string,
-      operationCredential: string
+      operationCredential: string,
+      ownsOperation?: () => boolean
     ) => {
       try {
         const next = await client.get<RuntimeOperation>(`runtime/operations/${requestId}`, {
           kind: 'admin',
           value: operationCredential,
         });
-        if (isOperationActive(opSeq, scopeKey)) {
+        if (isOperationActive(opSeq, scopeKey, ownsOperation)) {
           setOperation(next);
         }
         return next;
@@ -816,7 +926,7 @@ export function RuntimeStatusPage({
         if (
           error instanceof PublicApiError &&
           error.kind === 'authentication' &&
-          isOperationActive(opSeq, scopeKey)
+          isOperationActive(opSeq, scopeKey, ownsOperation)
         ) {
           unauthorizedScopeRef.current = scopeKey;
           closeOwnedConfirmation();
@@ -830,7 +940,9 @@ export function RuntimeStatusPage({
 
   const submit = useCallback(
     async (action: RuntimeOperation['action']) => {
+      const ownsOperation = capturePageOwner();
       if (
+        !ownsOperation ||
         busyRef.current ||
         !mountedRef.current ||
         !isLifecycleActionEligible(statusRef.current, action)
@@ -849,21 +961,21 @@ export function RuntimeStatusPage({
           { action, requestId },
           { kind: 'admin', value: submitCredential } satisfies FullWebCredential
         );
-        if (!isOperationActive(opSeq, submitScopeKey)) {
+        if (!isOperationActive(opSeq, submitScopeKey, ownsOperation)) {
           return;
         }
         requestRef.current += 1;
         setOperation(next);
         invalidateRuntimeCaches();
         if (next.state === 'unknown') {
-          await queryOperation(requestId, opSeq, submitScopeKey, submitCredential);
+          await queryOperation(requestId, opSeq, submitScopeKey, submitCredential, ownsOperation);
         }
-        if (!isOperationActive(opSeq, submitScopeKey)) {
+        if (!isOperationActive(opSeq, submitScopeKey, ownsOperation)) {
           return;
         }
         await refresh();
       } catch (error) {
-        if (!isOperationActive(opSeq, submitScopeKey)) {
+        if (!isOperationActive(opSeq, submitScopeKey, ownsOperation)) {
           return;
         }
         if (error instanceof PublicApiError && error.kind === 'authentication') {
@@ -886,13 +998,14 @@ export function RuntimeStatusPage({
           );
         }
       } finally {
-        if (isOperationActive(opSeq, submitScopeKey)) {
+        if (isOperationActive(opSeq, submitScopeKey, ownsOperation)) {
           busyRef.current = false;
           setBusy(false);
         }
       }
     },
     [
+      capturePageOwner,
       client,
       closeOwnedConfirmation,
       isLifecycleActionEligible,
@@ -1229,11 +1342,35 @@ export function RuntimeStatusPage({
     };
   }, [currentGateway?.recovery, t]);
 
-  const resolvedModelsError = modelsErrorState?.hidden
-    ? null
-    : modelsErrorState?.detail
-      ? formatLocalizedText(modelsErrorState.detail, t)
-      : modelsError;
+  const resolvedModelsError = useMemo(() => {
+    if (modelsLastFailure) {
+      const { error: err, hadCache, sessionMode } = modelsLastFailure;
+      const code = getUsageServiceErrorCode(err);
+      if (
+        sessionMode === 'manager_embedded' &&
+        !hadCache &&
+        (code === 'invalid_admin_key' || code === 'unauthorized')
+      ) {
+        return null;
+      }
+      const detail: LocalizedText | undefined = isGatewayPendingError(err)
+        ? { key: 'system_info.models_gateway_pending' }
+        : code
+          ? {
+              key: `usage_service_errors.${code}`,
+              fallbackKey: 'usage_service_errors.request_failed',
+            }
+          : err instanceof Error
+            ? { text: err.message }
+            : typeof err === 'string'
+              ? { text: err }
+              : undefined;
+      if (detail) {
+        return formatLocalizedText(detail, t);
+      }
+    }
+    return modelsError;
+  }, [modelsError, modelsLastFailure, t]);
 
   const engineSourceValue =
     artifact?.active?.origin === 'bundled'
@@ -1963,7 +2100,7 @@ export function RuntimeStatusPage({
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => void refreshModels(true)}
+                onClick={() => void requestModelRefresh()}
                 loading={modelsLoading}
                 disabled={modelsSyncing}
                 data-testid="runtime-models-refresh-btn"
@@ -2021,7 +2158,7 @@ export function RuntimeStatusPage({
 
               {resolvedModelsError ? <div className="error-box">{resolvedModelsError}</div> : null}
 
-              {!modelsCache && modelsLoading ? (
+              {!modelsCache && (modelsLoading || (modelScope !== null && configStatus === 'loading')) ? (
                 <WorkspaceCardsSkeleton
                   count={3}
                   columns={3}

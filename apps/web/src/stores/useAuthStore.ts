@@ -230,10 +230,7 @@ export const useAuthStore = create<AuthStoreState>()(
             throw invalidKeyError;
           }
           // 配置 API 客户端
-          apiClient.setConfig({
-            apiBase,
-            managementKey,
-          });
+          apiClient.setConfig({ apiBase, managementKey }, { newSession: true });
 
           // 测试连接 - 获取配置
           try {
@@ -277,13 +274,13 @@ export const useAuthStore = create<AuthStoreState>()(
 
       // 登出
       logout: () => {
+        apiClient.setConfig({ apiBase: '', managementKey: '' }, { newSession: true });
         restoreSessionPromise = null;
-        useConfigStore.getState().clearCache();
         useModelsStore.getState().clearCache();
+        useConfigStore.getState().clearCache();
         clearSwrCache();
         useQuotaStore.getState().clearQuotaCache();
         useUsageServiceStore.getState().clearUsageServiceConfig();
-        apiClient.setConfig({ apiBase: '', managementKey: '' });
         set({
           isAuthenticated: false,
           apiBase: '',

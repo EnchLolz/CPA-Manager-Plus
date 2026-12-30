@@ -73,6 +73,7 @@ import {
   type ReleaseInlineToken,
 } from './releaseNotesFormatter';
 import { isSafeGuideUrl, type SelfUpdateErrorGuidance } from './updateErrorClassifier';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 import styles from './ManagerUpdatePage.module.scss';
 
 export type ManagerUpdateDrawerTab = 'offline' | 'release' | 'settings';
@@ -152,8 +153,76 @@ function formatMB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function sanitizeShellArg(value: string): string {
+export function sanitizeShellArg(value: string): string {
   return /^[A-Za-z0-9._:@/-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function sanitizePowerShellArg(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+export type NativeAssetClassification =
+  | { kind: 'linux-tarball'; extractedDir: string; os: 'linux'; arch: 'amd64' | 'arm64' }
+  | { kind: 'darwin-tarball'; extractedDir: string; os: 'darwin'; arch: 'amd64' | 'arm64' }
+  | { kind: 'windows-zip'; extractedDir: string; os: 'windows'; arch: 'amd64' | 'arm64' }
+  | { kind: 'unknown' };
+
+const CANONICAL_NATIVE_ASSET_PATTERN =
+  /^cpamp-native-v2_([A-Za-z0-9][A-Za-z0-9._+-]*)_(linux|darwin|windows)_(amd64|arm64)\.(tar\.gz|zip)$/;
+
+export function classifyNativeAsset(asset: string): NativeAssetClassification {
+  const match = CANONICAL_NATIVE_ASSET_PATTERN.exec(asset);
+  if (!match) return { kind: 'unknown' };
+  const [, tag, os, arch, ext] = match;
+  if (tag.includes('..')) return { kind: 'unknown' };
+  if (os === 'linux' && ext === 'tar.gz') {
+    return {
+      kind: 'linux-tarball',
+      extractedDir: asset.slice(0, -'.tar.gz'.length),
+      os,
+      arch: arch as 'amd64' | 'arm64',
+    };
+  }
+  if (os === 'darwin' && ext === 'tar.gz') {
+    return {
+      kind: 'darwin-tarball',
+      extractedDir: asset.slice(0, -'.tar.gz'.length),
+      os,
+      arch: arch as 'amd64' | 'arm64',
+    };
+  }
+  if (os === 'windows' && ext === 'zip') {
+    return {
+      kind: 'windows-zip',
+      extractedDir: asset.slice(0, -'.zip'.length),
+      os,
+      arch: arch as 'amd64' | 'arm64',
+    };
+  }
+  return { kind: 'unknown' };
+}
+
+export function buildLinuxNativeUpgradeCommand(
+  downloadUrl: string,
+  asset: string,
+  extractedDir: string
+): string {
+  const safeDownloadUrl = sanitizeShellArg(downloadUrl);
+  const safeAsset = sanitizeShellArg(asset);
+  const safeExtractedDir = sanitizeShellArg(extractedDir);
+  return `curl -fLO ${safeDownloadUrl} && tar -xzf ${safeAsset} && sudo ./${safeExtractedDir}/cpampctl upgrade --home /opt/cpamp`;
+}
+
+export function buildDarwinNativeDownloadCommand(downloadUrl: string, asset: string): string {
+  const safeDownloadUrl = sanitizeShellArg(downloadUrl);
+  const safeAsset = sanitizeShellArg(asset);
+  return `curl -fLO ${safeDownloadUrl} && tar -xzf ${safeAsset}`;
+}
+
+export function buildWindowsNativeDownloadCommand(downloadUrl: string, asset: string): string {
+  const psUrl = sanitizePowerShellArg(downloadUrl);
+  const psAsset = sanitizePowerShellArg(asset);
+  return `Invoke-WebRequest -Uri ${psUrl} -OutFile ${psAsset}; if ($?) { Expand-Archive -Path ${psAsset} -DestinationPath '.' -Force }`;
 }
 
 function normalizeComposeServiceName(raw: string): string {
@@ -433,7 +502,8 @@ function DrawerReleaseDetails({
     }
   }, [defaultManualExpanded]);
   const showManualUpgradeContent = !collapsibleManualUpgrade || manualExpanded;
-  const releaseUrl = buildDashboardVersionReleaseURL('manager', info.release.version);
+  const releaseUrl =
+    normalizeSafeHttpUrl(buildDashboardVersionReleaseURL('manager', info.release.version)) ?? '';
   const releaseTag = normalizeDashboardReleaseTag(info.release.version) || info.release.version;
   const dockerImages = info.distribution.docker.images ?? [];
   const registryRepo = dockerRegistry === 'ghcr' ? 'ghcr.io/cpamp-hq/cpamp' : 'seakee/cpamp';
@@ -456,8 +526,13 @@ function DrawerReleaseDetails({
   const summaryText = (info.content.summary[language] || info.content.summary.en || '').trim();
   const releaseNotes = (info.content.notes[language] || info.content.notes.en || '').trim();
   const isSingleLineNotesUrl = /^https?:\/\/\S+$/i.test(releaseNotes);
+  const safeUpgradeGuideUrl = isSafeGuideUrl(info.update.upgrade_guide_url)
+    ? normalizeSafeHttpUrl(info.update.upgrade_guide_url)
+    : null;
   const effectiveReleaseUrl =
-    isSingleLineNotesUrl && isSafeGuideUrl(releaseNotes) ? releaseNotes : releaseUrl;
+    normalizeSafeHttpUrl(
+      isSingleLineNotesUrl && isSafeGuideUrl(releaseNotes) ? releaseNotes : releaseUrl
+    ) ?? '';
   const visibleReleaseNotes = isSingleLineNotesUrl ? '' : releaseNotes;
   const summaryBlocks = useMemo(() => formatReleaseContent(summaryText), [summaryText]);
   const notesBlocks = useMemo(
@@ -529,24 +604,43 @@ function DrawerReleaseDetails({
   const activeAsset =
     selectedAsset && nativeAssets.includes(selectedAsset) ? selectedAsset : '';
   const assetDownloadUrl = activeAsset
-    ? `https://github.com/cpamp-hq/cpamp/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(activeAsset)}`
+    ? (normalizeSafeHttpUrl(
+        `https://github.com/cpamp-hq/cpamp/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(activeAsset)}`
+      ) ?? '')
     : '';
-  const extractedDir = activeAsset.endsWith('.tar.gz')
-    ? activeAsset.slice(0, -'.tar.gz'.length)
-    : activeAsset.endsWith('.zip')
-      ? activeAsset.slice(0, -'.zip'.length)
-      : '';
-  const safeDownloadUrl = assetDownloadUrl ? sanitizeShellArg(assetDownloadUrl) : '';
-  const safeAsset = sanitizeShellArg(activeAsset);
-  const safeExtractedDir = sanitizeShellArg(extractedDir);
-  const nativeCommand = safeDownloadUrl
-    ? activeAsset.endsWith('.zip')
-      ? `curl -fLO ${safeDownloadUrl}`
-      : extractedDir
-        ? `curl -fLO ${safeDownloadUrl} && tar -xzf ${safeAsset} && sudo ./${safeExtractedDir}/cpampctl upgrade --home /opt/cpamp`
-        : `curl -fLO ${safeDownloadUrl} && tar -xzf ${safeAsset}`
+  const assetClassification = classifyNativeAsset(activeAsset);
+  const parsedHostPlatform = parseHostPlatform(hostPlatform);
+  const isLinuxHostMismatch =
+    assetClassification.kind === 'linux-tarball' &&
+    Boolean(
+      (parsedHostPlatform?.os && parsedHostPlatform.os !== assetClassification.os) ||
+        (parsedHostPlatform?.arch && parsedHostPlatform.arch !== assetClassification.arch)
+    );
+  const nativeCommand = assetDownloadUrl
+    ? assetClassification.kind === 'linux-tarball'
+      ? isLinuxHostMismatch
+        ? ''
+        : buildLinuxNativeUpgradeCommand(
+            assetDownloadUrl,
+            activeAsset,
+            assetClassification.extractedDir
+          )
+      : assetClassification.kind === 'darwin-tarball'
+        ? buildDarwinNativeDownloadCommand(assetDownloadUrl, activeAsset)
+        : assetClassification.kind === 'windows-zip'
+          ? buildWindowsNativeDownloadCommand(assetDownloadUrl, activeAsset)
+          : ''
     : '';
-
+  const nativeCommandHintKey =
+    assetClassification.kind === 'linux-tarball'
+      ? isLinuxHostMismatch
+        ? ''
+        : 'manager_updates.native_command_hint'
+      : assetClassification.kind === 'darwin-tarball'
+        ? 'manager_updates.native_darwin_command_hint'
+        : assetClassification.kind === 'windows-zip'
+          ? 'manager_updates.native_windows_command_hint'
+          : '';
   const copyNativeCommand = async () => {
     if (!nativeCommand) return;
     const ok = await copyToClipboard(nativeCommand);
@@ -608,11 +702,11 @@ function DrawerReleaseDetails({
             <p>{t('manager_updates.migration')}</p>
           </DrawerNotice>
         )}
-        {upgradeAllowed && !direct && isSafeGuideUrl(info.update.upgrade_guide_url) && (
+        {upgradeAllowed && !direct && safeUpgradeGuideUrl && (
           <div className={styles.drawerActionRow}>
             <a
               className="btn btn-primary btn-sm"
-              href={info.update.upgrade_guide_url}
+              href={safeUpgradeGuideUrl}
               target="_blank"
               rel="noopener noreferrer"
             >
@@ -832,6 +926,9 @@ function DrawerReleaseDetails({
                     )}
                   </Button>
                 </div>
+                <p className={styles.commandHint}>
+                  {t('manager_updates.docker_update_scope_note')}
+                </p>
               </>
             ) : (
               <>
@@ -883,10 +980,10 @@ function DrawerReleaseDetails({
                         </a>
                       )}
                     </div>
-                    {nativeCommand && (
+                    {nativeCommand ? (
                       <>
                         <p className={styles.commandHint}>
-                          {t('manager_updates.native_command_hint')}
+                          {t(nativeCommandHintKey)}
                         </p>
                         <div className={styles.commandCodeRow}>
                           <pre>{nativeCommand}</pre>
@@ -915,7 +1012,18 @@ function DrawerReleaseDetails({
                           </Button>
                         </div>
                       </>
-                    )}
+                    ) : activeAsset && isLinuxHostMismatch && assetClassification.kind === 'linux-tarball' ? (
+                      <p className={styles.commandHint}>
+                        {t('manager_updates.native_platform_mismatch_hint', {
+                          target: `${assetClassification.os}/${assetClassification.arch}`,
+                          host: hostPlatform ?? '',
+                        })}
+                      </p>
+                    ) : activeAsset ? (
+                      <p className={styles.commandHint}>
+                        {t('manager_updates.native_unknown_asset_hint')}
+                      </p>
+                    ) : null}
                   </div>
                 ) : releaseUrl ? (
                   <a
@@ -930,10 +1038,10 @@ function DrawerReleaseDetails({
                 ) : null}
               </>
             )}
-            {isSafeGuideUrl(info.update.upgrade_guide_url) && (
+            {safeUpgradeGuideUrl && (
               <a
                 className={styles.guideLink}
-                href={info.update.upgrade_guide_url}
+                href={safeUpgradeGuideUrl}
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -989,14 +1097,17 @@ export function OfflineSlotPackageGuide({
     };
   }, []);
 
-  const hasDirectDownload = Boolean(guidance.directDownloadUrl && guidance.matchedFilename);
+  const safeDirectDownloadUrl = normalizeSafeHttpUrl(guidance.directDownloadUrl);
+  const safeMirrorDownloadUrl = normalizeSafeHttpUrl(guidance.mirrorDownloadUrl);
+  const safeReleasesUrl = normalizeSafeHttpUrl(guidance.releasesUrl);
+  const hasDirectDownload = Boolean(safeDirectDownloadUrl && guidance.matchedFilename);
   const effectivePresets =
     cdnPresets && cdnPresets.length > 0 ? cdnPresets : DEFAULT_SLOT_CDN_PRESETS;
   const canCustomizeMirror = Boolean(hasDirectDownload && onCdnPrefixChange);
   const showMirrorEditor = Boolean(
     canCustomizeMirror && (mirrorEditorOpen || guidance.customPrefixInvalid)
   );
-  const copyTargetUrl = guidance.mirrorDownloadUrl || guidance.directDownloadUrl;
+  const copyTargetUrl = safeMirrorDownloadUrl || safeDirectDownloadUrl || '';
 
   const handleCopyDownloadLink = async () => {
     if (!copyTargetUrl) return;
@@ -1036,10 +1147,10 @@ export function OfflineSlotPackageGuide({
       </code>
 
       <div className={styles.offlinePackageActions}>
-        {hasDirectDownload && (
+        {hasDirectDownload && safeDirectDownloadUrl && (
           <a
             className="btn btn-secondary btn-xs"
-            href={guidance.directDownloadUrl}
+            href={safeDirectDownloadUrl}
             target="_blank"
             rel="noopener noreferrer"
           >
@@ -1047,10 +1158,10 @@ export function OfflineSlotPackageGuide({
             {t('manager_updates.offline_package_download_github')}
           </a>
         )}
-        {hasDirectDownload && guidance.mirrorDownloadUrl && (
+        {hasDirectDownload && safeMirrorDownloadUrl && (
           <a
             className="btn btn-secondary btn-xs"
-            href={guidance.mirrorDownloadUrl}
+            href={safeMirrorDownloadUrl}
             target="_blank"
             rel="noopener noreferrer"
           >
@@ -1098,15 +1209,17 @@ export function OfflineSlotPackageGuide({
             {t('manager_updates.offline_package_customize_mirror')}
           </button>
         )}
-        <a
-          className={styles.secondaryLink}
-          href={guidance.releasesUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          {t('manager_updates.offline_package_releases_link')}
-          <IconExternalLink size={13} aria-hidden="true" />
-        </a>
+        {safeReleasesUrl && (
+          <a
+            className={styles.secondaryLink}
+            href={safeReleasesUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {t('manager_updates.offline_package_releases_link')}
+            <IconExternalLink size={13} aria-hidden="true" />
+          </a>
+        )}
       </div>
 
       {showMirrorEditor && onCdnPrefixChange && (
@@ -1261,11 +1374,12 @@ export function ManagerUpdateDrawer({
   );
   const offlineVersionTrimmed = offlineVersion.trim();
   const displayVersion = runningVersion || currentVersion;
-  const currentRelease = buildDashboardVersionReleaseURL(
-    'manager',
-    runningVersion || status?.current_version
+  const currentRelease = normalizeSafeHttpUrl(
+    buildDashboardVersionReleaseURL('manager', runningVersion || status?.current_version)
   );
-  const panelRelease = buildDashboardVersionReleaseURL('manager', panelVersion);
+  const panelRelease = normalizeSafeHttpUrl(
+    buildDashboardVersionReleaseURL('manager', panelVersion)
+  );
   const normalizedServerTag = normalizeDashboardReleaseTag(
     runningVersion || status?.current_version
   );

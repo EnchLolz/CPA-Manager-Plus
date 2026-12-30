@@ -282,7 +282,9 @@ describe('DatabaseStatusCard', () => {
     expect(enabledMarkup).toContain('database_maintenance.status_idle');
     expect(enabledMarkup).toContain('database_maintenance.error_sqlite_busy');
     expect(enabledMarkup).toContain('database_maintenance.action_start');
-    expect(enabledMarkup).toContain('docker compose stop cpamp');
+    expect(enabledMarkup.replace(/&amp;/g, '&')).toContain(
+      'docker compose stop cpamp && docker compose run --rm --no-deps --user 10002:10002 --entrypoint /usr/local/bin/cpamp cpamp cleanup-derived --db-path /data/usage.sqlite && docker compose start cpamp'
+    );
 
     mocks.managerServiceAvailable = false;
     const disabledMarkup = renderToStaticMarkup(

@@ -160,6 +160,80 @@ func TestGatewayAdmitterNeverAdmitsWithoutLiveInputs(t *testing.T) {
 	}
 }
 
+func TestGatewayAdmitterCancelledCallerSkipsBusyLock(t *testing.T) {
+	routes := &FreshRoutes{state: committedProjection()}
+	admitter := NewGatewayAdmitter(routes, func(context.Context) (FreshAuthority, error) {
+		t.Error("cancelled caller queried Manager")
+		return FreshAuthority{}, nil
+	}, time.Minute)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	admitter.mu.Lock()
+	done := make(chan bool, 1)
+	go func() { done <- admitter.Admitted(ctx) }()
+	select {
+	case admitted := <-done:
+		admitter.mu.Unlock()
+		if admitted {
+			t.Fatal("cancelled caller admitted")
+		}
+	case <-time.After(time.Second):
+		admitter.mu.Unlock()
+		<-done
+		t.Fatal("cancelled caller waited for the admission lock")
+	}
+}
+
+type admissionWaitContext struct {
+	context.Context
+	checked chan struct{}
+}
+
+func (c admissionWaitContext) Err() error {
+	// Capture the live result before letting the test cancel the waiter.
+	err := c.Context.Err()
+	if err == nil {
+		select {
+		case c.checked <- struct{}{}:
+		default:
+		}
+	}
+	return err
+}
+
+func TestGatewayAdmitterCancellationWhileWaiting(t *testing.T) {
+	routes := &FreshRoutes{state: committedProjection()}
+	queries := 0
+	admitter := NewGatewayAdmitter(routes, func(context.Context) (FreshAuthority, error) {
+		queries++
+		return admittedReply(routes.State()), nil
+	}, time.Minute)
+	// The first live caller warms the cache; the second must reuse it.
+	for _, wantQueries := range []int{0, 1} {
+		ctx, cancel := context.WithCancel(t.Context())
+		waiter := admissionWaitContext{Context: ctx, checked: make(chan struct{}, 1)}
+		admitter.mu.Lock()
+		done := make(chan bool, 1)
+		go func() { done <- admitter.Admitted(waiter) }()
+		select {
+		case <-waiter.checked:
+		case <-time.After(time.Second):
+			cancel()
+			admitter.mu.Unlock()
+			<-done
+			t.Fatal("waiter did not check cancellation before locking")
+		}
+		cancel()
+		admitter.mu.Unlock()
+		if admitted := <-done; admitted || queries != wantQueries {
+			t.Fatalf("cancelled waiter: admitted=%v queries=%d, want false and %d", admitted, queries, wantQueries)
+		}
+		if !admitter.Admitted(t.Context()) || queries != 1 {
+			t.Fatalf("next live caller should use one shared refresh, queries=%d", queries)
+		}
+	}
+}
+
 func TestCancelledCallerNeverDeniesTheNextCaller(t *testing.T) {
 	routes := &FreshRoutes{}
 	routes.state = committedProjection()
@@ -188,6 +262,89 @@ func TestCancelledCallerNeverDeniesTheNextCaller(t *testing.T) {
 	// re-reads Manager immediately and is admitted.
 	if !admitter.Admitted(t.Context()) || attempts.Load() != 2 {
 		t.Fatalf("departed caller closed the Gateway for the next caller: attempts=%d", attempts.Load())
+	}
+}
+
+func TestGatewayAdmitterMixedWaitersAfterFailedRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		cancelTrigger bool
+		wantQueries   int32
+	}{
+		{"departed trigger allows immediate retry", true, 2},
+		{"live trigger protects denial window", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			routes := &FreshRoutes{state: committedProjection()}
+			trigger, cancelTrigger := context.WithCancel(t.Context())
+			defer cancelTrigger()
+			queued, cancelQueued := context.WithCancel(t.Context())
+			defer cancelQueued()
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var queries atomic.Int32
+			admitter := NewGatewayAdmitter(routes, func(ctx context.Context) (FreshAuthority, error) {
+				if queries.Add(1) == 1 {
+					close(started)
+					select {
+					case <-release:
+					case <-t.Context().Done():
+						return FreshAuthority{}, t.Context().Err()
+					}
+					if ctx.Err() != nil {
+						t.Error("trigger cancellation reached the shared Manager read")
+					}
+					return FreshAuthority{}, errors.New("Manager unavailable")
+				}
+				return admittedReply(routes.State()), nil
+			}, time.Minute)
+			now := time.Unix(1_700_000_000, 0)
+			admitter.now = func() time.Time { return now }
+
+			start := func(ctx context.Context) <-chan bool {
+				done := make(chan bool, 1)
+				go func() { done <- admitter.Admitted(ctx) }()
+				return done
+			}
+			await := func(signal <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-signal:
+				case <-time.After(time.Second):
+					t.Fatal("timed out staging the in-flight refresh and its waiters")
+				}
+			}
+			first := start(trigger)
+			await(started)
+			// Both callers pass the initial cancellation check while the first
+			// Manager read holds the lock. Either waiter may acquire it next.
+			departing := admissionWaitContext{Context: queued, checked: make(chan struct{}, 1)}
+			live := admissionWaitContext{Context: t.Context(), checked: make(chan struct{}, 1)}
+			cancelledDone, liveDone := start(departing), start(live)
+			await(departing.checked)
+			await(live.checked)
+			cancelQueued()
+			if tc.cancelTrigger {
+				cancelTrigger()
+			}
+			close(release)
+			triggerOK, cancelledOK, liveOK := <-first, <-cancelledDone, <-liveDone
+			if triggerOK || cancelledOK || liveOK != tc.cancelTrigger || queries.Load() != tc.wantQueries {
+				t.Fatalf("admission: trigger=%v cancelled=%v live=%v queries=%d", triggerOK, cancelledOK, liveOK, queries.Load())
+			}
+			if !tc.cancelTrigger {
+				// Neither caller may refresh or extend the original denial window.
+				now = now.Add(DefaultGatewayAdmissionDeniedTTL - time.Nanosecond)
+				if admitter.Admitted(queued) || admitter.Admitted(t.Context()) || queries.Load() != 1 {
+					t.Fatalf("refreshed before denial expired: queries=%d", queries.Load())
+				}
+				now = now.Add(time.Nanosecond)
+			}
+			// Reuse the successful retry, or recover exactly at denial expiry.
+			if !admitter.Admitted(t.Context()) || queries.Load() != 2 {
+				t.Fatalf("expected recovery in two Manager reads, got %d", queries.Load())
+			}
+		})
 	}
 }
 
