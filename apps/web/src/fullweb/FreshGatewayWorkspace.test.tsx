@@ -2939,4 +2939,80 @@ describe('FreshGatewayWorkspace', () => {
       consoleErrorSpy.mockRestore();
     }
   });
+
+  it('attaches sticky control bar class and resets scroll only while the retained workspace is visible', async () => {
+    const fake = fakeClient(buildView());
+    const scrollToSpy = vi.fn();
+    const globalObj = globalThis as unknown as { window?: unknown };
+    const prevWindow = globalObj.window;
+    let mockScrollY = 420;
+    const baseWindow =
+      typeof prevWindow === 'object' && prevWindow !== null
+        ? (prevWindow as Record<string, unknown>)
+        : {};
+    const mockWindow = {
+      ...baseWindow,
+      get scrollY() {
+        return mockScrollY;
+      },
+      scrollTo: ({ top }: { top?: number }) => {
+        scrollToSpy(top);
+        if (typeof top === 'number') mockScrollY = top;
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    globalObj.window = mockWindow;
+
+    try {
+      let localRenderer!: ReturnType<typeof create>;
+      await act(async () => {
+        localRenderer = create(
+          <FreshGatewayWorkspace
+            visible={true}
+            client={fake.client}
+            credential="admin-credential"
+            onUnauthorized={vi.fn()}
+            onPending={vi.fn()}
+          />
+        );
+      });
+      await settle();
+
+      const controlBar = localRenderer.root.findByProps({ 'data-testid': 'gateway-control-bar' });
+      expect(String(controlBar.props.className)).toContain('gateway-sticky-control-bar');
+
+      // Switching tabs while visible resets scroll position back to top.
+      const resilienceTab = localRenderer.root.findAll(
+        (node) => node.type === 'button' && node.props.role === 'tab' && node.props.id !== 'gateway-tab-common'
+      )[0];
+      expect(resilienceTab).toBeDefined();
+      await act(async () => resilienceTab.props.onClick());
+      expect(scrollToSpy).toHaveBeenCalledWith(0);
+
+      // When retained panel is hidden (user navigated to another route), switching does not reset scroll.
+      scrollToSpy.mockClear();
+      mockScrollY = 360;
+      await act(async () => {
+        localRenderer.update(
+          <FreshGatewayWorkspace
+            visible={false}
+            client={fake.client}
+            credential="admin-credential"
+            onUnauthorized={vi.fn()}
+            onPending={vi.fn()}
+          />
+        );
+      });
+      const commonTab = localRenderer.root.findAll(
+        (node) => node.type === 'button' && node.props.role === 'tab' && node.props.id === 'gateway-tab-common'
+      )[0];
+      await act(async () => commonTab.props.onClick());
+      expect(scrollToSpy).not.toHaveBeenCalled();
+
+      await act(async () => localRenderer.unmount());
+    } finally {
+      globalObj.window = prevWindow;
+    }
+  });
 });

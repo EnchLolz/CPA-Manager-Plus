@@ -159,20 +159,30 @@
 
   @media (max-width: 1280px) {
     position: sticky;
-    top: calc(var(--header-height, 64px) + 12px);
-    z-index: 4;
+    top: calc(var(--header-height, 64px) + var(--config-control-bar-height, 0px) + 8px);
+    z-index: 20;
     display: block;
     min-width: 0;
     max-width: 100%;
     margin-bottom: 4px;
+    padding: 4px 6px;
+    border-radius: var(--app-radius-md);
+    border: 1px solid color-mix(in srgb, var(--border-subtle) 88%, transparent);
+    background: var(--floating-surface);
+    backdrop-filter: var(--glass-backdrop-filter);
   }
 
   @include mobile {
     position: sticky;
-    top: calc(var(--header-height, 64px) + 12px);
-    z-index: 4;
+    top: calc(var(--header-height, 64px) + 8px);
+    z-index: 20;
     display: block;
     margin-bottom: 4px;
+    padding: 4px 6px;
+    border-radius: var(--app-radius-md);
+    border: 1px solid color-mix(in srgb, var(--border-subtle) 88%, transparent);
+    background: var(--floating-surface);
+    backdrop-filter: var(--glass-backdrop-filter);
   }
 }
 
@@ -180,7 +190,7 @@
   display: flex;
   gap: 8px;
   overflow-x: auto;
-  padding: 4px 2px 10px;
+  padding: 6px 4px;
   scrollbar-width: none;
 
   &::-webkit-scrollbar {
