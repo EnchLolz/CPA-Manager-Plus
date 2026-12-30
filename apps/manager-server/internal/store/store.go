@@ -440,10 +440,28 @@ func (s *Store) SaveModelPrices(ctx context.Context, prices map[string]ModelPric
 	return s.ModelPrices.ReplaceAll(ctx, prices)
 }
 
+func (s *Store) SaveModelPricesWithRevision(ctx context.Context, prices map[string]ModelPrice, expectedRevision string) error {
+	s.modelPricesMu.Lock()
+	defer s.modelPricesMu.Unlock()
+	return s.ModelPrices.ReplaceAllWithRevision(ctx, prices, expectedRevision)
+}
+
+func (s *Store) UpdateModelPriceAssociation(ctx context.Context, modelID string, price ModelPrice, expected *ModelPrice) error {
+	s.modelPricesMu.Lock()
+	defer s.modelPricesMu.Unlock()
+	return s.ModelPrices.UpdateAssociation(ctx, modelID, price, expected)
+}
+
 func (s *Store) UpsertSyncedModelPrices(ctx context.Context, prices map[string]ModelPrice) (ModelPriceSyncResult, error) {
 	s.modelPricesMu.Lock()
 	defer s.modelPricesMu.Unlock()
 	return s.ModelPrices.UpsertSynced(ctx, prices)
+}
+
+func (s *Store) UpsertSyncedModelPricesWithWitness(ctx context.Context, prices map[string]ModelPrice, expectedBefore map[string]ModelPrice) (ModelPriceSyncResult, error) {
+	s.modelPricesMu.Lock()
+	defer s.modelPricesMu.Unlock()
+	return s.ModelPrices.UpsertSyncedWithWitness(ctx, prices, expectedBefore)
 }
 
 // WithModelPriceSnapshot prevents model-price mutations while a service reads
@@ -1032,6 +1050,7 @@ type HistoryEvidenceRollupResult struct {
 //   - |R| == coreCalls == oldCalls == |H| (from the active revision-fenced link),
 //   - |R ∩ H| == oldCalls via ExactHistoryEventMatchSQL over usage_monitoring_event_projection_v1
 //     for account_key = q.AccountKey within [OldFirstMS, OldLastMS].
+//
 // Since R and H are finite sets with |R| = |H| = |R ∩ H|, R == H is exact.
 // Any query that cannot prove R == H falls back to the raw MergeHistoryAccountWindowStats path.
 func (s *Store) LoadHistoryEvidencePricingRows(

@@ -49,6 +49,7 @@ export interface ModelPrice {
   cacheCreationConfigured?: boolean;
   source?: string;
   sourceModelId?: string;
+  associationMode?: 'auto' | 'pinned' | 'manual';
   rawJson?: string;
   contextTiers?: ModelPriceContextTier[];
   serviceTiers?: ModelPriceServiceTier[];

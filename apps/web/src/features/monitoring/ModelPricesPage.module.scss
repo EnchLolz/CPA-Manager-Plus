@@ -493,8 +493,54 @@
 }
 
 .actionsCell {
-  width: 88px;
-  min-width: 88px;
+  width: 100px;
+  min-width: 100px;
+}
+
+.associationBody,
+.associationOptions {
+  display: grid;
+  gap: 8px;
+  color: var(--text-secondary);
+}
+
+.associationBody p {
+  margin: 0;
+}
+
+.associationIdentity {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.associationSearch {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+}
+
+.associationSearch :global(.form-group) {
+  margin: 0;
+}
+
+.associationSearch :global(.input) {
+  height: var(--control-height-sm);
+  min-height: var(--control-height-sm);
+}
+
+.associationResults {
+  min-height: 110px;
+}
+
+.associationOptions select {
+  width: 100%;
+  min-height: var(--control-height-md);
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-sm);
+  background: var(--bg-primary);
+  color: var(--text-primary);
 }
 
 .candidateActionsCell {

@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => {
   return {
     prices: {} as Record<string, ModelPrice>,
     save: vi.fn(async (_prices: Record<string, ModelPrice>) => undefined),
+    updateAssociation: vi.fn(async (_model: string, _price: ModelPrice, _expected: ModelPrice) => undefined),
     notify: vi.fn(),
     availability: { modelPricesAvailable: false } as {
       modelPricesAvailable: boolean;
@@ -30,6 +31,7 @@ const mocks = vi.hoisted(() => {
       managerServiceBase?: string;
     },
     usageSummary: vi.fn(),
+    lookupCandidates: vi.fn(),
     sync: vi.fn(),
     reload: vi.fn(),
     usage: {
@@ -79,6 +81,7 @@ vi.mock('@/services/api/usageService', async (importOriginal) => {
     usageServiceApi: {
       ...actual.usageServiceApi,
       getModelPriceUsageSummary: mocks.usageSummary,
+      lookupModelPriceCandidates: mocks.lookupCandidates,
     },
   };
 });
@@ -89,6 +92,7 @@ vi.mock('@/services/api', async (importOriginal) => {
     usageServiceApi: {
       ...actual.usageServiceApi,
       getModelPriceUsageSummary: mocks.usageSummary,
+      lookupModelPriceCandidates: mocks.lookupCandidates,
     },
   };
 });
@@ -111,6 +115,7 @@ vi.mock('@/entities/monitoring', async (importOriginal) => {
       modelPricesScopeKey: mocks.usage.modelPricesScopeKey,
       reloadModelPrices: mocks.reload,
       setModelPrices: mocks.save,
+      updateModelPriceAssociation: mocks.updateAssociation,
       syncModelPrices: mocks.sync,
       usageServiceAvailable: true,
     }),
@@ -1872,5 +1877,165 @@ describe('ModelPricesPage UI state persistence and deep-link protection', () => 
       allTabButton?.props.onClick({ preventDefault: vi.fn() });
     });
     expect(JSON.parse(store.get('modelPricesPage.uiState') ?? '{}').filter).toBe('all');
+  });
+
+  it('re-associates a priced model via row-scoped CAS, previews configured zero vs unconfigured, and handles conflicts', async () => {
+    mocks.availability = {
+      modelPricesAvailable: true,
+      managerServiceBase: 'http://manager.local:18317',
+    };
+    mocks.usageSummary.mockResolvedValue({
+      sampled_events: 1,
+      total_events: 1,
+      truncated: false,
+      models: [{ model: 'gpt-4', calls: 1, requested_calls: 1, resolved_calls: 1 }],
+    });
+    const initialRow: ModelPrice = {
+      prompt: 1,
+      completion: 2,
+      cache: 0,
+      source: 'models.dev',
+      sourceModelId: 'a/gpt-4',
+      associationMode: 'pinned',
+      updatedAtMs: 12345,
+    };
+    mocks.prices = { 'gpt-4': initialRow };
+    mocks.updateAssociation.mockReset();
+    mocks.updateAssociation.mockResolvedValue(undefined);
+    mocks.lookupCandidates
+      .mockResolvedValueOnce({ model: 'gpt-4', candidates: [] })
+      .mockResolvedValue({
+        model: 'gpt-4',
+        candidates: [
+          {
+            sourceModelId: 'b/gpt-4',
+            score: 0,
+            reason: '',
+            price: {
+              prompt: 0,
+              completion: 0,
+              cache: 0,
+              promptConfigured: true,
+              completionConfigured: false,
+              source: 'models.dev',
+              sourceModelId: 'b/gpt-4',
+            },
+          },
+        ],
+      });
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(<ModelPricesPage />);
+    });
+    const reassociateBtn = renderer.root.findByProps({ 'aria-label': 'model_prices.reassociate' });
+    await act(async () => {
+      reassociateBtn.props.onClick();
+    });
+    const modal = renderer.root.findByType('form');
+    const searchInput = modal.findByType(Input);
+    await act(async () => {
+      searchInput.props.onChange({ target: { value: 'b/gpt' } });
+    });
+    await act(async () => {
+      modal.props.onSubmit({ preventDefault: vi.fn() });
+    });
+    expect(mocks.lookupCandidates).toHaveBeenLastCalledWith(
+      'http://manager.local:18317',
+      'gpt-4',
+      'b/gpt',
+      '',
+      expect.any(AbortSignal)
+    );
+    const select = renderer.root.findByProps({ id: 'model-price-association-candidate' });
+    await act(async () => {
+      select.props.onChange({ target: { value: 'b/gpt-4' } });
+    });
+    const previewText = renderer.root
+      .findAllByType('p')
+      .map((node) => node.children.join(''))
+      .find((text) => text.includes('usage_stats.model_price_prompt'));
+    expect(previewText).toContain('$0.0000/1M');
+    expect(previewText).toContain('--');
+    expect(previewText).not.toContain('USD / 1M');
+
+    const findButton = (label: string) =>
+      renderer.root.findAllByType('button').find((button) => button.findAllByType('span').some((span) => span.children.includes(label)));
+    const saveBtn = findButton('common.save');
+    expect(saveBtn).toBeDefined();
+    await act(async () => {
+      saveBtn!.props.onClick();
+    });
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(mocks.updateAssociation).toHaveBeenCalledWith(
+      'gpt-4',
+      expect.objectContaining({
+        source: 'models.dev',
+        sourceModelId: 'b/gpt-4',
+        prompt: 0,
+        associationMode: 'pinned',
+      }),
+      initialRow
+    );
+
+    await act(async () => {
+      reassociateBtn.props.onClick();
+    });
+    const autoBtn = findButton('model_prices.association_auto');
+    expect(autoBtn).toBeDefined();
+    await act(async () => {
+      autoBtn!.props.onClick();
+    });
+    expect(mocks.updateAssociation).toHaveBeenLastCalledWith(
+      'gpt-4',
+      expect.objectContaining({ associationMode: 'auto' }),
+      initialRow
+    );
+
+    // Server conflict closes the stale modal, reloads fresh prices, and notifies.
+    mocks.reload.mockClear();
+    mocks.notify.mockClear();
+    mocks.updateAssociation.mockRejectedValueOnce(
+      Object.assign(new Error('conflict'), {
+        name: 'UsageServiceApiError',
+        status: 409,
+        code: 'model_price_association_conflict',
+      }) as UsageServiceApiError
+    );
+    await act(async () => {
+      reassociateBtn.props.onClick();
+    });
+    const autoBtn2 = findButton('model_prices.association_auto');
+    await act(async () => {
+      autoBtn2!.props.onClick();
+      await Promise.resolve();
+    });
+    expect(mocks.reload).toHaveBeenCalledWith({ silent: true });
+    expect(mocks.notify).toHaveBeenCalledWith('model_prices.association_conflict', 'error');
+
+    // Stale catalog candidate keeps modal open, triggers a fresh lookup, and notifies.
+    mocks.notify.mockClear();
+    const lookupsBeforeStale = mocks.lookupCandidates.mock.calls.length;
+    mocks.updateAssociation.mockRejectedValueOnce(
+      Object.assign(new Error('candidate stale'), {
+        name: 'UsageServiceApiError',
+        status: 409,
+        code: 'model_price_candidate_stale',
+      }) as UsageServiceApiError
+    );
+    await act(async () => {
+      reassociateBtn.props.onClick();
+    });
+    const staleSelect = renderer.root.findByProps({ id: 'model-price-association-candidate' });
+    await act(async () => {
+      staleSelect.props.onChange({ target: { value: 'b/gpt-4' } });
+    });
+    const saveBtnStale = findButton('common.save');
+    await act(async () => {
+      saveBtnStale!.props.onClick();
+      await Promise.resolve();
+    });
+    expect(mocks.notify).toHaveBeenCalledWith('model_prices.association_candidate_stale', 'error');
+    expect(mocks.lookupCandidates.mock.calls.length).toBeGreaterThan(lookupsBeforeStale + 1);
   });
 });
