@@ -11,7 +11,7 @@
   ],
   "overrides": {
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.31"
     },
     "follow-redirects": "1.16.2"
   },
