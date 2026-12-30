@@ -144,10 +144,20 @@ func TestV2ProxyEntrypointsRejectNonCanonicalPathsWithoutKeyInjectionOrSideEffec
 		method string
 		target string
 	}{
+		{"plugin_resource_bare_prefix", http.MethodGet, "/v0/resource/plugins"},
+		{"plugin_resource_bare_slash", http.MethodGet, "/v0/resource/plugins/"},
+		{"plugin_resource_trailing_slash_id", http.MethodGet, "/v0/resource/plugins/demo/"},
+		{"plugin_resource_trailing_slash_subpath", http.MethodGet, "/v0/resource/plugins/demo/assets/"},
+		{"plugin_resource_invalid_id_leading_dot", http.MethodGet, "/v0/resource/plugins/.hidden/index.html"},
+		{"plugin_resource_invalid_id_leading_dash", http.MethodGet, "/v0/resource/plugins/-bad/index.html"},
 		{"plugin_resource_pct_dot_to_auth_files", http.MethodDelete, "/v0/resource/plugins/demo/%2e%2e/%2e%2e/%2e%2e/v0/management/auth-files?all=true"},
 		{"plugin_resource_double_pct_dot", http.MethodGet, "/v0/resource/plugins/demo/%252e%252e/index.html"},
 		{"plugin_resource_pct_slash", http.MethodGet, "/v0/resource/plugins/demo%2f..%2f..%2fmanagement%2fconfig"},
 		{"plugin_resource_matrix_param", http.MethodGet, "/v0/resource/plugins/demo;x=1/index.html"},
+		{"mgmt_config_trailing_slash", http.MethodGet, "/v0/management/config/"},
+		{"mgmt_config_yaml_trailing_slash", http.MethodGet, "/v0/management/config.yaml/"},
+		{"mgmt_vertex_import_trailing_slash", http.MethodPost, "/v0/management/vertex/import/"},
+		{"mgmt_oauth_callback_trailing_slash", http.MethodPost, "/v0/management/oauth-callback/"},
 		{"plugin_mgmt_pct_dot_to_auth_files", http.MethodDelete, "/v0/management/codex-invite/%2e%2e/auth-files?all=true"},
 		{"plugin_mgmt_pct_dot_to_v8_apikeys", http.MethodPut, "/v0/management/codex-invite/%2e%2e/%2e%2e/%2e%2e/v8/management/config/api-keys"},
 		{"mgmt_head_pct_dot", http.MethodGet, "/v0/management/%2e%2e/%2e%2e/v1/models"},
@@ -395,6 +405,10 @@ func TestV2MutationFencesHoldAgainstNonCanonicalAndTrailingSlashPaths(t *testing
 			"/v0/management/auth-files/download/",
 			"/v0/management/auth-files/models/",
 			"/v0/management/auth-files/refresh/",
+			"/v0/management/config/",
+			"/v0/management/config.yaml/",
+			"/v0/management/vertex/import/",
+			"/v0/management/oauth-callback/",
 		} {
 			req := httptest.NewRequest(http.MethodGet, fenced, nil)
 			if IsCanonicalProxyRequest(req) {

@@ -1,0 +1,23 @@
+🚀 <b>12 月 30 日 · v2.0.0 正式版发布（GA）</b>
+
+✨ <b>核心亮点</b>
+
+• 全面支持 CLIProxyAPI v8：<code>full</code> 镜像内置 CPA <code>v8.1.29</code> 开箱即用，<code>slim</code> 与原生版本支持外接独立 CPA <code>v8.1.29+</code>。
+• 新增 Linux / macOS / Windows（amd64 / arm64）六平台原生包、Panel Lite 离线单文件，以及 Linux / Docker 签名槽位在线更新与自动健康回滚。
+• 优化高并发突发流量下的批量用量落盘与去重，提供多工作空间、统一计费定价、Codex 等配额周期监控及历史归档查询。
+• 开放原生插件扩展体系与插件商店，项目与发行制品全面采用 MIT 许可。
+
+⚠️ <b>升级与兼容提醒</b>
+
+• v2 使用独立镜像仓库（<code>seakee/cpamp:latest</code> / <code>:full</code>）与独立更新通道，不会自动覆盖运行中的 1.x 环境。
+• 1.x 维护线（<code>seakee/cpa-manager-plus:1.14</code> / <code>:1</code>，<code>:latest</code> 冻结在 1.x）提供 90 天有限维护至 <b>2027-03-30</b>。
+• 从 1.x 迁移请先升级 CPA 至 <code>v8.0.55+</code> 并使用受控迁移流程，切勿直接覆盖原 1.x 数据卷：<a href="https://cpamp-docs.seakee.dev/operations/update.html">升级与回退指南</a>。
+• 升级前请停写并完整备份数据目录、SQLite、<code>data.key</code>、配置与认证文件。
+
+🤝 <b>致谢</b>
+
+• 感谢所有参与 v2 Beta / RC 测试与反馈的社区成员，特别感谢 <a href="https://github.com/piqiuni">@piqiuni</a> 提供突发流量对账数据与脱敏日志（#1586）。
+
+<b>反馈</b>：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a> · <a href="https://t.me/cpa_mp">Telegram 群</a> · <a href="https://qm.qq.com/q/p75iBd47Xc">QQ 群</a>
+
+<a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0/docs/release-notes/v2.0.0-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0/docs/release-notes/v2.0.0-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0/docs/release-notes/v2.0.0-ja.md">日本語</a>

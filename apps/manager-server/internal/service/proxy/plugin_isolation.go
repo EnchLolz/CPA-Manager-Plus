@@ -189,16 +189,29 @@ func pluginResourceRequestAllowed(r *http.Request) bool {
 	}
 }
 
+// IsCanonicalPluginResourcePath reports whether p addresses one plugin
+// resource under /v0/resource/plugins/<id> in canonical form without trailing
+// slashes, dot segments, duplicate separators, or empty/invalid plugin ID
+// segments.
+func IsCanonicalPluginResourcePath(p string) bool {
+	if !isCanonicalDecodedProxyPath(p) || !IsCPAPluginResourcePath(p) {
+		return false
+	}
+	if path.Clean(p) != p {
+		return false
+	}
+	prefix := pluginResourceRequestPrefix(p)
+	if prefix == "" {
+		return false
+	}
+	pluginID := strings.TrimPrefix(prefix, cpaPluginResourcePrefix+"/")
+	return isValidCPAV8PluginID(pluginID)
+}
+
 // IsCanonicalPluginResourceRequest reports whether a request addresses
 // exactly one plugin resource under /v0/resource/plugins/<id>/* in canonical
 // form. It is the predicate used by RejectCrossSiteAdmin and Fetch Metadata
-// admission so encoded or dot-segment paths cannot skip cross-site checks.
+// admission so non-canonical paths cannot skip cross-site checks.
 func IsCanonicalPluginResourceRequest(r *http.Request) bool {
-	if !IsCanonicalProxyRequest(r) || !IsCPAPluginResourcePath(r.URL.Path) {
-		return false
-	}
-	if path.Clean(r.URL.Path) != r.URL.Path {
-		return false
-	}
-	return pluginResourceRequestPrefix(r.URL.Path) != ""
+	return IsCanonicalProxyRequest(r) && IsCanonicalPluginResourcePath(r.URL.Path)
 }

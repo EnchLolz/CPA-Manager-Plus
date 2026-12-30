@@ -3,6 +3,7 @@ import { withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
 import { normalizeUsageServiceBase } from '@/services/api/usageService';
 import { REQUEST_TIMEOUT_MS } from '@/utils/constants';
 import { isValidHeaderCredentialValue } from '@/utils/headerCredential';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 
 export const CPA_UPDATE_MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
 export const CPA_UPDATE_MAX_CDN_PREFIX_LENGTH = 512;
@@ -426,7 +427,19 @@ function parseStatus(value: unknown): CPAUpdateStatus {
   ) {
     throw new CPAUpdateAPIError('unavailable', 'response_unreliable');
   }
-  return value as unknown as CPAUpdateStatus;
+  const status = value as unknown as CPAUpdateStatus;
+  if (typeof status.release_url === 'string' && status.release_url.trim() !== '') {
+    const safeReleaseUrl = normalizeSafeHttpUrl(status.release_url);
+    if (!safeReleaseUrl) {
+      const { release_url: _dropped, ...rest } = status;
+      void _dropped;
+      return rest;
+    }
+    if (safeReleaseUrl !== status.release_url) {
+      return { ...status, release_url: safeReleaseUrl };
+    }
+  }
+  return status;
 }
 function matchesOperation(
   value: unknown,
@@ -872,11 +885,11 @@ export function buildOfflineCPADownloadGuidance(
   const mirrorHost = mirrorDownloadUrl ? mirrorSelection.mirrorHost : '';
 
   return {
-    releasesUrl: CPA_RELEASES_URL,
+    releasesUrl: normalizeSafeHttpUrl(CPA_RELEASES_URL) ?? '',
     matchedFilename,
     matchedPlatform: normalizedHost,
-    directDownloadUrl,
-    mirrorDownloadUrl,
+    directDownloadUrl: normalizeSafeHttpUrl(directDownloadUrl) ?? '',
+    mirrorDownloadUrl: normalizeSafeHttpUrl(mirrorDownloadUrl) ?? '',
     mirrorHost,
     activeMirrorPrefix,
     customPrefixInvalid: mirrorSelection.customPrefixInvalid,

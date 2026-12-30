@@ -533,6 +533,13 @@ confirm_migrate() {
   [ "$reply" = MIGRATE ] || fail 'Migration cancelled; no source container or volume was modified'
 }
 
+print_bind_storage_notes() {
+  say 'The host directory mounts at /data and holds usage.sqlite and data.key.'
+  say 'Managed CPA paths relative to this directory: runtime/supervisor/destination/{config.yaml,auth/} (live config and OAuth credentials), runtime/gateway/{plugins/,data/} (plugins and plugin data).'
+  say 'Host ls of restricted runtime paths may require sudo/root because directories use numeric container ownership and modes such as 0710/0700.'
+  say 'For subsequent Compose commands use the same -f files and --env-file (if used), and preserve the original ports, networks, and project name.'
+}
+
 cmd_prepare() {
   local data_dir='' create_dir=0 image='' target_image='' pull_image=0
   local allow_existing=0 storage_id='' env_file='' require_empty=1
@@ -595,6 +602,7 @@ cmd_prepare() {
   else
     printf 'Start Compose: CPAMP_IMAGE=%q CPAMP_DATA_DIR=%q CPAMP_STORAGE_ID=%q docker compose -f docker-compose.bind.yml up -d\n' "$image" "$data_dir" "$resolved_storage_id"
   fi
+  print_bind_storage_notes
 }
 
 check_no_other_running_holders() {
@@ -904,6 +912,7 @@ cmp "$work/source" "$work/copied" || { echo "copied entry tree mismatch" >&2; ex
   else
     printf 'Start Compose: CPAMP_IMAGE=%q CPAMP_DATA_DIR=%q CPAMP_STORAGE_ID=%q docker compose -f docker-compose.bind.yml up -d\n' "$target_image" "$target_data_dir" "$resolved_storage_id"
   fi
+  print_bind_storage_notes
 }
 
 [ "$#" -gt 0 ] || { usage >&2; exit 1; }

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test, { after, before } from 'node:test';
@@ -260,6 +260,35 @@ if (args[0] === 'ps') {
   throw new Error('Unknown container discovery');
 }
 if (args[0] === 'inspect') {
+  if (args[1] === '--type') {
+    const fmt = opt('--format');
+    if (args[2] !== 'container' || !fmt || fmt.includes('.Config.Env')) throw new Error('Invalid status inspect');
+    const stateDir = s.stateDirForLockCheck;
+    if (fs.existsSync(stateDir + '/.lock')) throw new Error('Read-only status acquired the state lock');
+    if (s.statusRace === 'lock') fs.mkdirSync(stateDir + '/.lock', { mode: 0o700 });
+    if (s.statusRace === 'bytes' || s.statusRace === 'replace') {
+      const original = stateDir + '/manifest';
+      const bytes = fs.readFileSync(original);
+      if (s.statusRace === 'bytes') fs.writeFileSync(original, bytes.toString().replace('phase\tdeployed', 'phase\tprepared'));
+      else {
+        fs.writeFileSync(original + '.swap', bytes, { mode: 0o600 });
+        fs.renameSync(original + '.swap', original);
+      }
+    }
+    if (s.statusDaemonError) refuse(s.statusDaemonError);
+    if (s.statusInspectOutput) out(s.statusInspectOutput);
+    const matched = container(args.at(-1));
+    if (!matched) {
+      const leading = s.statusMissingWithStdoutNewline ? '\n' : '';
+      refuse(leading + (s.statusMissingErrorPrefix ?? 'Error: No such object: ') + args.at(-1));
+    }
+    out([
+      matched.id, '/' + matched.name, s.statusContainerState ?? (matched.running ? 'running' : 'exited'), matched.image,
+      matched.labels?.['dev.cpamp.upgrade.operation'] ?? '',
+      matched.labels?.['com.docker.compose.project'] ?? '',
+      matched.labels?.['com.docker.compose.service'] ?? '',
+    ].join('|'));
+  }
   const c = container(args.at(-1));
   if (!c) refuse('Error: No such object: ' + args.at(-1));
   const fmt = args.includes('--format') ? opt('--format') : '';
@@ -1446,6 +1475,361 @@ const manifestMap = stateDir => Object.fromEntries(
     return [line.slice(0, tab), line.slice(tab + 1)];
   }),
 );
+
+function assertStatusCalls(f, refs) {
+  const calls = f.get().calls;
+  assert.deepEqual(calls.map(call => call.at(-1)), refs);
+  for (const [verb, typeFlag, type, formatFlag, fmt] of calls) {
+    assert.deepEqual([verb, typeFlag, type, formatFlag], ['inspect', '--type', 'container', '--format']);
+    assert.match(fmt, /\{\{\.Id\}\}.*\{\{\.State\.Status\}\}/);
+    assert.doesNotMatch(fmt, /\.Config\.Env|\bjson\b/);
+  }
+}
+
+function statusOnly(f, refs, options = {}) {
+  const stateDir = options.stateDir ?? f.stateDir;
+  const manifest = join(stateDir, 'manifest');
+  const before = readFileSync(manifest);
+  const stat = statSync(manifest, { bigint: true });
+  const dirMtime = statSync(stateDir, { bigint: true }).mtimeNs;
+  const entries = readdirSync(stateDir).sort();
+  assert.ok(!entries.includes('.lock'));
+  const rootEntries = readdirSync(f.root).sort();
+  f.change(s => { s.calls = []; });
+  const beforeDocker = f.get();
+  const result = f.invoke(['--status'], false, options);
+  succeeded(result);
+  assert.equal(result.stderr, '');
+  assertStatusCalls(f, refs);
+  assert.deepEqual({ ...f.get(), calls: [] }, beforeDocker);
+  assert.deepEqual(readFileSync(manifest), before);
+  assert.equal(statSync(manifest, { bigint: true }).ino, stat.ino);
+  assert.equal(statSync(manifest, { bigint: true }).mtimeNs, stat.mtimeNs);
+  assert.equal(statSync(stateDir, { bigint: true }).mtimeNs, dirMtime);
+  assert.deepEqual(readdirSync(stateDir).sort(), entries);
+  assert.deepEqual(readdirSync(f.root).sort(), rootEntries);
+  assert.equal(existsSync(join(stateDir, '.lock')), false);
+  assert.doesNotMatch(result.stdout, /synthetic-(?:admin|cpa)-secret-not-for-host-state/);
+  return result.stdout;
+}
+
+test('--status validates only its allowed arguments and existing private state without Docker or writes', t => {
+  const f = fixture(t);
+  const manifest = join(f.stateDir, 'manifest');
+  const reject = (args, expected, options = {}) => {
+    const r = f.invoke(args, false, options);
+    assert.equal(r.status, 1, args.join(' '));
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, expected);
+    assert.deepEqual(f.get().calls, []);
+  };
+  const help = f.invoke(['--help']);
+  succeeded(help);
+  assert.match(help.stdout, /--status --state-dir PATH/);
+  reject(['--status'], /requires --state-dir/, { omitStateDir: true });
+  reject(['--status', '--state-dir'], /requires --state-dir/, { omitStateDir: true });
+  reject(['--status', '--state-dir', ''], /is empty/, { omitStateDir: true });
+  reject(['--status', '--status'], /Repeat of --status/);
+  reject(['--status', '--state-dir', f.stateDir], /Repeat of --state-dir/);
+  const switches = ['--help', '-h', '--confirm', '--plan-only', '--rollback', '--handoff-compose',
+    '--detach-backfill-source', '--confirm-v2-removed', '--authorize-cpa-stop-import', '--unknown', '--'];
+  const valueFlags = ['--image', '--manager', '--source-mount', '--source-version', '--cpa', '--cpa-version',
+    '--mode', '--network', '--inherit-env', '--public-host', '--public-origin', '--target-data-dir',
+    '--scratch-dir', '--history-mode', '--hot-window', '--compose-file', '--compose-project', '--handoff-env-file'];
+  for (const extra of switches.map(flag => [flag]).concat(valueFlags.map(flag => [flag, 'value']))) {
+    reject([...extra, '--status'], /accepts only/);
+    reject(['--status', ...extra], /accepts only/);
+  }
+  reject(['--status', 'positional'], /accepts only/);
+  reject(['--status'], /existing non-symlink directory/);
+  assert.equal(existsSync(f.stateDir), false);
+  mkdirSync(f.stateDir, { mode: 0o700 });
+  reject(['--status'], /existing regular non-symlink file/);
+  writeFileSync(manifest, '', { mode: 0o600 });
+  reject(['--status'], /State manifest is malformed/);
+  chmodSync(f.stateDir, 0o750);
+  reject(['--status'], /State directory must have private permissions/);
+  chmodSync(f.stateDir, 0o700);
+  chmodSync(manifest, 0o640);
+  reject(['--status'], /State manifest must have private permissions/);
+  chmodSync(manifest, 0o600);
+
+  const dirLink = join(f.root, 'state-link');
+  symlinkSync(f.stateDir, dirLink);
+  reject(['--status'], /existing non-symlink directory/, { stateDir: dirLink });
+  reject(['--status'], /existing non-symlink directory/, { stateDir: `${dirLink}/` });
+  reject(['--status'], /without a trailing dot segment/, { stateDir: `${dirLink}/.` });
+  reject(['--status'], /existing non-symlink directory/, { stateDir: manifest });
+
+  if (process.getuid() === 0) {
+    chownSync(f.stateDir, 12345, process.getgid());
+    reject(['--status'], /owned by UID 12345; inspect as the owning user/);
+    chownSync(f.stateDir, 0, process.getgid());
+  } else {
+    // Non-root CI cannot chown; emulate stat reporting root ownership.
+    const stat = join(f.executableDir, 'stat');
+    writeFileSync(stat, '#!/bin/sh\nprintf "1:2:0:0:0:0:700\\n"\n', { mode: 0o700 });
+    reject(['--status'], /owned by UID 0; inspect as the owning user.*sudo/);
+    rmSync(stat);
+  }
+
+  for (const [bytes, expected] of [
+    ['not-a-column\n', /Malformed manifest line/],
+    ['phase\tdeployed\nphase\tstopped\n', /Repeated manifest key/],
+    ['phase\tdeployed\0\n', /State manifest is malformed/],
+    ['echo $(touch should-not-exist)\t1\n', /Unknown manifest key/],
+  ]) {
+    writeFileSync(manifest, bytes);
+    reject(['--status'], expected);
+    assert.equal(readFileSync(manifest, 'utf8'), bytes);
+  }
+  const saved = join(f.root, 'saved-manifest');
+  renameSync(manifest, saved);
+  symlinkSync(saved, manifest);
+  reject(['--status'], /existing regular non-symlink file/);
+  assert.equal(existsSync(join(f.root, 'should-not-exist')), false);
+  assert.deepEqual(readdirSync(f.stateDir), ['manifest']);
+});
+
+test('--status observes named-volume checkpoints and container identity without changing state', t => {
+  const f = fixture(t);
+  const deployed = f.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+  succeeded(deployed);
+  assert.ok(deployed.stdout.includes('Target volume: ' + operation + '-data'));
+  assert.ok(deployed.stdout.includes('Backup volume: ' + operation + '-backup'));
+  assert.ok(deployed.stdout.includes('Runtime volume: ' + operation + '-runtime'));
+  assert.match(deployed.stdout, /--status --state-dir/);
+  for (const text of [deployed.stdout, statusOnly(f, [targetID])]) {
+    assert.match(text, /-> \/data \(usage\.sqlite, data\.key, \/data\/runtime-secret\)/);
+    assert.match(text, /-> \/runtime\. Back up BOTH the Manager data and runtime volumes/);
+    assert.match(text, /\/runtime\/supervisor\/destination\/\{config\.yaml,auth\/\}/);
+    assert.match(text, /\/runtime\/gateway\/\{plugins\/,data\/\}/);
+    assert.match(text, /logging-to-file=false; check container logs first/);
+    assert.match(text, /0710\/0700; use sudo\/root/);
+  }
+  const manifest = join(f.stateDir, 'manifest');
+  const saved = readFileSync(manifest, 'utf8');
+  chmodSync(f.stateDir, 0o500);
+  chmodSync(manifest, 0o400);
+  try {
+    const text = statusOnly(f, [targetID], { env: { CPAMP_PUBLIC_ORIGIN: 'ignored-for-status' } });
+    assert.match(text, /Recorded phase: deployed/);
+    assert.match(text, /Recorded topology: named-volumes/);
+    assert.match(text, /Recorded management owner: standalone-container/);
+    assert.ok(text.includes('Observed container state: running (verified matching ID ' + targetID + ')'));
+    assert.match(text, /not probed in strict read-only --status/);
+    assert.ok(text.includes('docker exec --user 10002:10002 ' + targetID + ' /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite'));
+    assert.ok(text.includes('docker exec --user 10002:10002 ' + targetID + ' /usr/local/bin/cpamp access show --db-path /data/usage.sqlite'));
+    assert.doesNotMatch(text, /--handoff-compose/);
+  } finally {
+    chmodSync(f.stateDir, 0o700);
+    chmodSync(manifest, 0o600);
+  }
+
+  f.change(s => { s.statusDaemonError = 'Cannot connect to Docker daemon (synthetic-daemon-error-canary)'; });
+  const offline = statusOnly(f, [targetID]);
+  assert.match(offline, /Recorded phase: deployed/);
+  assert.match(offline, /Observed container state: unavailable/);
+  assert.doesNotMatch(offline, /synthetic-daemon-error-canary|Optional.*diagnostic/);
+  f.change(s => { delete s.statusDaemonError; });
+
+  const noDocker = join(f.root, 'no-docker-bin');
+  mkdirSync(noDocker);
+  const stat = spawnSync('/bin/bash', ['-c', 'command -v stat'], { encoding: 'utf8' });
+  succeeded(stat);
+  symlinkSync(stat.stdout.trim(), join(noDocker, 'stat'));
+  assert.match(statusOnly(f, [], { env: { PATH: noDocker } }), /unavailable \(Docker CLI not found\)/);
+
+  f.change(s => { s.containers.target.running = false; });
+  assert.match(statusOnly(f, [targetID]), /stopped \(verified matching ID/);
+  f.change(s => { s.statusContainerState = 'paused'; });
+  const paused = statusOnly(f, [targetID]);
+  assert.match(paused, /paused \(verified matching ID/);
+  assert.doesNotMatch(paused, /Optional.*diagnostic/);
+  f.change(s => { delete s.statusContainerState; });
+  f.change(s => { s.containers.target.id = '7'.repeat(64); });
+  assert.match(statusOnly(f, [targetID, operation]), /replaced \(name resolves to a different container ID\)/);
+  f.change(s => { s.statusInspectOutput = 'ambiguous synthetic metadata\nmultiple rows'; });
+  assert.match(statusOnly(f, [targetID]), /ambiguous \(unexpected container metadata\)/);
+  f.change(s => { delete s.statusInspectOutput; });
+  for (const phase of ['prepared', 'stopped', 'preflighted', 'copied-in', 'reconcile-pending', 'reconciled']) {
+    writeFileSync(manifest, saved.replace('phase\tdeployed\n', 'phase\t' + phase + '\n').replace('target_id\t' + targetID, 'target_id\t'));
+    const text = statusOnly(f, [operation]);
+    assert.ok(text.includes('Recorded phase: ' + phase + '\n'));
+    assert.match(text, /ambiguous \(name resolves but no container ID is recorded\)/);
+    assert.doesNotMatch(text, /Optional.*diagnostic|--handoff-compose|--rollback/);
+  }
+  f.change(s => { delete s.containers.target; s.statusMissingWithStdoutNewline = true; s.statusMissingErrorPrefix = 'Error response from daemon: No such container: '; });
+  writeFileSync(manifest, saved.replace('phase\tdeployed\n', 'phase\trolled-back\n'));
+  const rolledBack = statusOnly(f, [targetID, operation]);
+  assert.match(rolledBack, /Recorded phase: rolled-back/);
+  assert.match(rolledBack, /Recorded management owner: rolled-back/);
+  assert.match(rolledBack, /Observed container state: missing/);
+  assert.doesNotMatch(rolledBack, /Optional.*diagnostic|--handoff-compose|--rollback/);
+  // Verify real Docker CLI stdout '\n' + daemon error still detects replaced containers.
+  f.change(s => {
+    s.containers.replaced = { id: 'e'.repeat(64), name: operation, running: true, image: s.imageID, labels: {} };
+  });
+  writeFileSync(manifest, saved);
+  const replacedRealCli = statusOnly(f, [targetID, operation]);
+  assert.match(replacedRealCli, /replaced \(name resolves to a different container ID\)/);
+  f.change(s => { delete s.containers.replaced; delete s.statusMissingWithStdoutNewline; delete s.statusMissingErrorPrefix; });
+});
+
+test('--status leaves existing lock paths alone and refuses a changed snapshot', t => {
+  const f = fixture(t);
+  succeeded(f.invoke(['--mode', 'external', '--confirm'], true));
+  const lock = join(f.stateDir, '.lock');
+  const manifest = join(f.stateDir, 'manifest');
+  const saved = readFileSync(manifest, 'utf8');
+  const busy = () => {
+    f.change(s => { s.calls = []; });
+    const r = f.invoke(['--status']);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /State is busy: \.lock exists/);
+    assert.equal(r.stdout, '');
+    assertStatusCalls(f, []);
+    assert.ok(readdirSync(f.stateDir).includes('.lock'));
+    assert.equal(readFileSync(manifest, 'utf8'), saved);
+  };
+  mkdirSync(lock, { mode: 0o700 });
+  const pid = join(lock, 'pid');
+  for (const value of [String(process.pid), '2147483647']) {
+    writeFileSync(pid, value);
+    busy();
+    assert.equal(readFileSync(pid, 'utf8'), value);
+  }
+  rmSync(lock, { recursive: true });
+  writeFileSync(lock, 'unsafe lock file');
+  busy();
+  assert.equal(readFileSync(lock, 'utf8'), 'unsafe lock file');
+  rmSync(lock);
+  symlinkSync(join(f.root, 'no-such-lock'), lock);
+  busy();
+  rmSync(lock);
+
+  for (const race of ['lock', 'bytes', 'replace']) {
+    f.change(s => { s.calls = []; s.statusRace = race; });
+    const r = f.invoke(['--status']);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, race === 'lock' ? /State is busy/ : /state changed; retry --status/);
+    assert.equal(r.stdout, '');
+    assertStatusCalls(f, [targetID]);
+    if (race === 'lock') {
+      assert.deepEqual(readdirSync(lock), []);
+      rmSync(lock, { recursive: true });
+    }
+    writeFileSync(manifest, saved);
+  }
+  assert.deepEqual(readdirSync(f.stateDir), ['manifest']);
+});
+
+test('--status bounds Docker metadata waits without a scratch file or recovery attempt', t => {
+  const f = fixture(t);
+  succeeded(f.invoke(['--mode', 'external', '--confirm'], true));
+  const docker = join(f.executableDir, 'docker');
+  writeFileSync(docker, `#!/bin/sh\nexec "${process.execPath}" -e "setTimeout(() => {}, 20000)"\n`);
+  const started = Date.now();
+  assert.match(statusOnly(f, []), /Observed container state: unavailable/);
+  assert.ok(Date.now() - started < 15_000, 'observe status before the Docker process would finish');
+});
+
+test('--status distinguishes a recorded Compose handoff and a pending deferred detach', t => {
+  const f = fixture(t, { bind: true });
+  const data = join(f.root, "bound data's path");
+  mkdirSync(data);
+  f.change(s => { s.allowSingleBindMode = true; });
+  succeeded(f.invoke(['--mode', 'external', '--target-data-dir', data, '--history-mode', 'deferred', '--confirm'], true));
+  const manifest = join(f.stateDir, 'manifest');
+  const observed = statusOnly(f, [targetID]);
+  assert.match(observed, /Recorded phase: deployed/);
+  assert.match(observed, /Recorded topology: single-bind-data/);
+  assert.match(observed, /Recorded history mode: deferred/);
+  assert.match(observed, /no active Compose source-mount checkpoint/);
+  assert.match(observed, /External CPA: no local Managed CPA credential directory/);
+  assert.match(observed, /use sudo\/root on the host to list restricted paths/);
+  assert.match(observed, /runtime root \/data\/runtime/);
+  assert.match(observed, /After verifying upgrade activation and routing, request Compose handoff: bash .* --handoff-compose/);
+  assert.doesNotMatch(observed, /--detach-backfill-source/);
+
+  const compose = join(f.root, "operator's compose.yml");
+  const env = join(f.root, "operator's compose.env");
+  const override = join(f.stateDir, 'compose.handoff.override.yml');
+  for (const file of [compose, env, override]) writeFileSync(file, '# synthetic configuration\n', { mode: 0o600 });
+  const composeID = '9'.repeat(64);
+  const handoffFields = {
+    handoff_compose_file: realpathSync(compose), handoff_env_file: realpathSync(env), handoff_project: 'synthetic-handoff', handoff_container_id: '',
+  };
+  const saved = manifestMap(f.stateDir);
+  const checkpoint = (phase, fields = {}) => {
+    const values = { ...saved, ...handoffFields, phase, ...fields };
+    writeFileSync(manifest, Object.entries(values).map(([k, v]) => `${k}\t${v}\n`).join(''));
+  };
+  for (const phase of ['handoff-prepared', 'handoff-stopped']) {
+    f.change(s => { s.containers.target.running = phase === 'handoff-prepared'; });
+    checkpoint(phase, { handoff_backfill_active: '1' });
+    const pending = statusOnly(f, [targetID]);
+    assert.ok(pending.includes('Recorded phase: ' + phase + '\n'));
+    assert.match(pending, /Recorded management owner: standalone-container/);
+    assert.match(pending, /retained for deferred backfill at \/upgrade\/source \(read-only\)/);
+    assert.match(pending, /Resume recorded Compose handoff.* --handoff-compose/);
+    assert.doesNotMatch(pending, /--detach-backfill-source/);
+  }
+  f.change(s => { s.containers.target.running = true; });
+  assert.doesNotMatch(statusOnly(f, [targetID]), /Resume recorded Compose handoff/);
+  f.change(s => {
+    const target = s.containers.target;
+    s.containers.composeTarget = {
+      ...target, id: composeID, name: 'synthetic-handoff-cpamp-1',
+      labels: { ...target.labels, 'com.docker.compose.project': 'synthetic-handoff', 'com.docker.compose.service': 'cpamp' },
+    };
+  });
+  checkpoint('handed-off', { target_id: '', handoff_container_id: composeID, handoff_backfill_active: '1' });
+  const handed = statusOnly(f, [composeID]);
+  assert.match(handed, /Recorded phase: handed-off/);
+  assert.match(handed, /Recorded management owner: docker-compose/);
+  assert.match(handed, /running \(verified matching ID/);
+  assert.match(handed, /retained for deferred backfill/);
+  assertComposeStatusArgs(handed, realpathSync(compose), realpathSync(override), 'synthetic-handoff', realpathSync(env));
+  assert.doesNotMatch(handed, /--handoff-compose|--detach-backfill-source/);
+  checkpoint('handed-off', { target_id: '', handoff_container_id: composeID });
+  assert.match(statusOnly(f, [composeID]), /not retained for deferred backfill/);
+  rmSync(override);
+  assert.match(statusOnly(f, [composeID]), /Compose status command omitted/);
+  checkpoint('handoff-detaching', { target_id: '', handoff_container_id: composeID });
+  const detaching = statusOnly(f, [composeID]);
+  assert.match(detaching, /Recorded phase: handoff-detaching/);
+  assert.match(detaching, /Recorded management owner: docker-compose/);
+  assert.match(detaching, /detach in progress; not verified live/);
+  assert.match(detaching, /Resume recorded source detach .* --detach-backfill-source/);
+  checkpoint('handoff-detaching', { target_id: '' });
+  assert.match(statusOnly(f, []), /unverified \(no Compose container ID recorded\)[\s\S]*Resume recorded source detach/);
+
+  // Post-handoff --rollback clears target_id and preserves handoff_container_id; --status must observe handoff_container_id.
+  checkpoint('rolled-back', { target_id: '', handoff_container_id: composeID });
+  f.change(s => { s.containers.composeTarget.running = false; });
+  const postHandoffRbStopped = statusOnly(f, [composeID]);
+  assert.match(postHandoffRbStopped, /Recorded phase: rolled-back/);
+  assert.match(postHandoffRbStopped, /Recorded management owner: rolled-back/);
+  assert.match(postHandoffRbStopped, new RegExp(`stopped \\(verified matching ID ${composeID}`));
+  assert.doesNotMatch(postHandoffRbStopped, /Optional.*diagnostic|--handoff-compose|--detach-backfill-source/);
+  f.change(s => { s.containers.composeTarget.running = true; });
+  const postHandoffRbRunning = statusOnly(f, [composeID]);
+  assert.match(postHandoffRbRunning, /Recorded phase: rolled-back/);
+  assert.match(postHandoffRbRunning, /Recorded management owner: rolled-back/);
+  assert.match(postHandoffRbRunning, new RegExp(`running \\(verified matching ID ${composeID}`));
+});
+
+function assertComposeStatusArgs(stdout, baseFile, overrideFile, project, envFile) {
+  const template = stdout.split('\n').find(line => line.startsWith('Compose status: '));
+  assert.ok(template, stdout);
+  const parsed = spawnSync('/bin/bash', ['-c', 'docker() { printf "%s\\0" "$@"; }\n' + template.slice('Compose status: '.length)], { encoding: 'utf8' });
+  succeeded(parsed);
+  assert.deepEqual(parsed.stdout.split('\0').slice(0, -1), [
+    'compose', '-f', baseFile, '-f', overrideFile, '--project-name', project, '--env-file', envFile, 'ps', '--all', 'cpamp',
+  ]);
+}
+
 test('Managed mode requires explicit --authorize-cpa-stop-import separately from --confirm and fails closed on conflicts', t => {
   const f = fixture(t, { bind: true });
   const before = f.get();
@@ -3691,7 +4075,10 @@ test('--target-data-dir writes manifest_version=2, runs single-bind-data topolog
   }
 
   // Compose handoff completes deployed -> handoff-prepared -> handoff-stopped -> handed-off even with hijacked caller ambient env.
-  const handoffRes = fx.invoke(['--handoff-compose', '--confirm'], false, {
+  const quotedBase = join(fx.root, "operator's bind file.yml");
+  const quotedEnv = join(fx.root, "operator's bind env.env");
+  writeFileSync(quotedBase, readFileSync(resolve(dirname(script), '../docker-compose.bind.yml')));
+  const handoffRes = fx.invoke(['--handoff-compose', '--compose-file', quotedBase, '--handoff-env-file', quotedEnv, '--confirm'], false, {
     env: {
       CPAMP_DATA_DIR: '/hijacked/dir',
       CPAMP_STORAGE_ID: 'cpamp-storage-00000000',
@@ -3707,7 +4094,8 @@ test('--target-data-dir writes manifest_version=2, runs single-bind-data topolog
   assert.equal(mHanded.phase, 'handed-off');
   assert.equal(mHanded.target_id, '');
   assert.equal(mHanded.handoff_container_id, '9'.repeat(64));
-  assert.ok(mHanded.handoff_compose_file.endsWith('docker-compose.bind.yml'));
+  assert.equal(mHanded.handoff_compose_file, realpathSync(quotedBase));
+  assert.equal(mHanded.handoff_env_file, realpathSync(quotedEnv));
   assert.equal(mHanded.handoff_project, `cpamp-${managerID.slice(0, 12)}`);
 
   const postHandoff = fx.get();
@@ -3730,6 +4118,17 @@ test('--target-data-dir writes manifest_version=2, runs single-bind-data topolog
   const overridePath = join(fx.stateDir, 'compose.handoff.override.yml');
   const overrideContent = readFileSync(overridePath, 'utf8');
   const baselineComposePath = join(fx.stateDir, 'compose.baseline.bind.yml');
+  assert.ok(handoffRes.stdout.includes('Compose file: ' + mHanded.handoff_compose_file));
+  assert.ok(handoffRes.stdout.includes('Compose override file: ' + realpathSync(overridePath)));
+  assert.ok(handoffRes.stdout.includes('Compose env file: ' + mHanded.handoff_env_file));
+  assertComposeStatusArgs(handoffRes.stdout, realpathSync(quotedBase), realpathSync(overridePath), mHanded.handoff_project, realpathSync(quotedEnv));
+  assert.doesNotMatch(handoffRes.stdout, /compose\.baseline\.bind\.yml/);
+  assert.match(handoffRes.stdout, /Ambient COMPOSE_\* and CPAMP_\* variables can override --env-file/);
+  assert.match(handoffRes.stdout, /Inherited environment variable names: CUSTOM_PROXY/);
+  assert.match(handoffRes.stdout, /Recreating with up -d requires supplying the original trusted values/);
+  assert.match(handoffRes.stdout, /CPAMP_IMAGE is pinned to the immutable image ID.*in-app hot-update slots/);
+  assert.match(handoffRes.stdout, /Host paths .*runtime\/supervisor\/destination\/\{config\.yaml,auth\/\}.*runtime\/gateway\/\{plugins\/,data\/\}/);
+  assert.doesNotMatch(handoffRes.stdout + handoffRes.stderr, /http:\/\/proxy\.internal:8080|evil-override|synthetic-(?:admin|cpa)-secret-not-for-host-state/);
   assert.equal(readFileSync(baselineComposePath, 'utf8'), readFileSync(resolve(dirname(script), '../docker-compose.bind.yml'), 'utf8'));
   assert.match(overrideContent, /dev\.cpamp\.upgrade\.operation:/);
   assert.match(overrideContent, /host\.docker\.internal:host-gateway/);
@@ -3779,7 +4178,9 @@ test('--target-data-dir writes manifest_version=2, runs single-bind-data topolog
   assert.match(repeatHandoff.stdout, /already complete/);
 
   // Plain resume after handed-off fails closed instead of recreating transient container.
-  assert.notEqual(fx.invoke().status, 0);
+  const normalResume = fx.invoke();
+  assert.notEqual(normalResume.status, 0);
+  assert.match(normalResume.stderr, /use --status with the same --state-dir for read-only inspection/);
 });
 
 test('Checkpointed Compose handoff resumes and rolls back cleanly from every boundary and verifies external CPA reachability', t => {

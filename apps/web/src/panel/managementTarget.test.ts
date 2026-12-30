@@ -64,6 +64,21 @@ describe('Panel Lite CPA transport boundary', () => {
     expect(() =>
       assertPanelManagementTarget('  //evil.example/api/v2/cpamp/v8/management', '/oauth/siwc/bind')
     ).toThrow();
+    expect(() =>
+      assertPanelManagementTarget('/\\evil.com/v0/management', '/config')
+    ).toThrow();
+    expect(() =>
+      assertPanelManagementTarget('/\\evil.com/v8/management', '/credentials')
+    ).toThrow();
+    expect(() =>
+      assertPanelManagementTarget('/prefix\\evil/v0/management', '/config')
+    ).toThrow();
+    expect(() =>
+      assertPanelManagementTarget('/prefix?x=1/v0/management', '/config')
+    ).toThrow();
+    expect(() =>
+      assertPanelManagementTarget('/prefix#frag/v0/management', '/config')
+    ).toThrow();
   });
 
   it('allows only the authenticated Full Web legacy bridge target', () => {
@@ -87,6 +102,36 @@ describe('Panel Lite CPA transport boundary', () => {
     ).not.toThrow();
     expect(() =>
       assertPanelManagementTarget('https://manager.example/control/api/v2/v8/management', '/oauth/siwc/bind')
+    ).toThrow();
+    expect(() =>
+      assertPanelManagementTarget(
+        'https://manager.example/control/api/v2/settings?x=/api/v2/cpamp/v0/management',
+        '/config'
+      )
+    ).toThrow();
+    expect(() =>
+      assertPanelManagementTarget(
+        'https://manager.example/control/api/v2/settings#x=/api/v2/cpamp/v0/management',
+        '/config'
+      )
+    ).toThrow();
+    expect(() =>
+      assertPanelManagementTarget(
+        'https://manager.example/control/api/v2/settings?x=/api/v2/cpamp/v8/management',
+        '/config'
+      )
+    ).toThrow();
+    expect(() =>
+      assertPanelManagementTarget(
+        'http://cpa:8317/other?x=/v0/management',
+        '/config'
+      )
+    ).toThrow();
+    expect(() =>
+      assertPanelManagementTarget(
+        'http://cpa:8317/other#x=/v8/management',
+        '/config'
+      )
     ).toThrow();
   });
 

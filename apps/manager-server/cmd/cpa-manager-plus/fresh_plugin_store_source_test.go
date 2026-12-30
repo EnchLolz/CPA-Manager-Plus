@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
@@ -1031,4 +1032,207 @@ func TestFreshAndUpgradeExternalPluginStoreSourceVersionUnsupportedParity(t *tes
 			}
 		})
 	}
+}
+
+func TestFreshAndUpgradeManagedPluginStoreSourceGETSkipsReconcileWriteUnderWriteHold(t *testing.T) {
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+	t.Cleanup(func() {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+	})
+
+	t.Run("fresh managed GET skips CPA config write while write hold is active", func(t *testing.T) {
+		var mu sync.Mutex
+		storeSources := []string{"https://custom.example/store.json"}
+		var writeCount atomic.Int32
+
+		cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"plugins": map[string]any{
+						"enabled":       true,
+						"dir":           "/srv/cpamp/plugins",
+						"store-sources": append([]string(nil), storeSources...),
+					},
+				})
+			case (r.Method == http.MethodPatch && r.URL.Path == "/v8/management/config/plugins") ||
+				(r.Method == http.MethodDelete && r.URL.Path == "/v8/management/config/plugins/store-sources"):
+				writeCount.Add(1)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer cpaSrv.Close()
+
+		app := newInstallationTestApplication(t)
+		markFreshProductComplete(t, app)
+		record, err := app.store.Load(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := app.store.Update(t.Context(), record.Operation.Identity, record.Operation.Revision, func(r *freshstore.Record) error {
+			r.Operation.Strategy = bootstrap.FreshStrategyCheckpoint{
+				Strategy:                      bootstrap.NewManaged,
+				Stage:                         "committed",
+				TargetIdentity:                "managed-target",
+				TargetGeneration:              7,
+				TargetArtifactID:              "sha256:" + strings.Repeat("b", 64),
+				DestinationConnectionIdentity: "managed:sha256:" + strings.Repeat("c", 64),
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		app.gatewayConfig = freshconfig.New(app.store, func(context.Context, uint64) (string, error) {
+			return "management-key", nil
+		}, func(op bootstrap.FreshOperation) bool {
+			return op.Strategy.Strategy == bootstrap.NewManaged && op.Strategy.Stage == "committed" &&
+				strings.HasPrefix(op.Strategy.DestinationConnectionIdentity, "managed:sha256:")
+		})
+		app.gatewayConfig.EnableManaged(cpaSrv.URL)
+
+		middleware.EngageProcessTrialHold()
+		defer middleware.ReleaseProcessTrialHold()
+
+		rr := gatewayRequest(t, app, http.MethodGet, "plugins/store-source", "", "")
+		if rr.Code != http.StatusOK {
+			t.Fatalf("Fresh GET under write hold status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		var st freshconfig.PluginStoreSourceStatus
+		if err := json.Unmarshal(rr.Body.Bytes(), &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode != freshconfig.ModeManaged || !st.Managed || !st.Preference || st.Configured {
+			t.Fatalf("unexpected Fresh GET status under write hold: %+v", st)
+		}
+		if writeCount.Load() != 0 {
+			t.Fatalf("Fresh GET wrote CPA config %d times under write hold", writeCount.Load())
+		}
+	})
+
+	t.Run("upgrade managed GET skips CPA config write while write hold is active", func(t *testing.T) {
+		mgmtKey := strings.Repeat("b", 64)
+		clientKey := "cpamp-upg-client-key"
+		var writeCount atomic.Int32
+
+		cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+mgmtKey {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("X-CPA-Version", "v8.1.29")
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"config-version": 8,
+					"access":         map[string]any{"api-keys": []string{clientKey}},
+					"plugins": map[string]any{
+						"dir":           "/data/runtime/supervisor/plugins",
+						"enabled":       true,
+						"store-sources": []string{"https://custom.example/upg-managed.json"},
+					},
+				})
+			case (r.Method == http.MethodPatch && r.URL.Path == "/v8/management/config/plugins") ||
+				(r.Method == http.MethodDelete && r.URL.Path == "/v8/management/config/plugins/store-sources"):
+				writeCount.Add(1)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer cpaSrv.Close()
+
+		st, cfg, adminKey := seedCompletedManagedUpgradeStore(t, "/upg-console", "/upg-gw")
+		keyBytes, _, err := security.LoadOrCreateDataKey("", cfg.DataKeyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		protector, err := security.NewProtector(keyBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealedDestKey, err := protector.ProtectString(mgmtKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		qualifiedArtifact, err := freshstrategy.QualifiedUpgradeAdoptionArtifactID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sourceIdentity := "external:sha256:" + strings.Repeat("c", 64)
+		pluginsInit := false
+		destPayload, _ := json.Marshal(upgradeDestinationRecord{
+			BaseURL:           cpaSrv.URL,
+			URLProved:         true,
+			ManagementKey:     sealedDestKey,
+			ServerFingerprint: "external:sha256:" + strings.Repeat("b", 64),
+			Attempt:           1,
+			OperationID:       upgradeManagedDestinationOperationID(sourceIdentity, 1),
+			Intent: upgradeDestinationIntent{
+				ExpectedRuntimeIdentity:   "rt-managed-1",
+				ExpectedRuntimeGeneration: 7,
+				ExpectedActiveArtifactID:  qualifiedArtifact,
+				SourceIdentity:            sourceIdentity,
+				SourceClass:               upgradeManagedDestinationClass,
+				APIKeys:                   []string{clientKey},
+				PluginsEnabled:            &pluginsInit,
+			},
+		})
+		if _, err := st.SQLDB().Exec(`insert into settings(key, value, updated_at_ms) values(?, ?, ?)`, upgradeImportDestinationSettingKey, string(destPayload), time.Now().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.SetEmbeddedRuntimeDesiredLifecycle(context.Background(), model.EmbeddedRuntimeDesiredRunning); err != nil {
+			t.Fatal(err)
+		}
+		rt := &upgradeCanonicalTestRuntime{
+			status: model.RuntimeObservedStatus{
+				Identity:           "rt-managed-1",
+				Generation:         19,
+				ProtocolVersion:    "v1",
+				State:              model.RuntimeStateReady,
+				CPAObservedVersion: "v8.1.29",
+				Capabilities:       model.RuntimeCapabilities{model.RuntimeCapabilityStart, model.RuntimeCapabilityStop, model.RuntimeCapabilityRestart},
+				ActiveGatewayArtifact: &model.ActiveGatewayArtifact{
+					Engine:     "cpa",
+					ArtifactID: qualifiedArtifact,
+					Version:    "v8.1.29",
+				},
+			},
+		}
+		serverApp := httpapi.New(cfg, st, nil)
+		if err := attachCompletedUpgradeRouting(context.Background(), cfg, st, serverApp, func(context.Context) bool { return true }, upgradeCanonicalDependencies{
+			Protector: protector,
+			Runtime:   rt,
+		}); err != nil {
+			t.Fatalf("attachCompletedUpgradeRouting(Managed): %v", err)
+		}
+
+		middleware.EngageProcessTrialHold()
+		defer middleware.ReleaseProcessTrialHold()
+
+		req := httptest.NewRequest(http.MethodGet, "/upg-console/api/v2/plugins/store-source", nil)
+		req.Header.Set("Authorization", "Bearer "+adminKey)
+		rr := httptest.NewRecorder()
+		serverApp.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("Upgrade GET under write hold status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		var stResp freshconfig.PluginStoreSourceStatus
+		if err := json.Unmarshal(rr.Body.Bytes(), &stResp); err != nil {
+			t.Fatal(err)
+		}
+		if stResp.Mode != freshconfig.ModeManaged || !stResp.Managed || !stResp.Preference || stResp.Configured {
+			t.Fatalf("unexpected Upgrade GET status under write hold: %+v", stResp)
+		}
+		if writeCount.Load() != 0 {
+			t.Fatalf("Upgrade GET wrote CPA config %d times under write hold", writeCount.Load())
+		}
+	})
 }

@@ -30,10 +30,12 @@ type UsagePricingRollupWorker struct {
 	checkInterval     time.Duration
 	continuationDelay time.Duration
 	initialDelay      time.Duration
+	writePressure     func() bool
 	nextTask          int
 	reportedStarted   [usageDerivedTaskCount]bool
 	lastReported      [usageDerivedTaskCount]int64
 	busyStreak        int
+	lastBusy          atomic.Bool
 	lifecycle         workerLifecycle
 }
 
@@ -68,14 +70,24 @@ func (w *UsagePricingRollupWorker) SetInitialDelay(d time.Duration) {
 	w.lifecycle.mu.Unlock()
 }
 
+func (w *UsagePricingRollupWorker) SetWritePressureFunc(fn func() bool) {
+	if w == nil {
+		return
+	}
+	w.lifecycle.mu.Lock()
+	w.writePressure = fn
+	w.lifecycle.mu.Unlock()
+}
+
 func (w *UsagePricingRollupWorker) Start(ctx context.Context) {
 	if w == nil || w.store == nil {
 		return
 	}
 	w.lifecycle.mu.Lock()
 	initialDelay := w.initialDelay
+	writePressure := w.writePressure
 	w.lifecycle.mu.Unlock()
-	if w.lifecycle.goRun(ctx, func() { w.loop(ctx, initialDelay) }) && initialDelay <= 0 {
+	if w.lifecycle.goRun(ctx, func() { w.loop(ctx, initialDelay, writePressure) }) && initialDelay <= 0 {
 		w.Wake()
 	}
 }
@@ -104,8 +116,14 @@ func (w *UsagePricingRollupWorker) Wake() {
 	}
 }
 
-func (w *UsagePricingRollupWorker) loop(ctx context.Context, initialDelay time.Duration) {
-	runRollupLoopWithInitialDelay(ctx, w.wake, initialDelay, w.checkInterval, w.continuationDelay, w.catchUp)
+func (w *UsagePricingRollupWorker) loop(ctx context.Context, initialDelay time.Duration, writePressure func() bool) {
+	runRollupLoopWithOptions(ctx, w.wake, rollupLoopOptions{
+		initialDelay:      initialDelay,
+		checkInterval:     w.checkInterval,
+		continuationDelay: w.continuationDelay,
+		writePressure:     writePressure,
+		lastRunWasBusy:    w.lastBusy.Load,
+	}, w.catchUp)
 }
 
 func (w *UsagePricingRollupWorker) catchUp(ctx context.Context) bool {
@@ -113,6 +131,7 @@ func (w *UsagePricingRollupWorker) catchUp(ctx context.Context) bool {
 		return false
 	}
 	defer atomic.StoreInt32(&w.running, 0)
+	w.lastBusy.Store(false)
 
 	pendingByTask := [usageDerivedTaskCount]bool{}
 	idleByTask := [usageDerivedTaskCount]bool{}
@@ -129,6 +148,7 @@ func (w *UsagePricingRollupWorker) catchUp(ctx context.Context) bool {
 		result, err := w.catchUpTask(ctx, task, nowMS)
 		if err != nil {
 			if sqliteutil.IsBusyError(err) {
+				w.lastBusy.Store(true)
 				w.busyStreak++
 				if w.busyStreak <= maxConsecutiveBusyContinues {
 					log.Printf("[usage-derived] %s catch-up deferred on sqlite busy (consecutive=%d): %v", usageDerivedTaskName(task), w.busyStreak, err)

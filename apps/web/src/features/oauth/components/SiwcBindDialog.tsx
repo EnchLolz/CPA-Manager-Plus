@@ -26,6 +26,7 @@ import type { AuthFileItem } from '@/types';
 import { copyToClipboard } from '@/utils/clipboard';
 import { createConnectionFingerprint } from '@/utils/connectionFingerprint';
 import { formatDateTime } from '@/utils/format';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 import { recordAccountCredentialMutationMarker } from '@/features/accounts/model/accountCredentialMutationMarker';
 import {
   createSiwcStart,
@@ -417,19 +418,11 @@ export function SiwcBindDialog({
         startHandleRef.current = null;
 
         const state = typeof response?.state === 'string' ? response.state.trim() : '';
-        const rawUrl = typeof response?.url === 'string' ? response.url.trim() : '';
-        let parsedUrl: URL | null = null;
-        try {
-          parsedUrl = rawUrl ? new URL(rawUrl) : null;
-        } catch {
-          parsedUrl = null;
-        }
+        const safeUrl = normalizeSafeHttpUrl(response?.url);
         const statusValid = response?.status === undefined || response.status === 'ok';
         const flowValid = response?.flow === undefined || response.flow === 'siwc_bind';
-        const protocolValid =
-          parsedUrl !== null && (parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:');
 
-        if (!state || !protocolValid || !statusValid || !flowValid) {
+        if (!state || !safeUrl || !statusValid || !flowValid) {
           runIdRef.current += 1;
           if (state) {
             void capturedConnection.siwcApi.cancelSession(state).catch(() => {});
@@ -450,7 +443,7 @@ export function SiwcBindDialog({
         setSession({
           ...response,
           state,
-          url: rawUrl,
+          url: safeUrl,
           expires_in: expiresInSec,
         });
         setPhase('waiting');
@@ -718,10 +711,11 @@ export function SiwcBindDialog({
                 <Button
                   variant="primary"
                   size="sm"
-                  disabled={!session?.url}
+                  disabled={!normalizeSafeHttpUrl(session?.url)}
                   onClick={() => {
-                    if (session?.url) {
-                      window.open(session.url, '_blank', 'noopener,noreferrer');
+                    const safeUrl = normalizeSafeHttpUrl(session?.url);
+                    if (safeUrl) {
+                      window.open(safeUrl, '_blank', 'noopener,noreferrer');
                     }
                   }}
                 >

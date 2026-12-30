@@ -225,8 +225,13 @@ func (s *Service) foldLineageHistoryTotals(ctx context.Context, totals, core map
 
 func (s *Service) foldHistoryEvidenceTotals(ctx context.Context, totals map[string]*accountHistoryTotal, prices map[string]store.ModelPrice,
 	keys []string, scopes []credentiallineage.CredentialHistoryScope, legacy, apiKeys map[string]string) error {
-	var queries []store.AccountWindowUsageQuery
+	type historyCandidate struct {
+		window     store.AccountWindowUsageQuery
+		accountKey string
+	}
+	var candidates []historyCandidate
 	owners := make(map[string]int)
+	ownerCounts := make(map[int]int)
 	var ownerKeys []string
 	for i, scope := range scopes {
 		if scope.Ambiguous {
@@ -250,10 +255,11 @@ func (s *Service) foldHistoryEvidenceTotals(ctx context.Context, totals map[stri
 			// Keys directly requested or already folded into this owner retain
 			// their original accounting (notably a stable Codex member key).
 			excluded := []string{owner}
-			if key, ok := anc.AccountKey(); ok && key != owner {
+			ancKey, ancKeyOK := anc.AccountKey()
+			if ancKeyOK && ancKey != owner {
 				for _, canonical := range keys {
-					if canonical == key {
-						excluded = append(excluded, key)
+					if canonical == ancKey {
+						excluded = append(excluded, ancKey)
 						break
 					}
 				}
@@ -266,14 +272,70 @@ func (s *Service) foldHistoryEvidenceTotals(ctx context.Context, totals map[stri
 				}
 			}
 			loc := historyEvidenceScope(anc)
-			queries = append(queries, store.AccountWindowUsageQuery{RequestIndex: n, FromMS: from, ToMS: to,
-				HistoryScope: &loc, ExcludedAccountKeys: excluded, IncludeRawFirstSeen: true})
+			ownerCounts[n]++
+			candidates = append(candidates, historyCandidate{
+				window: store.AccountWindowUsageQuery{
+					RequestIndex:        n,
+					FromMS:              from,
+					ToMS:                to,
+					HistoryScope:        &loc,
+					ExcludedAccountKeys: excluded,
+					IncludeRawFirstSeen: true,
+				},
+				accountKey: ancKey,
+			})
 		}
 	}
-	if len(queries) == 0 {
+	if len(candidates) == 0 {
 		return nil
 	}
-	rows, err := s.store.AccountWindowModelStats(ctx, queries)
+
+	var rollupQueries []store.HistoryEvidenceRollupQuery
+	var fallbackQueries []store.AccountWindowUsageQuery
+	for idx, candidate := range candidates {
+		loc := candidate.window.HistoryScope
+		if ownerCounts[candidate.window.RequestIndex] == 1 &&
+			candidate.accountKey != "" &&
+			loc != nil && loc.MinTimestampMS != nil && loc.MaxTimestampMS != nil {
+			rollupQueries = append(rollupQueries, store.HistoryEvidenceRollupQuery{
+				QueryIndex:          idx,
+				AccountKey:          candidate.accountKey,
+				AuthFile:            loc.AuthFile,
+				AuthIndex:           loc.AuthIndex,
+				ExactProvider:       loc.Provider,
+				HistoryKey:          loc.HistoryKey,
+				OldFirstMS:          *loc.MinTimestampMS,
+				OldLastMS:           *loc.MaxTimestampMS,
+				ExcludedAccountKeys: candidate.window.ExcludedAccountKeys,
+			})
+		} else {
+			fallbackQueries = append(fallbackQueries, candidate.window)
+		}
+	}
+
+	if len(rollupQueries) > 0 {
+		rollupRes, err := s.store.LoadHistoryEvidencePricingRows(ctx, rollupQueries)
+		if err != nil {
+			return err
+		}
+		for queryIdx, pricingRows := range rollupRes.RowsByQueryIndex {
+			if len(pricingRows) == 0 {
+				continue
+			}
+			owner := ownerKeys[candidates[queryIdx].window.RequestIndex]
+			for _, total := range buildPricingAccountHistoryTotals(pricingRows, prices) {
+				total.costAvailable = true
+				mergeAccountHistoryTotal(totals, owner, total)
+			}
+		}
+		for _, queryIdx := range rollupRes.FallbackIndices {
+			fallbackQueries = append(fallbackQueries, candidates[queryIdx].window)
+		}
+	}
+	if len(fallbackQueries) == 0 {
+		return nil
+	}
+	rows, err := s.store.AccountWindowModelStats(ctx, fallbackQueries)
 	if err != nil {
 		return err
 	}

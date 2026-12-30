@@ -1669,3 +1669,39 @@ const snapshotDefinition = (
     display,
   };
 };
+
+export const getConfirmedApiQueryQuotaSnapshotAtMs = (
+  snapshots: readonly AccountQuotaSnapshotWindow[] | undefined
+): number => {
+  if (!snapshots || snapshots.length === 0) return 0;
+  let latestAtMs = 0;
+  for (const snapshot of snapshots) {
+    if (snapshot.current_cycle?.history_only === true) continue;
+    if (snapshot.availability === 'inactive' || snapshot.availability === 'pending_absent') {
+      continue;
+    }
+    const quotaFieldSource = snapshot.field_sources?.quota;
+    let candidateAtMs = 0;
+    if (quotaFieldSource) {
+      if (
+        quotaFieldSource.source === 'api_query' &&
+        typeof quotaFieldSource.observed_at_ms === 'number' &&
+        Number.isFinite(quotaFieldSource.observed_at_ms) &&
+        quotaFieldSource.observed_at_ms > 0
+      ) {
+        candidateAtMs = quotaFieldSource.observed_at_ms;
+      }
+    } else if (
+      snapshot.source === 'api_query' &&
+      typeof snapshot.observed_at_ms === 'number' &&
+      Number.isFinite(snapshot.observed_at_ms) &&
+      snapshot.observed_at_ms > 0
+    ) {
+      candidateAtMs = snapshot.observed_at_ms;
+    }
+    if (candidateAtMs > latestAtMs) {
+      latestAtMs = candidateAtMs;
+    }
+  }
+  return latestAtMs;
+};
