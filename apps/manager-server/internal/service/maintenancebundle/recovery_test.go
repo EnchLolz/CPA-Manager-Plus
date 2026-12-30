@@ -146,6 +146,32 @@ func TestRecoveryRollbackJournalResealsPrivateCopy(t *testing.T) {
 	assertNoStaging(t, dest)
 }
 
+func TestRecoveryRejectsChangedRawCopyBeforeResealing(t *testing.T) {
+	l, root, lock := hotJournalFixture(t)
+	before := sourceFiles(t, l)
+	dest := filepath.Join(root, "recovered")
+	h := createHooks{copy: func(ctx context.Context, from, to string) error {
+		if err := copyFile(ctx, from, to); err != nil {
+			return err
+		}
+		if from == l.ConfigPath {
+			// This is still valid JSON and does not affect SQLite recovery.
+			// The raw copy must not be accepted into the recovered manifest.
+			put(t, to, append(append([]byte(nil), before["config"]...), '\n'))
+		}
+		return nil
+	}}
+	_, err := createBundle(context.Background(), l, dest, lock, h, true)
+	if err == nil || err.Error() != "Manager bundle contents changed" {
+		t.Fatalf("expected the raw copy to be rejected before recovery: %v", err)
+	}
+	if !equalSourceFiles(before, sourceFiles(t, l)) {
+		t.Fatal("recovery changed the source")
+	}
+	noPublished(t, root, dest)
+	assertNoStaging(t, dest)
+}
+
 func TestRecoveryFailsClosedAndPreservesSource(t *testing.T) {
 	for _, failure := range []string{"invalid-journal", "checksum", "truncated", "no-sync", "wrong-geometry", "bad-page", "mixed-wal", "missing-key", "wrong-key", "cancel", "source-after-recovery", "malformed-database"} {
 		t.Run(failure, func(t *testing.T) {

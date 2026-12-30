@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"time"
 
@@ -1358,9 +1357,9 @@ func runCheckpoint(options Options, phase string) error {
 	return options.checkpoint(phase)
 }
 
-// ensureBackup reuses a verified bundle, or creates and verifies a new one. The
-// digest is over the published manifest bytes: it names exactly one backup
-// description, so a later step can refuse a different one.
+// ensureBackup verifies a bundle before reuse. For a new bundle, creation
+// verifies the staged bundle before publication. The digest covers the published
+// manifest bytes, so a later step can refuse a different backup.
 func ensureBackup(ctx context.Context, layout maintenancebundle.Layout, bundleDir string, lock *processlock.Lock, scratchDir string) (maintenancebundle.Manifest, string, error) {
 	if code, detail, compatErr := checkBundleModeCompatibility(bundleDir, model.UpgradeHistoryModeFull); compatErr != nil {
 		return maintenancebundle.Manifest{}, "", compatErr
@@ -1389,15 +1388,8 @@ func ensureBackup(ctx context.Context, layout maintenancebundle.Layout, bundleDi
 	if err != nil {
 		return maintenancebundle.Manifest{}, "", fmt.Errorf("back up the 1.x volume: %w", err)
 	}
-	verified, err := maintenancebundle.Verify(ctx, bundleDir)
-	if err != nil {
-		return maintenancebundle.Manifest{}, "", fmt.Errorf("verify the new backup: %w", err)
-	}
-	if !reflect.DeepEqual(created, verified) {
-		return maintenancebundle.Manifest{}, "", errors.New("the published backup differs from the created manifest")
-	}
 	digest, err := manifestDigest(ctx, bundleDir)
-	return verified, digest, err
+	return created, digest, err
 }
 
 func manifestDigest(ctx context.Context, bundleDir string) (string, error) {

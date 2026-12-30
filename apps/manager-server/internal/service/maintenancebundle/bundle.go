@@ -1369,11 +1369,13 @@ func createBundle(ctx context.Context, layout Layout, bundleDir string, lock *pr
 		return Manifest{}, err
 	}
 	setProgressStage(ctx, StageBackupVerifyStaged, beforeTotal)
-	if err := Revalidate(ctx, BundleLayout(tmp), before); err != nil {
-		return Manifest{}, err
-	}
 	sealed := before
 	if recoverJournal {
+		// Recovery changes the staged database before sealing, so verify the
+		// raw copies against the source before letting SQLite open them.
+		if err := Revalidate(ctx, BundleLayout(tmp), before); err != nil {
+			return Manifest{}, err
+		}
 		if err := recoverRollbackJournal(ctx, BundleLayout(tmp)); err != nil {
 			return Manifest{}, err
 		}
@@ -1395,8 +1397,14 @@ func createBundle(ctx context.Context, layout Layout, bundleDir string, lock *pr
 	h.checkpoint("manifest-written")
 	// The expensive matching/production checks must precede the final source
 	// observation. This still requires external writer isolation by the owner.
-	setProgressStage(ctx, StageBackupPublish, 0)
+	if recoverJournal {
+		setProgressStage(ctx, StageBackupPublish, 0)
+	}
 	if err := p.publish(withNestedVerify(ctx), sealed, func() error {
+		// For raw copies, publish's post-sync readback is the staged check.
+		if !recoverJournal {
+			setProgressStage(ctx, StageBackupPublish, 0)
+		}
 		if err := validateLock(); err != nil {
 			return err
 		}
@@ -1581,19 +1589,16 @@ func restoreNew(ctx context.Context, bundleDir, newRoot string, h createHooks) (
 	if h.beforeRevalidate != nil {
 		h.beforeRevalidate()
 	}
-	// Streaming read-only SHA-256 + regular/single-link verification of every
-	// materialized file against the verified manifest before atomic publication.
+	// Publish reads back the synced staging tree against the verified manifest
+	// before its final source check and atomic rename.
 	setProgressStage(ctx, StageRestoreVerifyStaged, totalBytes)
-	if err := Revalidate(ctx, BundleLayout(tmp), m); err != nil {
-		return Layout{}, err
-	}
 	h.checkpoint("matching-validated")
 	if err := writeManifest(tmp, m); err != nil {
 		return Layout{}, err
 	}
 	h.checkpoint("manifest-written")
-	setProgressStage(ctx, StageRestorePublish, 0)
 	if err := p.publish(withNestedVerify(ctx), m, func() error {
+		setProgressStage(ctx, StageRestorePublish, 0)
 		current, err := Verify(withNestedVerify(ctx), bundleDir)
 		if err != nil {
 			return err

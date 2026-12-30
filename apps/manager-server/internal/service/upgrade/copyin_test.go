@@ -3,6 +3,7 @@ package upgrade
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -726,6 +727,74 @@ func TestCopyInRefusesToResumeOverAMemberItDidNotWrite(t *testing.T) {
 	}
 	if markerAfter, found, err := copyinmarker.Read(targetRoot); err != nil || !found || markerAfter != markerBefore {
 		t.Fatalf("refused resume changed the copy-in marker: found=%t err=%v", found, err)
+	}
+}
+
+func TestEnsureBackupUsesCreationEvidenceAndVerifiesReuse(t *testing.T) {
+	volume := newLegacyVolume(t)
+	layout := sourceBundleLayout(volume.root, true)
+	bundleDir := DefaultBundleDirectory(canonicalTempDir(t))
+	lock := volume.lock(t)
+	scratchDir := canonicalTempDir(t)
+
+	backup := func() (maintenancebundle.Manifest, string, bool, error) {
+		verified := false
+		ctx := maintenancebundle.WithProgress(context.Background(), func(event maintenancebundle.ProgressEvent) {
+			if event.Stage == maintenancebundle.StageBundleVerify {
+				verified = true
+			}
+		})
+		manifest, digest, err := ensureBackup(ctx, layout, bundleDir, lock, scratchDir)
+		return manifest, digest, verified, err
+	}
+
+	created, createdDigest, verified, err := backup()
+	if err != nil {
+		t.Fatalf("create backup: %v", err)
+	}
+	if verified {
+		t.Fatal("new backup ran a standalone bundle verification")
+	}
+	manifestPath := filepath.Join(bundleDir, "manifest.json")
+	rawManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read published manifest: %v", err)
+	}
+	var published maintenancebundle.Manifest
+	if err := json.Unmarshal(rawManifest, &published); err != nil {
+		t.Fatalf("decode published manifest: %v", err)
+	}
+	wantDigest, err := fileContentDigest(context.Background(), manifestPath)
+	if err != nil {
+		t.Fatalf("digest published manifest: %v", err)
+	}
+	if !reflect.DeepEqual(created, published) || createdDigest != wantDigest {
+		t.Fatalf("new backup evidence = %+v, %q; want %+v, %q", created, createdDigest, published, wantDigest)
+	}
+
+	reused, reusedDigest, verified, err := backup()
+	if err != nil {
+		t.Fatalf("reuse backup: %v", err)
+	}
+	if !verified {
+		t.Fatal("existing backup did not run a standalone bundle verification")
+	}
+	if !reflect.DeepEqual(reused, published) || reusedDigest != wantDigest {
+		t.Fatalf("reused backup evidence = %+v, %q; want %+v, %q", reused, reusedDigest, published, wantDigest)
+	}
+
+	// Change a payload byte without touching the manifest or source fixture.
+	archivePath := filepath.Join(maintenancebundle.BundleLayout(bundleDir).ArchivesPath, "2026-03", "segment-000001.jsonl")
+	archive, err := os.ReadFile(archivePath)
+	if err != nil {
+		t.Fatalf("read published archive: %v", err)
+	}
+	archive[0] ^= 1
+	if err := os.WriteFile(archivePath, archive, 0o600); err != nil {
+		t.Fatalf("corrupt published archive: %v", err)
+	}
+	if _, _, verified, err := backup(); !verified || err == nil || !strings.Contains(err.Error(), "the existing backup does not verify:") {
+		t.Fatalf("reuse corrupted backup = %v, standalone verification = %t; want existing backup verification error", err, verified)
 	}
 }
 
