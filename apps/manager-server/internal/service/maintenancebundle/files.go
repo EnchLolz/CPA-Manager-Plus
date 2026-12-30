@@ -84,6 +84,7 @@ func digestFile(ctx context.Context, path string, dst io.Writer) (Entry, error) 
 
 func copyContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
 	buffer := make([]byte, 128*1024)
+	progress := progressFromContext(ctx)
 	var total int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -93,6 +94,9 @@ func copyContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, erro
 		if n > 0 {
 			written, err := dst.Write(buffer[:n])
 			total += int64(written)
+			if written > 0 && progress != nil {
+				progress.addBytes(int64(written))
+			}
 			if err != nil {
 				return total, err
 			}

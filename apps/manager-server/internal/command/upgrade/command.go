@@ -293,7 +293,7 @@ func writeUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Exit codes: 0 ready, 1 blocked, refused, an unacknowledged day, a held fence (1.x source or v2 data root), a rollback decision, a decision about the External CPA or the CPA import, or a verification the recorded operation does not support; 2 usage, environment or retryable error.")
 }
 
-func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) (err error) {
 	flags := flag.NewFlagSet("upgrade preflight", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	legacy := flags.String("legacy", "", "1.x source data directory (usage.sqlite, data.key, usage-archives/)")
@@ -340,6 +340,8 @@ func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}
 		*targetDir = filepath.Dir(managerDatabase)
 	}
+	progress := startUpgradeProgress(stderr, "preflight")
+	defer func() { progress.Finish(err) }()
 	report, err := upgradeservice.Preflight(ctx, upgradeservice.Options{
 		LegacyRoot:      *legacy,
 		CPADir:          strings.TrimSpace(*cpaDir),
@@ -351,10 +353,12 @@ func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		HistoryMode:     historyMode,
 		HotWindow:       hotWindow,
 		HotWindowSet:    hotWindowSet,
+		Progress:        progress.Reporter(),
 	})
 	if err != nil {
 		return err
 	}
+	progress.Finish(nil)
 	if *asJSON {
 		if err := json.NewEncoder(stdout).Encode(report); err != nil {
 			return err
@@ -663,6 +667,8 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) (er
 			return nil
 		}
 	}
+	progress := startUpgradeProgress(stderr, "run")
+	defer func() { progress.Finish(err) }()
 	declaredVersion := strings.TrimSpace(*sourceVersion)
 	report, err := upgradeservice.Preflight(ctx, upgradeservice.Options{
 		LegacyRoot:      legacyRoot,
@@ -675,12 +681,15 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) (er
 		HistoryMode:     historyMode,
 		HotWindow:       hotWindow,
 		HotWindowSet:    hotWindowSet,
+		Progress:        progress.Reporter(),
 	})
 	if err != nil {
+		progress.Finish(err)
 		return refuseTyped(stderr, err)
 	}
 	output := runOutput{Preflight: &report}
 	if !report.Ready {
+		progress.Finish(ErrBlocked)
 		writeRunOutput(stdout, *asJSON, output)
 		return ErrBlocked
 	}
@@ -725,17 +734,19 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) (er
 		HistoryMode:     historyMode,
 		HotWindow:       hotWindow,
 		HotWindowSet:    hotWindowSet,
+		Progress:        progress.Reporter(),
 	})
 	if err != nil {
+		progress.Finish(err)
 		return refuseTyped(stderr, err)
 	}
+	progress.Finish(nil)
 	output.Result = &result
 	// The run stops at the copy-in by contract: reconciliation is a separate,
 	// authorized step, so the exact command to continue is printed rather than
 	// executed.
 	output.Next = nextReconcileCommand(legacyRoot, targetRoot, bundleDir, strings.TrimSpace(*sourceVersion), bundleOverride != "", strings.TrimSpace(*cpaDir))
-	writeRunOutput(stdout, *asJSON, output)
-	return nil
+	return writeRunOutput(stdout, *asJSON, output)
 }
 
 func resolveOptionalBundleFlag(bundleFlag, backupFlag string) (string, error) {
@@ -855,11 +866,16 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		writeReconcileOutput(stdout, *asJSON, output)
 		return err
 	}
+	progress := startUpgradeProgress(stderr, "reconcile")
+	defer func() { progress.Finish(err) }()
+	progress.ReportStage(upgradeservice.StageReconcilePrepare)
 	if err := upgradeservice.RequireActionStageWithBackup(ctx, upgradeservice.TargetDatabasePath(targetRoot), *scratchDir, legacyRoot, bundleDir, "reconcile", nil); err != nil {
+		progress.Finish(err)
 		return fail(err)
 	}
 	reconcileHistoryMode, err := reconcilePreflightHistoryMode(ctx, targetRoot, *scratchDir)
 	if err != nil {
+		progress.Finish(err)
 		return fail(err)
 	}
 	report, err := upgradeservice.Preflight(ctx, upgradeservice.Options{
@@ -872,12 +888,14 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		AvailableBytes:       availableBytesForCLI,
 		HistoryMode:          reconcileHistoryMode,
 		ReconcileTargetReady: true,
+		Progress:             progress.Reporter(),
 	})
 	if err != nil {
 		return err
 	}
 	output.Preflight = &report
 	if !report.Ready {
+		progress.Finish(ErrBlocked)
 		writeReconcileOutput(stdout, *asJSON, output)
 		return ErrBlocked
 	}
@@ -933,13 +951,15 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		TargetLock:            targetLock,
 		Acknowledged:          acknowledged,
 		AcknowledgeParityGaps: *acknowledgeParityGaps,
+		Progress:              progress.Reporter(),
 	})
 	output.Report = &reconcileReport
 	if err != nil {
+		progress.Finish(err)
 		return fail(err)
 	}
-	writeReconcileOutput(stdout, *asJSON, output)
-	return nil
+	progress.Finish(nil)
+	return writeReconcileOutput(stdout, *asJSON, output)
 }
 
 type runOutput struct {
@@ -1006,10 +1026,9 @@ type reconcileOutput struct {
 	ErrorCode string                          `json:"errorCode,omitempty"`
 }
 
-func writeReconcileOutput(w io.Writer, asJSON bool, output reconcileOutput) {
+func writeReconcileOutput(w io.Writer, asJSON bool, output reconcileOutput) error {
 	if asJSON {
-		_ = json.NewEncoder(w).Encode(output)
-		return
+		return json.NewEncoder(w).Encode(output)
 	}
 	if output.Preflight != nil {
 		writePreflightSummary(w, *output.Preflight)
@@ -1020,6 +1039,7 @@ func writeReconcileOutput(w io.Writer, asJSON bool, output reconcileOutput) {
 	if output.Error != "" {
 		_, _ = fmt.Fprintf(w, "reconcile error: %s\n", output.Error)
 	}
+	return nil
 }
 
 func writeReconcileSummary(w io.Writer, report upgradeservice.ReconcileReport) {
@@ -1064,10 +1084,9 @@ func writeReconcileSummary(w io.Writer, report upgradeservice.ReconcileReport) {
 	}
 }
 
-func writeRunOutput(w io.Writer, asJSON bool, output runOutput) {
+func writeRunOutput(w io.Writer, asJSON bool, output runOutput) error {
 	if asJSON {
-		_ = json.NewEncoder(w).Encode(output)
-		return
+		return json.NewEncoder(w).Encode(output)
 	}
 	if output.Preflight != nil {
 		writePreflightSummary(w, *output.Preflight)
@@ -1076,7 +1095,7 @@ func writeRunOutput(w io.Writer, asJSON bool, output runOutput) {
 		_, _ = fmt.Fprintln(w, "operation already past the copy-in; nothing was changed:")
 		_, _ = fmt.Fprintf(w, "  stage: %s\n", output.Operation.Stage)
 		_, _ = fmt.Fprintf(w, "  domains done: %s\n", strings.Join(output.Operation.DomainsDone, ","))
-		return
+		return nil
 	}
 	if output.Result == nil {
 		if output.Next != "" {
@@ -1086,7 +1105,7 @@ func writeRunOutput(w io.Writer, asJSON bool, output runOutput) {
 				_, _ = fmt.Fprintf(w, "  %s\n", output.NextNote)
 			}
 		}
-		return
+		return nil
 	}
 	result := output.Result
 	_, _ = fmt.Fprintln(w, "copy-in:")
@@ -1110,6 +1129,7 @@ func writeRunOutput(w io.Writer, asJSON bool, output runOutput) {
 			_, _ = fmt.Fprintf(w, "  %s\n", output.NextNote)
 		}
 	}
+	return nil
 }
 
 // resolveTargetRoot resolves the v2 data root of `upgrade run`.

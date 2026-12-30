@@ -11024,7 +11024,7 @@ migrate_from_v1() {
 
   local preflight_rc=0 preflight_out=""
   set +e
-  preflight_out="$("${v2_cpamp_bin}" "${preflight_args[@]}" 2>&1)"
+  preflight_out="$("${v2_cpamp_bin}" "${preflight_args[@]}")"
   preflight_rc=$?
   set -e
   local preflight_ready_false_re='"ready"[[:space:]]*:[[:space:]]*false'
