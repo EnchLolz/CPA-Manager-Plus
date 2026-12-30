@@ -155,7 +155,7 @@ func TestPreflightObservationSeamReportsEachSourceRead(t *testing.T) {
 	}
 	want := []string{
 		observationLock, observationFingerprint, observationSnapshot, observationSnapshotOpen,
-		observationFingerprintAfter, observationSchema, observationDisk, observationCPA, observationParity,
+		observationFingerprintAfter, observationSchema, observationQuickCheck, observationDisk, observationCPA, observationParity,
 	}
 	if !slices.Equal(events, want) {
 		t.Fatalf("observed source operations = %v, want %v", events, want)

@@ -116,6 +116,8 @@ var refusalCodes = []upgradeservice.UpgradeErrorCode{
 	upgradeservice.UpgradeErrorCode(upgradeservice.CodeDeferredArchivePresent),
 	upgradeservice.UpgradeErrorCode(upgradeservice.CodeDeferredMigrationInProgress),
 	upgradeservice.UpgradeErrorCode(upgradeservice.CodeHistoryModeBackupConflict),
+	upgradeservice.UpgradeErrorCode(upgradeservice.CodeDiskInsufficient),
+	upgradeservice.UpgradeErrorCode(upgradeservice.CodeDiskProbeFailed),
 	upgradeservice.UpgradeErrorV2Running,
 	upgradeservice.UpgradeErrorTargetLocked,
 	// store holds and which days it can never complete again.
@@ -775,8 +777,8 @@ func canonicalBundleFlagPath(raw string) (string, error) {
 	}
 }
 
-// runReconcile compares the copied-in store with the stopped 1.x source. The
-// preflight gate runs first, so a blocked source is never compared. A
+// runReconcile compares the copied-in store with the stopped 1.x source under
+// both locks. The service reports targeted admission in the preflight shape. A
 // disagreement writes the report and exits 1: nothing was marked, and the
 // report names every day that needs an explicit acknowledgement.
 func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) (err error) {
@@ -788,7 +790,7 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	target := flags.String("target", "", "v2 data directory; defaults to the Manager data directory")
 	bundle := flags.String("bundle", "", "backup destination of the recorded copy-in; defaults to <target>/upgrade-backup")
 	backup := flags.String("backup", "", "alias for --bundle: backup destination of the recorded copy-in")
-	scratchDir := flags.String("scratch-dir", "", "directory for the transient preflight and reconciliation copies; defaults to the OS temporary directory")
+	scratchDir := flags.String("scratch-dir", "", "directory for transient reconciliation copies; defaults to the OS temporary directory")
 	asJSON := flags.Bool("json", false, "print the preflight report and the reconciliation as JSON")
 	acknowledgeParityGaps := flags.Bool("acknowledge-parity-gaps", false,
 		"accept the days the parity check reports as lost before v1.14.6 when nothing else disagrees on them; "+
@@ -830,20 +832,28 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		bundleDir = upgradeservice.DefaultBundleDirectory(targetRoot)
 	}
 	// The 1.x source is a read-only input, so a target or backup destination
-	// that contains it, or sits inside it, is refused here: before the preflight
-	// probe, before either fence, and before anything can create a directory or
-	// a lock marker below the source. A fence takes a target that does not exist
-	// by creating it, which would write into the tree this step promises not to
-	// change and would make the next run refuse with upgrade_source_changed.
+	// that contains it, or sits inside it, is refused before either fence can
+	// create a directory or lock marker below the source. A fence can create an
+	// absent target, which would change the source fingerprint on the next run.
 	if err := upgradeservice.RefuseOverlappingRoots(legacyRoot, targetRoot, bundleDir); err != nil {
 		return fmt.Errorf("%w: %v", ErrUsage, err)
 	}
 	var output reconcileOutput
-	// Every refusal below still prints the report with its typed code, so a
-	// script reads the code and a person reads what to do next.
+	// Every admission refusal includes a non-ready preflight object, including
+	// failures that happen before the service can inspect either store.
 	fail := func(err error) error {
+		if output.Preflight == nil {
+			output.Preflight = &upgradeservice.Report{
+				SourceKind: upgradeservice.SourceKindUnknown, SourceVersion: upgradeservice.VersionUnknown,
+				Checks: []upgradeservice.Check{}, MissingTables: []string{}, Blocked: []string{},
+				ParityGaps: upgradeservice.ParityGaps{AffectedDates: []string{}},
+			}
+		}
 		if code, ok := upgradeservice.UpgradeErrorCodeOf(err); ok {
 			output.ErrorCode = string(code)
+			if !output.Preflight.Ready && !slices.Contains(output.Preflight.Blocked, string(code)) {
+				output.Preflight.Blocked = append(output.Preflight.Blocked, string(code))
+			}
 		}
 		output.Error = err.Error()
 		writeReconcileOutput(stdout, *asJSON, output)
@@ -852,35 +862,9 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	progress := startUpgradeProgress(stderr, "reconcile")
 	defer func() { progress.Finish(err) }()
 	progress.ReportStage(upgradeservice.StageReconcilePrepare)
-	if err := upgradeservice.RequireActionStageWithBackup(ctx, upgradeservice.TargetDatabasePath(targetRoot), *scratchDir, legacyRoot, bundleDir, "reconcile", nil); err != nil {
-		progress.Finish(err)
+	targetDBPath := upgradeservice.TargetDatabasePath(targetRoot)
+	if err := upgradeservice.RequireReconcileTargetPresent(targetDBPath); err != nil {
 		return fail(err)
-	}
-	reconcileHistoryMode, err := reconcilePreflightHistoryMode(ctx, targetRoot, *scratchDir)
-	if err != nil {
-		progress.Finish(err)
-		return fail(err)
-	}
-	report, err := upgradeservice.Preflight(ctx, upgradeservice.Options{
-		LegacyRoot:           legacyRoot,
-		CPADir:               strings.TrimSpace(*cpaDir),
-		DeclaredVersion:      strings.TrimSpace(*sourceVersion),
-		TargetDir:            targetRoot,
-		BundleDir:            bundleDir,
-		ScratchDir:           *scratchDir,
-		AvailableBytes:       availableBytesForCLI,
-		HistoryMode:          reconcileHistoryMode,
-		ReconcileTargetReady: true,
-		Progress:             progress.Reporter(),
-	})
-	if err != nil {
-		return err
-	}
-	output.Preflight = &report
-	if !report.Ready {
-		progress.Finish(ErrBlocked)
-		writeReconcileOutput(stdout, *asJSON, output)
-		return ErrBlocked
 	}
 	// The step reads a stopped 1.x source and writes the v2 store, so it holds
 	// both fences for the whole run, exactly as the copy-in holds the source one:
@@ -903,7 +887,6 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}))
 	}
 	defer func() { _ = sourceLock.Close() }()
-	targetDBPath := upgradeservice.TargetDatabasePath(targetRoot)
 	targetLock, err := processlock.Acquire(targetDBPath)
 	if err != nil {
 		return fail(upgradeservice.ClassifyTargetLockError(err, upgradeservice.UpgradeErrorTargetLocked, upgradeservice.LockErrorDiagnostic{
@@ -923,20 +906,24 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return fail(err)
 	}
 	defer deferOwnershipRepair(&err, stderr, guard)
-	reconcileReport, err := upgradeservice.Reconcile(ctx, upgradeservice.Options{
+	admission, reconcileReport, err := upgradeservice.ReconcileWithAdmission(ctx, upgradeservice.Options{
 		LegacyRoot:            legacyRoot,
 		CPADir:                strings.TrimSpace(*cpaDir),
 		DeclaredVersion:       strings.TrimSpace(*sourceVersion),
 		TargetRoot:            targetRoot,
 		BundleDir:             bundleDir,
 		ScratchDir:            *scratchDir,
+		AvailableBytes:        availableBytesForCLI,
 		Lock:                  sourceLock,
 		TargetLock:            targetLock,
 		Acknowledged:          acknowledged,
 		AcknowledgeParityGaps: *acknowledgeParityGaps,
 		Progress:              progress.Reporter(),
 	})
-	output.Report = &reconcileReport
+	output.Preflight = &admission
+	if admission.Ready {
+		output.Report = &reconcileReport
+	}
 	if err != nil {
 		progress.Finish(err)
 		return fail(err)
@@ -1278,25 +1265,4 @@ func parseHotWindowFlag(raw string, explicitlySet bool) (time.Duration, bool, er
 		return 0, false, fmt.Errorf("%w: invalid --hot-window %q", ErrUsage, raw)
 	}
 	return duration, true, nil
-}
-
-func reconcilePreflightHistoryMode(ctx context.Context, targetRoot, scratchDir string) (model.UpgradeHistoryMode, error) {
-	targetDBPath := upgradeservice.TargetDatabasePath(targetRoot)
-	if _, err := os.Lstat(targetDBPath); err != nil {
-		if os.IsNotExist(err) {
-			return model.UpgradeHistoryModeFull, nil
-		}
-		return "", err
-	}
-	_, found, err := upgradeservice.ReadBackfillFromSnapshot(ctx, targetDBPath, scratchDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return model.UpgradeHistoryModeFull, nil
-		}
-		return "", err
-	}
-	if found {
-		return model.UpgradeHistoryModeDeferred, nil
-	}
-	return model.UpgradeHistoryModeFull, nil
 }

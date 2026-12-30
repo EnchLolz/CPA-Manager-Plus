@@ -248,6 +248,7 @@ const (
 	observationSnapshotOpen     = "snapshot-open"
 	observationFingerprintAfter = "fingerprint-after"
 	observationSchema           = "schema"
+	observationQuickCheck       = "quick-check"
 	observationDisk             = "disk"
 	observationCPA              = "cpa"
 	observationParity           = "parity"
@@ -338,6 +339,17 @@ type Report struct {
 	Ready            bool     `json:"ready"`
 }
 
+func newPreflightReport() Report {
+	return Report{
+		SourceKind:    SourceKindUnknown,
+		SourceVersion: VersionUnknown,
+		Checks:        []Check{},
+		ParityGaps:    ParityGaps{AffectedDates: []string{}},
+		MissingTables: []string{},
+		Blocked:       []string{},
+	}
+}
+
 // PreflightEvidence binds successful source checks to the exact exclusive
 // ownership fence used for preflight. It is not a substitute for that fence
 // or for CopyIn's final source verification.
@@ -403,14 +415,7 @@ func preflightSource(ctx context.Context, options Options, lock *processlock.Loc
 	if err != nil {
 		return Report{}, err
 	}
-	report := Report{
-		SourceKind:    SourceKindUnknown,
-		SourceVersion: VersionUnknown,
-		Checks:        []Check{},
-		ParityGaps:    ParityGaps{AffectedDates: []string{}},
-		MissingTables: []string{},
-		Blocked:       []string{},
-	}
+	report := newPreflightReport()
 	block := func(code string) {
 		for _, existing := range report.Blocked {
 			if existing == code {
@@ -582,6 +587,7 @@ func preflightSource(ctx context.Context, options Options, lock *processlock.Loc
 	if snapshot != nil {
 		options.observed(observationSchema)
 		reportProgressStage(options.Progress, StagePreflightSchema)
+		options.observed(observationQuickCheck)
 		if err := quickCheckSource(ctx, snapshot.DB()); err != nil {
 			openErr = err
 		} else if schema, err = readSourceSchema(ctx, snapshot.DB()); err != nil {
@@ -735,7 +741,7 @@ func preflightSource(ctx context.Context, options Options, lock *processlock.Loc
 	} else if historyMode == model.UpgradeHistoryModeDeferred {
 		report.ParityGaps = ParityGaps{
 			Applicable:    false,
-			Reason:        "deferred history mode requires empty archive tables and skips archived-source parity gap detection",
+			Reason:        deferredParityNotApplicable,
 			AffectedDates: []string{},
 		}
 		report.Checks = append(report.Checks, Check{
@@ -767,17 +773,7 @@ func preflightSource(ctx context.Context, options Options, lock *processlock.Loc
 			})
 		default:
 			report.ParityGaps = gaps
-			status := StatusPass
-			if gaps.any() {
-				status = StatusGap
-			}
-			detail := fmt.Sprintf("deletedEventRefs=%d missingProjection=%d mismatchedProjection=%d staleProjection=%d pastWatermark=%d coverageDaysWithGaps=%d",
-				gaps.DeletedEventRefs, gaps.MissingProjection, gaps.MismatchedProjection, gaps.StaleProjection,
-				gaps.PastWatermark, gaps.CoverageDaysWithGaps)
-			if !gaps.ProjectionStateUsable && gaps.ProjectionStateReason != "" {
-				detail += "; projection state unusable: " + gaps.ProjectionStateReason
-			}
-			report.Checks = append(report.Checks, Check{Name: CheckParity, Status: status, Detail: detail})
+			report.Checks = append(report.Checks, parityCheck(gaps))
 		}
 	}
 
@@ -932,6 +928,25 @@ func preflightSource(ctx context.Context, options Options, lock *processlock.Loc
 	}
 	report.Ready = len(report.Blocked) == 0
 	return report, nil
+}
+
+const deferredParityNotApplicable = "deferred history mode requires empty archive tables and skips archived-source parity gap detection"
+
+func parityCheck(gaps ParityGaps) Check {
+	if !gaps.Applicable {
+		return Check{Name: CheckParity, Status: StatusNotApplicable, Detail: "parity not applicable: " + gaps.Reason}
+	}
+	status := StatusPass
+	if gaps.any() {
+		status = StatusGap
+	}
+	detail := fmt.Sprintf("deletedEventRefs=%d missingProjection=%d mismatchedProjection=%d staleProjection=%d pastWatermark=%d coverageDaysWithGaps=%d",
+		gaps.DeletedEventRefs, gaps.MissingProjection, gaps.MismatchedProjection, gaps.StaleProjection,
+		gaps.PastWatermark, gaps.CoverageDaysWithGaps)
+	if !gaps.ProjectionStateUsable && gaps.ProjectionStateReason != "" {
+		detail += "; projection state unusable: " + gaps.ProjectionStateReason
+	}
+	return Check{Name: CheckParity, Status: status, Detail: detail}
 }
 
 func sourceTreeMetadataChanged(before, after SourceTreeMetadata) bool {

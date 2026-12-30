@@ -248,6 +248,10 @@ type ReconcileReport struct {
 // ErrReconcileNothingCompared rather than reporting a stage that names no
 // domain.
 func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
+	return reconcile(ctx, options, nil)
+}
+
+func reconcile(ctx context.Context, options Options, admission *reconcileAdmission) (ReconcileReport, error) {
 	if err := ctx.Err(); err != nil {
 		return ReconcileReport{}, err
 	}
@@ -267,8 +271,12 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 		return ReconcileReport{}, err
 	}
 	paths := newTargetPaths(targetRoot)
-	if err := requireRecoveredCopyIn(paths.Database); err != nil {
-		return ReconcileReport{}, err
+	// The worker-facing entry has always reported unfinished CopyIn recovery
+	// even if the unpublished database cannot validate its target lock.
+	if admission == nil {
+		if err := requireRecoveredCopyIn(paths.Database); err != nil {
+			return ReconcileReport{}, err
+		}
 	}
 	// The step reads a stopped 1.x source and writes the v2 store, so the caller
 	// must hold both fences for the whole run. Refusing here keeps a programmatic
@@ -276,6 +284,26 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 	// writing at the same time.
 	if err := requireReconcileLocks(options, sourceRoot, paths); err != nil {
 		return ReconcileReport{}, err
+	}
+	var targetBytes int64
+	if admission != nil {
+		if err := requireRecoveredCopyIn(paths.Database); err != nil {
+			return ReconcileReport{}, err
+		}
+		info, err := os.Lstat(paths.Database)
+		if os.IsNotExist(err) {
+			return ReconcileReport{}, RequireReconcileStage(model.UpgradeOperation{}, false)
+		}
+		if err != nil {
+			return ReconcileReport{}, err
+		}
+		if !info.Mode().IsRegular() {
+			return ReconcileReport{}, unresumable("the target database is not a regular file; preserve it for manual recovery", nil)
+		}
+		targetBytes = info.Size()
+		if targetBytes == 0 {
+			return ReconcileReport{}, RequireReconcileStage(model.UpgradeOperation{}, false)
+		}
 	}
 
 	scratch, err := reconcileScratchRoot(targetRoot, sourceRoot, bundleDir, options.ScratchDir)
@@ -287,6 +315,9 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 		defer func() { _ = targetSnapshot.Close() }()
 	}
 	if err != nil {
+		if admission != nil {
+			return ReconcileReport{}, copyInCandidateReadError(ctx, err)
+		}
 		return ReconcileReport{}, snapshotReadError(ctx, err)
 	}
 	if !found {
@@ -295,9 +326,14 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 	if trimmedDeclared := strings.TrimSpace(options.DeclaredVersion); trimmedDeclared != "" &&
 		recorded.SourceVersion != "" && recorded.SourceVersion != VersionUnknown &&
 		declaredVersion(trimmedDeclared) != declaredVersion(recorded.SourceVersion) {
-		return ReconcileReport{}, fmt.Errorf(
-			"the recorded copy-in names source version %s and this run declared %s",
+		detail := fmt.Sprintf("the recorded copy-in names source version %s and this run declared %s",
 			recorded.SourceVersion, declaredVersion(trimmedDeclared))
+		if admission != nil {
+			admission.SourceVersion = declaredVersion(trimmedDeclared)
+			return ReconcileReport{}, admission.add(Check{Name: CheckSourceVersion, Status: StatusBlocked,
+				Code: CodeSourceVersionUnsupported, Detail: detail})
+		}
+		return ReconcileReport{}, errors.New(detail)
 	}
 	// The step may only run where it could still record its result. A store the
 	// operation already carried past "reconcile", or one a rollback closed, can
@@ -308,29 +344,10 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 	if err := RequireReconcileStage(recorded, found); err != nil {
 		return ReconcileReport{}, err
 	}
-	reportProgressStage(options.Progress, StageReconcileVerifyBackup)
-	if err := verifyCompletedMembers(withBundleProgress(ctx, options.Progress), paths, bundleDir, recorded); err != nil {
-		return ReconcileReport{}, err
-	}
-	targetSchema, err := copiedDatabaseSchema(ctx, targetSnapshot.DB())
-	if err != nil {
-		return ReconcileReport{}, err
-	}
-
-	before, err := fingerprintSource(withByteProgress(ctx, options.Progress, StageReconcileFingerprint, 0), sourceRoot)
-	if err != nil {
-		return ReconcileReport{}, sourceFingerprintError(ctx, err,
-			"the 1.x source changed while it was being fingerprinted; nothing was compared and nothing was marked")
-	}
 	if strings.TrimSpace(recorded.SourceFingerprintAfter) == "" {
 		return ReconcileReport{}, newUpgradeError(UpgradeErrorReconcileRecordIncomplete,
 			"the recorded copy-in names no source fingerprint, so the 1.x source cannot be proven to be the one it copied; nothing was compared and nothing was marked", nil)
 	}
-	if before.Digest != recorded.SourceFingerprintAfter {
-		return ReconcileReport{}, newUpgradeError(UpgradeErrorSourceChanged,
-			"the 1.x source is not the volume the recorded copy-in copied; nothing was compared and nothing was marked", nil)
-	}
-
 	backfillRow, hasBackfill, bfErr := ReadBackfillFrom(ctx, targetSnapshot.DB())
 	if bfErr != nil {
 		return ReconcileReport{}, fmt.Errorf("read the v2 historical backfill state: %w", bfErr)
@@ -343,6 +360,45 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 		}
 		cutoff := backfillRow.HotCutoffTimestampMS
 		deferredCutoff = &cutoff
+	}
+	if admission != nil {
+		admission.mode = model.UpgradeHistoryModeFull
+		if deferredCutoff != nil {
+			admission.mode = model.UpgradeHistoryModeDeferred
+		}
+		if code, detail, err := checkBundleModeCompatibility(bundleDir, admission.mode); err != nil {
+			return ReconcileReport{}, err
+		} else if code != "" {
+			return ReconcileReport{}, admission.add(Check{Name: CheckHistoryMode, Status: StatusBlocked, Code: code, Detail: detail})
+		}
+	}
+	reportProgressStage(options.Progress, StageReconcileVerifyBackup)
+	if err := verifyCompletedMembers(withBundleProgress(ctx, options.Progress), paths, bundleDir, recorded); err != nil {
+		return ReconcileReport{}, err
+	}
+	targetSchema, err := copiedDatabaseSchema(ctx, targetSnapshot.DB())
+	if err != nil {
+		return ReconcileReport{}, err
+	}
+
+	options.observed(observationFingerprint)
+	before, err := fingerprintSource(withByteProgress(ctx, options.Progress, StageReconcileFingerprint, 0), sourceRoot)
+	if err != nil {
+		return ReconcileReport{}, sourceFingerprintError(ctx, err,
+			"the 1.x source changed while it was being fingerprinted; nothing was compared and nothing was marked")
+	}
+	if before.Digest != recorded.SourceFingerprintAfter {
+		return ReconcileReport{}, newUpgradeError(UpgradeErrorSourceChanged,
+			"the 1.x source is not the volume the recorded copy-in copied; nothing was compared and nothing was marked", nil)
+	}
+	if admission != nil {
+		admission.source = before
+		admission.Fingerprint = before.Digest
+		options.observed(observationDisk)
+		if err := admission.add(reconcileDiskCheck(options, admission.mode, before.Bytes, targetBytes,
+			SourceDatabasePath(sourceRoot), paths.Database, scratch, targetSnapshot)); err != nil {
+			return ReconcileReport{}, err
+		}
 	}
 
 	reportProgressStage(options.Progress, StageReconcileReadTarget)
@@ -365,7 +421,7 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 
 	// Both observations use unique private directories outside both roots,
 	// opened sequentially so scratch never holds more than one database copy.
-	domains, parityDays, compareErr := compareStoresWithLockAndCutoff(withByteProgress(ctx, options.Progress, StageReconcileCompareSource, 0), sourceRoot, targetObs, scratch, options.Lock, deferredCutoff)
+	domains, parityDays, compareErr := compareStoresWithLockAndCutoff(withByteProgress(ctx, options.Progress, StageReconcileCompareSource, 0), sourceRoot, targetObs, scratch, options.Lock, deferredCutoff, admission)
 	if compareErr != nil {
 		ev := newReconcileEvidence(before.Digest, domains, parityDays)
 		stampDeferredEvidence(&ev)
@@ -373,14 +429,8 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 		if code, ok := UpgradeErrorCodeOf(compareErr); ok &&
 			(code == UpgradeErrorReconcileTargetIncomplete || code == UpgradeErrorReconcileNothingCompared) &&
 			hasPriorReconciliationState(recorded) {
-			after, fpErr := fingerprintSource(withByteProgress(ctx, options.Progress, StageReconcileVerifySource, before.Bytes), sourceRoot)
-			if fpErr != nil {
-				return ReconcileReport{}, sourceFingerprintError(ctx, fpErr,
-					"the 1.x source changed while it was being compared; nothing was compared further and nothing was marked")
-			}
-			if after != before {
-				return ReconcileReport{}, newUpgradeError(UpgradeErrorSourceChanged,
-					"the 1.x source changed while it was being compared; nothing was compared further and nothing was marked", nil)
+			if err := verifyReconcileSource(ctx, options, sourceRoot, before, admission); err != nil {
+				return ReconcileReport{}, err
 			}
 			if invErr := invalidateRecordedReconciliation(ctx, paths.Database, code, compareErr); invErr != nil {
 				return report, invErr
@@ -389,14 +439,8 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 		return report, compareErr
 	}
 
-	after, err := fingerprintSource(withByteProgress(ctx, options.Progress, StageReconcileVerifySource, before.Bytes), sourceRoot)
-	if err != nil {
-		return ReconcileReport{}, sourceFingerprintError(ctx, err,
-			"the 1.x source changed while it was being compared; nothing was compared further and nothing was marked")
-	}
-	if after != before {
-		return ReconcileReport{}, newUpgradeError(UpgradeErrorSourceChanged,
-			"the 1.x source changed while it was being compared; nothing was compared further and nothing was marked", nil)
+	if err := verifyReconcileSource(ctx, options, sourceRoot, before, admission); err != nil {
+		return ReconcileReport{}, err
 	}
 
 	evidence := newReconcileEvidence(before.Digest, domains, parityDays)
@@ -449,6 +493,21 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 		DomainsDone:       operation.DomainsDone,
 		UpdatedAtMS:       operation.UpdatedAtMS,
 	}, nil
+}
+
+func verifyReconcileSource(ctx context.Context, options Options, sourceRoot string, before sourceFingerprint, admission *reconcileAdmission) error {
+	const changed = "the 1.x source changed while it was being compared; nothing was compared further and nothing was marked"
+	options.observed(observationFingerprintAfter)
+	after, err := fingerprintSource(withByteProgress(ctx, options.Progress, StageReconcileVerifySource, before.Bytes), sourceRoot)
+	if err != nil {
+		err = sourceFingerprintError(ctx, err, changed)
+	} else if after != before {
+		err = newUpgradeError(UpgradeErrorSourceChanged, changed, nil)
+	}
+	if err != nil && admission != nil {
+		admission.refuseFingerprint(err)
+	}
+	return err
 }
 
 // requireReconcileLocks proves the caller holds the two fences this step writes
@@ -572,10 +631,10 @@ func compareStores(ctx context.Context, sourceRoot string, target sideObservatio
 }
 
 func compareStoresWithLock(ctx context.Context, sourceRoot string, target sideObservation, scratchRoot string, sourceLock *processlock.Lock) ([]ReconcileDomainReport, []string, error) {
-	return compareStoresWithLockAndCutoff(ctx, sourceRoot, target, scratchRoot, sourceLock, nil)
+	return compareStoresWithLockAndCutoff(ctx, sourceRoot, target, scratchRoot, sourceLock, nil, nil)
 }
 
-func compareStoresWithLockAndCutoff(ctx context.Context, sourceRoot string, target sideObservation, scratchRoot string, sourceLock *processlock.Lock, deferredCutoff *int64) ([]ReconcileDomainReport, []string, error) {
+func compareStoresWithLockAndCutoff(ctx context.Context, sourceRoot string, target sideObservation, scratchRoot string, sourceLock *processlock.Lock, deferredCutoff *int64, admission *reconcileAdmission) ([]ReconcileDomainReport, []string, error) {
 	// open directly via mode=ro&immutable=1 without creating -shm/-wal sidecars
 	// or duplicating bytes in scratch; sources with a non-empty WAL fall back to
 	// a private scratch copy verified before and after copy.
@@ -604,19 +663,44 @@ func compareStoresWithLockAndCutoff(ctx context.Context, sourceRoot string, targ
 	}
 	defer func() { _ = closeSnapshot() }()
 	sourceDB := snapshot.DB()
-	if err := quickCheckSource(ctx, sourceDB); err != nil {
+	if admission != nil {
+		admission.options.observed(observationQuickCheck)
+	}
+	var sourceTables sourceSchema
+	if err = quickCheckSource(ctx, sourceDB); err == nil {
+		sourceTables, err = readSourceSchema(ctx, sourceDB)
+	}
+	if err != nil {
+		if admission != nil && ctx.Err() == nil {
+			check := ownershipCheck(false, nil, err)
+			admission.Checks = append(admission.Checks, check)
+			return nil, nil, newUpgradeError(UpgradeErrorCode(check.Code), check.Detail, err)
+		}
 		return nil, nil, fmt.Errorf("read the copied 1.x database: %w", err)
 	}
-	sourceTables, err := readSourceSchema(ctx, sourceDB)
-	if err != nil {
-		return nil, nil, fmt.Errorf("read the copied 1.x database: %w", err)
+	if admission != nil {
+		admission.Checks = append(admission.Checks, ownershipCheck(false, nil, nil))
+		if err := admission.qualifySource(ctx, sourceRoot, sourceDB, sourceTables); err != nil {
+			return nil, nil, err
+		}
 	}
 	gaps := ParityGaps{AffectedDates: []string{}}
 	if deferredCutoff == nil {
 		gaps, err = detectParityGaps(ctx, sourceDB, sourceTables)
 		if err != nil {
+			if admission != nil && ctx.Err() == nil {
+				return nil, nil, admission.add(Check{Name: CheckParity, Status: StatusBlocked,
+					Code: CodeSourceUnreadable, Detail: parityInspectionFailedDetail})
+			}
 			return nil, nil, fmt.Errorf("detect the parity gaps of the 1.x source: %w", err)
 		}
+	} else if admission != nil {
+		gaps.Reason = deferredParityNotApplicable
+	}
+	if admission != nil {
+		admission.ParityGaps = gaps
+		admission.Checks = append(admission.Checks, parityCheck(gaps))
+		admission.Ready = true
 	}
 	source, err := observeSideWithCutoff(ctx, sourceDB, sourceTables, deferredCutoff, deferredCutoff != nil)
 	if err != nil {

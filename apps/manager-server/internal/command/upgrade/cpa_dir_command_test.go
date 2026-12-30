@@ -173,8 +173,8 @@ func TestCPADirFlagOnPreflightRunAndReconcile(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &runOut); err != nil {
 		t.Fatalf("decode run output: %v; stdout: %s", err, stdout)
 	}
-	if runOut.Preflight == nil {
-		t.Fatal("run output omitted preflight report")
+	if runOut.Preflight == nil || !runOut.Preflight.Ready {
+		t.Fatalf("run preflight = %+v, want ready report", runOut.Preflight)
 	}
 	cpaCheck = findCheck(t, runOut.Preflight.Checks, upgradeservice.CheckCPAClassification)
 	if cpaCheck.Detail != "kind=managed_stack cpaVersion=8.0.55" {
@@ -201,8 +201,11 @@ func TestCPADirFlagOnPreflightRunAndReconcile(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &blockedReconcile); err != nil {
 		t.Fatalf("decode blocked reconcile output: %v", err)
 	}
-	if blockedReconcile.Preflight == nil || len(blockedReconcile.Preflight.Blocked) != 1 || blockedReconcile.Preflight.Blocked[0] != upgradeservice.CodeSourceSymlinked {
-		t.Fatalf("reconcile symlink preflight = %+v, want blocked %s", blockedReconcile.Preflight, upgradeservice.CodeSourceSymlinked)
+	if blockedReconcile.Preflight == nil ||
+		blockedReconcile.Preflight.Ready ||
+		len(blockedReconcile.Preflight.Blocked) != 1 ||
+		blockedReconcile.Preflight.Blocked[0] != upgradeservice.CodeSourceSymlinked {
+		t.Fatalf("reconcile symlink preflight = %+v, want ready=false and sole blocked %s", blockedReconcile.Preflight, upgradeservice.CodeSourceSymlinked)
 	}
 
 	code, stdout, stderr = run(t,
@@ -221,8 +224,8 @@ func TestCPADirFlagOnPreflightRunAndReconcile(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &recOut); err != nil {
 		t.Fatalf("decode reconcile output: %v", err)
 	}
-	if recOut.Preflight == nil {
-		t.Fatal("reconcile output omitted preflight report")
+	if recOut.Preflight == nil || !recOut.Preflight.Ready {
+		t.Fatalf("reconcile preflight = %+v, want ready report", recOut.Preflight)
 	}
 	cpaCheck = findCheck(t, recOut.Preflight.Checks, upgradeservice.CheckCPAClassification)
 	if cpaCheck.Detail != "kind=managed_stack cpaVersion=8.0.55" {
