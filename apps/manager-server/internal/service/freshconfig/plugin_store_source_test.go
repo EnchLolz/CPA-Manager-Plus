@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/pluginstore"
 )
@@ -284,4 +285,51 @@ func TestReadAndSetCPAMPStoreSourceStatus(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestManagedStoreSourceReconciliationSkipsWriteUnderWriteHold(t *testing.T) {
+	t.Cleanup(func() {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+	})
+
+	wire := &fakeWire{
+		document: map[string]any{
+			"plugins": map[string]any{
+				"enabled":       true,
+				"store-sources": []any{"https://custom.example/store.json"},
+			},
+		},
+	}
+	svc, _ := managedService(t, wire)
+
+	middleware.EngageProcessTrialHold()
+
+	if err := svc.ReconcileManagedCPAMPStoreSource(context.Background(), true); err != nil {
+		t.Fatalf("ReconcileManagedCPAMPStoreSource under write hold err = %v", err)
+	}
+	if len(wire.patches) != 0 || len(wire.deletes) != 0 {
+		t.Fatalf("ReconcileManagedCPAMPStoreSource wrote under write hold: patches=%+v deletes=%+v", wire.patches, wire.deletes)
+	}
+
+	status, err := svc.ReadCPAMPStoreSourceStatus(context.Background(), true)
+	if err != nil {
+		t.Fatalf("ReadCPAMPStoreSourceStatus under write hold err = %v", err)
+	}
+	if status.Mode != ModeManaged || !status.Managed || !status.Editable || !status.Preference || status.Configured {
+		t.Fatalf("unexpected status under write hold: %+v", status)
+	}
+	if len(wire.patches) != 0 || len(wire.deletes) != 0 {
+		t.Fatalf("ReadCPAMPStoreSourceStatus wrote under write hold: patches=%+v deletes=%+v", wire.patches, wire.deletes)
+	}
+
+	middleware.ReleaseProcessTrialHold()
+
+	statusAfter, err := svc.ReadCPAMPStoreSourceStatus(context.Background(), true)
+	if err != nil {
+		t.Fatalf("ReadCPAMPStoreSourceStatus after release err = %v", err)
+	}
+	if !statusAfter.Configured || len(wire.patches) != 1 {
+		t.Fatalf("expected reconciliation after write hold release: status=%+v patches=%+v", statusAfter, wire.patches)
+	}
 }

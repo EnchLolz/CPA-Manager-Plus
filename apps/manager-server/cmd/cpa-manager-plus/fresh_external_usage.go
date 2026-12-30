@@ -110,8 +110,25 @@ func (a *freshApplication) stopUsageCollection(ctx context.Context) {
 		return
 	}
 	a.usageStartMu.Lock()
-	defer a.usageStartMu.Unlock()
+	var waitStopped func(context.Context) error
+	collectorSvc := a.legacyCollector
+	if collectorSvc != nil {
+		waitStopped = collectorSvc.CancelRuntime()
+	}
 	a.stopUsageCollectionLocked(ctx)
+	a.usageStartMu.Unlock()
+	// Join only the cancelled run snapshot and flush retained receipts outside
+	// usageStartMu; never cancel a replacement run started after unlock.
+	if waitStopped != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		flushCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if err := waitStopped(flushCtx); err == nil && collectorSvc != nil {
+			_ = collectorSvc.FlushPendingIfStopped(flushCtx)
+		}
+	}
 }
 
 type activeCollectorGrant struct {

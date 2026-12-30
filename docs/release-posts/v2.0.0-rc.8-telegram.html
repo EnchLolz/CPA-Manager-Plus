@@ -1,0 +1,17 @@
+🚀 <b>12 月 29 日 · v2.0.0-rc.8（v2 第八个候选版）</b>
+
+<b>更新内容</b>
+
+• 改进突发流量下的用量记录：批量保存订阅事件，让后台任务在写入繁忙时让出资源，减少锁争用与漏录风险（#1589，关联 #1586）。感谢 <a href="https://github.com/piqiuni">@piqiuni</a> 提供对账数据和日志。
+• 修复 Codex 周期被迟到的上一周期数据错误拆分的问题，已有碎片在读取时恢复为同一周期，无需迁移数据库（#1587）。
+• 加快关联账号历史用量查询，凭据列表优先刷新当前页，手动刷新时保留已有列表（#1587）。
+
+<b>升级提醒</b>
+
+• Beta 和 RC 通道均可收到本版；1.x 稳定通道与旧镜像的浮动标签不变。
+• RC 只发布 <code>2.0.0-rc.8</code> 和 <code>2.0.0-rc.8-full</code>，内置 CPA 仍为 <code>v8.1.29</code>。
+• 升级前请停写并完整备份数据、<code>data.key</code>、配置和认证文件。1.x 用户请按<a href="https://cpamp-docs.seakee.dev/next/operations/update.html">迁移指南</a>操作，不要覆盖原数据卷。
+
+<b>反馈</b>：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a> · <a href="https://t.me/cpa_mp">Telegram 群</a> · <a href="https://qm.qq.com/q/p75iBd47Xc">QQ 群</a>
+
+<a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.8/docs/release-notes/v2.0.0-rc.8-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.8/docs/release-notes/v2.0.0-rc.8-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.8/docs/release-notes/v2.0.0-rc.8-ja.md">日本語</a>

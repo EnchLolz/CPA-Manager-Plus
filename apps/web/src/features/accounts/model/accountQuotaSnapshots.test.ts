@@ -15,6 +15,7 @@ import {
   buildAccountQuotaSnapshotQueryAccounts,
   buildAccountQuotaSnapshotWriteEntries,
   extractPlanTypeFromQuotaSnapshots,
+  getConfirmedApiQueryQuotaSnapshotAtMs,
   mergeCodexResetCreditsFromQuotaSnapshots,
   mergeAccountQuotaSnapshotWindows,
 } from './accountQuotaSnapshots';
@@ -4375,5 +4376,274 @@ describe('account quota snapshots', () => {
     expect(provisional.cycleStartMs).toBeNull();
     expect(provisional.cycleEndMs).toBeNull();
     expect(provisional.display.resetAtMs).toBeNull();
+  });
+
+  it('normalizes accounting_cycle.previous_period independently, fails closed on malformed values, and clears stale values', () => {
+    const startMs = Date.parse('2026-12-20T00:00:00Z');
+    const endMs = Date.parse('2026-12-27T00:00:00Z');
+    const obsMs = Date.parse('2026-12-22T14:00:00Z');
+    const prevStartMs = Date.parse('2026-12-13T00:00:00Z');
+    const prevActualEndMs = Date.parse('2026-12-18T06:00:00Z');
+    const prevScheduledEndMs = Date.parse('2026-12-20T00:00:00Z');
+
+    const [withPreviousPeriod] = mergeAccountQuotaSnapshotWindows(
+      [],
+      [
+        makeSnapshot({
+          provider_window_id: 'seven-day',
+          window_kind: 'weekly',
+          observed_at_ms: obsMs,
+          boundary_accuracy: 'exact',
+          current_cycle: makeSnapshotCycle({
+            id: 2,
+            scheduled_start_ms: startMs,
+            scheduled_end_ms: endMs,
+            actual_start_ms: startMs,
+          }),
+          accounting_cycle: {
+            start_ms: startMs,
+            end_ms: endMs,
+            refill_count: 1,
+            complete: true,
+            last_refill_at_ms: startMs + 3_600_000,
+            previous_period: {
+              start_ms: prevStartMs,
+              end_ms: prevActualEndMs,
+              scheduled_start_ms: prevStartMs,
+              scheduled_end_ms: prevScheduledEndMs,
+              end_reason: 'early_reset',
+              boundary_accuracy: 'exact',
+              refill_count: 2,
+            },
+          },
+        }),
+      ],
+      { provider: 'claude' }
+    );
+    expect(withPreviousPeriod.accountingCycle).toEqual({
+      startMs,
+      endMs,
+      refillCount: 1,
+      complete: true,
+      lastRefillAtMs: startMs + 3_600_000,
+      previousStartMs: null,
+      previousEndMs: null,
+      previousPeriod: {
+        startMs: prevStartMs,
+        endMs: prevActualEndMs,
+        scheduledStartMs: prevStartMs,
+        scheduledEndMs: prevScheduledEndMs,
+        endReason: 'early_reset',
+        boundaryAccuracy: 'exact',
+        refillCount: 2,
+      },
+    });
+
+    // Newer snapshot from an older server omitting previous_period clears stale previousPeriod.
+    const [clearedPreviousPeriod] = mergeAccountQuotaSnapshotWindows(
+      [withPreviousPeriod],
+      [
+        makeSnapshot({
+          provider_window_id: 'seven-day',
+          window_kind: 'weekly',
+          observed_at_ms: obsMs + 60_000,
+          boundary_accuracy: 'exact',
+          current_cycle: makeSnapshotCycle({
+            id: 2,
+            scheduled_start_ms: startMs,
+            scheduled_end_ms: endMs,
+            actual_start_ms: startMs,
+          }),
+          accounting_cycle: {
+            start_ms: startMs,
+            end_ms: endMs,
+            refill_count: 1,
+            complete: true,
+            last_refill_at_ms: startMs + 3_600_000,
+          },
+        }),
+      ],
+      { provider: 'claude' }
+    );
+    expect(clearedPreviousPeriod.accountingCycle?.previousPeriod).toBeUndefined();
+
+    // Malformed previous_period normalizes to null while leaving accountingCycle intact.
+    const malformedPayloads: unknown[] = [
+      null,
+      {
+        start_ms: prevStartMs,
+        end_ms: startMs + 1,
+        end_reason: 'scheduled',
+        boundary_accuracy: 'exact',
+        refill_count: 0,
+      },
+      {
+        start_ms: prevActualEndMs,
+        end_ms: prevStartMs,
+        end_reason: 'scheduled',
+        boundary_accuracy: 'exact',
+        refill_count: 0,
+      },
+      {
+        start_ms: prevStartMs,
+        end_ms: prevActualEndMs,
+        end_reason: 'quota_refill',
+        boundary_accuracy: 'exact',
+        refill_count: 0,
+      },
+      {
+        start_ms: prevStartMs,
+        end_ms: prevActualEndMs,
+        end_reason: 'provider_reset',
+        boundary_accuracy: 'estimated',
+        refill_count: 0,
+      },
+      {
+        start_ms: prevStartMs,
+        end_ms: prevActualEndMs,
+        end_reason: 'provider_reset',
+        boundary_accuracy: 'derived',
+        refill_count: -1,
+      },
+      {
+        start_ms: prevStartMs,
+        end_ms: prevActualEndMs,
+        scheduled_start_ms: prevScheduledEndMs,
+        scheduled_end_ms: prevStartMs,
+        end_reason: 'early_reset',
+        boundary_accuracy: 'exact',
+        refill_count: 0,
+      },
+      {
+        start_ms: prevStartMs,
+        end_ms: prevActualEndMs,
+        end_reason: 'scheduled',
+        boundary_accuracy: 'exact',
+        refill_count: 1.5,
+      },
+    ];
+    malformedPayloads.forEach((payload) => {
+      const [result] = mergeAccountQuotaSnapshotWindows(
+        [],
+        [
+          makeSnapshot({
+            provider_window_id: 'seven-day',
+            window_kind: 'weekly',
+            observed_at_ms: obsMs,
+            boundary_accuracy: 'exact',
+            current_cycle: makeSnapshotCycle({
+              id: 2,
+              scheduled_start_ms: startMs,
+              scheduled_end_ms: endMs,
+              actual_start_ms: startMs,
+            }),
+            accounting_cycle: {
+              start_ms: startMs,
+              end_ms: endMs,
+              refill_count: 0,
+              complete: true,
+              previous_period: payload as never,
+            },
+          }),
+        ],
+        { provider: 'claude' }
+      );
+      expect(result.accountingCycle).toEqual({
+        startMs,
+        endMs,
+        refillCount: 0,
+        complete: true,
+        lastRefillAtMs: null,
+        previousStartMs: null,
+        previousEndMs: null,
+        previousPeriod: null,
+      });
+    });
+  });
+});
+
+describe('getConfirmedApiQueryQuotaSnapshotAtMs', () => {
+  it('returns the newest active api_query observation even when stale, and ignores header/history/inactive snapshots', () => {
+    expect(getConfirmedApiQueryQuotaSnapshotAtMs(undefined)).toBe(0);
+    expect(getConfirmedApiQueryQuotaSnapshotAtMs([])).toBe(0);
+
+    const result = getConfirmedApiQueryQuotaSnapshotAtMs([
+      makeSnapshot({
+        provider_window_id: 'five-hour',
+        source: 'api_query',
+        observed_at_ms: 5_000,
+        stale: true,
+      }),
+      makeSnapshot({
+        provider_window_id: 'seven-day',
+        source: 'response_header',
+        observed_at_ms: 9_000,
+      }),
+      makeSnapshot({
+        provider_window_id: 'history-only',
+        source: 'api_query',
+        observed_at_ms: 10_000,
+        current_cycle: makeSnapshotCycle({ history_only: true }),
+      }),
+      makeSnapshot({
+        provider_window_id: 'inactive-window',
+        source: 'api_query',
+        observed_at_ms: 11_000,
+        availability: 'inactive',
+      }),
+      makeSnapshot({
+        provider_window_id: 'pending-absent-window',
+        source: 'api_query',
+        observed_at_ms: 12_000,
+        availability: 'pending_absent',
+      }),
+      makeSnapshot({
+        provider_window_id: 'header-field-source',
+        source: 'api_query',
+        observed_at_ms: 13_000,
+        field_sources: {
+          quota: { source: 'response_header', observed_at_ms: 13_000 },
+        },
+      }),
+      makeSnapshot({
+        provider_window_id: 'explicit-api-query-field-source',
+        source: 'response_header',
+        observed_at_ms: 14_000,
+        field_sources: {
+          quota: { source: 'api_query', observed_at_ms: 7_500 },
+        },
+      }),
+    ]);
+    expect(result).toBe(7_500);
+  });
+
+  it('ignores invalid, zero, negative, or non-finite timestamps', () => {
+    expect(
+      getConfirmedApiQueryQuotaSnapshotAtMs([
+        makeSnapshot({ provider_window_id: 'zero', source: 'api_query', observed_at_ms: 0 }),
+        makeSnapshot({ provider_window_id: 'neg', source: 'api_query', observed_at_ms: -500 }),
+        makeSnapshot({ provider_window_id: 'nan', source: 'api_query', observed_at_ms: Number.NaN }),
+        makeSnapshot({
+          provider_window_id: 'inf',
+          source: 'api_query',
+          observed_at_ms: Number.POSITIVE_INFINITY,
+        }),
+        makeSnapshot({
+          provider_window_id: 'field-nan',
+          source: 'api_query',
+          observed_at_ms: Number.NEGATIVE_INFINITY,
+          field_sources: {
+            quota: { source: 'api_query', observed_at_ms: Number.NaN },
+          },
+        }),
+      ])
+    ).toBe(0);
+
+    expect(
+      getConfirmedApiQueryQuotaSnapshotAtMs([
+        makeSnapshot({ provider_window_id: 'nan', source: 'api_query', observed_at_ms: Number.NaN }),
+        makeSnapshot({ provider_window_id: 'valid', source: 'api_query', observed_at_ms: 8_200 }),
+      ])
+    ).toBe(8_200);
   });
 });

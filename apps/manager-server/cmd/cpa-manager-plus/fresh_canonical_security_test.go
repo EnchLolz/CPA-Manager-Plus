@@ -503,6 +503,13 @@ func TestFreshAndUpgradeReservedAdjacentSemicolonPrefixAndBridgeContract(t *test
 						"/other/.." + reservedAdjacentPrefix + "/api/v2/cpamp/v0/management/usage",
 						reservedAdjacentPrefix + "/api/v2/cpamp/v0/management/api-keys/",
 						reservedAdjacentPrefix + "/api/v2/cpamp/v0/management/auth-files/",
+						reservedAdjacentPrefix + "/api/v2/cpamp/v0/management/config/",
+						reservedAdjacentPrefix + "/api/v2/cpamp/v0/management/config.yaml/",
+						reservedAdjacentPrefix + "/api/v2/cpamp/v0/management/vertex/import/",
+						reservedAdjacentPrefix + "/api/v2/cpamp/v0/management/oauth-callback/",
+						reservedAdjacentPrefix + "/api/v2/cpamp/v0/resource/plugins",
+						reservedAdjacentPrefix + "/api/v2/cpamp/v0/resource/plugins/",
+						reservedAdjacentPrefix + "/api/v2/cpamp/v0/resource/plugins/demo/",
 					}
 					for _, cred := range []string{"", surface.adminHdr} {
 						for _, target := range rejectedTargets {

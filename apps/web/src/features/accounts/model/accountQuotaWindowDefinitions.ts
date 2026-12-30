@@ -22,6 +22,32 @@ export type AccountQuotaForecastTransitionKind =
   | 'counter_discontinuity'
   | 'counter_correction'
   | 'provisional';
+export type AccountQuotaPreviousPeriodEndReason =
+  | 'scheduled'
+  | 'early_reset'
+  | 'provider_reset';
+export type AccountQuotaPreviousPeriodBoundaryAccuracy = 'exact' | 'derived';
+export type AccountQuotaPreviousUsageSource =
+  | 'accounting_previous'
+  | 'accounting_previous_period'
+  | 'history_only';
+
+export interface AccountQuotaAccountingPreviousPeriodDefinition {
+  startMs: number;
+  endMs: number;
+  scheduledStartMs?: number | null;
+  scheduledEndMs?: number | null;
+  endReason: AccountQuotaPreviousPeriodEndReason;
+  boundaryAccuracy: AccountQuotaPreviousPeriodBoundaryAccuracy;
+  refillCount: number;
+}
+
+export interface ResolvedAccountingPreviousUsageRange {
+  fromMs: number;
+  toMs: number;
+  historyOnly: boolean;
+  source: AccountQuotaPreviousUsageSource;
+}
 
 export interface AccountQuotaAccountingCycleDefinition {
   startMs: number;
@@ -31,6 +57,7 @@ export interface AccountQuotaAccountingCycleDefinition {
   lastRefillAtMs?: number | null;
   previousStartMs?: number | null;
   previousEndMs?: number | null;
+  previousPeriod?: AccountQuotaAccountingPreviousPeriodDefinition | null;
 }
 
 export interface AccountQuotaForecastSegmentDefinition {
@@ -118,6 +145,18 @@ export const isForecastTransitionKind = (
   typeof value === 'string' &&
   Object.prototype.hasOwnProperty.call(FORECAST_TRANSITION_KINDS, value);
 
+const PREVIOUS_PERIOD_END_REASONS: Record<AccountQuotaPreviousPeriodEndReason, true> = {
+  scheduled: true,
+  early_reset: true,
+  provider_reset: true,
+};
+
+export const isPreviousPeriodEndReason = (
+  value: unknown
+): value is AccountQuotaPreviousPeriodEndReason =>
+  typeof value === 'string' &&
+  Object.prototype.hasOwnProperty.call(PREVIOUS_PERIOD_END_REASONS, value);
+
 const isPositiveFiniteMs = (value: number | null | undefined): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
@@ -163,6 +202,48 @@ export const hasValidAccountingPreviousRange = (
   isPositiveFiniteMs(cycle.previousEndMs) &&
   cycle.previousStartMs < cycle.previousEndMs &&
   cycle.previousEndMs <= cycle.startMs + QUOTA_BOUNDARY_JITTER_MS;
+
+export const isValidAccountingPreviousPeriod = (
+  period: AccountQuotaAccountingPreviousPeriodDefinition | null | undefined,
+  accountingStartMs?: number | null
+): period is AccountQuotaAccountingPreviousPeriodDefinition => {
+  if (!period || typeof period !== 'object') return false;
+  if (
+    !isPositiveFiniteMs(period.startMs) ||
+    !isPositiveFiniteMs(period.endMs) ||
+    period.startMs >= period.endMs ||
+    !isPreviousPeriodEndReason(period.endReason) ||
+    !isReliableBoundary(period.boundaryAccuracy) ||
+    typeof period.refillCount !== 'number' ||
+    !Number.isInteger(period.refillCount) ||
+    period.refillCount < 0
+  ) {
+    return false;
+  }
+  if (accountingStartMs !== undefined && accountingStartMs !== null) {
+    if (!isPositiveFiniteMs(accountingStartMs) || period.endMs > accountingStartMs) {
+      return false;
+    }
+  }
+  const hasScheduledStart =
+    period.scheduledStartMs !== undefined && period.scheduledStartMs !== null;
+  const hasScheduledEnd =
+    period.scheduledEndMs !== undefined && period.scheduledEndMs !== null;
+  if (hasScheduledStart && !isPositiveFiniteMs(period.scheduledStartMs)) {
+    return false;
+  }
+  if (hasScheduledEnd && !isPositiveFiniteMs(period.scheduledEndMs)) {
+    return false;
+  }
+  if (
+    hasScheduledStart &&
+    hasScheduledEnd &&
+    period.scheduledStartMs! >= period.scheduledEndMs!
+  ) {
+    return false;
+  }
+  return true;
+};
 
 export const isAccountingCycleConsistentWithCurrentCycle = (
   accountingCycle: AccountQuotaAccountingCycleDefinition,
@@ -268,7 +349,7 @@ export const resolveAccountingPreviousUsageRange = (
   accountingCycle: AccountQuotaAccountingCycleDefinition | null | undefined,
   currentCycle: AccountQuotaCycleDefinition | null | undefined,
   previousCycle: AccountQuotaCycleDefinition | null | undefined
-): { fromMs: number; toMs: number; historyOnly: boolean } | null => {
+): ResolvedAccountingPreviousUsageRange | null => {
   const accountingCycleObj = isValidAccountingCycle(accountingCycle) ? accountingCycle : null;
   const accountingConsistentForPrevious =
     accountingCycleObj !== null &&
@@ -284,13 +365,28 @@ export const resolveAccountingPreviousUsageRange = (
       fromMs: accountingCycleObj.previousStartMs,
       toMs: accountingCycleObj.previousEndMs,
       historyOnly: false,
+      source: 'accounting_previous',
     };
+  }
+  if (accountingCycleObj.previousPeriod !== undefined) {
+    return isValidAccountingPreviousPeriod(
+      accountingCycleObj.previousPeriod,
+      accountingCycleObj.startMs
+    )
+      ? {
+          fromMs: accountingCycleObj.previousPeriod.startMs,
+          toMs: accountingCycleObj.previousPeriod.endMs,
+          historyOnly: true,
+          source: 'accounting_previous_period',
+        }
+      : null;
   }
   if (previousCycle?.historyOnly === true && hasReliablePreviousCycleRange(previousCycle)) {
     return {
       fromMs: previousCycle.actualStartMs,
       toMs: previousCycle.actualEndMs,
       historyOnly: true,
+      source: 'history_only',
     };
   }
   return null;

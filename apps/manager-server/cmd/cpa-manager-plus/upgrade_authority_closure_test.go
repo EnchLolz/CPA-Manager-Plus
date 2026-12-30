@@ -1393,9 +1393,10 @@ func TestUpgradeCanonicalSecurityAndStreamingRegressions(t *testing.T) {
 
 		var innerHits atomic.Int32
 		srv := &upgradeCanonicalServer{
-			db:         st,
-			targetMode: model.UpgradeTargetExternal,
-			workspace:  ws,
+			db:                st,
+			targetMode:        model.UpgradeTargetExternal,
+			sourceFingerprint: "sha256:" + strings.Repeat("d", 64),
+			workspace:         ws,
 			inner: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				innerHits.Add(1)
 				w.WriteHeader(http.StatusUnauthorized)
@@ -1938,4 +1939,277 @@ func TestUpgradedManagedRuntimeRemainsOperationalAfterInPlaceCPAEngineUpgrade(t 
 	}
 	rt.setStatus(readyAdopted)
 	waitCollectorState("running")
+}
+
+func TestUpgradeCanonicalUnauthenticatedPluginResourceTargetVerification(t *testing.T) {
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+
+	t.Run("managed mode verifies runtime and forwards to verified destination ignoring drifted legacy setup", func(t *testing.T) {
+		var decoyHits atomic.Int32
+		decoy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			decoyHits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(decoy.Close)
+
+		var pluginHits atomic.Int32
+		var sawAuth atomic.Int32
+		verifiedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/v0/resource/plugins/") {
+				pluginHits.Add(1)
+				if r.Header.Get("Authorization") != "" {
+					sawAuth.Add(1)
+				}
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write([]byte("<!doctype html><div>managed-plugin</div>"))
+				return
+			}
+			if r.URL.Path == "/v8/management/config" || r.URL.Path == "/v8/management/plugins" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[]}`))
+				return
+			}
+			t.Errorf("unexpected managed upstream request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(verifiedUpstream.Close)
+
+		st, cfg, _ := seedCompletedManagedUpgradeStore(t, "/upg-console", "/upg-gw")
+		keyBytes, _, err := security.LoadOrCreateDataKey("", cfg.DataKeyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		protector, err := security.NewProtector(keyBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealedDestKey, err := protector.ProtectString("verified-managed-secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		qualifiedArtifact, err := freshstrategy.QualifiedUpgradeAdoptionArtifactID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sourceIdentity := "external:sha256:" + strings.Repeat("c", 64)
+		pluginsInit := false
+		destBytes, _ := json.Marshal(upgradeDestinationRecord{
+			BaseURL:           verifiedUpstream.URL,
+			URLProved:         true,
+			ManagementKey:     sealedDestKey,
+			ServerFingerprint: "external:sha256:" + strings.Repeat("b", 64),
+			Attempt:           1,
+			OperationID:       upgradeManagedDestinationOperationID(sourceIdentity, 1),
+			Intent: upgradeDestinationIntent{
+				ExpectedRuntimeIdentity:   "rt-managed-plugin",
+				ExpectedRuntimeGeneration: 7,
+				ExpectedActiveArtifactID:  qualifiedArtifact,
+				SourceIdentity:            sourceIdentity,
+				SourceClass:               upgradeManagedDestinationClass,
+				APIKeys:                   []string{"cpa-client-key"},
+				PluginsEnabled:            &pluginsInit,
+			},
+		})
+		if _, err := st.SQLDB().Exec(`insert into settings(key, value, updated_at_ms) values(?, ?, ?)`,
+			upgradeImportDestinationSettingKey, string(destBytes), time.Now().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		// Persist drifted legacy manager_config_v1 & setup pointing at decoy.
+		if err := st.SaveManagerConfig(t.Context(), model.ManagerConfig{
+			CPAConnection: model.ManagerCPAConnectionConfig{
+				CPABaseURL:    decoy.URL,
+				ManagementKey: "drifted-legacy-key",
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveSetup(t.Context(), model.Setup{
+			CPAUpstreamURL: decoy.URL,
+			ManagementKey:  "drifted-legacy-key",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		readyStatus := model.RuntimeObservedStatus{
+			Identity:           "rt-managed-plugin",
+			Generation:         12,
+			ProtocolVersion:    "v1",
+			State:              model.RuntimeStateReady,
+			CPAObservedVersion: "v8.1.29",
+			Capabilities:       model.RuntimeCapabilities{model.RuntimeCapabilityStart, model.RuntimeCapabilityStop, model.RuntimeCapabilityRestart},
+			ActiveGatewayArtifact: &model.ActiveGatewayArtifact{
+				Engine:     "cpa",
+				ArtifactID: qualifiedArtifact,
+				Version:    "v8.1.29",
+			},
+		}
+		rt := &closureManagedRuntime{status: readyStatus}
+		runCtx, cancelRun := context.WithCancel(t.Context())
+		t.Cleanup(cancelRun)
+		serverApp := httpapi.New(cfg, st, nil)
+		if err := attachCompletedUpgradeRouting(runCtx, cfg, st, serverApp, func(context.Context) bool { return true }, upgradeCanonicalDependencies{
+			Runtime:   rt,
+		}); err != nil {
+			t.Fatalf("attachCompletedUpgradeRouting(Managed): %v", err)
+		}
+
+		doPluginGet := func() *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodGet, "/v0/resource/plugins/demo/index.html", nil)
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			req.Header.Set("Sec-Fetch-Dest", "iframe")
+			rr := httptest.NewRecorder()
+			serverApp.Handler().ServeHTTP(rr, req)
+			return rr
+		}
+
+		// 1) Verified runtime forwards to verifiedUpstream.URL without saved key and ignores drifted legacy decoy.
+		okRR := doPluginGet()
+		if okRR.Code != http.StatusOK || pluginHits.Load() != 1 || sawAuth.Load() != 0 || decoyHits.Load() != 0 {
+			t.Fatalf("verified managed unauth plugin get = (code=%d pluginHits=%d sawAuth=%d decoyHits=%d body=%q)",
+				okRR.Code, pluginHits.Load(), sawAuth.Load(), decoyHits.Load(), okRR.Body.String())
+		}
+
+		// 2) Unverified runtime identity fails closed (503) without contacting upstream.
+		badStatus := readyStatus
+		badStatus.Identity = "rt-mismatched"
+		rt.setStatus(badStatus)
+		unverifiedRR := doPluginGet()
+		if unverifiedRR.Code != http.StatusServiceUnavailable || pluginHits.Load() != 1 || decoyHits.Load() != 0 {
+			t.Fatalf("unverified managed runtime get = (code=%d pluginHits=%d decoyHits=%d)",
+				unverifiedRR.Code, pluginHits.Load(), decoyHits.Load())
+		}
+		rt.setStatus(readyStatus)
+
+		// 3) Incomplete upgrade stage fails closed (503) without contacting upstream.
+		if _, err := st.SQLDB().Exec(`update upgrade_operations set stage = ? where id = 1`, string(model.UpgradeStageReconcile)); err != nil {
+			t.Fatal(err)
+		}
+		incompleteRR := doPluginGet()
+		if incompleteRR.Code != http.StatusServiceUnavailable || pluginHits.Load() != 1 || decoyHits.Load() != 0 {
+			t.Fatalf("incomplete upgrade managed get = (code=%d pluginHits=%d decoyHits=%d)",
+				incompleteRR.Code, pluginHits.Load(), decoyHits.Load())
+		}
+	})
+
+	t.Run("external mode verifies binding and refusal without credentialGate and forwards without saved key", func(t *testing.T) {
+		var decoyHits atomic.Int32
+		decoy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			decoyHits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(decoy.Close)
+
+		var verifiedHits atomic.Int32
+		var sawAuth atomic.Int32
+		verifiedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			verifiedHits.Add(1)
+			if r.Header.Get("Authorization") != "" {
+				sawAuth.Add(1)
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte("<!doctype html><div>external-plugin</div>"))
+		}))
+		t.Cleanup(verifiedUpstream.Close)
+
+		st, cfg, _ := seedCompletedExternalUpgradeStore(t, "/ext-console", verifiedUpstream.URL)
+		if err := st.SaveManagerConfig(t.Context(), model.ManagerConfig{
+			CPAConnection: model.ManagerCPAConnectionConfig{
+				CPABaseURL:    verifiedUpstream.URL,
+				ManagementKey: strings.Repeat("a", 64),
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Drifted legacy setup row must be ignored when WithUpstreamURLOverride resolves External binding URL.
+		if err := st.SaveSetup(t.Context(), model.Setup{
+			CPAUpstreamURL: decoy.URL,
+			ManagementKey:  "drifted-legacy-key",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		keyBytes, _, err := security.LoadOrCreateDataKey("", cfg.DataKeyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		protector, err := security.NewProtector(keyBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws, closeWS, err := newUpgradeAPIKeysHandler(upgradeAPIKeysConfig{
+			DB:        st.SQLDB(),
+			Protector: protector,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(closeWS)
+		serverApp := httpapi.New(cfg, st, nil)
+		if err := attachCompletedUpgradeRouting(t.Context(), cfg, st, serverApp, func(context.Context) bool { return true }, upgradeCanonicalDependencies{
+			Workspace: ws,
+			Protector: protector,
+		}); err != nil {
+			t.Fatalf("attachCompletedUpgradeRouting(External): %v", err)
+		}
+
+		doPluginGet := func() *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodGet, "/v0/resource/plugins/demo/index.html", nil)
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			req.Header.Set("Sec-Fetch-Dest", "iframe")
+			rr := httptest.NewRecorder()
+			serverApp.Handler().ServeHTTP(rr, req)
+			return rr
+		}
+
+		// 1) Verified external binding forwards to verifiedUpstream.URL without saved key and ignores drifted setup.
+		okRR := doPluginGet()
+		if okRR.Code != http.StatusOK || verifiedHits.Load() != 1 || sawAuth.Load() != 0 || decoyHits.Load() != 0 {
+			t.Fatalf("verified external unauth plugin get = (code=%d verifiedHits=%d sawAuth=%d decoyHits=%d body=%q)",
+				okRR.Code, verifiedHits.Load(), sawAuth.Load(), decoyHits.Load(), okRR.Body.String())
+		}
+
+		// 2) Recorded refusal on active credential fails closed (409) without contacting upstream.
+		extIdentity := freshkeyapply.ExternalIdentity(verifiedUpstream.URL)
+		binding, _, err := upgradeoperation.New(st.SQLDB()).ExternalBinding(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ws.rejection.record(t.Context(), extIdentity, envelopeDigest(binding.ManagementKey)); err != nil {
+			t.Fatal(err)
+		}
+		refusedRR := doPluginGet()
+		if refusedRR.Code != http.StatusConflict || verifiedHits.Load() != 1 || decoyHits.Load() != 0 {
+			t.Fatalf("refused external plugin get = (code=%d verifiedHits=%d decoyHits=%d body=%q)",
+				refusedRR.Code, verifiedHits.Load(), decoyHits.Load(), refusedRR.Body.String())
+		}
+		if err := ws.rejection.clear(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3) Drifted manager_config_v1 URL fails closed (409 target moved) without contacting upstream.
+		if err := st.SaveManagerConfig(t.Context(), model.ManagerConfig{
+			CPAConnection: model.ManagerCPAConnectionConfig{
+				CPABaseURL:    decoy.URL,
+				ManagementKey: strings.Repeat("a", 64),
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		movedRR := doPluginGet()
+		if movedRR.Code != http.StatusConflict || verifiedHits.Load() != 1 || decoyHits.Load() != 0 {
+			t.Fatalf("moved external plugin get = (code=%d verifiedHits=%d decoyHits=%d body=%q)",
+				movedRR.Code, verifiedHits.Load(), decoyHits.Load(), movedRR.Body.String())
+		}
+
+		// 4) Incomplete upgrade stage fails closed (503) without contacting upstream.
+		if _, err := st.SQLDB().Exec(`update upgrade_operations set stage = ? where id = 1`, string(model.UpgradeStageReconcile)); err != nil {
+			t.Fatal(err)
+		}
+		incompleteRR := doPluginGet()
+		if incompleteRR.Code != http.StatusServiceUnavailable || verifiedHits.Load() != 1 || decoyHits.Load() != 0 {
+			t.Fatalf("incomplete upgrade external get = (code=%d verifiedHits=%d decoyHits=%d)",
+				incompleteRR.Code, verifiedHits.Load(), decoyHits.Load())
+		}
+	})
 }

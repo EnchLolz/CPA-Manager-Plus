@@ -159,6 +159,15 @@ const parseQueryTimestamp = (params: URLSearchParams, key: string) => {
     : null;
 };
 
+export const parseMonitoringDrilldownScope = (params: URLSearchParams) => {
+  const fromMs = parseQueryTimestamp(params, 'from_ms');
+  const toMs = parseQueryTimestamp(params, 'to_ms');
+  const range = fromMs !== null && toMs !== null && fromMs < toMs ? { fromMs, toMs } : null;
+  const isAnalyticsDrilldown =
+    range !== null || params.get('source')?.trim().toLowerCase() === 'usage-analytics';
+  return { range, isAnalyticsDrilldown };
+};
+
 const MONITORING_DATA_TAB_SET = new Set<string>(MONITORING_DATA_TABS);
 
 const parseMonitoringQueryTab = (rawTab: string | null): MonitoringDataTab | null => {
@@ -172,8 +181,7 @@ export const buildMonitoringInitialStateFromQuery = (
   state: MonitoringCenterUiState
 ): MonitoringCenterUiState => {
   const params = new URLSearchParams(search);
-  const fromMs = parseQueryTimestamp(params, 'from_ms');
-  const toMs = parseQueryTimestamp(params, 'to_ms');
+  const { range, isAnalyticsDrilldown } = parseMonitoringDrilldownScope(params);
   const requestedTab = parseMonitoringQueryTab(params.get('tab'));
   const model = params.get('model')?.trim();
   const apiKeyHash = params.get('api_key_hash')?.trim();
@@ -192,14 +200,13 @@ export const buildMonitoringInitialStateFromQuery = (
   const minLatencyMs = params.get('min_latency_ms')?.trim();
   const cacheStatus = params.get('cache_status')?.trim();
   const headerTraceId = params.get('header_trace_id')?.trim();
-  const hasRange = fromMs !== null && toMs !== null && fromMs < toMs;
   // datetime-local inputs truncate to minute precision; bump a sub-minute range
   // end so a same-minute deep link still formats to a valid start < end pair.
-  const formattedRangeStart = hasRange ? formatDateTimeLocalInput(fromMs) : '';
-  const formattedRangeEnd = hasRange ? formatDateTimeLocalInput(toMs) : '';
+  const formattedRangeStart = range ? formatDateTimeLocalInput(range.fromMs) : '';
+  const formattedRangeEnd = range ? formatDateTimeLocalInput(range.toMs) : '';
   const customEndInput =
-    hasRange && formattedRangeStart === formattedRangeEnd
-      ? formatDateTimeLocalInput(fromMs + 60_000)
+    range && formattedRangeStart === formattedRangeEnd
+      ? formatDateTimeLocalInput(range.fromMs + 60_000)
       : formattedRangeEnd;
   const hasStructuredScopeFilter = Boolean(
     authFile ||
@@ -212,8 +219,6 @@ export const buildMonitoringInitialStateFromQuery = (
     cacheStatus ||
     headerTraceId
   );
-  const isAnalyticsDrilldown =
-    hasRange || params.get('source')?.trim().toLowerCase() === 'usage-analytics';
   const hasDrilldownScope = Boolean(
     isAnalyticsDrilldown ||
     model ||
@@ -229,9 +234,9 @@ export const buildMonitoringInitialStateFromQuery = (
 
   return {
     ...state,
-    timeRange: hasRange ? 'custom' : state.timeRange,
-    customStartInput: hasRange ? formattedRangeStart : state.customStartInput,
-    customEndInput: hasRange ? customEndInput : state.customEndInput,
+    timeRange: range ? 'custom' : state.timeRange,
+    customStartInput: range ? formattedRangeStart : state.customStartInput,
+    customEndInput: range ? customEndInput : state.customEndInput,
     selectedAccount: account || (isAnalyticsDrilldown ? 'all' : state.selectedAccount),
     selectedModel: model || (isAnalyticsDrilldown ? 'all' : state.selectedModel),
     selectedProvider: provider || (isAnalyticsDrilldown ? 'all' : state.selectedProvider),

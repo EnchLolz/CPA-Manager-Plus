@@ -3440,10 +3440,10 @@ describe('pending_absent folding and generalized multi-group overview capacity',
           window_key: 'seven-day',
           from_ms: startMs,
           to_ms: nowMs,
-          total_requests: 130,
-          total_tokens: 1_300_000,
-          total_cost: 13,
-          last_seen_ms: nowMs - 1_000,
+          total_requests: 100,
+          total_tokens: 1_000_000,
+          total_cost: 10,
+          last_seen_ms: obsMs,
         }),
       ],
       [
@@ -3519,9 +3519,9 @@ describe('pending_absent folding and generalized multi-group overview capacity',
       basis: 'segment_delta',
     });
     expect(detailWindow.forecastRemaining).toEqual({
-      requests: 45,
-      tokens: 450_000,
-      cost: 4.5,
+      requests: 75,
+      tokens: 750_000,
+      cost: 7.5,
     });
 
     // coverage_incomplete propagates to currentUsage and suppresses forecast.
@@ -3742,5 +3742,49 @@ describe('pending_absent folding and generalized multi-group overview capacity',
     }).quota.windows[0];
     expect(revokedStaleCacheDetailWindow.previousUsage).toBeNull();
     expect(revokedStaleCacheDetailWindow.forecast).toBeNull();
+  });
+
+  it('hides dated quota-refresh auth errors superseded by authenticationAtMs in the detail quota tab while keeping undated 401 and quota 429 errors visible', () => {
+    const stale401Detail = buildAccountDetailViewModel(
+      makeRow({
+        authenticationAtMs: 5_000,
+        quota: {
+          status: 'error',
+          error: 'HTTP 401 token_revoked',
+          errorStatus: 401,
+          failedAtMs: 4_000,
+        },
+      })
+    );
+    expect(stale401Detail.quota.error).toBeUndefined();
+    expect(stale401Detail.quota.errorStatus).toBeUndefined();
+
+    const undated401Detail = buildAccountDetailViewModel(
+      makeRow({
+        authenticationAtMs: 5_000,
+        quota: {
+          status: 'error',
+          error: 'HTTP 401 unauthorized',
+          errorStatus: 401,
+          failedAtMs: undefined,
+        },
+      })
+    );
+    expect(undated401Detail.quota.error).toBe('HTTP 401 unauthorized');
+    expect(undated401Detail.quota.errorStatus).toBe(401);
+
+    const quota429Detail = buildAccountDetailViewModel(
+      makeRow({
+        authenticationAtMs: 5_000,
+        quota: {
+          status: 'error',
+          error: 'HTTP 429 quota_exceeded',
+          errorStatus: 429,
+          failedAtMs: 4_000,
+        },
+      })
+    );
+    expect(quota429Detail.quota.error).toBe('HTTP 429 quota_exceeded');
+    expect(quota429Detail.quota.errorStatus).toBe(429);
   });
 });

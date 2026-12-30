@@ -981,8 +981,8 @@ jobs:
 
   update_dockerhub_overview:
     name: Update DockerHub overview
-    needs: [preflight, build_and_push_docker]
-    if: needs.preflight.outputs.dry_run != 'true' && needs.build_and_push_docker.outputs.dockerhub_enabled == 'true'
+    needs: [preflight, build_and_push_docker, promote_v2_github_latest]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.dry_run != 'true' && needs.build_and_push_docker.result == 'success' && needs.build_and_push_docker.outputs.dockerhub_enabled == 'true' && (needs.preflight.outputs.release_major != '2' || needs.preflight.outputs.channel != 'stable' || needs.promote_v2_github_latest.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

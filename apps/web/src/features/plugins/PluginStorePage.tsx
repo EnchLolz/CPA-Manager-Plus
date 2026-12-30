@@ -809,7 +809,11 @@ export function PluginStorePage({
       if (!source.id) continue;
       const label = isCpampPluginStoreSource({ isCpamp: source.isCpamp, sourceUrl: source.url })
         ? t('plugin_store.cpamp_source_name')
-        : isDefaultPluginStoreSource({ sourceId: source.id, sourceName: source.name })
+        : isDefaultPluginStoreSource({
+              sourceId: source.id,
+              sourceName: source.name,
+              sourceUrl: source.url,
+            })
           ? t('plugin_store.cli_proxy_api_source')
           : decodePlainHtmlEntities(source.name).trim() || source.id;
       map.set(source.id, label);

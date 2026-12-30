@@ -5,6 +5,7 @@ import {
   buildAccountHistoryByRowKey,
   buildAccountHistoryTargetBatches,
   buildAccountHistoryTargetEntries,
+  partitionAccountHistoryTargetBatches,
   retainAccountHistoryRowKeys,
 } from './accountHistoryRows';
 
@@ -60,6 +61,159 @@ describe('accountHistoryRows', () => {
     expect(batches[0]).toHaveLength(ACCOUNT_HISTORY_TARGET_BATCH_SIZE);
     expect(batches[1]).toHaveLength(1);
     expect(batches.flat()).toEqual(entries);
+  });
+
+  it('isolates visible page rows into their own priority batch even when total targets fit in one batch', () => {
+    const entries = ['row-1', 'row-2', 'row-3', 'row-4'].map((rowKey) => ({
+      rowKey,
+      target: {
+        row_key: rowKey,
+        auth_file_snapshot: `${rowKey}.json`,
+        auth_provider_snapshot: 'codex',
+        source: `${rowKey}.json`,
+      },
+    }));
+
+    const { visibleBatches, backgroundBatches } = partitionAccountHistoryTargetBatches(
+      entries,
+      new Set(['row-2', 'row-4'])
+    );
+
+    expect(visibleBatches.map((batch) => batch.map((item) => item.rowKey))).toEqual([
+      ['row-2', 'row-4'],
+    ]);
+    expect(backgroundBatches.map((batch) => batch.map((item) => item.rowKey))).toEqual([
+      ['row-1', 'row-3'],
+    ]);
+  });
+
+  it('keeps linked off-page siblings sharing file or provider+account in the visible batch', () => {
+    const entries = [
+      {
+        rowKey: 'visible-head',
+        target: {
+          row_key: 'visible-head',
+          auth_file_snapshot: 'shared.json',
+          auth_provider_snapshot: 'codex',
+          account_snapshot: 'owner@example.com',
+          source: 'shared.json',
+        },
+      },
+      {
+        rowKey: 'offpage-same-account',
+        target: {
+          row_key: 'offpage-same-account',
+          auth_file_snapshot: 'older.json',
+          auth_provider_snapshot: 'codex',
+          account_snapshot: 'OWNER@example.com',
+          source: 'older.json',
+        },
+      },
+      {
+        rowKey: 'offpage-unrelated',
+        target: {
+          row_key: 'offpage-unrelated',
+          auth_file_snapshot: 'other.json',
+          auth_provider_snapshot: 'codex',
+          account_snapshot: 'other@example.com',
+          source: 'other.json',
+        },
+      },
+    ];
+
+    const { visibleBatches, backgroundBatches } = partitionAccountHistoryTargetBatches(
+      entries,
+      new Set(['visible-head'])
+    );
+
+    expect(visibleBatches.map((batch) => batch.map((item) => item.rowKey))).toEqual([
+      ['visible-head', 'offpage-same-account'],
+    ]);
+    expect(backgroundBatches.map((batch) => batch.map((item) => item.rowKey))).toEqual([
+      ['offpage-unrelated'],
+    ]);
+  });
+
+  it('packs linked sibling groups together so they do not straddle a batch size boundary', () => {
+    const entries = [
+      {
+        rowKey: 'solo-1',
+        target: { row_key: 'solo-1', auth_file_snapshot: 'solo-1.json', auth_provider_snapshot: 'codex', account_snapshot: 'solo1@example.com', source: 'solo-1.json' },
+      },
+      {
+        rowKey: 'linked-a',
+        target: { row_key: 'linked-a', auth_file_snapshot: 'linked-a.json', auth_provider_snapshot: 'codex', account_snapshot: 'pair@example.com', source: 'linked-a.json' },
+      },
+      {
+        rowKey: 'solo-2',
+        target: { row_key: 'solo-2', auth_file_snapshot: 'solo-2.json', auth_provider_snapshot: 'codex', account_snapshot: 'solo2@example.com', source: 'solo-2.json' },
+      },
+      {
+        rowKey: 'linked-b',
+        target: { row_key: 'linked-b', auth_file_snapshot: 'linked-b.json', auth_provider_snapshot: 'codex', account_snapshot: 'pair@example.com', source: 'linked-b.json' },
+      },
+    ];
+
+    const batches = buildAccountHistoryTargetBatches(entries, 2);
+    expect(batches.map((batch) => batch.map((item) => item.rowKey))).toEqual([
+      ['solo-1'],
+      ['linked-a', 'linked-b'],
+      ['solo-2'],
+    ]);
+  });
+
+  it('promotes full transitive sibling groups (A-file-B-account-C) into the visible batch', () => {
+    const entries = [
+      {
+        rowKey: 'a-visible',
+        target: { row_key: 'a-visible', auth_file_snapshot: 'shared.json', auth_provider_snapshot: 'codex', account_snapshot: 'a@example.com', source: 'shared.json' },
+      },
+      {
+        rowKey: 'b-bridge',
+        target: { row_key: 'b-bridge', auth_file_snapshot: 'shared.json', auth_provider_snapshot: 'codex', account_snapshot: 'chain@example.com', source: 'shared.json' },
+      },
+      {
+        rowKey: 'c-transitive',
+        target: { row_key: 'c-transitive', auth_file_snapshot: 'other.json', auth_provider_snapshot: 'codex', account_snapshot: 'chain@example.com', source: 'other.json' },
+      },
+      {
+        rowKey: 'd-unrelated',
+        target: { row_key: 'd-unrelated', auth_file_snapshot: 'unrelated.json', auth_provider_snapshot: 'codex', account_snapshot: 'd@example.com', source: 'unrelated.json' },
+      },
+    ];
+
+    const { visibleBatches, backgroundBatches } = partitionAccountHistoryTargetBatches(
+      entries,
+      new Set(['a-visible'])
+    );
+    expect(visibleBatches.map((batch) => batch.map((item) => item.rowKey))).toEqual([
+      ['a-visible', 'b-bridge', 'c-transitive'],
+    ]);
+    expect(backgroundBatches.map((batch) => batch.map((item) => item.rowKey))).toEqual([
+      ['d-unrelated'],
+    ]);
+  });
+
+  it('returns only background batches when none of the entries are on the current page', () => {
+    const entries = ['row-1', 'row-2'].map((rowKey) => ({
+      rowKey,
+      target: {
+        row_key: rowKey,
+        auth_file_snapshot: `${rowKey}.json`,
+        auth_provider_snapshot: 'codex',
+        source: `${rowKey}.json`,
+      },
+    }));
+
+    const { visibleBatches, backgroundBatches } = partitionAccountHistoryTargetBatches(
+      entries,
+      new Set(['other-page-row'])
+    );
+
+    expect(visibleBatches).toEqual([]);
+    expect(backgroundBatches.map((batch) => batch.map((item) => item.rowKey))).toEqual([
+      ['row-1', 'row-2'],
+    ]);
   });
 
   it('removes history state for rows that are no longer active', () => {
