@@ -148,6 +148,41 @@ func diskCheck(sourceBytes int64, sourceRoot string, targetDir string, bundleDir
 		volumeSuffix = "; targetVolume=scratch (no --target-dir given)"
 	}
 
+	roles := []diskRoleDirectory{
+		{role: "target", dir: effectiveTarget},
+		{role: "bundle", dir: effectiveBundle},
+		{role: "scratch", dir: effectiveScratch},
+	}
+	return checkDiskBudget(options, roles, stages, sourceBytes, scratchRolePeak, volumeSuffix, snapshot)
+}
+
+type diskRoleDirectory struct {
+	role string
+	dir  string
+}
+
+// reconcileDiskCheck budgets only the work remaining after verified CopyIn.
+// The existing backup is read-only and needs neither a size scan nor a capacity
+// probe. Snapshot scratch is needed only when either store cannot open in place.
+func reconcileDiskCheck(options Options, mode model.UpgradeHistoryMode, sourceBytes, targetBytes int64, sourceDB, targetDB, scratch string, targetSnapshot *Snapshot) Check {
+	_, sourceImmutable, _ := captureImmutableSnapshotStamp(sourceDB)
+	needsScratch := !targetSnapshot.Immutable() || !sourceImmutable
+	var stages []diskStage
+	var scratchPeak int64
+	if mode == model.UpgradeHistoryModeDeferred {
+		stages, scratchPeak = diskStagesForDeferredUpgrade(sourceBytes, true, false, 0, needsScratch, targetBytes)
+	} else {
+		stages, scratchPeak = diskStagesForUpgrade(sourceBytes, true, false, needsScratch)
+	}
+	roles := []diskRoleDirectory{{role: "target", dir: filepath.Dir(targetDB)}}
+	if needsScratch {
+		roles = append(roles, diskRoleDirectory{role: "scratch", dir: scratch})
+	}
+	check, _ := checkDiskBudget(options, roles, stages, sourceBytes, scratchPeak, "", targetSnapshot)
+	return check
+}
+
+func checkDiskBudget(options Options, roles []diskRoleDirectory, stages []diskStage, sourceBytes, scratchRolePeak int64, volumeSuffix string, snapshot *Snapshot) (Check, bool) {
 	probeFS := func(dir string) (fsInfo, error) {
 		if options.AvailableBytes != nil {
 			avail, err := options.AvailableBytes(dir)
@@ -164,18 +199,9 @@ func diskCheck(sourceBytes int64, sourceRoot string, targetDir string, bundleDir
 		return platformFSProbe(dir)
 	}
 
-	// Probe all three roles regardless of targetReady so every volume in the
-	// upgrade pipeline is measured and fail-closed on probe failure.
-	roleDirs := []struct {
-		role string
-		dir  string
-	}{
-		{role: "target", dir: nearestExistingDir(effectiveTarget)},
-		{role: "bundle", dir: nearestExistingDir(effectiveBundle)},
-		{role: "scratch", dir: nearestExistingDir(effectiveScratch)},
-	}
-	probes := make([]roleProbe, 0, len(roleDirs))
-	for _, entry := range roleDirs {
+	probes := make([]roleProbe, 0, len(roles))
+	for _, entry := range roles {
+		entry.dir = nearestExistingDir(entry.dir)
 		info, err := probeFS(entry.dir)
 		if err != nil {
 			reqFallback := stagePeakForRole(stages, entry.role)
