@@ -1422,7 +1422,8 @@ describe('GitHub Actions workflow integrity', () => {
     const dockerTargetsStep = docker.find((step) => step.id === 'docker_targets');
     expect(dockerTargetsStep.run).not.toContain('echo "dockerhub_image=');
     const overviewJob = jobs.update_dockerhub_overview;
-    expect(overviewJob.needs).toEqual(['preflight', 'build_and_push_docker']);
+    expect(overviewJob.needs).toEqual(['preflight', 'build_and_push_docker', 'promote_v2_github_latest']);
+    expect(overviewJob.if).toBe("${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.dry_run != 'true' && needs.build_and_push_docker.result == 'success' && needs.build_and_push_docker.outputs.dockerhub_enabled == 'true' && (needs.preflight.outputs.release_major != '2' || needs.preflight.outputs.channel != 'stable' || needs.promote_v2_github_latest.result == 'success') }}");
     const overviewStep = overviewJob.steps.find((step) => step.name === 'Update DockerHub overview');
     expect(overviewStep['continue-on-error']).toBe(true);
     expect(overviewStep.with.repository).toBe(

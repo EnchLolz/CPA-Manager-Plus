@@ -28,6 +28,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	codexinspectionsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/codexinspection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/fresh"
@@ -58,8 +59,8 @@ func TestWithSupportPluginHeaderAnnouncesCapabilityOnSuccess(t *testing.T) {
 		{"unauthorized", "/v0/management/plugins", http.StatusUnauthorized, ""},
 		{"conflict", "/v0/management/plugins/demo/enabled", http.StatusConflict, ""},
 		{"server error", "/v0/management/plugins", http.StatusServiceUnavailable, ""},
-		// Plugin resources keep their own sandbox contract and must not advertise
-		// management capability to plugin code.
+		// Plugin resources keep their own same-origin document contract and must
+		// not advertise management capability to plugin code.
 		{"plugin resource", "/v0/resource/plugins/demo/index.html", http.StatusOK, ""},
 		// Private internal namespaces are not a public contract.
 		{"internal namespace", "/internal/routing/fresh-authority", http.StatusNoContent, ""},
@@ -2524,6 +2525,44 @@ func TestFreshAndUpgradedPluginIsolationOverNonSecureLANHTTP(t *testing.T) {
 		t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
 		t.Setenv("CPAMP_PUBLIC_ORIGIN", "http://192.168.1.50:18317")
 		st, cfg, adminKey := seedCompletedManagedUpgradeStore(t, "/upg-console", "")
+		keyBytes, _, err := security.LoadOrCreateDataKey("", cfg.DataKeyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		protector, err := security.NewProtector(keyBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealedDestKey, err := protector.ProtectString("cpa-mgmt-secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		qualifiedArtifact, err := freshstrategy.QualifiedUpgradeAdoptionArtifactID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sourceIdentity := "external:sha256:" + strings.Repeat("c", 64)
+		pluginsInit := false
+		destPayload, _ := json.Marshal(upgradeDestinationRecord{
+			BaseURL:           cpaUpstream.URL,
+			URLProved:         true,
+			ManagementKey:     sealedDestKey,
+			ServerFingerprint: "external:sha256:" + strings.Repeat("b", 64),
+			Attempt:           1,
+			OperationID:       upgradeManagedDestinationOperationID(sourceIdentity, 1),
+			Intent: upgradeDestinationIntent{
+				ExpectedRuntimeIdentity:   "rt-managed-1",
+				ExpectedRuntimeGeneration: 7,
+				ExpectedActiveArtifactID:  qualifiedArtifact,
+				SourceIdentity:            sourceIdentity,
+				SourceClass:               upgradeManagedDestinationClass,
+				APIKeys:                   []string{"cpa-client-key"},
+				PluginsEnabled:            &pluginsInit,
+			},
+		})
+		if _, err := st.SQLDB().Exec(`insert into settings(key, value, updated_at_ms) values(?, ?, ?)`, upgradeImportDestinationSettingKey, string(destPayload), time.Now().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
 		if err := st.SaveManagerConfig(t.Context(), model.ManagerConfig{
 			CPAConnection: model.ManagerCPAConnectionConfig{
 				CPABaseURL:    cpaUpstream.URL,
@@ -2538,8 +2577,26 @@ func TestFreshAndUpgradedPluginIsolationOverNonSecureLANHTTP(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+		rt := &closureManagedRuntime{
+			status: model.RuntimeObservedStatus{
+				Identity:           "rt-managed-1",
+				Generation:         19,
+				ProtocolVersion:    "v1",
+				State:              model.RuntimeStateReady,
+				CPAObservedVersion: "v8.1.29",
+				Capabilities:       model.RuntimeCapabilities{model.RuntimeCapabilityStart, model.RuntimeCapabilityStop, model.RuntimeCapabilityRestart},
+				ActiveGatewayArtifact: &model.ActiveGatewayArtifact{
+					Engine:     "cpa",
+					ArtifactID: qualifiedArtifact,
+					Version:    "v8.1.29",
+				},
+			},
+		}
 		serverApp := httpapi.New(cfg, st, nil)
-		if err := attachCompletedUpgradeRouting(t.Context(), cfg, st, serverApp, func(context.Context) bool { return true }); err != nil {
+		if err := attachCompletedUpgradeRouting(t.Context(), cfg, st, serverApp, func(context.Context) bool { return true }, upgradeCanonicalDependencies{
+			Protector: protector,
+			Runtime:   rt,
+		}); err != nil {
 			t.Fatalf("attachCompletedUpgradeRouting: %v", err)
 		}
 		verifySurface(t, serverApp.Handler(), "/upg-console", adminKey, "192.168.1.50:18317", "http://192.168.1.50:18317")
@@ -2679,4 +2736,84 @@ func TestFreshAndUpgradedPluginIsolationOverNonSecureLANHTTP(t *testing.T) {
 			t.Fatalf("HTTPS browser iframe with Sec-Fetch-Site via cpamp-ingress status = %d, want 200", httpsBrowserResp.StatusCode)
 		}
 	})
+}
+
+func TestFreshPluginResourceRejectedBeforeProductComplete(t *testing.T) {
+	var upstreamHits atomic.Int32
+	cpaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<!doctype html><div>plugin</div>"))
+	}))
+	t.Cleanup(cpaUpstream.Close)
+
+	app, closeApp := newA3TestApp(t)
+	t.Cleanup(closeApp)
+	baseURL, err := cpa.NormalizeV8BaseURL(cpaUpstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	protected, err := app.protector.ProtectString(externalAuthorityManagement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := app.store.Load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := app.store.Update(t.Context(), record.Operation.Identity, record.Operation.Revision, func(r *freshstore.Record) error {
+		r.Operation.Strategy = bootstrap.FreshStrategyCheckpoint{
+			Strategy:         bootstrap.ConnectExternal,
+			Stage:            "committed",
+			TargetIdentity:   freshkeyapply.ExternalIdentity(baseURL),
+			TargetGeneration: 1,
+		}
+		r.Operation.ProductComplete = false
+		r.Connection = &model.ManagerCPAConnectionConfig{CPABaseURL: baseURL, ManagementKey: protected}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.externalSource = externalInstallSource(app.store, app.protector)
+	app.keyApply = freshkeyapply.NewExternal(app.keyRepo, app.keys, app.externalSource)
+	if !updated.Operation.Routing.Committed || updated.Operation.Strategy.Stage != "committed" || updated.Operation.ProductComplete {
+		t.Fatalf("unexpected pre-complete state: %+v", updated.Operation)
+	}
+
+	for _, reqPath := range []string{
+		"/v0/resource/plugins/demo/index.html",
+		"/v0/resource/plugins/demo/assets/app.js",
+	} {
+		req := httptest.NewRequest(http.MethodGet, reqPath, nil)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Sec-Fetch-Dest", "iframe")
+		rr := httptest.NewRecorder()
+		app.ServeHTTP(rr, req)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("GET %s before ProductComplete status = %d, want 404 (body=%q)", reqPath, rr.Code, rr.Body.String())
+		}
+		if cc := rr.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("GET %s before ProductComplete Cache-Control = %q, want no-store", reqPath, cc)
+		}
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("upstream received %d requests before ProductComplete", upstreamHits.Load())
+	}
+
+	// Once ProductComplete becomes true, the canonical plugin resource request is admitted.
+	if _, err := app.store.Update(t.Context(), updated.Operation.Identity, updated.Operation.Revision, func(r *freshstore.Record) error {
+		r.Operation.ProductComplete = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	okReq := httptest.NewRequest(http.MethodGet, "/v0/resource/plugins/demo/index.html", nil)
+	okReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	okReq.Header.Set("Sec-Fetch-Dest", "iframe")
+	okRR := httptest.NewRecorder()
+	app.ServeHTTP(okRR, okReq)
+	if okRR.Code != http.StatusOK || upstreamHits.Load() != 1 {
+		t.Fatalf("GET after ProductComplete = (%d, hits=%d), want (200, 1)", okRR.Code, upstreamHits.Load())
+	}
 }

@@ -27,18 +27,23 @@ func TestAccountWindowCoverageIncompleteRanges(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		coverage   store.UsageArchiveRawCoverage
-		err        error
+		probeErr   error
 		projection bool
 		want       []bool
 	}{
-		{"raw fallback span", coverage, nil, false, []bool{false, false, true, true, false}},
+		{"raw fallback sparse gap", coverage, nil, false, []bool{false, false, false, true, false}},
 		{"projection restores archived data", coverage, nil, true, []bool{false, false, false, false, false}},
-		{"coverage error", coverage, errors.New("unavailable"), true, []bool{true, true, true, true, true}},
+		{"interior probe error", coverage, errors.New("unavailable"), false, []bool{false, false, true, true, false}},
 		{"marked day", store.UsageArchiveRawCoverage{IncompleteDays: []store.UsageArchiveCoverageIncompleteDay{{Day: "2026-08-10"}}}, nil, true, []bool{false, true, true, true, false}},
 		{"invalid mark", store.UsageArchiveRawCoverage{IncompleteDays: []store.UsageArchiveCoverageIncompleteDay{{Day: "invalid"}}}, nil, true, []bool{true, true, true, true, true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := accountWindowCoverageIncomplete(windows, tc.coverage, tc.err, tc.projection, nil)
+			got := accountWindowCoverageIncomplete(windows, tc.coverage, tc.projection, nil, func(from, to int64) (bool, error) {
+				if tc.projection || from != day+200 || to != day+300 {
+					t.Fatalf("unexpected probe [%d, %d)", from, to)
+				}
+				return false, tc.probeErr
+			})
 			for i := range tc.want {
 				if got[i] != tc.want[i] {
 					t.Errorf("window %d: got %v, want %v", i, got[i], tc.want[i])
@@ -59,9 +64,44 @@ func TestProjectedWindowCoverageChecksOnlyRawHistorySlices(t *testing.T) {
 		{RequestIndex: 1, FromMS: 1, ToMS: 30, HistoryScope: &usageevent.CredentialScopeLocator{}},
 		{RequestIndex: 2, FromMS: 30, ToMS: 50, HistoryScope: &usageevent.CredentialScopeLocator{}},
 	}
-	got := accountWindowCoverageIncomplete(windows, coverage, nil, true, queries)
+	got := accountWindowCoverageIncomplete(windows, coverage, true, queries, func(int64, int64) (bool, error) {
+		t.Fatal("a known deletion endpoint needs no lookup")
+		return false, nil
+	})
 	if got[0] || got[1] || !got[2] {
 		t.Fatalf("only the overlapping raw history slice should be incomplete: %v", got)
+	}
+}
+
+func TestProjectedWindowCoverageSparseHistorySlices(t *testing.T) {
+	windows := []AccountWindowUsageTarget{{FromMS: 1, ToMS: 100}, {FromMS: 1, ToMS: 100}, {FromMS: 1, ToMS: 100}}
+	coverage := store.UsageArchiveRawCoverage{RawDeletedEventCount: 3, MinDeletedTimestampMS: 10, MaxDeletedTimestampMS: 90}
+	history := &usageevent.CredentialScopeLocator{}
+	queries := []store.AccountWindowUsageQuery{
+		{RequestIndex: 0, FromMS: 11, ToMS: 50, HistoryScope: history},
+		{RequestIndex: 1, FromMS: 11, ToMS: 50, HistoryScope: history},
+		{RequestIndex: 1, FromMS: 50, ToMS: 90, HistoryScope: history},
+		{RequestIndex: 1, FromMS: 60, ToMS: 70, HistoryScope: history},
+		{RequestIndex: 2, FromMS: 50, ToMS: 90},
+	}
+	calls := 0
+	got := accountWindowCoverageIncomplete(windows, coverage, true, queries, func(from, to int64) (bool, error) {
+		calls++
+		return from <= 50 && 50 < to, nil
+	})
+	if got[0] || !got[1] || got[2] || calls != 2 {
+		t.Fatalf("history flags %v, probes %d; want [false true false], 2 distinct probes", got, calls)
+	}
+}
+
+func TestAccountWindowCoverageUnavailable(t *testing.T) {
+	db, sqlDB := openMonitoringTestStoreWithSQL(t)
+	if _, err := sqlDB.Exec(`drop table usage_archive_deleted_coverage_daily`); err != nil {
+		t.Fatal(err)
+	}
+	windows := []AccountWindowUsageTarget{{FromMS: 1, ToMS: 2}, {FromMS: 3, ToMS: 4}}
+	if got := New(db).accountWindowCoverage(context.Background(), windows, true, nil); !got[0] || !got[1] {
+		t.Fatalf("unavailable coverage should flag every window: %v", got)
 	}
 }
 
@@ -145,4 +185,58 @@ func TestAccountWindowUsageRetainedProjectionAndRawFallback(t *testing.T) {
 	if !fallback.Items[0].CoverageIncomplete || fallback.Items[0].Matched || fallback.Items[1].CoverageIncomplete || fallback.Items[1].TotalRequests != 1 {
 		t.Fatalf("raw windows = %+v", fallback.Items)
 	}
+}
+
+func TestAccountWindowUsageSparseArchiveRawFallback(t *testing.T) {
+	db, sqlDB := openMonitoringTestStoreWithSQL(t)
+	ctx := context.Background()
+	d0 := time.Date(2026, time.August, 10, 0, 0, 0, 0, time.UTC).UnixMilli()
+	day := 24 * time.Hour.Milliseconds()
+	d1, d2, d3, d4 := d0+day, d0+2*day, d0+3*day, d0+4*day
+	c := lineageFixtureCredential{"claude", "old.json", "old", "new.json", "new", "", ""}
+	if _, err := db.InsertEvents(ctx, []usage.Event{
+		c.event("del-left", d0+1000, false),
+		c.event("del-mid", d2+500, false),
+		c.event("del-right", d4+1000, false),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	catchUpMonitoringArchiveDeleteReadiness(t, ctx, db)
+	archiveMonitoringEventsThrough(t, ctx, db, d4+2000)
+
+	if _, err := db.InsertEvents(ctx, []usage.Event{c.event("keep-mid", d2+1500, false)}); err != nil {
+		t.Fatal(err)
+	}
+	catchUpLineageMonitoringRollups(t, ctx, db, d4+3000)
+	if _, err := sqlDB.ExecContext(ctx, `insert into usage_coverage_incomplete_days
+		(day, reason, source, recorded_at_ms) values ('2026-08-13', 'reconcile_mismatch', 'upgrade_reconcile', 1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	windows := []AccountWindowUsageTarget{
+		c.window("left-del", d0, d0+2000),
+		c.window("mid-empty", d1, d1+2000),
+		c.window("mid-del", d2, d2+1000),
+		c.window("mid-clean", d2+1000, d2+2000),
+		c.window("mid-marked", d3, d3+2000),
+		c.window("right-del", d4, d4+2000),
+	}
+	check := func(label string, wantInc []bool, wantReq []int64) {
+		t.Helper()
+		res, err := New(db).AccountWindowUsage(ctx, AccountWindowUsageRequest{Windows: windows})
+		if err != nil || len(res.Items) != len(windows) {
+			t.Fatalf("%s = %+v, %v", label, res, err)
+		}
+		for i, item := range res.Items {
+			if item.CoverageIncomplete != wantInc[i] || item.TotalRequests != wantReq[i] || item.Matched != (wantReq[i] > 0) {
+				t.Fatalf("%s[%d] (%s) = %+v, want incomplete=%v req=%d", label, i, item.WindowKey, item, wantInc[i], wantReq[i])
+			}
+		}
+	}
+	check("projected", []bool{false, false, false, false, true, false}, []int64{1, 0, 1, 1, 0, 1})
+
+	if _, err := sqlDB.ExecContext(ctx, `update usage_monitoring_rollup_state set schema_version = 0 where rollup_name = 'projection_v1'`); err != nil {
+		t.Fatal(err)
+	}
+	check("raw-fallback", []bool{true, false, true, false, true, true}, []int64{0, 0, 0, 1, 0, 0})
 }

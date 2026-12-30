@@ -128,6 +128,7 @@ import {
   isUsageImportFile,
   mergeSharedAccountQuotaState,
   mergeObservedAccountQuotaState,
+  parseMonitoringDrilldownScope,
   updateMonitoringAccountQuotaStateByRowId,
   type FocusSnapshot,
   type MonitoringProviderQuotaState,
@@ -208,19 +209,12 @@ const shortLabel = (t: TFunction, shortKey: string, fallbackKey: string) => {
 
 type PersistedMonitoringUiField = keyof MonitoringCenterUiState;
 
-const parsePositiveQueryTimestamp = (params: URLSearchParams, key: string) => {
-  const value = Number(params.get(key));
-  return Number.isFinite(value) && value > 0 ? value : null;
-};
-
 const MONITORING_DATA_TAB_SET = new Set<string>(['realtime', 'accounts', 'apiKeys']);
 
 const resolveMonitoringUrlOverrides = (search: string): Set<PersistedMonitoringUiField> => {
   const overridden = new Set<PersistedMonitoringUiField>();
   const params = new URLSearchParams(search);
-  const fromMs = parsePositiveQueryTimestamp(params, 'from_ms');
-  const toMs = parsePositiveQueryTimestamp(params, 'to_ms');
-  const hasRange = fromMs !== null && toMs !== null && fromMs < toMs;
+  const { range, isAnalyticsDrilldown } = parseMonitoringDrilldownScope(params);
   const tab = params.get('tab')?.trim();
   const model = params.get('model')?.trim();
   const apiKeyHash = params.get('api_key_hash')?.trim();
@@ -245,7 +239,7 @@ const resolveMonitoringUrlOverrides = (search: string): Set<PersistedMonitoringU
 
   if (
     (tab && MONITORING_DATA_TAB_SET.has(tab)) ||
-    hasRange ||
+    isAnalyticsDrilldown ||
     model ||
     apiKeyHash ||
     apiKeyId ||
@@ -258,21 +252,23 @@ const resolveMonitoringUrlOverrides = (search: string): Set<PersistedMonitoringU
   ) {
     overridden.add('activeDataTab');
   }
-  if (hasRange) {
+  if (range) {
     overridden.add('timeRange');
     overridden.add('customStartInput');
     overridden.add('customEndInput');
   }
-  if (account) overridden.add('selectedAccount');
-  if (model) overridden.add('selectedModel');
-  if (provider) overridden.add('selectedProvider');
-  if (channel) overridden.add('selectedChannel');
-  if (apiKeyHash || apiKeyId) overridden.add('selectedApiKeyHash');
-  if (status === 'success' || status === 'failed' || status === 'all') {
+  // A drilldown clears omitted filters too. Those temporary defaults belong to
+  // the link until the user explicitly edits the corresponding field.
+  if (isAnalyticsDrilldown || account) overridden.add('selectedAccount');
+  if (isAnalyticsDrilldown || model) overridden.add('selectedModel');
+  if (isAnalyticsDrilldown || provider) overridden.add('selectedProvider');
+  if (isAnalyticsDrilldown || channel) overridden.add('selectedChannel');
+  if (isAnalyticsDrilldown || apiKeyHash || apiKeyId) overridden.add('selectedApiKeyHash');
+  if (isAnalyticsDrilldown || status === 'success' || status === 'failed' || status === 'all') {
     overridden.add('selectedStatus');
   }
-  if (searchQuery) overridden.add('searchInput');
-  if (headerTraceId) overridden.add('selectedHeaderTraceId');
+  if (isAnalyticsDrilldown || searchQuery) overridden.add('searchInput');
+  if (isAnalyticsDrilldown || headerTraceId) overridden.add('selectedHeaderTraceId');
   return overridden;
 };
 

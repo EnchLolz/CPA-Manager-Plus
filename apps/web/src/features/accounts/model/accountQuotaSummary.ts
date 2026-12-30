@@ -89,6 +89,7 @@ export interface AccountQuotaOverrides {
   codexQuotaBySelectionKey?: Map<string, CodexQuotaState>;
   codexHeaderSnapshotBySelectionKey?: Map<string, UsageHeaderSnapshot>;
   claudeQuotaSnapshotsBySelectionKey?: Map<string, AccountQuotaSnapshotWindow[]>;
+  quotaSnapshotsBySelectionKey?: Map<string, AccountQuotaSnapshotWindow[]>;
 }
 
 export type AccountGroupedQuotaAvailabilityState = 'available' | 'partial' | 'exhausted';
@@ -250,6 +251,87 @@ export const readAuthFileUpdatedAtMs = (file: AuthFileItem): number | null => {
   return timestamps.length > 0 ? Math.max(...timestamps) : null;
 };
 
+const HEALTHY_VERIFICATION_STATUS_VALUES: Record<string, true> = {
+  '': true,
+  active: true,
+  ok: true,
+  healthy: true,
+  ready: true,
+  valid: true,
+};
+
+const isTruthyAuthFileFlag = (value: unknown): boolean =>
+  value === true || (typeof value === 'string' && value.trim().toLowerCase() === 'true');
+
+const hasAuthFileRefreshError = (value: unknown): boolean => {
+  if (value === null || value === undefined || value === false) return false;
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return Object.values(record).some((entry) => {
+      if (entry === null || entry === undefined || entry === false) return false;
+      if (typeof entry === 'string') return entry.trim().length > 0;
+      if (typeof entry === 'number') return Number.isFinite(entry) && entry !== 0;
+      return true;
+    });
+  }
+  return true;
+};
+
+const isAuthFileHealthyForVerificationEvidence = (file: AuthFileItem): boolean => {
+  if (isTruthyAuthFileFlag(file.disabled) || isTruthyAuthFileFlag(file.unavailable)) return false;
+  if (isTruthyAuthFileFlag(file.requires_sign_in ?? file.requiresSignIn)) return false;
+  const recoveryStage = readString(file.recovery_stage ?? file.recoveryStage).toLowerCase();
+  if (recoveryStage === 'sign_in_required' || recoveryStage === 'credential_saved') return false;
+  if (
+    hasAuthFileRefreshError(file.refresh_error) ||
+    hasAuthFileRefreshError(file.refreshError)
+  ) {
+    return false;
+  }
+  const status = readString(file.status).toLowerCase();
+  if (HEALTHY_VERIFICATION_STATUS_VALUES[status] !== true) return false;
+  const statusMessage = readString(file.statusMessage ?? file['status_message']).toLowerCase();
+  if (HEALTHY_VERIFICATION_STATUS_VALUES[statusMessage] !== true) return false;
+  return true;
+};
+
+const readAuthFileWriteTimestamps = (file: AuthFileItem): number[] =>
+  [
+    file['updatedAtMs'],
+    file['updated_at_ms'],
+    file['updatedAt'],
+    file['updated_at'],
+    file.modified,
+    file['modtime'],
+  ]
+    .map(readTimestampMs)
+    .filter((value): value is number => value !== null);
+
+export const readAuthFileVerifiedAuthAtMs = (file: AuthFileItem): number | null => {
+  if (!isAuthFileHealthyForVerificationEvidence(file)) return null;
+
+  const candidates: number[] = [];
+  if (isTruthyAuthFileFlag(file.renewal_verified ?? file.renewalVerified)) {
+    const renewalVerifiedAtMs = readTimestampMs(
+      file.last_renewal_verified_at ?? file.lastRenewalVerifiedAt
+    );
+    if (renewalVerifiedAtMs !== null) {
+      candidates.push(renewalVerifiedAtMs);
+    }
+  }
+  if (isTruthyAuthFileFlag(file.inference_verified ?? file.inferenceVerified)) {
+    const inferenceVerifiedAtMs = readTimestampMs(
+      file.last_inference_verified_at ?? file.lastInferenceVerifiedAt
+    );
+    if (inferenceVerifiedAtMs !== null) {
+      candidates.push(inferenceVerifiedAtMs);
+    }
+  }
+
+  return candidates.length > 0 ? Math.max(...candidates) : null;
+};
+
 export const readAuthFileCredentialRefreshAtMs = (file: AuthFileItem): number | null => {
   const refreshTimestamps = [
     file.lastRefresh,
@@ -259,25 +341,13 @@ export const readAuthFileCredentialRefreshAtMs = (file: AuthFileItem): number | 
   ]
     .map(readTimestampMs)
     .filter((value): value is number => value !== null);
+
   if (refreshTimestamps.length === 0) return null;
-
   const refreshAtMs = Math.max(...refreshTimestamps);
-  const nearbyFileWriteTimestamps = [
-    file['updatedAtMs'],
-    file['updated_at_ms'],
-    file['updatedAt'],
-    file['updated_at'],
-    file.modified,
-    file['modtime'],
-  ]
-    .map(readTimestampMs)
-    .filter(
-      (value): value is number =>
-        value !== null &&
-        value > refreshAtMs &&
-        value - refreshAtMs <= CREDENTIAL_REFRESH_FILE_WRITE_SKEW_MS
-    );
-
+  const nearbyFileWriteTimestamps = readAuthFileWriteTimestamps(file).filter(
+    (value) =>
+      value > refreshAtMs && value - refreshAtMs <= CREDENTIAL_REFRESH_FILE_WRITE_SKEW_MS
+  );
   return nearbyFileWriteTimestamps.length > 0
     ? Math.max(...nearbyFileWriteTimestamps)
     : refreshAtMs;

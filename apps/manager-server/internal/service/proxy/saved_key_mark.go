@@ -68,3 +68,25 @@ func savedSetupOverride(ctx context.Context) (store.Setup, bool) {
 	setup, ok := ctx.Value(savedSetupOverrideKey{}).(store.Setup)
 	return setup, ok && setup.CPAUpstreamURL != "" && setup.ManagementKey != ""
 }
+
+type upstreamURLOverrideKey struct{}
+
+// WithUpstreamURLOverride binds proxy destination URL resolution on ctx to an
+// explicit upstreamURL without supplying a saved management credential. Callers
+// that require saved-key injection fail closed rather than sending an empty
+// bearer credential.
+func WithUpstreamURLOverride(ctx context.Context, upstreamURL string) context.Context {
+	if upstreamURL == "" {
+		return ctx
+	}
+	ctx = context.WithValue(ctx, savedSetupOverrideKey{}, store.Setup{})
+	return context.WithValue(ctx, upstreamURLOverrideKey{}, upstreamURL)
+}
+
+func upstreamURLOverride(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	upstreamURL, ok := ctx.Value(upstreamURLOverrideKey{}).(string)
+	return upstreamURL, ok && upstreamURL != ""
+}

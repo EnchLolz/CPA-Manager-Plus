@@ -1113,5 +1113,174 @@ describe('PluginResourcePage CPAMC compatibility & native host integration', () 
         });
       }
     });
+
+  it('binds a per-load channelToken on bridge creation and rotates it on reload and target change', async () => {
+    mocks.catalogState.plugins = [
+      createPluginEntry({
+        id: 'workbuddy',
+        menus: [
+          {
+            menu: 'Workbuddy UI',
+            path: '/v0/resource/plugins/workbuddy/index.html',
+            description: '',
+          },
+        ],
+      }),
+      createPluginEntry({
+        id: 'other-plugin',
+        menus: [
+          {
+            menu: 'Other UI',
+            path: '/v0/resource/plugins/other-plugin/index.html',
+            description: '',
+          },
+        ],
+      }),
+    ];
+    mocks.iframePathname = '/v0/resource/plugins/workbuddy/index.html';
+
+    let driveNavigate: ((to: string) => void) | null = null;
+    function NavDriver() {
+      const nav = mocks.realUseNavigate?.();
+      driveNavigate = nav ?? null;
+      return null;
+    }
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/plugin-pages/workbuddy/0']}>
+          <NavDriver />
+          <Routes>
+            <Route path="/plugin-pages/:pluginId/:menuIndex" element={<PluginResourcePage />} />
+          </Routes>
+        </MemoryRouter>,
+        {
+          createNodeMock: (element) =>
+            element.type === 'iframe'
+              ? {
+                  contentWindow: {
+                    location: {
+                      get pathname() {
+                        return mocks.iframePathname;
+                      },
+                    },
+                  },
+                }
+              : null,
+        }
+      );
+      await flushPromises();
+    });
+
+    expect(mocks.createBridge).toHaveBeenCalled();
+    const readLastToken = () =>
+      (
+        mocks.createBridge.mock.calls[
+          mocks.createBridge.mock.calls.length - 1
+        ]?.[1] as PluginHostStyleOptions
+      ).channelToken;
+    const firstToken = readLastToken();
+    expect(typeof firstToken).toBe('string');
+    expect(firstToken!.length).toBeGreaterThanOrEqual(16);
+
+    const iframe = renderer!.root.findByType('iframe');
+    await act(async () => {
+      iframe.props.onLoad();
+      await flushPromises();
+    });
+    const secondToken = readLastToken();
+    expect(typeof secondToken).toBe('string');
+    expect(secondToken!.length).toBeGreaterThanOrEqual(16);
+    expect(secondToken).not.toBe(firstToken);
+
+    await act(async () => {
+      iframe.props.onLoad();
+      await flushPromises();
+    });
+    const thirdToken = readLastToken();
+    expect(thirdToken).not.toBe(secondToken);
+
+    mocks.iframePathname = '/v0/resource/plugins/other-plugin/index.html';
+    await act(async () => {
+      driveNavigate!('/plugin-pages/other-plugin/0');
+      await flushPromises();
+    });
+    const nextTargetToken = readLastToken();
+    expect(typeof nextTargetToken).toBe('string');
+    expect(nextTargetToken!.length).toBeGreaterThanOrEqual(16);
+    expect(nextTargetToken).not.toBe(thirdToken);
+  });
+
+  it('preserves channelToken when onLoad fires for the same pre-attached document, and rotates when a new document loads', async () => {
+    mocks.catalogState.plugins = [
+      createPluginEntry({
+        id: 'workbuddy',
+        menus: [
+          {
+            menu: 'Workbuddy UI',
+            path: '/v0/resource/plugins/workbuddy/index.html',
+            description: '',
+          },
+        ],
+      }),
+    ];
+    mocks.iframePathname = '/v0/resource/plugins/workbuddy/index.html';
+
+    let activeDoc: Record<string, unknown> = { id: 'doc-1' };
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/plugin-pages/workbuddy/0']}>
+          <Routes>
+            <Route path="/plugin-pages/:pluginId/:menuIndex" element={<PluginResourcePage />} />
+          </Routes>
+        </MemoryRouter>,
+        {
+          createNodeMock: (element) =>
+            element.type === 'iframe'
+              ? {
+                  get contentDocument() {
+                    return activeDoc;
+                  },
+                  contentWindow: {
+                    get document() {
+                      return activeDoc;
+                    },
+                    location: {
+                      get pathname() {
+                        return mocks.iframePathname;
+                      },
+                    },
+                  },
+                }
+              : null,
+        }
+      );
+      await flushPromises();
+    });
+
+    const initialBridgeCalls = mocks.createBridge.mock.calls.length;
+    const firstToken = (
+      mocks.createBridge.mock.calls[initialBridgeCalls - 1]?.[1] as PluginHostStyleOptions
+    ).channelToken;
+    expect(firstToken).toBeTruthy();
+
+    const iframe = renderer!.root.findByType('iframe');
+    await act(async () => {
+      iframe.props.onLoad();
+      await flushPromises();
+    });
+    expect(mocks.createBridge.mock.calls.length).toBe(initialBridgeCalls);
+
+    activeDoc = { id: 'doc-2' };
+    await act(async () => {
+      iframe.props.onLoad();
+      await flushPromises();
+    });
+    expect(mocks.createBridge.mock.calls.length).toBe(initialBridgeCalls + 1);
+    const rotatedToken = (
+      mocks.createBridge.mock.calls[mocks.createBridge.mock.calls.length - 1]?.[1] as PluginHostStyleOptions
+    ).channelToken;
+    expect(rotatedToken).not.toBe(firstToken);
+  });
   });
 });

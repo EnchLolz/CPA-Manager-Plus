@@ -1,6 +1,7 @@
 package quotasnapshot
 
 import (
+	"context"
 	"math"
 	"sort"
 	"strings"
@@ -50,18 +51,47 @@ func (t *projectionTrack) partitionCycles() {
 		return
 	}
 	head := t.cycles[0]
-	if head.ID != t.query.CurrentCycleID || head.ID != t.selected.CycleID || !validProjectionCycle(head) ||
+	if head.ID != t.selected.CycleID || !validProjectionCycle(head) ||
 		absInt64(*head.ScheduledEndMS-t.query.CurrentEndMS) > t.jitterMS() ||
 		(head.ActualEndMS != nil && t.selected.ObservedAtMS >= *head.ActualEndMS) ||
 		(head.firstObservedMS > t.selected.ObservedAtMS) ||
-		t.selected.ObservedAtMS >= *head.ScheduledEndMS ||
 		t.selected.ObservedAtMS < head.ActualStartMS-t.jitterMS() {
 		return
 	}
+	if t.selected.ObservedAtMS >= *head.ScheduledEndMS && !t.inLegacyActiveTail(head, t.selected.ObservedAtMS) {
+		return
+	}
 	// A Codex rollover is a new accounting cycle, never an in-period refill.
-	// Do not replay a high-volume week of per-request header observations.
+	// Only already-persisted same-period stale-pollution fragments chain back
+	// to recover the cycle's real start without replaying per-request headers.
 	if t.selected.Provider == "codex" {
-		t.currentCount = 1
+		if head.stalePollutionTruncated {
+			return
+		}
+		count := 1
+		queryMatched := head.ID == t.query.CurrentCycleID
+		for count < len(t.cycles) &&
+			t.samePeriod(head, t.cycles[count]) &&
+			t.cycles[count].stalePollution &&
+			t.cycles[count].ActualEndMS != nil &&
+			*t.cycles[count].ActualEndMS == t.cycles[count-1].ActualStartMS {
+			if count >= projectionCycleLimit {
+				// Chain exceeds the projection lookahead window: fail closed
+				// rather than emitting a truncated cycle as complete.
+				return
+			}
+			if t.cycles[count].ID == t.query.CurrentCycleID {
+				queryMatched = true
+			}
+			count++
+		}
+		if !queryMatched {
+			return
+		}
+		t.currentCount = count
+		return
+	}
+	if head.ID != t.query.CurrentCycleID {
 		return
 	}
 	t.currentCount = 1
@@ -107,7 +137,7 @@ func (t *projectionTrack) previousHead() *projectionCycle {
 }
 
 func confirmedProjectionBoundary(s model.AccountQuotaSnapshot, anchoredZero bool) bool {
-	return isReliableLifecycleBoundary(s) && (anchoredZero || !isProvisionalZeroCodexBoundary(s)) &&
+	return isReliableLifecycleBoundary(s) && (anchoredZero || !isProvisionalZeroBoundary(s)) &&
 		*s.CycleStartMS > 0 && *s.CycleEndMS > *s.CycleStartMS && *s.DurationSeconds > 0 &&
 		s.ObservedAtMS < *s.CycleEndMS
 }
@@ -124,10 +154,10 @@ func projectionUsed(s model.AccountQuotaSnapshot) (float64, bool) {
 	return used, !math.IsNaN(used) && used >= 0 && used <= 100
 }
 
-func (t *projectionTrack) project() QuotaProjection {
+func (t *projectionTrack) project(ctx context.Context) (QuotaProjection, error) {
 	used, hasCounter := projectionUsed(t.selected)
 	if !projectionProvider(t.selected) {
-		return QuotaProjection{}
+		return QuotaProjection{}, nil
 	}
 	var out QuotaProjection
 	if hasCounter {
@@ -137,7 +167,7 @@ func (t *projectionTrack) project() QuotaProjection {
 		}
 	}
 	if t.currentCount == 0 {
-		return out
+		return out, nil
 	}
 	early := false
 	if p := t.previousHead(); p != nil && validProjectionCycle(*p) && t.contiguousFragment(*p, t.cycles[t.currentCount-1]) &&
@@ -147,47 +177,95 @@ func (t *projectionTrack) project() QuotaProjection {
 	}
 	if t.selected.Provider == "codex" {
 		c := t.cycles[0]
-		start := c.ActualStartMS
+		oldest := t.cycles[t.currentCount-1]
+		start := oldest.ActualStartMS
 		if !hasCounter || !confirmedProjectionBoundary(t.selected, hasAnchoredZeroCycleKey(c.ProviderCycleKey)) ||
 			start <= 0 || start < t.query.ValidFromMS || (t.query.ValidUntilMS > 0 && t.query.CurrentEndMS > t.query.ValidUntilMS) ||
 			absInt64(*t.selected.CycleEndMS-t.query.CurrentEndMS) > t.jitterMS() || *t.selected.DurationSeconds != *c.DurationSeconds ||
-			absInt64(start-*c.ScheduledStartMS) > t.jitterMS() || absInt64(start-*t.selected.CycleStartMS) > t.jitterMS() ||
-			(start != *c.ScheduledStartMS && t.selected.Source != "response_header" && c.BoundaryAccuracy != "exact") {
-			return out
+			absInt64(start-*c.ScheduledStartMS) > t.jitterMS() || absInt64(start-*t.selected.CycleStartMS) > t.jitterMS() {
+			return out, nil
 		}
 		out.Accounting = &model.AccountQuotaAccountingCycle{StartMS: start, EndMS: t.query.CurrentEndMS, Complete: true}
 		kind := "scheduled"
 		if early {
 			kind = "early_reset"
-		} else if p := t.previousHead(); p != nil && validProjectionCycle(*p) && p.EndReason == "scheduled" && p.ActualEndMS != nil &&
-			*p.DurationSeconds == *c.DurationSeconds && p.ActualStartMS >= t.query.ValidFromMS &&
-			absInt64(p.ActualStartMS-*p.ScheduledStartMS) <= t.jitterMS() && absInt64(*p.ActualEndMS-*p.ScheduledEndMS) <= t.jitterMS() &&
-			absInt64(*p.ActualEndMS-start) <= t.jitterMS() {
-			out.Accounting.PreviousStartMS, out.Accounting.PreviousEndMS = &p.ActualStartMS, p.ActualEndMS
+		} else if p := t.previousHead(); p != nil && t.currentCount < projectionCycleLimit &&
+			validProjectionCycle(*p) && p.EndReason == "scheduled" && p.ActualEndMS != nil &&
+			*p.DurationSeconds == *c.DurationSeconds && absInt64(*p.ActualEndMS-*p.ScheduledEndMS) <= t.jitterMS() &&
+			*p.ActualEndMS <= start+t.jitterMS() {
+			pStart := p.ActualStartMS
+			truncated := p.stalePollutionTruncated
+			for j := t.currentCount + 1; j < len(t.cycles) &&
+				t.cycles[j].stalePollution && t.samePeriod(*p, t.cycles[j]) &&
+				t.cycles[j].ActualEndMS != nil && *t.cycles[j].ActualEndMS == t.cycles[j-1].ActualStartMS; j++ {
+				if j >= projectionCycleLimit {
+					truncated = true
+					break
+				}
+				pStart = t.cycles[j].ActualStartMS
+			}
+			if !truncated && pStart >= t.query.ValidFromMS && absInt64(pStart-*p.ScheduledStartMS) <= t.jitterMS() {
+				out.Accounting.PreviousStartMS, out.Accounting.PreviousEndMS = &pStart, p.ActualEndMS
+			}
 		}
 		out.Forecast = &model.AccountQuotaForecastSegment{StartMS: start, BaselineObservedAtMS: start,
 			ObservedAtMS: t.selected.ObservedAtMS, UsedPercent: used, TransitionKind: kind, Eligible: t.selected.ObservedAtMS >= start}
-		return out
+		return out, nil
 	}
-	current := t.readPeriod(t.cycles[:t.currentCount], t.samples, t.incomplete, early, t.selected.ID)
+	provisional := out
+	currentCycles, currentSamples := t.cycles[:t.currentCount], t.samples
+	currentEnd := t.query.CurrentEndMS
+	var corrected *projectionCycle
+	if t.currentCount == 1 && !t.incomplete && !early && !t.legacyOpeningBlocked {
+		if c, samples, ok := t.legacyAntigravityPeriod(ctx, currentCycles[0], currentSamples, currentSamples, t.previousHead(), nil); ok {
+			currentCycles, currentSamples = []projectionCycle{c}, samples
+			currentEnd = *c.ScheduledEndMS
+			corrected = &c
+		}
+		if err := ctx.Err(); err != nil {
+			return QuotaProjection{}, err
+		}
+	}
+	if corrected != nil && t.selected.ObservedAtMS >= currentEnd || corrected == nil && t.inLegacyActiveTail(currentCycles[0], t.selected.ObservedAtMS) {
+		return out, nil
+	}
+	if corrected == nil && len(currentSamples) > 0 && t.selected.Provider == "antigravity" {
+		// The extra late guards are only relevant to a proven extension.
+		filtered := currentSamples[:0]
+		for _, s := range currentSamples {
+			if !t.legacyActiveTailGuard(s) {
+				filtered = append(filtered, s)
+			}
+		}
+		currentSamples = filtered
+	}
+	current := t.readPeriod(currentCycles, currentSamples, t.incomplete, early, t.selected.ID, corrected != nil)
 	if current.accounting == nil {
-		return out
+		return out, nil
 	}
 	out.Accounting = current.accounting
 	if current.forecast != nil {
 		out.Forecast = current.forecast
 	}
-	// The active period's end is the one actually returned by field selection.
-	out.Accounting.EndMS = t.query.CurrentEndMS
+	// Normally use the selected field's deadline; verified legacy evidence
+	// can establish that the stored deadline belonged to the idle poll.
+	out.Accounting.EndMS = currentEnd
+	if corrected != nil && out.Accounting.Complete && !current.discontinuous {
+		out.CorrectedActiveCycle = &corrected.AccountQuotaCycle
+	} else if corrected != nil {
+		// Do not publish a different interval when conflicting or truncated
+		// evidence prevents publishing the corresponding active boundary.
+		return provisional, nil
+	}
 	if t.previousCount > 0 && out.Accounting.Complete && !early {
-		previous := t.readPeriod(t.cycles[t.currentCount:t.currentCount+t.previousCount], t.previousSamples, t.previousIncomplete, false, 0)
+		previous := t.readPeriod(t.cycles[t.currentCount:t.currentCount+t.previousCount], t.previousSamples, t.previousIncomplete, false, 0, false)
 		if p := previous.accounting; p != nil && p.Complete && p.RefillCount == 0 && !previous.discontinuous &&
 			absInt64(p.EndMS-out.Accounting.StartMS) <= t.jitterMS() && p.StartMS < out.Accounting.StartMS {
 			out.Accounting.PreviousStartMS = &p.StartMS
 			out.Accounting.PreviousEndMS = &p.EndMS
 		}
 	}
-	return out
+	return out, nil
 }
 
 type projectionPeriod struct {
@@ -196,7 +274,7 @@ type projectionPeriod struct {
 	discontinuous bool
 }
 
-func (t *projectionTrack) readPeriod(cycles []projectionCycle, samples []projectionSample, incomplete, early bool, selectedID int64) projectionPeriod {
+func (t *projectionTrack) readPeriod(cycles []projectionCycle, samples []projectionSample, incomplete, early bool, selectedID int64, corrected bool) projectionPeriod {
 	head, oldest := cycles[0], cycles[len(cycles)-1]
 	end := *head.ScheduledEndMS
 	byID := make(map[int64]projectionCycle, len(cycles))
@@ -206,12 +284,9 @@ func (t *projectionTrack) readPeriod(cycles []projectionCycle, samples []project
 			incomplete = true
 		}
 	}
+	corroboratedZero := t.corroboratedAntigravityZeroCycles(head, byID, samples, false)
 	fits := func(s projectionSample) bool {
-		c, attached := byID[s.CycleID]
-		return !s.canonicalized && confirmedProjectionBoundary(s.AccountQuotaSnapshot, attached && hasAnchoredZeroCycleKey(c.ProviderCycleKey)) &&
-			*s.DurationSeconds == *head.DurationSeconds && absInt64(*s.CycleEndMS-end) <= t.jitterMS() &&
-			absInt64(*s.CycleStartMS-*head.ScheduledStartMS) <= t.jitterMS() &&
-			*s.CycleStartMS-s.ObservedAtMS <= t.jitterMS()
+		return t.fitsProjectionSample(s, head, byID, corroboratedZero, false)
 	}
 	// A cycle row alone (in particular a legacy sliding Codex zero) is not
 	// an anchor. Find the earliest retained, confirmed geometry for this period.
@@ -219,7 +294,7 @@ func (t *projectionTrack) readPeriod(cycles []projectionCycle, samples []project
 	seenOldest := false
 	for _, s := range samples {
 		if !s.late && fits(s) {
-			if earliestStart == 0 || *s.CycleStartMS < earliestStart {
+			if !isAntigravityIdleRefillOpening(s, byID[s.CycleID]) && (earliestStart == 0 || *s.CycleStartMS < earliestStart) {
 				earliestStart = *s.CycleStartMS
 			}
 			if s.CycleID == oldest.ID && s.ObservedAtMS == oldest.firstObservedMS {
@@ -231,7 +306,7 @@ func (t *projectionTrack) readPeriod(cycles []projectionCycle, samples []project
 		return projectionPeriod{}
 	}
 	start := earliestStart
-	if early {
+	if early || corrected {
 		start = oldest.ActualStartMS
 	}
 	if start <= 0 || start >= end || (t.query.ValidFromMS != 0 && start < t.query.ValidFromMS) ||
@@ -270,7 +345,7 @@ func (t *projectionTrack) readPeriod(cycles []projectionCycle, samples []project
 		for j < len(samples) && samples[j].ObservedAtMS == samples[i].ObservedAtMS {
 			j++
 		}
-		point, conflict := t.counterPoint(samples[i:j], fits, byID, selectedID)
+		point, conflict := t.counterPoint(samples[i:j], fits, byID, corroboratedZero, selectedID)
 		i = j
 		if conflict {
 			p.accounting.Complete = false
@@ -352,21 +427,71 @@ type forecastPoint struct {
 	exists, real, usable, confirmed, selected bool
 }
 
-func (t *projectionTrack) counterPoint(samples []projectionSample, fits func(projectionSample) bool, cycles map[int64]projectionCycle, selectedID int64) (forecastPoint, bool) {
+func (t *projectionTrack) fitsProjectionSample(s projectionSample, head projectionCycle, byID map[int64]projectionCycle, corroboratedZero map[int64]bool, requireWindowMode bool) bool {
+	c, attached := byID[s.CycleID]
+	if attached && corroboratedZero[c.ID] && isAntigravityIdleRefillOpening(s, c) {
+		return true // the later verified reading establishes geometry, not the closing zero
+	}
+	anchoredZero := attached && (hasAnchoredZeroCycleKey(c.ProviderCycleKey) || corroboratedZero[c.ID])
+	if s.canonicalized || (requireWindowMode && s.WindowMode != t.selected.WindowMode) {
+		return false
+	}
+	return confirmedProjectionBoundary(s.AccountQuotaSnapshot, anchoredZero) &&
+		*s.DurationSeconds == *head.DurationSeconds && absInt64(*s.CycleEndMS-*head.ScheduledEndMS) <= t.jitterMS() &&
+		absInt64(*s.CycleStartMS-*head.ScheduledStartMS) <= t.jitterMS() &&
+		*s.CycleStartMS-s.ObservedAtMS <= t.jitterMS()
+}
+
+func isAntigravityIdleRefillOpening(s projectionSample, c projectionCycle) bool {
+	if s.Provider != "antigravity" || s.late || s.WindowMode != "fixed" || s.BoundaryAccuracy != "unknown" ||
+		(s.Source != "api_query" && s.Source != "inspection") || !strings.Contains(c.ProviderCycleKey, antigravityIdleRefillCycleKeySuffix) ||
+		s.ObservedAtMS != c.ActualStartMS || s.ObservedAtMS != c.firstObservedMS {
+		return false
+	}
+	used, ok := projectionUsed(s.AccountQuotaSnapshot)
+	return ok && used == 0
+}
+
+func (t *projectionTrack) corroboratedAntigravityZeroCycles(head projectionCycle, byID map[int64]projectionCycle, samples []projectionSample, requireWindowMode bool) map[int64]bool {
+	if t.selected.Provider != "antigravity" {
+		return nil
+	}
+	var corroborated map[int64]bool
+	for _, s := range samples {
+		if s.late || s.canonicalized {
+			continue
+		}
+		if _, attached := byID[s.CycleID]; !attached {
+			continue
+		}
+		if t.fitsProjectionSample(s, head, byID, nil, requireWindowMode) {
+			if corroborated == nil {
+				corroborated = make(map[int64]bool, len(byID))
+			}
+			corroborated[s.CycleID] = true
+		}
+	}
+	return corroborated
+}
+
+func (t *projectionTrack) counterPoint(samples []projectionSample, fits func(projectionSample) bool, cycles map[int64]projectionCycle, corroboratedZero map[int64]bool, selectedID int64) (forecastPoint, bool) {
 	var point forecastPoint
-	var firstBoundary *model.AccountQuotaSnapshot
+	var duration, minStart, maxStart, minEnd, maxEnd int64
 	low, high := 101.0, -1.0
 	conflict := false
 	for _, s := range samples {
 		c, attached := cycles[s.CycleID]
 		confirmed := fits(s)
-		if confirmedProjectionBoundary(s.AccountQuotaSnapshot, attached && hasAnchoredZeroCycleKey(c.ProviderCycleKey)) {
-			if firstBoundary != nil && (*firstBoundary.DurationSeconds != *s.DurationSeconds ||
-				absInt64(*firstBoundary.CycleEndMS-*s.CycleEndMS) > t.jitterMS() ||
-				absInt64(*firstBoundary.CycleStartMS-*s.CycleStartMS) > t.jitterMS()) {
-				conflict = true
+		anchoredZero := attached && (hasAnchoredZeroCycleKey(c.ProviderCycleKey) || corroboratedZero[c.ID])
+		if confirmedProjectionBoundary(s.AccountQuotaSnapshot, anchoredZero) {
+			start, end := *s.CycleStartMS, *s.CycleEndMS
+			if duration == 0 {
+				duration, minStart, maxStart, minEnd, maxEnd = *s.DurationSeconds, start, start, end, end
+			} else {
+				minStart, maxStart = min(minStart, start), max(maxStart, start)
+				minEnd, maxEnd = min(minEnd, end), max(maxEnd, end)
+				conflict = conflict || duration != *s.DurationSeconds || maxStart-minStart > t.jitterMS() || maxEnd-minEnd > t.jitterMS()
 			}
-			firstBoundary = &s.AccountQuotaSnapshot
 			conflict = conflict || !confirmed
 		}
 		used, ok := projectionUsed(s.AccountQuotaSnapshot)
@@ -376,7 +501,7 @@ func (t *projectionTrack) counterPoint(samples []projectionSample, fits func(pro
 		low, high = min(low, used), max(high, used)
 		// An attached Claude header may report progress without timing.
 		// It can advance a known segment but cannot prove a refill or anchor.
-		progressOnly := t.selected.Provider == "claude" && s.Source == "response_header" && attached &&
+		progressOnly := isClaudeSharedSnapshot(s.AccountQuotaSnapshot) && s.Source == "response_header" && attached &&
 			s.CycleStartMS == nil && s.CycleEndMS == nil
 		candidate := forecastPoint{at: s.ObservedAtMS, cycle: s.CycleID, used: used, exists: true, real: !s.late,
 			usable: confirmed || progressOnly, confirmed: confirmed, selected: s.ID == selectedID}

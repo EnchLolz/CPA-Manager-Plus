@@ -1001,13 +1001,11 @@ func awaitSpawnCount(t *testing.T, directory string, count int) {
 						name = strings.ToUpper(name)
 					}
 					inherited[name] = true
-					if strings.HasPrefix(name, "CPAMP_RUNTIME_") ||
-						name == "CPAMP_CPA_EXECUTABLE" ||
-						name == "CPAMP_CPA_ARTIFACT_MANIFEST" {
+					if strings.HasPrefix(name, "CPAMP_") {
 						t.Errorf("typed Start passed private environment variable %s to CPA", name)
 					}
 				}
-				for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "NORMAL_SENTINEL", "CPAMP_DEPLOYMENT_SENTINEL"} {
+				for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "NORMAL_SENTINEL"} {
 					if !inherited[name] {
 						t.Errorf("typed Start dropped ordinary environment variable %s", name)
 					}

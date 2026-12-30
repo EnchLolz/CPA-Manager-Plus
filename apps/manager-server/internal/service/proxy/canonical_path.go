@@ -121,8 +121,14 @@ func IsCanonicalBridgedOuterRequest(r *http.Request, resource string) bool {
 	if !isCanonicalDecodedProxyPath("/" + resource) {
 		return false
 	}
-	if strings.HasPrefix(resource, "cpamp/") && isTrailingSlashFencedManagementPath(strings.TrimPrefix(resource, "cpamp")) {
-		return false
+	if strings.HasPrefix(resource, "cpamp/") {
+		legacyPath := strings.TrimPrefix(resource, "cpamp")
+		if isTrailingSlashFencedManagementPath(legacyPath) {
+			return false
+		}
+		if IsCPAPluginResourcePath(legacyPath) && !IsCanonicalPluginResourcePath(legacyPath) {
+			return false
+		}
 	}
 	return true
 }
@@ -239,7 +245,11 @@ func isTrailingSlashFencedManagementPath(p string) bool {
 		"/v0/management/auth-files/fields/",
 		"/v0/management/auth-files/download/",
 		"/v0/management/auth-files/models/",
-		"/v0/management/auth-files/refresh/":
+		"/v0/management/auth-files/refresh/",
+		"/v0/management/config/",
+		"/v0/management/config.yaml/",
+		"/v0/management/vertex/import/",
+		"/v0/management/oauth-callback/":
 		return true
 	default:
 		return false
@@ -356,7 +366,8 @@ func IsNonCanonicalProxyNamespaceRequest(r *http.Request) bool {
 		return true
 	}
 	if IsCanonicalProxyRequest(r) {
-		return strings.HasPrefix(r.URL.Path, "/v8/management/") && strings.HasSuffix(r.URL.Path, "/")
+		return (strings.HasPrefix(r.URL.Path, "/v8/management/") && strings.HasSuffix(r.URL.Path, "/")) ||
+			(IsCPAPluginResourcePath(r.URL.Path) && !IsCanonicalPluginResourceRequest(r))
 	}
 	for _, raw := range rawProxyRequestCandidates(r) {
 		if candidateTouchesProxiedNamespace(raw) {

@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 
 	credentiallineagedomain "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/credentiallineage"
@@ -21,12 +22,24 @@ type credentialHistoryActionRequest struct {
 	Revision *int64 `json:"revision"`
 }
 
-// CredentialHistory returns the masked 1.x -> v2 credential history status.
+// CredentialHistory returns the 1.x -> v2 credential history status.
+// By default fields are masked; ?display=full adds unmasked display labels
+// resolved from verified live bindings for authenticated Manager admins.
 func (h *Handler) CredentialHistory(w http.ResponseWriter, r *http.Request) {
 	if !h.authorizeCredentialHistory(w, r, middleware.CredentialHistoryPath, http.MethodGet) {
 		return
 	}
-	status, err := h.App.CredentialLineageService.HistoryStatus(r.Context())
+	displayFull, err := parseCredentialHistoryDisplayFull(r)
+	if err != nil {
+		response.Error(w, http.StatusBadRequest, err)
+		return
+	}
+	var status credentiallineagedomain.HistoryStatus
+	if displayFull {
+		status, err = h.App.CredentialLineageService.HistoryStatusFull(r.Context())
+	} else {
+		status, err = h.App.CredentialLineageService.HistoryStatus(r.Context())
+	}
 	if err != nil {
 		log.Printf("credential history status failed: %v", err)
 		response.Error(w, http.StatusServiceUnavailable, errors.New("credential history is unavailable"))
@@ -36,6 +49,28 @@ func (h *Handler) CredentialHistory(w http.ResponseWriter, r *http.Request) {
 		status.Items = []credentiallineagedomain.HistoryItem{}
 	}
 	response.JSON(w, http.StatusOK, status)
+}
+
+func parseCredentialHistoryDisplayFull(r *http.Request) (bool, error) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return false, errors.New("invalid credential history query")
+	}
+	values := query["display"]
+	if len(values) == 0 {
+		return false, nil
+	}
+	if len(values) > 1 {
+		return false, errors.New("duplicate display query parameter")
+	}
+	switch strings.TrimSpace(values[0]) {
+	case "", "masked":
+		return false, nil
+	case "full":
+		return true, nil
+	default:
+		return false, errors.New("display must be masked or full")
+	}
 }
 
 // ConfirmCredentialHistory confirms one pending credential history link.

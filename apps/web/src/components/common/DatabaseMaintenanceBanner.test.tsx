@@ -134,8 +134,12 @@ describe('DatabaseMaintenanceBanner', () => {
     expect(markup).toContain('database_maintenance.offline_job_count');
     expect(markup).toContain('database_maintenance.summary_both');
     expect(markup).toContain('database_maintenance.data_safe');
-    expect(markup).toContain('docker compose stop cpamp');
-    expect(markup).toContain('cleanup-derived --db-path /data/usage.sqlite');
+    const decoded = markup.replace(/&amp;/g, '&');
+    expect(decoded).toContain(
+      'docker compose stop cpamp && docker compose run --rm --no-deps --user 10002:10002 --entrypoint /usr/local/bin/cpamp cpamp cleanup-derived --db-path /data/usage.sqlite && docker compose start cpamp'
+    );
+    expect(markup).toContain('database_maintenance.steps_docker_note');
+    expect(markup).toContain('database_maintenance.steps_slot_note');
     expect(markup).toContain('cpamp cleanup-derived');
     expect(markup).not.toContain('idx_usage_');
   });
@@ -164,6 +168,12 @@ describe('DatabaseMaintenanceBanner', () => {
       expect(locale.database_maintenance.body).toBeTypeOf('string');
       expect(locale.database_maintenance.data_safe).toBeTypeOf('string');
       expect(locale.database_maintenance.steps_title).toBeTypeOf('string');
+      expect(locale.database_maintenance.steps_docker_note).toContain('--user 10002:10002');
+      expect(locale.database_maintenance.steps_docker_note).toContain('--entrypoint /usr/local/bin/cpamp');
+      expect(locale.database_maintenance.steps_docker_note).toContain('-f');
+      expect(locale.database_maintenance.steps_docker_note).toContain('--project-name');
+      expect(locale.database_maintenance.steps_docker_note).toContain('--env-file');
+      expect(locale.database_maintenance.steps_slot_note).toContain('--entrypoint');
       expect(locale.monitoring.database_maintenance_hint_body).toBeTypeOf('string');
       expect(locale.system_info.database_maintenance_hint).toBeTypeOf('string');
     }

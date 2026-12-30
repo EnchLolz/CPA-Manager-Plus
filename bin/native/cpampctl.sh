@@ -180,7 +180,7 @@ migrate-from-v1 options:
                         Confirmed 1.x CPA v8 release (alias: --cpa-version; required for unversioned config.yaml)
   --from-cpa-service NAME
                         1.x CPA systemd unit to stop/disable on migration and restore on rollback
-  --source-version VER  1.x source release version, default: v1.14.10
+  --source-version VER  Optional 1.x source release version (source schema is qualified if omitted)
   --home DIR            Target v2 installation root, default: /opt/cpamp
   --state-dir DIR       Upgrade state directory, default: /var/lib/cpamp-v2-upgrade
   --scratch-dir DIR     Optional isolated scratch directory for upgrade staging
@@ -8885,6 +8885,9 @@ _write_migrate_manifest() {
     printf 'from_service_was_enabled\t%s\n' "${_mig_from_enabled}"
     printf 'target_home\t%s\n' "${_mig_target_home}"
     printf 'target_data_dir\t%s\n' "${_mig_target_data_dir}"
+    if [ -n "${_mig_target_run_dir:-}" ]; then
+      printf 'target_run_dir\t%s\n' "${_mig_target_run_dir}"
+    fi
     printf 'bundle_dir\t%s\n' "${_mig_bundle_dir}"
     printf 'v2_service\t%s\n' "${_mig_v2_service}"
     printf 'unit_dir\t%s\n' "${_mig_unit_dir}"
@@ -8926,6 +8929,7 @@ _read_migrate_manifest() {
   _mig_from_enabled=""
   _mig_target_home=""
   _mig_target_data_dir=""
+  _mig_target_run_dir=""
   _mig_bundle_dir=""
   _mig_v2_service=""
   _mig_unit_dir=""
@@ -8980,6 +8984,7 @@ _read_migrate_manifest() {
       from_service_was_enabled) _mig_from_enabled="${v}" ;;
       target_home) _mig_target_home="${v}" ;;
       target_data_dir) _mig_target_data_dir="${v}" ;;
+      target_run_dir) _mig_target_run_dir="${v}" ;;
       bundle_dir) _mig_bundle_dir="${v}" ;;
       v2_service) _mig_v2_service="${v}" ;;
       unit_dir) _mig_unit_dir="${v}" ;;
@@ -9005,11 +9010,11 @@ _read_migrate_manifest() {
     exit 1
   fi
   case "${_mig_from_active}" in
-    true | false) ;;
+    true | false | unknown) ;;
     *) echo "Corrupt migration manifest (invalid from_service_was_active): ${manifest_path}" >&2; exit 1 ;;
   esac
   case "${_mig_from_enabled}" in
-    true | false) ;;
+    true | false | unknown) ;;
     *) echo "Corrupt migration manifest (invalid from_service_was_enabled): ${manifest_path}" >&2; exit 1 ;;
   esac
   case "${_mig_phase}" in
@@ -9022,6 +9027,9 @@ _read_migrate_manifest() {
   require_absolute_install_path "recorded from_data_dir" "${_mig_from_data_dir}"
   require_absolute_install_path "recorded target_home" "${_mig_target_home}"
   require_absolute_install_path "recorded target_data_dir" "${_mig_target_data_dir}"
+  if [ -n "${_mig_target_run_dir}" ]; then
+    require_absolute_install_path "recorded target_run_dir" "${_mig_target_run_dir}"
+  fi
   require_absolute_install_path "recorded bundle_dir" "${_mig_bundle_dir}"
   require_absolute_install_path "recorded unit_dir" "${_mig_unit_dir}"
   if [ -n "${_mig_from_cpa_dir}" ]; then
@@ -9033,20 +9041,20 @@ _read_migrate_manifest() {
   if [ -n "${_mig_from_cpa_service}" ]; then
     require_install_service_name "${_mig_from_cpa_service}"
     case "${_mig_from_cpa_active}" in
-      true | false) ;;
+      true | false | unknown) ;;
       *) echo "Corrupt migration manifest (invalid from_cpa_service_was_active): ${manifest_path}" >&2; exit 1 ;;
     esac
     case "${_mig_from_cpa_enabled}" in
-      true | false) ;;
+      true | false | unknown) ;;
       *) echo "Corrupt migration manifest (invalid from_cpa_service_was_enabled): ${manifest_path}" >&2; exit 1 ;;
     esac
   else
     case "${_mig_from_cpa_active}" in
-      '' | true | false) ;;
+      '' | true | false | unknown) ;;
       *) echo "Corrupt migration manifest (invalid from_cpa_service_was_active): ${manifest_path}" >&2; exit 1 ;;
     esac
     case "${_mig_from_cpa_enabled}" in
-      '' | true | false) ;;
+      '' | true | false | unknown) ;;
       *) echo "Corrupt migration manifest (invalid from_cpa_service_was_enabled): ${manifest_path}" >&2; exit 1 ;;
     esac
   fi
@@ -9999,16 +10007,47 @@ migrate_from_v1_darwin() {
 
   _write_darwin_migrate_evidence "${state_dir}" "reconciled" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}"
   echo "Manager data copy-in and reconciliation from 1.x to v2 completed."
+  echo "Target data directory: ${target_data_dir}"
   echo "Backup bundle: ${bundle_dir}"
   echo "Migration state: ${state_dir}/migrate-from-v1-state.json"
-  echo "Next steps to finish v2 activation (External CPA; legacy Managed CPA import is Linux-only):"
+  echo "Next steps to finish v2 activation (desktop migrate-from-v1 completes via these External CPA CLI steps, not Upgrade UI Managed import; legacy Managed CPA import is Linux-only):"
   echo "  1. Connect your External CPA v8 instance (replace the URL and management key file path with your values):"
   echo "     ${q_mgr} upgrade external-connect --cpa-base-url 'http://127.0.0.1:8317' --management-key-file '/path/to/cpa-management.key' --legacy ${q_legacy} --target ${q_target} --bundle ${q_bundle}${scratch_hint}"
-  echo "  2. Verify and commit the v2 management route:"
+  echo "  2. Verify and commit the v2 management route (/console is an example control prefix — replace it with your own private canonical prefix before running verify; committed routes are protected after verify):"
   echo "     ${q_mgr} upgrade verify --legacy ${q_legacy} --target ${q_target} --bundle ${q_bundle}${scratch_hint} --control-base-path /console"
   echo "  3. Start v2 and inspect routes:"
   echo "     ${data_env_hint}${q_ctl} start"
   echo "     ${data_env_hint}${q_ctl} access show"
+}
+
+_resolve_migrate_ctl_display() {
+  local target_home="$1"
+  local candidate="${target_home}/cpampctl"
+  if [ -x "${candidate}" ] && [ ! -L "${candidate}" ]; then
+    printf '%s\n' "${candidate}"
+    return 0
+  fi
+  printf '%s/%s\n' "${script_dir}" "$(basename "${BASH_SOURCE[0]}")"
+}
+
+_format_migrate_rollback_cmd() {
+  local ctl_path="$1"
+  local state_dir_val="$2"
+  local target_home_val="$3"
+  local no_sys="$4"
+  local q_ctl q_state q_home cmd
+  q_ctl="$(_shell_quote_posix "${ctl_path}")"
+  q_state="$(_shell_quote_posix "${state_dir_val}")"
+  cmd="sudo ${q_ctl} migrate-from-v1 --state-dir ${q_state}"
+  if [ "${target_home_val}" != "/opt/cpamp" ]; then
+    q_home="$(_shell_quote_posix "${target_home_val}")"
+    cmd="${cmd} --home ${q_home}"
+  fi
+  if [ "${no_sys}" = "1" ]; then
+    cmd="${cmd} --no-systemctl"
+  fi
+  cmd="${cmd} --rollback"
+  printf '%s\n' "${cmd}"
 }
 
 migrate_from_v1() {
@@ -10024,7 +10063,8 @@ migrate_from_v1() {
   local from_cpa_version_set=0
   local from_cpa_service=""
   local from_cpa_service_set=0
-  local source_version="v1.14.10"
+  local source_version=""
+  local source_version_set=0
   local raw_target_home="/opt/cpamp"
   local raw_state_dir="/var/lib/cpamp-v2-upgrade"
   local raw_scratch_dir=""
@@ -10076,6 +10116,7 @@ migrate_from_v1() {
       --source-version)
         [ "$#" -ge 2 ] || { echo "Missing value for --source-version" >&2; exit 1; }
         source_version="$2"
+        source_version_set=1
         shift 2
         ;;
       --home)
@@ -10217,10 +10258,28 @@ migrate_from_v1() {
     fi
 
     local v2_ctl="${_mig_target_home}/cpampctl"
-    if [ -x "${v2_ctl}" ] && [ ! -L "${v2_ctl}" ] && [ -d "${_mig_target_home}/run" ] && [ ! -L "${_mig_target_home}/run" ]; then
-      CPAMP_HOME="${_mig_target_home}" "${v2_ctl}" stop >/dev/null 2>&1 || true
+    local v2_env_file="${_mig_target_home}/cpamp.env"
+    local v2_run_dir="${_mig_target_run_dir:-}"
+    if [ -z "${v2_run_dir}" ]; then
+      v2_run_dir="${_mig_target_home}/run"
+      local env_run_dir=""
+      if [ -f "${v2_env_file}" ] && [ ! -L "${v2_env_file}" ] && [ -r "${v2_env_file}" ]; then
+        env_run_dir="$(_read_env_file_key "${v2_env_file}" "CPAMP_RUN_DIR")" || exit 1
+        if [ -n "${env_run_dir}" ]; then
+          case "${env_run_dir}" in
+            /*) v2_run_dir="${env_run_dir%/}" ;;
+            *) v2_run_dir="${_mig_target_home}/${env_run_dir%/}" ;;
+          esac
+          [ -n "${v2_run_dir}" ] || v2_run_dir="/"
+        fi
+      fi
     fi
-
+    if [ -x "${v2_ctl}" ] && [ ! -L "${v2_ctl}" ] && [ -d "${v2_run_dir}" ] && [ ! -L "${v2_run_dir}" ]; then
+      if ! CPAMP_HOME="${_mig_target_home}" USAGE_DATA_DIR="${_mig_target_data_dir}" CPAMP_RUN_DIR="${v2_run_dir}" "${v2_ctl}" stop >/dev/null; then
+        echo "Rollback failed: could not stop direct v2 launcher (run dir ${v2_run_dir}); manifest preserved at ${manifest_path}" >&2
+        exit 1
+      fi
+    fi
     local cpa_restore_err=0
     local from_restore_err=0
     if [ -n "${systemctl_bin}" ]; then
@@ -10265,22 +10324,55 @@ migrate_from_v1() {
     _mig_phase="rolled-back"
     _write_migrate_manifest "${manifest_path}"
 
-    echo "Rollback complete:"
-    echo "  v2 service (${_mig_v2_service}): stopped and disabled"
-    if [ "${_mig_from_active}" = "true" ]; then
-      echo "  1.x service (${_mig_from_service}): restored and started (1.x data untouched at ${_mig_from_data_dir})"
-    else
-      echo "  1.x service (${_mig_from_service}): left stopped as originally recorded (1.x data untouched at ${_mig_from_data_dir})"
-    fi
-    if [ -n "${_mig_from_cpa_service}" ]; then
-      if [ "${_mig_from_cpa_active}" = "true" ]; then
-        echo "  1.x CPA service (${_mig_from_cpa_service}): restored and started"
+    if [ -n "${systemctl_bin}" ]; then
+      echo "Rollback complete:"
+      echo "  v2 service (${_mig_v2_service}): stopped and disabled"
+      if [ "${_mig_from_active}" = "true" ]; then
+        echo "  1.x service (${_mig_from_service}): restored and started (1.x data untouched at ${_mig_from_data_dir})"
+      elif [ "${_mig_from_active}" = "unknown" ]; then
+        echo "  1.x service (${_mig_from_service}): left stopped (prior state was not observed during migration; 1.x data untouched at ${_mig_from_data_dir})"
       else
-        echo "  1.x CPA service (${_mig_from_cpa_service}): left stopped as originally recorded"
+        echo "  1.x service (${_mig_from_service}): left stopped as originally recorded (1.x data untouched at ${_mig_from_data_dir})"
       fi
+      if [ -n "${_mig_from_cpa_service}" ]; then
+        if [ "${_mig_from_cpa_active}" = "true" ]; then
+          echo "  1.x CPA service (${_mig_from_cpa_service}): restored and started"
+        elif [ "${_mig_from_cpa_active}" = "unknown" ]; then
+          echo "  1.x CPA service (${_mig_from_cpa_service}): left stopped (prior state was not observed during migration)"
+        else
+          echo "  1.x CPA service (${_mig_from_cpa_service}): left stopped as originally recorded"
+        fi
+      fi
+      echo "  Backup bundle preserved at: ${_mig_bundle_dir}"
+      echo "  v2 home preserved at: ${_mig_target_home}"
+      echo "  Migration state: ${canon_state_dir} (phase=rolled-back)"
+    else
+      local rollback_skip_reason="systemctl unavailable"
+      if [ "${skip_systemctl}" = "1" ]; then
+        rollback_skip_reason="--no-systemctl"
+      fi
+      echo "Rollback state recorded (${rollback_skip_reason}; systemd lifecycle calls skipped):"
+      echo "  v2 service (${_mig_v2_service}): NOT stopped or disabled via systemctl (direct non-systemd launcher stopped if present; manage manually with: sudo systemctl stop ${_mig_v2_service} && sudo systemctl disable ${_mig_v2_service})"
+      if [ "${_mig_from_active}" = "true" ]; then
+        echo "  1.x service (${_mig_from_service}): NOT restored or started via systemctl (${rollback_skip_reason}; 1.x data untouched at ${_mig_from_data_dir}); start manually if desired (e.g., sudo systemctl enable --now ${_mig_from_service})"
+      elif [ "${_mig_from_active}" = "unknown" ]; then
+        echo "  1.x service (${_mig_from_service}): NOT modified via systemctl (${rollback_skip_reason}; prior state not observed during migration; 1.x data untouched at ${_mig_from_data_dir})"
+      else
+        echo "  1.x service (${_mig_from_service}): NOT modified via systemctl (${rollback_skip_reason}; originally recorded inactive; 1.x data untouched at ${_mig_from_data_dir})"
+      fi
+      if [ -n "${_mig_from_cpa_service}" ]; then
+        if [ "${_mig_from_cpa_active}" = "true" ]; then
+          echo "  1.x CPA service (${_mig_from_cpa_service}): NOT restored or started via systemctl (${rollback_skip_reason}); start manually if desired (e.g., sudo systemctl enable --now ${_mig_from_cpa_service})"
+        elif [ "${_mig_from_cpa_active}" = "unknown" ]; then
+          echo "  1.x CPA service (${_mig_from_cpa_service}): NOT modified via systemctl (${rollback_skip_reason}; prior state not observed during migration)"
+        else
+          echo "  1.x CPA service (${_mig_from_cpa_service}): NOT modified via systemctl (${rollback_skip_reason}; originally recorded inactive)"
+        fi
+      fi
+      echo "  Backup bundle preserved at: ${_mig_bundle_dir}"
+      echo "  v2 home preserved at: ${_mig_target_home}"
+      echo "  Migration state: ${canon_state_dir} (phase=rolled-back)"
     fi
-    echo "  Backup bundle preserved at: ${_mig_bundle_dir}"
-    echo "  v2 home preserved at: ${_mig_target_home}"
     _cpamp_cleanup_migrate_state
     trap - EXIT
     return 0
@@ -10336,11 +10428,13 @@ migrate_from_v1() {
   parsed_http_addr="$(split_host_port "${effective_http_addr}")"
   effective_http_host="$(printf '%s\n' "${parsed_http_addr}" | sed -n '1p')"
   effective_http_port="$(printf '%s\n' "${parsed_http_addr}" | sed -n '2p')"
-  if [ -n "${source_version}" ]; then
-    require_safe_unit_value "source version" "${source_version}"
-  else
-    echo "Refusing empty --source-version" >&2
-    exit 1
+  if [ "${source_version_set}" -eq 1 ]; then
+    if [ -n "${source_version}" ]; then
+      require_safe_unit_value "source version" "${source_version}"
+    else
+      echo "Refusing empty --source-version" >&2
+      exit 1
+    fi
   fi
 
   local norm_public_origin=""
@@ -10552,9 +10646,11 @@ migrate_from_v1() {
     exit 1
   fi
 
-  local from_service_was_active="false"
-  local from_service_was_enabled="false"
+  local from_service_was_active="unknown"
+  local from_service_was_enabled="unknown"
   if [ -n "${systemctl_bin}" ]; then
+    from_service_was_active="false"
+    from_service_was_enabled="false"
     inspect_systemd_unit_state "${systemctl_bin}" "${from_service}"
     if [ "${_systemd_unit_state}" = "busy" ]; then
       from_service_was_active="true"
@@ -10565,22 +10661,27 @@ migrate_from_v1() {
   fi
   local from_cpa_service_was_active="false"
   local from_cpa_service_was_enabled="false"
-  if [ -n "${from_cpa_service}" ] && [ -n "${systemctl_bin}" ]; then
-    inspect_systemd_unit_state "${systemctl_bin}" "${from_cpa_service}"
-    if [ "${_systemd_load_state}" = "not-found" ]; then
-      echo "Refusing migrate-from-v1: 1.x CPA service ${from_cpa_service} was not found (LoadState=not-found)" >&2
-      exit 1
-    fi
-    if [ "${_systemd_load_state}" = "masked" ]; then
-      echo "Refusing migrate-from-v1: 1.x CPA service ${from_cpa_service} is masked (LoadState=masked)" >&2
-      exit 1
-    fi
-    if [ "${_systemd_unit_state}" = "busy" ]; then
-      from_cpa_service_was_active="true"
-    fi
-    _query_systemd_enablement_state "${systemctl_bin}" "${from_cpa_service}"
-    if [ "${_systemd_enablement_query_failed}" -eq 0 ] && [ "${_systemd_enablement_state}" = "enabled" ]; then
-      from_cpa_service_was_enabled="true"
+  if [ -n "${from_cpa_service}" ]; then
+    if [ -n "${systemctl_bin}" ]; then
+      inspect_systemd_unit_state "${systemctl_bin}" "${from_cpa_service}"
+      if [ "${_systemd_load_state}" = "not-found" ]; then
+        echo "Refusing migrate-from-v1: 1.x CPA service ${from_cpa_service} was not found (LoadState=not-found)" >&2
+        exit 1
+      fi
+      if [ "${_systemd_load_state}" = "masked" ]; then
+        echo "Refusing migrate-from-v1: 1.x CPA service ${from_cpa_service} is masked (LoadState=masked)" >&2
+        exit 1
+      fi
+      if [ "${_systemd_unit_state}" = "busy" ]; then
+        from_cpa_service_was_active="true"
+      fi
+      _query_systemd_enablement_state "${systemctl_bin}" "${from_cpa_service}"
+      if [ "${_systemd_enablement_query_failed}" -eq 0 ] && [ "${_systemd_enablement_state}" = "enabled" ]; then
+        from_cpa_service_was_enabled="true"
+      fi
+    else
+      from_cpa_service_was_active="unknown"
+      from_cpa_service_was_enabled="unknown"
     fi
   fi
 
@@ -10588,23 +10689,80 @@ migrate_from_v1() {
   if [ -n "${canon_from_cpa_dir}" ]; then
     cpa_args=(--cpa-dir "${canon_from_cpa_dir}")
   fi
-  local version_args=(--source-version "${source_version}")
+  local version_args=()
+  if [ -n "${source_version}" ]; then
+    version_args=(--source-version "${source_version}")
+  fi
+
+  local resolved_runtime_root="${canon_target_data_dir}/runtime"
+  local existing_env_runtime_root=""
+  local existing_env_journal_path=""
+  if [ -f "${target_env_file}" ] && [ ! -L "${target_env_file}" ] && [ -r "${target_env_file}" ]; then
+    existing_env_runtime_root="$(_read_env_file_key "${target_env_file}" "CPAMP_RUNTIME_DATA_DIR")" || exit 1
+    existing_env_journal_path="$(_read_env_file_key "${target_env_file}" "CPAMP_RUNTIME_JOURNAL_PATH")" || exit 1
+  fi
+  if [ -n "${existing_env_journal_path}" ]; then
+    local _journal_rt_parent=""
+    _journal_rt_parent="$(_go_dirname "$(_go_dirname "$(_go_clean_path "${existing_env_journal_path}")")")"
+    resolved_runtime_root="$(_lexical_clean_abs_path "${canon_target_home}" "${_journal_rt_parent}")"
+  elif [ -n "${existing_env_runtime_root}" ]; then
+    resolved_runtime_root="$(_lexical_clean_abs_path "${canon_target_home}" "${existing_env_runtime_root}")"
+  fi
+  [ -n "${resolved_runtime_root}" ] || resolved_runtime_root="/"
+  local v2_unit_path="${unit_dir}/${v2_service_name}"
+  local systemd_managed=0
+  local lifecycle_skip_reason="systemctl unavailable"
+  if [ "${skip_systemctl}" = "1" ]; then
+    lifecycle_skip_reason="--no-systemctl"
+  elif [ -n "${systemctl_bin}" ]; then
+    systemd_managed=1
+  fi
 
   if [ "${do_confirm}" -ne 1 ]; then
+    local dry_opt_flags=""
+    if [ "${#scratch_args[@]}" -gt 0 ]; then
+      dry_opt_flags="${dry_opt_flags} ${scratch_args[*]}"
+    fi
+    if [ "${#version_args[@]}" -gt 0 ]; then
+      dry_opt_flags="${dry_opt_flags} ${version_args[*]}"
+    fi
+    if [ "${#cpa_args[@]}" -gt 0 ]; then
+      dry_opt_flags="${dry_opt_flags} ${cpa_args[*]}"
+    fi
     echo "Dry-run migration plan (no changes applied; pass --confirm to execute):"
+    if [ "${skip_systemctl}" = "1" ]; then
+      echo "  Lifecycle mode:   --no-systemctl (files and unit staged only; systemd stop/enable/start and Upgrade UI reachability checks skipped)"
+    else
+      echo "  Lifecycle mode:   systemd-managed (${v2_service_name})"
+    fi
     echo "  1.x home:         ${canon_from_home}"
-    echo "  1.x service:      ${from_service} (active=${from_service_was_active}, enabled=${from_service_was_enabled})"
+    if [ "${skip_systemctl}" = "1" ]; then
+      echo "  1.x service:      ${from_service} (not queried: --no-systemctl; ensure stopped manually before --confirm)"
+    elif [ -n "${systemctl_bin}" ]; then
+      echo "  1.x service:      ${from_service} (active=${from_service_was_active}, enabled=${from_service_was_enabled})"
+    else
+      echo "  1.x service:      ${from_service} (not queried without root/systemctl; active/enabled checked when run via sudo --confirm)"
+    fi
     echo "  1.x data dir:     ${canon_from_data_dir}"
     echo "  1.x CPA dir:      ${canon_from_cpa_dir:-none (external CPA or manual configuration in UI)}"
     if [ -n "${canon_from_cpa_dir}" ]; then
       echo "  1.x CPA version:  ${raw_from_cpa_version:-v8 (config-version: 8)}"
     fi
     if [ -n "${from_cpa_service}" ]; then
-      echo "  1.x CPA service:  ${from_cpa_service} (active=${from_cpa_service_was_active}, enabled=${from_cpa_service_was_enabled})"
+      if [ "${skip_systemctl}" = "1" ]; then
+        echo "  1.x CPA service:  ${from_cpa_service} (not queried: --no-systemctl; ensure stopped manually before --confirm)"
+      elif [ -n "${systemctl_bin}" ]; then
+        echo "  1.x CPA service:  ${from_cpa_service} (active=${from_cpa_service_was_active}, enabled=${from_cpa_service_was_enabled})"
+      else
+        echo "  1.x CPA service:  ${from_cpa_service} (not queried without root/systemctl; active/enabled checked when run via sudo --confirm)"
+      fi
     fi
-    echo "  Source version:   ${source_version}"
+    echo "  Source version:   ${source_version:-not supplied (source schema will be qualified)}"
     echo "  Target v2 home:   ${canon_target_home}"
     echo "  Target v2 data:   ${canon_target_data_dir}"
+    echo "  Target v2 run:    ${canon_target_run_dir}"
+    echo "  Environment file: ${target_env_file}"
+    echo "  Runtime root:     ${resolved_runtime_root}"
     echo "  Backup bundle:    ${canon_bundle_dir}"
     echo "  State dir:        ${canon_state_dir}"
     [ -n "${canon_scratch_dir}" ] && echo "  Scratch dir:      ${canon_scratch_dir}"
@@ -10623,15 +10781,27 @@ migrate_from_v1() {
     fi
     echo "  v2 cpamp binary:  ${v2_cpamp_bin}"
     echo "Planned stages:"
-    if [ -n "${from_cpa_service}" ]; then
-      echo "  1. Stop ${from_service} then ${from_cpa_service} (if active) while preserving 1.x files read-only"
+    if [ "${skip_systemctl}" = "1" ]; then
+      if [ -n "${from_cpa_service}" ]; then
+        echo "  1. Skip stopping ${from_service} and ${from_cpa_service} (--no-systemctl); ensure both are stopped manually while preserving 1.x files read-only"
+      else
+        echo "  1. Skip stopping ${from_service} (--no-systemctl); ensure it is stopped manually while preserving 1.x files read-only"
+      fi
     else
-      echo "  1. Stop ${from_service} (if active) while preserving 1.x files read-only"
+      if [ -n "${from_cpa_service}" ]; then
+        echo "  1. Stop ${from_service} then ${from_cpa_service} (if active) while preserving 1.x files read-only"
+      else
+        echo "  1. Stop ${from_service} (if active) while preserving 1.x files read-only"
+      fi
     fi
-    echo "  2. ${v2_cpamp_bin} upgrade preflight --legacy ${canon_from_data_dir} --target-dir ${canon_target_data_dir} --bundle ${canon_bundle_dir} ${scratch_args[*]:-} ${version_args[*]} ${cpa_args[*]:-}"
-    echo "  3. ${v2_cpamp_bin} upgrade run --legacy ${canon_from_data_dir} --target ${canon_target_data_dir} --bundle ${canon_bundle_dir} ${scratch_args[*]:-} ${version_args[*]} ${cpa_args[*]:-}"
-    echo "  4. ${v2_cpamp_bin} upgrade reconcile --legacy ${canon_from_data_dir} --target ${canon_target_data_dir} --bundle ${canon_bundle_dir} ${scratch_args[*]:-} ${version_args[*]} ${cpa_args[*]:-} --json"
-    echo "  5. Install v2 Native home/env/systemd unit (${v2_service_name}) and start v2"
+    echo "  2. ${v2_cpamp_bin} upgrade preflight --legacy ${canon_from_data_dir} --target-dir ${canon_target_data_dir} --bundle ${canon_bundle_dir}${dry_opt_flags} --json"
+    echo "  3. ${v2_cpamp_bin} upgrade run --legacy ${canon_from_data_dir} --target ${canon_target_data_dir} --bundle ${canon_bundle_dir}${dry_opt_flags}"
+    echo "  4. ${v2_cpamp_bin} upgrade reconcile --legacy ${canon_from_data_dir} --target ${canon_target_data_dir} --bundle ${canon_bundle_dir}${dry_opt_flags} --json"
+    if [ "${skip_systemctl}" = "1" ]; then
+      echo "  5. Stage v2 Native home/env/systemd unit (${v2_unit_path}) without systemctl daemon-reload/enable/start; start service manually before opening Upgrade UI"
+    else
+      echo "  5. Install v2 Native home/env/systemd unit (${v2_service_name}) and start v2"
+    fi
     return 0
   fi
 
@@ -10653,7 +10823,6 @@ migrate_from_v1() {
       exit 1
     fi
   fi
-  local v2_unit_path="${unit_dir}/${v2_service_name}"
   _resolve_effective_systemd_unit "${unit_dir}" "${v2_service_name}"
   if [ "${_eff_unit_shadowed_by_higher}" -eq 1 ]; then
     echo "Refusing migrate-from-v1: target v2 unit ${v2_unit_path} is shadowed by ${_eff_unit_shadowed_by_path}" >&2
@@ -10780,6 +10949,7 @@ migrate_from_v1() {
   _mig_from_enabled="${from_service_was_enabled}"
   _mig_target_home="${canon_target_home}"
   _mig_target_data_dir="${canon_target_data_dir}"
+  _mig_target_run_dir="${canon_target_run_dir}"
   _mig_bundle_dir="${canon_bundle_dir}"
   _mig_v2_service="${v2_service_name}"
   _mig_unit_dir="${unit_dir}"
@@ -10831,13 +11001,19 @@ migrate_from_v1() {
     chmod 0700 "${canon_scratch_dir}"
   fi
 
+  local pre_stage_ctl_display pre_stage_rollback_cmd
+  pre_stage_ctl_display="$(_resolve_migrate_ctl_display "${canon_target_home}")"
+  pre_stage_rollback_cmd="$(_format_migrate_rollback_cmd "${pre_stage_ctl_display}" "${canon_state_dir}" "${canon_target_home}" "${skip_systemctl}")"
+
   local preflight_args=(
     upgrade preflight
     --legacy "${canon_from_data_dir}"
     --target-dir "${canon_target_data_dir}"
     --bundle "${canon_bundle_dir}"
-    "${version_args[@]}"
   )
+  if [ "${#version_args[@]}" -gt 0 ]; then
+    preflight_args+=("${version_args[@]}")
+  fi
   if [ "${#scratch_args[@]}" -gt 0 ]; then
     preflight_args+=("${scratch_args[@]}")
   fi
@@ -10884,8 +11060,10 @@ migrate_from_v1() {
     --legacy "${canon_from_data_dir}"
     --target "${canon_target_data_dir}"
     --bundle "${canon_bundle_dir}"
-    "${version_args[@]}"
   )
+  if [ "${#version_args[@]}" -gt 0 ]; then
+    run_args+=("${version_args[@]}")
+  fi
   if [ "${#scratch_args[@]}" -gt 0 ]; then
     run_args+=("${scratch_args[@]}")
   fi
@@ -10893,7 +11071,11 @@ migrate_from_v1() {
     run_args+=("${cpa_args[@]}")
   fi
   if ! "${v2_cpamp_bin}" "${run_args[@]}"; then
-    echo "Upgrade run failed; original 1.x files remain untouched. Run --rollback --state-dir ${canon_state_dir} to restore ${from_service}." >&2
+    if [ "${systemd_managed}" -eq 1 ]; then
+      echo "Upgrade run failed; original 1.x files remain untouched and 1.x service(s) remain stopped. Restore via: ${pre_stage_rollback_cmd}" >&2
+    else
+      echo "Upgrade run failed; original 1.x files remain untouched (service lifecycle skipped: ${lifecycle_skip_reason}). Record rollback state via: ${pre_stage_rollback_cmd}" >&2
+    fi
     exit 1
   fi
 
@@ -10905,8 +11087,10 @@ migrate_from_v1() {
     --legacy "${canon_from_data_dir}"
     --target "${canon_target_data_dir}"
     --bundle "${canon_bundle_dir}"
-    "${version_args[@]}"
   )
+  if [ "${#version_args[@]}" -gt 0 ]; then
+    reconcile_args+=("${version_args[@]}")
+  fi
   if [ "${#scratch_args[@]}" -gt 0 ]; then
     reconcile_args+=("${scratch_args[@]}")
   fi
@@ -10914,7 +11098,6 @@ migrate_from_v1() {
     reconcile_args+=("${cpa_args[@]}")
   fi
   reconcile_args+=(--json)
-
   local reconcile_code=0 reconcile_json="" reconcile_error_code=""
   local reconcile_code_re='"errorCode"[[:space:]]*:[[:space:]]*"([^"]+)"'
   local reconcile_ready_re='"ready"[[:space:]]*:[[:space:]]*true'
@@ -10931,7 +11114,11 @@ migrate_from_v1() {
     if ! [[ "${reconcile_json}" =~ ${reconcile_ready_re} ]] ||
       ! [[ "${reconcile_json}" =~ ${reconcile_recorded_true_re} ]] ||
       [ -n "${reconcile_error_code}" ]; then
-      echo "Reconcile returned exit 0 without a recorded ready report; originals remain stopped, run --rollback --state-dir ${canon_state_dir} to restore." >&2
+      if [ "${systemd_managed}" -eq 1 ]; then
+        echo "Reconcile returned exit 0 without a recorded ready report; originals remain stopped. Restore via: ${pre_stage_rollback_cmd}" >&2
+      else
+        echo "Reconcile returned exit 0 without a recorded ready report (service lifecycle skipped: ${lifecycle_skip_reason}). Record rollback state via: ${pre_stage_rollback_cmd}" >&2
+      fi
       exit 1
     fi
     _mig_phase="reconciled"
@@ -10939,10 +11126,18 @@ migrate_from_v1() {
     [ "${reconcile_error_code}" = "upgrade_reconcile_mismatch" ] &&
     [[ "${reconcile_json}" =~ ${reconcile_ready_re} ]] &&
     [[ "${reconcile_json}" =~ ${reconcile_recorded_false_re} ]]; then
-    echo "Reconciliation requires a recorded decision (upgrade_reconcile_mismatch). Opening Upgrade-only UI; no gaps have been silently accepted."
+    if [ "${systemd_managed}" -eq 1 ]; then
+      echo "Reconciliation requires a recorded decision (upgrade_reconcile_mismatch). Opening Upgrade-only UI; no gaps have been silently accepted."
+    else
+      echo "Reconciliation requires a recorded decision (upgrade_reconcile_mismatch); no gaps have been silently accepted. Service start was skipped (${lifecycle_skip_reason}); start ${v2_service_name} before opening the Upgrade UI."
+    fi
     _mig_phase="reconcile-pending"
   else
-    echo "Reconcile refused (${reconcile_error_code:-exit ${reconcile_code}}); originals remain stopped, run --rollback --state-dir ${canon_state_dir} to restore." >&2
+    if [ "${systemd_managed}" -eq 1 ]; then
+      echo "Reconcile refused (${reconcile_error_code:-exit ${reconcile_code}}); originals remain stopped. Restore via: ${pre_stage_rollback_cmd}" >&2
+    else
+      echo "Reconcile refused (${reconcile_error_code:-exit ${reconcile_code}}) (service lifecycle skipped: ${lifecycle_skip_reason}). Record rollback state via: ${pre_stage_rollback_cmd}" >&2
+    fi
     exit 1
   fi
   _write_migrate_manifest "${manifest_path}"
@@ -11005,6 +11200,13 @@ migrate_from_v1() {
     fi
   fi
 
+  local ctl_display
+  ctl_display="$(_resolve_migrate_ctl_display "${canon_target_home}")"
+  local q_ctl
+  q_ctl="$(_shell_quote_posix "${ctl_display}")"
+  local post_stage_rollback_cmd
+  post_stage_rollback_cmd="$(_format_migrate_rollback_cmd "${ctl_display}" "${canon_state_dir}" "${canon_target_home}" "${skip_systemctl}")"
+
   if [ -n "${systemctl_bin}" ]; then
     if [ "${from_service_was_enabled}" = "true" ]; then
       "${systemctl_bin}" disable "${from_service}" >/dev/null 2>&1 || true
@@ -11012,9 +11214,8 @@ migrate_from_v1() {
     if [ -n "${from_cpa_service}" ] && [ "${from_cpa_service_was_enabled}" = "true" ]; then
       "${systemctl_bin}" disable "${from_cpa_service}" >/dev/null 2>&1 || true
     fi
-    "${systemctl_bin}" start "${v2_service_name}"
-    if ! systemctl_unit_is_active_healthy "${systemctl_bin}" "${v2_service_name}"; then
-      echo "Failed to confirm active healthy state for ${v2_service_name}; run --rollback --state-dir ${canon_state_dir} to restore ${from_service}." >&2
+    if ! "${systemctl_bin}" start "${v2_service_name}" || ! systemctl_unit_is_active_healthy "${systemctl_bin}" "${v2_service_name}"; then
+      echo "Failed to start or confirm active healthy state for ${v2_service_name}; inspect logs with 'sudo journalctl -u ${v2_service_name} -n 100 --no-pager' or restore ${from_service} via: ${post_stage_rollback_cmd}" >&2
       exit 1
     fi
   fi
@@ -11029,21 +11230,75 @@ migrate_from_v1() {
   if [ -z "${ui_origin}" ]; then
     ui_origin="http://127.0.0.1:${http_port}"
   fi
-  local ctl_display="${canon_target_home}/cpampctl"
-  [ -x "${ctl_display}" ] || ctl_display="$0"
-
-  echo "Migration staged and v2 service started (${v2_service_name})."
-  echo "Listen address: ${http_addr}"
-  if [ -n "${_mig_effective_public_origin}" ] && _is_wildcard_listen_host "${http_host}"; then
-    echo "Note: local reverse-proxy setups can bind loopback via --http-addr 127.0.0.1:${http_port}."
+  local access_cmd="sudo ${q_ctl} access show"
+  if [ "${canon_target_home}" != "/opt/cpamp" ] || [ "${ctl_display}" != "${canon_target_home}/cpampctl" ]; then
+    access_cmd="${access_cmd} --home $(_shell_quote_posix "${canon_target_home}")"
   fi
-  echo "Upgrade UI: ${ui_origin}/.well-known/cpamp-bootstrap/ui"
-  echo "Authenticate with your existing 1.x Manager admin key to complete reconciliation (if pending), choose Managed/External CPA & routing prefixes, verify, and activate v2."
-  echo "Note: 'cpamp initialize' applies only to fresh empty installs, not 1.x migrations."
-  echo "Check status: ${ctl_display} status"
-  echo "Check access routes after activation: ${ctl_display} access show"
-  echo "Console verification note: requests to <control-prefix> require 'Accept: text/html' (e.g., curl -sI -H 'Accept: text/html' ${ui_origin}<control-prefix>)."
-  echo "Explicit rollback: ${ctl_display} migrate-from-v1 --state-dir ${canon_state_dir} --rollback"
+  if [ "${v2_service_name}" != "cpamp.service" ]; then
+    access_cmd="${access_cmd} --service-name $(_shell_quote_posix "${v2_service_name}")"
+  fi
+  if [ "${unit_dir}" != "/etc/systemd/system" ]; then
+    access_cmd="${access_cmd} --unit-dir $(_shell_quote_posix "${unit_dir}")"
+  fi
+
+  if [ "${systemd_managed}" -eq 1 ]; then
+    echo "Migration staged and v2 service started (${v2_service_name})."
+    echo "Target install home: ${canon_target_home}"
+    echo "Target data directory: ${canon_target_data_dir}"
+    echo "Target run directory: ${canon_target_run_dir}"
+    echo "Environment file: ${env_path}"
+    echo "Unit file: ${v2_unit_path}"
+    echo "Managed CPA config/auth (after Managed activation): ${resolved_runtime_root}/supervisor/destination/{config.yaml,auth/}"
+    echo "Managed CPA plugins/data: ${resolved_runtime_root}/gateway/{plugins/,data/}"
+    echo "Backup bundle: ${canon_bundle_dir}"
+    echo "Migration state: ${canon_state_dir}"
+    echo "Listen address: ${http_addr}"
+    if [ -n "${_mig_effective_public_origin}" ] && _is_wildcard_listen_host "${http_host}"; then
+      echo "Note: local reverse-proxy setups can bind loopback via --http-addr 127.0.0.1:${http_port}."
+    fi
+    echo "Upgrade UI: ${ui_origin}/.well-known/cpamp-bootstrap/ui"
+    echo "Authenticate with your existing 1.x Manager admin key to complete reconciliation (if pending), choose Managed/External CPA & routing prefixes, verify, and activate v2."
+    echo "Note: 'cpamp initialize' applies only to fresh empty installs, not 1.x migrations."
+    echo "Service lifecycle (authoritative): sudo systemctl status/restart/stop/start ${v2_service_name} (do not start another launcher via ${q_ctl} start alongside systemd)."
+    echo "Managed CPA logs: written to service logs (journalctl -u ${v2_service_name}) by default (logging-to-file: false); inspect with: sudo journalctl -u ${v2_service_name} -n 100 --no-pager"
+    echo "Note: root/service-owned runtime directories (${resolved_runtime_root}) require sudo to inspect."
+    echo "Check access routes after activation: ${access_cmd}"
+    echo "Console verification note: requests to <control-prefix> require 'Accept: text/html' (e.g., curl -sI -H 'Accept: text/html' ${ui_origin}<control-prefix>)."
+    echo "Explicit rollback: ${post_stage_rollback_cmd}"
+  else
+    echo "Migration files and systemd unit staged (${v2_service_name} at ${v2_unit_path}; ${lifecycle_skip_reason})."
+    echo "Lifecycle notice: service lifecycle (stopping 1.x services, starting ${v2_service_name}, and verifying Upgrade UI reachability) was NOT executed."
+    echo "Target install home: ${canon_target_home}"
+    echo "Target data directory: ${canon_target_data_dir}"
+    echo "Target run directory: ${canon_target_run_dir}"
+    echo "Environment file: ${env_path}"
+    echo "Unit file: ${v2_unit_path}"
+    echo "Managed CPA config/auth (after Managed activation): ${resolved_runtime_root}/supervisor/destination/{config.yaml,auth/}"
+    echo "Managed CPA plugins/data: ${resolved_runtime_root}/gateway/{plugins/,data/}"
+    echo "Backup bundle: ${canon_bundle_dir}"
+    echo "Migration state: ${canon_state_dir}"
+    echo "Listen address (configured): ${http_addr}"
+    if [ -n "${_mig_effective_public_origin}" ] && _is_wildcard_listen_host "${http_host}"; then
+      echo "Note: local reverse-proxy setups can bind loopback via --http-addr 127.0.0.1:${http_port}."
+    fi
+    echo "Next steps (required before opening the Upgrade UI):"
+    echo "  1. Ensure 1.x service(s) (${from_service}${from_cpa_service:+, ${from_cpa_service}}) are stopped and disabled if still running."
+    if _is_standard_systemd_unit_dir "${unit_dir}"; then
+      echo "  2. Load and start the staged systemd unit: sudo systemctl daemon-reload && sudo systemctl enable --now ${v2_service_name}"
+    else
+      echo "  2. Install ${v2_unit_path} into your systemd unit directory (e.g., /etc/systemd/system/${v2_service_name}) and run: sudo systemctl daemon-reload && sudo systemctl enable --now ${v2_service_name}"
+    fi
+    echo "     (The staged unit loads ${env_path} with resolved USAGE_DATA_DIR and CPAMP_RUN_DIR; do not launch bare ${q_ctl} start without those settings.)"
+    echo "  3. Once ${v2_service_name} is running and reachable, open the Upgrade UI at: ${ui_origin}/.well-known/cpamp-bootstrap/ui"
+    echo "     Authenticate with your existing 1.x Manager admin key to complete reconciliation (if pending), choose Managed/External CPA & routing prefixes, verify, and activate v2."
+    echo "Note: 'cpamp initialize' applies only to fresh empty installs, not 1.x migrations."
+    echo "If managed via systemd, use authoritative lifecycle controls: sudo systemctl status/restart/stop/start ${v2_service_name} (do not start another launcher via ${q_ctl} start alongside systemd)."
+    echo "Managed CPA logs: written to service logs (journalctl -u ${v2_service_name}) by default (logging-to-file: false); inspect with: sudo journalctl -u ${v2_service_name} -n 100 --no-pager"
+    echo "Note: root/service-owned runtime directories (${resolved_runtime_root}) require sudo to inspect."
+    echo "Check access routes after activation: ${access_cmd}"
+    echo "Console verification note: requests to <control-prefix> require 'Accept: text/html' (e.g., curl -sI -H 'Accept: text/html' ${ui_origin}<control-prefix>)."
+    echo "Explicit rollback: ${post_stage_rollback_cmd}"
+  fi
   if [ -n "${_mig_effective_public_origin}" ]; then
     local nginx_server_name nginx_server_name_note="" nginx_upstream
     nginx_server_name="$(_public_origin_host "${_mig_effective_public_origin}")"

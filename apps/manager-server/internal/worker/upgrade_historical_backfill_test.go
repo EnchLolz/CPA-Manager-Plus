@@ -1701,6 +1701,177 @@ func (h *hookHistoricalBackfillSource) Close() error {
 	return h.inner.Close()
 }
 
+func newRetryDelayFixture(t *testing.T) (st *store.Store, target, path string) {
+	t.Helper()
+	const cutoff = int64(1_770_000_000_000)
+	path, digest := createFrozenSourceDB(t, t.TempDir(), "usage.sqlite", []sourceEventFixture{
+		{ID: 1, EventHash: sha256StringHex("retry-1"), TimestampMS: cutoff - 2, Provider: "openai", Model: "gpt-5", InputTokens: 1, TotalTokens: 1},
+		{ID: 2, EventHash: sha256StringHex("retry-2"), TimestampMS: cutoff - 1, Provider: "openai", Model: "gpt-5", InputTokens: 2, TotalTokens: 2},
+	})
+	target = t.TempDir()
+	var err error
+	st, err = store.Open(filepath.Join(target, "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	initBackfillRow(t, st, model.UpgradeHistoricalBackfill{
+		Status: model.UpgradeBackfillStatusPending, SourcePath: path, SourceDBSHA256: digest,
+		SourceFingerprint: digest, HotWindowMS: 86400000, HotCutoffTimestampMS: cutoff,
+		SourceMinEventID: 1, SourceMaxEventID: 2, TotalSourceEvents: 2, UpdatedAtMS: cutoff,
+	})
+	return st, target, path
+}
+
+type retirementProbe struct {
+	*hookHistoricalBackfillSource
+	onRetire func()
+}
+
+func (p *retirementProbe) Retire(context.Context) error {
+	p.onRetire()
+	return nil
+}
+
+func TestUpgradeHistoricalBackfillVerificationRetryDelay(t *testing.T) {
+	st, target, _ := newRetryDelayFixture(t)
+	// Fail only the final write, after the cursor and all verification checks succeeded.
+	if _, err := st.SQLDB().Exec(`create trigger reject_completion before update on upgrade_historical_backfill
+		when old.status = 'verifying' and new.status = 'completed'
+		begin select raise(abort, 'completion write rejected'); end`); err != nil {
+		t.Fatal(err)
+	}
+	var pauses, retired, completed int
+	const sidecarAttempt = 4 // zero-based, after saturating the delay
+	w := NewUpgradeHistoricalBackfillWorker(st, UpgradeHistoricalBackfillOptions{
+		InitialDelay: -1, BatchInterval: -1, ForbiddenTargetDir: target,
+		OnCompleted: func() { completed++ },
+		SourceFactory: func(path string) HistoricalBackfillSource {
+			return &retirementProbe{
+				hookHistoricalBackfillSource: &hookHistoricalBackfillSource{
+					inner: NewLocalReadOnlyBackfillSource(path, target),
+					onVerifyFinalIntegrity: func(context.Context, string) error {
+						if pauses == sidecarAttempt {
+							return ErrBackfillSourceSidecarPresent
+						}
+						return nil
+					},
+				},
+				onRetire: func() { retired++ },
+			}
+		},
+	})
+	wantMinutes := []int{1, 2, 3, 3, 1, 1, 2}
+	w.run(context.Background(), func(ctx context.Context, delay time.Duration) bool {
+		if pauses >= len(wantMinutes) || delay != time.Duration(wantMinutes[pauses])*time.Minute {
+			t.Fatalf("verification pause %d: unexpected delay %v", pauses+1, delay)
+		}
+		wantError := "completion write rejected"
+		if pauses == sidecarAttempt {
+			wantError = ErrBackfillSourceSidecarPresent.Error()
+		}
+		rec, found, err := w.repo.Get(ctx)
+		if err != nil || !found || rec.Status != model.UpgradeBackfillStatusPaused || !strings.Contains(rec.LastError, wantError) {
+			t.Fatalf("pause %d: status=%s lastError=%q err=%v", pauses+1, rec.Status, rec.LastError, err)
+		}
+		if rec.CursorSourceEventID != 2 || rec.BackfilledEvents != 2 || rec.VerifiedAtMS != nil || rec.CompletedAtMS != nil || retired != 0 || completed != 0 {
+			t.Fatalf("pause %d: cursor=%d backfilled=%d retired=%d completed=%d", pauses+1, rec.CursorSourceEventID, rec.BackfilledEvents, retired, completed)
+		}
+		pauses++
+		if pauses == len(wantMinutes) {
+			if _, err := st.SQLDB().Exec(`drop trigger reject_completion`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return true
+	})
+	rec, found, err := w.repo.Get(context.Background())
+	if err != nil || !found || rec.Status != model.UpgradeBackfillStatusCompleted || rec.VerifiedAtMS == nil || rec.CompletedAtMS == nil || rec.SkippedDuplicateEvents != 0 || pauses != len(wantMinutes) || retired != 1 || completed != 1 {
+		t.Fatalf("status=%s pauses=%d retired=%d completed=%d err=%v", rec.Status, pauses, retired, completed, err)
+	}
+}
+
+func TestUpgradeHistoricalBackfillRetryDelayTracksCommittedProgress(t *testing.T) {
+	st, target, path := newRetryDelayFixture(t)
+	if err := os.Rename(path, path+".good"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("changed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(query string) {
+		t.Helper()
+		if _, err := st.SQLDB().Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`create trigger pause_commit before insert on usage_events begin select raise(abort, 'pause commit'); end`)
+	var pauses int
+	w := NewUpgradeHistoricalBackfillWorker(st, UpgradeHistoricalBackfillOptions{
+		InitialDelay: -1, BatchInterval: -1, BatchSize: 1, ForbiddenTargetDir: target,
+		SourceFactory: func(p string) HistoricalBackfillSource {
+			return &hookHistoricalBackfillSource{
+				inner: NewLocalReadOnlyBackfillSource(p, target),
+				onReadBatch: func(_, _, _ int64, _ int) ([]HistoricalBackfillRow, error, bool) {
+					switch pauses {
+					case 4:
+						return nil, fmt.Errorf("reader: %w", ErrBackfillSourceUnavailable), true
+					case 7:
+						return nil, fmt.Errorf("reader: %w", ErrBackfillSourceSidecarPresent), true
+					case 10:
+						return nil, errors.New("SQLITE_BUSY"), true
+					}
+					return nil, nil, false
+				},
+			}
+		},
+	})
+	// Keep real source opens, SQLite commits and verification; replace only the wait.
+	// Each transient read failure follows an elevated delay. The next failed
+	// commit must start at one minute before increasing again.
+	wantMinutes := []int{
+		1, 2, 3, 3, // bad digest
+		1, 1, 2, // unavailable, then two failed commits
+		1, 1, 2, // sidecar, then two failed commits
+		1, 1, 2, // busy, then two failed commits
+		1, // first failure after advancing the cursor
+	}
+	w.run(context.Background(), func(ctx context.Context, delay time.Duration) bool {
+		if pauses >= len(wantMinutes) || delay != time.Duration(wantMinutes[pauses])*time.Minute {
+			t.Fatalf("pause %d: unexpected delay %v", pauses+1, delay)
+		}
+		pauses++
+		rec, found, err := w.repo.Get(ctx)
+		var cursor int64
+		if pauses == len(wantMinutes) {
+			cursor = 1
+		}
+		if err != nil || !found || rec.Status != model.UpgradeBackfillStatusPaused || rec.CursorSourceEventID != cursor || rec.VerifiedAtMS != nil {
+			t.Fatalf("pause %d: status=%s cursor=%d err=%v", pauses, rec.Status, rec.CursorSourceEventID, err)
+		}
+		switch pauses {
+		case 4:
+			if err := os.Rename(path+".good", path); err != nil {
+				t.Fatal(err)
+			}
+		case 8:
+			if !strings.Contains(rec.LastError, ErrBackfillSourceSidecarPresent.Error()) {
+				t.Fatalf("expected sidecar pause, got %q", rec.LastError)
+			}
+		case len(wantMinutes) - 1:
+			exec(`drop trigger pause_commit`)
+			exec(`create trigger pause_commit before insert on usage_events when new.total_tokens = 2 begin select raise(abort, 'pause commit'); end`)
+		case len(wantMinutes):
+			exec(`drop trigger pause_commit`)
+		}
+		return true
+	})
+	rec, found, err := w.repo.Get(context.Background())
+	if err != nil || !found || pauses != len(wantMinutes) || rec.Status != model.UpgradeBackfillStatusCompleted || rec.BackfilledEvents != 2 || rec.SkippedDuplicateEvents != 0 || rec.VerifiedAtMS == nil {
+		t.Fatalf("pauses=%d status=%s backfilled=%d skipped=%d err=%v", pauses, rec.Status, rec.BackfilledEvents, rec.SkippedDuplicateEvents, err)
+	}
+}
+
 func TestUpgradeHistoricalBackfillVerifySidecarPauseAndRecovery(t *testing.T) {
 	const dayMS = int64(86_400_000)
 	day1 := int64(1_770_000_000_000) / dayMS * dayMS
