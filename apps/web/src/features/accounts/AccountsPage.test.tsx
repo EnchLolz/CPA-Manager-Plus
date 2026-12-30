@@ -14799,6 +14799,205 @@ describe('AccountsPage replacement flows', () => {
     expect(mocks.getAccountWindowUsage).toHaveBeenCalledTimes(1);
   });
 
+  const prepareQuotaDetail = () => {
+    const file = makeCodexFile('codex.json', 'auth-1', 'codex@example.com');
+    mocks.files = [file];
+    mocks.location = { pathname: '/accounts', search: '?account=codex.json%00auth-1&tab=quota' };
+    mocks.panelFeatureAvailability = {
+      checking: false,
+      managerServiceBase: 'http://manager.local:18317',
+      requestMonitoringAvailable: true,
+      serverCodexInspectionAvailable: false,
+    };
+    const now = Date.now();
+    const quotaWindow = makeCodexQuotaWindow({ resetAtMs: now + 4 * 60 * 60 * 1000 });
+    mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(file, {
+      status: 'success',
+      quotaInventoryObserved: true,
+      fetchedAtMs: now - 1000,
+      windows: [quotaWindow],
+    });
+    const mockNewQuotaHeaders = () => {
+      mocks.getHeaderSnapshots.mockImplementation(async () => ({
+        generated_at_ms: Date.now(),
+        from_ms: now,
+        to_ms: Date.now(),
+        items: [
+          {
+            event_hash: String(Date.now()),
+            timestamp_ms: Date.now(),
+            model: CODEX_MAIN_MODEL,
+            auth_file_snapshot: file.name,
+            auth_index: 'auth-1',
+            account_snapshot: 'codex@example.com',
+            auth_provider_snapshot: 'codex',
+            header_quota_used_percent: 30,
+            header_quota_recover_at_ms: quotaWindow.resetAtMs,
+          },
+        ],
+      }));
+    };
+    return { mockNewQuotaHeaders, quotaWindow, now };
+  };
+
+  it('coalesces passive polls into one follow-up when the quota header stays unchanged', async () => {
+    vi.useFakeTimers();
+    const { now } = prepareQuotaDetail();
+    const slow = createDeferred<AccountQuotaSnapshotQueryResponse>();
+    const query = vi.mocked(accountQuotaSnapshotApi.query);
+    query.mockImplementationOnce(() => slow.promise);
+    await renderAccountsPage();
+    await flushPromises();
+    const signal = query.mock.calls[0][4];
+
+    for (let poll = 0; poll < 2; poll++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+    }
+    expect(mocks.getHeaderSnapshots).toHaveBeenCalledTimes(3);
+    expect(signal?.aborted).toBe(false);
+    expect(query).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      slow.resolve({ generated_at_ms: now, items: [] });
+      await slow.promise;
+    });
+    await flushPromises();
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
+  it('finishes a slow quota detail read across passive polls and coalesces new headers', async () => {
+    vi.useFakeTimers();
+    const { mockNewQuotaHeaders, now } = prepareQuotaDetail();
+    // Keep the deep-linked row off the list so only the drawer issues snapshot reads.
+    mocks.location.search += '&search=another-account';
+    mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+      generated_at_ms: Date.now(),
+      items: request.windows.map((target) => ({
+        ...target,
+        matched: true,
+        total_requests: 10,
+        success_calls: 10,
+        failure_calls: 0,
+        total_tokens: 50_000,
+        total_cost: 0.5,
+        success_rate: 1,
+        last_seen_ms: now,
+        scope_match_status: 'complete',
+        unmatched_requests: 0,
+        sync_status: 'ready',
+      })),
+    }));
+    const slow = createDeferred<AccountQuotaSnapshotQueryResponse>();
+    const query = vi.mocked(accountQuotaSnapshotApi.query);
+    const catchUp = createDeferred<AccountQuotaSnapshotQueryResponse>();
+    query.mockImplementationOnce(() => slow.promise).mockImplementationOnce(() => catchUp.promise);
+    const renderer = await renderAccountsPage();
+    await flushPromises();
+    const signal = query.mock.calls[0][4];
+    expect(signal?.aborted).toBe(false);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(signal?.aborted).toBe(false);
+    expect(query).toHaveBeenCalledTimes(1);
+
+    mockNewQuotaHeaders();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(signal?.aborted).toBe(false);
+
+    await act(async () => {
+      slow.resolve({ generated_at_ms: now, items: [] });
+      await slow.promise;
+    });
+    await flushPromises();
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(accountQuotaSnapshotApi.write).mock.lastCall?.[2]).toContainEqual(
+      expect.objectContaining({
+        observation: expect.objectContaining({ source_observation_id: String(Date.now()) }),
+      })
+    );
+    expect(readText(renderer.root.findByType(AccountQuotaTab))).toContain('$0.50');
+    await act(async () => {
+      catchUp.resolve({ generated_at_ms: Date.now(), items: [] });
+      await catchUp.promise;
+    });
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
+  it('syncs new list headers independently while the quota drawer is still loading', async () => {
+    vi.useFakeTimers();
+    const { mockNewQuotaHeaders } = prepareQuotaDetail();
+    const slow = createDeferred<AccountQuotaSnapshotQueryResponse>();
+    const query = vi.mocked(accountQuotaSnapshotApi.query);
+    query.mockImplementationOnce(() => slow.promise);
+    const renderer = await renderAccountsPage();
+    await flushPromises();
+    mockNewQuotaHeaders();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(query.mock.calls[0][4]?.aborted).toBe(false);
+    expect(query.mock.calls.length).toBeGreaterThan(1);
+    expect(vi.mocked(accountQuotaSnapshotApi.write).mock.lastCall?.[2]).toContainEqual(
+      expect.objectContaining({
+        observation: expect.objectContaining({ source_observation_id: String(Date.now()) }),
+      })
+    );
+    const reads = query.mock.calls.length;
+    await act(async () => {
+      findHostButtonByText(renderer, 'accounts.detail_tab_overview').props.onClick();
+    });
+    expect(query.mock.calls[0][4]?.aborted).toBe(true);
+    await act(async () => {
+      slow.resolve({ generated_at_ms: Date.now(), items: [] });
+      await slow.promise;
+    });
+    expect(query).toHaveBeenCalledTimes(reads);
+  });
+
+  it('lets an explicit quota refresh supersede a slow read and discards late results', async () => {
+    installCodexQuotaStoreMutationMock();
+    const { quotaWindow } = prepareQuotaDetail();
+    const quotaFetch = vi.spyOn(CODEX_CONFIG, 'fetchQuota').mockResolvedValue({
+      ...makeCodexQuotaData(),
+      windows: [quotaWindow],
+    });
+    const slow = createDeferred<AccountQuotaSnapshotQueryResponse>();
+    const query = vi.mocked(accountQuotaSnapshotApi.query);
+    query.mockImplementationOnce(() => slow.promise);
+    const renderer = await renderAccountsPage();
+    await flushPromises();
+    const first = query.mock.calls[0][4];
+    expect(first?.aborted).toBe(false);
+    await act(async () => {
+      const refresh = renderer.root
+        .findByType(Drawer)
+        .findAllByType(Button)
+        .find((node) => readText(node.props.children).includes('accounts.refresh_quota'));
+      if (!refresh) throw new Error('Detail quota refresh button not found');
+      refresh.props.onClick();
+    });
+    await flushPromises();
+    expect(quotaFetch).toHaveBeenCalledTimes(1);
+    expect(first?.aborted).toBe(true);
+    expect(query).toHaveBeenCalledTimes(2);
+    const calls = mocks.getAccountWindowUsage.mock.calls.length;
+    expect(calls).toBeGreaterThan(0);
+    await act(async () => {
+      slow.resolve({ generated_at_ms: Date.now(), items: [] });
+      await slow.promise;
+    });
+    expect(mocks.getAccountWindowUsage).toHaveBeenCalledTimes(calls);
+  });
+
   it('reloads lifecycle and window usage after detail quota refresh without loading history', async () => {
     const file = makeCodexFile('codex-refresh.json', 'auth-refresh', 'refresh@example.com');
     mocks.files = [file];

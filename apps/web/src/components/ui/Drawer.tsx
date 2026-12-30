@@ -13,6 +13,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { useIsRouteActive } from '@/router/routeActivity';
 import { IconX } from './icons';
+import { isImeComposingKeyEvent } from './imeGuard';
 import {
   acquireOverlayScrollLock,
   getOverlayFocusableElements,
@@ -41,6 +42,7 @@ interface DrawerProps {
 type DrawerPhase = 'closed' | 'entering' | 'closing';
 
 const CLOSE_ANIMATION_DURATION = 280;
+const CLOSE_RECONCILE_DELAY = 100;
 
 export function Drawer({
   open,
@@ -68,7 +70,9 @@ export function Drawer({
   phaseRef.current = phase;
   const isRouteActiveRef = useRef(isRouteActive);
   isRouteActiveRef.current = isRouteActive;
+  const mountedRef = useRef(true);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeRequestPendingRef = useRef(false);
   const closeRequestTokenRef = useRef(0);
   const internalCloseCompletedRef = useRef(false);
@@ -79,6 +83,8 @@ export function Drawer({
   onCloseRef.current = onClose;
   const onBeforeCloseRef = useRef(onBeforeClose);
   onBeforeCloseRef.current = onBeforeClose;
+  const closeDisabledRef = useRef(closeDisabled);
+  closeDisabledRef.current = closeDisabled;
   const panelRef = useRef<HTMLDivElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const overlayPointerIdsRef = useRef<Set<number>>(new Set());
@@ -86,15 +92,39 @@ export function Drawer({
   const getFocusableElements = useCallback(() => getOverlayFocusableElements(panelRef.current), []);
 
   const startClose = useCallback((notifyParent: boolean) => {
-    if (closeTimerRef.current !== null || phaseRef.current === 'closed') return;
+    if (closeTimerRef.current !== null || (!openRef.current && phaseRef.current === 'closed')) {
+      return;
+    }
+    if (reconcileTimerRef.current !== null) {
+      globalThis.clearTimeout(reconcileTimerRef.current);
+      reconcileTimerRef.current = null;
+    }
     setPhase('closing');
     closeTimerRef.current = globalThis.setTimeout(() => {
       closeTimerRef.current = null;
+      if (notifyParent && closeDisabledRef.current && openRef.current) {
+        internalCloseCompletedRef.current = false;
+        setPhase('entering');
+        return;
+      }
       if (notifyParent && openRef.current) {
         // Keep closing state until parent flips `open` to false so async `onClose`
         // (such as URL search-param updates) never flashes the drawer back open.
+        // If the parent declines to close, reconcile back to `entering` after a short grace window.
         internalCloseCompletedRef.current = true;
-        onCloseRef.current();
+        try {
+          onCloseRef.current();
+        } finally {
+          if (openRef.current && internalCloseCompletedRef.current) {
+            reconcileTimerRef.current = globalThis.setTimeout(() => {
+              reconcileTimerRef.current = null;
+              if (openRef.current && internalCloseCompletedRef.current) {
+                internalCloseCompletedRef.current = false;
+                setPhase('entering');
+              }
+            }, CLOSE_RECONCILE_DELAY);
+          }
+        }
       } else {
         internalCloseCompletedRef.current = false;
         setPhase('closed');
@@ -104,6 +134,10 @@ export function Drawer({
 
   useEffect(() => {
     let cancelled = false;
+    if (reconcileTimerRef.current !== null) {
+      globalThis.clearTimeout(reconcileTimerRef.current);
+      reconcileTimerRef.current = null;
+    }
 
     if (previousOpenRef.current !== effectiveOpen) {
       previousOpenRef.current = effectiveOpen;
@@ -150,10 +184,40 @@ export function Drawer({
   }, [effectiveOpen, isRouteActive, startClose]);
 
   useEffect(() => {
+    if (!closeDisabled || !effectiveOpen) return;
+    closeRequestTokenRef.current += 1;
+    closeRequestPendingRef.current = false;
+    const wasClosing =
+      phaseRef.current === 'closing' ||
+      closeTimerRef.current !== null ||
+      internalCloseCompletedRef.current;
+    if (closeTimerRef.current !== null) {
+      globalThis.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    if (reconcileTimerRef.current !== null) {
+      globalThis.clearTimeout(reconcileTimerRef.current);
+      reconcileTimerRef.current = null;
+    }
+    internalCloseCompletedRef.current = false;
+    if (wasClosing) {
+      queueMicrotask(() => {
+        if (!mountedRef.current || !openRef.current || closeTimerRef.current !== null) return;
+        setPhase('entering');
+      });
+    }
+  }, [closeDisabled, effectiveOpen]);
+
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       closeRequestTokenRef.current += 1;
       if (closeTimerRef.current !== null) {
         globalThis.clearTimeout(closeTimerRef.current);
+      }
+      if (reconcileTimerRef.current !== null) {
+        globalThis.clearTimeout(reconcileTimerRef.current);
       }
     };
   }, []);
@@ -174,7 +238,14 @@ export function Drawer({
     try {
       const guard = onBeforeCloseRef.current;
       const allowed = guard ? await guard() : true;
-      if (closeRequestTokenRef.current !== requestToken || allowed === false) return;
+      if (
+        closeRequestTokenRef.current !== requestToken ||
+        allowed === false ||
+        closeDisabledRef.current ||
+        !openRef.current
+      ) {
+        return;
+      }
       startClose(true);
     } catch {
       // 关闭前检查失败时保持抽屉打开，避免意外丢失用户输入。
@@ -266,6 +337,7 @@ export function Drawer({
           !token ||
           hasOpenModal() ||
           event.defaultPrevented ||
+          isImeComposingKeyEvent(event) ||
           !isTopmostDrawer(token)
         ) {
           return;

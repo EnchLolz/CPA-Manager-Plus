@@ -468,6 +468,7 @@ func fileContentDigest(ctx context.Context, path string) (string, error) {
 // partial destination for the caller's cleanup.
 func copyChunks(ctx context.Context, destination io.Writer, source io.Reader) (int64, error) {
 	buffer := make([]byte, digestChunkSize)
+	progress := byteProgressFromContext(ctx)
 	var total int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -477,6 +478,9 @@ func copyChunks(ctx context.Context, destination io.Writer, source io.Reader) (i
 		if n > 0 {
 			written, writeErr := destination.Write(buffer[:n])
 			total += int64(written)
+			if written > 0 && progress != nil {
+				progress.addBytes(int64(written))
+			}
 			if writeErr != nil {
 				return total, writeErr
 			}

@@ -348,19 +348,28 @@ export async function runV8WithFallback<T>(options: {
   isConfigLeaf?: boolean;
   onOmittedConfigLeaf?: (error: unknown) => T | Promise<T>;
 }): Promise<T> {
+  const startEpoch = apiClient.getConnectionEpoch?.();
+  const assertCurrentConnection = () => {
+    if (startEpoch !== undefined && apiClient.getConnectionEpoch() !== startEpoch) {
+      throw new Error('Connection changed during v8 fallback operation');
+    }
+  };
+
+  // Check before starting a new step, not after a write has been confirmed.
   try {
     return await options.v8();
   } catch (error) {
     await normalizeV8FallbackErrorPayload(error);
-    if (options.isConfigLeaf && isOmittedV8ConfigLeafError(error)) {
-      if (options.onOmittedConfigLeaf) {
-        return options.onOmittedConfigLeaf(error);
-      }
-      throw error;
+    if (options.isConfigLeaf && options.onOmittedConfigLeaf && isOmittedV8ConfigLeafError(error)) {
+      assertCurrentConnection();
+      return options.onOmittedConfigLeaf(error);
     }
     if (isSafeV8FallbackError(error, { isConfigLeaf: options.isConfigLeaf })) {
+      // Invoke v0 synchronously after the check so the client captures this same epoch.
+      assertCurrentConnection();
       return options.v0();
     }
+    // Preserve terminal HTTP errors, including 401 after the client's own logout event.
     throw error;
   }
 }

@@ -264,14 +264,14 @@ func copyInDeferred(
 		return Result{}, newUpgradeError(UpgradeErrorCode(code), detail, nil)
 	}
 
-	before, err := fingerprintSource(ctx, sourceRoot)
+	before, err := fingerprintSource(withByteProgress(ctx, options.Progress, StageCopyInFingerprint, 0), sourceRoot)
 	if err != nil {
 		return Result{}, sourceFingerprintError(ctx, err,
 			"the 1.x source changed while it was being fingerprinted; nothing was copied and nothing was recorded")
 	}
 	result.SourceFingerprintBefore = before.Digest
 
-	sourceSnapshot, err := openFencedSnapshot(ctx, sourceDBPath, options.ScratchDir, options.Lock)
+	sourceSnapshot, err := openFencedSnapshot(withByteProgress(ctx, options.Progress, StageCopyInSnapshot, 0), sourceDBPath, options.ScratchDir, options.Lock)
 	if err != nil {
 		if ctx.Err() != nil {
 			return Result{}, ctx.Err()
@@ -297,6 +297,7 @@ func copyInDeferred(
 	defer func() { _ = closeSourceSnapshot() }()
 
 	sourceDB := sourceSnapshot.DB()
+	reportProgressStage(options.Progress, StageCopyInSchema)
 	if err := quickCheckSource(ctx, sourceDB); err != nil {
 		return Result{}, newUpgradeError(UpgradeErrorCode(CodeSourceUnreadable),
 			fmt.Sprintf("source database failed quick_check: %v", err), err)
@@ -328,7 +329,7 @@ func copyInDeferred(
 	}
 
 	nowMS := time.Now().UTC().UnixMilli()
-	stats, err := inspectDeferredSourceStats(ctx, sourceDB, sourceDBPath, sourceSchema, hotWindow.Milliseconds(), nowMS)
+	stats, err := inspectDeferredSourceStats(withByteProgress(ctx, options.Progress, StageCopyInInspectDeferred, before.Bytes), sourceDB, sourceDBPath, sourceSchema, hotWindow.Milliseconds(), nowMS)
 	if err != nil {
 		return Result{}, err
 	}
@@ -341,6 +342,7 @@ func copyInDeferred(
 		TotalEvents:    stats.totalSourceEvents,
 		RetainedCounts: stats.retainedCounts,
 	}
+	reportProgressStage(options.Progress, StageCopyInThinBackup)
 	thinManifest, digest, err := ensureThinBackup(ctx, sourceRoot, bundleDir, sourceDBRef)
 	if err != nil {
 		return Result{}, err
@@ -362,7 +364,7 @@ func copyInDeferred(
 	}
 
 	stagedDBPath := filepath.Join(deferredDir, databaseFileName)
-	hotCopied, err := buildDeferredStagedDatabase(ctx, sourceDB, sourceSchema, sourceDBPath, before.Digest, stagedDBPath, hotWindow.Milliseconds(), stats, nowMS)
+	hotCopied, err := buildDeferredStagedDatabase(ctx, sourceDB, sourceSchema, sourceDBPath, before.Digest, stagedDBPath, hotWindow.Milliseconds(), stats, nowMS, options.Progress)
 	if err != nil {
 		return Result{}, err
 	}
@@ -379,7 +381,7 @@ func copyInDeferred(
 		return Result{}, fmt.Errorf("close 1.x source snapshot: %w", closeErr)
 	}
 
-	after, err := fingerprintSource(ctx, sourceRoot)
+	after, err := fingerprintSource(withByteProgress(ctx, options.Progress, StageCopyInVerifySource, before.Bytes), sourceRoot)
 	if err != nil {
 		if rollbackErr := rollbackMaterializedThin(context.WithoutCancel(ctx), paths, moved, thinManifest); rollbackErr != nil {
 			return Result{}, unresumable("the source failed validation and materialized members could not be safely removed; preserve the target, marker and verified thin backup for manual recovery", rollbackErr)
@@ -397,6 +399,7 @@ func copyInDeferred(
 	}
 	result.SourceFingerprintAfter = after.Digest
 
+	reportProgressStage(options.Progress, StageCopyInMigrate)
 	recorded, alreadyRecorded, err := recordAndCheckpointDeferredDatabase(ctx, paths, deferredDir, stagedDBPath, result)
 	if err != nil {
 		return Result{}, err
@@ -419,6 +422,7 @@ func copyInDeferred(
 	if err := copyinmarker.DatabaseSidecarsAbsent(paths.Database); err != nil {
 		return Result{}, unresumable("an unexpected database sidecar arrived before publication; preserve the target and marker for recovery", err)
 	}
+	reportProgressStage(options.Progress, StageCopyInPublish)
 	if err := publishDatabase(stagedDBPath, paths.Database); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return Result{}, unresumable("an unexpected database arrived before publication; preserve the existing target and marker for recovery", err)
@@ -946,6 +950,7 @@ func buildDeferredStagedDatabase(
 	hotWindowMS int64,
 	stats deferredSourceStats,
 	nowMS int64,
+	progress ProgressReporter,
 ) (int64, error) {
 	targetDB, err := managersqlite.Open(stagedDBPath)
 	if err != nil {
@@ -996,7 +1001,12 @@ func buildDeferredStagedDatabase(
 	}
 
 	// 2. Copy hot-window usage_events + usage_event_identity_ledger in ascending id order.
-	hotCopied, hotMaxID, err := copyHotUsageEventsTx(ctx, sourceDB, tx, sourceSchema, stats.sourceMaxEventID, stats.hotCutoffMS, nowMS)
+	hotTotal := stats.totalSourceEvents - stats.coldCount
+	if hotTotal < 0 {
+		hotTotal = 0
+	}
+	reportProgress(progress, ProgressEvent{Stage: StageCopyInCopyHotEvents, RowsTotal: hotTotal})
+	hotCopied, hotMaxID, err := copyHotUsageEventsTx(ctx, sourceDB, tx, sourceSchema, stats.sourceMaxEventID, stats.hotCutoffMS, nowMS, hotTotal, progress)
 	if err != nil {
 		return 0, fmt.Errorf("copy hot usage events: %w", err)
 	}
@@ -1412,6 +1422,8 @@ func copyHotUsageEventsTx(
 	sourceMaxEventID int64,
 	hotCutoffMS int64,
 	nowMS int64,
+	hotTotal int64,
+	progress ProgressReporter,
 ) (int64, int64, error) {
 	if sourceMaxEventID <= 0 {
 		return 0, 0, nil
@@ -1567,6 +1579,11 @@ func copyHotUsageEventsTx(
 				hotMaxID = r.id
 			}
 		}
+		reportProgress(progress, ProgressEvent{
+			Stage:     StageCopyInCopyHotEvents,
+			RowsDone:  hotCopied,
+			RowsTotal: hotTotal,
+		})
 
 		if len(batchBuffer) < deferredHotBatchSize {
 			break

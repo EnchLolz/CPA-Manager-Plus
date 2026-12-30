@@ -386,14 +386,14 @@ check_deferred_backfill_gate() {
     fi
   else
     if [ -n "$diag_err_file" ]; then
-      status_json="$(docker run --rm --network none --user 0:0 \
+      status_json="$(docker run --rm --no-healthcheck --network none --user 0:0 \
         --mount "type=volume,src=$data_volume,dst=/src-data,readonly" \
         --entrypoint /bin/sh "$target_image" \
         -ceu 'if [ ! -e /src-data/usage.sqlite ] && [ ! -L /src-data/usage.sqlite ]; then printf "%s\n" "{\"recorded\":false}"; exit 0; fi; exec /usr/local/bin/cpamp upgrade status --json --db-path /src-data/usage.sqlite' 2>"$diag_err_file")" || status_rc=$?
       status_err="$(cat "$diag_err_file" 2>/dev/null || true)"
       rm -f "$diag_err_file"
     else
-      status_json="$(docker run --rm --network none --user 0:0 \
+      status_json="$(docker run --rm --no-healthcheck --network none --user 0:0 \
         --mount "type=volume,src=$data_volume,dst=/src-data,readonly" \
         --entrypoint /bin/sh "$target_image" \
         -ceu 'if [ ! -e /src-data/usage.sqlite ] && [ ! -L /src-data/usage.sqlite ]; then printf "%s\n" "{\"recorded\":false}"; exit 0; fi; exec /usr/local/bin/cpamp upgrade status --json --db-path /src-data/usage.sqlite' 2>&1)" || status_rc=$?
@@ -430,7 +430,7 @@ run_storage_check() {
   [ -z "$expect_id" ] || args+=(--expect-storage-id "$expect_id")
   [ -z "${6:-}" ] || args+=("--promote-migration-stage=$6")
   args+=(--json)
-  if ! out_json="$(docker run --rm --network none --user 0:0 \
+  if ! out_json="$(docker run --rm --no-healthcheck --network none --user 0:0 \
     --mount "type=bind,src=$host_dir,dst=/data" \
     --entrypoint /usr/local/bin/cpamp-launcher \
     "$img" storage-check "${args[@]}" 2>&1)"; then
@@ -639,7 +639,7 @@ rollback_failed_migrate() {
   if [ -n "$stage" ]; then
     case "$stage" in
       .cpamp-migrate-staging-[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9])
-        docker run --rm --network none --user 0:0 \
+        docker run --rm --no-healthcheck --network none --user 0:0 \
           --mount "type=bind,src=$target_data_dir,dst=/dst" --entrypoint /bin/sh "$target_image" \
           -ceu 'cd /dst; [ "$(stat -c %d:%i "$1")" = "$2" ] && rm -rf -- "$1"' sh "$stage" "$stage_key" || incomplete=1 ;;
       *) incomplete=1 ;;
@@ -780,7 +780,7 @@ cmd_migrate() {
   check_deferred_backfill_gate "$container_id" "$container_running" "$data_volume" "$target_image"
 
   if [ -n "$runtime_volume" ]; then
-    docker run --rm --network none --user 0:0 \
+    docker run --rm --no-healthcheck --network none --user 0:0 \
       --mount "type=volume,src=$data_volume,dst=/src-data,readonly" \
       --entrypoint /bin/sh "$target_image" \
       -ceu '[ ! -e /src-data/runtime ] || { [ -d /src-data/runtime ] && [ ! -L /src-data/runtime ] && [ -z "$(ls -A /src-data/runtime)" ]; } || { echo "Refusing split-volume migration: source data volume already has non-empty /runtime" >&2; exit 1; }' ||
@@ -829,7 +829,7 @@ cmd_migrate() {
   fi
 
   local allocation
-  allocation="$(docker run --rm --network none --user 0:0 \
+  allocation="$(docker run --rm --no-healthcheck --network none --user 0:0 \
     --mount "type=bind,src=$target_data_dir,dst=/dst" --entrypoint /bin/sh "$target_image" -ceu '
       cd /dst
       entries=$(LC_ALL=C ls -A -- . && printf .) || exit 1
@@ -873,7 +873,7 @@ cmp "$work/source" "$work/copied" || { echo "copied entry tree mismatch" >&2; ex
     if [ "$subdir" = data ]; then vol="$data_volume"; else vol="$runtime_volume"; fi
     [ -n "$vol" ] || continue
     say "Copying $vol into private staging (tar --numeric-owner)..."
-    docker run --rm --network none --user 0:0 \
+    docker run --rm --no-healthcheck --network none --user 0:0 \
       --mount "type=volume,src=$vol,dst=/src-data,readonly" \
       --mount "type=bind,src=$target_data_dir/$stage/tree,dst=/dst-data" \
       --entrypoint /bin/sh "$target_image" -ceu "$tar_copy_script" sh "$subdir" || rollback_failed_migrate "Copying $vol failed"

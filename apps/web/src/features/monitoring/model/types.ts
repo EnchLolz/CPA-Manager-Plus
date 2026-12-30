@@ -429,6 +429,8 @@ export interface UseMonitoringDataReturn {
   coverage?: MonitoringAnalyticsCoverage;
   lastRefreshedAt: Date | null;
   isTransitioningScope: boolean;
+  analyticsInvalidated?: boolean;
+  analyticsError?: string;
   hasPresentationSnapshot: boolean;
   refreshMeta: (showLoading?: boolean) => Promise<MonitoringMetaPayload | null>;
   refreshInvalidatedAnalytics: () => Promise<void>;

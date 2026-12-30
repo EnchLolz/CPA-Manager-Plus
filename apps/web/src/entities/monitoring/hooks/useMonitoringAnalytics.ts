@@ -16,6 +16,7 @@ import {
   DEFAULT_SWR_STALE_TIME_MS,
   buildSwrScopeKey,
   captureSwrWriteToken,
+  getSwrEntrySnapshot,
   isSwrWriteTokenValid,
   readSwrSnapshot,
   serializeSwrQueryKey,
@@ -27,7 +28,6 @@ import {
 
 const DEFAULT_REFRESH_THROTTLE_MS = 5_000;
 const MAX_SWR_INVALIDATION_RETRIES = 3;
-const noopSwrListener = () => {};
 export interface UseMonitoringAnalyticsParams {
   fromMs?: number | null;
   toMs?: number | null;
@@ -59,6 +59,7 @@ export interface UseMonitoringAnalyticsReturn {
   error: string;
   data: MonitoringAnalyticsResponse | null;
   dataStale: boolean;
+  invalidated?: boolean;
   isTransitioning: boolean;
   lastRefreshedAt: Date | null;
   serviceBase: string;
@@ -211,6 +212,10 @@ export function useMonitoringAnalytics({
     () => ['monitoring-analytics', stableCacheKey] as const,
     [stableCacheKey]
   );
+  const initialEntry =
+    enabled && stableCacheKey
+      ? getSwrEntrySnapshot<MonitoringAnalyticsResponse>(swrScopeKey, swrQueryKey)
+      : null;
   const initialSnapshot =
     enabled && stableCacheKey
       ? readSwrSnapshot<MonitoringAnalyticsResponse>(swrScopeKey, swrQueryKey)
@@ -232,6 +237,13 @@ export function useMonitoringAnalytics({
   const dataStateRef = useRef(dataState);
   dataStateRef.current = dataState;
   const [loading, setLoading] = useState(() => Boolean(enabled && !paused && !initialSnapshot));
+  const [invalidated, setInvalidated] = useState(() =>
+    Boolean(
+      resumeRevalidateMode === 'manual' &&
+        initialEntry?.hasData &&
+        initialEntry.invalidatedAt >= (initialEntry.updatedAt ?? 0)
+    )
+  );
   const [errorState, setErrorState] = useState<{
     message: string;
     connectionScope: string;
@@ -258,6 +270,7 @@ export function useMonitoringAnalytics({
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
   const invalidationRetryCountRef = useRef(0);
+  const lastActiveInvalidationVersionRef = useRef(0);
   const refreshRef = useRef<(options?: MonitoringAnalyticsRefreshOptions) => Promise<void>>(
     async () => undefined
   );
@@ -308,7 +321,19 @@ export function useMonitoringAnalytics({
       lastRequestKeyRef.current = '';
       lastStartedAtRef.current = 0;
       invalidationRetryCountRef.current = 0;
+      lastActiveInvalidationVersionRef.current = 0;
 
+      const nextEntry =
+        enabled && stableCacheKey
+          ? getSwrEntrySnapshot<MonitoringAnalyticsResponse>(swrScopeKey, swrQueryKey)
+          : null;
+      setInvalidated(
+        Boolean(
+          resumeRevalidateMode === 'manual' &&
+            nextEntry?.hasData &&
+            nextEntry.invalidatedAt >= (nextEntry.updatedAt ?? 0)
+        )
+      );
       const snapshot =
         enabled && stableCacheKey
           ? readSwrSnapshot<MonitoringAnalyticsResponse>(swrScopeKey, swrQueryKey)
@@ -483,6 +508,7 @@ export function useMonitoringAnalytics({
                   lastRefreshedAt: new Date(snapshot.updatedAt),
                 }
           );
+          setInvalidated(false);
           setErrorState({ message: '', connectionScope, securityScopeKey });
           setLoading(false);
           return;
@@ -565,6 +591,7 @@ export function useMonitoringAnalytics({
         if (stableCacheKey) {
           writeSwrSnapshot(swrScopeKey, swrQueryKey, response, swrWriteToken);
         }
+        setInvalidated(false);
         setDataState({
           connectionScope,
           securityScopeKey,
@@ -622,11 +649,56 @@ export function useMonitoringAnalytics({
   refreshRef.current = refresh;
 
   useEffect(() => {
-    // Keep a parked monitor's snapshot and invalidation marker together across SWR pruning.
+    // Keep a parked monitor's snapshot and invalidation marker together across SWR pruning,
+    // and trigger a coalesced revalidation when an active monitor is invalidated (e.g. a
+    // deferred price sync completes after returning from Model Prices).
     if (resumeRevalidateMode !== 'manual' || !enabled || !stableCacheKey) {
+      setInvalidated(false);
       return;
     }
-    return subscribeSwrEntry(swrScopeKey, swrQueryKey, noopSwrListener);
+    const syncInvalidation = (fromNotification: boolean) => {
+      const entry = getSwrEntrySnapshot<MonitoringAnalyticsResponse>(swrScopeKey, swrQueryKey);
+      const entryInvalidated = Boolean(
+        entry.hasData && entry.invalidatedAt >= (entry.updatedAt ?? 0)
+      );
+      setInvalidated(entryInvalidated);
+      if (
+        !fromNotification ||
+        !entryInvalidated ||
+        pausedRef.current ||
+        entry.invalidationVersion <= lastActiveInvalidationVersionRef.current
+      ) {
+        return;
+      }
+      const version = entry.invalidationVersion;
+      lastActiveInvalidationVersionRef.current = version;
+      queueMicrotask(() => {
+        if (!mountedRef.current || !enabledRef.current || pausedRef.current) {
+          return;
+        }
+        const latestEntry = getSwrEntrySnapshot<MonitoringAnalyticsResponse>(
+          swrScopeKey,
+          swrQueryKey
+        );
+        if (
+          !latestEntry.hasData ||
+          latestEntry.invalidatedAt < (latestEntry.updatedAt ?? 0) ||
+          latestEntry.invalidationVersion !== version
+        ) {
+          return;
+        }
+        void refreshRef.current({
+          skipIfFresh: true,
+          staleTimeMs: Number.POSITIVE_INFINITY,
+          force: true,
+        });
+      });
+    };
+    const unsubscribe = subscribeSwrEntry(swrScopeKey, swrQueryKey, () => {
+      syncInvalidation(true);
+    });
+    syncInvalidation(false);
+    return unsubscribe;
   }, [enabled, resumeRevalidateMode, stableCacheKey, swrQueryKey, swrScopeKey]);
 
   useEffect(() => {
@@ -731,6 +803,7 @@ export function useMonitoringAnalytics({
       error: scopedError,
       data: scopedResponse,
       dataStale,
+      invalidated,
       isTransitioning,
       lastRefreshedAt: scopedLastRefreshedAt,
       serviceBase,
@@ -742,6 +815,7 @@ export function useMonitoringAnalytics({
       availability.reason,
       dataStale,
       enabled,
+      invalidated,
       isTransitioning,
       loading,
       refresh,
