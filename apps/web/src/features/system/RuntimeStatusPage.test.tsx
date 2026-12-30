@@ -1243,14 +1243,18 @@ describe('RuntimeStatusPage artifact origin display', () => {
     });
 
     it.each(['newer request', 'reconnect', 'current'] as const)(
-      'checks status request ownership after waiting for the artifact (%s)',
+      'checks status request ownership before auth handoff while pending (%s)',
       async (change) => {
+        const firstStatus = deferred<RuntimeStatusResponse>();
+        const secondStatus = deferred<RuntimeStatusResponse>();
         const artifact = deferred<unknown>();
         const onUnauthorized = vi.fn();
         vi.spyOn(modelsApi, 'fetchModels').mockResolvedValue([]);
+        let statusCalls = 0;
         const get = vi.fn(async (resource: string) => {
           if (resource === 'runtime/artifact') return artifact.promise;
-          throw new PublicApiError('authentication');
+          statusCalls += 1;
+          return statusCalls === 1 ? firstStatus.promise : secondStatus.promise;
         });
         await act(async () => {
           renderer = create(
@@ -1271,6 +1275,10 @@ describe('RuntimeStatusPage artifact origin display', () => {
           });
         }
         await act(async () => {
+          firstStatus.reject(new PublicApiError('authentication'));
+          if (change === 'newer request') {
+            secondStatus.reject(new PublicApiError('authentication'));
+          }
           artifact.resolve(null);
           if (header) await expect(header).resolves.toEqual([{ status: 'fulfilled', value: undefined }]);
         });
@@ -2984,5 +2992,1629 @@ describe('RuntimeStatusPage manual_intervention recovery CTA', () => {
 
     const settledBtn = renderer!.root.findByProps({ 'data-testid': 'runtime-anomaly-recover' });
     expect(settledBtn.props.disabled).toBe(false);
+  });
+});
+
+describe('RuntimeStatusPage current observation vs lastKnown and confirmation invalidation', () => {
+  let renderer: ReactTestRenderer | undefined;
+
+  beforeEach(async () => {
+    clearSwrCache();
+    useNotificationStore.getState().clearAll();
+    useNotificationStore.getState().hideConfirmation();
+    await i18n.changeLanguage('en');
+    availabilityMock.managerServiceAvailable = false;
+    availabilityMock.managerServiceBase = '';
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.useFakeTimers();
+    vi.stubGlobal('window', {
+      setInterval,
+      clearInterval,
+      location: { hash: '', search: '' },
+    });
+    vi.stubGlobal('document', {
+      visibilityState: 'visible',
+    });
+  });
+
+  afterEach(async () => {
+    if (renderer) {
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+    await act(async () => {});
+    clearSwrCache();
+    useNotificationStore.getState().clearAll();
+    useNotificationStore.getState().hideConfirmation();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  async function mount(
+    client: PublicApiClient,
+    routeActive = true,
+    onUnauthorized?: () => void
+  ) {
+    if (renderer) {
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+    await act(async () => {
+      renderer = create(
+        <RouteActivityContext.Provider value={routeActive}>
+          <MemoryRouter>
+            <RuntimeStatusPage
+              client={client}
+              credential="admin-secret"
+              onUnauthorized={onUnauthorized}
+            />
+          </MemoryRouter>
+        </RouteActivityContext.Provider>
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  function gatewaySubtitleText(): string {
+    const gatewayTitle = i18n.t('runtime_status.gateway', { lng: 'en' });
+    const cardTitles = renderer!.root.findAllByProps({ className: 'runtime-card-titles' });
+    const gatewayHeading = cardTitles.find(
+      (node) => node.findByType('h2').props.children === gatewayTitle
+    );
+    if (!gatewayHeading) throw new Error('CPA gateway card heading not found');
+    return gatewayHeading.findByType('small').props.children as string;
+  }
+
+  function diagnosticJson(): Record<string, unknown> {
+    const raw = renderer!.root.findByProps({ className: 'runtime-snapshot-pre' }).props
+      .children as string;
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  it('keeps unknown observations strictly unknown while preserving lastKnown only in diagnostic details', async () => {
+    const client: PublicApiClient = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'runtime/status') {
+          return {
+            mode: 'embedded' as const,
+            status: 'unknown',
+            observedAt: '2026-11-19T11:20:14Z',
+            manager: { state: 'ready' },
+            errorCode: 'runtime_unreachable',
+            lastKnown: {
+              identity: 'embedded-default',
+              generation: 4,
+              protocolVersion: 'v1',
+              state: 'ready',
+              ready: true,
+              version: '8.1.29',
+              artifactId: DIGEST,
+              capabilities: ['restart', 'stop'],
+              recovery: { state: 'manual_intervention', attemptsRemaining: 0 },
+            },
+          };
+        }
+        if (resource === 'runtime/artifact') throw new PublicApiError('network');
+        throw new Error(`unexpected resource ${resource}`);
+      }) as PublicApiClient['get'],
+      post: vi.fn(),
+      put: vi.fn(),
+    };
+
+    await mount(client);
+
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-manager-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_ready', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+
+    expect(gatewaySubtitleText()).toBe(i18n.t('runtime_status.unknown_impact', { lng: 'en' }));
+    expect(gatewaySubtitleText()).not.toBe(i18n.t('runtime_status.ready', { lng: 'en' }));
+    expect(gatewaySubtitleText()).not.toBe(i18n.t('runtime_status.not_ready', { lng: 'en' }));
+
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-version' }).props.children
+    ).toBe('—');
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-recovery' }).props.children
+    ).toBe('—');
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-artifact-digest-btn' })
+    ).toHaveLength(0);
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-details-meta-strip' })
+    ).toHaveLength(0);
+
+    // lastKnown must not grant lifecycle actions or fallback recovery CTAs.
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-start' })).toHaveLength(0);
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-restart' })
+    ).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-stop' })).toHaveLength(0);
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-anomaly-recover' })
+    ).toHaveLength(0);
+
+    const anomalyDescriptions = renderer!.root
+      .findByProps({ 'data-testid': 'runtime-status-anomaly' })
+      .findAllByType('dd')
+      .map((node) => node.props.children);
+    expect(anomalyDescriptions).toEqual([
+      i18n.t('runtime_status.unknown_happened', { lng: 'en' }),
+      i18n.t('runtime_status.unknown_impact', { lng: 'en' }),
+      i18n.t('runtime_status.unknown_next', { lng: 'en' }),
+    ]);
+
+    // lastKnown remains available in the explicit diagnostic JSON disclosure.
+    const snapshot = diagnosticJson();
+    expect(snapshot.status).toBe('unknown');
+    expect(snapshot.errorCode).toBe('runtime_unreachable');
+    expect(snapshot).not.toHaveProperty('gateway');
+    expect(snapshot.lastKnown).toMatchObject({
+      identity: 'embedded-default',
+      state: 'ready',
+      ready: true,
+      version: '8.1.29',
+    });
+  });
+
+  it('transitions to unknown on HTTP disconnect without SWR resurrection and restores offline/start and known-ready capabilities on recovery', async () => {
+    type StepMode = 'ready' | 'http_fail' | 'pending_reconnect' | 'offline_manual' | 'recovered_ready';
+    let step: StepMode = 'ready';
+    let resolvePendingReconnect!: (value: unknown) => void;
+
+    const post = vi.fn(async (resource: string, body: unknown) => {
+      expect(resource).toBe('runtime/operations');
+      const payload = body as { action: string; requestId: string };
+      return {
+        requestId: payload.requestId,
+        action: payload.action,
+        operationId: `op-${payload.action}`,
+        state: 'succeeded',
+      };
+    });
+
+    const client: PublicApiClient = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'runtime/artifact') throw new PublicApiError('network');
+        if (resource !== 'runtime/status') throw new Error(`unexpected resource ${resource}`);
+        if (step === 'ready' || step === 'recovered_ready') {
+          return {
+            mode: 'embedded' as const,
+            status: 'ready',
+            observedAt: '2026-11-19T12:00:00Z',
+            manager: { state: 'ready' },
+            gateway: {
+              identity: 'embedded-default',
+              generation: 2,
+              protocolVersion: 'v1',
+              state: 'ready',
+              ready: true,
+              version: '8.1.29',
+              artifactId: DIGEST,
+              capabilities: ['restart', 'stop'],
+              recovery: { state: 'armed', attemptsRemaining: 3 },
+            },
+          };
+        }
+        if (step === 'http_fail') {
+          throw new PublicApiError('http', 502);
+        }
+        if (step === 'pending_reconnect') {
+          return new Promise((resolve) => {
+            resolvePendingReconnect = resolve;
+          });
+        }
+        return {
+          mode: 'embedded' as const,
+          status: 'offline',
+          observedAt: '2026-11-19T12:01:00Z',
+          manager: { state: 'ready' },
+          gateway: {
+            identity: 'embedded-default',
+            generation: 3,
+            protocolVersion: 'v1',
+            state: 'offline',
+            ready: false,
+            version: '8.1.29',
+            capabilities: ['start', 'stop'],
+            recovery: { state: 'manual_intervention', attemptsRemaining: 0 },
+          },
+        };
+      }) as PublicApiClient['get'],
+      post: post as PublicApiClient['post'],
+      put: vi.fn(),
+    };
+
+    // 1) Initial known-ready state
+    await mount(client);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_ready', { lng: 'en' }));
+    expect(gatewaySubtitleText()).toBe(i18n.t('runtime_status.ready', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-restart' }).props.disabled
+    ).toBe(false);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.disabled
+    ).toBe(false);
+
+    // 2) Production disconnect (HTTP 502 on poll)
+    step = 'http_fail';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-manager-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(gatewaySubtitleText()).toBe(i18n.t('runtime_status.unknown_impact', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-version' }).props.children
+    ).toBe('—');
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-recovery' }).props.children
+    ).toBe('—');
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-restart' })
+    ).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-stop' })).toHaveLength(0);
+
+    const disconnectedSnapshot = diagnosticJson();
+    expect(disconnectedSnapshot.status).toBe('unknown');
+    expect(disconnectedSnapshot.errorCode).toBe('manager_unreachable');
+    expect(disconnectedSnapshot).not.toHaveProperty('gateway');
+    expect(disconnectedSnapshot.lastKnown).toMatchObject({
+      state: 'ready',
+      ready: true,
+      version: '8.1.29',
+    });
+
+    // 3) Navigating away and remounting while reconnect is still in flight must not resurrect stale Ready from SWR
+    step = 'pending_reconnect';
+    await mount(client);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(gatewaySubtitleText()).toBe(i18n.t('runtime_status.unknown_impact', { lng: 'en' }));
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-restart' })
+    ).toHaveLength(0);
+
+    // 4) Reconnect resolves to known offline + manual_intervention -> Start & recovery CTA restored
+    step = 'offline_manual';
+    await act(async () => {
+      resolvePendingReconnect({
+        mode: 'embedded' as const,
+        status: 'offline',
+        observedAt: '2026-11-19T12:01:00Z',
+        manager: { state: 'ready' },
+        gateway: {
+          identity: 'embedded-default',
+          generation: 3,
+          protocolVersion: 'v1',
+          state: 'offline',
+          ready: false,
+          version: '8.1.29',
+          capabilities: ['start', 'stop'],
+          recovery: { state: 'manual_intervention', attemptsRemaining: 0 },
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_offline', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-manager-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_ready', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_offline', { lng: 'en' }));
+    expect(gatewaySubtitleText()).toBe(i18n.t('runtime_status.not_ready', { lng: 'en' }));
+    const startBtn = renderer!.root.findByProps({ 'data-testid': 'runtime-status-start' });
+    expect(startBtn.props.disabled).toBe(false);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-anomaly-recover' }).props.disabled
+    ).toBe(false);
+
+    // Clicking Start recovers to known-ready and restores Restart/Stop capability matrix
+    step = 'recovered_ready';
+    await act(async () => {
+      await startBtn.props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post).toHaveBeenCalledWith(
+      'runtime/operations',
+      expect.objectContaining({ action: 'start' }),
+      { kind: 'admin', value: 'admin-secret' }
+    );
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_ready', { lng: 'en' }));
+    expect(gatewaySubtitleText()).toBe(i18n.t('runtime_status.ready', { lng: 'en' }));
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-anomaly' })).toHaveLength(
+      0
+    );
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-restart' }).props.disabled
+    ).toBe(false);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.disabled
+    ).toBe(false);
+  });
+
+  it('expires open confirmations when observation becomes unknown (payload or HTTP failure), blocks clicks after expiry, and never revives old confirmations after recovery', async () => {
+    let mode: 'ready' | 'unknown_payload' | 'http_fail' = 'ready';
+    const post = vi.fn(async (_resource: string, body: unknown) => {
+      const payload = body as { action: string; requestId: string };
+      return {
+        requestId: payload.requestId,
+        action: payload.action,
+        operationId: `op-${payload.action}`,
+        state: 'succeeded',
+      };
+    });
+
+    const client: PublicApiClient = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'runtime/artifact') throw new PublicApiError('network');
+        if (resource !== 'runtime/status') throw new Error(`unexpected resource ${resource}`);
+        if (mode === 'http_fail') {
+          throw new PublicApiError('network');
+        }
+        if (mode === 'unknown_payload') {
+          return {
+            mode: 'embedded' as const,
+            status: 'unknown',
+            observedAt: '2026-11-19T12:00:00Z',
+            manager: { state: 'ready' },
+            errorCode: 'runtime_unreachable',
+            lastKnown: {
+              state: 'online',
+              ready: true,
+              capabilities: ['restart', 'stop'],
+            },
+          };
+        }
+        return embeddedStatus();
+      }) as PublicApiClient['get'],
+      post: post as PublicApiClient['post'],
+      put: vi.fn(),
+    };
+
+    await mount(client);
+
+    // Case A: Open Stop confirmation, keep it alive across a healthy poll, then expire on unknown payload
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.onClick();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+    const staleStopConfirm = useNotificationStore.getState().confirmation.options!.onConfirm;
+
+    // Healthy poll preserves the active confirmation
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+
+    // Observation becomes unknown with lastKnown -> confirmation closes and expires
+    mode = 'unknown_payload';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    expect(useNotificationStore.getState().confirmation.options).toBeNull();
+
+    // Clicking captured confirmation while expired sends 0 mutations
+    await act(async () => {
+      await staleStopConfirm();
+      await Promise.resolve();
+    });
+    expect(post).not.toHaveBeenCalled();
+
+    // Recovery back to ready must neither reopen the old confirmation nor re-arm its callback
+    mode = 'ready';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_online', { lng: 'en', defaultValue: 'online' }));
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+
+    await act(async () => {
+      await staleStopConfirm();
+      await Promise.resolve();
+    });
+    expect(post).not.toHaveBeenCalled();
+
+    // Case B: Open Restart confirmation, expire via HTTP/network failure, recover, verify old cannot revive and fresh confirm works
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-restart' }).props.onClick();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+    const staleRestartConfirm = useNotificationStore.getState().confirmation.options!.onConfirm;
+
+    mode = 'http_fail';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+
+    await act(async () => {
+      await staleRestartConfirm();
+      await Promise.resolve();
+    });
+    expect(post).not.toHaveBeenCalled();
+
+    mode = 'ready';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    await act(async () => {
+      await staleRestartConfirm();
+      await Promise.resolve();
+    });
+    expect(post).not.toHaveBeenCalled();
+
+    // Fresh confirmation after recovery executes cleanly
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-restart' }).props.onClick();
+    });
+    const freshConfirm = useNotificationStore.getState().confirmation.options?.onConfirm;
+    expect(freshConfirm).toBeTypeOf('function');
+    await act(async () => {
+      await freshConfirm!();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post).toHaveBeenCalledWith(
+      'runtime/operations',
+      expect.objectContaining({ action: 'restart' }),
+      { kind: 'admin', value: 'admin-secret' }
+    );
+  });
+
+  it('preserves read-only External mode without lifecycle controls and reports unknown instead of lastKnown when External observation fails', async () => {
+    let externalUnknown = false;
+    const client: PublicApiClient = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'runtime/artifact') throw new PublicApiError('network');
+        if (resource !== 'runtime/status') throw new Error(`unexpected resource ${resource}`);
+        if (externalUnknown) {
+          return {
+            mode: 'external' as const,
+            status: 'unknown',
+            observedAt: '2026-11-19T12:00:00Z',
+            manager: { state: 'ready' },
+            errorCode: 'runtime_unreachable',
+            lastKnown: {
+              state: 'ready',
+              ready: true,
+              version: '8.1.29',
+              versionSupport: 'supported',
+              writeBlocked: false,
+            },
+          };
+        }
+        return {
+          mode: 'external' as const,
+          status: 'ready',
+          observedAt: '2026-11-19T12:00:00Z',
+          manager: { state: 'ready' },
+          gateway: {
+            state: 'ready',
+            ready: true,
+            version: '8.1.29',
+            versionSupport: 'supported',
+            writeBlocked: false,
+          },
+        };
+      }) as PublicApiClient['get'],
+      post: vi.fn(),
+      put: vi.fn(),
+    };
+
+    await mount(client);
+
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_ready', { lng: 'en' }));
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-start' })).toHaveLength(0);
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-restart' })
+    ).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-stop' })).toHaveLength(0);
+
+    externalUnknown = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(gatewaySubtitleText()).toBe(i18n.t('runtime_status.unknown_impact', { lng: 'en' }));
+
+    const versionGrid = renderer!.root.findByProps({
+      'data-testid': 'runtime-status-cpa-version',
+    });
+    const ddValues = versionGrid.findAllByType('dd').map((node) => node.props.children);
+    const unknownText = i18n.t('runtime_status.unknown', { lng: 'en' });
+    expect(ddValues).toEqual([unknownText, unknownText, unknownText]);
+
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-start' })).toHaveLength(0);
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-restart' })
+    ).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-stop' })).toHaveLength(0);
+  });
+
+  it('treats missing or gateway.state="unknown" payloads as unknown even if top-level status or lastKnown appears ready', async () => {
+    const client: PublicApiClient = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'runtime/artifact') throw new PublicApiError('network');
+        if (resource === 'runtime/status') {
+          return {
+            mode: 'embedded' as const,
+            status: 'ready',
+            observedAt: '2026-11-19T12:00:00Z',
+            manager: { state: 'ready' },
+            gateway: {
+              state: 'unknown',
+              ready: false,
+              capabilities: ['restart', 'stop'],
+            },
+            lastKnown: {
+              state: 'ready',
+              ready: true,
+              capabilities: ['restart', 'stop'],
+            },
+          };
+        }
+        throw new Error(`unexpected resource ${resource}`);
+      }) as PublicApiClient['get'],
+      post: vi.fn(),
+      put: vi.fn(),
+    };
+
+    await mount(client);
+
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(gatewaySubtitleText()).toBe(i18n.t('runtime_status.unknown_impact', { lng: 'en' }));
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-restart' })
+    ).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-stop' })).toHaveLength(0);
+    const anomalyDescriptions = renderer!.root
+      .findByProps({ 'data-testid': 'runtime-status-anomaly' })
+      .findAllByType('dd')
+      .map((node) => node.props.children);
+    expect(anomalyDescriptions).toEqual([
+      i18n.t('runtime_status.unknown_happened', { lng: 'en' }),
+      i18n.t('runtime_status.unknown_impact', { lng: 'en' }),
+      i18n.t('runtime_status.unknown_next', { lng: 'en' }),
+    ]);
+  });
+
+  it('does not clobber another component confirmation when runtime observation expires and invalidates owned confirmation across route deactivation', async () => {
+    let disconnected = false;
+    const post = vi.fn();
+    const client: PublicApiClient = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'runtime/artifact') throw new PublicApiError('network');
+        if (resource === 'runtime/status') {
+          if (disconnected) throw new PublicApiError('network');
+          return embeddedStatus();
+        }
+        throw new Error(`unexpected resource ${resource}`);
+      }) as PublicApiClient['get'],
+      post: post as PublicApiClient['post'],
+      put: vi.fn(),
+    };
+
+    await mount(client, true);
+
+    // 1) Route deactivation closes our confirmation and prevents revival upon reactivation
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.onClick();
+    });
+    const deactivatedStaleConfirm = useNotificationStore.getState().confirmation.options!.onConfirm;
+
+    await act(async () => {
+      renderer!.update(
+        <RouteActivityContext.Provider value={false}>
+          <MemoryRouter>
+            <RuntimeStatusPage client={client} credential="admin-secret" />
+          </MemoryRouter>
+        </RouteActivityContext.Provider>
+      );
+      await Promise.resolve();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+
+    await act(async () => {
+      renderer!.update(
+        <RouteActivityContext.Provider value={true}>
+          <MemoryRouter>
+            <RuntimeStatusPage client={client} credential="admin-secret" />
+          </MemoryRouter>
+        </RouteActivityContext.Provider>
+      );
+      await Promise.resolve();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    await act(async () => {
+      await deactivatedStaleConfirm();
+      await Promise.resolve();
+    });
+    expect(post).not.toHaveBeenCalled();
+
+    // 2) Superseding foreign confirmation stays open when runtime observation fails
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.onClick();
+    });
+    const supersededConfirm = useNotificationStore.getState().confirmation.options!.onConfirm;
+    const foreignOptions = {
+      title: 'Other workspace confirmation',
+      message: 'Owned by another screen',
+      onConfirm: vi.fn(),
+    };
+    await act(async () => {
+      useNotificationStore.getState().showConfirmation(foreignOptions);
+    });
+
+    disconnected = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+    expect(useNotificationStore.getState().confirmation.options).toBe(foreignOptions);
+
+    await act(async () => {
+      await supersededConfirm();
+      await Promise.resolve();
+    });
+    expect(post).not.toHaveBeenCalled();
+    expect(useNotificationStore.getState().confirmation.options).toBe(foreignOptions);
+  });
+
+  it('invalidates open confirmations immediately when status becomes unknown or withdraws capability while runtime/artifact stays pending, sends 0 POSTs before and after recovery, and consumes late artifact rejections', async () => {
+    const bundledArtifact = {
+      schemaVersion: 1,
+      pinned: { version: '8.1.29', artifactId: DIGEST },
+      active: { artifactId: DIGEST, origin: 'bundled' as const },
+      required: false,
+      operation: null,
+      cdnPresets: [],
+    };
+    const acquiredArtifact = {
+      schemaVersion: 1,
+      pinned: { version: '8.1.29', artifactId: DIGEST },
+      active: { artifactId: DIGEST, origin: 'acquired' as const },
+      required: false,
+      operation: null,
+      cdnPresets: [],
+    };
+    type PollPhase = 'initial_ready' | 'unknown_artifact_pending' | 'recovered_ready' | 'withdrawn_stop_pending' | 'restored_stop';
+    let phase: PollPhase = 'initial_ready';
+    let rejectSlowUnknownArtifact!: (reason?: unknown) => void;
+    let resolveSlowCapabilityArtifact!: (value: unknown) => void;
+    const post = vi.fn();
+
+    const client: PublicApiClient = {
+      get: vi.fn((resource: string) => {
+        if (resource === 'runtime/status') {
+          if (phase === 'unknown_artifact_pending') {
+            return Promise.resolve({
+              mode: 'embedded' as const,
+              status: 'unknown',
+              observedAt: '2026-11-19T12:01:00Z',
+              manager: { state: 'ready' },
+              errorCode: 'runtime_unreachable',
+              lastKnown: {
+                state: 'ready',
+                ready: true,
+                version: '8.1.29',
+                artifactId: DIGEST,
+                capabilities: ['restart', 'stop'],
+              },
+            });
+          }
+          if (phase === 'withdrawn_stop_pending') {
+            return Promise.resolve({
+              mode: 'embedded' as const,
+              status: 'ready',
+              observedAt: '2026-11-19T12:03:00Z',
+              manager: { state: 'ready' },
+              gateway: {
+                state: 'ready',
+                ready: true,
+                version: '8.1.29',
+                artifactId: DIGEST,
+                capabilities: ['restart'],
+              },
+            });
+          }
+          return Promise.resolve({
+            mode: 'embedded' as const,
+            status: 'ready',
+            observedAt: '2026-11-19T12:04:00Z',
+            manager: { state: 'ready' },
+            gateway: {
+              state: 'ready',
+              ready: true,
+              version: '8.1.29',
+              artifactId: DIGEST,
+              capabilities: ['restart', 'stop'],
+            },
+          });
+        }
+        if (resource === 'runtime/artifact') {
+          if (phase === 'unknown_artifact_pending') {
+            return new Promise((_resolve, reject) => {
+              rejectSlowUnknownArtifact = reject;
+            });
+          }
+          if (phase === 'withdrawn_stop_pending') {
+            return new Promise((resolve) => {
+              resolveSlowCapabilityArtifact = resolve;
+            });
+          }
+          if (phase === 'recovered_ready' || phase === 'restored_stop') {
+            return Promise.resolve(acquiredArtifact);
+          }
+          return Promise.resolve(bundledArtifact);
+        }
+        throw new Error(`unexpected resource ${resource}`);
+      }) as PublicApiClient['get'],
+      post: post as PublicApiClient['post'],
+      put: vi.fn(),
+    };
+
+    await mount(client);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-engine-source-value' }).props
+        .children
+    ).toBe(i18n.t('runtime_status.engine_source_bundled', { lng: 'en' }));
+
+    // 1) Open Stop confirmation, then status returns Unknown while runtime/artifact stays pending
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.onClick();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+    const staleUnknownConfirm = useNotificationStore.getState().confirmation.options!.onConfirm;
+
+    phase = 'unknown_artifact_pending';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Status published immediately without waiting for runtime/artifact
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-stop' })).toHaveLength(0);
+
+    // Clicking captured confirmation while artifact is still pending produces 0 POSTs
+    await act(async () => {
+      await staleUnknownConfirm();
+      await Promise.resolve();
+    });
+    expect(post).not.toHaveBeenCalled();
+
+    // Recover back to Ready while the previous artifact request is still pending
+    phase = 'recovered_ready';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_ready', { lng: 'en' }));
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+
+    // Clicking old confirmation after recovery still produces 0 POSTs
+    await act(async () => {
+      await staleUnknownConfirm();
+      await Promise.resolve();
+    });
+    expect(post).not.toHaveBeenCalled();
+
+    // Late rejection from the older request's artifact promise is consumed cleanly without clobbering newer artifact
+    await act(async () => {
+      rejectSlowUnknownArtifact(new PublicApiError('network'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-engine-source-value' }).props
+        .children
+    ).toBe(i18n.t('runtime_status.engine_source_acquired', { lng: 'en' }));
+
+    // 2) Open Stop confirmation, then status withdraws 'stop' capability while runtime/artifact stays pending
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.onClick();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+    const staleWithdrawnConfirm = useNotificationStore.getState().confirmation.options!.onConfirm;
+
+    phase = 'withdrawn_stop_pending';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.disabled
+    ).toBe(true);
+
+    await act(async () => {
+      await staleWithdrawnConfirm();
+      await Promise.resolve();
+    });
+    expect(post).not.toHaveBeenCalled();
+
+    phase = 'restored_stop';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    await act(async () => {
+      await staleWithdrawnConfirm();
+      await Promise.resolve();
+    });
+    expect(post).not.toHaveBeenCalled();
+
+    // Late resolution of superseded artifact does not overwrite newer Acquired artifact
+    await act(async () => {
+      resolveSlowCapabilityArtifact(bundledArtifact);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-engine-source-value' }).props
+        .children
+    ).toBe(i18n.t('runtime_status.engine_source_acquired', { lng: 'en' }));
+  });
+
+  it('hands off 401/403 authentication errors immediately without waiting for pending runtime/artifact or writing transient unreachable snapshots', async () => {
+    let unauthorized = false;
+    let rejectSlowArtifact!: (reason?: unknown) => void;
+    const onUnauthorized = vi.fn();
+    const post = vi.fn();
+
+    const client: PublicApiClient = {
+      get: vi.fn((resource: string) => {
+        if (resource === 'runtime/status') {
+          if (unauthorized) {
+            return Promise.reject(new PublicApiError('authentication', 401));
+          }
+          return Promise.resolve(embeddedStatus());
+        }
+        if (resource === 'runtime/artifact') {
+          if (unauthorized) {
+            return new Promise((_resolve, reject) => {
+              rejectSlowArtifact = reject;
+            });
+          }
+          return Promise.reject(new PublicApiError('network'));
+        }
+        throw new Error(`unexpected resource ${resource}`);
+      }) as PublicApiClient['get'],
+      post: post as PublicApiClient['post'],
+      put: vi.fn(),
+    };
+
+    await mount(client, true, onUnauthorized);
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.onClick();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+    const staleConfirm = useNotificationStore.getState().confirmation.options!.onConfirm;
+
+    unauthorized = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Immediate auth handoff and confirmation invalidation while artifact is still pending
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    expect(diagnosticJson().errorCode).toBeUndefined();
+
+    await act(async () => {
+      await staleConfirm();
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.onClick();
+      await Promise.resolve();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    expect(post).not.toHaveBeenCalled();
+
+    await act(async () => {
+      rejectSlowArtifact(new PublicApiError('authentication', 401));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  });
+
+  it('preserves in-flight status reads and SWR writes when POST fails with 409 or 503 across Unknown, Offline, and capability-withdrawn observations without resurrecting controls on remount', async () => {
+    type GetMode = 'ready' | 'pending_in_flight' | 'pending_remount';
+    let getMode: GetMode = 'ready';
+    let resolveInFlightGet!: (value: unknown) => void;
+    let rejectInFlightGet!: (reason?: unknown) => void;
+    let resolveRemountGet!: (value: unknown) => void;
+    let rejectPendingPost!: (reason?: unknown) => void;
+
+    const readyPayload = {
+      mode: 'embedded' as const,
+      status: 'ready',
+      observedAt: '2026-11-19T12:00:00Z',
+      manager: { state: 'ready' },
+      gateway: {
+        identity: 'embedded-default',
+        generation: 2,
+        protocolVersion: 'v1',
+        state: 'ready',
+        ready: true,
+        version: '8.1.29',
+        artifactId: DIGEST,
+        capabilities: ['restart', 'stop'],
+        recovery: { state: 'armed', attemptsRemaining: 3 },
+      },
+    };
+
+    const post = vi.fn(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectPendingPost = reject;
+        })
+    );
+
+    const client: PublicApiClient = {
+      get: vi.fn((resource: string) => {
+        if (resource === 'runtime/artifact') {
+          return Promise.reject(new PublicApiError('network'));
+        }
+        if (resource !== 'runtime/status') {
+          throw new Error(`unexpected resource ${resource}`);
+        }
+        if (getMode === 'pending_in_flight') {
+          return new Promise((resolve, reject) => {
+            resolveInFlightGet = resolve;
+            rejectInFlightGet = reject;
+          });
+        }
+        if (getMode === 'pending_remount') {
+          return new Promise((resolve) => {
+            resolveRemountGet = resolve;
+          });
+        }
+        return Promise.resolve(readyPayload);
+      }) as PublicApiClient['get'],
+      post: post as PublicApiClient['post'],
+      put: vi.fn(),
+    };
+
+    // Case A: POST fails with 409 while in-flight GET is running, then GET resolves to HTTP 200 Unknown
+    await mount(client);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_ready', { lng: 'en' }));
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.onClick();
+    });
+    const confirmStop = useNotificationStore.getState().confirmation.options!.onConfirm;
+    await act(async () => {
+      void confirmStop();
+      await Promise.resolve();
+    });
+    expect(post).toHaveBeenCalledTimes(1);
+
+    // Poll starts in-flight GET while POST is still pending
+    getMode = 'pending_in_flight';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+    });
+
+    // POST fails first with 409 Conflict
+    await act(async () => {
+      rejectPendingPost(new PublicApiError('http', 409));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // In-flight GET now returns HTTP 200 Unknown (with lastKnown Ready)
+    await act(async () => {
+      resolveInFlightGet({
+        mode: 'embedded' as const,
+        status: 'unknown',
+        observedAt: '2026-11-19T12:00:35Z',
+        manager: { state: 'ready' },
+        errorCode: 'runtime_unreachable',
+        lastKnown: readyPayload.gateway,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Mounted page reflects Unknown and hides Ready lifecycle controls
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(gatewaySubtitleText()).toBe(i18n.t('runtime_status.unknown_impact', { lng: 'en' }));
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-restart' })
+    ).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-stop' })).toHaveLength(0);
+
+    // Remounting while fresh GET is still pending must not display Ready from SWR
+    getMode = 'pending_remount';
+    await mount(client);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(gatewaySubtitleText()).toBe(i18n.t('runtime_status.unknown_impact', { lng: 'en' }));
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-restart' })
+    ).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-stop' })).toHaveLength(0);
+
+    // Restore Ready baseline for Case B
+    await act(async () => {
+      resolveRemountGet(readyPayload);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_ready', { lng: 'en' }));
+
+    // Case B: POST fails with 503 while in-flight GET is running, then GET fails with 502 (manager_unreachable)
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-restart' }).props.onClick();
+    });
+    const confirmRestart = useNotificationStore.getState().confirmation.options!.onConfirm;
+    await act(async () => {
+      void confirmRestart();
+      await Promise.resolve();
+    });
+    expect(post).toHaveBeenCalledTimes(2);
+
+    getMode = 'pending_in_flight';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+    });
+
+    // POST fails first with 503 Service Unavailable
+    await act(async () => {
+      rejectPendingPost(new PublicApiError('http', 503));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Even if a confirmation was opened before in-flight GET settled, in-flight GET rejection closes it and switches to Unknown
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.onClick();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+
+    await act(async () => {
+      rejectInFlightGet(new PublicApiError('http', 502));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-manager-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(gatewaySubtitleText()).toBe(i18n.t('runtime_status.unknown_impact', { lng: 'en' }));
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-restart' })
+    ).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-stop' })).toHaveLength(0);
+
+    // Remounting after POST 503 + GET 502 must also remain Unknown and never resurrect Ready
+    getMode = 'pending_remount';
+    await mount(client);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown', { lng: 'en' }));
+    expect(gatewaySubtitleText()).toBe(i18n.t('runtime_status.unknown_impact', { lng: 'en' }));
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-restart' })
+    ).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-stop' })).toHaveLength(0);
+
+    // Restore Ready baseline for Case C
+    await act(async () => {
+      resolveRemountGet(readyPayload);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_ready', { lng: 'en' }));
+
+    // Case C: POST fails with 409 while in-flight GET is running, then GET resolves to known Offline
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.onClick();
+    });
+    const confirmStopBeforeOffline = useNotificationStore.getState().confirmation.options!.onConfirm;
+    await act(async () => {
+      void confirmStopBeforeOffline();
+      await Promise.resolve();
+    });
+    expect(post).toHaveBeenCalledTimes(3);
+
+    getMode = 'pending_in_flight';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      rejectPendingPost(new PublicApiError('http', 409));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Open a Restart confirmation before the in-flight GET resolves to Offline
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-restart' }).props.onClick();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+    const staleRestartBeforeOffline =
+      useNotificationStore.getState().confirmation.options!.onConfirm;
+
+    await act(async () => {
+      resolveInFlightGet({
+        mode: 'embedded' as const,
+        status: 'offline',
+        observedAt: '2026-11-19T12:01:05Z',
+        manager: { state: 'ready' },
+        gateway: {
+          identity: 'embedded-default',
+          generation: 3,
+          protocolVersion: 'v1',
+          state: 'offline',
+          ready: false,
+          version: '8.1.29',
+          capabilities: ['start'],
+          recovery: { state: 'manual_intervention', attemptsRemaining: 0 },
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_offline', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_offline', { lng: 'en' }));
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-restart' })
+    ).toHaveLength(0);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.disabled
+    ).toBe(true);
+
+    await act(async () => {
+      await staleRestartBeforeOffline();
+      await Promise.resolve();
+    });
+    expect(post).toHaveBeenCalledTimes(3);
+
+    // Remounting while fresh GET is pending must retain Offline from SWR and never resurrect Restart/Stop
+    getMode = 'pending_remount';
+    await mount(client);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_offline', { lng: 'en' }));
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_offline', { lng: 'en' }));
+    expect(gatewaySubtitleText()).toBe(i18n.t('runtime_status.not_ready', { lng: 'en' }));
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-restart' })
+    ).toHaveLength(0);
+    const remountOfflineStopBtn = renderer!.root.findByProps({
+      'data-testid': 'runtime-status-stop',
+    });
+    expect(remountOfflineStopBtn.props.disabled).toBe(true);
+    await act(async () => {
+      remountOfflineStopBtn.props.onClick();
+      await staleRestartBeforeOffline();
+      await Promise.resolve();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    expect(post).toHaveBeenCalledTimes(3);
+
+    // Restore Ready baseline for Case D
+    await act(async () => {
+      resolveRemountGet(readyPayload);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.disabled
+    ).toBe(false);
+
+    // Case D: POST fails with 503 while in-flight GET is running, then GET withdraws 'stop' capability
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-restart' }).props.onClick();
+    });
+    const confirmRestartBeforeWithdrawn =
+      useNotificationStore.getState().confirmation.options!.onConfirm;
+    await act(async () => {
+      void confirmRestartBeforeWithdrawn();
+      await Promise.resolve();
+    });
+    expect(post).toHaveBeenCalledTimes(4);
+
+    getMode = 'pending_in_flight';
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      rejectPendingPost(new PublicApiError('http', 503));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.onClick();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+    const staleStopBeforeWithdrawn =
+      useNotificationStore.getState().confirmation.options!.onConfirm;
+
+    await act(async () => {
+      resolveInFlightGet({
+        ...readyPayload,
+        observedAt: '2026-11-19T12:02:05Z',
+        gateway: {
+          ...readyPayload.gateway,
+          generation: 4,
+          capabilities: ['restart'],
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-stop' }).props.disabled
+    ).toBe(true);
+    await act(async () => {
+      await staleStopBeforeWithdrawn();
+      await Promise.resolve();
+    });
+    expect(post).toHaveBeenCalledTimes(4);
+
+    // Remounting while fresh GET is pending must retain withdrawn 'stop' capability and never re-enable Stop
+    getMode = 'pending_remount';
+    await mount(client);
+    const remountWithdrawnStopBtn = renderer!.root.findByProps({
+      'data-testid': 'runtime-status-stop',
+    });
+    expect(remountWithdrawnStopBtn.props.disabled).toBe(true);
+    await act(async () => {
+      remountWithdrawnStopBtn.props.onClick();
+      await staleStopBeforeWithdrawn();
+      await Promise.resolve();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    expect(post).toHaveBeenCalledTimes(4);
+
+    await act(async () => {
+      resolveRemountGet(readyPayload);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  });
+
+  it('guards lifecycle POST, queryOperation, notifications, follow-up refresh, and busy state with active operation sequence across A -> B -> A scope transitions', async () => {
+    const offlineStartable = {
+      mode: 'embedded' as const,
+      status: 'offline',
+      observedAt: '2026-11-19T12:05:00Z',
+      manager: { state: 'ready' },
+      gateway: {
+        identity: 'embedded-default',
+        generation: 5,
+        protocolVersion: 'v1',
+        state: 'offline',
+        ready: false,
+        version: '8.1.29',
+        capabilities: ['start'],
+      },
+    };
+
+    const pendingPosts: Array<{
+      resolve: (value: unknown) => void;
+      reject: (reason?: unknown) => void;
+      body: { action: string; requestId: string };
+    }> = [];
+    const pendingOpQueries: Array<{
+      resolve: (value: unknown) => void;
+      reject: (reason?: unknown) => void;
+    }> = [];
+    let statusReads = 0;
+    const onUnauthorized = vi.fn();
+
+    const client: PublicApiClient = {
+      get: vi.fn((resource: string) => {
+        if (resource === 'runtime/artifact') {
+          return Promise.reject(new PublicApiError('network'));
+        }
+        if (resource === 'runtime/status') {
+          statusReads += 1;
+          return Promise.resolve(offlineStartable);
+        }
+        if (resource.startsWith('runtime/operations/')) {
+          return new Promise((resolve, reject) => {
+            pendingOpQueries.push({ resolve, reject });
+          });
+        }
+        throw new Error(`unexpected resource ${resource}`);
+      }) as PublicApiClient['get'],
+      post: vi.fn((_resource: string, body: unknown) => {
+        return new Promise((resolve, reject) => {
+          pendingPosts.push({
+            resolve,
+            reject,
+            body: body as { action: string; requestId: string },
+          });
+        });
+      }) as PublicApiClient['post'],
+      put: vi.fn(),
+    };
+
+    const rerenderWithCredential = async (nextCredential: string) => {
+      await act(async () => {
+        renderer!.update(
+          <RouteActivityContext.Provider value={true}>
+            <MemoryRouter>
+              <RuntimeStatusPage
+                client={client}
+                credential={nextCredential}
+                onUnauthorized={onUnauthorized}
+              />
+            </MemoryRouter>
+          </RouteActivityContext.Provider>
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    await act(async () => {
+      renderer = create(
+        <RouteActivityContext.Provider value={true}>
+          <MemoryRouter>
+            <RuntimeStatusPage
+              client={client}
+              credential="admin-a"
+              onUnauthorized={onUnauthorized}
+            />
+          </MemoryRouter>
+        </RouteActivityContext.Provider>
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1) Start op #1 in scope A, transition A -> B -> A, start op #2 in returned A, then settle op #1
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-start' }).props.onClick();
+      await Promise.resolve();
+    });
+    expect(pendingPosts).toHaveLength(1);
+
+    await rerenderWithCredential('admin-b');
+    await rerenderWithCredential('admin-a');
+    useNotificationStore.getState().clearAll();
+
+    // Start op #2 in returned scope A -> busy=true
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-start' }).props.onClick();
+      await Promise.resolve();
+    });
+    expect(pendingPosts).toHaveLength(2);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-start' }).props.disabled
+    ).toBe(true);
+
+    // Stale op #1 rejects with 409 after A -> B -> A: no notification, must not unlock op #2
+    await act(async () => {
+      pendingPosts[0]!.reject(new PublicApiError('http', 409));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useNotificationStore.getState().notifications).toHaveLength(0);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-start' }).props.disabled
+    ).toBe(true);
+
+    // Op #2 returns state='unknown' and starts queryOperation, then A -> B -> A occurs before queryOperation settles
+    await act(async () => {
+      pendingPosts[1]!.resolve({
+        requestId: pendingPosts[1]!.body.requestId,
+        action: 'start',
+        operationId: 'op-2',
+        state: 'unknown',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pendingOpQueries).toHaveLength(1);
+
+    await rerenderWithCredential('admin-b');
+    await rerenderWithCredential('admin-a');
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-operation' })
+    ).toHaveLength(0);
+
+    // 2) Also start op #3 in returned A, transition A -> B -> A while POST #3 itself is pending
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-start' }).props.onClick();
+      await Promise.resolve();
+    });
+    expect(pendingPosts).toHaveLength(3);
+
+    await rerenderWithCredential('admin-b');
+    await rerenderWithCredential('admin-a');
+    const readsAfterReturn = statusReads;
+
+    // Late queryOperation (from op #2) and late POST success (from op #3) must publish neither operation banner, auth callback, nor extra refresh
+    await act(async () => {
+      pendingOpQueries[0]!.resolve({
+        requestId: pendingPosts[1]!.body.requestId,
+        action: 'start',
+        operationId: 'op-2',
+        state: 'succeeded',
+      });
+      pendingPosts[2]!.resolve({
+        requestId: pendingPosts[2]!.body.requestId,
+        action: 'start',
+        operationId: 'op-3',
+        state: 'succeeded',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-operation' })
+    ).toHaveLength(0);
+    expect(statusReads).toBe(readsAfterReturn);
+    expect(onUnauthorized).not.toHaveBeenCalled();
+
+    // 3) Stale queryOperation authentication error across A -> B -> A must neither fire onUnauthorized nor poison returned scope A
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-start' }).props.onClick();
+      await Promise.resolve();
+    });
+    expect(pendingPosts).toHaveLength(4);
+    await act(async () => {
+      pendingPosts[3]!.resolve({
+        requestId: pendingPosts[3]!.body.requestId,
+        action: 'start',
+        operationId: 'op-4',
+        state: 'unknown',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pendingOpQueries).toHaveLength(2);
+
+    await rerenderWithCredential('admin-b');
+    await rerenderWithCredential('admin-a');
+
+    await act(async () => {
+      pendingOpQueries[1]!.reject(new PublicApiError('authentication', 401));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onUnauthorized).not.toHaveBeenCalled();
+
+    // Returned scope A remains operational for a fresh Start
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-start' }).props.onClick();
+      await Promise.resolve();
+    });
+    expect(pendingPosts).toHaveLength(5);
+    await act(async () => {
+      pendingPosts[4]!.resolve({
+        requestId: pendingPosts[4]!.body.requestId,
+        action: 'start',
+        operationId: 'op-5',
+        state: 'succeeded',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-operation' })
+    ).toHaveLength(1);
   });
 });
