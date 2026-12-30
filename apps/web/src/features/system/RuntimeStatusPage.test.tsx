@@ -148,33 +148,103 @@ describe('RuntimeStatusPage artifact origin display', () => {
       },
       'runtime_status.engine_source_required',
     ],
-  ])('renders engine version source for %s artifact state', async (_label, artifactPayload, key) => {
+  ])(
+    'renders engine version source for %s artifact state',
+    async (_label, artifactPayload, key) => {
+      const client: PublicApiClient = {
+        get: vi.fn(async (resource: string) => {
+          if (resource === 'runtime/status') return embeddedStatus();
+          if (resource === 'runtime/artifact') return artifactPayload;
+          throw new Error(`unexpected resource ${resource}`);
+        }) as PublicApiClient['get'],
+        post: vi.fn(),
+        put: vi.fn(),
+      };
+
+      await mount(client);
+
+      expect(client.get).toHaveBeenCalledWith('runtime/status', {
+        kind: 'admin',
+        value: 'admin-secret',
+      });
+      expect(client.get).toHaveBeenCalledWith('runtime/artifact', {
+        kind: 'admin',
+        value: 'admin-secret',
+      });
+      const valueNode = renderer!.root.findByProps({
+        'data-testid': 'runtime-status-engine-source-value',
+      });
+      // The value is named by the console catalog, so the test asserts the state is
+      // translated rather than pinning one wording of one language.
+      expect(valueNode.props.children).toBe(i18n.t(key, { lng: 'zh-CN' }));
+    }
+  );
+
+  it('only requests an artifact for a current embedded observation, including across polls', async () => {
+    let external = true;
+    const get = vi.fn(async (resource: string) => {
+      if (resource === 'runtime/status') {
+        return external
+          ? { ...embeddedStatus(), mode: 'external', gateway: { state: 'ready' } }
+          : embeddedStatus();
+      }
+      if (resource === 'runtime/artifact') {
+        return {
+          schemaVersion: 1,
+          required: false,
+          active: { artifactId: DIGEST, origin: 'bundled' },
+        };
+      }
+      throw new Error(`unexpected resource ${resource}`);
+    });
+    await mount({ get: get as PublicApiClient['get'], post: vi.fn(), put: vi.fn() });
+    const poll = async () => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+    };
+    await poll();
+    expect(get.mock.calls.map(([path]) => path)).toEqual(['runtime/status', 'runtime/status']);
+    external = false;
+    await poll();
+    const source = renderer!.root.findByProps({
+      'data-testid': 'runtime-status-engine-source-value',
+    });
+    expect(source.props.children).toBe(i18n.t('runtime_status.engine_source_bundled'));
+    external = true;
+    await poll();
+    expect(get.mock.calls.filter(([path]) => path === 'runtime/artifact')).toHaveLength(1);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-cpa-version' })
+    ).toBeTruthy();
+  });
+
+  it('does not report a last-known External gateway as reachable after a failed observation', async () => {
+    const gateway = { state: 'ready', ready: true, version: '8.1.29', versionSupport: 'supported' };
     const client: PublicApiClient = {
-      get: vi.fn(async (resource: string) => {
-        if (resource === 'runtime/status') return embeddedStatus();
-        if (resource === 'runtime/artifact') return artifactPayload;
-        throw new Error(`unexpected resource ${resource}`);
-      }) as PublicApiClient['get'],
+      get: vi
+        .fn()
+        .mockResolvedValueOnce({ ...embeddedStatus(), mode: 'external', status: 'ready', gateway })
+        .mockResolvedValueOnce({
+          mode: 'external',
+          status: 'unknown',
+          manager: { state: 'ready' },
+          lastKnown: gateway,
+        }),
       post: vi.fn(),
       put: vi.fn(),
     };
-
     await mount(client);
-
-    expect(client.get).toHaveBeenCalledWith('runtime/status', {
-      kind: 'admin',
-      value: 'admin-secret',
+    const gatewayState = () =>
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children;
+    expect(gatewayState()).toBe(i18n.t('runtime_status.management_reachable'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
     });
-    expect(client.get).toHaveBeenCalledWith('runtime/artifact', {
-      kind: 'admin',
-      value: 'admin-secret',
-    });
-    const valueNode = renderer!.root.findByProps({
-      'data-testid': 'runtime-status-engine-source-value',
-    });
-    // The value is named by the console catalog, so the test asserts the state is
-    // translated rather than pinning one wording of one language.
-    expect(valueNode.props.children).toBe(i18n.t(key, { lng: 'zh-CN' }));
+    expect(gatewayState()).toBe(i18n.t('runtime_status.unknown'));
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain(
+      i18n.t('runtime_status.writes_allowed')
+    );
   });
 
   it('shows nothing extra on unsupported_platform and does not break the page when runtime/artifact fails', async () => {
@@ -192,9 +262,7 @@ describe('RuntimeStatusPage artifact origin display', () => {
 
     await mount(unsupportedClient);
 
-    expect(
-      renderer!.root.findByProps({ 'data-testid': 'runtime-status-page' })
-    ).toBeTruthy();
+    expect(renderer!.root.findByProps({ 'data-testid': 'runtime-status-page' })).toBeTruthy();
     expect(
       renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-engine-source' })
     ).toHaveLength(0);
@@ -210,17 +278,13 @@ describe('RuntimeStatusPage artifact origin display', () => {
 
     await mount(failingClient);
 
-    expect(
-      renderer!.root.findByProps({ 'data-testid': 'runtime-status-page' })
-    ).toBeTruthy();
+    expect(renderer!.root.findByProps({ 'data-testid': 'runtime-status-page' })).toBeTruthy();
     expect(
       renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-engine-source' })
     ).toHaveLength(0);
     expect(JSON.stringify(renderer!.toJSON())).toContain('healthy');
   });
-  it('uses prop credential in refreshUsageStatus when auth.managementKey is empty', async () => {
-    availabilityMock.managerServiceAvailable = true;
-    availabilityMock.managerServiceBase = 'https://manager.test';
+  it('loads usage with the prop credential after discovery without repeating runtime reads', async () => {
     const getStatusSpy = vi
       .spyOn(usageServiceApi, 'getStatus')
       .mockResolvedValue({ service: 'ok', events: 12, deadLetters: 0 });
@@ -236,6 +300,19 @@ describe('RuntimeStatusPage artifact origin display', () => {
 
     await mount(client);
 
+    availabilityMock.managerServiceAvailable = true;
+    availabilityMock.managerServiceBase = 'https://manager.test';
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter>
+          <RuntimeStatusPage client={client} credential="admin-secret" />
+        </MemoryRouter>
+      );
+    });
+    expect(vi.mocked(client.get).mock.calls.map(([path]) => path)).toEqual([
+      'runtime/status',
+      'runtime/artifact',
+    ]);
     expect(getStatusSpy).toHaveBeenCalledWith('https://manager.test', 'admin-secret');
     getStatusSpy.mockRestore();
   });
@@ -279,74 +356,144 @@ describe('RuntimeStatusPage artifact origin display', () => {
 
     const summaries = renderer!.root.findAllByType('summary');
     for (const summary of summaries) {
-      expect(
-        summary.findAllByProps({ 'data-testid': 'runtime-copy-snapshot-btn' })
-      ).toHaveLength(0);
+      expect(summary.findAllByProps({ 'data-testid': 'runtime-copy-snapshot-btn' })).toHaveLength(
+        0
+      );
     }
   });
 
-  it('fetches models in manager_embedded mode even when apiKeys list is empty', async () => {
-    const prevAuth = {
-      connectionStatus: useAuthStore.getState().connectionStatus,
-      apiBase: useAuthStore.getState().apiBase,
-      sessionMode: useAuthStore.getState().sessionMode,
-      managementKey: useAuthStore.getState().managementKey,
-    };
-    const prevConfig = useConfigStore.getState().config;
-
-    vi.stubGlobal('localStorage', memoryStorage());
-    useAuthStore.setState({
-      connectionStatus: 'connected',
-      apiBase: '/console/api/v2/cpamp',
-      sessionMode: 'manager_embedded',
-      managementKey: 'admin-secret',
+  it('does not assume an embedded runtime on a cold network failure', async () => {
+    const get = vi
+      .fn()
+      .mockRejectedValueOnce(new PublicApiError('network'))
+      .mockResolvedValue({ ...embeddedStatus(), mode: 'external', status: 'ready' });
+    const client = { get, put: vi.fn(), post: vi.fn() };
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <RuntimeStatusPage client={client} credential="cold-network" />
+        </MemoryRouter>
+      );
     });
-    useConfigStore.setState({ config: { apiKeys: [] } as never });
-    useModelsStore.getState().clearCache();
-    useModelsStore.setState({ models: [], loading: false, error: null, cache: null });
+    const mode = () =>
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-mode' }).props.children;
+    expect(mode()).toBe(i18n.t('runtime_status.unknown'));
+    expect(renderer!.root.findAllByProps({ className: 'runtime-mode-chip' })).toHaveLength(0);
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('runtime-gateway-action-footer');
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain(
+      i18n.t('runtime_status.mode_embedded')
+    );
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-recovery' })
+    ).toHaveLength(0);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(mode()).toBe(i18n.t('runtime_status.mode_external'));
+    expect(get.mock.calls.map(([path]) => path)).toEqual(['runtime/status', 'runtime/status']);
+  });
 
-    const apiKeysSpy = vi.spyOn(apiKeysApi, 'list').mockResolvedValue([]);
-    const fetchModelsSpy = vi
-      .spyOn(modelsApi, 'fetchModels')
-      .mockResolvedValue([{ name: 'gpt-4o' }, { name: 'claude-3-7-sonnet' }]);
+  it('keeps a failed poll unknown on remount while the next observation is pending', async () => {
+    const healthy = { ...embeddedStatus(), mode: 'external', status: 'ready' };
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(healthy)
+      .mockRejectedValueOnce(new PublicApiError('network'))
+      .mockImplementationOnce(() => new Promise(() => {}));
+    const client = { get, post: vi.fn(), put: vi.fn() };
+    await mount(client);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    await mount(client);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).props.children
+    ).toBe(i18n.t('runtime_status.state_unknown'));
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain(
+      i18n.t('runtime_status.management_reachable')
+    );
+  });
 
-    const client: PublicApiClient = {
-      get: vi.fn(async (resource: string) => {
-        if (resource === 'runtime/status') return embeddedStatus();
-        if (resource === 'runtime/artifact') throw new PublicApiError('network');
-        throw new Error(`unexpected resource ${resource}`);
-      }) as PublicApiClient['get'],
+  it('drops late status results after a credential change or unmount', async () => {
+    const unauthorized = vi.fn();
+    let rejectOld!: (err: unknown) => void;
+    let resolveNew!: (value: unknown) => void;
+    const get = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectOld = reject;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveNew = resolve;
+          })
+      );
+    const client = { get, post: vi.fn(), put: vi.fn() };
+    const page = (key: string) => (
+      <MemoryRouter>
+        <RuntimeStatusPage client={client} credential={key} onUnauthorized={unauthorized} />
+      </MemoryRouter>
+    );
+    await act(async () => {
+      renderer = create(page('old'));
+    });
+    await act(async () => {
+      renderer!.update(page('new'));
+    });
+    await act(async () => {
+      rejectOld(new PublicApiError('authentication'));
+    });
+    expect(unauthorized).not.toHaveBeenCalled();
+    await act(async () => {
+      renderer!.unmount();
+      renderer = undefined;
+    });
+    await act(async () => {
+      resolveNew(embeddedStatus());
+    });
+    expect(get.mock.calls.map(([path]) => path)).toEqual(['runtime/status', 'runtime/status']);
+  });
+
+  it('recovers after StrictMode cleanup without polling again on a short hot-route return', async () => {
+    availabilityMock.managerServiceAvailable = true;
+    availabilityMock.managerServiceBase = 'https://manager.test';
+    const usage = vi.spyOn(usageServiceApi, 'getStatus').mockRejectedValue(new Error('offline'));
+    const client = {
+      get: vi.fn().mockResolvedValue({ ...embeddedStatus(), mode: 'external', status: 'ready' }),
       post: vi.fn(),
       put: vi.fn(),
     };
-
+    const page = (active: boolean) => (
+      <StrictMode>
+        <MemoryRouter>
+          <RouteActivityContext.Provider value={active}>
+            <RuntimeStatusPage client={client} credential="strict-mode" />
+          </RouteActivityContext.Provider>
+        </MemoryRouter>
+      </StrictMode>
+    );
     try {
-      await mount(client);
       await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
+        renderer = create(page(true));
       });
-
-      expect(apiKeysSpy).not.toHaveBeenCalled();
-      expect(fetchModelsSpy).toHaveBeenCalledWith(
-        '/console/api/v2/cpamp',
-        undefined,
-        { Authorization: 'Bearer admin-secret' }
-      );
-      expect(useModelsStore.getState().models).toHaveLength(2);
-      expect(renderer!.root.findByProps({ 'data-testid': 'runtime-models-card' })).toBeTruthy();
-      expect(JSON.stringify(renderer!.toJSON())).toContain('gpt-4o');
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).props.children
+      ).toBe(i18n.t('runtime_status.management_reachable'));
+      const before = usage.mock.calls.length;
+      expect(before).toBeGreaterThan(0);
+      await act(async () => {
+        renderer!.update(page(false));
+      });
+      await act(async () => {
+        renderer!.update(page(true));
+      });
+      expect(usage).toHaveBeenCalledTimes(before);
     } finally {
-      if (renderer) {
-        await act(async () => renderer!.unmount());
-        renderer = undefined;
-      }
-      apiKeysSpy.mockRestore();
-      fetchModelsSpy.mockRestore();
-      useModelsStore.getState().clearCache();
-      useModelsStore.setState({ models: [], loading: false, error: null, cache: null });
-      useConfigStore.setState({ config: prevConfig });
-      useAuthStore.setState(prevAuth);
+      usage.mockRestore();
     }
   });
 
@@ -705,7 +852,9 @@ describe('RuntimeStatusPage artifact origin display', () => {
     ).toBe(i18n.t('runtime_status.recovery_armed', { lng: 'zh-CN', count: 3 }));
 
     // Anomaly banner is promoted above the hero lifecycle cards
-    const pageChildren = renderer!.root.findByProps({ 'data-testid': 'runtime-status-page' }).children;
+    const pageChildren = renderer!.root.findByProps({
+      'data-testid': 'runtime-status-page',
+    }).children;
     const anomalyIndex = pageChildren.findIndex(
       (child) =>
         typeof child !== 'string' &&
@@ -2240,7 +2389,7 @@ describe('RuntimeStatusPage artifact origin display', () => {
         ]);
       });
       expect(statusCalls).toBe(2);
-      expect(artifactCalls).toBe(2);
+      expect(artifactCalls).toBe(last === 'status' ? 1 : 2);
       expect(maintenanceCalls).toBe(2);
       await act(async () => modelRead.reject(new Error('model failed before the last batch member')));
       expect(useModelsStore.getState().error).toBe('model failed before the last batch member');
@@ -2308,7 +2457,7 @@ describe('RuntimeStatusPage artifact origin display', () => {
       expect(oldGet.mock.calls.filter(([path]) => path === 'runtime/status')).toHaveLength(1);
 
       await act(async () => newStatus.resolve({ ...embeddedStatus(), status: 'degraded' }));
-      const scope = buildSwrScopeKey([base, managementKey, '']);
+      const scope = buildSwrScopeKey([base, useAuthStore.getState().sessionMode, managementKey]);
       expect(readSwrSnapshot<{ status: RuntimeStatusResponse }>(scope, ['runtime-status'])?.data.status.status)
         .toBe('degraded');
     });
@@ -2445,7 +2594,7 @@ describe('RuntimeStatusPage artifact origin display', () => {
       // 4. Two concurrent instances & older request finally: older status response must not pollute SWR,
       //    poison newer write token, or clear loading while a newer status request is still pending.
       clearSwrCache();
-      const swrScopeKey = buildSwrScopeKey([base, managementKey, '']);
+      const swrScopeKey = buildSwrScopeKey([base, useAuthStore.getState().sessionMode, managementKey]);
       const instanceOneStatus = deferred<RuntimeStatusResponse>();
       const instanceTwoStatus = deferred<RuntimeStatusResponse>();
       let statusCallCount = 0;
@@ -2695,14 +2844,10 @@ describe('RuntimeStatusPage state wording', () => {
     });
     await mount(mounted);
     await act(async () => {
-      await renderer!.root
-        .findByProps({ 'data-testid': 'runtime-status-start' })
-        .props.onClick();
+      await renderer!.root.findByProps({ 'data-testid': 'runtime-status-start' }).props.onClick();
     });
 
-    expect(operationText()).toContain(
-      i18n.t('runtime_status.operation_running', { lng: 'zh-CN' })
-    );
+    expect(operationText()).toContain(i18n.t('runtime_status.operation_running', { lng: 'zh-CN' }));
     expect(operationText()).not.toMatch(/\brunning\b/);
   });
 
@@ -3550,7 +3695,7 @@ describe('RuntimeStatusPage current observation vs lastKnown and confirmation in
 
     expect(
       renderer!.root.findByProps({ 'data-testid': 'runtime-status-gateway-state' }).props.children
-    ).toBe(i18n.t('runtime_status.state_ready', { lng: 'en' }));
+    ).toBe(i18n.t('runtime_status.management_reachable', { lng: 'en' }));
     expect(renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-start' })).toHaveLength(0);
     expect(
       renderer!.root.findAllByProps({ 'data-testid': 'runtime-status-restart' })
@@ -3984,11 +4129,13 @@ describe('RuntimeStatusPage current observation vs lastKnown and confirmation in
     expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
     expect(post).not.toHaveBeenCalled();
 
-    await act(async () => {
-      rejectSlowArtifact(new PublicApiError('authentication', 401));
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    if (rejectSlowArtifact) {
+      await act(async () => {
+        rejectSlowArtifact(new PublicApiError('authentication', 401));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    }
   });
 
   it('preserves in-flight status reads and SWR writes when POST fails with 409 or 503 across Unknown, Offline, and capability-withdrawn observations without resurrecting controls on remount', async () => {

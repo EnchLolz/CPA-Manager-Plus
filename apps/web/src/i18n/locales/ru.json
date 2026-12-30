@@ -236,6 +236,8 @@
     "manager": "CPAMP Manager",
     "manager_fact": "Аутентификация Manager и маршрутизация API не зависят от готовности шлюза.",
     "gateway": "Шлюз CPA",
+    "management_reachable": "API управления доступен",
+    "external_probe": "Проверяется только доступность API управления CPA, без запросов к моделям.",
     "unknown": "Неизвестно",
     "ready": "Готов к запросам шлюза",
     "not_ready": "Не готов к запросам шлюза",

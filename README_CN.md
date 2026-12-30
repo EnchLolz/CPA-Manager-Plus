@@ -167,6 +167,8 @@ flowchart LR
 
 按需选择 **`-full`**（`v2.0.0` GA 及之后版本内置固定 CPA `v8.1.29`）或 **`slim`**（无 `-full` 后缀，连接外部 CPA `>= v8.0.55`）。在 **External** 模式下，模型客户端继续直连外部 CPA 地址。
 
+在 External 模式下，运行状态页的**管理接口可达**仅表示 Manager 能访问 CPA 管理接口，不代表模型推理可用。探测失败时，页面显示**未知**，不再沿用上次成功的结果。
+
 <details>
 <summary><strong>1.x → v2 离线迁移、60 秒试用回滚与 2027-01-01 CPA <code>/v0/management</code> 退场说明</strong></summary>
 

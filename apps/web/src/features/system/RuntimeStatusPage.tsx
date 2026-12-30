@@ -88,6 +88,11 @@ export type RuntimeStatusResponse = {
   errorCode?: string;
 };
 
+// Only local snapshots may lack a deployment mode, before any successful observation.
+type RuntimeSnapshotStatus = Omit<RuntimeStatusResponse, 'mode'> & {
+  mode: RuntimeStatusResponse['mode'] | undefined;
+};
+
 type RuntimeOperation = {
   requestId: string;
   action: 'start' | 'stop' | 'restart';
@@ -192,7 +197,7 @@ function formatArtifactDigest(artifactId: string | undefined): string {
 }
 
 function resolveCurrentGateway(
-  status: RuntimeStatusResponse | null
+  status: RuntimeSnapshotStatus | null
 ): RuntimeStatusGateway | undefined {
   if (!status || status.status === 'unknown') return undefined;
   const gateway = status.gateway;
@@ -201,7 +206,7 @@ function resolveCurrentGateway(
 }
 
 function canPerformLifecycleAction(
-  status: RuntimeStatusResponse | null,
+  status: RuntimeSnapshotStatus | null,
   action: RuntimeOperation['action']
 ): boolean {
   if (status?.mode !== 'embedded') return false;
@@ -217,11 +222,11 @@ function canPerformLifecycleAction(
 }
 
 function buildUnreachableRuntimeStatus(
-  current: RuntimeStatusResponse | null
-): RuntimeStatusResponse {
+  current: RuntimeSnapshotStatus | null
+): RuntimeSnapshotStatus {
   const lastKnown = resolveCurrentGateway(current) ?? current?.lastKnown;
   return {
-    mode: current?.mode ?? 'embedded',
+    mode: current?.mode,
     status: 'unknown',
     ...(current?.observedAt ? { observedAt: current.observedAt } : {}),
     manager: { state: 'unknown' },
@@ -369,22 +374,24 @@ export function RuntimeStatusPage({
     return value ? value.replace(/_/g, ' ') : t('runtime_status.operation_unknown');
   };
 
-  const runtimeScopeKey = buildSwrScopeKey([
+  // Discovering the usage service does not change the runtime client.
+  const runtimeScopeKey = buildSwrScopeKey([auth.apiBase, auth.sessionMode, managerCredential]);
+  const usageScopeKey = buildSwrScopeKey([
     auth.apiBase,
     managerCredential,
     featureAvailability.managerServiceBase,
   ]);
   const [initialRuntimeSnapshot] = useState(() =>
     readSwrSnapshot<{
-      status: RuntimeStatusResponse;
+      status: RuntimeSnapshotStatus;
       artifact: Pick<ArtifactStatus, 'active' | 'required'> | null;
     }>(runtimeScopeKey, ['runtime-status'])
   );
   const [initialUsageStatusSnapshot] = useState(() =>
-    readSwrSnapshot<UsageServiceStatus>(runtimeScopeKey, ['runtime-usage-status'])
+    readSwrSnapshot<UsageServiceStatus>(usageScopeKey, ['runtime-usage-status'])
   );
 
-  const [status, setStatus] = useState<RuntimeStatusResponse | null>(
+  const [status, setStatus] = useState<RuntimeSnapshotStatus | null>(
     () => initialRuntimeSnapshot?.data.status ?? null
   );
   const [operation, setOperation] = useState<RuntimeOperation | null>(null);
@@ -398,7 +405,7 @@ export function RuntimeStatusPage({
   const [usageStatusError, setUsageStatusError] = useState('');
   const [loading, setLoading] = useState(() => !initialRuntimeSnapshot);
   const [busy, setBusy] = useState(false);
-  const statusRef = useRef<RuntimeStatusResponse | null>(status);
+  const statusRef = useRef<RuntimeSnapshotStatus | null>(status);
   statusRef.current = status;
   const artifactRef = useRef<Pick<ArtifactStatus, 'active' | 'required'> | null>(artifact);
   artifactRef.current = artifact;
@@ -406,6 +413,8 @@ export function RuntimeStatusPage({
   const operationSeqRef = useRef(0);
   const runtimeScopeKeyRef = useRef(runtimeScopeKey);
   runtimeScopeKeyRef.current = runtimeScopeKey;
+  const usageScopeKeyRef = useRef(usageScopeKey);
+  usageScopeKeyRef.current = usageScopeKey;
   const isRouteActiveRef = useRef(isRouteActive);
   isRouteActiveRef.current = isRouteActive;
   const mountedRef = useRef(true);
@@ -447,19 +456,15 @@ export function RuntimeStatusPage({
     prevRuntimeScopeKeyRef.current = runtimeScopeKey;
     statusSessionIdRef.current += 1;
     requestRef.current += 1;
-    usageRequestRef.current += 1;
     operationSeqRef.current += 1;
     busyRef.current = false;
     setBusy(false);
     unauthorizedScopeRef.current = null;
     closeOwnedConfirmation();
     const nextRuntimeSnapshot = readSwrSnapshot<{
-      status: RuntimeStatusResponse;
+      status: RuntimeSnapshotStatus;
       artifact: Pick<ArtifactStatus, 'active' | 'required'> | null;
     }>(runtimeScopeKey, ['runtime-status']);
-    const nextUsageSnapshot = readSwrSnapshot<UsageServiceStatus>(runtimeScopeKey, [
-      'runtime-usage-status',
-    ]);
     const nextStatus = nextRuntimeSnapshot?.data.status ?? null;
     const nextArtifact = nextRuntimeSnapshot?.data.artifact ?? null;
     statusRef.current = nextStatus;
@@ -467,12 +472,19 @@ export function RuntimeStatusPage({
     setStatus(nextStatus);
     setArtifact(nextArtifact);
     setOperation(null);
-    setUsageStatus(nextUsageSnapshot?.data ?? null);
-    setUsageStatusLoading(false);
-    setUsageStatusError('');
     setLoading(!nextRuntimeSnapshot);
     setCollapsedAnomalyKey(null);
   }, [closeOwnedConfirmation, runtimeScopeKey]);
+  const prevUsageScopeKeyRef = useRef(usageScopeKey);
+  useLayoutEffect(() => {
+    if (prevUsageScopeKeyRef.current === usageScopeKey) return;
+    prevUsageScopeKeyRef.current = usageScopeKey;
+    usageRequestRef.current += 1;
+    const snapshot = readSwrSnapshot<UsageServiceStatus>(usageScopeKey, ['runtime-usage-status']);
+    setUsageStatus(snapshot?.data ?? null);
+    setUsageStatusLoading(false);
+    setUsageStatusError('');
+  }, [usageScopeKey]);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [modelQuery, setModelQuery] = useState('');
   const [copiedModel, setCopiedModel] = useState<string | null>(null);
@@ -499,6 +511,7 @@ export function RuntimeStatusPage({
   const artifactCopyTimerRef = useRef<number | null>(null);
   const lastPollAtRef = useRef<number | null>(null);
   const lastRefreshFnRef = useRef<(() => Promise<void>) | null>(null);
+  const lastUsagePollRef = useRef<{ refresh: () => Promise<void>; at: number } | null>(null);
 
   useLayoutEffect(() => {
     if (!isRouteActive) {
@@ -613,6 +626,7 @@ export function RuntimeStatusPage({
   const refreshUsageStatus = useCallback(async () => {
       const ownsPage = capturePageOwner();
       if (!ownsPage) return;
+      const scopeKey = usageScopeKey;
       if (
         !featureAvailability.managerServiceAvailable ||
         !featureAvailability.managerServiceBase ||
@@ -621,14 +635,15 @@ export function RuntimeStatusPage({
         return;
       }
       const cached = readSwrSnapshot<UsageServiceStatus>(
-        runtimeScopeKey,
+        scopeKey,
         ['runtime-usage-status'],
         DEFAULT_SWR_STALE_TIME_MS
       );
       const reqId = ++usageRequestRef.current;
-      const swrSeq = claimLatestRuntimeSwrSeq(latestRuntimeUsageSwrSeq, runtimeScopeKey);
-      const isCurrentUsageRequest = () => ownsPage() && reqId === usageRequestRef.current;
-      const swrWriteToken = captureSwrWriteToken(runtimeScopeKey, ['runtime-usage-status']);
+      const swrSeq = claimLatestRuntimeSwrSeq(latestRuntimeUsageSwrSeq, scopeKey);
+      const isCurrentUsageRequest = () =>
+        ownsPage() && reqId === usageRequestRef.current && usageScopeKeyRef.current === scopeKey;
+      const swrWriteToken = captureSwrWriteToken(scopeKey, ['runtime-usage-status']);
       if (!cached) {
         setUsageStatusLoading(true);
       }
@@ -639,8 +654,8 @@ export function RuntimeStatusPage({
         );
         if (!isCurrentUsageRequest()) return;
         setUsageStatus(next);
-        if (latestRuntimeUsageSwrSeq.get(runtimeScopeKey) === swrSeq) {
-          writeSwrSnapshot(runtimeScopeKey, ['runtime-usage-status'], next, swrWriteToken);
+        if (latestRuntimeUsageSwrSeq.get(scopeKey) === swrSeq) {
+          writeSwrSnapshot(scopeKey, ['runtime-usage-status'], next, swrWriteToken);
         }
       } catch (err) {
         if (isCurrentUsageRequest()) {
@@ -657,7 +672,7 @@ export function RuntimeStatusPage({
       featureAvailability.managerServiceAvailable,
       featureAvailability.managerServiceBase,
       managerCredential,
-      runtimeScopeKey,
+      usageScopeKey,
     ]
   );
 
@@ -675,7 +690,7 @@ export function RuntimeStatusPage({
     [credential]
   );
 
-  const refresh = useCallback(async () => {
+  const refreshRuntime = useCallback(async () => {
       const ownsPage = capturePageOwner();
       if (!ownsPage) return;
       const scopeKey = runtimeScopeKey;
@@ -685,7 +700,6 @@ export function RuntimeStatusPage({
         return;
       }
       lastPollAtRef.current = Date.now();
-      const usage = refreshUsageStatus();
       const requestId = ++requestRef.current;
       const swrSeq = claimLatestRuntimeSwrSeq(latestRuntimeStatusSwrSeq, scopeKey);
       const isCurrentStatusRequest = () =>
@@ -696,7 +710,7 @@ export function RuntimeStatusPage({
         'runtime-status',
       ]);
       const writeRuntimeSnapshot = (
-        nextStatus: RuntimeStatusResponse,
+        nextStatus: RuntimeSnapshotStatus,
         nextArtifact: Pick<ArtifactStatus, 'active' | 'required'> | null
       ) => {
         if (!activeWriteToken || latestRuntimeStatusSwrSeq.get(scopeKey) !== swrSeq) {
@@ -719,7 +733,7 @@ export function RuntimeStatusPage({
         }
       };
       const publishRuntimeStatus = (
-        nextStatus: RuntimeStatusResponse,
+        nextStatus: RuntimeSnapshotStatus,
         nextArtifact: Pick<ArtifactStatus, 'active' | 'required'> | null
       ) => {
         statusRef.current = nextStatus;
@@ -738,32 +752,31 @@ export function RuntimeStatusPage({
         kind: 'admin',
         value: managerCredential,
       };
-      let artifactSettled = false;
-      let resolvedArtifact: Pick<ArtifactStatus, 'active' | 'required'> | null = null;
-      let publishedStatus: RuntimeStatusResponse | null = null;
-      const artifactPromise = trackSwrActivity(
-        client.get<unknown>('runtime/artifact', adminCredential).then(
-          (raw) => parseEngineArtifact(raw),
-          () => null
-        )
-      ).then((nextArtifact) => {
-        artifactSettled = true;
-        resolvedArtifact = nextArtifact;
-        if (!isCurrentStatusRequest() || !publishedStatus) {
-          return;
-        }
-        artifactRef.current = nextArtifact;
-        setArtifact(nextArtifact);
-        writeRuntimeSnapshot(publishedStatus, nextArtifact);
-      });
+      let artifactPromise: Promise<void> = Promise.resolve();
       try {
         const next = await trackSwrActivity(
           client.get<RuntimeStatusResponse>('runtime/status', adminCredential)
         );
         if (!isCurrentStatusRequest()) return;
         unauthorizedScopeRef.current = null;
-        publishedStatus = next;
-        publishRuntimeStatus(next, artifactSettled ? resolvedArtifact : artifactRef.current);
+        if (next.mode === 'embedded') {
+          publishRuntimeStatus(next, artifactRef.current);
+          artifactPromise = trackSwrActivity(
+            client.get<unknown>('runtime/artifact', adminCredential).then(
+              (raw) => parseEngineArtifact(raw),
+              () => null
+            )
+          ).then((nextArtifact) => {
+            if (!isCurrentStatusRequest()) {
+              return;
+            }
+            artifactRef.current = nextArtifact;
+            setArtifact(nextArtifact);
+            writeRuntimeSnapshot(next, nextArtifact);
+          });
+        } else {
+          publishRuntimeStatus(next, null);
+        }
       } catch (error) {
         if (!isCurrentStatusRequest()) return;
         closeOwnedConfirmation();
@@ -771,11 +784,16 @@ export function RuntimeStatusPage({
           unauthorizedScopeRef.current = scopeKey;
           onUnauthorized?.();
         } else {
-          publishRuntimeStatus(buildUnreachableRuntimeStatus(statusRef.current), null);
+          const previous =
+            statusRef.current ??
+            readSwrSnapshot<{ status: RuntimeSnapshotStatus }>(scopeKey, ['runtime-status'])?.data
+              .status ??
+            null;
+          publishRuntimeStatus(buildUnreachableRuntimeStatus(previous), null);
         }
       } finally {
         if (isCurrentStatusRequest()) setLoading(false);
-        await Promise.allSettled([usage, artifactPromise]);
+        await artifactPromise;
       }
     },
     [
@@ -784,22 +802,32 @@ export function RuntimeStatusPage({
       closeOwnedConfirmation,
       managerCredential,
       onUnauthorized,
-      refreshUsageStatus,
       runtimeScopeKey,
     ]
   );
+
+  const refresh = useCallback(async () => {
+    lastUsagePollRef.current = { refresh: refreshUsageStatus, at: Date.now() };
+    const usage = refreshUsageStatus();
+    await refreshRuntime();
+    await usage;
+  }, [refreshRuntime, refreshUsageStatus]);
 
   useEffect(() => {
     if (!isRouteActive) {
       return undefined;
     }
     const now = Date.now();
-    const refreshChanged = lastRefreshFnRef.current !== refresh;
+    const refreshChanged = lastRefreshFnRef.current !== refreshRuntime;
     const isStale = lastPollAtRef.current === null || now - lastPollAtRef.current >= POLL_MS;
     if (refreshChanged || isStale) {
-      lastRefreshFnRef.current = refresh;
-      lastPollAtRef.current = now;
-      void refresh();
+      lastRefreshFnRef.current = refreshRuntime;
+      void refreshRuntime();
+    }
+    const lastUsage = lastUsagePollRef.current;
+    if (lastUsage?.refresh !== refreshUsageStatus || now - lastUsage.at >= POLL_MS) {
+      lastUsagePollRef.current = { refresh: refreshUsageStatus, at: now };
+      void refreshUsageStatus();
     }
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
@@ -808,7 +836,7 @@ export function RuntimeStatusPage({
       }
     }, POLL_MS);
     return () => window.clearInterval(timer);
-  }, [isRouteActive, refresh]);
+  }, [isRouteActive, refresh, refreshRuntime, refreshUsageStatus]);
 
   useEffect(() => {
     const store = useModelsStore.getState();
@@ -889,7 +917,7 @@ export function RuntimeStatusPage({
   useHeaderRefresh(handleHeaderRefresh, !busy);
 
   const isLifecycleActionEligible = useCallback(
-    (candidateStatus: RuntimeStatusResponse | null, action: RuntimeOperation['action']) =>
+    (candidateStatus: RuntimeSnapshotStatus | null, action: RuntimeOperation['action']) =>
       Boolean(managerCredential) &&
       unauthorizedScopeRef.current !== runtimeScopeKeyRef.current &&
       canPerformLifecycleAction(candidateStatus, action),
@@ -1097,10 +1125,19 @@ export function RuntimeStatusPage({
     void submit(action);
   };
 
+  // External status proves Management API reachability, not inference readiness.
+  // A last-known success is not evidence for the current observation.
+  const external = status?.mode === 'external';
+  const embedded = status?.mode === 'embedded';
   const currentGateway = resolveCurrentGateway(status);
   const lastKnownGateway = status?.lastKnown;
   const hasUnknownGatewayObservation = status !== null && !currentGateway;
   const effectiveRuntimeStatus = hasUnknownGatewayObservation ? 'unknown' : status?.status;
+  const writesLabel = !currentGateway
+    ? t('runtime_status.unknown', { defaultValue: 'Unknown' })
+    : currentGateway.writeBlocked
+      ? t('runtime_status.writes_blocked', { defaultValue: 'Blocked by this version' })
+      : t('runtime_status.writes_allowed', { defaultValue: 'Not blocked by this version' });
   const anomaly = useMemo(() => {
     if (!status) return null;
     if (hasUnknownGatewayObservation) {
@@ -1141,7 +1178,7 @@ export function RuntimeStatusPage({
         }),
       };
     }
-    if (currentGateway && !currentGateway.ready && currentGateway.state !== 'offline') {
+    if (embedded && currentGateway && !currentGateway.ready && currentGateway.state !== 'offline') {
       return {
         tone: 'is-warning',
         happened: t('runtime_status.not_ready_happened', {
@@ -1156,7 +1193,7 @@ export function RuntimeStatusPage({
       };
     }
     return null;
-  }, [currentGateway, hasUnknownGatewayObservation, status, t]);
+  }, [currentGateway, embedded, hasUnknownGatewayObservation, status, t]);
   const anomalyKey = anomaly ? `${anomaly.tone}:${anomaly.happened}` : null;
   const anomalyCollapsed = anomalyKey !== null && collapsedAnomalyKey === anomalyKey;
 
@@ -1379,10 +1416,11 @@ export function RuntimeStatusPage({
         ? t('runtime_status.engine_source_acquired')
         : t('runtime_status.engine_source_required');
 
-  const modeBadgeLabel =
-    status?.mode === 'external'
-      ? t('runtime_status.mode_external', { defaultValue: 'External' })
-      : t('runtime_status.mode_embedded', { defaultValue: 'Embedded' });
+  const modeBadgeLabel = external
+    ? t('runtime_status.mode_external', { defaultValue: 'External' })
+    : embedded
+      ? t('runtime_status.mode_embedded', { defaultValue: 'Embedded' })
+      : t('runtime_status.unknown');
 
   const gatewayArtifactShort = formatArtifactDigest(currentGateway?.artifactId);
 
@@ -1396,13 +1434,15 @@ export function RuntimeStatusPage({
             <span className={`status-pill ${pillToneForState(effectiveRuntimeStatus)}`}>
               <span className="status-dot" aria-hidden="true" />
               <strong data-testid="runtime-status-state">
-                {stateLabel(
-                  effectiveRuntimeStatus,
-                  t('runtime_status.loading', { defaultValue: 'Loading' })
-                )}
+                {external && effectiveRuntimeStatus === 'ready'
+                  ? t('runtime_status.management_reachable')
+                  : stateLabel(
+                      effectiveRuntimeStatus,
+                      t('runtime_status.loading', { defaultValue: 'Loading' })
+                    )}
               </strong>
             </span>
-            {status && <span className="runtime-mode-chip">{modeBadgeLabel}</span>}
+            {status?.mode && <span className="runtime-mode-chip">{modeBadgeLabel}</span>}
             <p className="runtime-status-subtitle">
               {status?.mode === 'external'
                 ? t('runtime_status.external_subtitle', {
@@ -1481,9 +1521,7 @@ export function RuntimeStatusPage({
                 aria-expanded={!anomalyCollapsed}
                 aria-controls="runtime-anomaly-details"
                 onClick={() =>
-                  setCollapsedAnomalyKey((current) =>
-                    current === anomalyKey ? null : anomalyKey
-                  )
+                  setCollapsedAnomalyKey((current) => (current === anomalyKey ? null : anomalyKey))
                 }
                 data-testid="runtime-anomaly-toggle"
               >
@@ -1575,7 +1613,9 @@ export function RuntimeStatusPage({
           <dl className="runtime-metric-grid is-cols-3">
             <div className="runtime-metric-tile">
               <dt>{t('runtime_status.mode_label', { defaultValue: 'Connection mode' })}</dt>
-              <dd title={modeBadgeLabel}>{modeBadgeLabel}</dd>
+              <dd data-testid="runtime-status-mode" title={modeBadgeLabel}>
+                {modeBadgeLabel}
+              </dd>
             </div>
             <div className="runtime-metric-tile">
               <dt>
@@ -1655,17 +1695,19 @@ export function RuntimeStatusPage({
               <div className="runtime-card-titles">
                 <h2>{t('runtime_status.gateway', { defaultValue: 'CPA gateway' })}</h2>
                 <small>
-                  {!status
-                    ? loading
-                      ? t('runtime_status.loading', { defaultValue: 'Loading' })
-                      : t('runtime_status.unknown_impact', {
-                          defaultValue: 'The current gateway state cannot be confirmed.',
-                        })
-                    : !currentGateway
-                      ? t('runtime_status.unknown_impact', {
-                          defaultValue: 'The current gateway state cannot be confirmed.',
-                        })
-                      : currentGateway.ready
+                  {external && currentGateway
+                    ? t('runtime_status.external_probe')
+                    : !status
+                      ? loading
+                        ? t('runtime_status.loading', { defaultValue: 'Loading' })
+                        : t('runtime_status.unknown_impact', {
+                            defaultValue: 'The current gateway state cannot be confirmed.',
+                          })
+                      : !embedded || !currentGateway
+                        ? t('runtime_status.unknown_impact', {
+                            defaultValue: 'The current gateway state cannot be confirmed.',
+                          })
+                        : currentGateway.ready
                         ? t('runtime_status.ready', { defaultValue: 'Ready for gateway requests' })
                         : t('runtime_status.not_ready', {
                             defaultValue: 'Not ready for gateway requests',
@@ -1676,19 +1718,18 @@ export function RuntimeStatusPage({
             <span className={`status-pill ${pillToneForState(currentGateway?.state)}`}>
               <span className="status-dot" aria-hidden="true" />
               <span data-testid="runtime-status-gateway-state">
-                {stateLabel(
-                  currentGateway?.state ?? (status ? 'unknown' : undefined),
-                  t('runtime_status.unknown', { defaultValue: 'Unknown' })
-                )}
+                {external && currentGateway?.state === 'ready'
+                  ? t('runtime_status.management_reachable')
+                  : stateLabel(
+                      currentGateway?.state ?? (status ? 'unknown' : undefined),
+                      t('runtime_status.unknown', { defaultValue: 'Unknown' })
+                    )}
               </span>
             </span>
           </div>
 
-          {status?.mode === 'external' ? (
-            <dl
-              className="runtime-metric-grid is-cols-3"
-              data-testid="runtime-status-cpa-version"
-            >
+          {external ? (
+            <dl className="runtime-metric-grid is-cols-3" data-testid="runtime-status-cpa-version">
               <div className="runtime-metric-tile">
                 <dt>{t('runtime_status.cpa_version', { defaultValue: 'CPA version' })}</dt>
                 <dd
@@ -1703,9 +1744,7 @@ export function RuntimeStatusPage({
                 </dd>
               </div>
               <div className="runtime-metric-tile">
-                <dt>
-                  {t('runtime_status.version_support', { defaultValue: 'Version support' })}
-                </dt>
+                <dt>{t('runtime_status.version_support', { defaultValue: 'Version support' })}</dt>
                 <dd
                   className={
                     !currentGateway
@@ -1740,43 +1779,17 @@ export function RuntimeStatusPage({
               <div className="runtime-metric-tile">
                 <dt>{t('runtime_status.writes', { defaultValue: 'Writes' })}</dt>
                 <dd
-                  className={
-                    !currentGateway
-                      ? undefined
-                      : currentGateway.writeBlocked
-                        ? 'is-warning'
-                        : 'is-success'
-                  }
-                  title={
-                    !currentGateway
-                      ? t('runtime_status.unknown', { defaultValue: 'Unknown' })
-                      : currentGateway.writeBlocked
-                        ? t('runtime_status.writes_blocked', {
-                            defaultValue: 'Blocked by this version',
-                          })
-                        : t('runtime_status.writes_allowed', {
-                            defaultValue: 'Not blocked by this version',
-                          })
-                  }
+                  className={!currentGateway || currentGateway.writeBlocked ? 'is-warning' : 'is-success'}
+                  title={writesLabel}
                 >
-                  {!currentGateway
-                    ? t('runtime_status.unknown', { defaultValue: 'Unknown' })
-                    : currentGateway.writeBlocked
-                      ? t('runtime_status.writes_blocked', {
-                          defaultValue: 'Blocked by this version',
-                        })
-                      : t('runtime_status.writes_allowed', {
-                          defaultValue: 'Not blocked by this version',
-                        })}
+                  {writesLabel}
                 </dd>
               </div>
             </dl>
-          ) : (
+          ) : embedded ? (
             <dl className={`runtime-metric-grid ${artifact ? 'is-cols-3' : 'is-cols-2'}`}>
               <div className="runtime-metric-tile">
-                <dt>
-                  {t('runtime_status.gateway_version', { defaultValue: 'Gateway version' })}
-                </dt>
+                <dt>{t('runtime_status.gateway_version', { defaultValue: 'Gateway version' })}</dt>
                 <dd
                   className="is-mono"
                   data-testid="runtime-status-gateway-version"
@@ -1804,9 +1817,9 @@ export function RuntimeStatusPage({
                 </dd>
               </div>
             </dl>
-          )}
+          ) : null}
 
-          {status?.mode === 'external' ? (
+          {external ? (
             <footer className="runtime-card-footer">
               <nav
                 className="runtime-status-links"
@@ -1815,9 +1828,7 @@ export function RuntimeStatusPage({
                 })}
               >
                 <Link to="/config" className="runtime-inline-link">
-                  <span>
-                    {t('nav.gateway_management', { defaultValue: 'Gateway Management' })}
-                  </span>
+                  <span>{t('nav.gateway_management', { defaultValue: 'Gateway Management' })}</span>
                   <IconChevronRight size={14} aria-hidden="true" />
                 </Link>
                 <Link to="/logs" className="runtime-inline-link">
@@ -1826,7 +1837,7 @@ export function RuntimeStatusPage({
                 </Link>
               </nav>
             </footer>
-          ) : (
+          ) : embedded ? (
             <SectionActionFooter
               className="runtime-gateway-action-footer"
               status={
@@ -1856,7 +1867,7 @@ export function RuntimeStatusPage({
                 ) : null
               }
             >
-              {status?.mode === 'embedded' && currentGateway ? (
+              {embedded && currentGateway ? (
                 <>
                   {currentGateway.state === 'offline' ? (
                     <Button
@@ -1895,7 +1906,7 @@ export function RuntimeStatusPage({
                 </>
               ) : null}
             </SectionActionFooter>
-          )}
+          ) : null}
         </Card>
       </section>
 
@@ -2001,11 +2012,7 @@ export function RuntimeStatusPage({
                 >
                   {(isRespTransport ? collector?.queue : collector?.upstream) || '-'}
                 </span>
-                <IconChevronRight
-                  size={14}
-                  className="runtime-pipeline-arrow"
-                  aria-hidden="true"
-                />
+                <IconChevronRight size={14} className="runtime-pipeline-arrow" aria-hidden="true" />
                 <span
                   className="runtime-pipeline-node is-transport"
                   title={`${t('runtime_status.collector_transport_label', {
@@ -2019,11 +2026,7 @@ export function RuntimeStatusPage({
                     .filter((item, idx, arr) => arr.indexOf(item) === idx)
                     .join(' · ') || '-'}
                 </span>
-                <IconChevronRight
-                  size={14}
-                  className="runtime-pipeline-arrow"
-                  aria-hidden="true"
-                />
+                <IconChevronRight size={14} className="runtime-pipeline-arrow" aria-hidden="true" />
                 <span className="runtime-pipeline-node is-sink">SQLite</span>
               </div>
             </footer>

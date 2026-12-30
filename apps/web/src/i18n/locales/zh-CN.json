@@ -236,6 +236,8 @@
     "manager": "CPAMP Manager",
     "manager_fact": "Manager 鉴权与 API 路由独立于网关就绪状态。",
     "gateway": "CPA 网关",
+    "management_reachable": "管理接口可达",
+    "external_probe": "仅检查 CPA 管理接口是否可达，未测试推理请求。",
     "unknown": "未知",
     "ready": "已就绪，可接收网关请求",
     "not_ready": "未就绪，无法接收网关请求",
