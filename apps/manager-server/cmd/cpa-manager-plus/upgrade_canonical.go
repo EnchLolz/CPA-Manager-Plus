@@ -212,10 +212,14 @@ func attachCompletedUpgradeRouting(
 	controlURL := strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_URL"))
 	publicOrigin := strings.TrimSpace(os.Getenv("CPAMP_PUBLIC_ORIGIN"))
 	if controlURL != "" {
+		controlToken := freshrouting.IngressControlTokenFromEnv()
+		if freshrouting.IngressControlTokenRequiredFromEnv() && controlToken == "" {
+			return failClosed("upgrade_authority_unavailable", errors.New("ingress control token is required"))
+		}
 		d, driverErr := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{
 			IngressControlURL: controlURL,
 			PublicOrigin:      publicOrigin,
-			ControlToken:      freshrouting.IngressControlTokenFromEnv(),
+			ControlToken:      controlToken,
 		})
 		if driverErr != nil {
 			return failClosed("upgrade_authority_unavailable", driverErr)
@@ -560,6 +564,10 @@ func (u *upgradeCanonicalServer) serveHTTP(w http.ResponseWriter, r *http.Reques
 	if r.URL.Path == freshrouting.AuthorityPath && r.URL.EscapedPath() == freshrouting.AuthorityPath && r.URL.RawQuery == "" {
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if status := freshrouting.AuthorizeControlRequest(r, freshrouting.IngressControlTokenRequiredFromEnv()); status != 0 {
+			w.WriteHeader(status)
 			return
 		}
 		op, err := u.loadCurrentOp(r.Context())

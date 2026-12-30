@@ -16,9 +16,10 @@ var (
 )
 
 const (
-	LauncherModeDocker = "docker"
-	LauncherModeNative = "native"
-	DefaultNativeHome  = "/opt/cpamp"
+	LauncherModeDocker     = "docker"
+	LauncherModeNative     = "native"
+	LauncherModeNativeUser = "native-user"
+	DefaultNativeHome      = "/opt/cpamp"
 )
 
 // LauncherCLIOptions holds parsed command-line flags for cpamp-launcher.
@@ -29,7 +30,7 @@ type LauncherCLIOptions struct {
 }
 
 func printLauncherUsage() {
-	fmt.Fprintln(os.Stdout, "Usage: cpamp-launcher [--mode=docker|native] [--home=<dir>]")
+	fmt.Fprintln(os.Stdout, "Usage: cpamp-launcher [--mode=docker|native|native-user] [--home=<dir>]")
 	fmt.Fprintln(os.Stdout, "       cpamp-launcher storage-check [--data-dir <dir>] [--require-empty] [--expect-storage-id <id>] [--init-storage-id] [--json]")
 }
 
@@ -70,16 +71,22 @@ func ParseLauncherCLIArgs(args []string, getenv func(string) string) (LauncherCL
 	}
 
 	switch opts.Mode {
-	case LauncherModeDocker, LauncherModeNative:
+	case LauncherModeDocker, LauncherModeNative, LauncherModeNativeUser:
 	default:
-		return LauncherCLIOptions{}, fmt.Errorf("invalid --mode %q (want docker or native)", opts.Mode)
+		return LauncherCLIOptions{}, fmt.Errorf("invalid --mode %q (want docker, native, or native-user)", opts.Mode)
 	}
 
-	if opts.Mode == LauncherModeNative {
+	if opts.Mode == LauncherModeNative || opts.Mode == LauncherModeNativeUser {
 		if opts.HomeDir == "" {
 			opts.HomeDir = strings.TrimSpace(getenv("CPAMP_NATIVE_HOME"))
 		}
+		if opts.HomeDir == "" && opts.Mode == LauncherModeNativeUser {
+			opts.HomeDir = strings.TrimSpace(getenv("CPAMP_HOME"))
+		}
 		if opts.HomeDir == "" {
+			if opts.Mode == LauncherModeNativeUser {
+				return LauncherCLIOptions{}, errors.New("--home is required for --mode=native-user")
+			}
 			opts.HomeDir = DefaultNativeHome
 		}
 		absHome, err := filepath.Abs(opts.HomeDir)

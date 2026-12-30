@@ -28,6 +28,10 @@ func (a *freshApplication) observeInstallationRuntime(ctx context.Context) (mode
 }
 
 func (a *freshApplication) installationRuntime(w http.ResponseWriter, r *http.Request, op bootstrap.FreshOperation) {
+	if a.cfg.IsLinuxUserExternal() {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
 	if op.Strategy.Strategy != "" && !freshkeyapply.ManagerOwnedStrategy(op.Strategy) {
 		w.WriteHeader(http.StatusConflict)
 		return

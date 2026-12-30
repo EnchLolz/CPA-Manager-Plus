@@ -40,6 +40,12 @@ else
   home_dir="${script_dir}"
 fi
 
+if [ -e "${home_dir}/.cpamp-user-mode.json" ] || [ -L "${home_dir}/.cpamp-user-mode.json" ] || \
+   [ -e "${home_dir}/.cpamp-user-mode-instance" ] || [ -L "${home_dir}/.cpamp-user-mode-instance" ]; then
+  echo "[cpamp-launcher] Refusing to start system 3-process launcher for user-mode instance at ${home_dir}. Use './cpampctl start' instead." >&2
+  exit 1
+fi
+
 bin_dir="${CPAMP_BIN_DIR:-"${home_dir}/bin"}"
 default_data_dir="${home_dir}/data"
 default_run_dir="${home_dir}/run"

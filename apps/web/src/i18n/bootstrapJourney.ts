@@ -199,6 +199,8 @@ const en = {
   execStageRouting: 'Activate & verify access routes',
   execUnknownHelp:
     'Connection interrupted before the last step was confirmed. Click “Sync installation progress” first, then click “Continue installation” — completed steps will not run again.',
+  userExternalModeNotice:
+    'Linux user-mode deployment connects to an independent external CPA. Managed CPA, built-in CPA downloads, and online self-updates are unavailable in this mode; use offline package replacement for upgrades.',
 };
 const zh: typeof en = {
   loginKeyPlaceholder: '请输入已保存的 CPAMP 管理员密钥',
@@ -378,6 +380,8 @@ const zh: typeof en = {
   execStageRouting: '激活并校验访问入口',
   execUnknownHelp:
     '网络连接中断或未收到上一步响应。请先点击左下角「同步安装进度」，确认状态后再点击「继续安装」（已完成步骤不会重复执行）。',
+  userExternalModeNotice:
+    '当前为 Linux 用户级独立 CPA 部署模式，仅支持连接已独立运行的外部 CPA。内置托管 CPA、制品下载与在线自更新在此模式下不可用，后续请通过离线整包替换升级。',
 };
 const tw: typeof en = {
   ...zh,
@@ -558,6 +562,8 @@ const tw: typeof en = {
   execStageRouting: '啟用並校驗存取入口',
   execUnknownHelp:
     '網路連線中斷或未收到上一步回應。請先點選左下角「同步安裝進度」，確認狀態後再點選「繼續安裝」（已完成步驟不會重複執行）。',
+  userExternalModeNotice:
+    '目前為 Linux 使用者級獨立 CPA 部署模式，僅支援連接已獨立執行的外部 CPA。內建託管 CPA、製品下載與線上自更新在此模式下不可用，後續請透過離線整包替換升級。',
 };
 const ru: typeof en = {
   loginKeyPlaceholder: 'Введите сохранённый ключ администратора CPAMP',
@@ -758,6 +764,8 @@ const ru: typeof en = {
   execStageRouting: 'Активация и проверка маршрутов доступа',
   execUnknownHelp:
     'Соединение прервалось до подтверждения последнего шага. Сначала нажмите «Синхронизировать прогресс», затем — «Продолжить установку» (выполненные шаги не повторятся).',
+  userExternalModeNotice:
+    'Пользовательский режим Linux подключается только к независимому внешнему CPA. Встроенный CPA, загрузка артефактов и онлайн-самообновление недоступны; для обновления используйте офлайн-замену пакета.',
 };
 export function bootstrapJourneyText(
   key: keyof typeof en,

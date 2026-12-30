@@ -152,11 +152,20 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	var active, probeFailed bool
 	if saved.committed != nil {
+		requireToken := freshrouting.IngressControlTokenRequiredFromEnv()
 		candidates := defaultAccessIngressControlURLs
 		controlToken := ""
 		if explicitControlURL != "" {
 			candidates = []string{explicitControlURL}
 			controlToken = freshrouting.IngressControlTokenFromEnv()
+		}
+		if requireToken {
+			if explicitControlURL == "" {
+				return errors.New("ingress control URL is required when control token authentication is enforced; pass --ingress-control-url or set CPAMP_INGRESS_CONTROL_URL")
+			}
+			if controlToken == "" {
+				return errors.New("ingress control token is required when control token authentication is enforced; set CPAMP_INGRESS_CONTROL_TOKEN_FILE or CPAMP_INGRESS_CONTROL_TOKEN")
+			}
 		}
 		probed := false
 		responded := false
