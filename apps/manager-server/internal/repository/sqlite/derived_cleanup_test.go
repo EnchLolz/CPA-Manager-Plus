@@ -928,7 +928,8 @@ func TestCleanupDerivedBatchUsesCurrentPricingAndStatsRevisions(t *testing.T) {
 }
 
 func TestCleanupStaleDerivedTargetRechecksRevisionInsideDeleteTransaction(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	db, err := Open(path)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
@@ -951,33 +952,62 @@ func TestCleanupStaleDerivedTargetRechecksRevisionInsideDeleteTransaction(t *tes
 	if pricingTarget.tableName == "" {
 		t.Fatal("pricing cleanup target was not discovered")
 	}
-	for _, statement := range []string{
-		`update usage_pricing_rollup_state set structure_revision = 'pricing-current'
-			where rollup_name = 'pricing_v1'`,
-		`insert into usage_pricing_hourly_rollups_v1 (
+	if _, err := db.Exec(`insert into usage_pricing_hourly_rollups_v1 (
 			structure_revision, bucket_ms, model, billing_model, pricing_model,
 			service_tier, context_threshold_tokens, failed, calls, updated_at_ms
 		) values
 			('pricing-old', 0, 'old', 'old', 'old', '', -1, 0, 1, 1),
-			('pricing-current', 0, 'current', 'current', 'current', '', -1, 0, 1, 1)`,
-	} {
-		if _, err := db.Exec(statement); err != nil {
-			t.Fatalf("prepare revision switch fixture: %v", err)
-		}
+			('pricing-old', 1, 'old', 'old', 'old', '', -1, 0, 1, 1),
+			('pricing-current', 0, 'current', 'current', 'current', '', -1, 0, 1, 1)`); err != nil {
+		t.Fatalf("prepare revision switch fixture: %v", err)
 	}
+	// Advance through both old rows, leaving a tail to force a write after the probe.
+	if n, advanced, err := cleanupStaleDerivedTargetBatch(context.Background(), db, pricingTarget, 2); err != nil || !advanced || n != 0 {
+		t.Fatalf("prime pricing cursor: deleted=%d advanced=%t err=%v", n, advanced, err)
+	}
+	assertDerivedCleanupCursor(t, db, pricingTarget.name, 2)
 
-	processed, advanced, err := cleanupStaleDerivedTargetBatch(
-		context.Background(),
-		db,
-		pricingTarget,
-		1000,
-	)
+	// Hold the writer slot until the cleaner has read the old WAL snapshot and
+	// requested its write transaction. It must use the revision committed next.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	cleaner := sql.OpenDB(&txStartSignalConnector{base: db.Driver(), dsn: dataSourceName(path), onTxStart: started})
+	defer cleaner.Close()
+	writer, err := db.BeginTx(ctx, nil)
 	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	if _, err := writer.Exec(`update usage_pricing_rollup_state set structure_revision = 'pricing-current'
+		where rollup_name = 'pricing_v1'`); err != nil {
+		t.Fatal(err)
+	}
+	var processed int64
+	var advanced bool
+	done := make(chan error, 1)
+	go func() {
+		var cleanupErr error
+		processed, advanced, cleanupErr = cleanupStaleDerivedTargetBatch(ctx, cleaner, pricingTarget, 1000)
+		done <- cleanupErr
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("cleanup returned before requesting a write transaction: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := writer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
 		t.Fatalf("clean stale pricing target after revision switch: %v", err)
 	}
-	if processed != 1 || !advanced {
+	if processed != 2 || !advanced {
 		t.Fatalf("cleanup after revision switch = processed:%d advanced:%t", processed, advanced)
 	}
+	assertDerivedCleanupCursor(t, db, pricingTarget.name, 3)
 	var oldRows, currentRows int
 	if err := db.QueryRow(`select
 		count(*) filter (where structure_revision = 'pricing-old'),
@@ -988,6 +1018,179 @@ func TestCleanupStaleDerivedTargetRechecksRevisionInsideDeleteTransaction(t *tes
 	if oldRows != 0 || currentRows != 1 {
 		t.Fatalf("pricing rows after revision-safe cleanup = old:%d current:%d", oldRows, currentRows)
 	}
+}
+
+func TestCleanupStaleDerivedTargetSkipsIdleWriterAndResumes(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(2)
+	ctx := context.Background()
+	exec := func(query string) {
+		t.Helper()
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`create table rollup (revision text not null)`)
+	exec(`insert into rollup values ('v1')`)
+	exec(`update usage_pricing_rollup_state set structure_revision = 'v1' where rollup_name = 'pricing_v1'`)
+	target := derivedCleanupTarget{
+		name: "rollup_revision", tableName: "rollup", revisionColumn: "revision",
+		activeRevision: "v1", stateTable: "usage_pricing_rollup_state", stateName: "pricing_v1",
+	}
+	check := func(wantDeleted int64, wantAdvanced bool, wantCursor int64) {
+		t.Helper()
+		deleted, advanced, err := cleanupStaleDerivedTargetBatch(ctx, db, target, 100)
+		if err != nil || deleted != wantDeleted || advanced != wantAdvanced {
+			t.Fatalf("cleanup: deleted=%d advanced=%t err=%v, want %d/%t", deleted, advanced, err, wantDeleted, wantAdvanced)
+		}
+		assertDerivedCleanupCursor(t, db, target.name, wantCursor)
+	}
+	checkIdle := func(cursor int64) {
+		t.Helper()
+		// A second BEGIN IMMEDIATE must fail, but the WAL snapshot remains readable.
+		writer, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Rollback()
+		exec(`pragma busy_timeout = 0`)
+		if other, err := db.BeginTx(ctx, nil); err == nil {
+			_ = other.Rollback()
+			t.Fatal("second writer unexpectedly acquired the lock")
+		} else if !isSQLiteBusyOrLocked(err) {
+			t.Fatalf("expected SQLite writer contention, got %v", err)
+		}
+		check(0, false, cursor)
+	}
+	check(0, true, 1)
+	checkIdle(1)
+	// A second cleaner that already passed its probe must not rewrite the cursor.
+	exec(`create trigger reject_idle_write before update on usage_derived_cleanup_cursors
+		begin select raise(abort, 'unexpected idle cursor update'); end`)
+	if n, advanced, err := cleanupStaleDerivedTargetInWriteTx(ctx, db, target, 100); err != nil || n != 0 || advanced {
+		t.Fatalf("caught-up cleaner: deleted=%d advanced=%t err=%v", n, advanced, err)
+	}
+	exec(`drop trigger reject_idle_write`)
+	exec(`insert into rollup values ('v1'), ('obsolete')`)
+	// Fail the cursor update only after the stale row has actually been deleted.
+	// ABORT cancels just the statement; the cleanup transaction must undo the delete.
+	exec(`create trigger reject_cursor_advance before update on usage_derived_cleanup_cursors
+		when old.target_name = 'rollup_revision' and old.last_rowid = 1 and new.last_rowid = 3
+			and not exists (select 1 from rollup where revision = 'obsolete')
+		begin select raise(abort, 'cursor advance rejected'); end`)
+	deleted, advanced, err := cleanupStaleDerivedTargetBatch(ctx, db, target, 100)
+	if err == nil || !strings.Contains(err.Error(), "cursor advance rejected") || deleted != 0 || advanced {
+		t.Fatalf("failed cursor write: deleted=%d advanced=%t err=%v", deleted, advanced, err)
+	}
+	assertTableCount(t, db, "rollup", 3)
+	assertDerivedCleanupCursor(t, db, target.name, 1)
+	exec(`drop trigger reject_cursor_advance`)
+	check(1, true, 3)
+	assertTableCount(t, db, "rollup", 2)
+
+	// The discovered target still says v1. A version change must revisit old rowids.
+	exec(`update usage_pricing_rollup_state set structure_revision = 'v2' where rollup_name = 'pricing_v1'`)
+	check(2, true, 2)
+	exec(`update usage_pricing_rollup_state set structure_revision = 'v3' where rollup_name = 'pricing_v1'`)
+	check(0, false, 0)
+	checkIdle(0)
+
+	// Keep the previous root page allocated so the replacement gets a new one.
+	exec(`insert into rollup values ('v3'), ('v3')`)
+	check(0, true, 2)
+	exec(`alter table rollup rename to previous_rollup`)
+	exec(`create table rollup (revision text not null)`)
+	exec(`insert into rollup values ('obsolete')`)
+	check(1, true, 1)
+	assertTableCount(t, db, "rollup", 0)
+	checkIdle(1)
+}
+
+func TestCleanupDerivedBatchIdleAndInvalidCursors(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(2)
+	ctx := context.Background()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`update usage_pricing_rollup_state set structure_revision = 'v1' where rollup_name = 'pricing_v1'`)
+	exec(`update usage_analytics_cube_state set structure_revision = 'v1' where rollup_name = 'cube_v1'`)
+	exec(`update usage_monitoring_rollup_state set structure_revision = 'v1' where rollup_name = 'stats_v1'`)
+	exec(`insert into usage_monitoring_selector_daily_rollups_v1 (
+		model_format_revision, bucket_ms, model, api_key_hash, provider, auth_file_snapshot,
+		account_snapshot, auth_label_snapshot, auth_index, source, source_hash, updated_at_ms
+	) values (?, 1, 'm', '', '', '', '', '', '', '', '', 1)`, usageidentity.ModelFormatVersion)
+	if n, err := cleanupDerivedUntilIdle(ctx, db); err != nil || n != 0 {
+		t.Fatalf("initial cleanup: deleted=%d err=%v", n, err)
+	}
+	assertTableCount(t, db, "usage_derived_cleanup_cursors", 6)
+	const selector = "monitoring_selector_model_format"
+	assertDerivedCleanupCursor(t, db, selector, 1)
+
+	// A full pass, including the static selector revision, needs no writer slot.
+	writer, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(`pragma busy_timeout = 0`)
+	n, pending, err := cleanupDerivedBatch(ctx, db, 100)
+	if rollbackErr := writer.Rollback(); rollbackErr != nil {
+		t.Fatal(rollbackErr)
+	}
+	if err != nil || n != 0 || pending {
+		t.Fatalf("idle pass: deleted=%d pending=%t err=%v", n, pending, err)
+	}
+
+	// The revision token still matches, but this cursor belongs to another table.
+	exec(`update usage_derived_cleanup_cursors set table_name = 'other' where target_name = ?`, selector)
+	exec(`update usage_monitoring_selector_daily_rollups_v1 set model_format_revision = 'obsolete'`)
+	if n, pending, err := cleanupDerivedBatch(ctx, db, 100); err != nil || n != 1 || !pending {
+		t.Fatalf("mismatched table: deleted=%d pending=%t err=%v", n, pending, err)
+	}
+	assertTableCount(t, db, usageMonitoringSelectorDailyTable, 0)
+	var table string
+	if err := db.QueryRow(`select table_name from usage_derived_cleanup_cursors where target_name = ?`, selector).Scan(&table); err != nil || table != usageMonitoringSelectorDailyTable {
+		t.Fatalf("repaired cursor table=%q err=%v", table, err)
+	}
+	exec(`update usage_derived_cleanup_cursors set last_rowid = 'invalid' where target_name = ?`, selector)
+	if n, pending, err := cleanupDerivedBatch(ctx, db, 100); err == nil || n != 0 || pending {
+		t.Fatalf("invalid cursor: deleted=%d pending=%t err=%v", n, pending, err)
+	}
+}
+
+func TestCleanupStaleDerivedTargetBoundsNonPositiveLimits(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`create table rollup (revision text not null)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`with recursive ids(id) as (
+		select 1 union all select id + 1 from ids where id < ?
+	) insert into rollup select 'obsolete' from ids`, 2*derivedCleanupBatchLimit+1); err != nil {
+		t.Fatal(err)
+	}
+	target := derivedCleanupTarget{name: "rollup_revision", tableName: "rollup", revisionColumn: "revision", activeRevision: "v1"}
+	for _, limit := range []int{0, -1} {
+		n, advanced, err := cleanupStaleDerivedTargetInWriteTx(context.Background(), db, target, limit)
+		if err != nil || !advanced || n != derivedCleanupBatchLimit {
+			t.Fatalf("limit %d: deleted=%d advanced=%t err=%v", limit, n, advanced, err)
+		}
+	}
+	assertTableCount(t, db, "rollup", 1)
 }
 
 func assertDerivedCleanupCursor(t testing.TB, db *sql.DB, targetName string, wantRowID int64) {
