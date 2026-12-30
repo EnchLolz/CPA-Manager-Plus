@@ -147,9 +147,10 @@ type QueryAccount struct {
 }
 
 type QueryRequest struct {
-	Accounts        []QueryAccount `json:"accounts"`
-	NowMS           int64          `json:"now_ms,omitempty"`
-	IncludeInactive bool           `json:"include_inactive,omitempty"`
+	Accounts                      []QueryAccount `json:"accounts"`
+	NowMS                         int64          `json:"now_ms,omitempty"`
+	IncludeInactive               bool           `json:"include_inactive,omitempty"`
+	IncludePreviousPeriodEvidence *bool          `json:"include_previous_period_evidence,omitempty"`
 }
 
 type FieldSource struct {
@@ -461,7 +462,9 @@ func (s *Service) stabilizeNewDerivedFixedBoundaries(
 	for writeIndex := range writes {
 		for snapshotIndex := range writes[writeIndex].Snapshots {
 			snapshot := writes[writeIndex].Snapshots[snapshotIndex]
-			if !isDerivedResponseHeaderFixedBoundary(snapshot) || isClaudeSharedWindow(snapshot) {
+			// Lifecycle can stabilize the cycle without changing the reported
+			// boundary used by Claude and Antigravity projection proofs.
+			if !isDerivedResponseHeaderFixedBoundary(snapshot) || snapshot.Provider == "claude" || snapshot.Provider == "antigravity" {
 				continue
 			}
 			key := snapshotAccountProviderKey{
@@ -640,7 +643,8 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 			Windows: windows,
 		})
 	}
-	if err := s.projectQuotaWindows(ctx, items, nowMS); err != nil {
+	skipPreviousPeriodEvidence := req.IncludePreviousPeriodEvidence != nil && !*req.IncludePreviousPeriodEvidence
+	if err := s.projectQuotaWindows(ctx, items, nowMS, skipPreviousPeriodEvidence); err != nil {
 		return QueryResponse{}, err
 	}
 	if len(pending) > 0 {
@@ -663,7 +667,7 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 	return QueryResponse{GeneratedAtMS: nowMS, Items: items}, nil
 }
 
-func (s *Service) projectQuotaWindows(ctx context.Context, items []QueryItem, nowMS int64) error {
+func (s *Service) projectQuotaWindows(ctx context.Context, items []QueryItem, nowMS int64, skipPreviousPeriodEvidence bool) error {
 	queries := make([]quotasnapshotrepo.QuotaProjectionQuery, 0)
 	seen := make(map[quotasnapshotrepo.QuotaProjectionQuery]struct{})
 	for _, item := range items {
@@ -681,7 +685,9 @@ func (s *Service) projectQuotaWindows(ctx context.Context, items []QueryItem, no
 	if len(queries) == 0 {
 		return nil
 	}
-	projections, err := s.store.QuotaSnapshots.ProjectQuotaWindows(ctx, queries)
+	projections, err := s.store.QuotaSnapshots.ProjectQuotaWindowsWithOptions(ctx, queries, quotasnapshotrepo.QuotaProjectionOptions{
+		SkipPreviousPeriodEvidence: skipPreviousPeriodEvidence,
+	})
 	if err != nil {
 		return err
 	}
@@ -690,19 +696,38 @@ func (s *Service) projectQuotaWindows(ctx context.Context, items []QueryItem, no
 			w := &item.Windows[i]
 			p := projections[w.projectionQuery]
 			w.AccountingCycle, w.ForecastSegment = p.Accounting, p.Forecast
+			if corrected := p.CorrectedActiveCycle; corrected != nil && w.CurrentCycle != nil && corrected.ID == w.CurrentCycle.ID {
+				w.CurrentCycle.ScheduledStartMS = copyInt64Pointer(corrected.ScheduledStartMS)
+				w.CurrentCycle.ScheduledEndMS = copyInt64Pointer(corrected.ScheduledEndMS)
+				w.CurrentCycle.ActualStartMS = corrected.ActualStartMS
+				w.CurrentCycle.BoundaryAccuracy, w.BoundaryAccuracy = corrected.BoundaryAccuracy, corrected.BoundaryAccuracy
+				start := corrected.ActualStartMS
+				w.CycleStartMS, w.CycleEndMS = &start, copyInt64Pointer(corrected.ScheduledEndMS)
+				w.Stale = *w.CycleEndMS <= nowMS || w.Availability == "pending_absent" || w.Availability == "inactive"
+			}
 			// Only the service can see an already-vetted, full scheduled predecessor
 			// from a different activation. Do not share it with other rows.
 			if prev, cycle := w.PreviousCycle, w.AccountingCycle; cycle != nil && cycle.Complete && cycle.RefillCount == 0 &&
 				cycle.PreviousStartMS == nil && prev != nil && w.CurrentCycle != nil && prev.ActivationID != w.CurrentCycle.ActivationID &&
-				prev.ForecastEligible && prev.EndReason == "scheduled" && prev.ActualEndMS != nil && prev.DurationSeconds != nil &&
+				prev.ForecastEligible && !prev.HistoryOnly && prev.EndReason == "scheduled" && prev.ActualEndMS != nil && prev.DurationSeconds != nil &&
 				w.CurrentCycle.DurationSeconds != nil && *prev.DurationSeconds == *w.CurrentCycle.DurationSeconds &&
 				prev.ScheduledStartMS != nil && prev.ScheduledEndMS != nil && prev.ActualStartMS == *prev.ScheduledStartMS &&
 				*prev.ActualEndMS == *prev.ScheduledEndMS && *prev.ActualEndMS-prev.ActualStartMS == *prev.DurationSeconds*1000 &&
-				*prev.ActualEndMS >= cycle.StartMS-quotasnapshotrepo.PreviousCycleOverlapJitterMS &&
+				(normalizeProvider(item.Provider) == "codex" || *prev.ActualEndMS >= cycle.StartMS-quotasnapshotrepo.PreviousCycleOverlapJitterMS) &&
 				*prev.ActualEndMS <= cycle.StartMS+quotasnapshotrepo.PreviousCycleOverlapJitterMS {
 				copy := *cycle
 				copy.PreviousStartMS, copy.PreviousEndMS = &prev.ActualStartMS, prev.ActualEndMS
 				w.AccountingCycle = &copy
+			}
+			if cycle := w.AccountingCycle; cycle != nil && cycle.PreviousPeriod != nil {
+				previous := cycle.PreviousPeriod
+				if previous.EndMS > nowMS ||
+					(cycle.PreviousStartMS != nil && *cycle.PreviousStartMS != previous.StartMS) ||
+					(cycle.PreviousEndMS != nil && *cycle.PreviousEndMS != previous.EndMS) {
+					copy := *cycle
+					copy.PreviousPeriod = nil
+					w.AccountingCycle = &copy
+				}
 			}
 			if w.ForecastSegment != nil && w.ForecastSegment.Eligible &&
 				(w.Stale || w.ForecastSegment.ObservedAtMS > nowMS || (w.AccountingCycle != nil && w.AccountingCycle.EndMS <= nowMS)) {
@@ -1187,31 +1212,46 @@ func selectWindows(
 			result = append(result, selectClaudeSharedWindow(group, state.CurrentCycle, nowMS))
 			continue
 		}
+		candidatesForSelection := filterStalePredecessorCandidates(group, state, hasLifecycleState)
 		lastSeenAtMS := state.LastSeenAtMS
 		selectionWatermarkMS := lastSeenAtMS
 		if hasLifecycleState {
-			for _, candidate := range group {
+			watermarkMatchesCandidate := false
+			for _, candidate := range candidatesForSelection {
+				if candidate.ObservedAtMS == selectionWatermarkMS {
+					watermarkMatchesCandidate = true
+				}
 				if candidate.ObservationID == 0 && candidate.ObservedAtMS > selectionWatermarkMS {
 					selectionWatermarkMS = candidate.ObservedAtMS
+					watermarkMatchesCandidate = true
+				}
+			}
+			if !watermarkMatchesCandidate {
+				selectionWatermarkMS = 0
+				for _, candidate := range candidatesForSelection {
+					if candidate.ObservedAtMS > selectionWatermarkMS {
+						selectionWatermarkMS = candidate.ObservedAtMS
+					}
 				}
 			}
 		}
-		sort.SliceStable(group, func(i, j int) bool {
-			leftCurrent := hasLifecycleState && group[i].ObservedAtMS == selectionWatermarkMS
-			rightCurrent := hasLifecycleState && group[j].ObservedAtMS == selectionWatermarkMS
+		sort.SliceStable(candidatesForSelection, func(i, j int) bool {
+			leftCurrent := hasLifecycleState && candidatesForSelection[i].ObservedAtMS == selectionWatermarkMS
+			rightCurrent := hasLifecycleState && candidatesForSelection[j].ObservedAtMS == selectionWatermarkMS
 			if leftCurrent != rightCurrent {
 				return leftCurrent
 			}
-			leftRank := candidateRank(group[i], nowMS)
-			rightRank := candidateRank(group[j], nowMS)
+			leftRank := candidateRank(candidatesForSelection[i], nowMS)
+			rightRank := candidateRank(candidatesForSelection[j], nowMS)
 			if leftRank != rightRank {
 				return leftRank > rightRank
 			}
-			if group[i].ObservedAtMS != group[j].ObservedAtMS {
-				return group[i].ObservedAtMS > group[j].ObservedAtMS
+			if candidatesForSelection[i].ObservedAtMS != candidatesForSelection[j].ObservedAtMS {
+				return candidatesForSelection[i].ObservedAtMS > candidatesForSelection[j].ObservedAtMS
 			}
-			return group[i].ID > group[j].ID
+			return candidatesForSelection[i].ID > candidatesForSelection[j].ID
 		})
+		group = candidatesForSelection
 		selected := group[0]
 		if isZeroOnlyHeaderPlaceholder(selected) {
 			continue
@@ -1298,6 +1338,36 @@ func selectWindows(
 	}
 	sortWindows(result)
 	return result
+}
+
+func filterStalePredecessorCandidates(
+	group []model.AccountQuotaSnapshot,
+	state model.AccountQuotaWindowState,
+	hasLifecycleState bool,
+) []model.AccountQuotaSnapshot {
+	if !hasLifecycleState || state.CurrentCycle == nil || state.CurrentCycle.State != "active" ||
+		state.CurrentCycle.ScheduledEndMS == nil || state.CurrentCycle.DurationSeconds == nil {
+		return group
+	}
+	const jitterMS = int64(60 * time.Second / time.Millisecond)
+	activeEndMS := *state.CurrentCycle.ScheduledEndMS
+	activeDuration := *state.CurrentCycle.DurationSeconds
+	filtered := make([]model.AccountQuotaSnapshot, 0, len(group))
+	for _, candidate := range group {
+		if candidate.CycleID == 0 &&
+			candidate.Provider == "codex" &&
+			candidate.Source == "response_header" &&
+			candidate.CycleEndMS != nil && candidate.DurationSeconds != nil &&
+			*candidate.DurationSeconds == activeDuration &&
+			*candidate.CycleEndMS < activeEndMS-jitterMS {
+			continue
+		}
+		filtered = append(filtered, candidate)
+	}
+	if len(filtered) == 0 {
+		return group
+	}
+	return filtered
 }
 
 func isClaudeSharedWindow(snapshot model.AccountQuotaSnapshot) bool {

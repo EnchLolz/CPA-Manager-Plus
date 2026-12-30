@@ -485,7 +485,7 @@ function SystemPageContent({
               </a>
 
               <a
-                href="https://cpamp-docs.seakee.dev/next/"
+                href="https://cpamp-docs.seakee.dev/"
                 target="_blank"
                 rel="noopener noreferrer"
                 className={styles.linkCard}

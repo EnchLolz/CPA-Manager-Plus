@@ -174,7 +174,7 @@ func (h *Handler) V8Management(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) CPAResource(w http.ResponseWriter, r *http.Request) {
-	if !proxysvc.IsCanonicalProxyRequest(r) || !proxysvc.IsCPAPluginResourcePath(r.URL.Path) {
+	if !proxysvc.IsCanonicalPluginResourceRequest(r) {
 		rejectNonCanonical(w)
 		return
 	}

@@ -7,9 +7,10 @@ import (
 )
 
 // PluginResourcesPathPrefix is the CPA-provided plugin resource namespace. The
-// Manager serves it because every response must be rewritten into an
-// opaque-origin sandbox document; forwarded to the model Gateway it would
-// simply be unreachable.
+// Manager serves it because every response must enforce same-origin plugin
+// document proxying with response-header filtering, Fetch Metadata checks, and
+// route-shim injection for CPAMC compatibility; forwarded to the model Gateway
+// it would simply be unreachable.
 const PluginResourcesPathPrefix = "/v0/resource/plugins"
 
 // pluginResourceCandidate unescapes twice and normalizes so malformed path
@@ -48,7 +49,7 @@ func canonicalPluginResource(r *http.Request) bool {
 		return false
 	}
 	p := r.URL.Path
-	if p != PluginResourcesPathPrefix && !strings.HasPrefix(p, PluginResourcesPathPrefix+"/") {
+	if !strings.HasPrefix(p, PluginResourcesPathPrefix+"/") {
 		return false
 	}
 	if p == PluginResourcesPathPrefix+"/" || strings.Contains(p, "//") ||

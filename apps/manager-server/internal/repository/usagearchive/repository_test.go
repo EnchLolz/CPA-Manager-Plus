@@ -1473,11 +1473,17 @@ func TestRepositoryDeleteResumeRejectsMissingProjectionForDeletedEvent(t *testin
 }
 
 func TestRepositoryDeleteBatchRejectsLostRetainedEvidenceBetweenBatches(t *testing.T) {
-	for name, statement := range map[string]string{
-		"missing":            `delete from usage_monitoring_event_projection_v1 where event_id = 1`,
-		"timestamp mismatch": `update usage_monitoring_event_projection_v1 set timestamp_ms = timestamp_ms + 1 where event_id = 1`,
+	for _, tc := range []struct {
+		name, statement string
+		wantGapMismatch bool
+	}{
+		{name: "missing", statement: `delete from usage_monitoring_event_projection_v1 where event_id = 1`},
+		{name: "timestamp mismatch", statement: `update usage_monitoring_event_projection_v1 set timestamp_ms = timestamp_ms + 1 where event_id = 1`},
+		{name: "gateway missing without seal", statement: `delete from gateway_usage_identity_projection_v1 where usage_event_id = 1`, wantGapMismatch: true},
+		{name: "gateway hash under another ID", statement: `update gateway_usage_identity_projection_v1 set usage_event_id = 999 where usage_event_id = 1`},
+		{name: "gateway hash changed", statement: `update gateway_usage_identity_projection_v1 set event_hash = 'other' where usage_event_id = 1`},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			db, repo, run := prepareVerifiedArchiveRun(t, "batch-retained-loss")
 			ctx := context.Background()
 			if _, err := repo.BeginDelete(ctx, run.ID, 73_000); err != nil {
@@ -1487,12 +1493,16 @@ func TestRepositoryDeleteBatchRejectsLostRetainedEvidenceBetweenBatches(t *testi
 			if err != nil || first.Deleted != 1 {
 				t.Fatalf("first=%+v err=%v", first, err)
 			}
-			if _, err := db.Exec(statement); err != nil {
+			if _, err := db.Exec(tc.statement); err != nil {
 				t.Fatal(err)
 			}
 			// The service loops directly into DeleteBatch without another BeginDelete.
-			if _, err := repo.DeleteBatch(ctx, run.ID, 1, 73_002, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
+			_, err = repo.DeleteBatch(ctx, run.ID, 1, 73_002, archiveTestFileVerifier)
+			if !errors.Is(err, ErrCoverageIncomplete) {
 				t.Fatalf("second batch error=%v, want coverage incomplete", err)
+			}
+			if errors.Is(err, sqlite.ErrLegacyArchiveGapMismatch) != tc.wantGapMismatch {
+				t.Fatalf("only a missing projection without a hash match should need a legacy seal: %v", err)
 			}
 			var rawCount, deletedCount, deletedRefs, lastDeletedID int64
 			var runStatus string
@@ -1507,6 +1517,53 @@ func TestRepositoryDeleteBatchRejectsLostRetainedEvidenceBetweenBatches(t *testi
 			}
 		})
 	}
+}
+
+func TestRepositoryDeleteBatchResumesAfterGatewayProjectionRepair(t *testing.T) {
+	db, repo, run := prepareVerifiedArchiveRun(t, "batch-projection-repair")
+	ctx := context.Background()
+	if _, err := repo.BeginDelete(ctx, run.ID, 73_000); err != nil {
+		t.Fatal(err)
+	}
+	first, err := repo.DeleteBatch(ctx, run.ID, 1, 73_001, archiveTestFileVerifier)
+	if err != nil || first.Deleted != 1 || first.Run.LastDeletedEventID != 1 {
+		t.Fatalf("first=%+v err=%v", first, err)
+	}
+
+	// The first deletion must not be replayed or counted again on retry.
+	checkCoverage := func(wantDeleted int) {
+		t.Helper()
+		var firstDeletedAt, matchingBindings, dailyCount, dailyMin, dailyMax int
+		if err := db.QueryRow(`select
+			(select raw_deleted_at_ms from usage_archive_event_refs where run_id = ? and raw_event_id = 1),
+			(select count(*) from usage_archive_event_refs a
+			 join usage_event_identity_ledger l on l.event_hash = a.event_hash
+			 where a.run_id = ? and l.raw_event_id is case when a.raw_event_id > ? then a.raw_event_id end),
+			deleted_event_count, min_timestamp_ms, max_timestamp_ms
+			from usage_archive_deleted_coverage_daily where utc_day = 0`, run.ID, run.ID, wantDeleted).
+			Scan(&firstDeletedAt, &matchingBindings, &dailyCount, &dailyMin, &dailyMax); err != nil {
+			t.Fatal(err)
+		}
+		if firstDeletedAt != 73_001 || matchingBindings != 2 || dailyCount != wantDeleted || dailyMin != 1_000 || dailyMax != wantDeleted*1_000 {
+			t.Fatalf("after %d deletions: first=%d matching bindings=%d daily=(%d,%d,%d)", wantDeleted, firstDeletedAt, matchingBindings, dailyCount, dailyMin, dailyMax)
+		}
+	}
+	checkCoverage(1)
+	if _, err := db.Exec(`update gateway_usage_identity_projection_v1 set usage_event_id = 999 where usage_event_id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.DeleteBatch(ctx, run.ID, 1, 73_002, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
+		t.Fatalf("second batch error=%v, want coverage incomplete", err)
+	}
+	checkCoverage(1)
+	if _, err := db.Exec(`update gateway_usage_identity_projection_v1 set usage_event_id = 1 where usage_event_id = 999`); err != nil {
+		t.Fatal(err)
+	}
+	last, err := repo.DeleteBatch(ctx, run.ID, 1, 73_003, archiveTestFileVerifier)
+	if err != nil || !last.Completed || last.Deleted != 1 || last.Run.DeletedEventCount != 2 || last.Run.LastDeletedEventID != 2 {
+		t.Fatalf("resumed batch=%+v err=%v", last, err)
+	}
+	checkCoverage(2)
 }
 
 func TestRepositoryRetainedHandoffChecksPresenceAndTimestampOnly(t *testing.T) {
@@ -2479,6 +2536,46 @@ func TestRawCoverageReportsThePermanentlyIncompleteDays(t *testing.T) {
 	}
 	if narrow.Incomplete || len(narrow.IncompleteDays) != 0 {
 		t.Fatalf("unmarked range = %#v, want no incomplete report", narrow)
+	}
+}
+
+func TestRawCoverageBoundsTxSkipsUsageEvents(t *testing.T) {
+	ctx := context.Background()
+	// Delete the first two events, retaining the third in the same query range.
+	db, repo, run := prepareVerifiedArchiveRunWithEvents(t, "bounds-tx", archiveTestEvents(), 2_500)
+	if _, err := repo.BeginDelete(ctx, run.ID, 50_008); err != nil {
+		t.Fatal(err)
+	}
+	if del, err := repo.DeleteBatch(ctx, run.ID, 10, 50_009, archiveTestFileVerifier); err != nil || !del.Completed || del.Deleted != 2 {
+		t.Fatalf("delete batch = %+v, err = %v", del, err)
+	}
+	mark := coverageincomplete.Day{Day: "1970-01-01", Reason: coverageincomplete.ReasonReconcileMismatch}
+	if _, err := coverageincomplete.New(db).Mark(ctx, []coverageincomplete.Day{mark}, 50_010); err != nil {
+		t.Fatal(err)
+	}
+	const from, to = 500, 3_500
+	exact, err := repo.RawCoverage(ctx, from, to)
+	if err != nil || exact.RawEventCount != 1 {
+		t.Fatalf("retained count = %d, err = %v", exact.RawEventCount, err)
+	}
+
+	// In the same snapshot only the exact path should need the raw table.
+	archiveTestExec(t, db, `drop table usage_events`)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	got, err := repo.RawCoverageBoundsTx(ctx, tx, from, to)
+	if err != nil || got.RawDeletedEventCount != 2 || got.MinDeletedTimestampMS != 1_000 || got.MaxDeletedTimestampMS != 2_000 ||
+		!got.Incomplete || len(got.IncompleteDays) != 1 || got.IncompleteDays[0].Day != mark.Day || got.IncompleteDays[0].Reason != mark.Reason {
+		t.Fatalf("bounds without usage_events = %+v, err = %v", got, err)
+	}
+	if deleted, err := repo.HasDeletedRawTx(ctx, tx, 1_001, 2_000); err != nil || deleted {
+		t.Fatalf("sparse gap deleted = %v, err = %v", deleted, err)
+	}
+	if _, err := repo.RawCoverageTx(ctx, tx, from, to); err == nil || !strings.Contains(err.Error(), "usage_events") {
+		t.Fatalf("expected missing usage_events on exact read, got %v", err)
 	}
 }
 

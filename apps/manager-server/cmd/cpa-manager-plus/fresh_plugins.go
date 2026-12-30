@@ -167,10 +167,10 @@ func (w *supportPluginResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, err
 }
 
 // pluginResourceRequest reports whether a request addresses the CPA plugin
-// resource namespace, which the Manager must proxy itself so every response
-// carries the sandbox contract. The shapes are the proxy package's canonical
-// predicate, so the routing decision, the proxy admission and the cross-site
-// exemption cannot drift apart.
+// resource namespace, which the Manager proxies itself so every response
+// receives the proxy response-header filtering, Fetch Metadata checks, and
+// route-shim injection. The shapes are the proxy package's canonical
+// predicate, so routing, proxy admission, and cross-site exemption stay aligned.
 func pluginResourceRequest(r *http.Request) bool {
 	return proxysvc.IsCanonicalPluginResourceRequest(r)
 }

@@ -103,6 +103,12 @@ func (scopes CredentialScopeFilter) appendEventConditions(prefix, projectedEvent
 // exactHistoryEventMatchSQL mirrors scan_pages and scan_evidence: the physical
 // snapshot must match byte-for-byte, and provider aliases used only by the
 // compatibility graph (e.g. vertex-compat) must not extend scanned evidence.
+// ExactHistoryEventMatchSQL exports the exact history-era predicate so rollup
+// equivalence checks validate the identical provider, file, and auth_index rules.
+func ExactHistoryEventMatchSQL(prefix, file, index, provider string) string {
+	return exactHistoryEventMatchSQL(prefix, file, index, provider)
+}
+
 func exactHistoryEventMatchSQL(prefix, file, index, provider string) string {
 	return prefix + "auth_file_snapshot collate binary = " + file +
 		" and lower(trim(coalesce(" + prefix + "auth_index, ''))) = " + index +

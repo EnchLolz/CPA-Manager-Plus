@@ -37,12 +37,20 @@ func SetupErrorStatus(err error) int {
 func ManagerConfigErrorStatus(err error) int {
 	message := err.Error()
 	switch {
+	case strings.Contains(message, "external credential gate wait cancelled"):
+		return 499
 	case strings.Contains(message, "connection setup is managed by environment variables"),
 		strings.Contains(message, "retention settings are managed by environment variables"),
 		strings.Contains(message, "locked by environment variable"):
 		return http.StatusConflict
-	case strings.Contains(message, "CPA connection is already bound"):
+	case strings.Contains(message, "CPA connection is already bound"),
+		strings.Contains(message, "external cpa target moved"),
+		strings.Contains(message, "external cpa version unsupported"),
+		strings.Contains(message, "collector retention probe snapshot is stale"):
 		return http.StatusConflict
+	case strings.Contains(message, "external cpa authority unavailable"),
+		strings.Contains(message, "external cpa rejection state unavailable"):
+		return http.StatusServiceUnavailable
 	case strings.Contains(message, "cpaBaseUrl and managementKey are required"),
 		strings.Contains(message, "CPA redis-usage-queue-retention-seconds"),
 		strings.Contains(message, "pollIntervalMs must be less than or equal"),
@@ -141,6 +149,17 @@ func UsageServiceErrorCode(err error) string {
 		return "model_price_structure_locked_by_usage_archive"
 	case strings.Contains(message, "model price sync failed"):
 		return "model_price_sync_failed"
+	case strings.Contains(message, "external credential gate wait cancelled"):
+		return "external_credential_wait_cancelled"
+	case strings.Contains(message, "external cpa target moved"):
+		return "external_target_moved"
+	case strings.Contains(message, "external cpa version unsupported"):
+		return "external_cpa_version_unsupported"
+	case strings.Contains(message, "external cpa authority unavailable"),
+		strings.Contains(message, "external cpa rejection state unavailable"):
+		return "external_cpa_authority_unavailable"
+	case strings.Contains(message, "collector retention probe snapshot is stale"):
+		return "collector_probe_stale"
 	case strings.Contains(message, "method not allowed"):
 		return "method_not_allowed"
 	default:

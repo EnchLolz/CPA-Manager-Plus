@@ -2,12 +2,16 @@ import { DEFAULT_API_PORT, MANAGEMENT_API_PREFIX } from './constants';
 
 export const DEFAULT_DOCKER_CPA_BASE_URL = 'http://host.docker.internal:8317';
 
+const DISALLOWED_BASE_CHAR_PATTERN = /[\\?#]/;
+
+const isInvalidApiBase = (base: string): boolean =>
+  !base || base.startsWith('//') || DISALLOWED_BASE_CHAR_PATTERN.test(base);
 export const normalizeApiBase = (input: string): string => {
   let base = (input || '').trim();
-  if (!base || base.startsWith('//')) return '';
+  if (isInvalidApiBase(base)) return '';
   base = base.replace(/\/?v(?:0|8)\/management\/?$/i, '');
   base = base.replace(/\/+$/i, '');
-  if (!base || base.startsWith('//')) return '';
+  if (isInvalidApiBase(base)) return '';
   if (!/^https?:\/\//i.test(base) && !base.startsWith('/')) {
     base = `http://${base}`;
   }
