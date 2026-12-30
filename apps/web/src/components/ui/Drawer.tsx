@@ -13,6 +13,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { useIsRouteActive } from '@/router/routeActivity';
 import { IconX } from './icons';
+import { isImeComposingKeyEvent } from './imeGuard';
 import {
   acquireOverlayScrollLock,
   getOverlayFocusableElements,
@@ -266,6 +267,7 @@ export function Drawer({
           !token ||
           hasOpenModal() ||
           event.defaultPrevented ||
+          isImeComposingKeyEvent(event) ||
           !isTopmostDrawer(token)
         ) {
           return;

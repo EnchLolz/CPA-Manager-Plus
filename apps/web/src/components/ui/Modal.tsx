@@ -11,6 +11,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { useIsRouteActive } from '@/router/routeActivity';
 import { IconX } from './icons';
+import { isImeComposingKeyEvent } from './imeGuard';
 import {
   acquireOverlayScrollLock,
   getOverlayFocusableElements,
@@ -255,6 +256,7 @@ export function Modal({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (event.defaultPrevented || isImeComposingKeyEvent(event)) return;
         const token = modalTokenRef.current;
         if (!token || !isTopmostModal(token)) return;
         event.preventDefault();
