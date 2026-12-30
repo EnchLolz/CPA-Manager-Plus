@@ -12,6 +12,43 @@ import (
 	"testing"
 )
 
+func TestIsExclusiveReportsAcquisitionMode(t *testing.T) {
+	var nilLock *Lock
+	if nilLock.IsExclusive() || (&Lock{}).IsExclusive() {
+		t.Fatal("a missing lock must not report exclusive mode")
+	}
+	for _, tc := range []struct {
+		name      string
+		acquire   func(string) (*Lock, error)
+		existing  bool
+		exclusive bool
+	}{
+		{"Acquire creates", Acquire, false, true},
+		{"Acquire opens", Acquire, true, true},
+		{"AcquireNew", AcquireNew, false, true},
+		{"AcquireExisting", AcquireExisting, true, true},
+		{"AcquireExistingReadOnly", AcquireExistingReadOnly, true, true},
+		{"AcquireExistingShared", AcquireExistingShared, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "usage.sqlite")
+			if tc.existing {
+				if err := os.WriteFile(path+".manager.lock", nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lock, err := tc.acquire(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			if got := lock.IsExclusive(); got != tc.exclusive {
+				t.Fatalf("IsExclusive() = %t, want %t", got, tc.exclusive)
+			}
+		})
+	}
+}
+
 func TestAcquireNewCreatesOnceAndPreservesExistingOwnershipMarker(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "data", "usage.sqlite")
 	first, err := AcquireNew(path)

@@ -77,6 +77,7 @@ type Lock struct {
 	file         *os.File
 	databasePath string
 	lockPath     string
+	mode         lockMode
 	closeOnce    sync.Once
 	closeErr     error
 	createdNew   bool
@@ -119,7 +120,8 @@ func AcquireExistingReadOnly(databasePath string) (*Lock, error) {
 type lockMode int
 
 const (
-	lockExclusive lockMode = iota
+	lockUnknown lockMode = iota
+	lockExclusive
 	lockShared
 )
 
@@ -144,7 +146,7 @@ func acquireExisting(databasePath string, flags int, mode lockMode) (*Lock, erro
 		_ = file.Close()
 		return nil, err
 	}
-	lock := &Lock{file: file, databasePath: absolutePath, lockPath: lockPath}
+	lock := &Lock{file: file, databasePath: absolutePath, lockPath: lockPath, mode: mode}
 	if err := lock.Validate(); err != nil {
 		_ = errors.Join(unlockFile(file), file.Close())
 		return nil, err
@@ -389,7 +391,7 @@ func acquire(databasePath string, exclusive bool) (*Lock, error) {
 				}
 				return nil, fmt.Errorf("acquire manager database process lock %s: %w", lockPath, lockErr)
 			}
-			lock := &Lock{file: file, databasePath: absolutePath, lockPath: lockPath}
+			lock := &Lock{file: file, databasePath: absolutePath, lockPath: lockPath, mode: lockExclusive}
 			if valErr := lock.Validate(); valErr != nil {
 				_ = errors.Join(unlockFile(file), file.Close())
 				if (errors.Is(valErr, os.ErrNotExist) || errors.Is(valErr, errReplacedLockInode)) && attempt < maxAcquireOpenAttempts-1 {
@@ -447,7 +449,7 @@ func finalizeCreatedLock(file *os.File, absolutePath, lockPath string, exclusive
 		cleanupCreatedLockFile(file, lockPath, false)
 		return nil, fmt.Errorf("acquire manager database process lock %s: %w", lockPath, err)
 	}
-	lock := &Lock{file: file, databasePath: absolutePath, lockPath: lockPath, createdNew: exclusive}
+	lock := &Lock{file: file, databasePath: absolutePath, lockPath: lockPath, mode: lockExclusive, createdNew: exclusive}
 	if err := lock.Validate(); err != nil {
 		cleanupCreatedLockFile(file, lockPath, true)
 		return nil, err
@@ -645,6 +647,10 @@ func (l *Lock) validateHeldMarker() error {
 	}
 	return nil
 }
+
+// IsExclusive reports whether the lock was acquired exclusively. Use Validate
+// to check that the fence is still held and its marker has not been replaced.
+func (l *Lock) IsExclusive() bool { return l != nil && l.file != nil && l.mode == lockExclusive }
 
 // Validate detects a closed fence or replacement of its persistent lock file.
 func (l *Lock) Validate() error {
