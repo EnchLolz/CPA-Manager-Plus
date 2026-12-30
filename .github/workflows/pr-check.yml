@@ -944,7 +944,7 @@ jobs:
       - name: Test v2 native launcher, migration, and packaging
         if: runner.os != 'Windows'
         shell: bash
-        run: node --test bin/native/native-launcher.test.mjs bin/native/migrate-from-v1.test.mjs
+        run: node --test bin/native/native-launcher.test.mjs bin/native/migrate-from-v1.test.mjs bin/native/user-mode.test.mjs
 
       - name: Test macOS and Windows native packaging contracts
         if: runner.os == 'macOS'
@@ -958,9 +958,59 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          for script in bin/native/cpamp-native-launcher bin/native/cpampctl.sh bin/release/package-native.sh; do
+          for script in bin/native/cpamp-native-launcher bin/native/cpamp-user-mode.sh bin/native/cpampctl.sh bin/release/package-native.sh; do
             bash -n "${script}"
           done
+
+      - name: Setup Go for Linux non-root user-mode smoke
+        if: runner.os == 'Linux'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: apps/manager-server/go.mod
+          cache-dependency-path: |
+            apps/manager-server/go.sum
+            apps/ingress/go.sum
+            apps/runtime-supervisor/go.sum
+
+      - name: Test Linux non-root real user-mode binaries (2-process)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          (cd apps/ingress && go test -race -count=1 ./internal/ingress ./cmd/cpamp-ingress)
+          (cd apps/runtime-supervisor && go test -race -count=1 -run 'TestUserExternal|TestCheckLauncherExecutionPrivilege|TestParseLauncherCLIArgs' ./cmd/cpamp-launcher)
+          (cd apps/manager-server && go test -count=1 -run 'TestLinuxUserExternal|TestAccessShow|TestVerifyLinuxUserExternal|TestFreshAuthorityEnforces|TestRunRollbackCheck' ./cmd/cpa-manager-plus ./internal/command/upgrade)
+          smoke_dir="$(mktemp -d)"
+          trap 'if [ -x "${smoke_dir}/inst/cpampctl" ]; then "${smoke_dir}/inst/cpampctl" stop >/dev/null 2>&1 || true; fi; rm -rf "${smoke_dir}"' EXIT
+          mkdir -p "${smoke_dir}/bundle/bin"
+          cp bin/native/cpampctl.sh "${smoke_dir}/bundle/cpampctl"
+          cp bin/native/cpamp-user-mode.sh "${smoke_dir}/bundle/bin/cpamp-user-mode.sh"
+          cp bin/native/cpamp-native-launcher "${smoke_dir}/bundle/bin/cpamp-native-launcher"
+          chmod 0755 "${smoke_dir}/bundle/cpampctl" "${smoke_dir}/bundle/bin/cpamp-user-mode.sh" "${smoke_dir}/bundle/bin/cpamp-native-launcher"
+          (cd apps/manager-server && go build -o "${smoke_dir}/bundle/bin/cpamp" ./cmd/cpa-manager-plus)
+          (cd apps/ingress && go build -o "${smoke_dir}/bundle/bin/cpamp-ingress" ./cmd/cpamp-ingress)
+          (cd apps/runtime-supervisor && go build -o "${smoke_dir}/bundle/bin/cpamp-launcher" ./cmd/cpamp-launcher)
+          "${smoke_dir}/bundle/cpampctl" install --user-mode \
+            --home "${smoke_dir}/inst" \
+            --http-addr 127.0.0.1:29317 \
+            --manager-addr 127.0.0.1:29319 \
+            --ingress-control-addr 127.0.0.1:29320
+          "${smoke_dir}/inst/cpampctl" status
+          # Unauthenticated loopback control read must be rejected (401); instance token must succeed (200).
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:29320/internal/routing/fresh)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:29319/internal/routing/fresh-authority)" = "401"
+          tok="$(tr -d '\r\n' < "${smoke_dir}/inst/run/ingress-control.token")"
+          test "$(curl -s -H "Authorization: Bearer ${tok}" -o /dev/null -w '%{http_code}' http://127.0.0.1:29320/internal/routing/fresh)" = "200"
+          "${smoke_dir}/inst/cpampctl" restart
+          "${smoke_dir}/inst/cpampctl" status
+          printf '2.0.1\n' > "${smoke_dir}/inst/VERSION"
+          cp -a "${smoke_dir}/bundle" "${smoke_dir}/pkg-202"
+          printf '2.0.2\n' > "${smoke_dir}/pkg-202/VERSION"
+          "${smoke_dir}/inst/cpampctl" upgrade --user-mode --package "${smoke_dir}/pkg-202"
+          test "$(tr -d '\r\n' < "${smoke_dir}/inst/VERSION")" = "2.0.2"
+          "${smoke_dir}/inst/cpampctl" status
+          "${smoke_dir}/inst/cpampctl" stop
 
   arm64-linux:
     name: ARM64 Linux
