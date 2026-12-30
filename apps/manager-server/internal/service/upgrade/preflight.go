@@ -222,6 +222,9 @@ type Options struct {
 	// request a pure cold backfill (0d hot window).
 	HotWindow    time.Duration
 	HotWindowSet bool
+	// Progress optionally receives observational stage, byte, and row progress
+	// updates during Preflight, CopyIn, and Reconcile. Nil disables reporting.
+	Progress ProgressReporter
 	// checkpoint is a package-private synchronous test seam. Production never
 	// sets it; every returned error aborts the copy-in at that phase.
 	checkpoint func(phase string) error
@@ -449,7 +452,8 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 		// after the fence and repeated after the copy, so a source that is still
 		// being written is refused instead of half-imported.
 		options.observed(observationFingerprint)
-		before, fingerprintErr = fingerprintSource(ctx, root)
+		fpCtx := withByteProgress(ctx, options.Progress, StagePreflightFingerprint, 0)
+		before, fingerprintErr = fingerprintSource(fpCtx, root)
 		if fingerprintErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return Report{}, ctxErr
@@ -463,7 +467,8 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 			openErr = scratchErr
 		default:
 			options.observed(observationSnapshot)
-			snapshot, openErr = openFencedSnapshot(ctx, databasePath, scratchBase, lock)
+			snapCtx := withByteProgress(ctx, options.Progress, StagePreflightSnapshot, 0)
+			snapshot, openErr = openFencedSnapshot(snapCtx, databasePath, scratchBase, lock)
 		}
 		// copy are released by the deferred cleanup below before the caller sees
 		// the cancellation.
@@ -492,7 +497,8 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 			// source that changed: without it there is no proof the copy matches
 			// one stable state, so it blocks instead of being ignored.
 			options.observed(observationFingerprintAfter)
-			after, afterErr := fingerprintSource(ctx, root)
+			afterCtx := withByteProgress(ctx, options.Progress, StagePreflightVerifySource, before.Bytes)
+			after, afterErr := fingerprintSource(afterCtx, root)
 			if afterErr != nil && ctx.Err() != nil {
 				return Report{}, ctx.Err()
 			}
@@ -509,6 +515,7 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 	var schema sourceSchema
 	if snapshot != nil {
 		options.observed(observationSchema)
+		reportProgressStage(options.Progress, StagePreflightSchema)
 		if err := quickCheckSource(ctx, snapshot.DB()); err != nil {
 			openErr = err
 		} else if schema, err = readSourceSchema(ctx, snapshot.DB()); err != nil {
@@ -672,6 +679,7 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 		})
 	} else {
 		options.observed(observationParity)
+		reportProgressStage(options.Progress, StagePreflightParity)
 		gaps, parityErr := detectParityGaps(ctx, snapshot.DB(), schema)
 		if parityErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
