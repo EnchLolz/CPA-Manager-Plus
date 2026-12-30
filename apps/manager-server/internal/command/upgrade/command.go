@@ -67,6 +67,9 @@ var openSnapshot = upgradeservice.OpenSnapshot
 // simulate distinct target and scratch volume free-space budgets.
 var availableBytesForCLI func(targetDir string) (int64, error)
 
+// afterRunPreflight is a synchronous test seam at the handoff to CopyIn.
+var afterRunPreflight func()
+
 // ExitCode maps a Run result to the CLI contract: 0 ready, 1 a decision the
 // operator has to look at, and 2 anything else. The decision set is the single
 // table below, and every subcommand goes through it: run, status, migrate,
@@ -669,12 +672,19 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) (er
 	}
 	progress := startUpgradeProgress(stderr, "run")
 	defer func() { progress.Finish(err) }()
-	declaredVersion := strings.TrimSpace(*sourceVersion)
-	report, err := upgradeservice.Preflight(ctx, upgradeservice.Options{
+	// Hold one exclusive fence through both steps. The read-only descriptor
+	// lets a stopped source on a read-only mount still prove exclusivity.
+	sourceDBPath := upgradeservice.SourceDatabasePath(legacyRoot)
+	lock, lockErr := processlock.AcquireExistingReadOnly(sourceDBPath)
+	if lockErr == nil {
+		defer func() { _ = lock.Close() }()
+	}
+	opts := upgradeservice.Options{
 		LegacyRoot:      legacyRoot,
 		CPADir:          strings.TrimSpace(*cpaDir),
-		DeclaredVersion: declaredVersion,
+		DeclaredVersion: strings.TrimSpace(*sourceVersion),
 		TargetDir:       targetRoot,
+		TargetRoot:      targetRoot,
 		BundleDir:       bundleDir,
 		ScratchDir:      *scratchDir,
 		AvailableBytes:  availableBytesForCLI,
@@ -682,7 +692,8 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) (er
 		HotWindow:       hotWindow,
 		HotWindowSet:    hotWindowSet,
 		Progress:        progress.Reporter(),
-	})
+	}
+	report, evidence, err := upgradeservice.PreflightWithExclusiveLock(ctx, opts, lock, lockErr)
 	if err != nil {
 		progress.Finish(err)
 		return refuseTyped(stderr, err)
@@ -693,27 +704,9 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) (er
 		writeRunOutput(stdout, *asJSON, output)
 		return ErrBlocked
 	}
-	// The 1.x source is documented read-only for this command, so its fence is
-	// taken through a read-only descriptor: the same exclusive marker, the same
-	// exclusion of cooperating writers, but the source volume is never opened
-	// for writing and a stopped source preserved on a read-only mount still
-	// proves exclusivity.
-	sourceDBPath := upgradeservice.SourceDatabasePath(legacyRoot)
-	lock, err := processlock.AcquireExistingReadOnly(sourceDBPath)
-	if err != nil {
-		// Only a held marker means the 1.x Manager is still running. A permission,
-		// invalid, read-only or unsupported-filesystem failure is classified so the
-		// operator reads the real condition instead of "stop the server".
-		return upgradeservice.ClassifySourceLockError(err, upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceBusy), upgradeservice.LockErrorDiagnostic{
-			Component: "cli",
-			Stage:     "copy_in",
-			Action:    "run",
-			LockOp:    "acquire_source_ro",
-			LockPath:  upgradeservice.LockFilePath(sourceDBPath),
-			Target:    "source",
-		})
+	if afterRunPreflight != nil {
+		afterRunPreflight()
 	}
-	defer func() { _ = lock.Close() }()
 	// The copy-in is this step's first write to the target, so the ownership
 	// guard arms here — after the flags parsed, after the preflight refused a
 	// blocked source, and after the source fence proved the source stopped — and
@@ -723,19 +716,9 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) (er
 		return err
 	}
 	defer deferOwnershipRepair(&err, stderr, guard)
-	result, err := upgradeservice.CopyIn(ctx, upgradeservice.Options{
-		LegacyRoot:      legacyRoot,
-		CPADir:          strings.TrimSpace(*cpaDir),
-		DeclaredVersion: declaredVersion,
-		TargetRoot:      targetRoot,
-		BundleDir:       bundleDir,
-		ScratchDir:      *scratchDir,
-		Lock:            lock,
-		HistoryMode:     historyMode,
-		HotWindow:       hotWindow,
-		HotWindowSet:    hotWindowSet,
-		Progress:        progress.Reporter(),
-	})
+	opts.Lock = lock
+	opts.PreflightEvidence = evidence
+	result, err := upgradeservice.CopyIn(ctx, opts)
 	if err != nil {
 		progress.Finish(err)
 		return refuseTyped(stderr, err)
