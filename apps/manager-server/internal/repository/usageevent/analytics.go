@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageprojection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
@@ -1889,7 +1890,14 @@ func MergeHistoryAccountWindowStats(ctx context.Context, tx *sql.Tx, history, or
 		normal[w.RequestIndex] = append(normal[w.RequestIndex], []any{w.FromMS, w.ToMS, key, legacy})
 	}
 	targets := make([][]any, 0, len(history))
+	seenRequestIndex := make(map[int]struct{}, len(history))
+	needsDedup := false
 	for _, w := range history {
+		if _, dup := seenRequestIndex[w.RequestIndex]; dup {
+			needsDedup = true
+		} else {
+			seenRequestIndex[w.RequestIndex] = struct{}{}
+		}
 		s := w.HistoryScope
 		targets = append(targets, []any{w.RequestIndex, w.FromMS, w.ToMS, w.IncludeRawFirstSeen,
 			s.AuthFile, s.AuthIndex, s.Provider, s.HistoryKey, s.MinTimestampMS, s.MaxTimestampMS,
@@ -1897,6 +1905,111 @@ func MergeHistoryAccountWindowStats(ctx context.Context, tx *sql.Tx, history, or
 	}
 	encoded, _ := json.Marshal(targets)
 	accountKey := usageidentity.SQLAccountKeyExpression("e")
+	excludedPred := `(t.excluded is null or json_array_length(t.excluded) = 0 or not exists(select 1 from json_each(t.excluded) x where x.value = ` + accountKey + `))`
+	ordinaryPred := `(t.ordinary is null or json_array_length(t.ordinary) = 0 or not exists(select 1 from json_each(t.ordinary) o
+			where e.timestamp_ms >= o.value ->> '$[0]' and e.timestamp_ms < o.value ->> '$[1]'
+			and ` + accountKey + ` in (o.value ->> '$[2]', o.value ->> '$[3]')))`
+	if !needsDedup {
+		// Single-pass scan: each request_index has at most one history target,
+		// so each usage_events row can match a request_index at most once.
+		query := fmt.Sprintf(`with history_targets as (
+	select value ->> '$[0]' as request_index, value ->> '$[1]' as from_ms, value ->> '$[2]' as to_ms,
+		value ->> '$[3]' as include_first_seen, value ->> '$[4]' as file, value ->> '$[5]' as idx,
+		value ->> '$[6]' as provider, value ->> '$[7]' as pair_key, value ->> '$[8]' as old_first_ms,
+		value ->> '$[9]' as old_last_ms, value -> '$[10]' as excluded, value -> '$[11]' as ordinary
+	from json_each(?)
+), matched_events as (
+	select
+		t.request_index,
+		t.include_first_seen,
+		e.timestamp_ms,
+		e.failed,
+		e.service_tier,
+		e.input_tokens,
+		e.normalized_total_input_tokens,
+		e.output_tokens,
+		e.reasoning_tokens,
+		e.cached_tokens,
+		e.cache_tokens,
+		e.cache_read_tokens,
+		e.cache_creation_tokens,
+		e.total_tokens,
+		%s as requested_model_value,
+		%s as analytics_model_value,
+		coalesce(nullif(e.resolved_model, ''), %s) as billing_model_value,
+		coalesce(e.normalized_total_input_tokens, e.input_tokens, 0) as normalized_input_tokens_value
+	from history_targets t
+	join usage_events e
+		on e.timestamp_ms >= t.from_ms and e.timestamp_ms < t.to_ms
+		and e.timestamp_ms >= t.old_first_ms and e.timestamp_ms <= t.old_last_ms
+		and e.auth_file_snapshot collate nocase = t.file
+		and `+exactHistoryEventMatchSQL("e.", "t.file", "t.idx", "t.provider")+`
+	where `+historyReadFenceSQL("t.file", "t.pair_key", "t.old_first_ms", "t.old_last_ms")+`
+		and `+excludedPred+`
+		and `+ordinaryPred+`
+), pricing_resolved as (
+	select
+		m.*,
+		case
+			when billing_price.model is not null then m.billing_model_value
+			when analytics_price.model is not null then m.analytics_model_value
+			when display_price.model is not null then m.requested_model_value
+			else m.billing_model_value
+		end as pricing_model_value
+	from matched_events m
+	left join model_prices billing_price on billing_price.model = m.billing_model_value
+	left join model_prices analytics_price on analytics_price.model = m.analytics_model_value
+	left join model_prices display_price on display_price.model = m.requested_model_value
+), banded as (
+	select
+		p.*,
+		coalesce((
+			select max(tier.threshold_tokens)
+			from model_price_context_tiers tier
+			where tier.model = p.pricing_model_value
+				and p.normalized_input_tokens_value > tier.threshold_tokens
+		), %d) as context_threshold_tokens_value
+	from pricing_resolved p
+)
+select
+	e.request_index,
+	e.analytics_model_value as model,
+	e.billing_model_value as billing_model,
+	e.pricing_model_value,
+	e.context_threshold_tokens_value,
+	coalesce(e.service_tier, '') as service_tier,
+	count(*),
+	sum(case when e.failed = 0 then 1 else 0 end),
+	sum(case when e.failed = 1 then 1 else 0 end),
+	coalesce(sum(`+normalizedInputExpr+`), 0),
+	coalesce(sum(e.output_tokens), 0),
+	coalesce(sum(e.reasoning_tokens), 0),
+	coalesce(sum(`+compatCachedExpr+`), 0),
+	coalesce(sum(e.cache_read_tokens), 0),
+	coalesce(sum(e.cache_creation_tokens), 0),
+	coalesce(sum(`+longInputExpr+`), 0),
+	coalesce(sum(`+longOutputExpr+`), 0),
+	coalesce(sum(`+longCachedExpr+`), 0),
+	coalesce(sum(`+longCacheReadExpr+`), 0),
+	coalesce(sum(`+longCacheCreationExpr+`), 0),
+	coalesce(sum(e.total_tokens), 0),
+	min(case when e.include_first_seen then e.timestamp_ms else 0 end),
+	max(e.timestamp_ms)
+from banded e
+group by e.request_index, e.analytics_model_value, billing_model, e.pricing_model_value, e.context_threshold_tokens_value, coalesce(e.service_tier, '')
+order by e.request_index, max(e.timestamp_ms) desc`,
+			usageidentity.SQLEffectiveRequestedModelExpression("e.model", "e.requested_model"),
+			usageidentity.SQLRequestAnalyticsModelExpression("e.model", "e.requested_model"),
+			usageidentity.SQLRequestAnalyticsModelExpression("e.model", "e.requested_model"),
+			model.ModelPriceBaseContextThreshold,
+		)
+		rows, err := tx.QueryContext(ctx, query, string(encoded))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		return grouped.Scan(rows)
+	}
 	cte := `, history_targets as (
 		select value ->> '$[0]' as request_index, value ->> '$[1]' as from_ms, value ->> '$[2]' as to_ms,
 			value ->> '$[3]' as include_first_seen, value ->> '$[4]' as file, value ->> '$[5]' as idx,
@@ -1911,10 +2024,8 @@ func MergeHistoryAccountWindowStats(ctx context.Context, tx *sql.Tx, history, or
 			and e.auth_file_snapshot collate nocase = t.file
 			and ` + exactHistoryEventMatchSQL("e.", "t.file", "t.idx", "t.provider") + `
 		where ` + historyReadFenceSQL("t.file", "t.pair_key", "t.old_first_ms", "t.old_last_ms") + `
-		and not exists(select 1 from json_each(t.excluded) x where x.value = ` + accountKey + `)
-		and not exists(select 1 from json_each(t.ordinary) o
-			where e.timestamp_ms >= o.value ->> '$[0]' and e.timestamp_ms < o.value ->> '$[1]'
-			and ` + accountKey + ` in (o.value ->> '$[2]', o.value ->> '$[3]'))
+		and ` + excludedPred + `
+		and ` + ordinaryPred + `
 		group by t.request_index, e.id
 	)`
 	return scanRawAccountWindowStats(ctx, tx, cte, `from history_events w join banded_usage_events e on e.id = w.id`, []any{string(encoded)}, grouped)

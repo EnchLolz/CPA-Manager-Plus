@@ -2187,6 +2187,18 @@ wait_for_child_readiness() {
   return 1
 }
 
+exec_with_child_environment() {
+  local executable="$1"
+  shift
+  # Pass environment values over a descriptor instead of process arguments.
+  exec env -i "${BASH}" -c '
+    while IFS= read -r -d "" assignment <&8; do
+      export "${assignment}" || exit 1
+    done
+    exec "$@" 8<&-
+  ' bash "${executable}" 8< <(printf '%s\0' "$@")
+}
+
 spawn_runtime_supervisor() {
   # A replacement Supervisor builds an incarnation-local child manager and never
   # adopts a previously started CPA, so the old child must be gone (and the port
@@ -2200,22 +2212,30 @@ spawn_runtime_supervisor() {
     # Close the instance lock in the child shell before running any helpers.
     exec 9<&-
     cd "${gateway_dir}"
-    export CPAMP_RUNTIME_ADDR="${runtime_addr}"
-    export CPAMP_RUNTIME_IDENTITY="${runtime_identity}"
-    export CPAMP_RUNTIME_TOKEN="${runtime_token}"
-    export CPAMP_RUNTIME_TOKEN_FILE="${token_file}"
-    export CPAMP_RUNTIME_JOURNAL_PATH="${journal_path}"
-    export CPAMP_RUNTIME_CPA_ADDR="${cpa_addr}"
-    export CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK=1
-    export CPAMP_CPA_EXECUTABLE="${cpa_bin}"
+    env_args=(
+      "PATH=${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+      "HOME=${HOME:-/}"
+      "CPAMP_RUNTIME_ADDR=${runtime_addr}"
+      "CPAMP_RUNTIME_IDENTITY=${runtime_identity}"
+      "CPAMP_RUNTIME_TOKEN=${runtime_token}"
+      "CPAMP_RUNTIME_TOKEN_FILE=${token_file}"
+      "CPAMP_RUNTIME_JOURNAL_PATH=${journal_path}"
+      "CPAMP_RUNTIME_CPA_ADDR=${cpa_addr}"
+      "CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK=1"
+      "CPAMP_CPA_EXECUTABLE=${cpa_bin}"
+    )
+    for opt_var in TZ TMPDIR SSL_CERT_FILE SSL_CERT_DIR HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy GOMEMLIMIT CPAMP_RUNTIME_CPA_GOMEMLIMIT; do
+      if [ -n "${!opt_var:-}" ]; then
+        env_args+=("${opt_var}=${!opt_var}")
+      fi
+    done
     if [ -n "${cpa_uid}" ]; then
-      export CPAMP_RUNTIME_CPA_UID="${cpa_uid}"
-      export CPAMP_RUNTIME_CPA_GID="${cpa_gid}"
+      env_args+=("CPAMP_RUNTIME_CPA_UID=${cpa_uid}" "CPAMP_RUNTIME_CPA_GID=${cpa_gid}")
     fi
     if [ -n "${cpa_manifest}" ]; then
-      export CPAMP_CPA_ARTIFACT_MANIFEST="${cpa_manifest}"
+      env_args+=("CPAMP_CPA_ARTIFACT_MANIFEST=${cpa_manifest}")
     fi
-    exec "${runtime_bin}"
+    exec_with_child_environment "${runtime_bin}" "${env_args[@]}"
   ) >>"${log_file}" 2>&1 &
   runtime_pid="$!"
 
@@ -2280,13 +2300,21 @@ spawn_ingress() {
   (
     exec 9<&-
     cd "${home_dir}"
-    unset CPAMP_RUNTIME_TOKEN CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK
-    export CPAMP_INGRESS_ADDR="${ingress_addr}"
-    export CPAMP_MANAGER_URL="${manager_url}"
-    export CPAMP_GATEWAY_URL="${gateway_url}"
-    export CPAMP_INGRESS_CONTROL_ADDR="${ingress_control_addr}"
-    export CPAMP_INGRESS_SHUTDOWN_TIMEOUT="${ingress_shutdown_timeout}"
-    exec "${ingress_bin}"
+    env_args=(
+      "PATH=${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+      "HOME=${HOME:-/}"
+      "CPAMP_INGRESS_ADDR=${ingress_addr}"
+      "CPAMP_MANAGER_URL=${manager_url}"
+      "CPAMP_GATEWAY_URL=${gateway_url}"
+      "CPAMP_INGRESS_CONTROL_ADDR=${ingress_control_addr}"
+      "CPAMP_INGRESS_SHUTDOWN_TIMEOUT=${ingress_shutdown_timeout}"
+    )
+    for opt_var in TZ TMPDIR GOMEMLIMIT CPAMP_INGRESS_CONTROL_TOKEN; do
+      if [ -n "${!opt_var:-}" ]; then
+        env_args+=("${opt_var}=${!opt_var}")
+      fi
+    done
+    exec_with_child_environment "${ingress_bin}" "${env_args[@]}"
   ) >>"${log_file}" 2>&1 &
   ingress_pid="$!"
 

@@ -31,6 +31,15 @@ afterEach(() => {
   }
 });
 
+function expectBindStorageNotes(stdout) {
+  expect(stdout).toContain('mounts at /data and holds usage.sqlite and data.key');
+  expect(stdout).toContain('runtime/supervisor/destination/{config.yaml,auth/}');
+  expect(stdout).toContain('runtime/gateway/{plugins/,data/}');
+  expect(stdout).toMatch(/Host ls .*sudo\/root.*numeric container ownership.*0710\/0700/);
+  expect(stdout).toContain('same -f files and --env-file (if used)');
+  expect(stdout).toContain('original ports, networks, and project name');
+}
+
 const hasDockerComposeCli = () => {
   const probe = spawnSync('docker', ['compose', 'version'], {
     cwd: repoRoot,
@@ -583,6 +592,8 @@ ${realFind ? `exec ${JSON.stringify(realFind)} "$@"` : 'exit 1'}
       envPath,
     ]);
     expect(res.status, res.stderr).toBe(0);
+    expect(res.stdout).toMatch(/^Start Compose: docker compose -f docker-compose\.bind\.yml --env-file .+ up -d$/m);
+    expectBindStorageNotes(res.stdout);
     expect(existsSync(targetDir)).toBe(true);
     expect(readFileSync(path.join(targetDir, '.cpamp-storage-id'), 'utf8').trim()).toBe(
       'cpamp-storage-' + 'b'.repeat(32)
@@ -754,6 +765,8 @@ ${realFind ? `exec ${JSON.stringify(realFind)} "$@"` : 'exit 1'}
     ]);
     expect(splitRes.status, splitRes.stderr).toBe(0);
     expect(splitRes.stdout).toContain('Preserved backup volume(s): cpamp-v2-data, cpamp-v2-runtime');
+    expect(splitRes.stdout).toMatch(/^Start Compose: docker compose -f docker-compose\.bind\.yml --env-file .+ up -d$/m);
+    expectBindStorageNotes(splitRes.stdout);
 
     const post = fxSplit.getState();
     expect(post.containers.mgr.running).toBe(false);

@@ -780,7 +780,7 @@ describe('native control scripts', () => {
     const tempDir = mkdtempSync(path.join(os.tmpdir(), 'cpamp-native-win-v2-'));
     tempDirs.push(tempDir);
 
-    const homeDir = path.join(tempDir, 'home');
+    const homeDir = path.join(tempDir, 'home with spaces');
     const binDir = path.join(homeDir, 'bin');
     mkdirSync(binDir, { recursive: true });
 

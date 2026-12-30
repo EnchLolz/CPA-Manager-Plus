@@ -33,10 +33,33 @@ func (s *Service) StartRuntime(ctx context.Context, cfg collectorpkg.RuntimeConf
 	return nil
 }
 
+const defaultServiceStopFlushTimeout = 2 * time.Second
+
+// Stop cancels the active collector run without blocking so callers holding
+// coordination locks (such as Fresh usageStartMu) cannot invert lock order with
+// in-flight collector callbacks. Callers outside those locks that want a
+// bounded pending-receipt flush should call StopAndFlush or StopAndWait.
 func (s *Service) Stop(ctx context.Context) error {
 	_ = ctx
+	if s == nil || s.manager == nil {
+		return nil
+	}
 	s.manager.Stop()
 	return nil
+}
+
+// StopAndFlush stops the collector and waits up to defaultServiceStopFlushTimeout
+// (or ctx's earlier deadline) for in-flight receipts to flush cleanly.
+func (s *Service) StopAndFlush(ctx context.Context) error {
+	if s == nil || s.manager == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	stopCtx, cancel := context.WithTimeout(ctx, defaultServiceStopFlushTimeout)
+	defer cancel()
+	return s.manager.StopAndWait(stopCtx)
 }
 
 func (s *Service) StopAndWait(ctx context.Context) error {
@@ -44,6 +67,20 @@ func (s *Service) StopAndWait(ctx context.Context) error {
 		return nil
 	}
 	return s.manager.StopAndWait(ctx)
+}
+
+func (s *Service) FlushPendingIfStopped(ctx context.Context) error {
+	if s == nil || s.manager == nil {
+		return nil
+	}
+	return s.manager.FlushPendingIfStopped(ctx)
+}
+
+func (s *Service) WritePressureActive() bool {
+	if s == nil || s.manager == nil {
+		return false
+	}
+	return s.manager.WritePressureActive()
 }
 
 func (s *Service) CancelRuntime() func(context.Context) error {
@@ -74,7 +111,7 @@ func (s *Service) SetAuthRejectionHandler(handler func()) {
 }
 
 func (s *Service) Restart(ctx context.Context, cfg store.ManagerConfig) error {
-	if err := s.Stop(ctx); err != nil {
+	if err := s.StopAndFlush(ctx); err != nil {
 		return err
 	}
 	return s.Start(ctx, cfg)

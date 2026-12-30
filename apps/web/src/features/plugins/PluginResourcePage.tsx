@@ -60,6 +60,19 @@ const readIframePathname = (iframe: HTMLIFrameElement | null): string | null => 
   }
 };
 
+const generateChannelToken = (): string => {
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    cryptoObj.getRandomValues(bytes);
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  }
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    return cryptoObj.randomUUID().replace(/-/g, '');
+  }
+  return `${Date.now().toString(16)}${Math.random().toString(16).slice(2, 18)}`;
+};
+
 export function PluginResourcePage() {
   const connectionScope = useAuthStore((state) =>
     JSON.stringify([state.apiBase, state.managementKey])
@@ -90,6 +103,11 @@ function PluginResourcePageContent() {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const hostStyleBridgeRef = useRef<PluginHostStyleBridge | null>(null);
   const activeStyleSrcRef = useRef<string>('');
+  const channelTokenStateRef = useRef<{ src: string; token: string; doc: Document | null }>({
+    src: '',
+    token: '',
+    doc: null,
+  });
   const refreshPluginHostStyleRef = useRef<() => void>(() => {});
   const bridgeRegistrationRef = useRef<{
     iframe: HTMLIFrameElement;
@@ -251,6 +269,7 @@ function PluginResourcePageContent() {
       const previous = iframeRef.current;
       iframeRef.current = node;
       if (!node) {
+        channelTokenStateRef.current = { src: '', token: '', doc: null };
         hostStyleBridgeRef.current?.disconnect();
         hostStyleBridgeRef.current = null;
         const currentReg = bridgeRegistrationRef.current;
@@ -261,6 +280,7 @@ function PluginResourcePageContent() {
         return;
       }
       if (previous && previous !== node) {
+        channelTokenStateRef.current = { src: '', token: '', doc: null };
         hostStyleBridgeRef.current?.disconnect();
         hostStyleBridgeRef.current = null;
       }
@@ -328,105 +348,176 @@ function PluginResourcePageContent() {
     []
   );
 
-  const buildBridgeOptions = useCallback((): PluginHostStyleOptions => {
-    const bridge =
-      bridgeEligible && rawPlugin
-        ? resolvePluginHostBridgeSnapshot(iframeRef.current, {
-            pluginId: pluginID,
-            plugin: rawPlugin,
-            apiBase,
-            sessionMode,
-          })
-        : null;
-    return {
-      theme: resolvedTheme,
-      locale: activeLocale,
-      dir: activeDir,
-      visualEffects: visualEffectsMode,
-      surface: 'page',
-      shell: manifestShell,
-      nativeKit: manifestNativeKit,
-      plugin: { id: pluginID, menuIndex },
-      bridge,
-      onRefreshBridge: handleRefreshBridge,
-      onPluginRequest: handlePluginRequest,
-      isRevoked: () =>
-        typeof usePluginCatalogStore?.getState === 'function'
-          ? usePluginCatalogStore.getState().status === 'revoked'
-          : catalogStatus === 'revoked',
-      isAllowedDocument: (el) =>
-        isOwnedPluginDocumentPath(pluginID, readIframePathname(el) ?? ''),
-      onNativeUiDetected: (active, shell) => {
-        setDetectedUiState({ src: iframeSrc, active, shell });
-      },
-    };
-  }, [
-    activeDir,
-    activeLocale,
-    apiBase,
-    bridgeEligible,
-    catalogStatus,
-    handlePluginRequest,
-    handleRefreshBridge,
-    iframeSrc,
-    manifestNativeKit,
-    manifestShell,
-    menuIndex,
-    pluginID,
-    rawPlugin,
-    resolvedTheme,
-    sessionMode,
-    visualEffectsMode,
-  ]);
+  const readIframeDocument = useCallback((iframe: HTMLIFrameElement | null): Document | null => {
+    if (!iframe) return null;
+    try {
+      return iframe.contentDocument ?? iframe.contentWindow?.document ?? null;
+    } catch {
+      return null;
+    }
+  }, []);
 
-
-  const refreshPluginHostStyle = useCallback(() => {
-    const iframe = iframeRef.current;
-    if (!iframe || !iframeSrc) return;
-
-    const currentPathname = readIframePathname(iframe);
-    if (!isOwnedPluginDocumentPath(pluginID, currentPathname ?? '')) {
-      if (hostStyleBridgeRef.current) {
-        hostStyleBridgeRef.current.refresh(buildBridgeOptions());
-        hostStyleBridgeRef.current.disconnect();
-        hostStyleBridgeRef.current = null;
+  const ensureChannelToken = useCallback((src: string, doc: Document | null): string => {
+    if (!src) {
+      channelTokenStateRef.current = { src: '', token: '', doc: null };
+      return '';
+    }
+    const current = channelTokenStateRef.current;
+    const sameDoc = doc === null || current.doc === null || current.doc === doc;
+    if (current.src === src && current.token && sameDoc) {
+      if (current.doc === null && doc !== null) {
+        channelTokenStateRef.current = { src, token: current.token, doc };
       }
-      return;
+      return current.token;
     }
+    const nextToken = generateChannelToken();
+    channelTokenStateRef.current = { src, token: nextToken, doc };
+    return nextToken;
+  }, []);
 
-    const options = buildBridgeOptions();
-    const bridge = hostStyleBridgeRef.current;
-    if (bridge?.refresh(options)) {
-      return;
+  const rotateChannelToken = useCallback((src: string, doc: Document | null): string => {
+    if (!src) {
+      channelTokenStateRef.current = { src: '', token: '', doc: null };
+      return '';
     }
+    const nextToken = generateChannelToken();
+    channelTokenStateRef.current = { src, token: nextToken, doc };
+    return nextToken;
+  }, []);
 
-    bridge?.disconnect();
-    hostStyleBridgeRef.current = createPluginHostStyleBridge(iframe, options);
-  }, [buildBridgeOptions, iframeSrc, pluginID]);
+  const buildBridgeOptions = useCallback(
+    (activeToken: string): PluginHostStyleOptions => {
+      const bridge =
+        bridgeEligible && rawPlugin
+          ? resolvePluginHostBridgeSnapshot(iframeRef.current, {
+              pluginId: pluginID,
+              plugin: rawPlugin,
+              apiBase,
+              sessionMode,
+            })
+          : null;
+      return {
+        theme: resolvedTheme,
+        locale: activeLocale,
+        dir: activeDir,
+        visualEffects: visualEffectsMode,
+        surface: 'page',
+        shell: manifestShell,
+        nativeKit: manifestNativeKit,
+        plugin: { id: pluginID, menuIndex },
+        channelToken: activeToken,
+        bridge,
+        onRefreshBridge: handleRefreshBridge,
+        onPluginRequest: handlePluginRequest,
+        isRevoked: () =>
+          typeof usePluginCatalogStore?.getState === 'function'
+            ? usePluginCatalogStore.getState().status === 'revoked'
+            : catalogStatus === 'revoked',
+        isAllowedDocument: (el) =>
+          isOwnedPluginDocumentPath(pluginID, readIframePathname(el) ?? ''),
+        onNativeUiDetected: (active, shell) => {
+          setDetectedUiState({ src: iframeSrc, active, shell });
+        },
+      };
+    },
+    [
+      activeDir,
+      activeLocale,
+      apiBase,
+      bridgeEligible,
+      catalogStatus,
+      handlePluginRequest,
+      handleRefreshBridge,
+      iframeSrc,
+      manifestNativeKit,
+      manifestShell,
+      menuIndex,
+      pluginID,
+      rawPlugin,
+      resolvedTheme,
+      sessionMode,
+      visualEffectsMode,
+    ]
+  );
+
+
+  const refreshPluginHostStyle = useCallback(
+    (overrideToken?: string) => {
+      const iframe = iframeRef.current;
+      if (!iframe || !iframeSrc) return;
+
+      const currentPathname = readIframePathname(iframe);
+      if (!isOwnedPluginDocumentPath(pluginID, currentPathname ?? '')) {
+        channelTokenStateRef.current = { src: '', token: '', doc: null };
+        if (hostStyleBridgeRef.current) {
+          hostStyleBridgeRef.current.refresh(buildBridgeOptions(''));
+          hostStyleBridgeRef.current.disconnect();
+          hostStyleBridgeRef.current = null;
+        }
+        return;
+      }
+
+      const currentDoc = readIframeDocument(iframe);
+      const activeToken = overrideToken ?? ensureChannelToken(iframeSrc, currentDoc);
+      const options = buildBridgeOptions(activeToken);
+      const bridge = hostStyleBridgeRef.current;
+      if (bridge?.refresh(options)) {
+        return;
+      }
+
+      bridge?.disconnect();
+      hostStyleBridgeRef.current = createPluginHostStyleBridge(iframe, options);
+    },
+    [buildBridgeOptions, ensureChannelToken, iframeSrc, pluginID, readIframeDocument]
+  );
 
   const handleIframeLoad = useCallback(() => {
-    hostStyleBridgeRef.current?.disconnect();
-    hostStyleBridgeRef.current = null;
-
     const iframe = iframeRef.current;
-    if (!iframe || !iframeSrc) return;
+    if (!iframe || !iframeSrc) {
+      hostStyleBridgeRef.current?.disconnect();
+      hostStyleBridgeRef.current = null;
+      channelTokenStateRef.current = { src: '', token: '', doc: null };
+      return;
+    }
 
     const loadedPathname = readIframePathname(iframe);
     if (!isOwnedPluginDocumentPath(pluginID, loadedPathname ?? '')) {
+      hostStyleBridgeRef.current?.disconnect();
+      hostStyleBridgeRef.current = null;
+      channelTokenStateRef.current = { src: '', token: '', doc: null };
       setDetectedUiState({ src: iframeSrc, active: false, shell: 'full-bleed' });
       return;
     }
 
-    refreshPluginHostStyle();
-  }, [iframeSrc, pluginID, refreshPluginHostStyle]);
+    const loadedDoc = readIframeDocument(iframe);
+    const current = channelTokenStateRef.current;
+    if (
+      loadedDoc !== null &&
+      hostStyleBridgeRef.current !== null &&
+      current.src === iframeSrc &&
+      current.token !== '' &&
+      current.doc === loadedDoc &&
+      hostStyleBridgeRef.current.refresh(buildBridgeOptions(current.token))
+    ) {
+      return;
+    }
+
+    hostStyleBridgeRef.current?.disconnect();
+    hostStyleBridgeRef.current = null;
+    const nextToken = rotateChannelToken(iframeSrc, loadedDoc);
+    refreshPluginHostStyle(nextToken);
+  }, [buildBridgeOptions, iframeSrc, pluginID, readIframeDocument, refreshPluginHostStyle, rotateChannelToken]);
 
   useLayoutEffect(() => {
-    refreshPluginHostStyleRef.current = refreshPluginHostStyle;
+    refreshPluginHostStyleRef.current = () => {
+      refreshPluginHostStyle();
+    };
   }, [refreshPluginHostStyle]);
 
   useEffect(() => {
     if (!iframeSrc) {
       activeStyleSrcRef.current = '';
+      channelTokenStateRef.current = { src: '', token: '', doc: null };
       hostStyleBridgeRef.current?.disconnect();
       hostStyleBridgeRef.current = null;
       return;
@@ -439,6 +530,7 @@ function PluginResourcePageContent() {
   useLayoutEffect(
     () => () => {
       activeStyleSrcRef.current = '';
+      channelTokenStateRef.current = { src: '', token: '', doc: null };
       hostStyleBridgeRef.current?.disconnect();
       hostStyleBridgeRef.current = null;
     },

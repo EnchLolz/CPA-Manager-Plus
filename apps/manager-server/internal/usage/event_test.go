@@ -1,6 +1,8 @@
 package usage
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"math"
 	"strings"
 	"testing"
@@ -880,5 +882,56 @@ func TestNormalizeRawMissingTotalTokensReasoningSemantics(t *testing.T) {
 				t.Fatalf("TotalTokens = %d, want %d", ev.TotalTokens, tt.wantTotal)
 			}
 		})
+	}
+}
+
+func TestNormalizeRawExecutionIDPreventsSameMillisecondHashCollision(t *testing.T) {
+	const sharedTS = "2026-12-28T03:15:00.123456789Z"
+	base := `{"request_id":"req-shared","timestamp":"` + sharedTS + `","endpoint":"POST /v1/responses","model":"gpt-5","auth_index":"0","failed":true,"latency_ms":0,"tokens":{"input_tokens":0,"output_tokens":0}}`
+	legacyEv, err := NormalizeRaw([]byte(base))
+	if err != nil {
+		t.Fatalf("NormalizeRaw(legacy) error = %v", err)
+	}
+	if legacyEv.ExecutionID != "" {
+		t.Fatalf("legacy ExecutionID = %q, want empty", legacyEv.ExecutionID)
+	}
+	// Independently verify exact historical SHA-256 formula for legacy payloads without execution_id.
+	legacyCanonical := "req-shared|" + legacyEv.Timestamp + "|POST /v1/responses|gpt-5|0||0|0|0|0|true|0"
+	sum := sha256.Sum256([]byte(legacyCanonical))
+	wantLegacyHash := hex.EncodeToString(sum[:])
+	if legacyEv.EventHash != wantLegacyHash {
+		t.Fatalf("legacy EventHash = %q, want independent golden %q (canonical=%q)", legacyEv.EventHash, wantLegacyHash, legacyCanonical)
+	}
+
+	// Identical timestamp string + identical request_id + zero tokens/latency:
+	// without execution_id these two events would produce the exact same hash.
+	attempt1Raw := `{"request_id":"req-shared","execution_id":"exec-uuid-1","timestamp":"` + sharedTS + `","endpoint":"POST /v1/responses","model":"gpt-5","auth_index":"0","failed":true,"latency_ms":0,"tokens":{"input_tokens":0,"output_tokens":0}}`
+	attempt2Raw := `{"request_id":"req-shared","execution_id":"exec-uuid-2","timestamp":"` + sharedTS + `","endpoint":"POST /v1/responses","model":"gpt-5","auth_index":"0","failed":true,"latency_ms":0,"tokens":{"input_tokens":0,"output_tokens":0}}`
+	ev1, err := NormalizeRaw([]byte(attempt1Raw))
+	if err != nil {
+		t.Fatalf("NormalizeRaw(attempt1) error = %v", err)
+	}
+	ev2, err := NormalizeRaw([]byte(attempt2Raw))
+	if err != nil {
+		t.Fatalf("NormalizeRaw(attempt2) error = %v", err)
+	}
+	if ev1.Timestamp != ev2.Timestamp || ev1.TimestampMS != ev2.TimestampMS {
+		t.Fatalf("expected identical timestamps, got (%q,%d) vs (%q,%d)", ev1.Timestamp, ev1.TimestampMS, ev2.Timestamp, ev2.TimestampMS)
+	}
+	if ev1.EventHash == ev2.EventHash {
+		t.Fatalf("identical-timestamp distinct execution_id collided on EventHash %q", ev1.EventHash)
+	}
+
+	// Empty request_id with identical timestamp string and distinct camelCase executionId.
+	emptyReq1, err := NormalizeRaw([]byte(`{"executionId":"exec-camel-1","timestamp":"` + sharedTS + `","model":"gpt-5","tokens":{"input_tokens":10,"output_tokens":5}}`))
+	if err != nil {
+		t.Fatalf("NormalizeRaw(emptyReq1) error = %v", err)
+	}
+	emptyReq2, err := NormalizeRaw([]byte(`{"executionId":"exec-camel-2","timestamp":"` + sharedTS + `","model":"gpt-5","tokens":{"input_tokens":10,"output_tokens":5}}`))
+	if err != nil {
+		t.Fatalf("NormalizeRaw(emptyReq2) error = %v", err)
+	}
+	if emptyReq1.EventHash == emptyReq2.EventHash {
+		t.Fatalf("empty request_id with identical timestamp and distinct executionId collided on EventHash %q", emptyReq1.EventHash)
 	}
 }

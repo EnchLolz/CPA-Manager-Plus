@@ -120,6 +120,29 @@ func (r *repository) CatchUpAccountHistory(ctx context.Context, limit int, nowMS
 	}
 	defer r.releaseCatchUp()
 
+	// Read-only precheck avoids acquiring a BEGIN IMMEDIATE write lock when the
+	// checkpoint row already exists, no rebuild target is pending, and no newer
+	// usage_events have arrived since last_event_id.
+	var preLastEventID int64
+	preErr := r.db.QueryRowContext(ctx, `select last_event_id from usage_rollup_checkpoints where name = ?`, AccountHistoryCheckpointName).Scan(&preLastEventID)
+	if preErr == nil {
+		var preRebuildTarget int64
+		rebuildErr := r.db.QueryRowContext(ctx, `select target_event_id from usage_rollup_rebuild_state where name = ?`, AccountHistoryCheckpointName).Scan(&preRebuildTarget)
+		if errors.Is(rebuildErr, sql.ErrNoRows) {
+			rebuildErr = nil
+			preRebuildTarget = 0
+		}
+		if rebuildErr == nil && preRebuildTarget == 0 {
+			var preLatestID int64
+			if latestErr := r.db.QueryRowContext(ctx, `select coalesce(max(id), 0) from usage_events`).Scan(&preLatestID); latestErr == nil && preLatestID <= preLastEventID {
+				return CatchUpResult{
+					LastEventID: preLastEventID,
+					Pending:     false,
+				}, nil
+			}
+		}
+	}
+
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return CatchUpResult{}, err

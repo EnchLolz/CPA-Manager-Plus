@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { TFunction } from 'i18next';
 import type { AuthFileItem, CodexQuotaState, CredentialScopedQuotaState } from '@/types';
-import type { UsageHeaderSnapshot } from '@/services/api/usageService';
+import type {
+  AccountQuotaSnapshotWindow,
+  UsageHeaderSnapshot,
+} from '@/services/api/usageService';
 import {
   getAuthFileCodexInspectionKeyForIdentity,
   getAuthFileCodexStatus,
@@ -28,6 +31,11 @@ import {
   buildQuotaCredentialIdentity,
   getQuotaCredentialStoreKey,
 } from '@/utils/quota/credentialScope';
+import {
+  isAccountCredentialQuotaLimitCurrent,
+  isAccountQuotaRefreshProblemCurrent,
+  resolveAccountAuthenticationProblemEvidence,
+} from './accountHealthEvidence';
 import {
   reconcileCodexQuotaEvidence,
   type AccountCredentialEvidenceBoundary,
@@ -3629,5 +3637,187 @@ describe('accountRows', () => {
     };
     const rows = buildAccountRows([file], emptyStores());
     expect(rows[0]?.tosAppealUrl).toBeUndefined();
+  });
+
+  it('propagates persisted api_query quota snapshots and CPA v8 verified proofs into row authenticationAtMs while ignoring unverified adoption', () => {
+    const beforeFailIso = '2026-12-26T08:00:00Z';
+    const failureAtMs = Date.parse('2026-12-26T10:00:00Z');
+    const verifiedIso = '2026-12-27T09:00:00Z';
+    const verifiedMs = Date.parse(verifiedIso);
+    const quotaOkAtMs = Date.parse('2026-12-27T09:30:00Z');
+
+    const renewalVerifiedWorkspace: AuthFileItem = {
+      name: 'codex-ws-verified.json',
+      type: 'codex',
+      email: 'shared@example.com',
+      account_id: 'ws-verified',
+      auth_index: 'auth-ws-verified',
+      status: 'active',
+      renewal_verified: true,
+      last_renewal_verified_at: verifiedIso,
+      last_refresh: beforeFailIso,
+    };
+    const snapshotVerifiedWorkspace: AuthFileItem = {
+      name: 'codex-ws-snapshot-ok.json',
+      type: 'codex',
+      email: 'shared@example.com',
+      account_id: 'ws-snapshot-ok',
+      auth_index: 'auth-ws-snapshot-ok',
+      status: 'active',
+    };
+    const adoptedOnlyWorkspace: AuthFileItem = {
+      name: 'codex-ws-adopted-only.json',
+      type: 'codex',
+      email: 'shared@example.com',
+      account_id: 'ws-adopted-only',
+      auth_index: 'auth-ws-adopted-only',
+      status: 'active',
+      adopted: true,
+      adopted_at: verifiedIso,
+      modtime: verifiedIso,
+    };
+
+    const keySnapshotOk = getAuthFileSelectionKey(snapshotVerifiedWorkspace);
+    const snapshotWindow: AccountQuotaSnapshotWindow = {
+      provider_window_id: 'five-hour',
+      window_kind: '5h',
+      window_mode: 'rolling',
+      model_scope_kind: 'family',
+      model_scope_key: 'codex_main',
+      source: 'api_query',
+      observed_at_ms: quotaOkAtMs,
+      boundary_accuracy: 'exact',
+      duration_seconds: 5 * 60 * 60,
+      used_percent: 0,
+      remaining_percent: 100,
+      stale: true,
+    };
+
+    const rows = buildAccountRows(
+      [renewalVerifiedWorkspace, snapshotVerifiedWorkspace, adoptedOnlyWorkspace],
+      emptyStores(),
+      undefined,
+      {
+        quotaSnapshotsBySelectionKey: new Map([[keySnapshotOk, [snapshotWindow]]]),
+      }
+    );
+
+    expect(rows[0]?.authenticationAtMs).toBe(verifiedMs);
+    expect(rows[1]?.authenticationAtMs).toBe(quotaOkAtMs);
+    expect(rows[2]?.authenticationAtMs).toBe(0);
+    expect(rows[0]?.authenticationAtMs).toBeGreaterThan(failureAtMs);
+    expect(rows[1]?.authenticationAtMs).toBeGreaterThan(failureAtMs);
+  });
+
+  it('lets dated auth proof supersede raw credential failures without blanking non-auth runtime quota status', () => {
+    const statusAtMs = Date.parse('2026-12-26T10:00:00Z');
+    const quotaSnapshotAtMs = Date.parse('2026-12-27T09:30:00Z');
+
+    const quotaLimitedFile: AuthFileItem = {
+      name: 'codex-raw-quota-429.json',
+      type: 'codex',
+      auth_index: 'auth-raw-quota-429',
+      statusMessage: 'HTTP 429 quota_exceeded',
+      status_code: 429,
+      updatedAtMs: statusAtMs,
+    };
+    const authFailedFile: AuthFileItem = {
+      name: 'codex-raw-auth-401.json',
+      type: 'codex',
+      auth_index: 'auth-raw-auth-401',
+      statusMessage: 'HTTP 401 token_revoked',
+      status_code: 401,
+      updatedAtMs: statusAtMs,
+    };
+    const staleExhaustedSnapshot: AccountQuotaSnapshotWindow = {
+      provider_window_id: 'five-hour',
+      window_kind: '5h',
+      window_mode: 'rolling',
+      model_scope_kind: 'family',
+      model_scope_key: 'codex_main',
+      source: 'api_query',
+      observed_at_ms: quotaSnapshotAtMs,
+      boundary_accuracy: 'exact',
+      duration_seconds: 5 * 60 * 60,
+      used_percent: 100,
+      remaining_percent: 0,
+      stale: true,
+    };
+
+    const [quotaRow, authRow] = buildAccountRows([quotaLimitedFile, authFailedFile], emptyStores(), undefined, {
+      quotaSnapshotsBySelectionKey: new Map([
+        [getAuthFileSelectionKey(quotaLimitedFile), [staleExhaustedSnapshot]],
+        [getAuthFileSelectionKey(authFailedFile), [staleExhaustedSnapshot]],
+      ]),
+    });
+
+    // Stale exhausted api_query snapshot proves authentication only; it must not blank 429 quota_exceeded.
+    expect(quotaRow).toMatchObject({
+      authenticationAtMs: quotaSnapshotAtMs,
+      statusMessage: 'HTTP 429 quota_exceeded',
+      rawCredentialStatusSuperseded: false,
+    });
+    expect(isAccountCredentialQuotaLimitCurrent(quotaRow!)).toBe(true);
+
+    // The same dated auth proof supersedes a dated 401 token_revoked raw credential status.
+    expect(authRow).toMatchObject({
+      authenticationAtMs: quotaSnapshotAtMs,
+      statusMessage: '',
+      rawCredentialStatusSuperseded: true,
+    });
+  });
+
+  it('keeps an undated provider 401 actionable in row health even when dated auth proofs raise authenticationAtMs', () => {
+    const quotaOkAtMs = Date.parse('2026-12-27T09:30:00Z');
+    const file: AuthFileItem = {
+      name: 'codex-undated-401.json',
+      type: 'codex',
+      email: 'undated@example.com',
+      account_id: 'ws-undated',
+      auth_index: 'auth-ws-undated',
+      status: 'active',
+      renewal_verified: true,
+      last_renewal_verified_at: '2026-12-27T09:00:00Z',
+    };
+    const selectionKey = getAuthFileSelectionKey(file);
+    const undatedProvider401: CodexQuotaState = {
+      ...buildQuotaCredentialIdentity(file),
+      status: 'error',
+      windows: [],
+      error: 'HTTP 401 unauthorized',
+      errorStatus: 401,
+    };
+    const reconciled = reconcileCodexQuotaEvidence({
+      providerQuota: undatedProvider401,
+      datedAuthProofAtMs: quotaOkAtMs,
+    });
+    expect(reconciled).toMatchObject({ status: 'error', errorStatus: 401 });
+    expect(reconciled?.failedAtMs).toBeUndefined();
+
+    const snapshotWindow: AccountQuotaSnapshotWindow = {
+      provider_window_id: 'five-hour',
+      window_kind: '5h',
+      window_mode: 'rolling',
+      model_scope_kind: 'family',
+      model_scope_key: 'codex_main',
+      source: 'api_query',
+      observed_at_ms: quotaOkAtMs,
+      boundary_accuracy: 'exact',
+      duration_seconds: 5 * 60 * 60,
+      used_percent: 0,
+      remaining_percent: 100,
+      stale: true,
+    };
+
+    const [row] = buildAccountRows([file], emptyStores(), undefined, {
+      codexQuotaBySelectionKey: reconciled ? new Map([[selectionKey, reconciled]]) : undefined,
+      quotaSnapshotsBySelectionKey: new Map([[selectionKey, [snapshotWindow]]]),
+    });
+    expect(row?.authenticationAtMs).toBe(quotaOkAtMs);
+    expect(row?.quota.failedAtMs).toBeUndefined();
+    expect(isAccountQuotaRefreshProblemCurrent(row!)).toBe(true);
+    expect(resolveAccountAuthenticationProblemEvidence(row!)).toMatchObject({
+      source: 'quota_refresh',
+    });
   });
 });

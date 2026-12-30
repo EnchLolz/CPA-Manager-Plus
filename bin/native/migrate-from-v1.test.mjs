@@ -482,8 +482,32 @@ describe('cpampctl migrate-from-v1', () => {
       /Upgrade UI: https:\/\/cpamp\.example\.com:8443\/\.well-known\/cpamp-bootstrap\/ui/
     );
     assert.match(res.stdout, /migrate-from-v1 --state-dir .* --rollback/);
+    assert.match(res.stdout, new RegExp(`Target install home: ${v2Home}`));
+    assert.match(res.stdout, new RegExp(`Target data directory: ${path.join(v2Home, 'data')}`));
+    assert.match(res.stdout, new RegExp(`Environment file: ${path.join(v2Home, 'cpamp.env')}`));
+    assert.match(
+      res.stdout,
+      new RegExp(
+        `Managed CPA config/auth \\(after Managed activation\\): ${path.join(v2Home, 'data', 'runtime')}/supervisor/destination/\\{config\\.yaml,auth/\\}`
+      )
+    );
+    assert.match(
+      res.stdout,
+      new RegExp(
+        `Managed CPA plugins/data: ${path.join(v2Home, 'data', 'runtime')}/gateway/\\{plugins/,data/\\}`
+      )
+    );
+    assert.match(res.stdout, new RegExp(`Backup bundle: ${path.join(v2Home, 'data', 'upgrade-backup')}`));
+    assert.match(res.stdout, new RegExp(`Migration state: ${stateDir}`));
+    assert.match(res.stdout, /journalctl -u cpamp\.service/);
+    assert.match(res.stdout, /logging-to-file: false/);
+    assert.match(res.stdout, /require sudo to inspect/);
+    assert.match(res.stdout, /sudo systemctl status\/restart\/stop\/start cpamp\.service/);
+    assert.match(res.stdout, /do not start another launcher via .* start alongside systemd/);
+    assert.equal(existsSync(path.join(v2Home, 'OPERATIONS.txt')), false);
+    assert.equal(existsSync(path.join(stateDir, 'OPERATIONS.txt')), false);
 
-    // Verify cpamp upgrade sequence & --cpa-dir forwarding.
+    // Verify cpamp upgrade sequence & --cpa-dir forwarding (with omitted --source-version).
     const cpampCalls = readFileSync(cpampLog, 'utf8')
       .trim()
       .split('\n')
@@ -492,25 +516,27 @@ describe('cpampctl migrate-from-v1', () => {
     const v2DataDir = path.join(v2Home, 'data');
     const cpaDir = path.join(fromHome, 'cpa');
     const bundleDir = path.join(v2DataDir, 'upgrade-backup');
+    for (const call of cpampCalls) {
+      assert.doesNotMatch(call, /--source-version/);
+    }
     assert.match(
       cpampCalls[0],
       new RegExp(
-        `^cpamp upgrade preflight --legacy ${fromDataDir} --target-dir ${v2DataDir} --bundle ${bundleDir} --source-version v1\\.14\\.10 --cpa-dir ${cpaDir} --json$`
+        `^cpamp upgrade preflight --legacy ${fromDataDir} --target-dir ${v2DataDir} --bundle ${bundleDir} --cpa-dir ${cpaDir} --json$`
       )
     );
     assert.match(
       cpampCalls[1],
       new RegExp(
-        `^cpamp upgrade run --legacy ${fromDataDir} --target ${v2DataDir} --bundle ${bundleDir} --source-version v1\\.14\\.10 --cpa-dir ${cpaDir}$`
+        `^cpamp upgrade run --legacy ${fromDataDir} --target ${v2DataDir} --bundle ${bundleDir} --cpa-dir ${cpaDir}$`
       )
     );
     assert.match(
       cpampCalls[2],
       new RegExp(
-        `^cpamp upgrade reconcile --legacy ${fromDataDir} --target ${v2DataDir} --bundle ${bundleDir} --source-version v1\\.14\\.10 --cpa-dir ${cpaDir} --json$`
+        `^cpamp upgrade reconcile --legacy ${fromDataDir} --target ${v2DataDir} --bundle ${bundleDir} --cpa-dir ${cpaDir} --json$`
       )
     );
-
     // Verify 1.x files untouched byte-for-byte.
     assert.deepEqual(snapshotTreeHashes(fromHome), beforeHashes);
 
@@ -534,6 +560,7 @@ describe('cpampctl migrate-from-v1', () => {
     assert.match(manifestText, /^from_service_was_enabled\ttrue$/m);
     assert.match(manifestText, new RegExp(`^from_cpa_dir\\t${cpaDir}$`, 'm'));
 
+    assert.match(manifestText, /^source_version\t$/m);
     // Verify 0600 cpamp.env.
     const envPath = path.join(v2Home, 'cpamp.env');
     assert.equal(existsSync(envPath), true);
@@ -2955,5 +2982,614 @@ exit 0
     assert.equal(rbFailCtl.mock.readState()['cpa-manager-plus.service'].enabled, true);
     assert.equal(rbFailCtl.mock.readState()['cpamp.service'].active, false);
     assert.match(readFileSync(path.join(rbFailStateDir, 'manifest'), 'utf8'), /^phase\tdeployed$/m);
+  });
+
+  it('handles --source-version omission, explicit value, empty rejection, and legacy manifest compatibility', () => {
+    const baseDir = makeTempDir('cpamp-mig-srcver-');
+    const { fromHome, fromDataDir } = createV1Home(baseDir, { withCpa: true });
+    const baseEnv = {
+      ...process.env,
+      CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+    };
+
+    // 1. Omitted --source-version on /bin/bash dry-run reports schema qualification and omits --source-version flags.
+    const dryV2 = path.join(baseDir, 'v2-dry');
+    createV2TargetOrBundle(dryV2, { cpampLog: path.join(baseDir, 'cpamp-dry.log') });
+    const dryUnitDir = path.join(baseDir, 'systemd-dry');
+    mkdirSync(dryUnitDir, { recursive: true });
+    const dryRes = spawnSync(
+      '/bin/bash',
+      [
+        path.join(dryV2, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        dryV2,
+        '--state-dir',
+        path.join(baseDir, 'state-dry'),
+        '--unit-dir',
+        dryUnitDir,
+      ],
+      { env: baseEnv, encoding: 'utf8' }
+    );
+    assert.equal(dryRes.status, 0, `dry stderr: ${dryRes.stderr}`);
+    assert.match(dryRes.stdout, /Source version:\s+not supplied \(source schema will be qualified\)/);
+    assert.doesNotMatch(dryRes.stdout, /v1\.14\.10|auto-detected|--source-version/);
+
+    // 2. Explicit --source-version v1.14.14 appears in dry-run, passes to preflight/run/reconcile, and records in manifest.
+    const expV2 = path.join(baseDir, 'v2-explicit');
+    const expCpampLog = path.join(baseDir, 'cpamp-explicit.log');
+    createV2TargetOrBundle(expV2, { cpampLog: expCpampLog });
+    const expUnitDir = path.join(baseDir, 'systemd-explicit');
+    const expStateDir = path.join(baseDir, 'state-explicit');
+    mkdirSync(expUnitDir, { recursive: true });
+    const expCtl = createMockSystemctl(path.join(baseDir, 'ctl-explicit'), {
+      'cpa-manager-plus.service': { loaded: true, active: true, substate: 'running', enabled: true },
+    });
+    const expDryRes = spawnSync(
+      '/bin/bash',
+      [
+        path.join(expV2, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--source-version',
+        'v1.14.14',
+        '--home',
+        expV2,
+        '--state-dir',
+        expStateDir,
+        '--unit-dir',
+        expUnitDir,
+      ],
+      { env: { ...baseEnv, CPAMP_SYSTEMCTL_BIN: expCtl.binPath }, encoding: 'utf8' }
+    );
+    assert.equal(expDryRes.status, 0, `explicit dry stderr: ${expDryRes.stderr}`);
+    assert.match(expDryRes.stdout, /Source version:\s+v1\.14\.14/);
+    assert.match(expDryRes.stdout, /upgrade preflight .*--source-version v1\.14\.14/);
+    assert.match(expDryRes.stdout, /upgrade run .*--source-version v1\.14\.14/);
+    assert.match(expDryRes.stdout, /upgrade reconcile .*--source-version v1\.14\.14/);
+
+    const expConfirmRes = spawnSync(
+      '/bin/bash',
+      [
+        path.join(expV2, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--source-version',
+        'v1.14.14',
+        '--home',
+        expV2,
+        '--state-dir',
+        expStateDir,
+        '--unit-dir',
+        expUnitDir,
+        '--confirm',
+      ],
+      { env: { ...baseEnv, CPAMP_SYSTEMCTL_BIN: expCtl.binPath }, encoding: 'utf8' }
+    );
+    assert.equal(expConfirmRes.status, 0, `explicit confirm stderr: ${expConfirmRes.stderr}`);
+    const expCalls = readFileSync(expCpampLog, 'utf8').trim().split('\n').filter(Boolean);
+    assert.equal(expCalls.length, 3);
+    for (const call of expCalls) {
+      assert.match(call, /--source-version v1\.14\.14/);
+      assert.doesNotMatch(call, /v1\.14\.10/);
+    }
+    assert.match(readFileSync(path.join(expStateDir, 'manifest'), 'utf8'), /^source_version\tv1\.14\.14$/m);
+
+    // 3. Explicit empty --source-version "" is rejected before stopping 1.x service.
+    const emptyCtl = createMockSystemctl(path.join(baseDir, 'ctl-empty'), {
+      'cpa-manager-plus.service': { loaded: true, active: true, substate: 'running', enabled: true },
+    });
+    const emptyRes = spawnSync(
+      '/bin/bash',
+      [
+        path.join(dryV2, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--source-version',
+        '',
+        '--home',
+        dryV2,
+        '--state-dir',
+        path.join(baseDir, 'state-empty'),
+        '--unit-dir',
+        dryUnitDir,
+        '--confirm',
+      ],
+      { env: { ...baseEnv, CPAMP_SYSTEMCTL_BIN: emptyCtl.binPath }, encoding: 'utf8' }
+    );
+    assert.notEqual(emptyRes.status, 0);
+    assert.match(emptyRes.stderr, /Refusing empty --source-version/);
+    assert.equal(emptyCtl.readState()['cpa-manager-plus.service'].active, true);
+
+    // 4. Rollback succeeds with both empty source_version and omitted source_version manifest fixtures.
+    for (const [label, versionLine] of [
+      ['empty-sv', 'source_version\t'],
+      ['omitted-sv', null],
+    ]) {
+      const rbHome = path.join(baseDir, `v2-${label}`);
+      createV2TargetOrBundle(rbHome, { cpampLog: path.join(baseDir, `cpamp-${label}.log`) });
+      const rbStateDir = path.join(baseDir, `state-${label}`);
+      const rbUnitDir = path.join(baseDir, `unit-${label}`);
+      mkdirSync(rbStateDir, { recursive: true });
+      mkdirSync(rbUnitDir, { recursive: true });
+      const lines = [
+        'manifest_version\t1',
+        `from_home\t${fromHome}`,
+        'from_service\tcpa-manager-plus.service',
+        `from_data_dir\t${fromDataDir}`,
+        `from_cpa_dir\t${path.join(fromHome, 'cpa')}`,
+      ];
+      if (versionLine !== null) lines.push(versionLine);
+      lines.push(
+        'from_service_was_active\ttrue',
+        'from_service_was_enabled\ttrue',
+        `target_home\t${rbHome}`,
+        `target_data_dir\t${path.join(rbHome, 'data')}`,
+        `bundle_dir\t${path.join(rbHome, 'data/upgrade-backup')}`,
+        'v2_service\tcpamp.service',
+        `unit_dir\t${rbUnitDir}`,
+        'public_origin\t',
+        'phase\tdeployed',
+        ''
+      );
+      writeFileSync(path.join(rbStateDir, 'manifest'), lines.join('\n'), { mode: 0o600 });
+      const rbCtl = createMockSystemctl(path.join(baseDir, `ctl-${label}`), {
+        'cpamp.service': { loaded: true, active: true, substate: 'running', enabled: true },
+        'cpa-manager-plus.service': { loaded: true, active: false, substate: 'dead', enabled: false },
+      });
+      const rbRes = spawnSync(
+        '/bin/bash',
+        [path.join(rbHome, 'cpampctl'), 'migrate-from-v1', '--state-dir', rbStateDir, '--rollback'],
+        { env: { ...baseEnv, CPAMP_SYSTEMCTL_BIN: rbCtl.binPath }, encoding: 'utf8' }
+      );
+      assert.equal(rbRes.status, 0, `${label} rollback stderr: ${rbRes.stderr}`);
+      assert.equal(rbCtl.readState()['cpa-manager-plus.service'].active, true);
+      assert.equal(rbCtl.readState()['cpamp.service'].active, false);
+    }
+  });
+
+  it('prints custom resolved paths without /opt/cpamp hardcoding and distinguishes --no-systemctl across dry-run, confirm, mismatch, error, and rollback', () => {
+    const baseDir = makeTempDir('cpamp-mig-ops-');
+    const { fromHome } = createV1Home(baseDir, { withCpa: true });
+    const baseEnv = {
+      ...process.env,
+      CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+    };
+
+    // 1. Custom --home, USAGE_DATA_DIR, CPAMP_RUN_DIR, --service-name, and --unit-dir in systemd-managed mode.
+    const customHome = path.join(baseDir, 'srv-cpamp-custom');
+    const customData = path.join(baseDir, 'var-lib-cpamp-custom');
+    const customRun = path.join(baseDir, 'run-cpamp-custom');
+    const customState = path.join(baseDir, 'state-custom');
+    const customUnitDir = path.join(baseDir, 'systemd-custom');
+    const customService = 'cpamp-custom.service';
+    mkdirSync(customUnitDir, { recursive: true });
+    createV2TargetOrBundle(customHome, { cpampLog: path.join(baseDir, 'cpamp-custom.log') });
+    const customCtl = createMockSystemctl(path.join(baseDir, 'ctl-custom'), {
+      'cpa-manager-plus.service': { loaded: true, active: true, substate: 'running', enabled: true },
+    });
+
+    const customConfirmRes = spawnSync(
+      '/bin/bash',
+      [
+        path.join(customHome, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        customHome,
+        '--service-name',
+        customService,
+        '--state-dir',
+        customState,
+        '--unit-dir',
+        customUnitDir,
+        '--confirm',
+      ],
+      {
+        env: {
+          ...baseEnv,
+          USAGE_DATA_DIR: customData,
+          CPAMP_RUN_DIR: customRun,
+          CPAMP_SYSTEMCTL_BIN: customCtl.binPath,
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(customConfirmRes.status, 0, `custom confirm stderr: ${customConfirmRes.stderr}`);
+    assert.doesNotMatch(customConfirmRes.stdout, /\/opt\/cpamp/);
+    assert.match(customConfirmRes.stdout, new RegExp(`Target install home: ${customHome}`));
+    assert.match(customConfirmRes.stdout, new RegExp(`Target data directory: ${customData}`));
+    assert.match(customConfirmRes.stdout, new RegExp(`Target run directory: ${customRun}`));
+    assert.match(customConfirmRes.stdout, new RegExp(`Environment file: ${path.join(customHome, 'cpamp.env')}`));
+    assert.match(customConfirmRes.stdout, new RegExp(`Unit file: ${path.join(customUnitDir, customService)}`));
+    assert.match(
+      customConfirmRes.stdout,
+      new RegExp(
+        `Managed CPA config/auth \\(after Managed activation\\): ${path.join(customData, 'runtime')}/supervisor/destination/\\{config\\.yaml,auth/\\}`
+      )
+    );
+    assert.match(
+      customConfirmRes.stdout,
+      new RegExp(
+        `Managed CPA plugins/data: ${path.join(customData, 'runtime')}/gateway/\\{plugins/,data/\\}`
+      )
+    );
+    assert.match(customConfirmRes.stdout, new RegExp(`Backup bundle: ${path.join(customData, 'upgrade-backup')}`));
+    assert.match(customConfirmRes.stdout, new RegExp(`Migration state: ${customState}`));
+    assert.match(customConfirmRes.stdout, new RegExp(`journalctl -u ${customService}`));
+    assert.match(customConfirmRes.stdout, /logging-to-file: false/);
+    assert.match(customConfirmRes.stdout, /require sudo to inspect/);
+    assert.match(customConfirmRes.stdout, new RegExp(`sudo systemctl status/restart/stop/start ${customService}`));
+    assert.match(customConfirmRes.stdout, /do not start another launcher via .* start alongside systemd/);
+    assert.match(
+      customConfirmRes.stdout,
+      new RegExp(
+        `access show --home '${customHome}' --service-name '${customService}' --unit-dir '${customUnitDir}'`
+      )
+    );
+    assert.match(
+      customConfirmRes.stdout,
+      new RegExp(
+        `Explicit rollback: sudo '${path.join(customHome, 'cpampctl')}' migrate-from-v1 --state-dir '${customState}' --home '${customHome}' --rollback`
+      )
+    );
+    assert.equal(existsSync(path.join(customHome, 'OPERATIONS.txt')), false);
+    assert.equal(existsSync(path.join(customData, 'OPERATIONS.txt')), false);
+
+    // 2. --no-systemctl dry-run, --confirm, mismatch, run failure, and --rollback.
+    const noSysHome = path.join(baseDir, 'v2-no-sys');
+    const noSysData = path.join(baseDir, 'data-no-sys');
+    const noSysState = path.join(baseDir, 'state-no-sys');
+    const noSysUnitDir = path.join(baseDir, 'systemd-no-sys');
+    mkdirSync(noSysUnitDir, { recursive: true });
+    createV2TargetOrBundle(noSysHome, { cpampLog: path.join(baseDir, 'cpamp-no-sys.log') });
+    const noSysCtl = createMockSystemctl(path.join(baseDir, 'ctl-no-sys'), {
+      'cpa-manager-plus.service': { loaded: true, active: true, substate: 'running', enabled: true },
+    });
+
+    const noSysDry = spawnSync(
+      '/bin/bash',
+      [
+        path.join(noSysHome, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        noSysHome,
+        '--state-dir',
+        noSysState,
+        '--unit-dir',
+        noSysUnitDir,
+        '--no-systemctl',
+      ],
+      {
+        env: { ...baseEnv, USAGE_DATA_DIR: noSysData, CPAMP_SYSTEMCTL_BIN: noSysCtl.binPath },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(noSysDry.status, 0, `no-sys dry stderr: ${noSysDry.stderr}`);
+    assert.match(noSysDry.stdout, /Lifecycle mode:\s+--no-systemctl/);
+    assert.match(noSysDry.stdout, /Skip stopping .*--no-systemctl/);
+    assert.match(noSysDry.stdout, /Stage v2 Native home\/env\/systemd unit .* without systemctl daemon-reload\/enable\/start/);
+    assert.equal(noSysCtl.readLog().length, 0);
+    assert.equal(existsSync(noSysState), false);
+    assert.equal(existsSync(path.join(noSysHome, 'OPERATIONS.txt')), false);
+
+    // Run failure in --no-systemctl mode prints mode-aware recovery + full rollback command.
+    const noSysRunFail = spawnSync(
+      '/bin/bash',
+      [
+        path.join(noSysHome, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        noSysHome,
+        '--state-dir',
+        path.join(baseDir, 'state-no-sys-runfail'),
+        '--unit-dir',
+        noSysUnitDir,
+        '--no-systemctl',
+        '--confirm',
+      ],
+      {
+        env: {
+          ...baseEnv,
+          USAGE_DATA_DIR: path.join(baseDir, 'data-no-sys-runfail'),
+          CPAMP_SYSTEMCTL_BIN: noSysCtl.binPath,
+          STUB_RUN_FAIL: '1',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.notEqual(noSysRunFail.status, 0);
+    assert.match(noSysRunFail.stderr, /service lifecycle skipped: --no-systemctl/);
+    assert.match(
+      noSysRunFail.stderr,
+      new RegExp(`sudo '${path.join(noSysHome, 'cpampctl')}' migrate-from-v1 --state-dir '.*state-no-sys-runfail' --home '${noSysHome}' --no-systemctl --rollback`)
+    );
+
+    // Confirmed --no-systemctl migration stages unit/files and never claims v2 started or Upgrade UI reachable.
+    const noSysConfirm = spawnSync(
+      '/bin/bash',
+      [
+        path.join(noSysHome, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        noSysHome,
+        '--state-dir',
+        noSysState,
+        '--unit-dir',
+        noSysUnitDir,
+        '--no-systemctl',
+        '--confirm',
+      ],
+      {
+        env: { ...baseEnv, USAGE_DATA_DIR: noSysData, CPAMP_SYSTEMCTL_BIN: noSysCtl.binPath },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(noSysConfirm.status, 0, `no-sys confirm stderr: ${noSysConfirm.stderr}`);
+    assert.equal(noSysCtl.readLog().length, 0);
+    assert.doesNotMatch(noSysConfirm.stdout, /Migration staged and v2 service started/);
+    assert.doesNotMatch(noSysConfirm.stdout, /^Upgrade UI:/m);
+    assert.match(noSysConfirm.stdout, /Migration files and systemd unit staged/);
+    assert.match(
+      noSysConfirm.stdout,
+      /service lifecycle \(stopping 1\.x services, starting cpamp\.service, and verifying Upgrade UI reachability\) was NOT executed/
+    );
+    assert.match(noSysConfirm.stdout, /Next steps \(required before opening the Upgrade UI\):/);
+    assert.match(noSysConfirm.stdout, /systemctl daemon-reload && sudo systemctl enable --now cpamp\.service/);
+    assert.doesNotMatch(noSysConfirm.stdout, /manage the staged v2 stack manually with/);
+    assert.match(noSysConfirm.stdout, /Once cpamp\.service is running and reachable, open the Upgrade UI at/);
+    assert.match(
+      noSysConfirm.stdout,
+      new RegExp(
+        `Explicit rollback: sudo '${path.join(noSysHome, 'cpampctl')}' migrate-from-v1 --state-dir '${noSysState}' --home '${noSysHome}' --no-systemctl --rollback`
+      )
+    );
+    assert.equal(existsSync(path.join(noSysUnitDir, 'cpamp.service')), true);
+    assert.equal(existsSync(path.join(noSysHome, 'OPERATIONS.txt')), false);
+    const noSysManifestText = readFileSync(path.join(noSysState, 'manifest'), 'utf8');
+    assert.match(noSysManifestText, /^from_service_was_active\tunknown$/m);
+    assert.match(noSysManifestText, /^from_service_was_enabled\tunknown$/m);
+
+    // Reconcile mismatch in --no-systemctl mode does not claim Opening Upgrade-only UI.
+    const noSysMismatchHome = path.join(baseDir, 'v2-no-sys-mismatch');
+    const noSysMismatchUnitDir = path.join(baseDir, 'systemd-no-sys-mismatch');
+    mkdirSync(noSysMismatchUnitDir, { recursive: true });
+    createV2TargetOrBundle(noSysMismatchHome, { cpampLog: path.join(baseDir, 'cpamp-no-sys-mm.log') });
+    const noSysMismatchRes = spawnSync(
+      '/bin/bash',
+      [
+        path.join(noSysMismatchHome, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        noSysMismatchHome,
+        '--state-dir',
+        path.join(baseDir, 'state-no-sys-mm'),
+        '--unit-dir',
+        noSysMismatchUnitDir,
+        '--no-systemctl',
+        '--confirm',
+      ],
+      {
+        env: {
+          ...baseEnv,
+          CPAMP_SYSTEMCTL_BIN: noSysCtl.binPath,
+          STUB_RECONCILE_MODE: 'mismatch',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(noSysMismatchRes.status, 0, `no-sys mismatch stderr: ${noSysMismatchRes.stderr}`);
+    assert.doesNotMatch(noSysMismatchRes.stdout, /Opening Upgrade-only UI/);
+    assert.match(noSysMismatchRes.stdout, /Service start was skipped \(--no-systemctl\); start cpamp\.service before opening the Upgrade UI/);
+
+    // Rollback in --no-systemctl mode skips systemctl and reports skipped state truthfully.
+    const noSysRb = spawnSync(
+      '/bin/bash',
+      [
+        path.join(noSysHome, 'cpampctl'),
+        'migrate-from-v1',
+        '--state-dir',
+        noSysState,
+        '--home',
+        noSysHome,
+        '--no-systemctl',
+        '--rollback',
+      ],
+      {
+        env: { ...baseEnv, CPAMP_SYSTEMCTL_BIN: noSysCtl.binPath },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(noSysRb.status, 0, `no-sys rb stderr: ${noSysRb.stderr}`);
+    assert.equal(noSysCtl.readLog().length, 0);
+    assert.doesNotMatch(noSysRb.stdout, /v2 service \(cpamp\.service\): stopped and disabled/);
+    assert.doesNotMatch(noSysRb.stdout, /1\.x service \(cpa-manager-plus\.service\): restored and started/);
+    assert.match(noSysRb.stdout, /Rollback state recorded \(--no-systemctl; systemd lifecycle calls skipped\)/);
+    assert.match(noSysRb.stdout, /NOT stopped or disabled via systemctl/);
+    assert.match(noSysRb.stdout, /prior state not observed during migration/);
+    assert.doesNotMatch(noSysRb.stdout, /originally recorded inactive/);
+    assert.match(readFileSync(path.join(noSysState, 'manifest'), 'utf8'), /^phase\trolled-back$/m);
+    assert.equal(existsSync(path.join(noSysState, '.lock')), false, 'rollback must release .lock before clearing trap');
+
+    // Also verify --no-systemctl --rollback on an active-recorded manifest reports manual start instruction
+    // and a legacy false-recorded manifest still reports originally recorded inactive.
+    const activeManifestState = path.join(baseDir, 'state-no-sys-active');
+    mkdirSync(activeManifestState, { recursive: true });
+    writeFileSync(
+      path.join(activeManifestState, 'manifest'),
+      readFileSync(path.join(noSysState, 'manifest'), 'utf8')
+        .replace(/^phase\trolled-back$/m, 'phase\tdeployed')
+        .replace(/^from_service_was_active\tunknown$/m, 'from_service_was_active\ttrue')
+        .replace(/^from_service_was_enabled\tunknown$/m, 'from_service_was_enabled\ttrue'),
+      { mode: 0o600 }
+    );
+    const noSysActiveRb = spawnSync(
+      '/bin/bash',
+      [
+        path.join(noSysHome, 'cpampctl'),
+        'migrate-from-v1',
+        '--state-dir',
+        activeManifestState,
+        '--home',
+        noSysHome,
+        '--no-systemctl',
+        '--rollback',
+      ],
+      {
+        env: { ...baseEnv, CPAMP_SYSTEMCTL_BIN: noSysCtl.binPath },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(noSysActiveRb.status, 0, `no-sys active rb stderr: ${noSysActiveRb.stderr}`);
+    assert.equal(noSysCtl.readLog().length, 0);
+    assert.match(noSysActiveRb.stdout, /NOT restored or started via systemctl/);
+    assert.equal(existsSync(path.join(activeManifestState, '.lock')), false);
+
+    // End-to-end custom CPAMP_RUN_DIR migration -> rollback WITHOUT manually editing cpamp.env:
+    // manifest records target_run_dir; rollback passes that exact CPAMP_RUN_DIR to direct stop and fails closed on stop failure.
+    const customRunHome = path.join(baseDir, 'v2-custom-run-e2e');
+    const customRunData = path.join(baseDir, 'data-custom-run-e2e');
+    const customRunDir = path.join(baseDir, 'run-custom-run-e2e');
+    const customRunState = path.join(baseDir, 'state-custom-run-e2e');
+    const customRunUnitDir = path.join(baseDir, 'systemd-custom-run-e2e');
+    mkdirSync(customRunUnitDir, { recursive: true });
+    createV2TargetOrBundle(customRunHome, { cpampLog: path.join(baseDir, 'cpamp-custom-run-e2e.log') });
+    const customRunMig = spawnSync(
+      '/bin/bash',
+      [
+        path.join(customRunHome, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        customRunHome,
+        '--state-dir',
+        customRunState,
+        '--unit-dir',
+        customRunUnitDir,
+        '--no-systemctl',
+        '--confirm',
+      ],
+      {
+        env: {
+          ...baseEnv,
+          CPAMP_SYSTEMCTL_BIN: noSysCtl.binPath,
+          USAGE_DATA_DIR: customRunData,
+          CPAMP_RUN_DIR: customRunDir,
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(customRunMig.status, 0, `custom-run migration stderr: ${customRunMig.stderr}`);
+    const customRunManifest = readFileSync(path.join(customRunState, 'manifest'), 'utf8');
+    assert.match(customRunManifest, new RegExp(`^target_run_dir\\t${customRunDir}$`, 'm'));
+    assert.doesNotMatch(readFileSync(path.join(customRunHome, 'cpamp.env'), 'utf8'), /^CPAMP_RUN_DIR=/m);
+    mkdirSync(customRunDir, { recursive: true });
+    const customStopLog = path.join(baseDir, 'custom-run-stop.log');
+    const origCtlCopy = path.join(baseDir, 'custom-run-orig-cpampctl');
+    writeFileSync(origCtlCopy, readFileSync(path.join(customRunHome, 'cpampctl')), { mode: 0o755 });
+    writeFileSync(
+      path.join(customRunHome, 'cpampctl'),
+      `#!/bin/sh\nprintf '%s|%s|%s\\n' "$CPAMP_HOME" "$USAGE_DATA_DIR" "$CPAMP_RUN_DIR" >> "${customStopLog}"\nexit 1\n`,
+      { mode: 0o755 }
+    );
+    const customRunRbFail = spawnSync(
+      '/bin/bash',
+      [
+        origCtlCopy,
+        'migrate-from-v1',
+        '--state-dir',
+        customRunState,
+        '--home',
+        customRunHome,
+        '--no-systemctl',
+        '--rollback',
+      ],
+      {
+        env: { ...baseEnv, CPAMP_SYSTEMCTL_BIN: noSysCtl.binPath },
+        encoding: 'utf8',
+      }
+    );
+    assert.notEqual(customRunRbFail.status, 0);
+    assert.match(customRunRbFail.stderr, /Rollback failed: could not stop direct v2 launcher/);
+    assert.match(readFileSync(customStopLog, 'utf8'), new RegExp(`${customRunHome}\\|${customRunData}\\|${customRunDir}`));
+    assert.match(readFileSync(path.join(customRunState, 'manifest'), 'utf8'), /^phase\tdeployed$/m);
+    assert.equal(existsSync(path.join(customRunState, '.lock')), false);
+    // Once stop succeeds, rollback marks rolled-back cleanly and removes .lock.
+    writeFileSync(
+      path.join(customRunHome, 'cpampctl'),
+      `#!/bin/sh\nprintf 'ok:%s\\n' "$CPAMP_RUN_DIR" >> "${customStopLog}"\nexit 0\n`,
+      { mode: 0o755 }
+    );
+    const customRunRbOk = spawnSync(
+      '/bin/bash',
+      [
+        origCtlCopy,
+        'migrate-from-v1',
+        '--state-dir',
+        customRunState,
+        '--home',
+        customRunHome,
+        '--no-systemctl',
+        '--rollback',
+      ],
+      {
+        env: { ...baseEnv, CPAMP_SYSTEMCTL_BIN: noSysCtl.binPath },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(customRunRbOk.status, 0, `custom-run rb ok stderr: ${customRunRbOk.stderr}`);
+    assert.match(readFileSync(customStopLog, 'utf8'), new RegExp(`ok:${customRunDir}`));
+    assert.match(readFileSync(path.join(customRunState, 'manifest'), 'utf8'), /^phase\trolled-back$/m);
+    assert.equal(existsSync(path.join(customRunState, '.lock')), false);
+    // 3. Pre-staging failure from external unpacked bundle uses the invoked bundle script path in rollback command.
+    const extBundle = path.join(baseDir, 'ext-bundle');
+    const extEmptyTarget = path.join(baseDir, 'ext-empty-target');
+    createV2TargetOrBundle(extBundle, { cpampLog: path.join(baseDir, 'cpamp-ext-fail.log') });
+    const extFailRes = spawnSync(
+      '/bin/bash',
+      [
+        path.join(extBundle, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        extEmptyTarget,
+        '--state-dir',
+        path.join(baseDir, 'state-ext-fail'),
+        '--unit-dir',
+        noSysUnitDir,
+        '--confirm',
+      ],
+      {
+        env: {
+          ...baseEnv,
+          CPAMP_SYSTEMCTL_BIN: customCtl.binPath,
+          STUB_RUN_FAIL: '1',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.notEqual(extFailRes.status, 0);
+    assert.match(
+      extFailRes.stderr,
+      new RegExp(
+        `Restore via: sudo '${path.join(extBundle, 'cpampctl')}' migrate-from-v1 --state-dir '.*state-ext-fail' --home '${extEmptyTarget}' --rollback`
+      )
+    );
   });
 });

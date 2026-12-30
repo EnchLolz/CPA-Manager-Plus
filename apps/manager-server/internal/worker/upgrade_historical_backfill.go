@@ -987,6 +987,8 @@ func buildSourceBatchSelectSQL(present map[string]bool) string {
 // UpgradeHistoricalBackfillOptions configures UpgradeHistoricalBackfillWorker.
 // Zero durations and counts fall back to production defaults; negative
 // durations clamp to zero (useful in tests).
+// PauseRetryInterval is the base delay. Repeated source changes and batch
+// failures without cursor progress wait up to three times this interval.
 type UpgradeHistoricalBackfillOptions struct {
 	BatchSize            int
 	BatchInterval        time.Duration
@@ -1119,7 +1121,7 @@ func (w *UpgradeHistoricalBackfillWorker) Start(ctx context.Context) {
 	}
 
 	w.lifecycle.goRun(ctx, func() {
-		w.run(ctx)
+		w.run(ctx, waitForContextDelay)
 	})
 }
 
@@ -1131,7 +1133,7 @@ func (w *UpgradeHistoricalBackfillWorker) Wait() {
 	w.lifecycle.wait()
 }
 
-func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
+func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context, waitForPause func(context.Context, time.Duration) bool) {
 	if w.initialDelay > 0 && !waitForContextDelay(ctx, w.initialDelay) {
 		return
 	}
@@ -1163,6 +1165,25 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 	}
 	defer closeSource()
 
+	// Reopening a frozen source hashes it again. Count consecutive costly
+	// retries only within this run; opening successfully is not progress.
+	failures := 0
+	pause := func(costly bool) bool {
+		delay := w.pauseRetryInterval
+		if costly {
+			failures = min(failures+1, 3)
+			const maxDelay = time.Duration(1<<63 - 1)
+			if delay > maxDelay/time.Duration(failures) {
+				delay = maxDelay
+			} else {
+				delay *= time.Duration(failures)
+			}
+		} else {
+			failures = 0
+		}
+		return waitForPause(ctx, delay)
+	}
+
 	for ctx.Err() == nil {
 		rec, found, err := w.repo.Get(ctx)
 		if err != nil {
@@ -1170,7 +1191,7 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 				return
 			}
 			log.Printf("[upgrade-backfill] read backfill state failed: %v", err)
-			if !waitForContextDelay(ctx, w.pauseRetryInterval) {
+			if !pause(false) {
 				return
 			}
 			continue
@@ -1189,7 +1210,7 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 			candidate := w.sourceFactory(rec.SourcePath)
 			if candidate == nil {
 				_ = w.markPaused(ctx, rec.SourcePath, "historical backfill source factory returned nil")
-				if !waitForContextDelay(ctx, w.pauseRetryInterval) {
+				if !pause(false) {
 					return
 				}
 				continue
@@ -1201,7 +1222,7 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 				}
 				log.Printf("[upgrade-backfill] source open paused backfill: %s", sanitizeBackfillErrorMessage(err.Error(), rec.SourcePath, w.forbiddenTargetDir))
 				_ = w.markPaused(ctx, rec.SourcePath, err.Error())
-				if !waitForContextDelay(ctx, w.pauseRetryInterval) {
+				if !pause(!transientBackfillPause(err)) {
 					return
 				}
 				continue
@@ -1223,7 +1244,7 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 					}
 					closeSource()
 					_ = w.markPaused(ctx, rec.SourcePath, err.Error())
-					if !waitForContextDelay(ctx, w.pauseRetryInterval) {
+					if !pause(!transientBackfillPause(err)) {
 						return
 					}
 					continue
@@ -1234,6 +1255,7 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 		cursor := rec.CursorSourceEventID
 		burstCount := 0
 		needPauseRetry := false
+		costlyRetry := false
 		for burstCount < w.maxBatchesPerBurst && ctx.Err() == nil {
 			rows, readErr := source.ReadBatch(ctx, cursor, rec.SourceMaxEventID, rec.HotCutoffTimestampMS, w.batchSize)
 			if readErr != nil {
@@ -1257,6 +1279,7 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 					default:
 						closeSource()
 						needPauseRetry = true
+						costlyRetry = outcome == verifyOutcomeBackoff
 					}
 					break
 				}
@@ -1264,6 +1287,7 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 				log.Printf("[upgrade-backfill] source read paused backfill: %s", sanitizeBackfillErrorMessage(readErr.Error(), rec.SourcePath, w.forbiddenTargetDir))
 				_ = w.markPaused(ctx, rec.SourcePath, readErr.Error())
 				needPauseRetry = true
+				costlyRetry = !transientBackfillPause(readErr)
 				break
 			}
 
@@ -1283,9 +1307,10 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 				case verifyOutcomeCanceled:
 					closeSource()
 					return
-				case verifyOutcomePaused:
+				case verifyOutcomePaused, verifyOutcomeBackoff:
 					closeSource()
 					needPauseRetry = true
+					costlyRetry = outcome == verifyOutcomeBackoff
 				}
 				break
 			}
@@ -1300,6 +1325,7 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 				log.Printf("[upgrade-backfill] source batch paused backfill: %v", cursorErr)
 				_ = w.markPaused(ctx, rec.SourcePath, cursorErr.Error())
 				needPauseRetry = true
+				costlyRetry = true
 				break
 			}
 			prepared, prepErr := prepareHistoricalBackfillRows(rows)
@@ -1311,6 +1337,7 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 				log.Printf("[upgrade-backfill] batch preparation paused backfill: %v", prepErr)
 				_ = w.markPaused(ctx, rec.SourcePath, prepErr.Error())
 				needPauseRetry = true
+				costlyRetry = true
 				break
 			}
 			insertedDelta, commitErr := w.commitBackfillBatchWithRetry(ctx, prepared, lastSourceID)
@@ -1331,10 +1358,12 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 				log.Printf("[upgrade-backfill] batch commit paused backfill: %s", sanitizeBackfillErrorMessage(commitErr.Error(), rec.SourcePath, w.forbiddenTargetDir))
 				_ = w.markPaused(ctx, rec.SourcePath, commitErr.Error())
 				needPauseRetry = true
+				costlyRetry = !transientBackfillPause(commitErr)
 				break
 			}
 
 			cursor = lastSourceID
+			failures = 0
 			burstCount++
 			batchesSinceWake++
 			pendingInsertedForWake += insertedDelta
@@ -1352,12 +1381,15 @@ func (w *UpgradeHistoricalBackfillWorker) run(ctx context.Context) {
 			}
 		}
 
-		if needPauseRetry {
-			if !waitForContextDelay(ctx, w.pauseRetryInterval) {
-				return
-			}
+		if needPauseRetry && !pause(costlyRetry) {
+			return
 		}
 	}
+}
+
+// Transport interruptions, sidecars and lock contention keep the base delay.
+func transientBackfillPause(err error) bool {
+	return errors.Is(err, ErrBackfillSourceUnavailable) || errors.Is(err, ErrBackfillSourceSidecarPresent) || sqliteutil.IsBusyError(err)
 }
 
 type verifyOutcome uint8
@@ -1365,9 +1397,17 @@ type verifyOutcome uint8
 const (
 	verifyOutcomeCompleted verifyOutcome = iota
 	verifyOutcomePaused
+	verifyOutcomeBackoff
 	verifyOutcomeFailed
 	verifyOutcomeCanceled
 )
+
+func verificationPause(err error) verifyOutcome {
+	if transientBackfillPause(err) {
+		return verifyOutcomePaused
+	}
+	return verifyOutcomeBackoff
+}
 
 func (w *UpgradeHistoricalBackfillWorker) verifyAndComplete(
 	ctx context.Context,
@@ -1385,7 +1425,7 @@ func (w *UpgradeHistoricalBackfillWorker) verifyAndComplete(
 			return verifyOutcomeCanceled
 		}
 		_ = w.markPaused(ctx, rec.SourcePath, err.Error())
-		return verifyOutcomePaused
+		return verificationPause(err)
 	}
 
 	if err := source.VerifyFinalIntegrity(ctx, rec.SourceDBSHA256); err != nil {
@@ -1404,7 +1444,7 @@ func (w *UpgradeHistoricalBackfillWorker) verifyAndComplete(
 		if ctx.Err() != nil {
 			return verifyOutcomeCanceled
 		}
-		if errors.Is(err, ErrBackfillSourceUnavailable) || errors.Is(err, ErrBackfillSourceSidecarPresent) || sqliteutil.IsBusyError(err) {
+		if transientBackfillPause(err) {
 			_ = w.markPaused(ctx, rec.SourcePath, err.Error())
 			return verifyOutcomePaused
 		}
@@ -1417,7 +1457,7 @@ func (w *UpgradeHistoricalBackfillWorker) verifyAndComplete(
 			return verifyOutcomeCanceled
 		}
 		_ = w.markPaused(ctx, rec.SourcePath, fmt.Sprintf("read target cold day summaries: %v", err))
-		return verifyOutcomePaused
+		return verificationPause(err)
 	}
 
 	if err := compareColdDaySummaries(sourceSummaries, targetSummaries); err != nil {
@@ -1431,7 +1471,7 @@ func (w *UpgradeHistoricalBackfillWorker) verifyAndComplete(
 		if ctx.Err() != nil {
 			return verifyOutcomeCanceled
 		}
-		if errors.Is(err, ErrBackfillSourceUnavailable) || errors.Is(err, ErrBackfillSourceSidecarPresent) || sqliteutil.IsBusyError(err) {
+		if transientBackfillPause(err) {
 			_ = w.markPaused(ctx, rec.SourcePath, err.Error())
 			return verifyOutcomePaused
 		}
@@ -1449,7 +1489,7 @@ func (w *UpgradeHistoricalBackfillWorker) verifyAndComplete(
 			return verifyOutcomeCanceled
 		}
 		_ = w.markPaused(ctx, rec.SourcePath, err.Error())
-		return verifyOutcomePaused
+		return verificationPause(err)
 	}
 	return verifyOutcomeCompleted
 }
@@ -1472,7 +1512,7 @@ func (w *UpgradeHistoricalBackfillWorker) failVerification(ctx context.Context, 
 		}
 		log.Printf("[upgrade-backfill] persist failed state paused backfill: %s", sanitizeBackfillErrorMessage(markErr.Error(), sourcePath, w.forbiddenTargetDir))
 		_ = w.markPaused(ctx, sourcePath, sanitized)
-		return verifyOutcomePaused
+		return verificationPause(markErr)
 	}
 	return verifyOutcomeFailed
 }
