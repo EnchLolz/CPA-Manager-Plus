@@ -81,6 +81,10 @@ exit 0
     path.join(dir, 'bin', 'cpamp-ingress'),
     opts.ingressScript ||
       `#!/usr/bin/env bash
+if [ "$1" = "--version" ] || [ "$1" = "version" ] || [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
+  echo "cpamp-ingress"
+  exit 0
+fi
 sleep 30
 `
   );

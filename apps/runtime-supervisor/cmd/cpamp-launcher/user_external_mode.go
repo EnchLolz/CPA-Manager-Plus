@@ -455,23 +455,9 @@ func buildUserSafeBaseEnv(envMap map[string]string) []string {
 
 func buildUserManagerEnv(cfg userExternalInstanceConfig, tokenFile string, inheritedListenFD int, envMap map[string]string) []string {
 	env := buildUserSafeBaseEnv(envMap)
-	for _, passthrough := range []string{
-		"USAGE_COLLECTOR_MODE",
-		"USAGE_POLL_INTERVAL_MS",
-		"USAGE_BATCH_SIZE",
-		"USAGE_QUERY_LIMIT",
-		"USAGE_CORS_ORIGINS",
-		"USAGE_RESP_TLS_SKIP_VERIFY",
-	} {
-		if v := strings.TrimSpace(envMap[passthrough]); v != "" {
-			env = append(env, passthrough+"="+v)
-		}
-	}
 	env = append(env,
 		"HTTP_ADDR="+cfg.ManagerAddr,
 		"CPAMP_DATA_DIR="+cfg.DataDir,
-		"USAGE_DB_PATH="+filepath.Join(cfg.DataDir, "usage.sqlite"),
-		"CPA_MANAGER_DATA_KEY_PATH="+filepath.Join(cfg.DataDir, "data.key"),
 		"CPAMP_INGRESS_CONTROL_URL=http://"+cfg.IngressControlAddr,
 		"CPAMP_INGRESS_CONTROL_TOKEN_FILE="+tokenFile,
 		"CPAMP_INGRESS_CONTROL_REQUIRE_TOKEN=1",
