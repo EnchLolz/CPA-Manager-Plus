@@ -207,6 +207,7 @@ if (args[0] === 'exec') {
 }
 if (args[0] === 'run') {
   if (!args.includes('--rm')) throw new Error('Expected --rm on docker run');
+  if (!args.includes('--no-healthcheck')) throw new Error('Expected --no-healthcheck on helper docker run');
   const netIdx = args.indexOf('--network');
   if (netIdx < 0 || args[netIdx + 1] !== 'none') throw new Error('Expected --network none on helper docker run');
   const userIdx = args.indexOf('--user');
