@@ -167,6 +167,8 @@ flowchart LR
 
 Choose **`-full`** (bundles pinned CPA `v8.1.29` on `v2.0.0` GA and later) or **`slim`** (no `-full` suffix, connects to existing CPA `>= v8.0.55`). In **External** mode, model clients continue calling the external CPA endpoint directly.
 
+In External mode, **Management API reachable** on the Runtime page means Manager reached the CPA Management API. It does not confirm that a model can serve inference requests. If the check fails, the page shows **Unknown** rather than the last successful result.
+
 <details>
 <summary><strong>1.x → v2 Offline Migration, 60s Trial Rollback &amp; 2027-01-01 CPA <code>/v0/management</code> Cutoff</strong></summary>
 
