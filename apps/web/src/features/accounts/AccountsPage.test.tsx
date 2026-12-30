@@ -14840,9 +14840,38 @@ describe('AccountsPage replacement flows', () => {
     return { mockNewQuotaHeaders, quotaWindow, now };
   };
 
+  it('coalesces passive polls into one follow-up when the quota header stays unchanged', async () => {
+    vi.useFakeTimers();
+    const { now } = prepareQuotaDetail();
+    const slow = createDeferred<AccountQuotaSnapshotQueryResponse>();
+    const query = vi.mocked(accountQuotaSnapshotApi.query);
+    query.mockImplementationOnce(() => slow.promise);
+    await renderAccountsPage();
+    await flushPromises();
+    const signal = query.mock.calls[0][4];
+
+    for (let poll = 0; poll < 2; poll++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+    }
+    expect(mocks.getHeaderSnapshots).toHaveBeenCalledTimes(3);
+    expect(signal?.aborted).toBe(false);
+    expect(query).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      slow.resolve({ generated_at_ms: now, items: [] });
+      await slow.promise;
+    });
+    await flushPromises();
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
   it('finishes a slow quota detail read across passive polls and coalesces new headers', async () => {
     vi.useFakeTimers();
     const { mockNewQuotaHeaders, now } = prepareQuotaDetail();
+    // Keep the deep-linked row off the list so only the drawer issues snapshot reads.
+    mocks.location.search += '&search=another-account';
     mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
       generated_at_ms: Date.now(),
       items: request.windows.map((target) => ({
@@ -14903,7 +14932,7 @@ describe('AccountsPage replacement flows', () => {
     expect(query).toHaveBeenCalledTimes(2);
   });
 
-  it('returns a pending header to the list when leaving a slow quota tab', async () => {
+  it('syncs new list headers independently while the quota drawer is still loading', async () => {
     vi.useFakeTimers();
     const { mockNewQuotaHeaders } = prepareQuotaDetail();
     const slow = createDeferred<AccountQuotaSnapshotQueryResponse>();
@@ -14915,24 +14944,23 @@ describe('AccountsPage replacement flows', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60_000);
     });
-    expect(query).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      findHostButtonByText(renderer, 'accounts.detail_tab_overview').props.onClick();
-    });
-    await flushPromises();
-    expect(query.mock.calls[0][4]?.aborted).toBe(true);
-    expect(query).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls[0][4]?.aborted).toBe(false);
+    expect(query.mock.calls.length).toBeGreaterThan(1);
     expect(vi.mocked(accountQuotaSnapshotApi.write).mock.lastCall?.[2]).toContainEqual(
       expect.objectContaining({
         observation: expect.objectContaining({ source_observation_id: String(Date.now()) }),
       })
     );
+    const reads = query.mock.calls.length;
+    await act(async () => {
+      findHostButtonByText(renderer, 'accounts.detail_tab_overview').props.onClick();
+    });
+    expect(query.mock.calls[0][4]?.aborted).toBe(true);
     await act(async () => {
       slow.resolve({ generated_at_ms: Date.now(), items: [] });
       await slow.promise;
     });
-    expect(query).toHaveBeenCalledTimes(2);
+    expect(query).toHaveBeenCalledTimes(reads);
   });
 
   it('lets an explicit quota refresh supersede a slow read and discards late results', async () => {

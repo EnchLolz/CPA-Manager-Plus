@@ -2133,11 +2133,12 @@ export function AccountsPage() {
     scope: string;
     header: string;
     poll: number;
-    pendingHeader: boolean;
+    pendingRefresh: boolean;
   } | null>(null);
   const [windowUsageCatchUpRevision, setWindowUsageCatchUpRevision] = useState(0);
-  const activeQuotaDetailRowKey = detailTab === 'quota' ? selectedRowKey : null;
+  const isQuotaDetailDrawerOpenRef = useRef(false);
   const selectedDetailRowKeyRef = useRef<string | null>(null);
+  isQuotaDetailDrawerOpenRef.current = detailTab === 'quota' && Boolean(selectedRowKey);
   selectedDetailRowKeyRef.current = selectedRowKey;
   const listWindowUsageReqIdRef = useRef(0);
   const listWindowUsageAbortRef = useRef<AbortController | null>(null);
@@ -7147,13 +7148,6 @@ export function AccountsPage() {
   }, [selectedRowKey]);
 
   useLayoutEffect(() => {
-    // When the drawer leaves a row before catching up, let the list sync its header.
-    if (accountWindowUsageLoadRef.current?.pendingHeader) {
-      listCodexSnapshotReadyKeyRef.current = null;
-    }
-  }, [activeQuotaDetailRowKey]);
-
-  useLayoutEffect(() => {
     selectedRowKeyRef.current = selectedRowKey;
     accountHistoryTargetAbortRef.current?.abort();
     accountHistoryTargetAbortRef.current = null;
@@ -8010,7 +8004,7 @@ export function AccountsPage() {
     } finally {
       if (isCurrentRequest() && accountWindowUsageAbortRef.current === controller) {
         accountWindowUsageAbortRef.current = null;
-        if (accountWindowUsageLoadRef.current?.pendingHeader) {
+        if (accountWindowUsageLoadRef.current?.pendingRefresh) {
           setWindowUsageCatchUpRevision((current) => current + 1);
         }
       }
@@ -10534,17 +10528,16 @@ export function AccountsPage() {
     }
     const last = accountWindowUsageLoadRef.current;
     if (last?.scope === accountWindowUsageScope) {
-      // A poll publishes headers before the file refresh finishes. Let the
-      // current read finish and catch up once with the newest header.
-      if (accountWindowUsageAbortRef.current) {
-        last.poll = accountHistoryAutoRefreshRevision;
-        last.pendingHeader = last.header !== selectedHeaderSnapshotRevision;
-        return;
-      }
       if (
         last.header === selectedHeaderSnapshotRevision &&
         last.poll === accountHistoryAutoRefreshRevision
       ) {
+        return;
+      }
+      // A poll can update usage without changing headers. Coalesce both signals
+      // until the active read settles, keeping its original revisions intact.
+      if (accountWindowUsageAbortRef.current) {
+        last.pendingRefresh = true;
         return;
       }
     }
@@ -10552,7 +10545,7 @@ export function AccountsPage() {
       scope: accountWindowUsageScope,
       header: selectedHeaderSnapshotRevision,
       poll: accountHistoryAutoRefreshRevision,
-      pendingHeader: false,
+      pendingRefresh: false,
     };
     void loadAccountWindowUsage();
   }, [
@@ -10652,15 +10645,15 @@ export function AccountsPage() {
       };
 
       try {
-        // The drawer will sync its pending header after the current read.
-        const listSnapshotSyncRows = scopeRows.filter(
-          (row) =>
-            shouldSyncListQuotaSnapshots(row) &&
-            !(row.selectionKey === activeQuotaDetailRowKey &&
-              accountWindowUsageLoadRef.current?.pendingHeader)
-        );
+        // Reuse the detail quota-snapshot coordination for Claude, Antigravity,
+        // Codex, and quota-capable generic plugin list rows, keeping request
+        // volume bounded to the visible page and disjoint provider scopes.
+        const listSnapshotSyncRows = scopeRows.filter((row) => shouldSyncListQuotaSnapshots(row));
         const effectiveListDefinitionsByRowKey = new Map(listQuotaWindowsByRowKey);
         if (listSnapshotSyncRows.length > 0) {
+          const activeQuotaDetailRowKey = isQuotaDetailDrawerOpenRef.current
+            ? selectedDetailRowKeyRef.current
+            : null;
           const detailListRows = activeQuotaDetailRowKey
             ? listSnapshotSyncRows.filter((row) => row.selectionKey === activeQuotaDetailRowKey)
             : [];
@@ -10775,7 +10768,6 @@ export function AccountsPage() {
       }
     },
     [
-      activeQuotaDetailRowKey,
       featureAvailability.checking,
       featureAvailability.managerServiceBase,
       featureAvailability.requestMonitoringAvailable,
