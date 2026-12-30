@@ -1015,4 +1015,75 @@ describe('Overlay Escape stack (Modal inside Drawer & stacked Drawers)', () => {
     expect(onClose).toHaveBeenCalledTimes(2);
     expect(renderer!.root.findAllByProps({ role: 'dialog' })).toHaveLength(0);
   });
+
+  it('recovers Modal to entering when closeDisabled toggles true -> false before microtask flush mid-fadeout', async () => {
+    const onClose = vi.fn(() => {
+      renderer?.update(
+        <Modal open={false} title="Transient Lock Modal" onClose={onClose}>
+          <div>modal body</div>
+        </Modal>
+      );
+    });
+
+    await act(async () => {
+      renderer = create(
+        <Modal open title="Transient Lock Modal" onClose={onClose}>
+          <div>modal body</div>
+        </Modal>
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Start fade-out via Escape
+    await act(async () => {
+      env!.dispatchEscape();
+      vi.advanceTimersByTime(100);
+    });
+    expect(
+      renderer!.root.find((node) => String(node.props.className ?? '').includes('modal-overlay'))
+        .props.className
+    ).toContain('modal-overlay-closing');
+
+    // Toggle closeDisabled true -> false in two synchronous commits before the queued recovery microtask flushes
+    act(() => {
+      renderer!.update(
+        <Modal open closeDisabled title="Transient Lock Modal" onClose={onClose}>
+          <div>modal body</div>
+        </Modal>
+      );
+    });
+    act(() => {
+      renderer!.update(
+        <Modal open closeDisabled={false} title="Transient Lock Modal" onClose={onClose}>
+          <div>modal body</div>
+        </Modal>
+      );
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      vi.advanceTimersByTime(CLOSE_ANIMATION_DURATION);
+    });
+
+    expect(onClose).not.toHaveBeenCalled();
+    const recoveredOverlay = renderer!.root.find((node) =>
+      String(node.props.className ?? '').includes('modal-overlay')
+    );
+    expect(recoveredOverlay.props.className).toContain('modal-overlay-entering');
+    expect(recoveredOverlay.props.className).not.toContain('modal-overlay-closing');
+
+    // Subsequent Escape closes cleanly and releases modal-open scroll lock
+    await act(async () => {
+      env!.dispatchEscape();
+      vi.advanceTimersByTime(CLOSE_ANIMATION_DURATION);
+      await Promise.resolve();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(renderer!.root.findAllByProps({ role: 'dialog' })).toHaveLength(0);
+    expect(env!.bodyClasses.has('modal-open')).toBe(false);
+    expect(env!.bodyStyle.overflow).toBe('');
+    expect(env!.htmlStyle.overflow).toBe('');
+  });
 });

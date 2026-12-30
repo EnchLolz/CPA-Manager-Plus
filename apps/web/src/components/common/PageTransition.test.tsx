@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { animate } from 'motion/mini';
+import { RouteActivityContext, useIsRouteActive } from '@/router/routeActivity';
 import { PageTransition } from './PageTransition';
 
 const mocks = vi.hoisted(() => {
@@ -528,5 +529,98 @@ describe('PageTransition location identity', () => {
     expect(scrollTo).not.toHaveBeenCalled();
     expect(scrollState.scrollTop).toBe(300);
     expect(renderer!.root.findByType('p').children).toEqual(['/?tab=b#details']);
+  });
+
+  it('marks stacked and exiting layers inactive via RouteActivityContext while keeping current layer active', async () => {
+    let activeResolvers: Array<() => void> = [];
+    vi.mocked(animate).mockImplementation(() => {
+      const finished = new Promise<void>((resolve) => {
+        activeResolvers.push(resolve);
+      });
+      return { finished, stop: vi.fn() } as unknown as ReturnType<typeof animate>;
+    });
+    const createNodeMock = () => ({
+      style: { removeProperty: vi.fn() },
+    });
+
+    function RouteProbe({ path }: { path: string }) {
+      const active = useIsRouteActive();
+      return (
+        <span data-path={path} data-active={String(active)}>
+          {path}
+        </span>
+      );
+    }
+
+    const renderIos = (parentActive = true) => (
+      <RouteActivityContext.Provider value={parentActive}>
+        <PageTransition
+          getRouteOrder={(pathname) => (pathname === '/ai-providers' ? 1 : 2)}
+          getTransitionVariant={() => 'ios'}
+          render={(location) => <RouteProbe path={location.pathname} />}
+        />
+      </RouteActivityContext.Provider>
+    );
+
+    mocks.location = { pathname: '/ai-providers', key: 'list', search: '', hash: '', state: null };
+    await act(async () => {
+      renderer = create(renderIos(), { createNodeMock });
+    });
+    expect(renderer!.root.findByProps({ 'data-path': '/ai-providers' }).props['data-active']).toBe(
+      'true'
+    );
+
+    // Forward iOS push: /ai-providers becomes exiting -> stacked; /ai-providers/openai/edit is current
+    mocks.location = {
+      pathname: '/ai-providers/openai/edit',
+      key: 'edit',
+      search: '',
+      hash: '',
+      state: null,
+    };
+    await act(async () => {
+      renderer!.update(renderIos());
+    });
+    expect(animate).toHaveBeenCalledTimes(2);
+    expect(renderer!.root.findByProps({ 'data-path': '/ai-providers' }).props['data-active']).toBe(
+      'false'
+    );
+    expect(
+      renderer!.root.findByProps({ 'data-path': '/ai-providers/openai/edit' }).props['data-active']
+    ).toBe('true');
+
+    // After transition completes, stacked /ai-providers stays mounted but remains inactive
+    const forwardResolvers = activeResolvers;
+    activeResolvers = [];
+    await act(async () => {
+      forwardResolvers.forEach((resolve) => resolve());
+      await Promise.resolve();
+    });
+    expect(renderer!.root.findByProps({ 'data-path': '/ai-providers' }).props['data-active']).toBe(
+      'false'
+    );
+    expect(
+      renderer!.root.findByProps({ 'data-path': '/ai-providers/openai/edit' }).props['data-active']
+    ).toBe('true');
+
+    // Returning to stacked /ai-providers restores its RouteActivityContext to active
+    mocks.location = { pathname: '/ai-providers', key: 'list', search: '', hash: '', state: null };
+    await act(async () => {
+      renderer!.update(renderIos());
+    });
+    expect(renderer!.root.findByProps({ 'data-path': '/ai-providers' }).props['data-active']).toBe(
+      'true'
+    );
+    expect(
+      renderer!.root.findAllByProps({ 'data-path': '/ai-providers/openai/edit' })
+    ).toHaveLength(0);
+
+    // Parent inactivity still propagates to the current layer
+    await act(async () => {
+      renderer!.update(renderIos(false));
+    });
+    expect(renderer!.root.findByProps({ 'data-path': '/ai-providers' }).props['data-active']).toBe(
+      'false'
+    );
   });
 });

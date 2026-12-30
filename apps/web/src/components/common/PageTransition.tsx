@@ -2,6 +2,7 @@ import { ReactNode, useCallback, useLayoutEffect, useRef, useState } from 'react
 import { useLocation, type Location } from 'react-router-dom';
 import { animate } from 'motion/mini';
 import type { AnimationPlaybackControlsWithThen } from 'motion-dom';
+import { RouteActivityContext, useIsRouteActive } from '@/router/routeActivity';
 import {
   PAGE_TRANSITION_LAYER_CONTEXT_VALUES,
   PageTransitionLayerContext,
@@ -64,6 +65,7 @@ export function PageTransition({
   suppressScroll = false,
 }: PageTransitionProps) {
   const location = useLocation();
+  const parentRouteActive = useIsRouteActive();
   const currentLayerRef = useRef<HTMLDivElement>(null);
   const exitingLayerRef = useRef<HTMLDivElement>(null);
   const transitionDirectionRef = useRef<TransitionDirection>('forward');
@@ -521,14 +523,16 @@ export function PageTransition({
                 : undefined
           }
         >
-          <PageTransitionLayerContext.Provider
-            value={{
-              ...PAGE_TRANSITION_LAYER_CONTEXT_VALUES[layer.status],
-              isAnimating,
-            }}
-          >
-            {content}
-          </PageTransitionLayerContext.Provider>
+          <RouteActivityContext.Provider value={parentRouteActive && layer.status === 'current'}>
+            <PageTransitionLayerContext.Provider
+              value={{
+                ...PAGE_TRANSITION_LAYER_CONTEXT_VALUES[layer.status],
+                isAnimating,
+              }}
+            >
+              {content}
+            </PageTransitionLayerContext.Provider>
+          </RouteActivityContext.Provider>
         </div>
       ))}
     </div>
