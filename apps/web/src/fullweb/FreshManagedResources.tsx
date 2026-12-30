@@ -170,6 +170,7 @@ export function FreshManagedResources({
         language={language}
       >
         <FreshGatewayWorkspace
+          visible={route === '/config' || route === '/gateway'}
           onDirtyChange={onDirtyChange}
           client={client}
           credential={credential}

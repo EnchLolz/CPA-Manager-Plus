@@ -9,17 +9,23 @@
   max-width: 100%;
   padding: 24px 0;
   border-top: 1px solid color-mix(in srgb, var(--border-color) 76%, transparent);
-  scroll-margin-top: 112px;
+  scroll-margin-top: calc(var(--header-height, 64px) + var(--config-control-bar-height, 0px) + 24px);
 
   &:first-child {
     border-top: none;
     padding-top: 0;
   }
 
+  @media (max-width: 1280px) {
+    scroll-margin-top: calc(
+      var(--header-height, 64px) + var(--config-control-bar-height, 0px) + 76px
+    );
+  }
+
   @include mobile {
     gap: 12px;
     padding: 20px 0;
-    scroll-margin-top: 88px;
+    scroll-margin-top: 136px;
   }
 }
 

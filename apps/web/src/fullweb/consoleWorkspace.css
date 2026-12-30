@@ -607,6 +607,45 @@
   display: grid;
   gap: var(--app-gap);
 }
+
+.fresh-gateway-workspace .gateway-sticky-control-bar {
+  position: sticky;
+  top: var(--header-height);
+  z-index: 35;
+  transition:
+    box-shadow 0.18s ease,
+    border-color 0.18s ease,
+    border-radius 0.18s ease,
+    background-color 0.18s ease;
+}
+
+.fresh-gateway-workspace .gateway-sticky-control-bar.gateway-sticky-control-bar-stuck {
+  background: var(--floating-surface);
+  backdrop-filter: var(--glass-backdrop-filter);
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+  border-color: color-mix(in srgb, var(--border-color) 92%, var(--primary-color) 8%);
+  border-top-color: transparent;
+  /* floating layer: elevation allowed */
+  box-shadow: var(--floating-shadow-sm);
+}
+
+@media (max-width: 768px) {
+  .fresh-gateway-workspace .gateway-sticky-control-bar {
+    position: static;
+    top: auto;
+    z-index: auto;
+  }
+
+  .fresh-gateway-workspace .gateway-sticky-control-bar.gateway-sticky-control-bar-stuck {
+    background: var(--bg-primary);
+    backdrop-filter: none;
+    border-radius: var(--app-radius-lg);
+    border-color: var(--border-color);
+    box-shadow: var(--app-specular-highlight);
+  }
+}
+
 .gateway-segmented-tabs {
   max-width: 100%;
   overflow-x: auto;

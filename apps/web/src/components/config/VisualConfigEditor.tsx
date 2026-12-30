@@ -449,6 +449,33 @@ export function VisualConfigEditor({
     const contentScroller = document.querySelector('.content');
     const editorContainer =
       workspaceElement.parentElement?.parentElement ?? workspaceElement.parentElement;
+    const stickyControlBar = (() => {
+      const shell = editorContainer?.parentElement;
+      const fromShell =
+        shell && typeof shell.querySelector === 'function'
+          ? shell.querySelector('[data-testid="config-control-bar"]')
+          : null;
+      if (fromShell instanceof HTMLElement) return fromShell;
+      const fromDoc =
+        typeof document.querySelector === 'function'
+          ? document.querySelector('[data-testid="config-control-bar"]')
+          : null;
+      return fromDoc instanceof HTMLElement ? fromDoc : null;
+    })();
+
+    const computeStickyCeiling = () => {
+      if (!stickyControlBar) return headerHeight;
+      const barStyle =
+        typeof getComputedStyle === 'function' ? getComputedStyle(stickyControlBar) : null;
+      if (barStyle && barStyle.position && barStyle.position !== 'sticky') {
+        return headerHeight;
+      }
+      const rect = stickyControlBar.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0 || rect.bottom <= headerHeight) {
+        return headerHeight;
+      }
+      return Math.max(headerHeight, rect.bottom);
+    };
 
     /* ---- Cache floating height from previous frame ---- */
     let cachedFloatingHeight = floatingElement.getBoundingClientRect().height || 200;
@@ -474,9 +501,15 @@ export function VisualConfigEditor({
 
       const anchorRect = anchorElement.getBoundingClientRect();
       const workspaceRect = workspaceElement.getBoundingClientRect();
-      const stickyTop = computeBannerBottom(workspaceRect.top, headerHeight + 4);
+      const stickyCeiling = computeStickyCeiling();
+      const baseStickyTop = stickyCeiling > headerHeight ? stickyCeiling + 12 : headerHeight + 4;
+      const stickyTop = computeBannerBottom(workspaceRect.top, baseStickyTop);
       const viewportPadding = 16;
-      const maxTop = workspaceRect.bottom - cachedFloatingHeight;
+      const availableRailHeight = Math.max(window.innerHeight - stickyTop - viewportPadding, 160);
+      const naturalRailHeight =
+        floatingElement.scrollHeight > 0 ? floatingElement.scrollHeight : cachedFloatingHeight;
+      const fittedRailHeight = Math.min(naturalRailHeight, availableRailHeight);
+      const maxTop = workspaceRect.bottom - fittedRailHeight;
       const unclampedTop = Math.min(Math.max(anchorRect.top, stickyTop), maxTop);
       // Like a native sticky element, the rail must leave the viewport when
       // its own workspace ends. Clamping it to the viewport would overlap
@@ -487,7 +520,10 @@ export function VisualConfigEditor({
         Math.min(anchorRect.width, window.innerWidth - left - viewportPadding),
         220
       );
-      const maxHeight = Math.max(window.innerHeight - top - viewportPadding, 160);
+      const maxHeight = Math.min(
+        Math.max(window.innerHeight - top - viewportPadding, 160),
+        availableRailHeight
+      );
       const isVisible =
         workspaceRect.bottom > stickyTop + 24 && anchorRect.top < window.innerHeight;
 
@@ -495,8 +531,8 @@ export function VisualConfigEditor({
       floatingElement.style.width = `${width}px`;
       floatingElement.style.maxHeight = `${maxHeight}px`;
       // This rail is portaled above the app stacking context. Clip the part
-      // leaving its workspace so it cannot cover the global header controls.
-      floatingElement.style.clipPath = `inset(${Math.max(headerHeight - top, 0)}px 0 0 0)`;
+      // leaving its workspace so it cannot cover the global header or sticky control bar.
+      floatingElement.style.clipPath = `inset(${Math.max(stickyCeiling - top, 0)}px 0 0 0)`;
       floatingElement.style.opacity = isVisible ? '1' : '0';
       floatingElement.style.pointerEvents = isVisible ? 'auto' : 'none';
     };
@@ -526,6 +562,9 @@ export function VisualConfigEditor({
     resizeObserver?.observe(workspaceElement);
     if (editorContainer) {
       resizeObserver?.observe(editorContainer);
+    }
+    if (stickyControlBar) {
+      resizeObserver?.observe(stickyControlBar);
     }
 
     const mutationObserver =

@@ -362,6 +362,81 @@ export function FreshGatewayWorkspace({
     current: 0,
     total: 0,
   });
+  const workspaceRef = useRef<HTMLElement | null>(null);
+  const [isControlBarStuck, setIsControlBarStuck] = useState(false);
+
+  const resetWorkspaceScrollToTop = useCallback(() => {
+    if (!isRouteVisible || typeof window === 'undefined') return;
+    const contentScroller = workspaceRef.current?.closest?.('.content');
+    if (
+      typeof HTMLElement !== 'undefined' &&
+      contentScroller instanceof HTMLElement &&
+      contentScroller.scrollTop > 0
+    ) {
+      contentScroller.scrollTop = 0;
+      return;
+    }
+    if (window.scrollY > 0 && typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: 0 });
+    }
+  }, [isRouteVisible]);
+
+  useEffect(() => {
+    if (!isRouteVisible) {
+      setIsControlBarStuck(false);
+      return;
+    }
+    if (
+      typeof window === 'undefined' ||
+      typeof document === 'undefined' ||
+      typeof HTMLElement === 'undefined' ||
+      typeof window.getComputedStyle !== 'function'
+    ) {
+      return;
+    }
+    const workspaceElement = workspaceRef.current;
+    if (!workspaceElement) return;
+    const contentScroller =
+      workspaceElement.closest?.('.content') ??
+      (typeof document.querySelector === 'function' ? document.querySelector('.content') : null);
+
+    const syncControlBarState = () => {
+      const controlBar = workspaceElement.querySelector('[data-testid="gateway-control-bar"]');
+      if (!(controlBar instanceof HTMLElement)) {
+        setIsControlBarStuck(false);
+        return;
+      }
+      const computedPosition = window.getComputedStyle(controlBar).position;
+      if (computedPosition !== 'sticky') {
+        setIsControlBarStuck(false);
+        return;
+      }
+      const headerEl =
+        typeof document.querySelector === 'function'
+          ? document.querySelector('.main-header')
+          : null;
+      const headerHeight =
+        headerEl instanceof HTMLElement ? headerEl.getBoundingClientRect().height : 64;
+      const stuck = controlBar.getBoundingClientRect().top <= headerHeight + 1;
+      setIsControlBarStuck((prev) => (prev === stuck ? prev : stuck));
+    };
+
+    syncControlBarState();
+
+    window.addEventListener('resize', syncControlBarState, { passive: true });
+    window.addEventListener('scroll', syncControlBarState, { passive: true });
+    if (contentScroller instanceof HTMLElement) {
+      contentScroller.addEventListener('scroll', syncControlBarState, { passive: true });
+    }
+
+    return () => {
+      window.removeEventListener('resize', syncControlBarState);
+      window.removeEventListener('scroll', syncControlBarState);
+      if (contentScroller instanceof HTMLElement) {
+        contentScroller.removeEventListener('scroll', syncControlBarState);
+      }
+    };
+  }, [isRouteVisible, editorMode, currentTab]);
   const [sourceDiffOpen, setSourceDiffOpen] = useState(false);
   const [modeSwitchError, setModeSwitchError] = useState('');
   const sourceEditorRef = useRef<GatewaySourceEditorHandle | null>(null);
@@ -1378,6 +1453,7 @@ export function FreshGatewayWorkspace({
       // ignore storage errors
     }
     setEditorMode(next);
+    resetWorkspaceScrollToTop();
     if (next === 'visual') {
       if (visualStaleRef.current) {
         visualStaleRef.current = false;
@@ -2301,8 +2377,18 @@ export function FreshGatewayWorkspace({
   );
 
   return (
-    <section className="config-workspace fresh-gateway-workspace" data-testid="gateway-config-workspace">
+    <section
+      ref={workspaceRef}
+      className="config-workspace fresh-gateway-workspace"
+      data-testid="gateway-config-workspace"
+    >
       <PageControlBar
+        testId="gateway-control-bar"
+        className={
+          isControlBarStuck
+            ? 'gateway-sticky-control-bar gateway-sticky-control-bar-stuck'
+            : 'gateway-sticky-control-bar'
+        }
         leading={
           editorMode === 'visual' ? (
             <SegmentedTabs
@@ -2316,6 +2402,7 @@ export function FreshGatewayWorkspace({
                 setCurrentTab(tab);
                 if (query) setSearchText('');
                 if (changedOnly) setChangedOnly(false);
+                resetWorkspaceScrollToTop();
               }}
             />
           ) : (

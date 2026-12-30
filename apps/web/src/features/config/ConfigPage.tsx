@@ -3,6 +3,7 @@ import {
   lazy,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -569,6 +570,9 @@ export function ConfigPage() {
     total: 0,
   });
   const [lastSearchedQuery, setLastSearchedQuery] = useState('');
+  const [isControlBarStuck, setIsControlBarStuck] = useState(false);
+  const workspaceShellRef = useRef<HTMLDivElement | null>(null);
+  const previousActiveTabRef = useRef<ConfigEditorTab>(activeTab);
   const editorRef = useRef<ReactCodeMirrorRef | null>(null);
   const mountedRef = useRef(true);
   const dirtyRef = useRef(false);
@@ -594,6 +598,80 @@ export function ConfigPage() {
       tabSwitchSeqRef.current += 1;
     };
   }, []);
+
+  useLayoutEffect(() => {
+    const shell = workspaceShellRef.current;
+    if (!shell || typeof shell.querySelector !== 'function') return undefined;
+
+    const controlBar = shell.querySelector<HTMLElement>('[data-testid="config-control-bar"]');
+    if (!controlBar) return undefined;
+
+    const contentScroller =
+      typeof document !== 'undefined' && typeof document.querySelector === 'function'
+        ? document.querySelector<HTMLElement>('.content')
+        : null;
+    const syncControlBarMetrics = () => {
+      if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+        return;
+      }
+      const barStyle = window.getComputedStyle(controlBar);
+      const isSticky = barStyle.position === 'sticky';
+      const height = Math.ceil(controlBar.getBoundingClientRect().height);
+      shell.style.setProperty('--config-control-bar-height', isSticky && height > 0 ? `${height}px` : '0px');
+
+      if (!isSticky) {
+        setIsControlBarStuck((prev) => (prev ? false : prev));
+        return;
+      }
+
+      const topOffset = Number.parseFloat(barStyle.top);
+      const stickyThreshold = Number.isFinite(topOffset) ? topOffset : 72;
+      const barTop = controlBar.getBoundingClientRect().top;
+      const scrolled =
+        (contentScroller ? contentScroller.scrollTop : 0) > 4 || window.scrollY > 4;
+      const nextStuck = scrolled && barTop <= stickyThreshold + 1;
+      setIsControlBarStuck((prev) => (prev === nextStuck ? prev : nextStuck));
+    };
+
+    syncControlBarMetrics();
+
+    const resizeObserver =
+      typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(syncControlBarMetrics);
+    resizeObserver?.observe(controlBar);
+
+    window.addEventListener('resize', syncControlBarMetrics);
+    window.addEventListener('scroll', syncControlBarMetrics, { passive: true });
+    contentScroller?.addEventListener('scroll', syncControlBarMetrics, { passive: true });
+
+    return () => {
+      resizeObserver?.disconnect();
+      window.removeEventListener('resize', syncControlBarMetrics);
+      window.removeEventListener('scroll', syncControlBarMetrics);
+      contentScroller?.removeEventListener('scroll', syncControlBarMetrics);
+    };
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (previousActiveTabRef.current === activeTab) return;
+    previousActiveTabRef.current = activeTab;
+    if (!isCurrentLayer) return;
+
+    const shell = workspaceShellRef.current;
+    const contentScroller =
+      (typeof shell?.closest === 'function' ? shell.closest<HTMLElement>('.content') : null) ??
+      (typeof document !== 'undefined' && typeof document.querySelector === 'function'
+        ? document.querySelector<HTMLElement>('.content')
+        : null);
+    if (contentScroller && contentScroller.scrollTop > 0) {
+      contentScroller.scrollTo({ top: 0, behavior: 'auto' });
+    } else if (
+      typeof window !== 'undefined' &&
+      typeof window.scrollTo === 'function' &&
+      window.scrollY > 0
+    ) {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [activeTab, isCurrentLayer]);
 
   const updateDirty = useCallback((nextDirty: boolean) => {
     dirtyRef.current = nextDirty;
@@ -2151,8 +2229,14 @@ export function ConfigPage() {
 
   return (
     <div className={styles.container}>
-      <div className={styles.workspaceShell}>
+      <div ref={workspaceShellRef} className={styles.workspaceShell}>
         <PageControlBar
+          testId="config-control-bar"
+          className={
+            isControlBarStuck
+              ? `${styles.stickyControlBar} ${styles.stickyControlBarStuck}`
+              : styles.stickyControlBar
+          }
           leading={
             <SegmentedTabs
               items={configEditorTabs}
