@@ -69,10 +69,40 @@ func (r *repository) LoadAll(ctx context.Context) (map[string]model.ModelPrice, 
 	return prices, nil
 }
 
+func hasModelPricesColumnTx(ctx context.Context, tx *sql.Tx, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `pragma table_info(model_prices)`)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
 func (r *repository) LoadAllTx(ctx context.Context, tx *sql.Tx) (map[string]model.ModelPrice, error) {
+	hasAssociationMode, err := hasModelPricesColumnTx(ctx, tx, "association_mode")
+	if err != nil {
+		return nil, err
+	}
+	associationExpr := `'' as association_mode`
+	if hasAssociationMode {
+		associationExpr = `association_mode`
+	}
 	rows, err := tx.QueryContext(ctx, `select
 		model, prompt_per_1m, completion_per_1m, cache_per_1m, cache_read_per_1m, cache_creation_per_1m,
-		prompt_configured, completion_configured, cache_read_configured, cache_creation_configured, source, source_model_id, association_mode, raw_json,
+		prompt_configured, completion_configured, cache_read_configured, cache_creation_configured, source, source_model_id, `+associationExpr+`, raw_json,
 		updated_at_ms, synced_at_ms
 		from model_prices order by model`)
 	if err != nil {
