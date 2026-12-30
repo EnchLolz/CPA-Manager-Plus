@@ -3,6 +3,7 @@ import { create, type ReactTestInstance, type ReactTestRenderer } from 'react-te
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EChartsView } from '@/components/charts/EChartsView';
 import { Select } from '@/components/ui/Select';
+import { MultiSelect } from '@/components/ui/MultiSelect';
 import { UsageCoverageWarning } from '@/components/usage/UsageCoverageWarning';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
 import type { UseUsageAnalyticsReturn } from './hooks/useUsageAnalytics';
@@ -1224,6 +1225,24 @@ describe('UsageAnalyticsPage', () => {
         .findAllByType(Select)
         .some((s) => s.props.ariaLabel === 'usage_analytics.filter_cache_status')
     ).toBe(true);
+  });
+
+  it('retains selected key options and sends the complete selection from the toolbar', () => {
+    const state = createUsageState({
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, apiKeyHash: 'hash-a', apiKeyHashes: ['hash-a', 'hash-stale'] },
+    });
+    mocks.usageState = state;
+    const renderer = renderPage();
+    const select = renderer.root.findAllByType(MultiSelect)
+      .find((item) => item.props.ariaLabel === 'usage_analytics.filter_api_key');
+    expect(select).toBeDefined();
+    expect(select!.props.size).toBe('sm');
+    expect(select!.props.values).toEqual(['hash-a', 'hash-stale']);
+    expect(select!.props.options.map((option: { value: string }) => option.value)).toContain('hash-stale');
+    act(() => select!.props.onChange(['hash-a', 'hash-b']));
+    expect(state.setFilters).toHaveBeenCalledWith({ apiKeyHash: 'hash-a', apiKeyHashes: ['hash-a', 'hash-b'] });
+    act(() => select!.props.onChange([]));
+    expect(state.setFilters).toHaveBeenLastCalledWith({ apiKeyHash: 'all', apiKeyHashes: [] });
   });
 
   it('shows height-matched skeletons on insights cold load and keeps real content when cube data is present', () => {

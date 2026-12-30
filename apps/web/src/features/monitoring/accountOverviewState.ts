@@ -64,6 +64,7 @@ export type AccountOverviewPageResetState = {
   deferredSearch: string;
   selectedAccount: string;
   selectedApiKeyHash: string;
+  selectedApiKeyHashes?: readonly string[];
   selectedChannel: string;
   selectedHeaderTraceId: string;
   selectedModel: string;
@@ -307,12 +308,19 @@ export const shouldResetAccountOverviewPage = (
     return false;
   }
 
+  const prevHashes = previous.selectedApiKeyHashes ?? [];
+  const nextHashes = next.selectedApiKeyHashes ?? [];
+  const apiKeyHashesChanged =
+    prevHashes.length !== nextHashes.length ||
+    prevHashes.some((hash, index) => hash !== nextHashes[index]);
+
   return (
     previous.customEndInput !== next.customEndInput ||
     previous.customStartInput !== next.customStartInput ||
     previous.deferredSearch !== next.deferredSearch ||
     previous.selectedAccount !== next.selectedAccount ||
     previous.selectedApiKeyHash !== next.selectedApiKeyHash ||
+    apiKeyHashesChanged ||
     previous.selectedChannel !== next.selectedChannel ||
     previous.selectedHeaderTraceId !== next.selectedHeaderTraceId ||
     previous.selectedModel !== next.selectedModel ||
