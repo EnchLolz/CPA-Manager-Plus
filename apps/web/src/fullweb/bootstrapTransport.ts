@@ -97,6 +97,8 @@ export interface FreshOperation {
   strategy?: FreshStrategyCheckpoint;
   /** Ephemeral per-resource source counts returned on staged Adopt preview. */
   inventoryCounts?: Readonly<Record<string, number>>;
+  deploymentProfile?: string;
+  allowedStrategies?: string[];
 }
 
 /**
