@@ -670,13 +670,12 @@ export function buildAfterEnterModel(
     colorHex: modelColorMap.get(m.name) ?? getModelColor(idx),
     instrumentIndex: idx % 3,
   }));
-  // Rotate winner into middle or right deterministically based on year + requests so winner isn't always slot 0
-  const ticketCandidates =
-    rawTickets.length === 3
-      ? [rawTickets[1], rawTickets[0], rawTickets[2]]
-      : rawTickets.length === 2
-        ? [rawTickets[1], rawTickets[0]]
-        : rawTickets;
+  // Keep the same order on replay without always revealing the winner in the same slot.
+  const slotSeed = (snapshot.year ?? 0) * 31 + totals.requests * 7 + totals.total_tokens % 997;
+  const winnerSlot = rawTickets.length > 0 ? slotSeed % rawTickets.length : 0;
+  const ticketCandidates = rawTickets.map((_, index) =>
+    rawTickets[(index - winnerSlot + rawTickets.length) % rawTickets.length]
+  );
 
   const guessMode: AfterEnterModel['guessMode'] =
     ticketCandidates.length >= 3

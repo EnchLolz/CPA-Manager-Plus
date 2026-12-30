@@ -176,87 +176,158 @@ export function createOrbitalArcMaterial(
 }
 
 /**
- * Faceted smoked-obsidian optical crystal prism (Act 00 / 03 model cores / 07 / 08).
+ * Concentric Orbital Resonance Tuner Track (Act 03 · Scheme B).
+ * Shares Act 01/02's pure additive silk-glass language on a 3D tilted plane:
+ * - Multi-layer inner-dissolving silk orbit band + triple-filament crest
+ * - Orbiting luminous star-core planet with trailing silk comet wake
+ * - Hover lock-on flare + winner outer 72-tick astronomical crown
+ * - Dual radial + orbital sonic resonance pulse on solo / 3-orbit ensemble chord
  */
-export function createOpticalPrismMaterial(): THREE.ShaderMaterial {
+export function createOrbitalTunerTrackMaterial(
+  colorHex: number,
+  accentHex: number,
+  phaseOffset: number,
+  planeHalfExtent: number
+): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
     uniforms: {
       uTime: { value: 0 },
-      uSurge: { value: 0 },
-      uColorA: { value: new THREE.Color(0x60a5fa) },
-      uColorB: { value: new THREE.Color(0x22d3ee) },
-      uColorC: { value: new THREE.Color(0xa78bfa) },
-      uRimColor: { value: new THREE.Color(0xfbbf24) },
+      uColor: { value: new THREE.Color(colorHex) },
+      uAccent: { value: new THREE.Color(accentHex) },
+      uPhase: { value: phaseOffset },
+      uHalfExtent: { value: planeHalfExtent },
+      uRadius: { value: 2.2 },
+      uBandWidth: { value: 0.26 },
+      uNodeAngle: { value: phaseOffset },
+      uNodeDir: { value: 1.0 },
+      uOpacity: { value: 0 },
+      uHover: { value: 0 },
+      uFocus: { value: 1 },
+      uWinner: { value: 0 },
+      uSoloWave: { value: 0 },
       uAudioBass: { value: 0 },
-      uAudioHigh: { value: 0 },
-      uOpacity: { value: 0.9 },
     },
     vertexShader: /* glsl */ `
-      varying vec3 vNormalW;
-      varying vec3 vWorldPos;
-      varying vec3 vLocalPos;
+      uniform float uHalfExtent;
+      varying vec2 vWorldXY;
       void main() {
-        vLocalPos = position;
-        vec4 wp = modelMatrix * vec4(position, 1.0);
-        vWorldPos = wp.xyz;
-        vNormalW = normalize(mat3(modelMatrix) * normal);
-        gl_Position = projectionMatrix * viewMatrix * wp;
+        vWorldXY = (uv * 2.0 - 1.0) * uHalfExtent;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }
     `,
     fragmentShader: /* glsl */ `
+      precision highp float;
       uniform float uTime;
-      uniform float uSurge;
-      uniform vec3 uColorA;
-      uniform vec3 uColorB;
-      uniform vec3 uColorC;
-      uniform vec3 uRimColor;
-      uniform float uAudioBass;
-      uniform float uAudioHigh;
+      uniform vec3 uColor;
+      uniform vec3 uAccent;
+      uniform float uPhase;
+      uniform float uHalfExtent;
+      uniform float uRadius;
+      uniform float uBandWidth;
+      uniform float uNodeAngle;
+      uniform float uNodeDir;
       uniform float uOpacity;
+      uniform float uHover;
+      uniform float uFocus;
+      uniform float uWinner;
+      uniform float uSoloWave;
+      uniform float uAudioBass;
+      varying vec2 vWorldXY;
 
-      varying vec3 vNormalW;
-      varying vec3 vWorldPos;
-      varying vec3 vLocalPos;
+      float gaussian(float x) {
+        return exp(-x * x);
+      }
 
       void main() {
         if (uOpacity <= 0.002) discard;
-        vec3 n = normalize(vNormalW);
-        if (!gl_FrontFacing) n = -n;
-        vec3 viewDir = normalize(cameraPosition - vWorldPos);
-        float ndotv = clamp(abs(dot(n, viewDir)), 0.0, 1.0);
-        float fresnel = pow(1.0 - ndotv, 2.1);
 
-        vec3 l1 = normalize(vec3(-0.72, 0.58, 0.45));
-        vec3 l2 = normalize(vec3(0.68, -0.32, 0.62));
-        float spec1 = pow(clamp(dot(n, normalize(l1 + viewDir)), 0.0, 1.0), 48.0);
-        float spec2 = pow(clamp(dot(n, normalize(l2 + viewDir)), 0.0, 1.0), 26.0);
-        float facetDiffuse = clamp(dot(n, l1) * 0.5 + 0.5, 0.0, 1.0);
+        float r = length(vWorldXY);
+        if (r > uHalfExtent * 0.992) discard;
+        float px = max(fwidth(r), 0.008);
+        float ang = atan(vWorldXY.y, vWorldXY.x);
+        float quadFade = 1.0 - smoothstep(uHalfExtent * 0.84, uHalfExtent * 0.985, r);
 
-        float dispPhase = clamp(ndotv * 1.2 + n.x * 0.42 + n.y * 0.36 + sin(uTime * 0.55) * 0.12, 0.0, 1.0);
-        vec3 prismTint = dispPhase < 0.5
-          ? mix(uColorA, uColorB, dispPhase * 2.0)
-          : mix(uColorB, uColorC, (dispPhase - 0.5) * 2.0);
-        prismTint = mix(prismTint, uRimColor, smoothstep(0.64, 1.0, fresnel) * 0.58);
+        // 1. Multi-layer additive silk orbit ribbon (inner melts into obsidian, outer crisp triple-filament)
+        float innerR = max(0.32, uRadius - uBandWidth);
+        float u = clamp((r - innerR) / max(0.001, uRadius - innerR), 0.0, 1.0);
+        float inBand = smoothstep(innerR - px * 2.0, innerR + uBandWidth * 0.34, r)
+                     * (1.0 - smoothstep(uRadius - px * 1.15, uRadius + px * 1.15, r));
 
-        float causticCoord = vLocalPos.y * 2.4 - vLocalPos.x * 1.6 - uTime * 1.1;
-        float caustic = pow(sin(causticCoord) * 0.5 + 0.5, 7.0) * (0.28 + uAudioHigh * 0.4 + uSurge * 0.85);
+        float silkFlow = 0.72 + 0.16 * sin(ang * 2.0 - uTime * 0.45 + uPhase)
+                              + 0.12 * sin(ang * 3.0 + uTime * 0.32 - uPhase * 1.3);
+        float veil = pow(u, 1.42) * (0.20 + uHover * 0.12 + uWinner * 0.10) * silkFlow;
+        float midSheet = pow(smoothstep(0.28, 0.98, u), 1.95) * (0.16 + uHover * 0.10 + uWinner * 0.09);
+        float outerLumen = pow(smoothstep(0.62, 1.0, u), 2.35) * (0.20 + uHover * 0.12 + uWinner * 0.10);
 
-        vec3 glassBase = mix(vec3(0.018, 0.032, 0.068), prismTint * 0.25, facetDiffuse * 0.72);
-        vec3 col = glassBase;
-        col += prismTint * fresnel * (0.68 + uAudioBass * 0.3 + uSurge * 0.6);
-        col += mix(uRimColor, vec3(1.0), 0.5) * spec1 * (0.76 + uSurge * 0.45);
-        col += uColorB * spec2 * 0.34;
-        col += mix(prismTint, uRimColor, 0.45) * caustic * 0.46;
+        float crestW = max(px * 1.6, 0.018);
+        float crestMain = gaussian((r - uRadius) / crestW) * (0.58 + uHover * 0.34 + uWinner * 0.22);
+        float crestEcho = gaussian((r - (uRadius - uBandWidth * 0.22)) / (crestW * 1.65)) * (0.22 + uHover * 0.12 + uWinner * 0.08);
+        float crestInner = gaussian((r - (uRadius - uBandWidth * 0.46)) / (crestW * 2.2)) * (0.10 + uWinner * 0.07);
 
-        float centerFlash = exp(-dot(vLocalPos.xy, vLocalPos.xy) * 0.95) * uSurge * 0.8;
-        col += uRimColor * centerFlash;
+        // Soft outer atmospheric mist strictly decaying before next orbit
+        float dOut = max(0.0, r - uRadius);
+        float outerMist = exp(-dOut / (0.14 + uHover * 0.06 + uWinner * 0.09))
+                        * smoothstep(uRadius - 0.03, uRadius + 0.02, r)
+                        * (0.13 + uHover * 0.12 + uWinner * 0.12);
 
-        float alpha = clamp(uOpacity * (0.72 + fresnel * 0.28), 0.0, 0.94);
-        if (alpha <= 0.002) discard;
-        gl_FragColor = vec4(col, alpha);
+        // 2. Orbiting star-core planet + directional silk comet wake along the track
+        vec2 nodePos = vec2(cos(uNodeAngle), sin(uNodeAngle)) * uRadius;
+        float dNode = length(vWorldXY - nodePos);
+        float dAngSigned = mod((uNodeAngle - ang) * uNodeDir + 6.2831853, 6.2831853);
+        float cometTail = exp(-dAngSigned * (2.2 - uHover * 0.55)) * smoothstep(6.28, 6.18, dAngSigned);
+        float tailBand = gaussian((r - uRadius) / max(px * 2.4, 0.032)) * cometTail * (0.52 + uHover * 0.36 + uWinner * 0.24);
+
+        float nodeSize = 0.11 + uHover * 0.045 + uWinner * 0.035;
+        float nodePin = exp(-pow(dNode / (nodeSize * 0.42), 2.0)) * (1.15 + uHover * 0.45 + uWinner * 0.32 + uAudioBass * 0.14);
+        float nodeHalo = exp(-dNode / (nodeSize * 2.25)) * (0.34 + uHover * 0.24 + uWinner * 0.18);
+        // Subtle 4-point diamond diffraction glint around the locked/winner star-core
+        vec2 dn = vWorldXY - nodePos;
+        float cA = cos(-uNodeAngle);
+        float sA = sin(-uNodeAngle);
+        vec2 rn = vec2(dn.x * cA - dn.y * sA, dn.x * sA + dn.y * cA);
+        float spikeA = exp(-abs(rn.y) / max(px * 1.8, 0.015)) * exp(-abs(rn.x) / (nodeSize * 3.8));
+        float spikeB = exp(-abs(rn.x) / max(px * 1.8, 0.015)) * exp(-abs(rn.y) / (nodeSize * 3.8));
+        float nodeCross = (spikeA + spikeB) * (0.14 + uHover * 0.38 + uWinner * 0.32);
+
+        // 3. Winner reveal precision astronomical crown (outer hairline + 72 rotating star-dial ticks)
+        float crownR = uRadius + 0.24;
+        float crownArc = gaussian((r - crownR) / max(px * 1.65, 0.015)) * uWinner * 0.42;
+        float tickWave = smoothstep(0.68, 0.95, cos((ang - uTime * 0.12) * 72.0));
+        float crownTicks = gaussian((r - (uRadius + 0.36)) / max(px * 2.3, 0.024)) * tickWave * uWinner * 0.34;
+
+        // 4. Dual sonic resonance pulse (radial wave + orbital ring flash racing from the planet)
+        float waveP = clamp(uSoloWave, 0.0, 1.0);
+        float waveVis = step(0.001, waveP) * (1.0 - step(0.999, waveP));
+        float waveR = uRadius + (1.0 - pow(1.0 - waveP, 2.2)) * 0.72;
+        float radialWave = gaussian((r - waveR) / max(px * 2.4, 0.032))
+                         * pow(1.0 - waveP, 1.45) * sin(waveP * 3.1415926) * 0.85 * waveVis;
+        float angDist = abs(atan(sin(ang - uNodeAngle), cos(ang - uNodeAngle)));
+        float arcWaveDist = abs(angDist - waveP * 3.1415926);
+        float orbitWave = gaussian((r - uRadius) / max(px * 2.6, 0.036))
+                        * gaussian(arcWaveDist / 0.28) * sin(waveP * 3.1415926) * 0.95 * waveVis;
+
+        vec3 richTone = uColor * 1.10;
+        vec3 highlightTone = mix(uColor, vec3(0.94, 0.98, 1.0), 0.42);
+        vec3 crownTone = mix(uColor, uAccent, 0.50);
+
+        vec3 col = vec3(0.0);
+        col += richTone * (veil + midSheet) * inBand;
+        col += mix(uColor, highlightTone, 0.36) * outerLumen * inBand;
+        col += highlightTone * (crestMain + crestEcho + crestInner + tailBand);
+        col += mix(uColor, vec3(0.90, 0.96, 1.0), 0.20) * outerMist;
+        col += mix(uColor, vec3(0.98, 0.99, 1.0), 0.68) * (nodePin + nodeCross);
+        col += mix(uColor, highlightTone, 0.32) * nodeHalo;
+        col += mix(crownTone, vec3(1.0, 0.97, 0.90), 0.22) * (crownArc + crownTicks);
+        col += mix(uColor, vec3(0.96, 0.99, 1.0), 0.42) * (radialWave + orbitWave);
+
+        col *= uFocus * quadFade * uOpacity;
+        float outAlpha = clamp(max(col.r, max(col.g, col.b)), 0.0, 0.96);
+        if (outAlpha <= 0.002) discard;
+        gl_FragColor = vec4(col, outAlpha);
       }
     `,
   });

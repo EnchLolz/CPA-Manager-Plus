@@ -9,6 +9,7 @@ import {
   ContextScaleScene,
   EnsemblePolyphonyScene,
   FirstLightStageScene,
+  GuessLeadStageScene,
   OvertureCastScene,
   PeakDayStageScene,
 } from './TheaterScenes';
@@ -108,8 +109,14 @@ export default function AnnualStoryPage() {
 
   // Interactive Beat States (reset cleanly when snapshot_id changes!)
   const [guessedModel, setGuessedModel] = useState<string | null>(null);
+  const [guessHoverModel, setGuessHoverModel] = useState<string | null>(null);
   const [soloModelName, setSoloModelName] = useState<string | null>(null);
   const [soloPulseNonce, setSoloPulseNonce] = useState(0);
+  const [guessEnsembleNonce, setGuessEnsembleNonce] = useState(0);
+  const guessHitRef = useRef<((x: number, y: number) => string | null) | null>(null);
+  const guessArenaRef = useRef<HTMLDivElement | null>(null);
+  const guessTetherRef = useRef<((anchor: { x: number; y: number; color: string } | null) => void) | null>(null);
+  const lastHoverAuditionRef = useRef<{ name: string | null; at: number }>({ name: null, at: 0 });
   const [userSelectedDayHour, setUserSelectedDayHour] = useState<number | null>(null);
   const [showMemoryInput, setShowMemoryInput] = useState(false);
   const [memoryNote, setMemoryNote] = useState('');
@@ -169,8 +176,10 @@ export default function AnnualStoryPage() {
     setScaleLens('total');
     setScalePreviewLens(null);
     setGuessedModel(null);
+    setGuessHoverModel(null);
     setSoloModelName(null);
     setSoloPulseNonce(0);
+    setGuessEnsembleNonce(0);
     setSignaturePlayNonce(0);
     setUserSelectedDayHour(null);
     setShowMemoryInput(false);
@@ -286,7 +295,9 @@ export default function AnnualStoryPage() {
     if (!model?.hasData || !autoPlay || isPaused || exportKind !== null || showMemoryInput) return;
     if (sceneIndex === 0 || sceneIndex >= AFTER_ENTER_SCENES.length - 1) return;
     // Pause auto-advance on guess scene until user picks or skips manually
-    if (currentScene === 'guess_lead' && !guessedModel) return;
+    if (currentScene === 'guess_lead' && (
+      guessHoverModel !== null || (!guessedModel && (model?.ticketCandidates.length ?? 0) > 1)
+    )) return;
     // Gently hold auto-advance while user is actively scrubbing/inspecting Act 01 or Act 02
     if (currentScene === 'first_light' && isFirstLightInteracting) return;
     if (currentScene === 'scale' && (scalePreviewLens !== null || scaleLens !== 'total')) return;
@@ -307,10 +318,12 @@ export default function AnnualStoryPage() {
     beginFirstLightHandoff,
     currentScene,
     exportKind,
+    guessHoverModel,
     guessedModel,
     isFirstLightInteracting,
     isPaused,
     model?.hasData,
+    model?.ticketCandidates.length,
     reducedMotion,
     scaleLens,
     scalePreviewLens,
@@ -366,6 +379,7 @@ export default function AnnualStoryPage() {
       }
       setIsFirstLightInteracting(false);
       setScalePreviewLens(null);
+      setGuessHoverModel(null);
       if (clamped > 0) {
         scoreRef.current?.unlockAndStart(AFTER_ENTER_SCENES[clamped].id);
       }
@@ -689,8 +703,14 @@ export default function AnnualStoryPage() {
           firstLightExitStartedAt={firstLightExitStartedAt}
           firstLightPeakRef={firstLightPeakRef}
           guessedModel={guessedModel}
+          guessHoverModel={guessHoverModel}
+          guessFocusModel={soloModelName ?? model.topModel?.name ?? null}
+          guessHitRef={guessHitRef}
+          guessArenaRef={guessArenaRef}
+          guessTetherRef={guessTetherRef}
           soloModelName={soloModelName}
           soloPulseNonce={soloPulseNonce}
+          guessEnsembleNonce={guessEnsembleNonce}
           selectedDayHour={selectedDayHour}
           receiptPricingRevealed={showReceiptPricing}
           signaturePlayNonce={signaturePlayNonce}
@@ -904,93 +924,58 @@ export default function AnnualStoryPage() {
             />
           )}
 
-          {/* ACT 03 · GUESS THE LEAD */}
+          {/* ACT 03 · GUESS THE LEAD (Scheme B: 3D Tilted Concentric Orbital Resonance Tuner) */}
           {currentScene === 'guess_lead' && (
-            <section className={`${styles.sceneFrame} ${styles.sceneFrameInteractive}`}>
-              <span className={styles.kicker}>03 · {t('wrapped_story.scene_03_name')}</span>
-              <h1 className={styles.heroStatement}>
-                {model.guessMode === 'solo'
-                  ? t('wrapped_story.guess_solo_title', { model: model.topModel?.name ?? '' })
-                  : t('wrapped_story.guess_title', { count: model.distinctModels })}
-              </h1>
-              <p className={styles.subStatement}>
-                {!guessedModel
-                  ? t('wrapped_story.guess_subtitle_prompt')
-                  : guessedModel === model.topModel?.name
-                    ? t('wrapped_story.guess_right_feedback')
-                    : model.hasCallVsTokenInversion && guessedModel === model.callLeader?.name
-                      ? t('wrapped_story.guess_wrong_inversion_feedback')
-                      : t('wrapped_story.guess_wrong_generic_feedback')}
-              </p>
-
-              <div className={styles.ticketsRow}>
-                {model.ticketCandidates.map((cand, idx) => {
-                  const revealed = Boolean(guessedModel) || model.guessMode === 'solo';
-                  return (
-                    <button
-                      key={cand.model.name}
-                      type="button"
-                      className={styles.ticketCard}
-                      data-winner={revealed && cand.isWinner ? 'true' : 'false'}
-                      data-dimmed={revealed && !cand.isWinner ? 'true' : 'false'}
-                      onClick={() => {
-                        if (!guessedModel) {
-                          setGuessedModel(cand.model.name);
-                          scoreRef.current?.playTicketPunch();
-                        } else {
-                          setSoloModelName(cand.model.name);
-                          setSoloPulseNonce((n) => n + 1);
-                          scoreRef.current?.playModelSolo(cand.instrumentIndex);
-                        }
-                      }}
-                    >
-                      <div className={styles.ticketStubHeader}>
-                        <span>TICKET 0{idx + 1}</span>
-                        <span
-                          className={styles.ticketDot}
-                          style={{ background: cand.colorHex }}
-                        />
-                      </div>
-                      <div className={styles.ticketModelName}>{cand.model.name}</div>
-                      {revealed ? (
-                        <div className={styles.ticketRevealStat}>
-                          <span>
-                            {cand.model.calls.toLocaleString(i18n.language)} {t('wrapped_story.calls_unit')}
-                          </span>
-                          <span className={styles.ticketRevealPct}>
-                            {cand.model.share_pct.toFixed(1)}%
-                          </span>
-                        </div>
-                      ) : (
-                        <div className={styles.ticketRevealStat}>
-                          <span>{t('wrapped_story.ticket_click_to_guess')}</span>
-                          <span>→</span>
-                        </div>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {(guessedModel || model.guessMode === 'solo') && model.ticketCandidates.length > 1 && (
-                <div className={styles.soloRow}>
-                  {model.ticketCandidates.map((cand) => (
-                    <button
-                      key={`solo-${cand.model.name}`}
-                      type="button"
-                      className={styles.lensPill}
-                      onClick={() => {
-                        setSoloModelName(cand.model.name);
-                        setSoloPulseNonce((n) => n + 1);
-                        scoreRef.current?.playModelSolo(cand.instrumentIndex);
-                      }}
-                    >
-                      ♪ {t('wrapped_story.audition_solo', { name: cand.model.name.slice(0, 18) })}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </section>
+            <GuessLeadStageScene
+              model={model}
+              guessedModel={guessedModel}
+              hoveredModel={guessHoverModel}
+              soloModelName={soloModelName}
+              reducedMotion={reducedMotion}
+              arenaRef={guessArenaRef}
+              tetherRef={guessTetherRef}
+              hitTestOrb={(x, y) => guessHitRef.current?.(x, y) ?? null}
+              onHoverModel={(nextName) => {
+                setGuessHoverModel(nextName);
+                if (!nextName) {
+                  lastHoverAuditionRef.current.name = null;
+                  return;
+                }
+                const nowMs = performance.now();
+                if (
+                  lastHoverAuditionRef.current.name !== nextName &&
+                  nowMs - lastHoverAuditionRef.current.at > 180
+                ) {
+                  const cand = model.ticketCandidates.find((c) => c.model.name === nextName);
+                  if (cand) {
+                    lastHoverAuditionRef.current = { name: nextName, at: nowMs };
+                    scoreRef.current?.playModelHoverHint(cand.instrumentIndex);
+                  }
+                }
+              }}
+              onInteractCandidate={(modelName, instrumentIndex) => {
+                if (!guessedModel && model.guessMode !== 'solo') {
+                  setGuessedModel(modelName);
+                  setSoloModelName(model.topModel?.name ?? modelName);
+                  scoreRef.current?.playTicketPunch();
+                } else {
+                  setSoloModelName(modelName);
+                  setSoloPulseNonce((n) => n + 1);
+                  scoreRef.current?.playModelSolo(instrumentIndex);
+                }
+              }}
+              onPlayEnsemble={() => {
+                setSoloModelName(model.topModel?.name ?? null);
+                setGuessEnsembleNonce((n) => n + 1);
+                const ordered = [...model.ticketCandidates]
+                  .slice(0, 3)
+                  .sort((a, b) =>
+                    a.isWinner !== b.isWinner ? (a.isWinner ? -1 : 1) : b.model.share_pct - a.model.share_pct
+                  )
+                  .map((c) => c.instrumentIndex);
+                scoreRef.current?.playModelEnsemble(ordered);
+              }}
+            />
           )}
 
           {/* ACT 04 · REMEMBER THE DAY —《突然认出那一天》 */}

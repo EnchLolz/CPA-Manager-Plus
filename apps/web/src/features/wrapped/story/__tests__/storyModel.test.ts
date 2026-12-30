@@ -217,6 +217,28 @@ describe('After Enter storyModel', () => {
     expect(a.peakVsOtherActiveRatio).toBe(3.7);
   });
 
+  it('keeps the guess order stable on replay and allows the winner in every slot', () => {
+    for (const count of [2, 3]) {
+      const slots = new Set<number>();
+      const summary = makeSummary();
+      for (let offset = 0; offset < count; offset += 1) {
+        const scoped = {
+          ...summary,
+          models: summary.models.slice(0, count),
+          totals: { ...summary.totals, requests: summary.totals.requests + offset },
+        };
+        const first = buildAfterEnterModel('first', scoped, null);
+        const replay = buildAfterEnterModel('replay', scoped, null);
+        const names = first.ticketCandidates.map(({ model }) => model.name);
+        expect(names).toEqual(replay.ticketCandidates.map(({ model }) => model.name));
+        expect(new Set(names)).toEqual(new Set(scoped.models.map(({ name }) => name)));
+        expect(first.ticketCandidates.find(({ isWinner }) => isWinner)?.model.name).toBe(scoped.models[0].name);
+        slots.add(first.ticketCandidates.findIndex(({ isWinner }) => isWinner));
+      }
+      expect(slots).toEqual(new Set(Array.from({ length: count }, (_, i) => i)));
+    }
+  });
+
   it('assigns opening_guest cleanly when data is minimal', () => {
     const low = makeSummary({
       totals: {

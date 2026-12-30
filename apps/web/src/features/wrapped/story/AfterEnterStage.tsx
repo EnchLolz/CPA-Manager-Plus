@@ -11,7 +11,7 @@ import {
   createCosmicHorizonMaterial,
   createLightNeedleMaterial,
   createMachinedGlassPrismMaterial,
-  createOpticalPrismMaterial,
+  createOrbitalTunerTrackMaterial,
   createOrbitalArcMaterial,
   createPrecisionLaserMaterial,
   createPrismBeamMaterial,
@@ -45,12 +45,24 @@ export interface AfterEnterStageProps {
   scaleRingHitRef?: RefObject<((x: number, y: number) => ScaleLensId | null) | null>;
   firstLightExitStartedAt?: number | null;
   firstLightPeakRef?: RefObject<{ x: number; y: number } | null>;
-  /** Act 03: non-null once user clicks a ticket to reveal real model shares */
+  /** Act 03: non-null once user clicks an orbit or model row to reveal real model shares */
   guessedModel?: string | null;
+  /** Act 03: hovered candidate model (synced between 3D tilted orbits and index rows) */
+  guessHoverModel?: string | null;
+  /** Act 03: currently inspected/focused model after reveal */
+  guessFocusModel?: string | null;
+  /** Act 03: raycast hit-tester for direct hover/click on the 3D tilted orbits */
+  guessHitRef?: RefObject<((x: number, y: number) => string | null) | null>;
+  /** Act 03: open left orrery arena DOM rect so the 3D orbital tuner aligns cleanly */
+  guessArenaRef?: RefObject<HTMLDivElement | null>;
+  /** Act 03: 60fps imperative callback updating the optical lead-line from hovered 3D planet */
+  guessTetherRef?: RefObject<((anchor: { x: number; y: number; color: string } | null) => void) | null>;
   /** Act 03: name of model currently auditioned via solo button */
   soloModelName?: string | null;
   /** Act 03: incremented each time user clicks a model solo button */
   soloPulseNonce?: number;
+  /** Act 03: incremented when user clicks the 3-orbit ensemble resonance chord button */
+  guessEnsembleNonce?: number;
   /** Act 04: selected hour 0..23 on peak day card — glides 3D 24h sundial beam */
   selectedDayHour?: number;
   /** Act 06: true when user reveals public pricing estimate on receipt */
@@ -149,13 +161,13 @@ const SCENE_RIGS: Record<AfterEnterSceneId, SceneCameraTarget> = {
     bloomStrength: 0.24,
   },
   guess_lead: {
-    pos: [0, 0.9, 13.0],
-    look: [0, 0.35, 0],
+    pos: [0, 0.14, 10.65],
+    look: [0, 0.14, -0.8],
     fov: 42,
-    bgHex: 0x080614,
-    fogHex: 0x0d091c,
-    fogDensity: 0.024,
-    bloomStrength: 0.3,
+    bgHex: 0x03050a,
+    fogHex: 0x03050a,
+    fogDensity: 0.014,
+    bloomStrength: 0.24,
   },
   remember_day: {
     pos: [0, 1.1, 13.4],
@@ -298,7 +310,7 @@ function render2DFallback(
 ) {
   ctx.clearRect(0, 0, w, h);
   const bg = ctx.createRadialGradient(w * 0.5, h * 0.45, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.8);
-  bg.addColorStop(0, scene === 'remember_day' ? '#1c1209' : scene === 'guess_lead' ? '#120922' : '#081020');
+  bg.addColorStop(0, scene === 'remember_day' ? '#1c1209' : scene === 'guess_lead' ? '#03050a' : '#081020');
   bg.addColorStop(1, '#040710');
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, w, h);
@@ -1158,85 +1170,177 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     scaleIntroGroup.add(scaleWave);
 
     // =========================================================================
-    // ACT 03 (GUESS THE LEAD): 3D MODEL-SHARE GRAVITY ORBS ALIGNED ABOVE TICKETS
+    // ACT 03 (GUESS THE LEAD · SCHEME B): 3D TILTED CONCENTRIC ORBITAL TUNER
+    // Morphs directly from Act 02's silk ring into 3 tilted concentric silk orbits
+    // with orbiting star-core planets, hover lock-on braking, and gravity re-sort.
     // =========================================================================
     const duelGroup = new THREE.Group();
+    duelGroup.position.set(0, SCALE_RING_Y, SCALE_RING_Z);
     scene3d.add(duelGroup);
 
-    const duelCoreRaw = new THREE.OctahedronGeometry(0.55, 0);
-    const duelCoreGeo = track(duelCoreRaw.toNonIndexed());
-    duelCoreRaw.dispose();
-    duelCoreGeo.computeVertexNormals();
-    const duelRingGeo = track(new THREE.TorusGeometry(0.95, 0.018, 10, 80));
-    const duelCrownGeo = track(new THREE.TorusGeometry(1.26, 0.015, 8, 96));
-    const duelPulseGeo = track(new THREE.PlaneGeometry(2.2, 2.2));
+    const TUNER_HALF_EXTENT = 3.85;
+    const duelTrackGeo = track(new THREE.PlaneGeometry(TUNER_HALF_EXTENT * 2, TUNER_HALF_EXTENT * 2));
+
+    const candidates = initModel.ticketCandidates.slice(0, 3);
+    const sortedByShare = [...candidates].sort((a, b) =>
+      a.isWinner !== b.isWinner ? (a.isWinner ? -1 : 1) : b.model.share_pct - a.model.share_pct
+    );
+    const rankByName = new Map<string, number>();
+    sortedByShare.forEach((cand, rIdx) => rankByName.set(cand.model.name, rIdx));
+
+    const blindRadii = candidates.length === 1 ? [2.28] : candidates.length === 2 ? [2.50, 1.62] : [2.58, 1.95, 1.32];
+    const revealedRadii = candidates.length === 1 ? [2.38] : candidates.length === 2 ? [2.58, 1.62] : [2.62, 1.96, 1.32];
+    const orbitSpeeds = [0.34, -0.27, 0.43];
+    const initAngles = [0.58, 2.74, 4.78];
 
     const duelOrbs: Array<{
       name: string;
       isWinner: boolean;
       sharePct: number;
-      group: THREE.Group;
-      core: THREE.Mesh;
-      coreMat: THREE.ShaderMaterial;
-      ring: THREE.Mesh;
-      ringMat: THREE.ShaderMaterial;
-      crown: THREE.Mesh;
-      crownMat: THREE.ShaderMaterial;
-      pulseMesh: THREE.Mesh;
-      pulseMat: THREE.ShaderMaterial;
-      baseX: number;
+      rankIdx: number;
+      colorHex: number;
+      colorCss: string;
+      mesh: THREE.Mesh;
+      mat: THREE.ShaderMaterial;
+      blindRadius: number;
+      revealedRadius: number;
+      radiusSmooth: number;
+      bandSmooth: number;
+      nodeAngle: number;
+      orbitSpeed: number;
+      hoverSmooth: number;
+      opacity: number;
+      winnerSmooth: number;
+      focusSmooth: number;
       pulseAge: number;
     }> = [];
 
-    const candidates = initModel.ticketCandidates.slice(0, 3);
-    const orbXSlots = candidates.length === 1 ? [0] : candidates.length === 2 ? [-2.7, 2.7] : [-4.1, 0, 4.1];
-
     candidates.forEach((cand, idx) => {
-      const grp = new THREE.Group();
-      const baseX = orbXSlots[idx] ?? 0;
-      grp.position.set(baseX, 2.35, -0.5);
-      duelGroup.add(grp);
-
       const hex = new THREE.Color(cand.colorHex).getHex();
-      const coreMat = track(createOpticalPrismMaterial());
-      (coreMat.uniforms.uColorA.value as THREE.Color).setHex(hex);
-      (coreMat.uniforms.uColorB.value as THREE.Color).setHex(cand.isWinner ? CPAMP_PRISM.amber : CPAMP_PRISM.cyan);
-      (coreMat.uniforms.uColorC.value as THREE.Color).setHex(hex);
-      const core = new THREE.Mesh(duelCoreGeo, coreMat);
-      grp.add(core);
+      const mat = track(createOrbitalTunerTrackMaterial(hex, CPAMP_PRISM.amber, idx * 2.094, TUNER_HALF_EXTENT));
+      const speed = orbitSpeeds[idx] ?? 0.34;
+      mat.uniforms.uNodeDir.value = speed >= 0 ? 1.0 : -1.0;
+      const mesh = new THREE.Mesh(duelTrackGeo, mat);
+      mesh.position.z = (2 - idx) * 0.015;
+      mesh.renderOrder = 1;
+      duelGroup.add(mesh);
 
-      const ringMat = track(createOrbitalArcMaterial(hex, 0.62, idx * 0.3, 0.14));
-      const ring = new THREE.Mesh(duelRingGeo, ringMat);
-      ring.rotation.x = 0.55;
-      grp.add(ring);
-
-      const crownMat = track(createOrbitalArcMaterial(CPAMP_PRISM.amber, 0.85, 0, -0.1));
-      const crown = new THREE.Mesh(duelCrownGeo, crownMat);
-      crown.rotation.x = 0.35;
-      grp.add(crown);
-
-      const pulseMat = track(createShockwaveRingMaterial(hex));
-      const pulseMesh = new THREE.Mesh(duelPulseGeo, pulseMat);
-      pulseMesh.visible = false;
-      grp.add(pulseMesh);
-
+      const rankIdx = rankByName.get(cand.model.name) ?? idx;
       duelOrbs.push({
         name: cand.model.name,
         isWinner: cand.isWinner,
         sharePct: cand.model.share_pct,
-        group: grp,
-        core,
-        coreMat,
-        ring,
-        ringMat,
-        crown,
-        crownMat,
-        pulseMesh,
-        pulseMat,
-        baseX,
+        rankIdx,
+        colorHex: hex,
+        colorCss: cand.colorHex,
+        mesh,
+        mat,
+        blindRadius: blindRadii[idx] ?? 1.88,
+        revealedRadius: revealedRadii[rankIdx] ?? 1.86,
+        radiusSmooth: blindRadii[0] ?? 2.52,
+        bandSmooth: 0.28,
+        nodeAngle: initAngles[idx] ?? idx * 2.1,
+        orbitSpeed: speed,
+        hoverSmooth: 0,
+        opacity: 0,
+        winnerSmooth: 0,
+        focusSmooth: 1,
         pulseAge: 99,
       });
     });
+
+    // Living orbital stardust gliding along each tilted Act 03 silk track
+    const DUST_PER_ORB = 74;
+    const duelDustTotal = Math.max(1, duelOrbs.length * DUST_PER_ORB);
+    const duelDustMeta: Array<{
+      orbIdx: number;
+      baseAng: number;
+      radialJitter: number;
+      drift: number;
+      phase: number;
+      speed: number;
+      baseAlpha: number;
+      zOff: number;
+    }> = [];
+    const duelDustPosArr = new Float32Array(duelDustTotal * 3);
+    const duelDustColorArr = new Float32Array(duelDustTotal * 3);
+    const duelDustSizeArr = new Float32Array(duelDustTotal);
+    const duelDustAlphaArr = new Float32Array(duelDustTotal);
+    const duelDustColTmp = new THREE.Color();
+    const duelDustWhite = new THREE.Color(0xf8fafc);
+
+    for (let oi = 0; oi < duelOrbs.length; oi++) {
+      const orb = duelOrbs[oi];
+      for (let j = 0; j < DUST_PER_ORB; j++) {
+        const idx = oi * DUST_PER_ORB + j;
+        const s0 = hash01(idx, 80);
+        const s1 = hash01(idx, 81);
+        const s2 = hash01(idx, 82);
+        const s3 = hash01(idx, 83);
+        duelDustMeta.push({
+          orbIdx: oi,
+          baseAng: s0 * Math.PI * 2,
+          radialJitter: (s1 - 0.62) * 0.42,
+          drift: (s2 - 0.5) * 0.24,
+          phase: s3 * Math.PI * 2,
+          speed: 0.22 + s2 * 0.46,
+          baseAlpha: 0.24 + s1 * 0.54,
+          zOff: (s3 - 0.5) * 0.14,
+        });
+        duelDustColTmp.setHex(orb.colorHex).lerp(duelDustWhite, 0.36 + s2 * 0.52);
+        duelDustColorArr[idx * 3] = duelDustColTmp.r;
+        duelDustColorArr[idx * 3 + 1] = duelDustColTmp.g;
+        duelDustColorArr[idx * 3 + 2] = duelDustColTmp.b;
+        duelDustSizeArr[idx] = 2.6 + Math.pow(s1, 2.0) * 5.0;
+      }
+    }
+    const duelDustGeo = track(new THREE.BufferGeometry());
+    const duelDustPosAttr = new THREE.BufferAttribute(duelDustPosArr, 3);
+    const duelDustAlphaAttr = new THREE.BufferAttribute(duelDustAlphaArr, 1);
+    duelDustGeo.setAttribute('position', duelDustPosAttr);
+    duelDustGeo.setAttribute('aColor', new THREE.BufferAttribute(duelDustColorArr, 3));
+    duelDustGeo.setAttribute('aSize', new THREE.BufferAttribute(duelDustSizeArr, 1));
+    duelDustGeo.setAttribute('aAlpha', duelDustAlphaAttr);
+    const duelDustMat = track(createRingStardustMaterial());
+    const duelDustPts = new THREE.Points(duelDustGeo, duelDustMat);
+    duelDustPts.frustumCulled = false;
+    duelDustPts.renderOrder = 2;
+    duelGroup.add(duelDustPts);
+
+    const duelProjVec = new THREE.Vector3();
+    const duelUnprojA = new THREE.Vector3();
+    const duelUnprojB = new THREE.Vector3();
+    const duelNodeWorld = new THREE.Vector3();
+    const guessHitRef = propsRef.current.guessHitRef;
+    if (guessHitRef) {
+      guessHitRef.current = (clientX, clientY) => {
+        if (propsRef.current.scene !== 'guess_lead' || !duelGroup.visible || duelAlpha < 0.25) return null;
+        const rect = host.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return null;
+        pointerNdc.set(((clientX - rect.left) / rect.width) * 2 - 1, 1 - ((clientY - rect.top) / rect.height) * 2);
+        ringRaycaster.setFromCamera(pointerNdc, camera);
+        inverseRingTransform.copy(duelGroup.matrixWorld).invert();
+        localRay.copy(ringRaycaster.ray).applyMatrix4(inverseRingTransform);
+        if (!localRay.intersectPlane(ringPlane, localHit)) return null;
+        const hitR = Math.hypot(localHit.x, localHit.y);
+        let bestName: string | null = null;
+        let bestScore = Infinity;
+        for (const orb of duelOrbs) {
+          if (orb.opacity < 0.16) continue;
+          const nx = Math.cos(orb.nodeAngle) * orb.radiusSmooth;
+          const ny = Math.sin(orb.nodeAngle) * orb.radiusSmooth;
+          const dNode = Math.hypot(localHit.x - nx, localHit.y - ny);
+          const dRing = Math.abs(hitR - orb.radiusSmooth);
+          const score = Math.min(dNode * 0.65, dRing);
+          const maxTol = Math.max(0.32, orb.bandSmooth * 1.12);
+          if (score <= maxTol && score < bestScore) {
+            bestScore = score;
+            bestName = orb.name;
+          }
+        }
+        return bestName;
+      };
+    }
 
     // =========================================================================
     // ACT 04 (REMEMBER THE DAY): INTERACTIVE 24-HOUR CELESTIAL SUNDIAL ARCH
@@ -1430,6 +1534,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     const initScene = propsRef.current.scene;
     let prevLens: ScaleLensId = propsRef.current.scaleLens ?? 'total';
     let prevSoloNonce = propsRef.current.soloPulseNonce ?? 0;
+    let prevEnsembleNonce = propsRef.current.guessEnsembleNonce ?? 0;
     let prevSigNonce = propsRef.current.signaturePlayNonce ?? 0;
     let prevRevealed = Boolean(propsRef.current.guessedModel);
     let prevKeycapPress = 0;
@@ -1439,7 +1544,12 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     let warpPulse = 0;
 
     const isTheaterScene = (sc: AfterEnterSceneId) =>
-      sc === 'overture' || sc === 'first_light' || sc === 'scale' || sc === 'remember_day' || sc === 'polyphony';
+      sc === 'overture' ||
+      sc === 'first_light' ||
+      sc === 'scale' ||
+      sc === 'guess_lead' ||
+      sc === 'remember_day' ||
+      sc === 'polyphony';
 
     // Continuous per-layer alphas (ZERO boolean pops!)
     const initDir: VisualDirectionId = propsRef.current.visualDirection ?? 'orbital';
@@ -1496,6 +1606,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     let signalAttrAlpha = 0;
 
     let scaleIntroStartMs = initScene === 'scale' ? performance.now() : -1;
+    let duelIntroStartMs = initScene === 'guess_lead' ? performance.now() : -1;
     let duelAlpha = initScene === 'guess_lead' ? 1 : 0;
     let sundialAlpha = 0;
     let burstAlpha = 0;
@@ -1552,10 +1663,14 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           scaleIntroStartMs = performance.now();
           attrRotZ = 0;
         }
+        if (cur.scene === 'guess_lead') {
+          duelIntroStartMs = performance.now();
+        }
         if (!cur.reducedMotion) {
           const isCalmHandoff =
             (prevScene === 'overture' && cur.scene === 'first_light') ||
-            (prevScene === 'first_light' && cur.scene === 'scale');
+            (prevScene === 'first_light' && cur.scene === 'scale') ||
+            (prevScene === 'scale' && cur.scene === 'guess_lead');
           if (!isCalmHandoff) {
             warpPulse = Math.min(0.85, warpPulse + 0.48);
             lensWaveAge = 0;
@@ -1587,6 +1702,12 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         prevSoloNonce = cur.soloPulseNonce ?? 0;
         duelOrbs.forEach((orb) => {
           if (orb.name === cur.soloModelName) orb.pulseAge = 0;
+        });
+      }
+      if ((cur.guessEnsembleNonce ?? 0) !== prevEnsembleNonce) {
+        prevEnsembleNonce = cur.guessEnsembleNonce ?? 0;
+        duelOrbs.forEach((orb) => {
+          orb.pulseAge = -orb.rankIdx * 0.22;
         });
       }
 
@@ -1692,7 +1813,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       const targetStarOpacity =
         cur.scene === 'overture'
           ? THREE.MathUtils.lerp(0.36, 0.44, collapseProgress)
-          : cur.scene === 'first_light' || cur.scene === 'scale'
+          : cur.scene === 'first_light' || cur.scene === 'scale' || cur.scene === 'guess_lead'
             ? 0.34
             : inTheater
               ? 0.13
@@ -1703,6 +1824,8 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       coreAlpha += ((cur.scene === 'identity' || cur.scene === 'after_enter' ? 1 : 0) - coreAlpha) * fadeDamp;
       fanAlpha += (0 - fanAlpha) * fadeDamp;
       circadianAlpha += ((cur.scene === 'identity' || cur.scene === 'after_enter' ? 1 : 0) - circadianAlpha) * fadeDamp;
+      const duelIntroAge = cur.reducedMotion || duelIntroStartMs < 0 ? 10 : Math.max(0, (now - duelIntroStartMs) / 1000);
+      const duelUnfold = THREE.MathUtils.smoothstep(duelIntroAge, 0, 0.55);
       const scaleRingReady = cur.scene === 'scale' && (cur.reducedMotion || scaleIntroAge >= SCALE_RING_REVEAL_S);
       attrAlpha += ((scaleRingReady ? 1 : 0) - attrAlpha) * (scaleRingReady ? 1 - Math.exp(-6.5 * rawDt) : fadeDamp);
       signalAttrAlpha += (0 - signalAttrAlpha) * fadeDamp;
@@ -1716,7 +1839,12 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       let targetSpotX = 0.5;
       let targetSpotY = 0.54;
       let targetConeMode = 0;
-      if (cur.scene === 'overture' || cur.scene === 'first_light' || cur.scene === 'scale') {
+      if (
+        cur.scene === 'overture' ||
+        cur.scene === 'first_light' ||
+        cur.scene === 'scale' ||
+        cur.scene === 'guess_lead'
+      ) {
         targetSpotX = 0.5 + Math.sin(elapsed * 0.16) * 0.03;
         targetSpotY = cur.scene === 'overture' ? 0.52 : 0.72;
         targetConeMode = 3;
@@ -1725,6 +1853,9 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         if (cur.scene === 'scale') {
           const tint = attrArcs.find((arc) => arc.id === activeLens);
           if (tint) targetTheaterA.lerp(selectedWashColor.setHex(tint.colorHex), 0.1);
+        } else if (cur.scene === 'guess_lead' && isDuelRevealed) {
+          const winnerOrb = duelOrbs.find((o) => o.isWinner);
+          if (winnerOrb) targetTheaterA.lerp(selectedWashColor.setHex(winnerOrb.colorHex), 0.1);
         }
       } else if (cur.scene === 'remember_day') {
         const hourNorm = Math.max(0, Math.min(23, cur.selectedDayHour ?? cur.model.peakDayHourPeak)) / 23;
@@ -2095,9 +2226,15 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           ? Math.min(0.9, (ringVisW * 0.455) / 3.92)
           : Math.min(0.9, (ringVisW * 0.42) / 3.92, (ringVisH * 0.378) / 3.92);
 
-        attributionGroup.position.y = isPortraitRing ? SCALE_RING_Y + 0.82 : SCALE_RING_Y;
-        attributionGroup.rotation.z = attrRotZ;
-        attributionGroup.scale.setScalar(responsiveRingScale * unfurlScale * (0.9 + 0.1 * attrAlpha));
+        const handoffToDuel = cur.scene === 'guess_lead' && !cur.reducedMotion ? duelUnfold : 0;
+        const baseRingY = isPortraitRing ? SCALE_RING_Y + 0.82 : SCALE_RING_Y;
+        attributionGroup.position.x = THREE.MathUtils.lerp(0, duelGroup.position.x, handoffToDuel);
+        attributionGroup.position.y = THREE.MathUtils.lerp(baseRingY, duelGroup.position.y, handoffToDuel);
+        attributionGroup.rotation.x = THREE.MathUtils.lerp(0, -0.56, handoffToDuel);
+        attributionGroup.rotation.y = THREE.MathUtils.lerp(0, 0.14, handoffToDuel);
+        attributionGroup.rotation.z = attrRotZ - handoffToDuel * 0.18;
+        const handoffScale = 1 - handoffToDuel * 0.18;
+        attributionGroup.scale.setScalar(responsiveRingScale * unfurlScale * (0.9 + 0.1 * attrAlpha) * handoffScale);
 
         attrDialTicks.rotation.z = cur.reducedMotion ? 0 : -elapsed * 0.022;
         attrDialMat.opacity = attrAlpha * 0.25 * THREE.MathUtils.smoothstep(unfoldAge, 0.14, 0.9);
@@ -2170,58 +2307,194 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       }
 
       // -----------------------------------------------------------------------
-      // ACT 03: 3D MODEL-SHARE GRAVITY ORBS (MORPHS TO REAL SHARE ON REVEAL!)
+      // ACT 03 (SCHEME B): 3D TILTED CONCENTRIC ORBITAL RESONANCE TUNER
       // -----------------------------------------------------------------------
       duelGroup.visible = duelAlpha > 0.004;
       if (duelGroup.visible) {
-        const maxShare = Math.max(1, ...duelOrbs.map((o) => o.sharePct));
+        const orbDamp = cur.reducedMotion ? 1 : 1 - Math.exp(-5.8 * rawDt);
+        const isNarrow = camera.aspect < 0.78;
+        const hostRect = host.getBoundingClientRect();
+
+        // Project DOM .guessArena into z = SCALE_RING_Z world space so the tilted orrery sits cleanly
+        let arenaCenterX = isNarrow ? 0 : -1.45;
+        let arenaCenterY = isNarrow ? 1.5 : 0.14;
+        let arenaWidth = isNarrow ? 4.4 : 5.6;
+        let arenaHeight = isNarrow ? 2.4 : 4.5;
+
+        const arenaEl = cur.guessArenaRef?.current;
+        if (arenaEl && hostRect.width > 0 && hostRect.height > 0) {
+          const arenaRect = arenaEl.getBoundingClientRect();
+          if (arenaRect.width > 40 && arenaRect.height > 40) {
+            camera.updateMatrixWorld();
+            duelProjVec.set(0, 0, SCALE_RING_Z).project(camera);
+            const ndcZ = duelProjVec.z;
+            const leftNdc = ((arenaRect.left - hostRect.left) / hostRect.width) * 2 - 1;
+            const rightNdc = ((arenaRect.right - hostRect.left) / hostRect.width) * 2 - 1;
+            const topNdc = 1 - ((arenaRect.top - hostRect.top) / hostRect.height) * 2;
+            const botNdc = 1 - ((arenaRect.bottom - hostRect.top) / hostRect.height) * 2;
+            duelUnprojA.set(leftNdc, topNdc, ndcZ).unproject(camera);
+            duelUnprojB.set(rightNdc, botNdc, ndcZ).unproject(camera);
+            arenaCenterX = (duelUnprojA.x + duelUnprojB.x) * 0.5;
+            arenaCenterY = (duelUnprojA.y + duelUnprojB.y) * 0.5;
+            arenaWidth = Math.max(1.4, duelUnprojB.x - duelUnprojA.x);
+            arenaHeight = Math.max(1.2, duelUnprojA.y - duelUnprojB.y);
+          }
+        }
+
+        const fissionP = cur.reducedMotion ? 1 : THREE.MathUtils.smoothstep(duelIntroAge, 0, 0.92);
+        const hoverName = cur.guessHoverModel ?? null;
+        const focusName = isDuelRevealed ? (cur.guessFocusModel ?? null) : null;
+        const activeTargetName = hoverName ?? focusName;
+
+        // Fit outermost orbit + winner 72-tick crown comfortably inside arena with breathing room
+        const outerExtent = 3.08;
+        const maxScaleX = (arenaWidth * (isNarrow ? 0.48 : 0.46)) / outerExtent;
+        const maxScaleY = (arenaHeight * (isNarrow ? 0.54 : 0.50)) / (outerExtent * 0.82);
+        const targetGroupScale = THREE.MathUtils.clamp(Math.min(maxScaleX, maxScaleY), 0.36, 1.06);
+
+        const targetTiltX = (isNarrow ? -0.50 : -0.58) + (hoverName ? 0.08 : 0) + (cur.reducedMotion ? 0 : Math.sin(elapsed * 0.35) * 0.02);
+        const targetTiltY = (isNarrow ? 0.06 : 0.16) + (cur.reducedMotion ? 0 : Math.cos(elapsed * 0.28) * 0.03);
+        const targetTiltZ = isNarrow ? -0.10 : -0.22;
+
+        if (duelIntroAge < 0.05 && !cur.reducedMotion) {
+          duelGroup.position.set(arenaCenterX, arenaCenterY, SCALE_RING_Z);
+          duelGroup.rotation.set(-0.34, 0.08, -0.12);
+          duelGroup.scale.setScalar(targetGroupScale * 0.96);
+        } else {
+          duelGroup.position.x += (arenaCenterX - duelGroup.position.x) * orbDamp;
+          duelGroup.position.y += (arenaCenterY - duelGroup.position.y) * orbDamp;
+          duelGroup.rotation.x += (targetTiltX - duelGroup.rotation.x) * orbDamp;
+          duelGroup.rotation.y += (targetTiltY - duelGroup.rotation.y) * orbDamp;
+          duelGroup.rotation.z += (targetTiltZ - duelGroup.rotation.z) * orbDamp;
+          const nextScale = duelGroup.scale.x + (targetGroupScale - duelGroup.scale.x) * orbDamp;
+          duelGroup.scale.setScalar(nextScale);
+        }
+
+        const fissionOriginR = blindRadii[0] ?? 2.52;
+        let hoveredAnchor: { x: number; y: number; color: string } | null = null;
+
         duelOrbs.forEach((orb, idx) => {
-          if (orb.pulseAge < 2.0) orb.pulseAge += rawDt;
+          if (orb.pulseAge < 2.2) orb.pulseAge += rawDt;
 
-          const relShare = orb.sharePct / maxShare;
-          const targetScale = isDuelRevealed
-            ? orb.isWinner
-              ? 1.12
-              : 0.52 + relShare * 0.38
-            : 0.78;
-          const targetY = isDuelRevealed
-            ? orb.isWinner
-              ? 3.22
-              : 2.85
-            : 3.02 + Math.sin(elapsed * 1.4 + idx * 1.9) * 0.08;
+          const isHovered = hoverName === orb.name;
+          const isInspected = activeTargetName === orb.name;
+          const isWinnerRevealed = isDuelRevealed && orb.isWinner;
 
-          orb.group.position.y += (targetY - orb.group.position.y) * camDamp;
-          const nextS = orb.group.scale.x + (targetScale * (0.85 + 0.15 * duelAlpha) - orb.group.scale.x) * camDamp;
-          orb.group.scale.setScalar(nextS);
+          // Smoothly split from one Act 02 ring -> 3 blind orbits -> gravity re-sorted revealed orbits
+          const desiredR = isDuelRevealed ? orb.revealedRadius : orb.blindRadius;
+          const targetR = THREE.MathUtils.lerp(fissionOriginR, desiredR, fissionP);
+          const targetBand = isDuelRevealed
+            ? activeTargetName
+              ? isInspected
+                ? orb.isWinner
+                  ? 0.40
+                  : 0.34
+                : orb.isWinner
+                  ? 0.28
+                  : 0.20
+              : orb.isWinner
+                ? 0.40
+                : 0.22
+            : isHovered
+              ? 0.34
+              : 0.25;
 
-          const pulseBoost = orb.pulseAge < 1.3 ? Math.sin((1 - orb.pulseAge / 1.3) * Math.PI * 0.5) : 0;
-          orb.core.rotation.y += dt * (orb.isWinner && isDuelRevealed ? 0.65 : 0.35);
-          orb.core.rotation.x = 0.25;
-          orb.coreMat.uniforms.uTime.value = elapsed;
-          orb.coreMat.uniforms.uSurge.value = pulseBoost * 0.85;
-          orb.coreMat.uniforms.uAudioBass.value = smoothAudio.bass;
-          orb.coreMat.uniforms.uOpacity.value = duelAlpha * (isDuelRevealed && !orb.isWinner ? 0.62 : 0.94);
+          orb.radiusSmooth += (targetR - orb.radiusSmooth) * orbDamp;
+          orb.bandSmooth += (targetBand - orb.bandSmooth) * orbDamp;
 
-          orb.ring.rotation.z += dt * (idx % 2 === 0 ? 0.45 : -0.38);
-          orb.ringMat.uniforms.uTime.value = elapsed;
-          orb.ringMat.uniforms.uLayerAlpha.value = duelAlpha * (isDuelRevealed && !orb.isWinner ? 0.45 : 0.9);
-          orb.ringMat.uniforms.uSpotlight.value = pulseBoost + (orb.isWinner && isDuelRevealed ? 0.45 : 0);
+          // Single clear focal orbit: when another rank is inspected, even the winner crown dims politely
+          const targetHover = isHovered ? 1 : 0;
+          const targetWinner = isWinnerRevealed
+            ? activeTargetName && !isInspected
+              ? 0.28
+              : 1
+            : 0;
+          const targetFocus = isDuelRevealed
+            ? activeTargetName
+              ? isInspected
+                ? 1.24
+                : orb.isWinner
+                  ? 0.42
+                  : 0.32
+              : orb.isWinner
+                ? 1.14
+                : 0.56
+            : hoverName
+              ? isHovered
+                ? 1.22
+                : 0.38
+              : 0.94;
 
-          orb.crown.rotation.z -= dt * 0.32;
-          orb.crownMat.uniforms.uTime.value = elapsed;
-          orb.crownMat.uniforms.uLayerAlpha.value = duelAlpha * (orb.isWinner && isDuelRevealed ? 0.92 : 0.0);
+          orb.hoverSmooth += (targetHover - orb.hoverSmooth) * orbDamp;
+          orb.winnerSmooth += (targetWinner - orb.winnerSmooth) * orbDamp;
+          orb.focusSmooth += (targetFocus - orb.focusSmooth) * orbDamp;
 
-          if (orb.pulseAge < 1.4 && !cur.reducedMotion) {
-            const pt = orb.pulseAge / 1.4;
-            orb.pulseMesh.visible = true;
-            orb.pulseMesh.lookAt(camera.position);
-            orb.pulseMesh.scale.setScalar(0.5 + (1 - Math.pow(1 - pt, 3)) * 2.8);
-            orb.pulseMat.uniforms.uOpacity.value = Math.pow(1 - pt, 1.8) * 0.72 * duelAlpha;
-            orb.pulseMat.uniforms.uTime.value = elapsed;
-          } else {
-            orb.pulseMesh.visible = false;
+          if (!cur.reducedMotion) {
+            const brake = Math.max(0.03, 1 - orb.hoverSmooth * 0.97);
+            const otherSlow = hoverName && !isHovered ? 0.42 : 1.0;
+            orb.nodeAngle += orb.orbitSpeed * brake * otherSlow * dt;
+          }
+
+          const soloWaveP = !cur.reducedMotion && orb.pulseAge >= 0 && orb.pulseAge < 1.35 ? orb.pulseAge / 1.35 : 0;
+          const arrive = cur.reducedMotion ? 1 : THREE.MathUtils.smoothstep(duelIntroAge - idx * 0.06, 0, 0.52);
+          orb.opacity = duelAlpha * arrive;
+
+          orb.mat.uniforms.uTime.value = cur.reducedMotion ? 0 : elapsed;
+          orb.mat.uniforms.uRadius.value = orb.radiusSmooth;
+          orb.mat.uniforms.uBandWidth.value = orb.bandSmooth;
+          orb.mat.uniforms.uNodeAngle.value = orb.nodeAngle;
+          orb.mat.uniforms.uOpacity.value = orb.opacity;
+          orb.mat.uniforms.uHover.value = orb.hoverSmooth;
+          orb.mat.uniforms.uFocus.value = orb.focusSmooth;
+          orb.mat.uniforms.uWinner.value = orb.winnerSmooth;
+          orb.mat.uniforms.uSoloWave.value = soloWaveP;
+          orb.mat.uniforms.uAudioBass.value = smoothAudio.bass;
+
+          if (isHovered && !isNarrow && hostRect.width > 0 && hostRect.height > 0) {
+            duelGroup.updateMatrixWorld();
+            duelNodeWorld
+              .set(Math.cos(orb.nodeAngle) * orb.radiusSmooth, Math.sin(orb.nodeAngle) * orb.radiusSmooth, orb.mesh.position.z)
+              .applyMatrix4(duelGroup.matrixWorld)
+              .project(camera);
+            hoveredAnchor = {
+              x: hostRect.left + (duelNodeWorld.x * 0.5 + 0.5) * hostRect.width,
+              y: hostRect.top + (-duelNodeWorld.y * 0.5 + 0.5) * hostRect.height,
+              color: orb.colorCss,
+            };
           }
         });
+
+        cur.guessTetherRef?.current?.(hoveredAnchor);
+
+        // Update living orbital stardust streaming along all 3 tilted silk tracks
+        duelDustMat.uniforms.uPixelRatio.value = renderer.getPixelRatio();
+        duelDustMat.uniforms.uLayerAlpha.value = duelAlpha;
+        for (let i = 0; i < duelDustMeta.length; i++) {
+          const dm = duelDustMeta[i];
+          const orb = duelOrbs[dm.orbIdx];
+          if (!orb) continue;
+          const speedMod = 1 - orb.hoverSmooth * 0.72;
+          const ang = dm.baseAng + (cur.reducedMotion ? 0 : elapsed * (dm.drift + orb.orbitSpeed * 0.25) * speedMod);
+          const pulseSurge =
+            !cur.reducedMotion && orb.pulseAge >= 0 && orb.pulseAge < 1.25
+              ? Math.sin((orb.pulseAge / 1.25) * Math.PI) * 0.22
+              : 0;
+          const rLocal = orb.radiusSmooth + dm.radialJitter * (orb.bandSmooth * 2.2) + pulseSurge;
+          duelDustPosArr[i * 3] = Math.cos(ang) * rLocal;
+          duelDustPosArr[i * 3 + 1] = Math.sin(ang) * rLocal;
+          duelDustPosArr[i * 3 + 2] = dm.zOff;
+
+          const twinkle = cur.reducedMotion ? 0.84 : 0.52 + 0.48 * Math.sin(elapsed * (1.2 + dm.speed) + dm.phase);
+          duelDustAlphaArr[i] =
+            dm.baseAlpha *
+            twinkle *
+            THREE.MathUtils.clamp(orb.focusSmooth, 0.26, 1.2) *
+            (1 + orb.hoverSmooth * 0.55 + orb.winnerSmooth * 0.38 + pulseSurge * 2.4);
+        }
+        duelDustPosAttr.needsUpdate = true;
+        duelDustAlphaAttr.needsUpdate = true;
+      } else {
+        cur.guessTetherRef?.current?.(null);
       }
 
       // -----------------------------------------------------------------------
@@ -2368,6 +2641,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       window.removeEventListener('resize', handleResize);
       ro?.disconnect();
       if (ringHitRef) ringHitRef.current = null;
+      if (guessHitRef) guessHitRef.current = null;
       disposables.forEach((d) => d.dispose());
       composer?.dispose();
       renderer?.dispose();

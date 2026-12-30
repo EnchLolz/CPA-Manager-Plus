@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { formatCompactTokens } from '../model/scenes';
 import type { ScaleLensId } from './AfterEnterStage';
 import type { AfterEnterModel } from './storyModel';
-import { cpampSymbolColor } from './storyBrandIcons';
+import { cpampSymbolColor, resolveModelBrand } from './storyBrandIcons';
 import { FirstLightLiquidCanvas } from './FirstLightLiquidCanvas';
 import { buildFirstLightTimeline, nearestFirstLightDay, type FirstLightNeedle } from './firstLightTimeline';
 import {
@@ -979,6 +979,423 @@ export function ContextScaleScene({
       </div>
 
       <p className={styles.scaleRingHint}>{t('wrapped_story.scale_ring_hint')}</p>
+    </section>
+  );
+}
+
+/* ============================================================================
+ * ACT 03 · GUESS THE LEAD — Scheme B: 3D Tilted Concentric Orbital Tuner
+ * Left/top: Three.js 3-orbit silk orrery (split directly from Act 02's ring)
+ * Right/bottom: ultra-clean transparent 3-row model index + ensemble resonance
+ * ========================================================================== */
+
+export interface GuessLeadStageSceneProps {
+  model: AfterEnterModel;
+  guessedModel: string | null;
+  hoveredModel: string | null;
+  soloModelName: string | null;
+  reducedMotion: boolean;
+  arenaRef: RefObject<HTMLDivElement | null>;
+  tetherRef: RefObject<((anchor: { x: number; y: number; color: string } | null) => void) | null>;
+  hitTestOrb: (x: number, y: number) => string | null;
+  onHoverModel: (name: string | null) => void;
+  onInteractCandidate: (modelName: string, instrumentIndex: number) => void;
+  onPlayEnsemble: () => void;
+}
+
+export function GuessLeadStageScene({
+  model,
+  guessedModel,
+  hoveredModel,
+  soloModelName,
+  reducedMotion,
+  arenaRef,
+  tetherRef,
+  hitTestOrb,
+  onHoverModel,
+  onInteractCandidate,
+  onPlayEnsemble,
+}: GuessLeadStageSceneProps) {
+  const { t, i18n } = useTranslation();
+  const [hoveredOrb, setHoveredOrb] = useState<string | null>(null);
+  const stageRef = useRef<HTMLElement | null>(null);
+  const rowRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const tetherLineRef = useRef<SVGPolylineElement | null>(null);
+  const tetherDotRef = useRef<SVGCircleElement | null>(null);
+  const hoveredModelRef = useRef<string | null>(hoveredModel);
+
+  useEffect(() => {
+    hoveredModelRef.current = hoveredModel;
+    if (!hoveredModel) {
+      if (tetherLineRef.current) tetherLineRef.current.style.opacity = '0';
+      if (tetherDotRef.current) tetherDotRef.current.style.opacity = '0';
+    }
+  }, [hoveredModel]);
+
+  const revealed = Boolean(guessedModel) || model.guessMode === 'solo';
+  const hasCandidates = model.ticketCandidates.length > 0;
+
+  const baseCandidates = useMemo(() => {
+    return model.ticketCandidates.slice(0, 3).map((cand, idx) => ({
+      cand,
+      orbitIdx: idx,
+      brand: resolveModelBrand(cand.model.name),
+    }));
+  }, [model.ticketCandidates]);
+
+  // After reveal, sort rows outer->inner by real Token share to match the gravity-resorted 3D orbits 1-to-1
+  const displayCandidates = useMemo(() => {
+    if (!revealed) return baseCandidates;
+    return [...baseCandidates].sort((a, b) =>
+      a.cand.isWinner !== b.cand.isWinner
+        ? a.cand.isWinner
+          ? -1
+          : 1
+        : b.cand.model.share_pct - a.cand.model.share_pct
+    );
+  }, [baseCandidates, revealed]);
+
+  const maxSharePct = useMemo(
+    () => Math.max(1, ...baseCandidates.map((entry) => entry.cand.model.share_pct)),
+    [baseCandidates]
+  );
+
+  const topShareTotalPct = useMemo(
+    () => displayCandidates.reduce((sum, entry) => sum + entry.cand.model.share_pct, 0),
+    [displayCandidates]
+  );
+
+  // 60fps imperative SVG optical lead-line linking hovered 3D planet core -> right index row
+  useEffect(() => {
+    tetherRef.current = (anchor) => {
+      const lineEl = tetherLineRef.current;
+      const dotEl = tetherDotRef.current;
+      const stageEl = stageRef.current;
+      const targetName = hoveredModelRef.current;
+      if (!lineEl || !dotEl || !stageEl || !anchor || !targetName) {
+        if (lineEl) lineEl.style.opacity = '0';
+        if (dotEl) dotEl.style.opacity = '0';
+        return;
+      }
+      const rowEl = rowRefs.current[targetName];
+      if (!rowEl) {
+        lineEl.style.opacity = '0';
+        dotEl.style.opacity = '0';
+        return;
+      }
+      const stageRect = stageEl.getBoundingClientRect();
+      const rowRect = rowEl.getBoundingClientRect();
+      if (rowRect.left - stageRect.left < stageRect.width * 0.42) {
+        lineEl.style.opacity = '0';
+        dotEl.style.opacity = '0';
+        return;
+      }
+      const x1 = anchor.x - stageRect.left;
+      const y1 = anchor.y - stageRect.top;
+      const x3 = rowRect.left - stageRect.left - 6;
+      const y3 = rowRect.top + rowRect.height * 0.5 - stageRect.top;
+      if (x3 - x1 < 22) {
+        lineEl.style.opacity = '0';
+        dotEl.style.opacity = '0';
+        return;
+      }
+      const x2 = x3 - Math.min(44, Math.max(18, (x3 - x1) * 0.28));
+      lineEl.setAttribute(
+        'points',
+        `${x1.toFixed(1)},${y1.toFixed(1)} ${x2.toFixed(1)},${y1.toFixed(1)} ${x3.toFixed(1)},${y3.toFixed(1)}`
+      );
+      lineEl.setAttribute('stroke', anchor.color);
+      lineEl.style.opacity = '0.68';
+      dotEl.setAttribute('cx', x3.toFixed(1));
+      dotEl.setAttribute('cy', y3.toFixed(1));
+      dotEl.setAttribute('fill', anchor.color);
+      dotEl.style.opacity = '0.92';
+    };
+    return () => {
+      tetherRef.current = null;
+    };
+  }, [tetherRef]);
+
+  const titleText = !hasCandidates
+    ? t('wrapped_story.guess_no_models')
+    : model.guessMode === 'solo'
+      ? t('wrapped_story.guess_solo_title', { model: model.topModel?.name ?? '' })
+      : revealed && model.topModel
+        ? t('wrapped_story.guess_revealed_title', { model: model.topModel.name })
+        : t('wrapped_story.guess_title', { count: model.distinctModels });
+
+  const subtitleText = !hasCandidates
+    ? null
+    : !guessedModel
+      ? model.guessMode === 'solo'
+        ? t('wrapped_story.guess_reveal_hint')
+        : t('wrapped_story.guess_tuner_hint')
+      : guessedModel === model.topModel?.name
+        ? t('wrapped_story.guess_right_feedback')
+        : model.hasCallVsTokenInversion && guessedModel === model.callLeader?.name
+          ? t('wrapped_story.guess_wrong_inversion_feedback')
+          : t('wrapped_story.guess_wrong_generic_feedback');
+
+  const focusedEntry = useMemo(() => {
+    if (!revealed || displayCandidates.length === 0) return null;
+    const activeName = hoveredModel ?? soloModelName ?? model.topModel?.name ?? null;
+    const rankIdx = displayCandidates.findIndex((c) => c.cand.model.name === activeName);
+    const resolvedIdx = rankIdx >= 0 ? rankIdx : 0;
+    return { ...displayCandidates[resolvedIdx], rank: resolvedIdx + 1 };
+  }, [displayCandidates, hoveredModel, model.topModel?.name, revealed, soloModelName]);
+
+  const hoveredBlindEntry = useMemo(() => {
+    if (revealed || !hoveredModel) return null;
+    return baseCandidates.find((c) => c.cand.model.name === hoveredModel) ?? null;
+  }, [baseCandidates, hoveredModel, revealed]);
+
+  const clearHover = () => {
+    setHoveredOrb(null);
+    onHoverModel(null);
+  };
+
+  return (
+    <section
+      ref={stageRef}
+      className={styles.guessStage}
+      data-revealed={revealed ? 'true' : 'false'}
+      data-orb-hover={hoveredOrb ?? undefined}
+      data-reduced-motion={reducedMotion ? 'true' : 'false'}
+      aria-label={t('wrapped_story.scene_03_name')}
+      onPointerMove={(event) => {
+        if (event.pointerType !== 'mouse' || (event.target as Element).closest('button')) return;
+        const hit = hitTestOrb(event.clientX, event.clientY);
+        setHoveredOrb(hit);
+        onHoverModel(hit);
+      }}
+      onPointerLeave={clearHover}
+      onClick={(event) => {
+        if ((event.target as Element).closest('button')) return;
+        const hit = hitTestOrb(event.clientX, event.clientY);
+        if (!hit) return;
+        const entry = baseCandidates.find((c) => c.cand.model.name === hit);
+        if (entry) onInteractCandidate(entry.cand.model.name, entry.cand.instrumentIndex);
+      }}
+    >
+      <svg className={styles.guessTetherSvg} aria-hidden="true">
+        <polyline
+          ref={tetherLineRef}
+          className={styles.guessTetherLine}
+          fill="none"
+          strokeWidth="1.25"
+          strokeDasharray="3 4"
+        />
+        <circle ref={tetherDotRef} className={styles.guessTetherDot} r="3" />
+      </svg>
+
+      <header className={styles.guessHeader}>
+        <span className={styles.scaleKicker}>03 · {t('wrapped_story.scene_03_name')}</span>
+        <h1 className={styles.guessTitle}>{titleText}</h1>
+        {subtitleText && <p className={styles.guessSub}>{subtitleText}</p>}
+      </header>
+
+      <div className={styles.guessWorkspace}>
+        {/* Left/Top: 3D tilted concentric orbital tuner + self-contained center sanctuary readout */}
+        <div ref={arenaRef} className={styles.guessArena} data-guess-arena="true">
+          <div className={styles.guessCenterReadout} aria-live="polite">
+            {revealed && focusedEntry ? (
+              <>
+                <span
+                  className={styles.guessCenterTag}
+                  style={{ '--guess-color': focusedEntry.cand.colorHex } as CSSProperties}
+                >
+                  {focusedEntry.cand.isWinner
+                    ? t('wrapped_story.guess_rank_lead')
+                    : `#${focusedEntry.rank}`}
+                </span>
+                <span className={styles.guessCenterPct}>{focusedEntry.cand.model.share_pct.toFixed(1)}%</span>
+                <span className={styles.guessCenterSub}>
+                  {t('wrapped_story.guess_center_token_share', {
+                    tokens: formatCompactTokens(focusedEntry.cand.model.tokens, i18n.language),
+                  })}
+                </span>
+                <span className={styles.guessCenterModelRow}>
+                  {focusedEntry.brand.iconUrl ? (
+                    <img
+                      src={focusedEntry.brand.iconUrl}
+                      alt=""
+                      className={styles.guessCenterBrandIcon}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <span className={styles.guessCenterBrandMonogram} aria-hidden="true">
+                      {focusedEntry.brand.monogram}
+                    </span>
+                  )}
+                  <span className={styles.guessCenterModelName}>{focusedEntry.cand.model.name}</span>
+                </span>
+              </>
+            ) : hoveredBlindEntry ? (
+              <>
+                <span
+                  className={styles.guessMysteryRing}
+                  data-locked="true"
+                  style={{ '--guess-color': hoveredBlindEntry.cand.colorHex } as CSSProperties}
+                >
+                  {hoveredBlindEntry.brand.iconUrl ? (
+                    <img
+                      src={hoveredBlindEntry.brand.iconUrl}
+                      alt=""
+                      className={styles.guessCenterBlindIcon}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <span>{hoveredBlindEntry.brand.monogram}</span>
+                  )}
+                </span>
+                <span className={styles.guessCenterModelName}>{hoveredBlindEntry.cand.model.name}</span>
+                <span className={styles.guessCenterSub}>{t('wrapped_story.guess_center_pick_label')}</span>
+              </>
+            ) : (
+              <>
+                <span className={styles.guessMysteryRing} data-locked="false">
+                  ?
+                </span>
+                <span className={styles.guessCenterSub}>{t('wrapped_story.guess_center_blind_label')}</span>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Right/Bottom: clear Top 3 token leaderboard + subtle top-right ensemble easter egg */}
+        <div className={styles.guessIndexCol} onPointerLeave={clearHover}>
+          {hasCandidates && (
+            <div className={styles.guessIndexHeader}>
+              <span className={styles.guessIndexSummary}>
+                {revealed
+                  ? t('wrapped_story.guess_top3_summary', {
+                      count: displayCandidates.length,
+                      pct: topShareTotalPct.toFixed(1),
+                    })
+                  : t('wrapped_story.guess_pick_header', { count: model.distinctModels })}
+              </span>
+              {revealed && displayCandidates.length > 1 && (
+                <button
+                  type="button"
+                  className={styles.guessEnsembleMiniBtn}
+                  data-guess-ensemble="true"
+                  title={t('wrapped_story.guess_ensemble_btn')}
+                  aria-label={t('wrapped_story.guess_ensemble_btn')}
+                  onPointerEnter={clearHover}
+                  onClick={onPlayEnsemble}
+                >
+                  <span aria-hidden="true">♪</span>
+                  <span>{t('wrapped_story.guess_ensemble_mini')}</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className={styles.guessTrackList}>
+            {displayCandidates.map(({ cand, brand }, displayIdx) => {
+              const rank = displayIdx + 1;
+              const isWinner = revealed && cand.isWinner;
+              const isCallLeader =
+                revealed &&
+                model.hasCallVsTokenInversion &&
+                model.callLeader?.name === cand.model.name &&
+                !cand.isWinner;
+              const isUserPick =
+                revealed && model.guessMode !== 'solo' && guessedModel === cand.model.name;
+              const isHovered = hoveredModel === cand.model.name;
+              const isFocused = revealed && focusedEntry?.cand.model.name === cand.model.name;
+              const isSoloActive = revealed && soloModelName === cand.model.name;
+              const barPct = Math.max(8, Math.round((cand.model.share_pct / maxSharePct) * 100));
+              const rowStyle = { '--guess-color': cand.colorHex } as CSSProperties;
+
+              return (
+                <button
+                  key={cand.model.name}
+                  ref={(el) => {
+                    rowRefs.current[cand.model.name] = el;
+                  }}
+                  type="button"
+                  className={styles.guessTrackRow}
+                  style={rowStyle}
+                  data-candidate={cand.model.name}
+                  data-winner={isWinner ? 'true' : 'false'}
+                  data-hovered={isHovered ? 'true' : 'false'}
+                  data-focused={isFocused ? 'true' : 'false'}
+                  data-solo-active={isSoloActive ? 'true' : 'false'}
+                  onPointerEnter={(event) => {
+                    if (event.pointerType !== 'mouse') return;
+                    setHoveredOrb(null);
+                    onHoverModel(cand.model.name);
+                  }}
+                  onFocus={(event) => {
+                    if (event.currentTarget.matches(':focus-visible')) onHoverModel(cand.model.name);
+                  }}
+                  onBlur={() => onHoverModel(null)}
+                  onClick={() => onInteractCandidate(cand.model.name, cand.instrumentIndex)}
+                >
+                  <div className={styles.guessRowTop}>
+                    <span className={styles.guessBrandWrap}>
+                      {revealed ? (
+                        <span className={styles.guessRankNum}>#{rank}</span>
+                      ) : (
+                        <span className={styles.guessOrbitDot} aria-hidden="true" />
+                      )}
+                      {brand.iconUrl ? (
+                        <img src={brand.iconUrl} alt="" className={styles.guessBrandIcon} aria-hidden="true" />
+                      ) : (
+                        <span className={styles.guessBrandMonogram} aria-hidden="true">
+                          {brand.monogram}
+                        </span>
+                      )}
+                      <span className={styles.guessModelName}>{cand.model.name}</span>
+                    </span>
+
+                    {revealed ? (
+                      <span className={styles.guessSharePct}>{cand.model.share_pct.toFixed(1)}%</span>
+                    ) : (
+                      <span className={styles.guessPickCue}>
+                        <span>{t('wrapped_story.guess_pick_action')}</span>
+                        <span className={styles.guessPromptArrow} aria-hidden="true">
+                          →
+                        </span>
+                      </span>
+                    )}
+                  </div>
+
+                  {revealed && (
+                    <>
+                      <div className={styles.guessShareTrack} aria-hidden="true">
+                        <span className={styles.guessShareFill} style={{ width: `${barPct}%` }} />
+                      </div>
+                      <div className={styles.guessRowMeta}>
+                        <span className={styles.guessMetricsText}>
+                          {formatCompactTokens(cand.model.tokens, i18n.language)} Token ·{' '}
+                          {cand.model.calls.toLocaleString(i18n.language)} {t('wrapped_story.calls_unit')}
+                        </span>
+                        <span className={styles.guessBadgeGroup}>
+                          {isUserPick && (
+                            <span className={styles.guessPickedTag}>
+                              {t('wrapped_story.guess_your_pick_tag')}
+                            </span>
+                          )}
+                          {isWinner && (
+                            <span className={styles.guessWinnerTag}>{t('wrapped_story.guess_lead_badge')}</span>
+                          )}
+                          {isCallLeader && (
+                            <span className={styles.guessCallLeaderTag}>
+                              {t('wrapped_story.guess_calls_leader_tag')}
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                    </>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
     </section>
   );
 }

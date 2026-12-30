@@ -1493,6 +1493,21 @@ class Band {
     this.hit(down ? this.bank.keycapDown : this.bank.keycapUp, t, down ? 0.9 : 0.8, 'foley', { rate: 0.985 + Math.random() * 0.03 });
   }
 
+  private playInstrumentNote(kind: number, midi: number, time: number, dur: number, vel: number, pan = 0): void {
+    if (kind === 0) this.piano(midi, time, dur * 1.6, vel, { strip: 'ui', pedal: true });
+    else if (kind === 1) this.sampled(this.bank.rhodes, midi, time, dur * 1.4, vel, 'ui', { release: 0.5, pan });
+    else if (kind === 2) this.sampled(this.bank.marimba, midi, time, dur, vel, 'ui', { pan });
+    else if (kind === 3) this.sampled(this.bank.celesta, midi, time, dur * 1.6, vel * 0.85, 'ui', { release: 0.8, pan });
+    else this.sampled(this.bank.cello, midi, time, dur * 1.1, vel, 'ui', { attack: 0.06, release: 0.45, tone: 4800, pan });
+  }
+
+  modelHoverNote(instrumentIndex: number, t: number, mode: ScaleMode): void {
+    const kind = ((Math.trunc(instrumentIndex) % 5) + 5) % 5;
+    const anchorSteps = [4, 7, 9, 11, 0];
+    const midi = stepToMidi(anchorSteps[kind] ?? 4, mode);
+    this.playInstrumentNote(kind, midi, t, 0.28, 0.36);
+  }
+
   modelSolo(instrumentIndex: number, t: number, mode: ScaleMode): void {
     const kind = ((Math.trunc(instrumentIndex) % 5) + 5) % 5;
     const beat = 0.21;
@@ -1510,14 +1525,27 @@ class Band {
       const time = t + at * beat;
       const dur = lengths[i] * beat;
       const vel = i === 0 || i === 4 ? 0.7 : 0.58;
-      if (kind === 0) this.piano(midi, time, dur * 1.6, vel, { strip: 'ui', pedal: true });
-      else if (kind === 1) this.sampled(this.bank.rhodes, midi, time, dur * 1.4, vel, 'ui', { release: 0.5 });
-      else if (kind === 2) this.sampled(this.bank.marimba, midi, time, dur, vel, 'ui');
-      else if (kind === 3) this.sampled(this.bank.celesta, midi, time, dur * 1.6, vel * 0.85, 'ui', { release: 0.8 });
-      else this.sampled(this.bank.cello, midi, time, dur * 1.1, vel, 'ui', { attack: 0.06, release: 0.45, tone: 4800 });
+      this.playInstrumentNote(kind, midi, time, dur, vel);
       at += lengths[i];
     });
     this.mix.duckMusic(t, at * beat + 0.4);
+  }
+
+  modelEnsemble(instrumentIndices: readonly number[], t: number, mode: ScaleMode): void {
+    const voices = instrumentIndices.slice(0, 3);
+    if (voices.length === 0) return;
+    const chordSteps = [0, 4, 7];
+    const resolveSteps = [7, 9, 11];
+    const pans = [-0.28, 0, 0.28];
+    voices.forEach((inst, idx) => {
+      const kind = ((Math.trunc(inst) % 5) + 5) % 5;
+      const tEntry = t + idx * 0.22;
+      const pan = pans[idx] ?? 0;
+      this.playInstrumentNote(kind, stepToMidi(chordSteps[idx] ?? 4, mode), tEntry, 0.55, 0.56, pan);
+      this.playInstrumentNote(kind, stepToMidi(resolveSteps[idx] ?? 7, mode), t + 0.72 + idx * 0.06, 0.85, 0.52, pan);
+    });
+    this.sampled(this.bank.celesta, stepToMidi(14, mode), t + 0.82, 0.75, 0.34, 'ui', { release: 0.9 });
+    this.mix.duckMusic(t, 1.8);
   }
 
   ticketPunch(t: number): void {
@@ -1899,9 +1927,19 @@ export class AfterEnterScoreEngine {
     this.band.ticketPunch(this.ctx.currentTime);
   }
 
+  public playModelHoverHint(instrumentIndex: number): void {
+    if (this.audioMode === 'mute' || !this.ctx || !this.band || this.ctx.state !== 'running') return;
+    this.band.modelHoverNote(instrumentIndex, this.ctx.currentTime + 0.005, this.sceneMode());
+  }
+
   public playModelSolo(instrumentIndex: number): void {
     if (!this.ensureContextForSfx() || !this.ctx || !this.band) return;
     this.band.modelSolo(instrumentIndex, this.ctx.currentTime + 0.01, this.sceneMode());
+  }
+
+  public playModelEnsemble(instrumentIndices: readonly number[]): void {
+    if (!this.ensureContextForSfx() || !this.ctx || !this.band) return;
+    this.band.modelEnsemble(instrumentIndices, this.ctx.currentTime + 0.01, this.sceneMode());
   }
 
   public playPrinterTick(): void {
