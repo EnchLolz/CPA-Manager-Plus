@@ -31,8 +31,11 @@ const mocks = vi.hoisted(() => ({
   connectionStatus: 'connected' as 'connected' | 'connecting' | 'disconnected' | 'error',
   autoRefreshMs: '0',
   lastAccountRows: [] as MonitoringAccountRow[],
+  lastOnRefreshAll: null as (() => void | Promise<void>) | null,
+  lastHeaderRefresh: null as (() => void | Promise<void>) | null,
   loadMonitoringMetaPayload: vi.fn(),
   loadApiKeyAliases: vi.fn(async () => undefined),
+  reloadModelPrices: vi.fn(async () => undefined),
   loadHeaderSnapshots: vi.fn(async () => undefined),
   getAnalytics: vi.fn(),
 }));
@@ -115,6 +118,7 @@ vi.mock('@/entities/monitoring', async (importOriginal) => {
       loading: false,
       error: '',
       modelPrices: mocks.modelPrices,
+      reloadModelPrices: mocks.reloadModelPrices,
       apiKeyAliases: mocks.apiKeyAliases,
       apiKeyAliasesLoaded: true,
       apiKeyAliasesError: false,
@@ -131,7 +135,9 @@ vi.mock('@/features/monitoring/hooks/useHeaderSnapshotsLoader', () => ({
 }));
 
 vi.mock('@/hooks/useHeaderRefresh', () => ({
-  useHeaderRefresh: vi.fn(),
+  useHeaderRefresh: vi.fn((callback: () => void | Promise<void>) => {
+    mocks.lastHeaderRefresh = callback;
+  }),
 }));
 
 vi.mock('@/hooks/useRequestMonitoringAvailability', () => ({
@@ -210,7 +216,10 @@ vi.mock('@/features/monitoring/components/MonitoringDatabaseMaintenanceHint', ()
 }));
 
 vi.mock('@/features/monitoring/components/MonitoringFiltersPanel', () => ({
-  MonitoringFiltersPanel: () => null,
+  MonitoringFiltersPanel: (props: { onRefreshAll?: () => void | Promise<void> }) => {
+    mocks.lastOnRefreshAll = props.onRefreshAll ?? null;
+    return null;
+  },
 }));
 
 vi.mock('@/features/monitoring/components/UsageImportProgressModal', () => ({
@@ -360,7 +369,10 @@ describe('MonitoringCenterPage hot-cache invalidation reactivation', () => {
     mocks.connectionStatus = 'connected';
     mocks.autoRefreshMs = '0';
     mocks.lastAccountRows = [];
+    mocks.lastOnRefreshAll = null;
+    mocks.lastHeaderRefresh = null;
     mocks.loadApiKeyAliases.mockClear();
+    mocks.reloadModelPrices.mockClear();
     mocks.loadHeaderSnapshots.mockClear();
     mocks.loadMonitoringMetaPayload.mockReset().mockResolvedValue({
       authFiles: [{ name: 'alice.json', auth_index: 'auth-a', provider: 'codex' }],
@@ -578,5 +590,43 @@ describe('MonitoringCenterPage hot-cache invalidation reactivation', () => {
     await renderWithActivity(true);
     expect(mainReturnAttempts).toBe(2);
     expect(mocks.lastAccountRows[0]?.totalCalls).toBe(42);
+  });
+
+  it('reloads model prices on manual refresh and warm reactivation without polling prices on auto-refresh ticks', async () => {
+    mocks.autoRefreshMs = '5000';
+    await renderWithActivity(true);
+    expect(mocks.reloadModelPrices).not.toHaveBeenCalled();
+
+    // Auto-refresh interval tick refreshes monitoring data without polling model prices.
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+      await flushPromises();
+    });
+    expect(mocks.loadApiKeyAliases).toHaveBeenCalledTimes(1);
+    expect(mocks.reloadModelPrices).not.toHaveBeenCalled();
+
+    // Manual toolbar refresh and header refresh both trigger silent model price reload.
+    await act(async () => {
+      await mocks.lastOnRefreshAll?.();
+      await flushPromises();
+    });
+    expect(mocks.reloadModelPrices).toHaveBeenCalledTimes(1);
+    expect(mocks.reloadModelPrices).toHaveBeenLastCalledWith({ silent: true });
+
+    await act(async () => {
+      await mocks.lastHeaderRefresh?.();
+      await flushPromises();
+    });
+    expect(mocks.reloadModelPrices).toHaveBeenCalledTimes(2);
+    expect(mocks.reloadModelPrices).toHaveBeenLastCalledWith({ silent: true });
+
+    // Warm reactivation checks for invalidated model prices only.
+    await renderWithActivity(false);
+    await renderWithActivity(true);
+    expect(mocks.reloadModelPrices).toHaveBeenCalledTimes(3);
+    expect(mocks.reloadModelPrices).toHaveBeenLastCalledWith({
+      silent: true,
+      onlyIfInvalidated: true,
+    });
   });
 });
