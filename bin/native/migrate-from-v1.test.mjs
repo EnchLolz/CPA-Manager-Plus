@@ -3592,4 +3592,110 @@ exit 0
       )
     );
   });
+
+  it('keeps preflight --json parsing intact when cpamp emits progress lines to stderr', () => {
+    const work = makeTempDir('cpamp-migrate-stderr-progress-');
+    const fromHome = path.join(work, 'legacy');
+    const v2Home = path.join(work, 'v2');
+    const stateDir = path.join(work, 'state');
+    const systemdDir = path.join(work, 'systemd');
+    const fromDataDir = path.join(fromHome, 'data');
+    mkdirSync(fromDataDir, { recursive: true });
+    mkdirSync(path.join(v2Home, 'bin'), { recursive: true });
+    mkdirSync(systemdDir, { recursive: true });
+
+    writeFileSync(path.join(fromDataDir, 'usage.sqlite'), 'sqlite-source', { mode: 0o600 });
+    writeFileSync(path.join(fromDataDir, 'data.key'), '0123456789abcdef0123456789abcdef', { mode: 0o600 });
+    writeFileSync(path.join(fromHome, '.env'), 'CPAMP_DATA_DIR=' + fromDataDir + '\n');
+    writeFileSync(path.join(v2Home, 'cpampctl'), readFileSync(ctlScript, 'utf8'), { mode: 0o755 });
+    writeFileSync(path.join(v2Home, 'bin', 'cpamp-native-launcher'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    writeFileSync(path.join(v2Home, 'bin', 'cpamp-runtime-supervisor'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    writeFileSync(path.join(v2Home, 'bin', 'cpamp-ingress'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    writeFileSync(path.join(v2Home, 'bin', 'cli-proxy-api'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    writeFileSync(
+      path.join(v2Home, 'bin', 'cpamp'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "upgrade" && "$2" == "preflight" ]]; then
+  echo "[Upgrade] Preflight: fingerprinting source data..." >&2
+  echo "[Upgrade] Preflight: fingerprinting source data: 1.00 GiB processed · stage 10s · total 10s" >&2
+  if [[ "\${FAKE_BLOCK_PREFLIGHT:-0}" == "1" ]]; then
+    echo '{"ready":false,"blocked":["upgrade_source_version_unsupported"],"unexpectedTables":["custom_tbl"],"checks":[{"name":"source_version","status":"blocked","code":"upgrade_source_version_unsupported","detail":"unsupported custom table"}]}'
+    exit 1
+  fi
+  echo '{"ready":true,"blocked":[],"checks":[]}'
+  exit 0
+fi
+if [[ "$1" == "upgrade" && "$2" == "run" ]]; then
+  echo "[Upgrade] Backup: copying source files into bundle..." >&2
+  exit 0
+fi
+if [[ "$1" == "upgrade" && "$2" == "reconcile" ]]; then
+  echo "[Upgrade] Reconcile: comparing source and v2 databases..." >&2
+  echo '{"preflight":{"ready":true},"report":{"recorded":true,"stage":"reconcile","unacknowledgedDays":[]}}'
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 }
+    );
+
+    const blockedRes = spawnSync(
+      'bash',
+      [
+        path.join(v2Home, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        v2Home,
+        '--state-dir',
+        stateDir,
+        '--unit-dir',
+        systemdDir,
+        '--no-systemctl',
+        '--confirm',
+      ],
+      {
+        env: {
+          ...process.env,
+          CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+          FAKE_BLOCK_PREFLIGHT: '1',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.notEqual(blockedRes.status, 0);
+    assert.match(blockedRes.stderr, /\[Upgrade\] Preflight: fingerprinting source data/);
+    assert.match(blockedRes.stderr, /Preflight blocked codes:.*upgrade_source_version_unsupported/);
+    assert.match(blockedRes.stderr, /Unexpected tables \(outside verified v1\.14\.x\):.*custom_tbl/);
+
+    const okRes = spawnSync(
+      'bash',
+      [
+        path.join(v2Home, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        v2Home,
+        '--state-dir',
+        stateDir,
+        '--unit-dir',
+        systemdDir,
+        '--no-systemctl',
+        '--confirm',
+      ],
+      {
+        env: {
+          ...process.env,
+          CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(okRes.status, 0, `expected ok migration with stderr progress, got stderr:\n${okRes.stderr}`);
+    assert.match(okRes.stderr, /\[Upgrade\] Preflight: fingerprinting source data/);
+    assert.match(okRes.stderr, /\[Upgrade\] Reconcile: comparing source and v2 databases/);
+  });
 });

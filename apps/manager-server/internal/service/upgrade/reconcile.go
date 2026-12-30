@@ -308,7 +308,8 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 	if err := RequireReconcileStage(recorded, found); err != nil {
 		return ReconcileReport{}, err
 	}
-	if err := verifyCompletedMembers(ctx, paths, bundleDir, recorded); err != nil {
+	reportProgressStage(options.Progress, StageReconcileVerifyBackup)
+	if err := verifyCompletedMembers(withBundleProgress(ctx, options.Progress), paths, bundleDir, recorded); err != nil {
 		return ReconcileReport{}, err
 	}
 	targetSchema, err := copiedDatabaseSchema(ctx, targetSnapshot.DB())
@@ -316,7 +317,7 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 		return ReconcileReport{}, err
 	}
 
-	before, err := fingerprintSource(ctx, sourceRoot)
+	before, err := fingerprintSource(withByteProgress(ctx, options.Progress, StageReconcileFingerprint, 0), sourceRoot)
 	if err != nil {
 		return ReconcileReport{}, sourceFingerprintError(ctx, err,
 			"the 1.x source changed while it was being fingerprinted; nothing was compared and nothing was marked")
@@ -344,6 +345,7 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 		deferredCutoff = &cutoff
 	}
 
+	reportProgressStage(options.Progress, StageReconcileReadTarget)
 	targetObs, err := observeSideWithCutoff(ctx, targetSnapshot.DB(), targetSchema, deferredCutoff, false)
 	if err != nil {
 		return ReconcileReport{}, fmt.Errorf("read the v2 store: %w", err)
@@ -363,7 +365,7 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 
 	// Both observations use unique private directories outside both roots,
 	// opened sequentially so scratch never holds more than one database copy.
-	domains, parityDays, compareErr := compareStoresWithLockAndCutoff(ctx, sourceRoot, targetObs, scratch, options.Lock, deferredCutoff)
+	domains, parityDays, compareErr := compareStoresWithLockAndCutoff(withByteProgress(ctx, options.Progress, StageReconcileCompareSource, 0), sourceRoot, targetObs, scratch, options.Lock, deferredCutoff)
 	if compareErr != nil {
 		ev := newReconcileEvidence(before.Digest, domains, parityDays)
 		stampDeferredEvidence(&ev)
@@ -371,7 +373,7 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 		if code, ok := UpgradeErrorCodeOf(compareErr); ok &&
 			(code == UpgradeErrorReconcileTargetIncomplete || code == UpgradeErrorReconcileNothingCompared) &&
 			hasPriorReconciliationState(recorded) {
-			after, fpErr := fingerprintSource(ctx, sourceRoot)
+			after, fpErr := fingerprintSource(withByteProgress(ctx, options.Progress, StageReconcileVerifySource, before.Bytes), sourceRoot)
 			if fpErr != nil {
 				return ReconcileReport{}, sourceFingerprintError(ctx, fpErr,
 					"the 1.x source changed while it was being compared; nothing was compared further and nothing was marked")
@@ -387,7 +389,7 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 		return report, compareErr
 	}
 
-	after, err := fingerprintSource(ctx, sourceRoot)
+	after, err := fingerprintSource(withByteProgress(ctx, options.Progress, StageReconcileVerifySource, before.Bytes), sourceRoot)
 	if err != nil {
 		return ReconcileReport{}, sourceFingerprintError(ctx, err,
 			"the 1.x source changed while it was being compared; nothing was compared further and nothing was marked")
@@ -434,6 +436,7 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 				plural(len(evidence.UnacknowledgedDays), "day", "days"), strings.Join(evidence.UnacknowledgedDays, ", ")), nil)
 	}
 	evidence.IncompleteDays = incompleteDays(evidence.AcknowledgedDays, measured, derived)
+	reportProgressStage(options.Progress, StageReconcileRecord)
 	operation, inserted, err := recordReconciliation(ctx, paths.Database, evidence, established)
 	if err != nil {
 		return ReconcileReport{ReconcileEvidence: evidence}, err

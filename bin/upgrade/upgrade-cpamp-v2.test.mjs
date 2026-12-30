@@ -367,6 +367,7 @@ if (args[0] === 'network') {
   }
 }
 if (args[0] === 'run') {
+  if (!args.includes('--no-healthcheck')) throw new Error('Offline upgrade CLI must run with --no-healthcheck');
   if (opt('--network') !== 'none') throw new Error('Offline upgrade CLI must run with --network none');
   if (opt('--user') !== '0:0') throw new Error('Offline upgrade CLI must run with --user 0:0');
   const entry = opt('--entrypoint');
@@ -552,6 +553,7 @@ if (args[0] === 'create') {
     };
     out(probeID);
   }
+  if (args.includes('--no-healthcheck')) throw new Error('Production deployment container must keep inherited image HEALTHCHECK');
   if (s.failTargetCreateOnce) { s.failTargetCreateOnce = false; refuse('Synthetic target create interruption'); }
   recordMutationLock();
   const name = opt('--name');

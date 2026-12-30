@@ -298,13 +298,16 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 	if err := ValidateScratchDirWithBackup(options.ScratchDir, sourceRoot, targetRoot, bundleDir); err != nil {
 		return Result{}, snapshotReadError(ctx, err)
 	}
-	before, err := fingerprintSource(ctx, sourceRoot)
+	before, err := fingerprintSource(withByteProgress(ctx, options.Progress, StageCopyInFingerprint, 0), sourceRoot)
 	if err != nil {
 		return Result{}, sourceFingerprintError(ctx, err,
 			"the 1.x source changed while it was being fingerprinted; nothing was copied and nothing was recorded")
 	}
 	result.SourceFingerprintBefore = before.Digest
-	requiresArchives, err := validateSourceCompatibilitySnapshotWithBackupAndLock(ctx, layout.DatabasePath, sourceRoot, targetRoot, bundleDir, options.ScratchDir, options.DeclaredVersion, options.Lock)
+	requiresArchives, err := validateSourceCompatibilitySnapshotWithBackupAndLock(
+		withByteProgress(ctx, options.Progress, StageCopyInValidateSource, 0),
+		layout.DatabasePath, sourceRoot, targetRoot, bundleDir, options.ScratchDir, options.DeclaredVersion, options.Lock,
+	)
 	if err != nil {
 		return Result{}, err
 	}
@@ -318,7 +321,8 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 	}
 	layout = sourceBundleLayout(sourceRoot, requiresArchives)
 
-	manifest, digest, err := ensureBackup(ctx, layout, bundleDir, options.Lock, options.ScratchDir)
+	reportProgressStage(options.Progress, StageCopyInBackup)
+	manifest, digest, err := ensureBackup(withBundleProgress(ctx, options.Progress), layout, bundleDir, options.Lock, options.ScratchDir)
 	if err != nil {
 		return Result{}, err
 	}
@@ -331,7 +335,8 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 		return Result{}, err
 	}
 
-	restored, moved, err := materializeTarget(ctx, paths, bundleDir, manifest, digest, result, options.ScratchDir)
+	reportProgressStage(options.Progress, StageCopyInRestore)
+	restored, moved, err := materializeTarget(withBundleProgress(ctx, options.Progress), paths, bundleDir, manifest, digest, result, options.ScratchDir)
 	if err != nil {
 		return Result{}, err
 	}
@@ -342,7 +347,7 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 
 	// The fence was held for the whole run; a different source fingerprint means
 	// the copy has no provenance and nothing may be recorded as complete.
-	after, err := fingerprintSource(ctx, sourceRoot)
+	after, err := fingerprintSource(withByteProgress(ctx, options.Progress, StageCopyInVerifySource, before.Bytes), sourceRoot)
 	if err != nil {
 		if rollbackErr := rollbackMaterialized(context.WithoutCancel(ctx), paths, moved, manifest); rollbackErr != nil {
 			return Result{}, unresumable("the source failed validation and materialized members could not be safely removed; preserve the target, marker and verified bundle for manual recovery", rollbackErr)
@@ -367,12 +372,14 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 	if err := validateStagedDatabase(paths, stagedDatabase, false); err != nil {
 		return Result{}, err
 	}
+	reportProgressStage(options.Progress, StageCopyInValidateStaged)
 	if compatErr := validateStagedSourceCompatibilityWithBackup(ctx, stagedDatabase, sourceRoot, targetRoot, bundleDir, options.ScratchDir, options.DeclaredVersion); compatErr != nil {
 		if rollbackErr := rollbackMaterialized(context.WithoutCancel(ctx), paths, moved, manifest); rollbackErr != nil {
 			return Result{}, unresumable("the source failed compatibility validation and materialized members could not be safely removed; preserve the target, marker and verified bundle for manual recovery", rollbackErr)
 		}
 		return Result{}, compatErr
 	}
+	reportProgressStage(options.Progress, StageCopyInMigrate)
 	recorded, alreadyRecorded, err := migrateAndRecord(ctx, stagedDatabase, result)
 	if err != nil {
 		return Result{}, err
@@ -395,6 +402,7 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 	if err := copyinmarker.DatabaseSidecarsAbsent(paths.Database); err != nil {
 		return Result{}, unresumable("an unexpected database sidecar arrived before publication; preserve the target and marker for recovery", err)
 	}
+	reportProgressStage(options.Progress, StageCopyInPublish)
 	if err := publishDatabase(stagedDatabase, paths.Database); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return Result{}, unresumable("an unexpected database arrived before publication; preserve the existing target and marker for recovery", err)

@@ -345,11 +345,15 @@ export function captureSwrWriteToken(
   };
 }
 
+export function isSwrScopeActive(token: SwrWriteToken): boolean {
+  return (
+    token.globalClearEpoch === globalClearEpoch &&
+    token.scopeEpoch === getScopeEpoch(token.scopeKey)
+  );
+}
+
 export function isSwrWriteTokenValid(token: SwrWriteToken): boolean {
-  if (token.globalClearEpoch !== globalClearEpoch) {
-    return false;
-  }
-  if (token.scopeEpoch !== getScopeEpoch(token.scopeKey)) {
+  if (!isSwrScopeActive(token)) {
     return false;
   }
   const mapKey = buildMapKey(token.scopeKey, token.queryKeySerialized);

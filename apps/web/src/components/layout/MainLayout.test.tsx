@@ -4,6 +4,7 @@ import type * as ReactDomModule from 'react-dom';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MainLayout } from './MainLayout';
+import { acquireOverlayScrollLock } from '@/components/ui/overlayEscapeStack';
 import { getPinnedNavStorageKey } from './navPreferences';
 import type { PluginExtensionManifest, PluginListEntry } from '@/types';
 import { STORAGE_KEY_SIDEBAR } from '@/utils/constants';
@@ -234,7 +235,7 @@ beforeEach(() => {
     removeEventListener: vi.fn(),
     activeElement: null,
     body: { style: { overflow: '' } },
-    documentElement: { style: { setProperty: vi.fn(), removeProperty: vi.fn() } },
+    documentElement: { style: { overflow: '', setProperty: vi.fn(), removeProperty: vi.fn() } },
   });
   vi.stubGlobal('window', {
     location: { origin: 'http://localhost:5173' },
@@ -384,6 +385,47 @@ describe('original MainLayout console navigation', () => {
     expect(document.removeEventListener).toHaveBeenCalledWith('keydown', keyboardListener);
     expect(mobileViewport.removeEventListener).toHaveBeenCalledWith('change', onViewportChange);
     expect(previousFocus.focus).toHaveBeenCalledWith({ preventScroll: true });
+  });
+
+  it('coordinates mobile sidebar scroll lock with overlayEscapeStack without leaking overflow hidden', async () => {
+    const mobileViewport = {
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    vi.spyOn(window, 'matchMedia').mockReturnValue(mobileViewport as unknown as MediaQueryList);
+    await mount('/accounts');
+
+    // Sequence 1: sidebar opens -> modal acquires lock -> sidebar closes -> modal releases lock
+    await act(async () =>
+      renderer!.root.findByProps({ className: 'hamburger-container' }).props.onClick()
+    );
+    expect(document.body.style.overflow).toBe('hidden');
+    expect(document.documentElement.style.overflow).toBe('hidden');
+
+    const releaseModalA = acquireOverlayScrollLock('modal');
+    await act(async () =>
+      renderer!.root.findByProps({ className: 'hamburger-container' }).props.onClick()
+    );
+    expect(document.body.style.overflow).toBe('hidden');
+
+    releaseModalA();
+    expect(document.body.style.overflow).toBe('');
+    expect(document.documentElement.style.overflow).toBe('');
+
+    // Sequence 2: modal acquires lock -> sidebar opens -> modal releases lock -> sidebar closes
+    const releaseModalB = acquireOverlayScrollLock('modal');
+    await act(async () =>
+      renderer!.root.findByProps({ className: 'hamburger-container' }).props.onClick()
+    );
+    releaseModalB();
+    expect(document.body.style.overflow).toBe('hidden');
+
+    await act(async () =>
+      renderer!.root.findByProps({ className: 'hamburger-container' }).props.onClick()
+    );
+    expect(document.body.style.overflow).toBe('');
+    expect(document.documentElement.style.overflow).toBe('');
   });
 
   it('opens only the current group and keeps dashboard directly reachable', async () => {

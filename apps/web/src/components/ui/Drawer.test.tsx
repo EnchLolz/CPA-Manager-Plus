@@ -583,4 +583,130 @@ describe('Drawer overlay close guard', () => {
     expect(escapeEvent.preventDefault).not.toHaveBeenCalled();
     expect(tabEvent.preventDefault).not.toHaveBeenCalled();
   });
+
+  it('recovers Drawer back to entering when onClose declines to set open=false', async () => {
+    let allowClose = false;
+    const onClose = vi.fn(() => {
+      if (!allowClose) return;
+      mounted.update(
+        <Drawer open={false} title="Guarded Drawer" onClose={onClose}>
+          <input aria-label="field" />
+        </Drawer>
+      );
+    });
+
+    const mounted = await mountDrawer(onClose);
+
+    await act(async () => {
+      domEnv!.dispatchKey('Escape');
+      vi.advanceTimersByTime(CLOSE_ANIMATION_DURATION);
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // After the 100ms reconcile grace window, Drawer recovers to entering instead of stranding in closing.
+    await act(async () => {
+      vi.advanceTimersByTime(150);
+      await Promise.resolve();
+    });
+    expect(findOverlay(mounted).props.className).toContain('overlayEntering');
+    expect(findOverlay(mounted).props.className).not.toContain('overlayClosing');
+
+    allowClose = true;
+    await act(async () => {
+      domEnv!.dispatchKey('Escape');
+      vi.advanceTimersByTime(CLOSE_ANIMATION_DURATION);
+      await Promise.resolve();
+    });
+    expect(onClose).toHaveBeenCalledTimes(2);
+    expect(mounted.root.findAllByProps({ role: 'dialog' })).toHaveLength(0);
+    expect(domEnv!.bodyStyle.overflow).toBe('');
+    expect(domEnv!.htmlStyle.overflow).toBe('');
+  });
+
+  it('recovers Drawer to entering when closeDisabled toggles true -> false before microtask flush mid-fadeout', async () => {
+    const onClose = vi.fn(() => {
+      mounted.update(
+        <Drawer open={false} title="Lockable Drawer" onClose={onClose}>
+          <input aria-label="field" />
+        </Drawer>
+      );
+    });
+
+    const mounted = await mountDrawer(onClose);
+
+    await act(async () => {
+      domEnv!.dispatchKey('Escape');
+      vi.advanceTimersByTime(100);
+    });
+    expect(findOverlay(mounted).props.className).toContain('overlayClosing');
+
+    act(() => {
+      mounted.update(
+        <Drawer open closeDisabled title="Lockable Drawer" onClose={onClose}>
+          <input aria-label="field" />
+        </Drawer>
+      );
+    });
+    act(() => {
+      mounted.update(
+        <Drawer open closeDisabled={false} title="Lockable Drawer" onClose={onClose}>
+          <input aria-label="field" />
+        </Drawer>
+      );
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      vi.advanceTimersByTime(CLOSE_ANIMATION_DURATION);
+    });
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(findOverlay(mounted).props.className).toContain('overlayEntering');
+    expect(findOverlay(mounted).props.className).not.toContain('overlayClosing');
+
+    await act(async () => {
+      domEnv!.dispatchKey('Escape');
+      vi.advanceTimersByTime(CLOSE_ANIMATION_DURATION);
+      await Promise.resolve();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(mounted.root.findAllByProps({ role: 'dialog' })).toHaveLength(0);
+    expect(domEnv!.bodyStyle.overflow).toBe('');
+  });
+
+  it('cancels pending async onBeforeClose when closeDisabled flips true before guard resolves', async () => {
+    let resolveGuard!: (allowed: boolean) => void;
+    const onBeforeClose = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveGuard = resolve;
+        })
+    );
+    const onClose = vi.fn();
+
+    const mounted = await mountDrawer(onClose, onBeforeClose);
+
+    await act(async () => {
+      domEnv!.dispatchKey('Escape');
+      await Promise.resolve();
+    });
+    expect(onBeforeClose).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      mounted.update(
+        <Drawer open closeDisabled title="Test drawer" onClose={onClose} onBeforeClose={onBeforeClose}>
+          <input aria-label="field" />
+        </Drawer>
+      );
+    });
+
+    await act(async () => {
+      resolveGuard(true);
+      await Promise.resolve();
+      vi.advanceTimersByTime(CLOSE_ANIMATION_DURATION);
+    });
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(findOverlay(mounted).props.className).toContain('overlayEntering');
+  });
 });
