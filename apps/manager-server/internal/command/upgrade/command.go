@@ -235,6 +235,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runReconcile(ctx, args[1:], stdout, stderr)
 	case "rollback":
 		return runRollback(ctx, args[1:], stdout, stderr)
+	case "rollback-check":
+		return runRollbackCheck(ctx, args[1:], stdout, stderr)
 	case "external-connect":
 		return runExternalConnect(ctx, args[1:], stdout, stderr)
 	case "cpa-import":
