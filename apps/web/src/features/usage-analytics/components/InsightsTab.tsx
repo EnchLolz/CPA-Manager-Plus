@@ -27,6 +27,7 @@ export function InsightsTab({ usage, onInspectEntity }: InsightsTabProps) {
   const handleSelectKeyModelPair = useCallback(
     (apiKeyHash: string, model: string) => {
       const samePair =
+        (usage.filters.apiKeyHashes?.length ?? 0) <= 1 &&
         usage.filters.apiKeyHash.toLowerCase() === apiKeyHash.toLowerCase() &&
         usage.filters.model === model;
       if (samePair) {

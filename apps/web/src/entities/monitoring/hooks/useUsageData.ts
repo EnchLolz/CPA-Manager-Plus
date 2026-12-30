@@ -43,6 +43,48 @@ import {
 const MODEL_PRICES_SWR_QUERY_KEY = ['model-prices'] as const;
 const API_KEY_ALIASES_SWR_QUERY_KEY = ['api-key-aliases'] as const;
 
+interface ModelPricesSwrSnapshot {
+  prices: Record<string, ModelPrice>;
+  revision?: string;
+  revisionKnown: boolean;
+}
+
+type StoredModelPricesSwrData = ModelPricesSwrSnapshot | Record<string, ModelPrice>;
+
+function isModelPricesSwrSnapshot(value: unknown): value is ModelPricesSwrSnapshot {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'prices' in value &&
+    typeof (value as ModelPricesSwrSnapshot).prices === 'object' &&
+    (value as ModelPricesSwrSnapshot).prices !== null &&
+    'revisionKnown' in value &&
+    typeof (value as ModelPricesSwrSnapshot).revisionKnown === 'boolean'
+  );
+}
+
+function normalizeModelPricesSwrSnapshot(
+  raw: StoredModelPricesSwrData | undefined | null
+): ModelPricesSwrSnapshot | null {
+  if (!raw || typeof raw !== 'object') return null;
+  if (isModelPricesSwrSnapshot(raw)) {
+    return raw;
+  }
+  return {
+    prices: raw as Record<string, ModelPrice>,
+    revision: undefined,
+    revisionKnown: false,
+  };
+}
+
+function makeModelPricesSwrSnapshot(
+  prices: Record<string, ModelPrice>,
+  revision?: string,
+  revisionKnown = true
+): ModelPricesSwrSnapshot {
+  return { prices, revision, revisionKnown };
+}
+
 // Module-level per-scope write authority so saves, syncs, and legacy migrations
 // execute strictly in order across all mounted/keep-alive routes for the same
 // connection scope, reloads join an in-flight migration instead of superseding
@@ -60,7 +102,7 @@ interface ScopeActiveMutationState {
 const scopePriceMutationTails = new Map<string, ScopePriceMutationTail>();
 const scopeActiveMutationStates = new Map<string, ScopeActiveMutationState>();
 const scopeMutationListeners = new Map<string, Set<(committed: boolean) => void>>();
-const scopeInFlightMigration = new Map<string, Promise<Record<string, ModelPrice> | null>>();
+const scopeInFlightMigration = new Map<string, Promise<ModelPricesSwrSnapshot | null>>();
 
 function getScopeActiveMutationCount(scope: string): number {
   return scopeActiveMutationStates.get(scope)?.count ?? 0;
@@ -76,7 +118,7 @@ function invalidateScopedPriceCaches(modelPricesSwrScopeKey: string): void {
 }
 
 function isPricesEntryInvalidated(swrScopeKey: string): boolean {
-  const entry = getSwrEntrySnapshot<Record<string, ModelPrice>>(
+  const entry = getSwrEntrySnapshot<StoredModelPricesSwrData>(
     swrScopeKey,
     MODEL_PRICES_SWR_QUERY_KEY
   );
@@ -143,6 +185,11 @@ export interface UseUsageDataReturn {
   apiKeyAliasesError?: boolean;
   usageServiceAvailable: boolean;
   setModelPrices: (prices: Record<string, ModelPrice>) => Promise<void>;
+  updateModelPriceAssociation: (
+    model: string,
+    price: ModelPrice,
+    expectedPrice: ModelPrice
+  ) => Promise<void>;
   loadApiKeyAliases: () => Promise<void>;
   /**
    * Runs a price sync for the current scope. Resolves `null` when another scope
@@ -207,20 +254,32 @@ export function useUsageData({
     [modelPriceServiceBase, modelPricesScopeKey]
   );
   const rawInitialPricesSnapshot = !availabilityChecking
-    ? readSwrSnapshot<Record<string, ModelPrice>>(swrScopeKey, MODEL_PRICES_SWR_QUERY_KEY)
+    ? readSwrSnapshot<StoredModelPricesSwrData>(swrScopeKey, MODEL_PRICES_SWR_QUERY_KEY)
     : null;
+  const normalizedInitialPricesSnapshot = normalizeModelPricesSwrSnapshot(
+    rawInitialPricesSnapshot?.data
+  );
   const initialPricesInvalidated =
     !availabilityChecking && isPricesEntryInvalidated(swrScopeKey);
   const initialPricesSnapshot =
-    rawInitialPricesSnapshot && !isUnmigratedEmptySnapshot(rawInitialPricesSnapshot.data)
-      ? rawInitialPricesSnapshot
+    rawInitialPricesSnapshot &&
+    normalizedInitialPricesSnapshot &&
+    !isUnmigratedEmptySnapshot(normalizedInitialPricesSnapshot.prices)
+      ? {
+          data: normalizedInitialPricesSnapshot,
+          updatedAt: rawInitialPricesSnapshot.updatedAt,
+          isStale: rawInitialPricesSnapshot.isStale,
+        }
       : null;
-  const initialPricesBaselineValid = Boolean(initialPricesSnapshot) && !initialPricesInvalidated;
+  const initialPricesBaselineValid =
+    Boolean(initialPricesSnapshot) &&
+    !initialPricesInvalidated &&
+    (!modelPriceServiceBase || Boolean(initialPricesSnapshot?.data.revisionKnown));
   const initialAliasesSnapshot = !availabilityChecking
     ? readSwrSnapshot<ApiKeyAlias[]>(swrScopeKey, API_KEY_ALIASES_SWR_QUERY_KEY)
     : null;
   const [modelPrices, setModelPricesState] = useState<Record<string, ModelPrice>>(
-    () => initialPricesSnapshot?.data ?? {}
+    () => initialPricesSnapshot?.data.prices ?? {}
   );
   const [modelPricesLoaded, setModelPricesLoaded] = useState(() => initialPricesBaselineValid);
   const [apiKeyAliases, setApiKeyAliases] = useState<ApiKeyAlias[]>(
@@ -245,13 +304,23 @@ export function useUsageData({
   const modelPricesRequestIdRef = useRef(0);
   const lastConfirmedPriceRequestIdRef = useRef(0);
   const modelPricesLoadedRef = useRef(initialPricesBaselineValid);
-  const modelPricesRef = useRef<Record<string, ModelPrice>>(initialPricesSnapshot?.data ?? {});
+  const modelPricesRef = useRef<Record<string, ModelPrice>>(
+    initialPricesSnapshot?.data.prices ?? {}
+  );
   const confirmedModelPricesRef = useRef<Record<string, ModelPrice>>(
-    initialPricesSnapshot?.data ?? {}
+    initialPricesSnapshot?.data.prices ?? {}
+  );
+  const modelPricesRevisionRef = useRef<string | undefined>(
+    initialPricesBaselineValid ? initialPricesSnapshot?.data.revision : undefined
+  );
+  const modelPricesBaselineVerifiedRef = useRef<boolean>(
+    initialPricesBaselineValid
+      ? !modelPriceServiceBase || Boolean(initialPricesSnapshot?.data.revisionKnown)
+      : false
   );
   const lastAppliedSharedSnapshotRef = useRef<{
     hasData: boolean;
-    data: Record<string, ModelPrice> | undefined;
+    data: ModelPricesSwrSnapshot | undefined;
     updatedAt: number | null;
   }>({
     hasData: initialPricesBaselineValid,
@@ -308,15 +377,16 @@ export function useUsageData({
   }, []);
 
   const recordAppliedSharedSnapshot = useCallback(
-    (requestSwrScopeKey: string, fallbackData?: Record<string, ModelPrice>) => {
-      const entry = getSwrEntrySnapshot<Record<string, ModelPrice>>(
+    (requestSwrScopeKey: string, fallbackData?: ModelPricesSwrSnapshot) => {
+      const entry = getSwrEntrySnapshot<StoredModelPricesSwrData>(
         requestSwrScopeKey,
         MODEL_PRICES_SWR_QUERY_KEY
       );
-      if (entry.hasData && entry.data !== undefined && entry.invalidatedAt < (entry.updatedAt ?? 0)) {
+      const normalized = normalizeModelPricesSwrSnapshot(entry.data);
+      if (entry.hasData && normalized !== null && entry.invalidatedAt < (entry.updatedAt ?? 0)) {
         lastAppliedSharedSnapshotRef.current = {
           hasData: true,
-          data: entry.data,
+          data: normalized,
           updatedAt: entry.updatedAt,
         };
       } else if (fallbackData !== undefined) {
@@ -331,34 +401,47 @@ export function useUsageData({
   );
 
   const applySharedPricesSnapshot = useCallback(
-    (prices: Record<string, ModelPrice>, requestScope: string, updatedAt: number | null = null) => {
+    (snapshot: ModelPricesSwrSnapshot, requestScope: string, updatedAt: number | null = null) => {
       if (modelPricesScopeRef.current !== requestScope) return;
       if ((activePriceMutationsByScopeRef.current.get(requestScope) ?? 0) > 0) return;
-      if (isUnmigratedEmptySnapshot(prices)) return;
+      if (isUnmigratedEmptySnapshot(snapshot.prices)) return;
+      const verifiedBaseline = !modelPriceServiceBase || snapshot.revisionKnown;
       priceInvalidatedRef.current = false;
       lastAppliedSharedSnapshotRef.current = {
         hasData: true,
-        data: prices,
+        data: snapshot,
         updatedAt,
       };
-      const changed = !modelPricesLoadedRef.current || modelPricesRef.current !== prices;
+      const changed =
+        modelPricesLoadedRef.current !== verifiedBaseline ||
+        modelPricesRef.current !== snapshot.prices ||
+        modelPricesRevisionRef.current !== snapshot.revision ||
+        modelPricesBaselineVerifiedRef.current !== verifiedBaseline;
       if (!changed) {
-        setModelPricesLoading(false);
+        if (verifiedBaseline) {
+          setModelPricesLoading(false);
+        }
         return;
       }
-      // Invalidate any earlier read-only fetch for this scope so a stale GET
-      // cannot overwrite a newer shared snapshot written by another route.
-      const nextRequestId = modelPricesRequestIdRef.current + 1;
-      modelPricesRequestIdRef.current = nextRequestId;
-      lastConfirmedPriceRequestIdRef.current = nextRequestId;
-      modelPricesLoadedRef.current = true;
-      confirmedModelPricesRef.current = prices;
-      modelPricesRef.current = prices;
-      setModelPricesLoaded(true);
-      setModelPricesState(prices);
-      setModelPricesLoading(false);
+      // Invalidate any earlier read-only fetch for this scope when adopting a
+      // verified shared snapshot written by another route.
+      if (verifiedBaseline) {
+        const nextRequestId = modelPricesRequestIdRef.current + 1;
+        modelPricesRequestIdRef.current = nextRequestId;
+        lastConfirmedPriceRequestIdRef.current = nextRequestId;
+      }
+      modelPricesLoadedRef.current = verifiedBaseline;
+      confirmedModelPricesRef.current = snapshot.prices;
+      modelPricesRef.current = snapshot.prices;
+      modelPricesRevisionRef.current = verifiedBaseline ? snapshot.revision : undefined;
+      modelPricesBaselineVerifiedRef.current = verifiedBaseline;
+      setModelPricesLoaded(verifiedBaseline);
+      setModelPricesState(snapshot.prices);
+      if (verifiedBaseline) {
+        setModelPricesLoading(false);
+      }
     },
-    [isUnmigratedEmptySnapshot]
+    [isUnmigratedEmptySnapshot, modelPriceServiceBase]
   );
 
   const reconcileSharedPricesAfterFailedMutation = useCallback(
@@ -366,18 +449,23 @@ export function useUsageData({
       if (availabilityChecking) return;
       if (modelPricesScopeRef.current !== requestScope) return;
       if ((activePriceMutationsByScopeRef.current.get(requestScope) ?? 0) > 0) return;
-      const entry = getSwrEntrySnapshot<Record<string, ModelPrice>>(
+      const entry = getSwrEntrySnapshot<StoredModelPricesSwrData>(
         buildSwrScopeKey([requestScope]),
         MODEL_PRICES_SWR_QUERY_KEY
       );
       const lastApplied = lastAppliedSharedSnapshotRef.current;
-      if (entry.hasData && entry.data !== undefined) {
+      const normalized = normalizeModelPricesSwrSnapshot(entry.data);
+      if (entry.hasData && normalized !== null) {
         if (entry.invalidatedAt >= (entry.updatedAt ?? 0)) {
           priceInvalidatedRef.current = true;
           return;
         }
-        if (entry.updatedAt !== lastApplied.updatedAt || entry.data !== lastApplied.data) {
-          applySharedPricesSnapshot(entry.data, requestScope, entry.updatedAt);
+        if (
+          entry.updatedAt !== lastApplied.updatedAt ||
+          normalized.prices !== lastApplied.data?.prices ||
+          normalized.revision !== lastApplied.data?.revision
+        ) {
+          applySharedPricesSnapshot(normalized, requestScope, entry.updatedAt);
         }
         return;
       }
@@ -399,34 +487,49 @@ export function useUsageData({
       const nextInvalidated = !availabilityChecking && isPricesEntryInvalidated(swrScopeKey);
       priceInvalidatedRef.current = nextInvalidated;
       const rawSnapshot = !availabilityChecking
-        ? readSwrSnapshot<Record<string, ModelPrice>>(swrScopeKey, MODEL_PRICES_SWR_QUERY_KEY)
+        ? readSwrSnapshot<StoredModelPricesSwrData>(swrScopeKey, MODEL_PRICES_SWR_QUERY_KEY)
         : null;
+      const normalizedSnapshot = normalizeModelPricesSwrSnapshot(rawSnapshot?.data);
       const snapshot =
-        rawSnapshot && !isUnmigratedEmptySnapshot(rawSnapshot.data) ? rawSnapshot : null;
-      const snapshotBaselineValid = Boolean(snapshot) && !nextInvalidated;
+        rawSnapshot &&
+        normalizedSnapshot &&
+        !isUnmigratedEmptySnapshot(normalizedSnapshot.prices)
+          ? {
+              data: normalizedSnapshot,
+              updatedAt: rawSnapshot.updatedAt,
+            }
+          : null;
+      const snapshotBaselineValid =
+        Boolean(snapshot) &&
+        !nextInvalidated &&
+        (!modelPriceServiceBase || Boolean(snapshot?.data.revisionKnown));
       if (snapshotBaselineValid && snapshot) {
         modelPricesLoadedRef.current = true;
         setModelPricesLoaded(true);
-        confirmedModelPricesRef.current = snapshot.data;
-        modelPricesRef.current = snapshot.data;
+        confirmedModelPricesRef.current = snapshot.data.prices;
+        modelPricesRef.current = snapshot.data.prices;
+        modelPricesRevisionRef.current = snapshot.data.revision;
+        modelPricesBaselineVerifiedRef.current = true;
         lastAppliedSharedSnapshotRef.current = {
           hasData: true,
           data: snapshot.data,
           updatedAt: snapshot.updatedAt,
         };
-        setModelPricesState(snapshot.data);
+        setModelPricesState(snapshot.data.prices);
         setModelPricesLoading(false);
       } else {
         modelPricesLoadedRef.current = false;
         setModelPricesLoaded(false);
-        confirmedModelPricesRef.current = snapshot?.data ?? {};
-        modelPricesRef.current = snapshot?.data ?? {};
+        confirmedModelPricesRef.current = snapshot?.data.prices ?? {};
+        modelPricesRef.current = snapshot?.data.prices ?? {};
+        modelPricesRevisionRef.current = undefined;
+        modelPricesBaselineVerifiedRef.current = false;
         lastAppliedSharedSnapshotRef.current = {
           hasData: false,
           data: undefined,
           updatedAt: null,
         };
-        setModelPricesState(snapshot?.data ?? {});
+        setModelPricesState(snapshot?.data.prices ?? {});
         setModelPricesLoading(!paused);
       }
     }
@@ -482,11 +585,39 @@ export function useUsageData({
   }, [managementKey, modelPriceServiceBase]);
 
   const saveModelPricesToApi = useCallback(
-    async (prices: Record<string, ModelPrice>): Promise<ModelPricesResponse> => {
+    async (
+      prices: Record<string, ModelPrice>,
+      expectedRevision?: string
+    ): Promise<ModelPricesResponse> => {
       if (!modelPriceServiceBase) {
         throw new Error('model_price_api_unavailable');
       }
-      return usageServiceApi.saveModelPrices(modelPriceServiceBase, prices, managementKey);
+      return usageServiceApi.saveModelPrices(
+        modelPriceServiceBase,
+        prices,
+        managementKey,
+        expectedRevision
+      );
+    },
+    [managementKey, modelPriceServiceBase]
+  );
+
+  const updateModelPriceAssociationToApi = useCallback(
+    async (
+      model: string,
+      price: ModelPrice,
+      expectedPrice: ModelPrice
+    ): Promise<ModelPricesResponse> => {
+      if (!modelPriceServiceBase) {
+        throw new Error('model_price_api_unavailable');
+      }
+      return usageServiceApi.updateModelPriceAssociation(
+        modelPriceServiceBase,
+        model,
+        price,
+        expectedPrice,
+        managementKey
+      );
     },
     [managementKey, modelPriceServiceBase]
   );
@@ -558,14 +689,14 @@ export function useUsageData({
           setModelPricesLoading(true);
         }
         try {
-          const migratedPrices = await existingMigration;
+          const migratedSnapshot = await existingMigration;
           if (modelPricesScopeRef.current !== requestScope) return;
-          if (migratedPrices) {
-            const entry = getSwrEntrySnapshot<Record<string, ModelPrice>>(
+          if (migratedSnapshot) {
+            const entry = getSwrEntrySnapshot<StoredModelPricesSwrData>(
               requestSwrScopeKey,
               MODEL_PRICES_SWR_QUERY_KEY
             );
-            applySharedPricesSnapshot(migratedPrices, requestScope, entry.updatedAt);
+            applySharedPricesSnapshot(migratedSnapshot, requestScope, entry.updatedAt);
           }
         } finally {
           if (modelPricesScopeRef.current === requestScope) {
@@ -579,15 +710,20 @@ export function useUsageData({
       modelPricesRequestIdRef.current = requestId;
       const isCurrentRequest = () =>
         modelPricesRequestIdRef.current === requestId && modelPricesScopeRef.current === requestScope;
-      const publish = (prices: Record<string, ModelPrice>, writeToken?: SwrWriteToken): boolean => {
+      const publish = (
+        prices: Record<string, ModelPrice>,
+        writeToken?: SwrWriteToken,
+        revision?: string
+      ): boolean => {
         if (writeToken && !isSwrWriteTokenValid(writeToken)) {
           return false;
         }
+        const snapshot = makeModelPricesSwrSnapshot(prices, revision, true);
         if (hasServiceBase || !availabilityChecking) {
           const wrote = writeSwrSnapshot(
             requestSwrScopeKey,
             MODEL_PRICES_SWR_QUERY_KEY,
-            prices,
+            snapshot,
             writeToken
           );
           if (writeToken && !wrote) {
@@ -600,7 +736,9 @@ export function useUsageData({
         lastConfirmedPriceRequestIdRef.current = requestId;
         confirmedModelPricesRef.current = prices;
         modelPricesRef.current = prices;
-        recordAppliedSharedSnapshot(requestSwrScopeKey, prices);
+        modelPricesRevisionRef.current = revision;
+        modelPricesBaselineVerifiedRef.current = true;
+        recordAppliedSharedSnapshot(requestSwrScopeKey, snapshot);
         setModelPricesState(prices);
         return true;
       };
@@ -636,23 +774,24 @@ export function useUsageData({
         const apiPrices = response.prices ?? {};
         const tokenValid = isSwrWriteTokenValid(swrWriteToken);
         if (!tokenValid) {
-          const currentEntry = getSwrEntrySnapshot<Record<string, ModelPrice>>(
+          const currentEntry = getSwrEntrySnapshot<StoredModelPricesSwrData>(
             requestSwrScopeKey,
             MODEL_PRICES_SWR_QUERY_KEY
           );
+          const normalizedCurrent = normalizeModelPricesSwrSnapshot(currentEntry.data);
           const sharedEmptyPrefetchBeforeMigration =
             Object.keys(apiPrices).length === 0 &&
             Object.keys(legacyPrices).length > 0 &&
             currentEntry.hasData &&
-            currentEntry.data !== undefined &&
+            normalizedCurrent !== null &&
             currentEntry.invalidatedAt < (currentEntry.updatedAt ?? 0) &&
-            Object.keys(currentEntry.data).length === 0;
+            Object.keys(normalizedCurrent.prices).length === 0;
           if (!sharedEmptyPrefetchBeforeMigration) {
             return;
           }
         }
         if (Object.keys(apiPrices).length > 0) {
-          if (!publish(apiPrices, swrWriteToken)) return;
+          if (!publish(apiPrices, swrWriteToken, response.revision)) return;
           clearModelPrices();
           clearModelPriceFallback(requestScope);
           return;
@@ -660,13 +799,13 @@ export function useUsageData({
         if (Object.keys(legacyPrices).length > 0) {
           const pendingMigration = scopeInFlightMigration.get(requestScope);
           if (pendingMigration) {
-            const migratedPrices = await pendingMigration;
-            if (migratedPrices && modelPricesScopeRef.current === requestScope) {
-              const entry = getSwrEntrySnapshot<Record<string, ModelPrice>>(
+            const migratedSnapshot = await pendingMigration;
+            if (migratedSnapshot && modelPricesScopeRef.current === requestScope) {
+              const entry = getSwrEntrySnapshot<StoredModelPricesSwrData>(
                 requestSwrScopeKey,
                 MODEL_PRICES_SWR_QUERY_KEY
               );
-              applySharedPricesSnapshot(migratedPrices, requestScope, entry.updatedAt);
+              applySharedPricesSnapshot(migratedSnapshot, requestScope, entry.updatedAt);
             }
             return;
           }
@@ -684,14 +823,14 @@ export function useUsageData({
             tail: currentTail,
           };
           scopePriceMutationTails.set(requestScope, currentTailEntry);
-          let resolveMigration!: (value: Record<string, ModelPrice> | null) => void;
-          const migrationPromise = new Promise<Record<string, ModelPrice> | null>((resolve) => {
+          let resolveMigration!: (value: ModelPricesSwrSnapshot | null) => void;
+          const migrationPromise = new Promise<ModelPricesSwrSnapshot | null>((resolve) => {
             resolveMigration = resolve;
           });
           scopeInFlightMigration.set(requestScope, migrationPromise);
           let migrationSucceeded = false;
           let crossEpochCommit = false;
-          let publishedMigration: Record<string, ModelPrice> | null = null;
+          let publishedMigration: ModelPricesSwrSnapshot | null = null;
           try {
             if (previousTailEntry) {
               await previousTailEntry.tail;
@@ -701,34 +840,44 @@ export function useUsageData({
             // (invalidating this read's token) or cleared legacy storage supersedes migration;
             // an older pre-read cache entry must not defeat a fresh empty server read.
             const latestLegacy = loadModelPrices();
-            const latestEntry = getSwrEntrySnapshot<Record<string, ModelPrice>>(
+            const latestEntry = getSwrEntrySnapshot<StoredModelPricesSwrData>(
               requestSwrScopeKey,
               MODEL_PRICES_SWR_QUERY_KEY
             );
+            const normalizedLatest = normalizeModelPricesSwrSnapshot(latestEntry.data);
             const hasNewerConfirmedNonEmptyPrices =
               !isSwrWriteTokenValid(swrWriteToken) &&
               latestEntry.hasData &&
-              latestEntry.data !== undefined &&
+              normalizedLatest !== null &&
               latestEntry.invalidatedAt < (latestEntry.updatedAt ?? 0) &&
-              Object.keys(latestEntry.data).length > 0;
+              Object.keys(normalizedLatest.prices).length > 0;
             if (Object.keys(latestLegacy).length === 0 || hasNewerConfirmedNonEmptyPrices) {
-              if (hasNewerConfirmedNonEmptyPrices && latestEntry.data) {
-                publishedMigration = latestEntry.data;
+              if (hasNewerConfirmedNonEmptyPrices && normalizedLatest) {
+                publishedMigration = normalizedLatest;
               }
               return;
             }
-            const migrated = await saveModelPricesToApi(latestLegacy);
+            const migrated = await saveModelPricesToApi(latestLegacy, response.revision);
             // Server persistence succeeded for this scope: commit shared cache,
             // legacy cleanup, and analytics invalidation even if the initiating
             // route unmounted, unless the session/scope cache was globally reset.
             const migratedPrices = migrated.prices ?? latestLegacy;
+            const migratedSnapshot = makeModelPricesSwrSnapshot(
+              migratedPrices,
+              migrated.revision,
+              true
+            );
             migrationSucceeded = true;
             clearModelPrices();
             clearModelPriceFallback(requestScope);
             if (isSwrScopeActive(swrWriteToken)) {
-              publishedMigration = migratedPrices;
+              publishedMigration = migratedSnapshot;
               invalidateScopedPriceCaches(requestSwrScopeKey);
-              writeSwrSnapshot(requestSwrScopeKey, MODEL_PRICES_SWR_QUERY_KEY, migratedPrices);
+              writeSwrSnapshot(
+                requestSwrScopeKey,
+                MODEL_PRICES_SWR_QUERY_KEY,
+                migratedSnapshot
+              );
             } else {
               // Defer cross-epoch invalidation until after migration promise cleanup
               // so reloading listeners do not rejoin the settling promise.
@@ -741,7 +890,9 @@ export function useUsageData({
               lastConfirmedPriceRequestIdRef.current = requestId;
               confirmedModelPricesRef.current = migratedPrices;
               modelPricesRef.current = migratedPrices;
-              recordAppliedSharedSnapshot(requestSwrScopeKey, migratedPrices);
+              modelPricesRevisionRef.current = migrated.revision;
+              modelPricesBaselineVerifiedRef.current = true;
+              recordAppliedSharedSnapshot(requestSwrScopeKey, migratedSnapshot);
               setModelPricesState(migratedPrices);
             }
           } finally {
@@ -767,7 +918,7 @@ export function useUsageData({
         // A successful empty result is authoritative for this scope: local edits
         // left by a failed save must neither override it nor be pushed to the
         // gateway, so they are dropped here.
-        if (!publish({}, swrWriteToken)) return;
+        if (!publish({}, swrWriteToken, response.revision)) return;
         clearModelPriceFallback(requestScope);
       } catch {
         if (!isCurrentRequest()) return;
@@ -810,17 +961,19 @@ export function useUsageData({
     async (options?: { silent?: boolean; onlyIfInvalidated?: boolean }) => {
       if (options?.onlyIfInvalidated) {
         if (!availabilityChecking) {
-          const entry = getSwrEntrySnapshot<Record<string, ModelPrice>>(
+          const entry = getSwrEntrySnapshot<StoredModelPricesSwrData>(
             swrScopeKey,
             MODEL_PRICES_SWR_QUERY_KEY
           );
+          const normalized = normalizeModelPricesSwrSnapshot(entry.data);
           if (
             entry.hasData &&
-            entry.data !== undefined &&
+            normalized !== null &&
             entry.invalidatedAt < (entry.updatedAt ?? 0) &&
-            !isUnmigratedEmptySnapshot(entry.data)
+            !isUnmigratedEmptySnapshot(normalized.prices) &&
+            (!modelPriceServiceBase || normalized.revisionKnown)
           ) {
-            applySharedPricesSnapshot(entry.data, modelPricesScopeKey, entry.updatedAt);
+            applySharedPricesSnapshot(normalized, modelPricesScopeKey, entry.updatedAt);
             return;
           }
         }
@@ -835,6 +988,7 @@ export function useUsageData({
       availabilityChecking,
       isUnmigratedEmptySnapshot,
       loadModelPricesFromStorage,
+      modelPriceServiceBase,
       modelPricesScopeKey,
       swrScopeKey,
     ]
@@ -913,20 +1067,22 @@ export function useUsageData({
       return;
     }
     const syncFromEntry = (fromNotification: boolean) => {
-      const entry = getSwrEntrySnapshot<Record<string, ModelPrice>>(
+      const entry = getSwrEntrySnapshot<StoredModelPricesSwrData>(
         swrScopeKey,
         MODEL_PRICES_SWR_QUERY_KEY
       );
-      if (entry.hasData && entry.data !== undefined) {
+      const normalized = normalizeModelPricesSwrSnapshot(entry.data);
+      if (entry.hasData && normalized !== null) {
         if (entry.invalidatedAt >= (entry.updatedAt ?? 0)) {
           priceInvalidatedRef.current = true;
           if ((activePriceMutationsByScopeRef.current.get(modelPricesScopeKey) ?? 0) === 0) {
             modelPricesLoadedRef.current = false;
+            modelPricesBaselineVerifiedRef.current = false;
             setModelPricesLoaded(false);
           }
           return;
         }
-        applySharedPricesSnapshot(entry.data, modelPricesScopeKey, entry.updatedAt);
+        applySharedPricesSnapshot(normalized, modelPricesScopeKey, entry.updatedAt);
         return;
       }
       if (fromNotification && modelPricesLoadedRef.current) {
@@ -984,14 +1140,26 @@ export function useUsageData({
       return;
     }
     const rawPricesSnapshot = !availabilityChecking
-      ? readSwrSnapshot<Record<string, ModelPrice>>(swrScopeKey, MODEL_PRICES_SWR_QUERY_KEY)
+      ? readSwrSnapshot<StoredModelPricesSwrData>(swrScopeKey, MODEL_PRICES_SWR_QUERY_KEY)
       : null;
+    const normalizedPricesSnapshot = normalizeModelPricesSwrSnapshot(rawPricesSnapshot?.data);
     const pricesInvalidated = !availabilityChecking && isPricesEntryInvalidated(swrScopeKey);
     const pricesSnapshot =
-      rawPricesSnapshot && !isUnmigratedEmptySnapshot(rawPricesSnapshot.data)
-        ? rawPricesSnapshot
+      rawPricesSnapshot &&
+      normalizedPricesSnapshot &&
+      !isUnmigratedEmptySnapshot(normalizedPricesSnapshot.prices)
+        ? {
+            data: normalizedPricesSnapshot,
+            updatedAt: rawPricesSnapshot.updatedAt,
+            isStale: rawPricesSnapshot.isStale,
+          }
         : null;
-    if (pricesSnapshot && !pricesSnapshot.isStale && !pricesInvalidated) {
+    const canReuseFreshPricesSnapshot =
+      Boolean(pricesSnapshot) &&
+      !pricesSnapshot!.isStale &&
+      !pricesInvalidated &&
+      (!modelPriceServiceBase || pricesSnapshot!.data.revisionKnown);
+    if (canReuseFreshPricesSnapshot && pricesSnapshot) {
       applySharedPricesSnapshot(pricesSnapshot.data, modelPricesScopeKey, pricesSnapshot.updatedAt);
     } else {
       void loadModelPricesFromStorage({
@@ -1017,6 +1185,7 @@ export function useUsageData({
     loadApiKeyAliases,
     loadModelPricesFromStorage,
     loadUsage,
+    modelPriceServiceBase,
     modelPricesScopeKey,
     paused,
     swrScopeKey,
@@ -1078,32 +1247,40 @@ export function useUsageData({
           lastConfirmedPriceRequestIdRef.current = requestId;
           confirmedModelPricesRef.current = prices;
           modelPricesRef.current = prices;
+          modelPricesRevisionRef.current = undefined;
+          modelPricesBaselineVerifiedRef.current = true;
           setModelPricesState(prices);
           clearModelPrices();
           saveModelPriceFallback(requestScope, prices);
           setModelPricesLoading(false);
+          const localSnapshot = makeModelPricesSwrSnapshot(prices, undefined, true);
           if (isSwrScopeActive(enqueuedWriteToken)) {
             invalidateScopedPriceCaches(requestSwrScopeKey);
             if (!availabilityChecking) {
-              writeSwrSnapshot(requestSwrScopeKey, MODEL_PRICES_SWR_QUERY_KEY, prices);
+              writeSwrSnapshot(requestSwrScopeKey, MODEL_PRICES_SWR_QUERY_KEY, localSnapshot);
             }
           }
-          recordAppliedSharedSnapshot(requestSwrScopeKey, prices);
+          recordAppliedSharedSnapshot(requestSwrScopeKey, localSnapshot);
           return;
         }
+        if (modelPricesLoadedRef.current && !modelPricesBaselineVerifiedRef.current) {
+          throw new Error('model_price_association_conflict');
+        }
+        const submittedRevision = modelPricesRevisionRef.current;
         if (isCurrentRequest()) {
           modelPricesRef.current = prices;
           setModelPricesState(prices);
         }
         try {
-          const response = await saveModelPricesToApi(prices);
+          const response = await saveModelPricesToApi(prices, submittedRevision);
           const savedPrices = response.prices ?? prices;
+          const savedSnapshot = makeModelPricesSwrSnapshot(savedPrices, response.revision, true);
           saveSucceeded = true;
           clearModelPrices();
           clearModelPriceFallback(requestScope);
           if (isSwrScopeActive(enqueuedWriteToken)) {
             invalidateScopedPriceCaches(requestSwrScopeKey);
-            writeSwrSnapshot(requestSwrScopeKey, MODEL_PRICES_SWR_QUERY_KEY, savedPrices);
+            writeSwrSnapshot(requestSwrScopeKey, MODEL_PRICES_SWR_QUERY_KEY, savedSnapshot);
           } else {
             // Fence same-connection cached/in-flight reads without leaking old-epoch data.
             invalidateScopedPriceCaches(requestSwrScopeKey);
@@ -1112,6 +1289,8 @@ export function useUsageData({
           if (requestId > lastConfirmedPriceRequestIdRef.current) {
             lastConfirmedPriceRequestIdRef.current = requestId;
             confirmedModelPricesRef.current = savedPrices;
+            modelPricesRevisionRef.current = response.revision;
+            modelPricesBaselineVerifiedRef.current = true;
           }
           if (!isCurrentRequest()) return;
           priceInvalidatedRef.current = false;
@@ -1119,7 +1298,7 @@ export function useUsageData({
           setModelPricesLoaded(true);
           modelPricesRef.current = savedPrices;
           setModelPricesState(savedPrices);
-          recordAppliedSharedSnapshot(requestSwrScopeKey, savedPrices);
+          recordAppliedSharedSnapshot(requestSwrScopeKey, savedSnapshot);
         } catch (err) {
           if (isCurrentRequest()) {
             const baseline = confirmedModelPricesRef.current;
@@ -1150,6 +1329,84 @@ export function useUsageData({
       reconcileSharedPricesAfterFailedMutation,
       recordAppliedSharedSnapshot,
       saveModelPricesToApi,
+    ]
+  );
+
+  const updateModelPriceAssociation = useCallback(
+    async (model: string, price: ModelPrice, expectedPrice: ModelPrice) => {
+      if (modelPricesScopeRef.current !== modelPricesScopeKey) return;
+      const requestScope = modelPricesScopeKey;
+      const requestSwrScopeKey = buildSwrScopeKey([requestScope]);
+      const sessionToken = captureSwrWriteToken(requestSwrScopeKey, MODEL_PRICES_SWR_QUERY_KEY);
+      beginPriceMutation(requestScope);
+      const previousTailEntry = scopePriceMutationTails.get(requestScope) ?? null;
+      let release!: () => void;
+      const currentTail = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const currentTailEntry: ScopePriceMutationTail = {
+        ownerId: instanceIdRef.current,
+        tail: currentTail,
+      };
+      scopePriceMutationTails.set(requestScope, currentTailEntry);
+      let saveSucceeded = false;
+      let requestId = 0;
+      const isCurrentRequest = () =>
+        requestId > 0 &&
+        modelPricesRequestIdRef.current === requestId &&
+        modelPricesScopeRef.current === requestScope;
+      try {
+        if (previousTailEntry) {
+          await previousTailEntry.tail;
+        }
+        if (modelPricesScopeRef.current !== requestScope) return;
+        requestId = modelPricesRequestIdRef.current + 1;
+        modelPricesRequestIdRef.current = requestId;
+        const response = await updateModelPriceAssociationToApi(model, price, expectedPrice);
+        const savedPrices = response.prices ?? { ...confirmedModelPricesRef.current, [model]: price };
+        const savedSnapshot = makeModelPricesSwrSnapshot(savedPrices, response.revision, true);
+        saveSucceeded = true;
+        clearModelPrices();
+        clearModelPriceFallback(requestScope);
+        if (isSwrScopeActive(sessionToken)) {
+          invalidateScopedPriceCaches(requestSwrScopeKey);
+          writeSwrSnapshot(requestSwrScopeKey, MODEL_PRICES_SWR_QUERY_KEY, savedSnapshot);
+        } else {
+          invalidateScopedPriceCaches(requestSwrScopeKey);
+        }
+        if (modelPricesScopeRef.current !== requestScope) return;
+        if (requestId > lastConfirmedPriceRequestIdRef.current) {
+          lastConfirmedPriceRequestIdRef.current = requestId;
+          confirmedModelPricesRef.current = savedPrices;
+          modelPricesRevisionRef.current = response.revision;
+          modelPricesBaselineVerifiedRef.current = true;
+        }
+        if (!isCurrentRequest()) return;
+        priceInvalidatedRef.current = false;
+        modelPricesLoadedRef.current = true;
+        setModelPricesLoaded(true);
+        modelPricesRef.current = savedPrices;
+        setModelPricesState(savedPrices);
+        recordAppliedSharedSnapshot(requestSwrScopeKey, savedSnapshot);
+      } finally {
+        release();
+        if (scopePriceMutationTails.get(requestScope) === currentTailEntry) {
+          scopePriceMutationTails.delete(requestScope);
+        }
+        endPriceMutation(requestScope, saveSucceeded);
+        if (isCurrentRequest()) setModelPricesLoading(false);
+        if (!saveSucceeded) {
+          reconcileSharedPricesAfterFailedMutation(requestScope);
+        }
+      }
+    },
+    [
+      beginPriceMutation,
+      endPriceMutation,
+      modelPricesScopeKey,
+      reconcileSharedPricesAfterFailedMutation,
+      recordAppliedSharedSnapshot,
+      updateModelPriceAssociationToApi,
     ]
   );
 
@@ -1185,6 +1442,7 @@ export function useUsageData({
         modelPricesRequestIdRef.current = requestId;
         const response = await syncModelPricesFromApi(models, options);
         const syncedPrices = response.prices ?? {};
+        const syncedSnapshot = makeModelPricesSwrSnapshot(syncedPrices, response.revision, true);
         syncSucceeded = true;
         clearModelPrices();
         clearModelPriceFallback(requestScope);
@@ -1192,7 +1450,7 @@ export function useUsageData({
         // initiating route unmounted, unless the session/scope cache was reset.
         if (isSwrScopeActive(sessionToken)) {
           invalidateScopedPriceCaches(requestSwrScopeKey);
-          writeSwrSnapshot(requestSwrScopeKey, MODEL_PRICES_SWR_QUERY_KEY, syncedPrices);
+          writeSwrSnapshot(requestSwrScopeKey, MODEL_PRICES_SWR_QUERY_KEY, syncedSnapshot);
         } else {
           // Fence same-connection cached/in-flight reads without leaking old-epoch data.
           invalidateScopedPriceCaches(requestSwrScopeKey);
@@ -1206,8 +1464,10 @@ export function useUsageData({
         lastConfirmedPriceRequestIdRef.current = requestId;
         confirmedModelPricesRef.current = syncedPrices;
         modelPricesRef.current = syncedPrices;
+        modelPricesRevisionRef.current = response.revision;
+        modelPricesBaselineVerifiedRef.current = true;
         setModelPricesState(syncedPrices);
-        recordAppliedSharedSnapshot(requestSwrScopeKey, syncedPrices);
+        recordAppliedSharedSnapshot(requestSwrScopeKey, syncedSnapshot);
         return response;
       } finally {
         release();
@@ -1246,6 +1506,7 @@ export function useUsageData({
     apiKeyAliasesError,
     usageServiceAvailable: managerServiceAvailable || usageServiceAvailable,
     setModelPrices,
+    updateModelPriceAssociation,
     loadApiKeyAliases,
     syncModelPrices,
     exportUsage: exportUsageFromApi,

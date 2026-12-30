@@ -160,7 +160,7 @@ export const buildMonitoringDetailUrl = (
   const nonSentinelHashes = Array.isArray(filters.apiKeyHashes)
     ? filters.apiKeyHashes.filter((hash) => Boolean(hash) && hash !== NO_MATCHING_API_KEY_ID_SENTINEL)
     : [];
-  const hasMultiHashScope = !hasSentinelHash && Boolean(rawApiKeyId) && nonSentinelHashes.length > 0;
+  const hasMultiHashScope = !hasSentinelHash && nonSentinelHashes.length > 0;
   const apiKeyHash = hasSentinelHash
     ? NO_MATCHING_API_KEY_ID_SENTINEL
     : getSelectableApiKeyHash(filters.apiKeyHash);
@@ -172,10 +172,12 @@ export const buildMonitoringDetailUrl = (
   if (isActiveSelectValue(model)) {
     params.set('model', model.trim());
   }
-  if (hasMultiHashScope) {
+  if (rawApiKeyId && hasMultiHashScope) {
     params.set('apiKeyId', rawApiKeyId);
+  } else if (hasMultiHashScope) {
+    nonSentinelHashes.forEach((hash) => params.append('api_key_hashes', hash));
   } else if (apiKeyHash) {
-    params.set('api_key_hash', apiKeyHash);
+    params.append(hasSentinelHash ? 'api_key_hash' : 'api_key_hashes', apiKeyHash);
   }
   if (isActiveSelectValue(provider)) {
     params.set('provider', normalizeLowerSelectValue(provider));

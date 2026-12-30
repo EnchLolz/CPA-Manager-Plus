@@ -264,10 +264,9 @@ func copyInDeferred(
 		return Result{}, newUpgradeError(UpgradeErrorCode(code), detail, nil)
 	}
 
-	before, err := fingerprintSource(withByteProgress(ctx, options.Progress, StageCopyInFingerprint, 0), sourceRoot)
+	before, err := copyInEntryFingerprint(ctx, options, sourceRoot)
 	if err != nil {
-		return Result{}, sourceFingerprintError(ctx, err,
-			"the 1.x source changed while it was being fingerprinted; nothing was copied and nothing was recorded")
+		return Result{}, err
 	}
 	result.SourceFingerprintBefore = before.Digest
 
@@ -297,41 +296,68 @@ func copyInDeferred(
 	defer func() { _ = closeSourceSnapshot() }()
 
 	sourceDB := sourceSnapshot.DB()
-	reportProgressStage(options.Progress, StageCopyInSchema)
-	if err := quickCheckSource(ctx, sourceDB); err != nil {
-		return Result{}, newUpgradeError(UpgradeErrorCode(CodeSourceUnreadable),
-			fmt.Sprintf("source database failed quick_check: %v", err), err)
+	var schema sourceSchema
+	var resolvedVersion string
+	expectedDBFingerprint := &before
+	if evidence := options.PreflightEvidence; evidence != nil {
+		if !sourceSnapshot.Immutable() || sourceSnapshot.immutableStamp != evidence.sourceDBStamp {
+			return Result{}, newUpgradeError(UpgradeErrorSourceChanged,
+				"the 1.x source database changed before deferred copy-in opened its snapshot; nothing was copied and nothing was recorded",
+				ErrSourceChanged)
+		}
+		schema = evidence.schema
+		resolvedVersion = evidence.resolvedVersion
+	} else {
+		if !sourceSnapshot.Immutable() {
+			if sourceSnapshot.copiedHasWAL || sourceSnapshot.copiedMainSize != before.DatabaseSize || sourceSnapshot.copiedMainSHA256 != before.DatabaseSHA256 {
+				return Result{}, newUpgradeError(UpgradeErrorSourceChanged,
+					"the 1.x source database changed before deferred copy-in opened its private snapshot; nothing was copied and nothing was recorded",
+					ErrSourceChanged)
+			}
+		}
+		options.observed(observationCopyInEntryCompat)
+		reportProgressStage(options.Progress, StageCopyInSchema)
+		if err := quickCheckSource(ctx, sourceDB); err != nil {
+			return Result{}, newUpgradeError(UpgradeErrorCode(CodeSourceUnreadable),
+				fmt.Sprintf("source database failed quick_check: %v", err), err)
+		}
+		schema, err = readSourceSchema(ctx, sourceDB)
+		if err != nil {
+			return Result{}, newUpgradeError(UpgradeErrorCode(CodeSourceUnreadable),
+				fmt.Sprintf("inspect source schema: %v", err), err)
+		}
+		version, compatCheck, compatErr := evaluateSourceCompatibility(schema.sourceKind(), schema, options.DeclaredVersion)
+		if compatErr != nil {
+			return Result{}, compatErr
+		}
+		if compatCheck.Status != StatusPass {
+			return Result{}, newUpgradeError(UpgradeErrorCode(compatCheck.Code), compatCheck.Detail, nil)
+		}
+		resolvedVersion = version
+		if code, detail, archErr := checkDeferredArchiveEmpty(ctx, sourceDB, schema); archErr != nil {
+			return Result{}, archErr
+		} else if code != "" {
+			return Result{}, newUpgradeError(UpgradeErrorCode(code), detail, nil)
+		}
+		if code, detail, migErr := checkDeferredDataMigrationSafe(ctx, sourceDB, schema); migErr != nil {
+			return Result{}, migErr
+		} else if code != "" {
+			return Result{}, newUpgradeError(UpgradeErrorCode(code), detail, nil)
+		}
 	}
-	sourceSchema, err := readSourceSchema(ctx, sourceDB)
-	if err != nil {
-		return Result{}, newUpgradeError(UpgradeErrorCode(CodeSourceUnreadable),
-			fmt.Sprintf("inspect source schema: %v", err), err)
-	}
-	resolvedVersion, compatCheck, compatErr := evaluateSourceCompatibility(sourceSchema.sourceKind(), sourceSchema, options.DeclaredVersion)
-	if compatErr != nil {
-		return Result{}, compatErr
-	}
-	if compatCheck.Status != StatusPass {
-		return Result{}, newUpgradeError(UpgradeErrorCode(compatCheck.Code), compatCheck.Detail, nil)
-	}
-	if code, detail, archErr := checkDeferredArchiveEmpty(ctx, sourceDB, sourceSchema); archErr != nil {
-		return Result{}, archErr
-	} else if code != "" {
-		return Result{}, newUpgradeError(UpgradeErrorCode(code), detail, nil)
-	}
-	if code, detail, migErr := checkDeferredDataMigrationSafe(ctx, sourceDB, sourceSchema); migErr != nil {
-		return Result{}, migErr
-	} else if code != "" {
-		return Result{}, newUpgradeError(UpgradeErrorCode(code), detail, nil)
-	}
-	if err := verifyDeferredSourceClassification(sourceSchema); err != nil {
+	if err := verifyDeferredSourceClassification(schema); err != nil {
 		return Result{}, err
 	}
 
 	nowMS := time.Now().UTC().UnixMilli()
-	stats, err := inspectDeferredSourceStats(withByteProgress(ctx, options.Progress, StageCopyInInspectDeferred, before.Bytes), sourceDB, sourceDBPath, sourceSchema, hotWindow.Milliseconds(), nowMS)
+	stats, err := inspectDeferredSourceStats(withByteProgress(ctx, options.Progress, StageCopyInInspectDeferred, before.Bytes), sourceDB, sourceDBPath, sourceSnapshot, expectedDBFingerprint, hotWindow.Milliseconds(), nowMS)
 	if err != nil {
 		return Result{}, err
+	}
+	if evidence := options.PreflightEvidence; evidence != nil {
+		if err := verifyPreflightSourceUnchanged(ctx, sourceRoot, evidence); err != nil {
+			return Result{}, err
+		}
 	}
 
 	sourceDBRef := ThinDatabaseRef{
@@ -364,7 +390,7 @@ func copyInDeferred(
 	}
 
 	stagedDBPath := filepath.Join(deferredDir, databaseFileName)
-	hotCopied, err := buildDeferredStagedDatabase(ctx, sourceDB, sourceSchema, sourceDBPath, before.Digest, stagedDBPath, hotWindow.Milliseconds(), stats, nowMS, options.Progress)
+	hotCopied, err := buildDeferredStagedDatabase(ctx, sourceDB, schema, sourceDBPath, before.Digest, stagedDBPath, hotWindow.Milliseconds(), stats, nowMS, options.Progress)
 	if err != nil {
 		return Result{}, err
 	}
@@ -381,6 +407,7 @@ func copyInDeferred(
 		return Result{}, fmt.Errorf("close 1.x source snapshot: %w", closeErr)
 	}
 
+	options.observed(observationCopyInVerifyAfter)
 	after, err := fingerprintSource(withByteProgress(ctx, options.Progress, StageCopyInVerifySource, before.Bytes), sourceRoot)
 	if err != nil {
 		if rollbackErr := rollbackMaterializedThin(context.WithoutCancel(ctx), paths, moved, thinManifest); rollbackErr != nil {
@@ -468,21 +495,11 @@ func inspectDeferredSourceStats(
 	ctx context.Context,
 	sourceDB *sql.DB,
 	sourceDBPath string,
-	schema sourceSchema,
+	sourceSnapshot *Snapshot,
+	expectedFingerprint *sourceFingerprint,
 	hotWindowMS int64,
 	nowMS int64,
 ) (deferredSourceStats, error) {
-	info, err := os.Lstat(sourceDBPath)
-	if err != nil {
-		return deferredSourceStats{}, fmt.Errorf("inspect source database: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return deferredSourceStats{}, newUpgradeError(UpgradeErrorCode(CodeSourceSymlinked), symlinkedSourceDetail(), nil)
-	}
-	digest, err := fileContentDigest(ctx, sourceDBPath)
-	if err != nil {
-		return deferredSourceStats{}, fmt.Errorf("hash source database: %w", err)
-	}
 	retainedCounts, err := countRetainedRows(ctx, sourceDB)
 	if err != nil {
 		return deferredSourceStats{}, fmt.Errorf("count retained rows on source: %w", err)
@@ -495,8 +512,6 @@ func inspectDeferredSourceStats(
 	defer func() { _ = tx.Rollback() }()
 
 	stats := deferredSourceStats{
-		sourceDBSize:    info.Size(),
-		sourceDBSHA256:  digest,
 		retainedCounts:  retainedCounts,
 		sourceSequences: make(map[string]int64),
 	}
@@ -545,7 +560,42 @@ func inspectDeferredSourceStats(
 	if err := tx.Commit(); err != nil {
 		return deferredSourceStats{}, err
 	}
-	_ = schema
+	// Verify snapshot stability and bind the actual read source database bytes
+	// to the entry digest before publishing a thin backup manifest.
+	if sourceSnapshot != nil {
+		if sourceSnapshot.Immutable() {
+			afterStamp, afterEligible, stampErr := captureImmutableSnapshotStamp(sourceDBPath)
+			if stampErr != nil || !afterEligible || afterStamp != sourceSnapshot.immutableStamp {
+				return deferredSourceStats{}, newUpgradeError(UpgradeErrorSourceChanged,
+					"the 1.x source database changed while inspecting deferred source statistics; nothing was backed up and nothing was recorded",
+					ErrSourceChanged)
+			}
+		} else if expectedFingerprint != nil {
+			if sourceSnapshot.copiedHasWAL || sourceSnapshot.copiedMainSize != expectedFingerprint.DatabaseSize || sourceSnapshot.copiedMainSHA256 != expectedFingerprint.DatabaseSHA256 {
+				return deferredSourceStats{}, newUpgradeError(UpgradeErrorSourceChanged,
+					"the private deferred snapshot bytes do not match the entry source database digest; nothing was backed up and nothing was recorded",
+					ErrSourceChanged)
+			}
+		}
+	}
+	info, err := os.Lstat(sourceDBPath)
+	if err != nil {
+		return deferredSourceStats{}, fmt.Errorf("inspect source database: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return deferredSourceStats{}, newUpgradeError(UpgradeErrorCode(CodeSourceSymlinked), symlinkedSourceDetail(), nil)
+	}
+	digest, err := fileContentDigest(ctx, sourceDBPath)
+	if err != nil {
+		return deferredSourceStats{}, fmt.Errorf("hash source database: %w", err)
+	}
+	if expectedFingerprint != nil && (info.Size() != expectedFingerprint.DatabaseSize || digest != expectedFingerprint.DatabaseSHA256) {
+		return deferredSourceStats{}, newUpgradeError(UpgradeErrorSourceChanged,
+			"the 1.x source database changed since preflight; nothing was backed up and nothing was recorded",
+			ErrSourceChanged)
+	}
+	stats.sourceDBSize = info.Size()
+	stats.sourceDBSHA256 = digest
 	return stats, nil
 }
 

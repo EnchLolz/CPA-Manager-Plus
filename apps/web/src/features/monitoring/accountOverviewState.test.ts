@@ -406,6 +406,20 @@ describe('accountOverviewState', () => {
       })
     ).toBe(true);
     expect(
+      shouldResetAccountOverviewPage(
+        {
+          ...previous,
+          selectedApiKeyHash: 'hash-a',
+          selectedApiKeyHashes: ['hash-a', 'hash-b'],
+        },
+        {
+          ...previous,
+          selectedApiKeyHash: 'hash-a',
+          selectedApiKeyHashes: ['hash-a', 'hash-c'],
+        }
+      )
+    ).toBe(true);
+    expect(
       shouldResetAccountOverviewPage(previous, {
         ...previous,
         selectedStatus: 'failed',

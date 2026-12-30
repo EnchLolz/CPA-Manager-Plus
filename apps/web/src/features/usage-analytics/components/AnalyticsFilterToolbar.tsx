@@ -4,6 +4,7 @@ import { MobileFilterSheet } from '@/components/common/MobileFilterSheet';
 import { PageControlBar } from '@/components/common/PageControlBar';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
+import { MultiSelect } from '@/components/ui/MultiSelect';
 import { Select, type SelectOption } from '@/components/ui/Select';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
 import {
@@ -158,37 +159,25 @@ export function AnalyticsFilterToolbar({
     [allModelOptionLabel, displayOptionCache.models, usage.filters.model]
   );
 
-  const apiKeyOptions = useMemo<SelectOption[]>(() => {
-    const selectedApiKeyHash = getSelectableApiKeyHash(usage.filters.apiKeyHash);
-    return [
-      { value: 'all', label: allApiKeyOptionLabel },
-      ...mergeSelectOptions([
-        ...displayOptionCache.apiKeys.map((option) => ({
-          value: option.value,
-          label: resolveUsageApiKeyLabel(option.value, usage.apiKeyDisplayMap, option.label),
-        })),
-        ...(selectedApiKeyHash
-          ? [
-              {
-                value: selectedApiKeyHash,
-                label: resolveUsageApiKeyLabel(
-                  selectedApiKeyHash,
-                  usage.apiKeyDisplayMap,
-                  null,
-                  usage.filters.apiKeyId
-                ),
-              },
-            ]
-          : []),
-      ]),
-    ];
-  }, [
-    allApiKeyOptionLabel,
-    displayOptionCache.apiKeys,
-    usage.apiKeyDisplayMap,
-    usage.filters.apiKeyHash,
-    usage.filters.apiKeyId,
-  ]);
+  const selectedApiKeyHashes = useMemo(() => {
+    const hashes = usage.filters.apiKeyHashes?.length
+      ? usage.filters.apiKeyHashes
+      : [usage.filters.apiKeyHash];
+    return hashes.map(getSelectableApiKeyHash).filter((hash): hash is string => Boolean(hash));
+  }, [usage.filters.apiKeyHash, usage.filters.apiKeyHashes]);
+
+  const apiKeyOptions = useMemo<SelectOption[]>(() =>
+    mergeSelectOptions([
+      ...displayOptionCache.apiKeys.map((option) => ({
+        value: option.value,
+        label: resolveUsageApiKeyLabel(option.value, usage.apiKeyDisplayMap, option.label),
+      })),
+      ...selectedApiKeyHashes.map((hash) => ({
+        value: hash,
+        label: resolveUsageApiKeyLabel(hash, usage.apiKeyDisplayMap, null, usage.filters.apiKeyId),
+      })),
+    ]),
+  [displayOptionCache.apiKeys, selectedApiKeyHashes, usage.apiKeyDisplayMap, usage.filters.apiKeyId]);
 
   const providerOptions = useMemo<SelectOption[]>(
     () =>
@@ -280,13 +269,13 @@ export function AnalyticsFilterToolbar({
       text: `${t('usage_analytics.filter_provider')}: ${findOptionLabel(providerOptions, usage.filters.provider)}`,
     });
   }
-  if (getSelectableApiKeyHash(usage.filters.apiKeyHash) || usage.filters.apiKeyId) {
+  if (selectedApiKeyHashes.length || usage.filters.apiKeyId) {
     removableChips.push({
       key: 'apiKeyHash',
       text: `${t('usage_analytics.filter_api_key')}: ${
         usage.filters.apiKeyHash === '__no_matching_api_key_id__'
           ? usage.filters.apiKeyId || '—'
-          : findOptionLabel(apiKeyOptions, usage.filters.apiKeyHash)
+          : selectedApiKeyHashes.map((hash) => findOptionLabel(apiKeyOptions, hash)).join(', ')
       }`,
     });
   }
@@ -382,11 +371,16 @@ export function AnalyticsFilterToolbar({
         ariaLabel={t('usage_analytics.filter_provider')}
         triggerClassName={styles.filterSelectTrigger}
       />
-      <Select
-        value={getSelectableApiKeyHash(usage.filters.apiKeyHash) || 'all'}
+      <MultiSelect
+        values={selectedApiKeyHashes}
         options={apiKeyOptions}
-        onChange={(apiKeyHash) => updateFilters({ apiKeyHash })}
+        onChange={(apiKeyHashes) => updateFilters({
+          apiKeyHash: apiKeyHashes[0] || 'all',
+          apiKeyHashes,
+        })}
+        allLabel={allApiKeyOptionLabel}
         ariaLabel={t('usage_analytics.filter_api_key')}
+        size="sm"
         triggerClassName={styles.filterSelectTrigger}
       />
       <Select

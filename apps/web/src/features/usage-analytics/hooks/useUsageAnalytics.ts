@@ -327,7 +327,7 @@ export function useUsageAnalytics(
     const now = Date.now();
     const fallback = {
       activeTab: activeTabState,
-      filters: filtersRef.current,
+      filters: currentSearch ? filtersRef.current : { ...USAGE_ANALYTICS_DEFAULT_FILTERS, apiKeyId: '' },
       display: displayRef.current,
     };
     const parsedParams = new URLSearchParams(currentSearch);
@@ -386,7 +386,7 @@ export function useUsageAnalytics(
       const hasStickySentinel =
         current.apiKeyHash === INVALID_API_KEY_SENTINEL ||
         Boolean(current.apiKeyHashes?.includes(INVALID_API_KEY_SENTINEL));
-      if (current.apiKeyId || hasStickySentinel || (current.apiKeyHashes?.length ?? 0) > 0) {
+      if (current.apiKeyId || hasStickySentinel) {
         applyFiltersState({
           ...current,
           apiKeyId: '',
@@ -1124,8 +1124,7 @@ export function useUsageAnalytics(
       const isSentinelReselect =
         patch.apiKeyHash === INVALID_API_KEY_SENTINEL && patch.apiKeyHashes === undefined;
       const shouldClearApiKeyGroup =
-        patch.apiKeyHash !== undefined &&
-        patch.apiKeyHashes === undefined &&
+        (patch.apiKeyHash !== undefined || patch.apiKeyHashes !== undefined) &&
         !isSentinelReselect;
       if (shouldClearApiKeyGroup) {
         setAppliedApiKeyId(apiKeyIdParam);
@@ -1154,7 +1153,9 @@ export function useUsageAnalytics(
         next = {
           ...current,
           ...patch,
-          ...(shouldClearApiKeyGroup ? { apiKeyHashes: undefined, apiKeyId: undefined } : {}),
+          ...(shouldClearApiKeyGroup
+            ? { apiKeyHashes: patch.apiKeyHashes, apiKeyId: undefined }
+            : {}),
           ...(patch.apiKeyHash === undefined
             ? {}
             : { apiKeyHash: getSelectableApiKeyHash(patch.apiKeyHash) || 'all' }),
@@ -1177,7 +1178,7 @@ export function useUsageAnalytics(
     applyFiltersState(USAGE_ANALYTICS_DEFAULT_FILTERS);
     writeUsageAnalyticsUiState({
       activeTab: activeTabState,
-      filters: USAGE_ANALYTICS_DEFAULT_FILTERS,
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, apiKeyHashes: undefined, apiKeyId: undefined },
     });
     setSelectedHeatmapDateKey(USAGE_HEATMAP_ALL_DATES_KEY);
     setSelectedHeatmapCell(null);
@@ -1211,7 +1212,9 @@ export function useUsageAnalytics(
       if (key === 'apiKeyHash') {
         const selectable = getSelectableApiKeyHash(value);
         if (!selectable) return;
-        const nextHash = toggleSelectFilter(current.apiKeyHash, selectable);
+        const nextHash = (current.apiKeyHashes?.length ?? 0) > 1
+          ? selectable
+          : toggleSelectFilter(current.apiKeyHash, selectable);
         setFilters({ apiKeyHash: nextHash });
         return;
       }

@@ -317,6 +317,45 @@ describe('usageAnalyticsUiState', () => {
     expect(state.filters.apiKeyHash).toBe(USAGE_ANALYTICS_DEFAULT_FILTERS.apiKeyHash);
   });
 
+  it('round trips manual hash selections and accepts legacy single-hash links', () => {
+    const parsed = buildUsageAnalyticsUiStateFromSearchParams(
+      new URLSearchParams('api_key_hashes=HASH-A&api_key_hashes=hash-b&model=gpt-4o')
+    );
+    expect(parsed.filters.apiKeyHashes).toEqual(['hash-a', 'hash-b']);
+    expect(parsed.filters.model).toBe('gpt-4o');
+    const params = buildUsageAnalyticsSearchParams(parsed);
+    expect(params.getAll('api_key_hashes')).toEqual(['hash-a', 'hash-b']);
+    expect(buildUsageAnalyticsUiStateFromSearchParams(params).filters.apiKeyHashes)
+      .toEqual(['hash-a', 'hash-b']);
+    for (const key of ['api_key_hash', 'apiKey']) {
+      const legacy = buildUsageAnalyticsUiStateFromSearchParams(new URLSearchParams(`${key}=hash-old`));
+      expect(legacy.filters.apiKeyHash).toBe('hash-old');
+      expect(buildUsageAnalyticsSearchParams(legacy).getAll('api_key_hashes')).toEqual(['hash-old']);
+    }
+    writeUsageAnalyticsUiState({ filters: parsed.filters });
+    expect(readUsageAnalyticsUiState().filters.apiKeyHashes).toEqual(['hash-a', 'hash-b']);
+
+    const sanitized = buildUsageAnalyticsUiStateFromSearchParams(
+      new URLSearchParams('api_key_hashes=&api_key_hashes=all&api_key_hashes=HASH-B')
+    );
+    expect(sanitized.filters.apiKeyHash).toBe('hash-b');
+    expect(sanitized.filters.apiKeyHashes).toEqual(['hash-b']);
+
+    const onlyAll = buildUsageAnalyticsUiStateFromSearchParams(
+      new URLSearchParams('api_key_hashes=all')
+    );
+    expect(onlyAll.filters.apiKeyHash).toBe('all');
+    expect(onlyAll.filters.apiKeyHashes).toBeUndefined();
+  });
+
+  it('does not persist a resolved identity primary hash', () => {
+    writeUsageAnalyticsUiState({ filters: {
+      apiKeyId: 'key-prod', apiKeyHash: 'hash-active', apiKeyHashes: ['hash-active', 'hash-old'],
+    } });
+    expect(readUsageAnalyticsUiState().filters.apiKeyHash).toBe('all');
+    expect(readUsageAnalyticsUiState().filters.apiKeyHashes).toBeUndefined();
+  });
+
   it('returns defaults when stored payload is invalid JSON', () => {
     storage.setItem(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY, '{not json');
     expect(readUsageAnalyticsUiState()).toEqual(getDefaultUsageAnalyticsUiState());
@@ -435,7 +474,7 @@ describe('usageAnalyticsUiState', () => {
     expect(params.get('to_ms')).toBe(String(SAMPLE_END_MS));
     expect(params.get('granularity')).toBe('day');
     expect(params.get('model')).toBe('gpt-4o');
-    expect(params.get('api_key_hash')).toBe('ABC');
+    expect(params.getAll('api_key_hashes')).toEqual(['ABC']);
     expect(params.get('provider')).toBe('OpenAI');
     expect(params.get('auth_file')).toBe('auth.json');
     expect(params.get('credential')).toBe('auth-idx-1');
