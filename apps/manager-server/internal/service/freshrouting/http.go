@@ -3,6 +3,7 @@ package freshrouting
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"html"
 	"io"
@@ -20,13 +21,71 @@ const (
 )
 
 // IngressControlTokenEnv names the shared credential Manager presents to the
-// Ingress control plane when it listens on a non-loopback address.
-const IngressControlTokenEnv = "CPAMP_INGRESS_CONTROL_TOKEN"
+// Ingress control plane when it listens on a non-loopback address or when
+// loopback token authentication is enabled.
+const (
+	IngressControlTokenEnv        = "CPAMP_INGRESS_CONTROL_TOKEN"
+	IngressControlTokenFileEnv    = "CPAMP_INGRESS_CONTROL_TOKEN_FILE"
+	IngressControlRequireTokenEnv = "CPAMP_INGRESS_CONTROL_REQUIRE_TOKEN"
+	DeploymentProfileEnv          = "CPAMP_DEPLOYMENT_PROFILE"
+	ProfileLinuxUserExternal      = "linux-user-external"
+)
 
-// IngressControlTokenFromEnv reads the shared Ingress control token, trimmed.
-// An empty value keeps the loopback-only probe contract.
+// IngressControlTokenFromEnv reads the shared Ingress control token from
+// CPAMP_INGRESS_CONTROL_TOKEN or CPAMP_INGRESS_CONTROL_TOKEN_FILE (regular
+// non-symlink file, mode 0600 on Unix), trimmed. An empty value keeps the
+// loopback-only probe contract unless IngressControlTokenRequiredFromEnv is true.
 func IngressControlTokenFromEnv() string {
-	return strings.TrimSpace(os.Getenv(IngressControlTokenEnv))
+	if token := strings.TrimSpace(os.Getenv(IngressControlTokenEnv)); token != "" {
+		return token
+	}
+	tokenFile := strings.TrimSpace(os.Getenv(IngressControlTokenFileEnv))
+	if tokenFile == "" {
+		return ""
+	}
+	return readPrivateControlTokenFile(tokenFile)
+}
+
+// IngressControlTokenRequiredFromEnv reports whether this process must present
+// an explicit Ingress control URL and token instead of falling back to
+// unauthenticated loopback probing. Any non-empty value other than 0/false
+// fails closed to true.
+func IngressControlTokenRequiredFromEnv() bool {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv(IngressControlRequireTokenEnv)))
+	if raw != "" && raw != "0" && raw != "false" {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(os.Getenv(DeploymentProfileEnv)), ProfileLinuxUserExternal)
+}
+
+// AuthorizeControlRequest checks Authorization: Bearer <token> on Manager's
+// private authority endpoint when control token authentication is enforced.
+// Returns 0 when authorized or not enforced, 403 when enforced without a
+// configured token, and 401 when the request token is missing or mismatched.
+func AuthorizeControlRequest(r *http.Request, requireToken bool) int {
+	if !requireToken {
+		return 0
+	}
+	expected := IngressControlTokenFromEnv()
+	if expected == "" {
+		return http.StatusForbidden
+	}
+	const prefix = "Bearer "
+	header := ""
+	if r != nil {
+		header = r.Header.Get("Authorization")
+	}
+	if !strings.HasPrefix(header, prefix) {
+		return http.StatusUnauthorized
+	}
+	provided := strings.TrimSpace(strings.TrimPrefix(header, prefix))
+	if provided == "" || len(provided) != len(expected) {
+		return http.StatusUnauthorized
+	}
+	if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+		return http.StatusUnauthorized
+	}
+	return 0
 }
 
 type HTTPConfig struct {

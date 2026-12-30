@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
@@ -34,19 +35,28 @@ type RoutingDocument struct {
 
 // OperationDocument is the canonical wire view of FreshOperation.
 type OperationDocument struct {
-	Version          int                               `json:"version"`
-	Identity         bootstrap.FreshIdentity           `json:"identity"`
-	Revision         uint64                            `json:"revision"`
-	AdminInitialized bool                              `json:"adminInitialized"`
-	ProductComplete  bool                              `json:"productComplete"`
-	GatewayPending   bool                              `json:"gatewayPending"`
-	Routing          RoutingDocument                   `json:"routing"`
-	Strategy         bootstrap.FreshStrategyCheckpoint `json:"strategy"`
+	Version           int                               `json:"version"`
+	Identity          bootstrap.FreshIdentity           `json:"identity"`
+	Revision          uint64                            `json:"revision"`
+	AdminInitialized  bool                              `json:"adminInitialized"`
+	ProductComplete   bool                              `json:"productComplete"`
+	GatewayPending    bool                              `json:"gatewayPending"`
+	DeploymentProfile string                            `json:"deploymentProfile,omitempty"`
+	AllowedStrategies []string                          `json:"allowedStrategies,omitempty"`
+	Routing           RoutingDocument                   `json:"routing"`
+	Strategy          bootstrap.FreshStrategyCheckpoint `json:"strategy"`
 }
 
 // OperationViewOf projects an already-validated FreshOperation without rereading SQLite.
 func OperationViewOf(op bootstrap.FreshOperation) OperationDocument {
-	return OperationDocument{
+	return OperationViewWithProfile(op, "")
+}
+
+// OperationViewWithProfile projects FreshOperation together with optional
+// deployment-profile constraints (omitted when profile is empty so existing
+// deployment wire responses stay unchanged).
+func OperationViewWithProfile(op bootstrap.FreshOperation, profile string) OperationDocument {
+	doc := OperationDocument{
 		Version:          op.Version,
 		Identity:         op.Identity,
 		Revision:         op.Revision,
@@ -71,6 +81,11 @@ func OperationViewOf(op bootstrap.FreshOperation) OperationDocument {
 		},
 		Strategy: op.Strategy,
 	}
+	if strings.EqualFold(strings.TrimSpace(profile), ProfileLinuxUserExternal) {
+		doc.DeploymentProfile = ProfileLinuxUserExternal
+		doc.AllowedStrategies = []string{string(bootstrap.ConnectExternal)}
+	}
+	return doc
 }
 
 // OperationView validates and fences the caller's loaded FreshOperation against
@@ -78,6 +93,12 @@ func OperationViewOf(op bootstrap.FreshOperation) OperationDocument {
 func (s *Service) OperationView(ctx context.Context, op bootstrap.FreshOperation) (OperationDocument, error) {
 	if err := op.Validate(); err != nil {
 		return OperationDocument{}, err
+	}
+	profile := ""
+	if s != nil {
+		s.mu.Lock()
+		profile = s.deploymentProfile
+		s.mu.Unlock()
 	}
 	if s != nil && s.store != nil {
 		loaded, err := s.store.Load(ctx)
@@ -87,9 +108,9 @@ func (s *Service) OperationView(ctx context.Context, op bootstrap.FreshOperation
 		if loaded.Operation.Identity != op.Identity || loaded.Operation.Revision != op.Revision {
 			return OperationDocument{}, freshstore.ErrConflict
 		}
-		return OperationViewOf(loaded.Operation), nil
+		return OperationViewWithProfile(loaded.Operation, profile), nil
 	}
-	return OperationViewOf(op), nil
+	return OperationViewWithProfile(op, profile), nil
 }
 
 // RoutingProgress reports the committed/pending routing posture from SQLite.

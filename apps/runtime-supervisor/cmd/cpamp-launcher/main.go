@@ -39,6 +39,15 @@ func main() {
 }
 
 func checkLauncherExecutionPrivilege(mode string, hooks launcherRuntimeHooks) error {
+	if mode == LauncherModeNativeUser {
+		if runtime.GOOS != "linux" && !hooks.allowNonLinux {
+			return errors.New("cpamp-launcher --mode=native-user is only supported on linux")
+		}
+		if os.Geteuid() == RootUID {
+			return errors.New("cpamp-launcher --mode=native-user refuses to run as root (euid 0); run as the owning non-root user")
+		}
+		return nil
+	}
 	if mode == LauncherModeNative && runtime.GOOS == "darwin" {
 		return nil
 	}
@@ -65,6 +74,9 @@ func runLauncherEntrypoint(args []string, environ []string, hooks launcherRuntim
 	if len(cliArgs) > 0 && cliArgs[0] == "slot-recover" {
 		return runSlotRecovery(cliArgs[1:], environ, hooks)
 	}
+	if len(cliArgs) > 0 && cliArgs[0] == "user-config-check" {
+		return runUserConfigCheckCommand(cliArgs[1:], environ, hooks)
+	}
 
 	opts, err := ParseLauncherCLIArgs(cliArgs, getenv)
 	if err != nil {
@@ -80,6 +92,9 @@ func runLauncherEntrypoint(args []string, environ []string, hooks launcherRuntim
 		return err
 	}
 
+	if opts.Mode == LauncherModeNativeUser {
+		return runNativeUserLauncher(opts, environ, hooks)
+	}
 	if opts.Mode == LauncherModeNative {
 		return runNativeLauncher(opts, args, environ, hooks)
 	}
