@@ -3,6 +3,11 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import type { UsageServiceApiError } from '@/services/api/usageService';
+import {
+  buildSwrScopeKey,
+  clearSwrCache,
+  writeSwrSnapshot,
+} from '@/services/cache/swrCache';
 import type { ModelPrice } from '@/utils/usage';
 import { useUsageData, type UseUsageDataReturn } from './useUsageData';
 
@@ -105,6 +110,7 @@ describe('useUsageData model price save error handling', () => {
   };
 
   beforeEach(() => {
+    clearSwrCache();
     vi.clearAllMocks();
     mocks.auth = { apiBase: 'https://gateway-a.test', managementKey: 'key-a' };
     mocks.availability = availabilityFor('http://manager-a.local');
@@ -474,5 +480,215 @@ describe('useUsageData model price save error handling', () => {
       await expect(latest.setModelPrices({ 'model-a': price(99) })).rejects.toBe(err500);
     });
     expect(latest.modelPrices).toEqual(p2);
+  });
+
+  it('sends cached expectedRevision from warm SWR snapshot and rejects stale whole-table edits after another tab pins a model', async () => {
+    const cachedPrices: Record<string, ModelPrice> = {
+      'model-a': {
+        prompt: 1,
+        completion: 2,
+        cache: 0,
+        source: 'models.dev',
+        sourceModelId: 'a/model-a',
+        associationMode: 'auto',
+      },
+      'model-b': {
+        prompt: 3,
+        completion: 4,
+        cache: 0,
+        source: 'models.dev',
+        sourceModelId: 'a/model-b',
+        associationMode: 'auto',
+      },
+    };
+    const scopeKey = buildSwrScopeKey([
+      JSON.stringify([
+        mocks.auth.apiBase,
+        mocks.auth.managementKey,
+        mocks.availability.managerServiceBase ?? '',
+      ]),
+    ]);
+    writeSwrSnapshot(scopeKey, ['model-prices'], {
+      prices: cachedPrices,
+      revision: 'rev-before-pin',
+      revisionKnown: true,
+    });
+
+    await mount();
+    // Fresh warm snapshot with known revision satisfies load without redundant GET.
+    expect(mocks.getModelPrices).not.toHaveBeenCalled();
+    expect(latest.modelPrices).toEqual(cachedPrices);
+
+    // Tab B edits unrelated model-b after Tab A pinned model-a on the server -> sends expectedRevision 'rev-before-pin'.
+    const conflictErr = Object.assign(new Error('conflict'), {
+      name: 'UsageServiceApiError',
+      status: 409,
+      code: 'model_price_association_conflict',
+    }) as UsageServiceApiError;
+    mocks.saveModelPrices.mockRejectedValueOnce(conflictErr);
+
+    await act(async () => {
+      await expect(
+        latest.setModelPrices({
+          ...cachedPrices,
+          'model-b': { ...cachedPrices['model-b'], prompt: 99, source: 'manual', associationMode: 'manual' },
+        })
+      ).rejects.toBe(conflictErr);
+    });
+    expect(mocks.saveModelPrices).toHaveBeenCalledWith(
+      'http://manager-a.local',
+      expect.objectContaining({
+        'model-a': expect.objectContaining({ associationMode: 'auto' }),
+        'model-b': expect.objectContaining({ prompt: 99 }),
+      }),
+      'key-a',
+      'rev-before-pin'
+    );
+    expect(latest.modelPrices).toEqual(cachedPrices);
+  });
+
+  it('fetches verified baseline revision when warm SWR snapshot lacks revision metadata', async () => {
+    const legacyCachedPrices: Record<string, ModelPrice> = {
+      'model-a': price(1),
+    };
+    const scopeKey = buildSwrScopeKey([
+      JSON.stringify([
+        mocks.auth.apiBase,
+        mocks.auth.managementKey,
+        mocks.availability.managerServiceBase ?? '',
+      ]),
+    ]);
+    // Legacy/unversioned SWR entry (bare price map without revision).
+    writeSwrSnapshot(scopeKey, ['model-prices'], legacyCachedPrices);
+
+    const serverPrices: Record<string, ModelPrice> = {
+      'model-a': {
+        prompt: 5,
+        completion: 6,
+        cache: 0,
+        source: 'models.dev',
+        sourceModelId: 'b/model-a',
+        associationMode: 'pinned',
+      },
+    };
+    mocks.getModelPrices.mockResolvedValueOnce({
+      prices: serverPrices,
+      revision: 'rev-live',
+    });
+
+    await mount();
+    expect(mocks.getModelPrices).toHaveBeenCalledTimes(1);
+    expect(latest.modelPrices).toEqual(serverPrices);
+
+    mocks.saveModelPrices.mockResolvedValueOnce({
+      prices: { ...serverPrices, 'model-b': price(2) },
+      revision: 'rev-next',
+    });
+    await act(async () => {
+      await latest.setModelPrices({ ...serverPrices, 'model-b': price(2) });
+    });
+    expect(mocks.saveModelPrices).toHaveBeenCalledWith(
+      'http://manager-a.local',
+      expect.objectContaining({
+        'model-a': expect.objectContaining({ associationMode: 'pinned' }),
+        'model-b': price(2),
+      }),
+      'key-a',
+      'rev-live'
+    );
+  });
+
+  it('adopts a newer SWR snapshot atomically with both its prices and revision while mounted', async () => {
+    const r1Prices: Record<string, ModelPrice> = {
+      'model-a': {
+        prompt: 1,
+        completion: 2,
+        cache: 0,
+        source: 'models.dev',
+        sourceModelId: 'a/model-a',
+        associationMode: 'auto',
+      },
+      'model-b': {
+        prompt: 3,
+        completion: 4,
+        cache: 0,
+        source: 'models.dev',
+        sourceModelId: 'a/model-b',
+        associationMode: 'auto',
+      },
+    };
+    mocks.getModelPrices.mockResolvedValueOnce({
+      prices: r1Prices,
+      revision: 'rev-1',
+    });
+
+    await mount();
+    expect(latest.modelPrices).toEqual(r1Prices);
+
+    // Another view/prefetch writes R2 (model-a pinned) into shared SWR cache while this hook remains mounted on R1.
+    const r2Prices: Record<string, ModelPrice> = {
+      ...r1Prices,
+      'model-a': {
+        prompt: 5,
+        completion: 6,
+        cache: 0,
+        source: 'models.dev',
+        sourceModelId: 'b/model-a',
+        associationMode: 'pinned',
+      },
+    };
+    const scopeKey = buildSwrScopeKey([
+      JSON.stringify([
+        mocks.auth.apiBase,
+        mocks.auth.managementKey,
+        mocks.availability.managerServiceBase ?? '',
+      ]),
+    ]);
+    await act(async () => {
+      writeSwrSnapshot(scopeKey, ['model-prices'], {
+        prices: r2Prices,
+        revision: 'rev-2',
+        revisionKnown: true,
+      });
+      await Promise.resolve();
+    });
+
+    // Trigger a same-scope effect rerun without changing modelPricesScopeKey by toggling requestMonitoringAvailable.
+    mocks.availability = {
+      ...mocks.availability,
+      requestMonitoringAvailable: false,
+    };
+    await act(async () => {
+      renderer!.update(createElement(Harness));
+      await Promise.resolve();
+    });
+
+    // Hook adopted both R2 prices (model-a pinned) and rev-2 atomically, never splitting R1 prices with rev-2.
+    expect(latest.modelPrices).toEqual(r2Prices);
+    const conflictErr = Object.assign(new Error('conflict'), {
+      name: 'UsageServiceApiError',
+      status: 409,
+      code: 'model_price_association_conflict',
+    }) as UsageServiceApiError;
+    mocks.saveModelPrices.mockRejectedValueOnce(conflictErr);
+
+    await act(async () => {
+      await expect(
+        latest.setModelPrices({
+          ...latest.modelPrices,
+          'model-b': { ...r1Prices['model-b'], prompt: 99, source: 'manual', associationMode: 'manual' },
+        })
+      ).rejects.toBe(conflictErr);
+    });
+    expect(mocks.saveModelPrices).toHaveBeenCalledWith(
+      'http://manager-a.local',
+      expect.objectContaining({
+        'model-a': expect.objectContaining({ associationMode: 'pinned' }),
+        'model-b': expect.objectContaining({ prompt: 99 }),
+      }),
+      'key-a',
+      'rev-2'
+    );
+    expect(latest.modelPrices).toEqual(r2Prices);
   });
 });

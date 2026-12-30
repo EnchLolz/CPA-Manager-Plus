@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -14,12 +15,16 @@ import (
 )
 
 var ErrStructureChangeAfterRawDeletion = errors.New("model price structure cannot change after archived raw usage has been deleted")
+var ErrAssociationConflict = errors.New("model price changed concurrently; refresh and retry")
 
 type Repository interface {
 	LoadAll(ctx context.Context) (map[string]model.ModelPrice, error)
 	LoadAllTx(ctx context.Context, tx *sql.Tx) (map[string]model.ModelPrice, error)
 	ReplaceAll(ctx context.Context, prices map[string]model.ModelPrice) error
+	ReplaceAllWithRevision(ctx context.Context, prices map[string]model.ModelPrice, expectedRevision string) error
+	UpdateAssociation(ctx context.Context, modelID string, price model.ModelPrice, expected *model.ModelPrice) error
 	UpsertSynced(ctx context.Context, prices map[string]model.ModelPrice) (model.ModelPriceSyncResult, error)
+	UpsertSyncedWithWitness(ctx context.Context, prices map[string]model.ModelPrice, expectedBefore map[string]model.ModelPrice) (model.ModelPriceSyncResult, error)
 }
 
 type repository struct {
@@ -67,7 +72,7 @@ func (r *repository) LoadAll(ctx context.Context) (map[string]model.ModelPrice, 
 func (r *repository) LoadAllTx(ctx context.Context, tx *sql.Tx) (map[string]model.ModelPrice, error) {
 	rows, err := tx.QueryContext(ctx, `select
 		model, prompt_per_1m, completion_per_1m, cache_per_1m, cache_read_per_1m, cache_creation_per_1m,
-		prompt_configured, completion_configured, cache_read_configured, cache_creation_configured, source, source_model_id, raw_json,
+		prompt_configured, completion_configured, cache_read_configured, cache_creation_configured, source, source_model_id, association_mode, raw_json,
 		updated_at_ms, synced_at_ms
 		from model_prices order by model`)
 	if err != nil {
@@ -78,7 +83,7 @@ func (r *repository) LoadAllTx(ctx context.Context, tx *sql.Tx) (map[string]mode
 	for rows.Next() {
 		var modelID string
 		var price model.ModelPrice
-		var source, sourceModelID, rawJSON sql.NullString
+		var source, sourceModelID, associationMode, rawJSON sql.NullString
 		var syncedAt sql.NullInt64
 		var promptConfigured, completionConfigured, cacheReadConfigured, cacheCreationConfigured configuredFlag
 		if err := rows.Scan(
@@ -94,18 +99,20 @@ func (r *repository) LoadAllTx(ctx context.Context, tx *sql.Tx) (map[string]mode
 			&cacheCreationConfigured,
 			&source,
 			&sourceModelID,
+			&associationMode,
 			&rawJSON,
 			&price.UpdatedAtMS,
 			&syncedAt,
 		); err != nil {
 			return nil, err
 		}
-		price.Source = source.String
+		price.Source = model.CanonicalizeModelPriceSource(source.String)
 		price.PromptConfigured = bool(promptConfigured)
 		price.CompletionConfigured = bool(completionConfigured)
 		price.CacheReadConfigured = bool(cacheReadConfigured)
 		price.CacheCreationConfigured = bool(cacheCreationConfigured)
-		price.SourceModelID = sourceModelID.String
+		price.SourceModelID = strings.TrimSpace(sourceModelID.String)
+		price.AssociationMode = model.NormalizeModelPriceAssociationMode(price.Source, price.SourceModelID, associationMode.String)
 		price.RawJSON = rawJSON.String
 		if syncedAt.Valid {
 			value := syncedAt.Int64
@@ -219,6 +226,10 @@ func (r *repository) LoadAllTx(ctx context.Context, tx *sql.Tx) (map[string]mode
 }
 
 func (r *repository) ReplaceAll(ctx context.Context, prices map[string]model.ModelPrice) error {
+	return r.ReplaceAllWithRevision(ctx, prices, "")
+}
+
+func (r *repository) ReplaceAllWithRevision(ctx context.Context, prices map[string]model.ModelPrice, expectedRevision string) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -230,6 +241,10 @@ func (r *repository) ReplaceAll(ctx context.Context, prices map[string]model.Mod
 	beforePrices, err := r.LoadAllTx(ctx, tx)
 	if err != nil {
 		return err
+	}
+	expectedRevision = strings.TrimSpace(expectedRevision)
+	if expectedRevision != "" && model.ModelPriceTableRevision(beforePrices) != expectedRevision {
+		return ErrAssociationConflict
 	}
 
 	normalizedPrices := make(map[string]model.ModelPrice, len(prices))
@@ -245,6 +260,20 @@ func (r *repository) ReplaceAll(ctx context.Context, prices map[string]model.Mod
 		if err != nil {
 			return err
 		}
+		price.Source = model.CanonicalizeModelPriceSource(price.Source)
+		price.SourceModelID = strings.TrimSpace(price.SourceModelID)
+		if strings.TrimSpace(price.AssociationMode) == "" {
+			if before, existed := beforePrices[modelID]; existed {
+				sameIdentity := strings.EqualFold(before.Source, price.Source) && before.SourceModelID == price.SourceModelID
+				if sameIdentity && (before.AssociationMode == model.ModelPriceAssociationPinned || before.AssociationMode == model.ModelPriceAssociationManual) {
+					price.AssociationMode = before.AssociationMode
+				} else if expectedRevision == "" && before.AssociationMode == model.ModelPriceAssociationPinned && !sameIdentity {
+					// Reject ambiguous legacy unversioned PUT that omits associationMode while replacing a pinned row with a different source identity.
+					return ErrAssociationConflict
+				}
+			}
+		}
+		price.AssociationMode = model.NormalizeModelPriceAssociationMode(price.Source, price.SourceModelID, price.AssociationMode)
 		normalizedPrices[modelID] = price
 	}
 
@@ -284,8 +313,8 @@ func (r *repository) ReplaceAll(ctx context.Context, prices map[string]model.Mod
 	stmt, err := tx.PrepareContext(ctx, `insert into model_prices (
 		model, prompt_per_1m, completion_per_1m, cache_per_1m, cache_read_per_1m, cache_creation_per_1m,
 		prompt_configured, completion_configured, cache_read_configured, cache_creation_configured, source, source_model_id,
-		raw_json, updated_at_ms, synced_at_ms
-	) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		association_mode, raw_json, updated_at_ms, synced_at_ms
+	) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -302,6 +331,15 @@ func (r *repository) ReplaceAll(ctx context.Context, prices map[string]model.Mod
 	defer serviceTierStmt.Close()
 
 	for modelID, price := range normalizedPrices {
+		rowUpdatedAt := now
+		if before, existed := beforePrices[modelID]; existed && rowUpdatedAt <= before.UpdatedAtMS {
+			rowUpdatedAt = before.UpdatedAtMS + 1
+		}
+		syncedAt := price.SyncedAtMS
+		if syncedAt == nil && price.AssociationMode == model.ModelPriceAssociationPinned {
+			ts := rowUpdatedAt
+			syncedAt = &ts
+		}
 		if _, err := stmt.ExecContext(
 			ctx,
 			modelID,
@@ -316,9 +354,10 @@ func (r *repository) ReplaceAll(ctx context.Context, prices map[string]model.Mod
 			price.CacheCreationConfigured,
 			nullString(price.Source),
 			nullString(price.SourceModelID),
+			price.AssociationMode,
 			nullString(price.RawJSON),
-			now,
-			nullInt(price.SyncedAtMS),
+			rowUpdatedAt,
+			nullInt(syncedAt),
 		); err != nil {
 			return err
 		}
@@ -332,7 +371,151 @@ func (r *repository) ReplaceAll(ctx context.Context, prices map[string]model.Mod
 	return tx.Commit()
 }
 
+func (r *repository) UpdateAssociation(ctx context.Context, modelID string, price model.ModelPrice, expected *model.ModelPrice) error {
+	modelID = strings.TrimSpace(modelID)
+	if err := model.ValidateModelPrice(modelID, price); err != nil {
+		return err
+	}
+	if expected == nil {
+		return errors.New("expected row snapshot is required")
+	}
+	var err error
+	price.ContextTiers, err = model.NormalizeModelPriceContextTiers(price.ContextTiers)
+	if err != nil {
+		return err
+	}
+	price.ServiceTiers, err = model.NormalizeModelPriceServiceTiers(price.ServiceTiers)
+	if err != nil {
+		return err
+	}
+	price.Source = model.CanonicalizeModelPriceSource(price.Source)
+	price.SourceModelID = strings.TrimSpace(price.SourceModelID)
+	price.AssociationMode = model.NormalizeModelPriceAssociationMode(price.Source, price.SourceModelID, price.AssociationMode)
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	beforePrices, err := r.LoadAllTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	current, exists := beforePrices[modelID]
+	if !exists || model.ModelPriceRowWitness(current) != model.ModelPriceRowWitness(*expected) {
+		return ErrAssociationConflict
+	}
+
+	now := time.Now().UnixMilli()
+	if now <= current.UpdatedAtMS {
+		now = current.UpdatedAtMS + 1
+	}
+	syncedAt := price.SyncedAtMS
+	if syncedAt == nil && price.AssociationMode == model.ModelPriceAssociationPinned {
+		ts := now
+		syncedAt = &ts
+	}
+	price.UpdatedAtMS = now
+	price.SyncedAtMS = syncedAt
+
+	afterPrices := make(map[string]model.ModelPrice, len(beforePrices))
+	for k, v := range beforePrices {
+		afterPrices[k] = v
+	}
+	afterPrices[modelID] = price
+
+	beforeRevision := model.ModelPriceStructureRevision(beforePrices)
+	afterRevision := model.ModelPriceStructureRevision(afterPrices)
+	changedKeys := model.StructurallyChangedModelPriceKeys(beforePrices, afterPrices)
+	if len(changedKeys) > 0 || beforeRevision != afterRevision {
+		if err := usagepricing.CheckAndAdvanceUnusedPriceStructureChangeTx(
+			ctx,
+			tx,
+			beforeRevision,
+			afterRevision,
+			changedKeys,
+			now,
+		); err != nil {
+			if errors.Is(err, usagepricing.ErrRetainedPricingHistoryIncomplete) {
+				return fmt.Errorf("%w: %v", ErrStructureChangeAfterRawDeletion, err)
+			}
+			return err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `update model_prices set
+		prompt_per_1m = ?,
+		completion_per_1m = ?,
+		cache_per_1m = ?,
+		cache_read_per_1m = ?,
+		cache_creation_per_1m = ?,
+		prompt_configured = ?,
+		completion_configured = ?,
+		cache_read_configured = ?,
+		cache_creation_configured = ?,
+		source = ?,
+		source_model_id = ?,
+		association_mode = ?,
+		raw_json = ?,
+		updated_at_ms = ?,
+		synced_at_ms = ?
+		where model = ?`,
+		price.Prompt,
+		price.Completion,
+		price.Cache,
+		price.CacheRead,
+		price.CacheCreation,
+		price.PromptConfigured,
+		price.CompletionConfigured,
+		price.CacheReadConfigured,
+		price.CacheCreationConfigured,
+		nullString(price.Source),
+		nullString(price.SourceModelID),
+		price.AssociationMode,
+		nullString(price.RawJSON),
+		now,
+		nullInt(syncedAt),
+		modelID,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `delete from model_price_context_tiers where model = ?`, modelID); err != nil {
+		return err
+	}
+	tierStmt, err := prepareContextTierInsert(ctx, tx)
+	if err != nil {
+		return err
+	}
+	defer tierStmt.Close()
+	if err := insertContextTiers(ctx, tierStmt, modelID, price.ContextTiers); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `delete from model_price_service_tiers where model = ?`, modelID); err != nil {
+		return err
+	}
+	serviceTierStmt, err := prepareServiceTierInsert(ctx, tx)
+	if err != nil {
+		return err
+	}
+	defer serviceTierStmt.Close()
+	if err := insertServiceTiers(ctx, serviceTierStmt, modelID, price.ServiceTiers); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (r *repository) UpsertSynced(ctx context.Context, prices map[string]model.ModelPrice) (model.ModelPriceSyncResult, error) {
+	return r.upsertSynced(ctx, prices, nil)
+}
+
+func (r *repository) UpsertSyncedWithWitness(ctx context.Context, prices map[string]model.ModelPrice, expectedBefore map[string]model.ModelPrice) (model.ModelPriceSyncResult, error) {
+	return r.upsertSynced(ctx, prices, expectedBefore)
+}
+
+func (r *repository) upsertSynced(ctx context.Context, prices map[string]model.ModelPrice, expectedBefore map[string]model.ModelPrice) (model.ModelPriceSyncResult, error) {
 	if len(prices) == 0 {
 		return model.ModelPriceSyncResult{}, nil
 	}
@@ -352,8 +535,8 @@ func (r *repository) UpsertSynced(ctx context.Context, prices map[string]model.M
 	stmt, err := tx.PrepareContext(ctx, `insert into model_prices (
 		model, prompt_per_1m, completion_per_1m, cache_per_1m, cache_read_per_1m, cache_creation_per_1m,
 		prompt_configured, completion_configured, cache_read_configured, cache_creation_configured, source, source_model_id,
-		raw_json, updated_at_ms, synced_at_ms
-	) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		association_mode, raw_json, updated_at_ms, synced_at_ms
+	) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	on conflict(model) do update set
 		prompt_per_1m = excluded.prompt_per_1m,
 		completion_per_1m = excluded.completion_per_1m,
@@ -366,10 +549,10 @@ func (r *repository) UpsertSynced(ctx context.Context, prices map[string]model.M
 		cache_creation_configured = excluded.cache_creation_configured,
 		source = excluded.source,
 		source_model_id = excluded.source_model_id,
+		association_mode = excluded.association_mode,
 		raw_json = excluded.raw_json,
 		updated_at_ms = excluded.updated_at_ms,
-		synced_at_ms = excluded.synced_at_ms
-	where lower(trim(coalesce(model_prices.source, ''))) <> 'manual'`)
+		synced_at_ms = excluded.synced_at_ms`)
 	if err != nil {
 		return model.ModelPriceSyncResult{}, err
 	}
@@ -412,15 +595,37 @@ func (r *repository) UpsertSynced(ctx context.Context, prices map[string]model.M
 			result.Skipped++
 			continue
 		}
+		price.Source = model.CanonicalizeModelPriceSource(price.Source)
+		price.SourceModelID = strings.TrimSpace(price.SourceModelID)
 		if price.Source == "" {
 			price.Source = "sync"
 		}
 		if price.SourceModelID == "" {
 			price.SourceModelID = modelID
 		}
-		price.UpdatedAtMS = now
-		price.SyncedAtMS = &now
-		execResult, err := stmt.ExecContext(
+		price.AssociationMode = model.NormalizeModelPriceAssociationMode(price.Source, price.SourceModelID, price.AssociationMode)
+		before, existsNow := beforePrices[modelID]
+		if expectedBefore != nil {
+			expected, hadExpected := expectedBefore[modelID]
+			if hadExpected != existsNow || (hadExpected && model.ModelPriceRowWitness(before) != model.ModelPriceRowWitness(expected)) {
+				result.Preserved = append(result.Preserved, modelID)
+				continue
+			}
+		}
+		oldPinned := existsNow && before.AssociationMode == model.ModelPriceAssociationPinned
+		newPinned := price.AssociationMode == model.ModelPriceAssociationPinned
+		if (existsNow && before.AssociationMode == model.ModelPriceAssociationManual) || oldPinned != newPinned ||
+			(oldPinned && (!strings.EqualFold(before.Source, price.Source) || before.SourceModelID != price.SourceModelID)) {
+			result.Preserved = append(result.Preserved, modelID)
+			continue
+		}
+		rowUpdatedAt := now
+		if existsNow && rowUpdatedAt <= before.UpdatedAtMS {
+			rowUpdatedAt = before.UpdatedAtMS + 1
+		}
+		price.UpdatedAtMS = rowUpdatedAt
+		price.SyncedAtMS = &rowUpdatedAt
+		_, err = stmt.ExecContext(
 			ctx,
 			modelID,
 			price.Prompt,
@@ -434,20 +639,13 @@ func (r *repository) UpsertSynced(ctx context.Context, prices map[string]model.M
 			price.CacheCreationConfigured,
 			nullString(price.Source),
 			nullString(price.SourceModelID),
+			price.AssociationMode,
 			nullString(price.RawJSON),
-			now,
-			now,
+			rowUpdatedAt,
+			rowUpdatedAt,
 		)
 		if err != nil {
 			return model.ModelPriceSyncResult{}, err
-		}
-		rowsAffected, err := execResult.RowsAffected()
-		if err != nil {
-			return model.ModelPriceSyncResult{}, err
-		}
-		if rowsAffected == 0 {
-			result.Preserved = append(result.Preserved, modelID)
-			continue
 		}
 		if _, err := deleteTierStmt.ExecContext(ctx, modelID); err != nil {
 			return model.ModelPriceSyncResult{}, err

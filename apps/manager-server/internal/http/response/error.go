@@ -147,6 +147,10 @@ func UsageServiceErrorCode(err error) string {
 		return "api_key_alias_duplicate"
 	case strings.Contains(message, "model price structure cannot change after archived raw usage has been deleted"):
 		return "model_price_structure_locked_by_usage_archive"
+	case strings.Contains(message, "model price changed concurrently"):
+		return "model_price_association_conflict"
+	case strings.Contains(message, "selected models.dev candidate is stale or unavailable"):
+		return "model_price_candidate_stale"
 	case strings.Contains(message, "model price sync failed"):
 		return "model_price_sync_failed"
 	case strings.Contains(message, "external credential gate wait cancelled"):

@@ -1134,7 +1134,11 @@ describe('useUsageData model price scope', () => {
     const swrScopeKey = buildSwrScopeKey([
       JSON.stringify(['https://gateway-a.test', 'key-a', 'http://manager-a.local']),
     ]);
-    writeSwrSnapshot(swrScopeKey, ['model-prices'], { 'stale-server-model': price(9) });
+    writeSwrSnapshot(swrScopeKey, ['model-prices'], {
+      prices: { 'stale-server-model': price(9) },
+      revision: 'rev-stale',
+      revisionKnown: true,
+    });
 
     await mount();
     expect(latest.modelPrices).toEqual({ 'stale-server-model': price(9) });
