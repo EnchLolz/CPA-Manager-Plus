@@ -340,13 +340,15 @@ export const normalizeUsageAnalyticsFilters = (
   );
   const apiKeyId = typeof record.apiKeyId === 'string' ? record.apiKeyId.trim() : '';
   const apiKeyHashes =
-    apiKeyId && Array.isArray(record.apiKeyHashes)
+    Array.isArray(record.apiKeyHashes)
       ? Array.from(
           new Set(
             record.apiKeyHashes
               .filter((item): item is string => typeof item === 'string')
               .map((item) => item.trim().toLowerCase())
-              .filter((item) => Boolean(item) && item !== '__no_matching_api_key_id__')
+              .filter(
+                (item) => Boolean(item) && item !== 'all' && item !== '__no_matching_api_key_id__'
+              )
           )
         )
       : [];
@@ -408,8 +410,11 @@ const stripTransientApiKeyScope = (
   state: UsageAnalyticsUiState
 ): UsageAnalyticsUiState => {
   const filters = { ...state.filters };
+  if (filters.apiKeyId) {
+    delete filters.apiKeyHashes;
+    filters.apiKeyHash = USAGE_ANALYTICS_DEFAULT_FILTERS.apiKeyHash;
+  }
   delete filters.apiKeyId;
-  delete filters.apiKeyHashes;
   if (filters.apiKeyHash === '__no_matching_api_key_id__') {
     filters.apiKeyHash = USAGE_ANALYTICS_DEFAULT_FILTERS.apiKeyHash;
   }
@@ -451,6 +456,8 @@ const ANALYTICS_URL_FILTER_KEYS = [
   'model',
   'apiKeyId',
   'api_key_hash',
+  'api_key_hashes',
+  'apiKey',
   'provider',
   'auth_file',
   'credential',
@@ -583,7 +590,22 @@ export const buildUsageAnalyticsUiStateFromSearchParams = (
   }
   if (params.has('granularity')) record.granularity = params.get('granularity');
   if (params.has('model')) record.model = params.get('model');
-  if (params.has('api_key_hash')) record.apiKeyHash = params.get('api_key_hash');
+  if (params.has('api_key_hashes')) {
+    const normalizedHashes = Array.from(
+      new Set(
+        params
+          .getAll('api_key_hashes')
+          .map((item) => item.trim().toLowerCase())
+          .filter(
+            (item) => Boolean(item) && item !== 'all' && item !== '__no_matching_api_key_id__'
+          )
+      )
+    );
+    record.apiKeyHashes = normalizedHashes;
+    record.apiKeyHash = normalizedHashes[0] || 'all';
+  } else if (params.has('api_key_hash') || params.has('apiKey')) {
+    record.apiKeyHash = params.get('api_key_hash') ?? params.get('apiKey');
+  }
   if (params.has('provider')) record.provider = params.get('provider');
   if (params.has('auth_file')) record.authFile = params.get('auth_file');
   if (params.has('credential')) record.credential = params.get('credential');
@@ -641,9 +663,12 @@ export const buildUsageAnalyticsSearchParams = (
     filters.apiKeyHash === '__no_matching_api_key_id__'
       ? defaults.apiKeyHash
       : filters.apiKeyHash;
-  setNonDefaultParam(params, 'api_key_hash', effectiveApiKeyHash, defaults.apiKeyHash);
   if (filters.apiKeyId) {
     params.set('apiKeyId', filters.apiKeyId);
+  } else if (filters.apiKeyHashes?.length) {
+    filters.apiKeyHashes.forEach((hash) => params.append('api_key_hashes', hash));
+  } else if (effectiveApiKeyHash !== defaults.apiKeyHash) {
+    params.append('api_key_hashes', effectiveApiKeyHash);
   }
   setNonDefaultParam(params, 'provider', filters.provider, defaults.provider);
   setNonDefaultParam(params, 'auth_file', filters.authFile, defaults.authFile);
@@ -694,8 +719,11 @@ export const writeUsageAnalyticsUiState = (state: UsageAnalyticsUiStatePatch) =>
     const current = readUsageAnalyticsUiState();
     const mergedFilters = state.filters ? { ...current.filters, ...state.filters } : current.filters;
     const persistableFilters = { ...mergedFilters };
+    if (persistableFilters.apiKeyId) {
+      delete persistableFilters.apiKeyHashes;
+      persistableFilters.apiKeyHash = USAGE_ANALYTICS_DEFAULT_FILTERS.apiKeyHash;
+    }
     delete persistableFilters.apiKeyId;
-    delete persistableFilters.apiKeyHashes;
     if (persistableFilters.apiKeyHash === '__no_matching_api_key_id__') {
       persistableFilters.apiKeyHash = USAGE_ANALYTICS_DEFAULT_FILTERS.apiKeyHash;
     }

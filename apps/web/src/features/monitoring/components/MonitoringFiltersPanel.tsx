@@ -3,6 +3,7 @@ import type { TFunction } from 'i18next';
 import { MobileFilterSheet } from '@/components/common/MobileFilterSheet';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
+import { MultiSelect } from '@/components/ui/MultiSelect';
 import { Select, type SelectOption } from '@/components/ui/Select';
 import {
   IconRefreshCw,
@@ -35,6 +36,7 @@ type MonitoringFiltersPanelProps = {
   selectedModel: string;
   selectedChannel: string;
   selectedApiKeyHash: string;
+  selectedApiKeyHashes?: ReadonlyArray<string>;
   selectedStatus: string;
   searchInput: string;
   accountOptions: ReadonlyArray<SelectOption>;
@@ -57,6 +59,7 @@ type MonitoringFiltersPanelProps = {
   onModelChange: (value: string) => void;
   onChannelChange: (value: string) => void;
   onApiKeyChange: (value: string) => void;
+  onApiKeyHashesChange?: (values: string[]) => void;
   onStatusChange: (value: string) => void;
   onSearchChange: (value: string) => void;
   onClearFilters: () => void;
@@ -86,6 +89,7 @@ export function MonitoringFiltersPanel({
   selectedModel,
   selectedChannel,
   selectedApiKeyHash,
+  selectedApiKeyHashes,
   selectedStatus,
   searchInput,
   accountOptions,
@@ -108,6 +112,7 @@ export function MonitoringFiltersPanel({
   onModelChange,
   onChannelChange,
   onApiKeyChange,
+  onApiKeyHashesChange,
   onStatusChange,
   onSearchChange,
   onClearFilters,
@@ -128,6 +133,35 @@ export function MonitoringFiltersPanel({
   const findOptionLabel = (options: readonly SelectOption[], value: string) =>
     options.find((option) => option.value === value)?.label ?? value;
 
+  const hasUnmatchedApiKeySentinel = selectedApiKeyHash === '__no_matching_api_key_id__';
+  const normalizedSelectedApiKeyHashes =
+    selectedApiKeyHashes && selectedApiKeyHashes.length > 0
+      ? Array.from(
+          new Set(
+            selectedApiKeyHashes
+              .map((value) => value.trim())
+              .filter(
+                (value) => value && value !== 'all' && value !== '__no_matching_api_key_id__'
+              )
+          )
+        )
+      : selectedApiKeyHash &&
+          selectedApiKeyHash !== 'all' &&
+          !hasUnmatchedApiKeySentinel
+        ? [selectedApiKeyHash]
+        : [];
+  const apiKeyMultiSelectValues = hasUnmatchedApiKeySentinel
+    ? ['__no_matching_api_key_id__']
+    : normalizedSelectedApiKeyHashes;
+  const apiKeyAllLabel =
+    apiKeyOptions.find((option) => option.value === 'all')?.label ??
+    shortLabel(t, 'monitoring.filter_all_api_keys_short', 'monitoring.filter_all_api_keys');
+  const apiKeyMultiSelectOptions = apiKeyOptions.filter(
+    (option) =>
+      option.value !== 'all' &&
+      (hasUnmatchedApiKeySentinel || option.value !== '__no_matching_api_key_id__')
+  );
+
   const activeFilterChips: string[] = [];
   if (selectedAccount !== 'all') activeFilterChips.push(findOptionLabel(accountOptions, selectedAccount));
   if (selectedProvider !== 'all') {
@@ -135,8 +169,14 @@ export function MonitoringFiltersPanel({
   }
   if (selectedModel !== 'all') activeFilterChips.push(findOptionLabel(modelOptions, selectedModel));
   if (selectedChannel !== 'all') activeFilterChips.push(findOptionLabel(channelOptions, selectedChannel));
-  if (selectedApiKeyHash !== 'all') {
-    activeFilterChips.push(findOptionLabel(apiKeyOptions, selectedApiKeyHash));
+  if (hasUnmatchedApiKeySentinel) {
+    activeFilterChips.push(findOptionLabel(apiKeyOptions, '__no_matching_api_key_id__'));
+  } else if (normalizedSelectedApiKeyHashes.length > 0) {
+    activeFilterChips.push(
+      normalizedSelectedApiKeyHashes
+        .map((hash) => findOptionLabel(apiKeyOptions, hash))
+        .join(', ')
+    );
   }
   if (selectedStatus !== 'all') activeFilterChips.push(findOptionLabel(statusOptions, selectedStatus));
   activeDrilldownFilters.forEach((chip) => {
@@ -202,11 +242,22 @@ export function MonitoringFiltersPanel({
         ariaLabel={t('monitoring.filter_channel')}
         triggerClassName={styles.filterSelectTrigger}
       />
-      <Select
-        value={selectedApiKeyHash}
-        options={apiKeyOptions}
-        onChange={onApiKeyChange}
+      <MultiSelect
+        values={apiKeyMultiSelectValues}
+        options={apiKeyMultiSelectOptions}
+        onChange={(values) => {
+          const nextValues = values.filter(
+            (value) => value && value !== 'all' && value !== '__no_matching_api_key_id__'
+          );
+          if (onApiKeyHashesChange) {
+            onApiKeyHashesChange(nextValues);
+            return;
+          }
+          onApiKeyChange(nextValues[0] || 'all');
+        }}
+        allLabel={apiKeyAllLabel}
         ariaLabel={t('monitoring.filter_api_key')}
+        size="sm"
         triggerClassName={styles.filterSelectTrigger}
       />
       <Select

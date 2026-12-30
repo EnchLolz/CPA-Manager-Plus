@@ -5,6 +5,7 @@ import {
   MONITORING_DATA_TABS,
   getDefaultMonitoringCenterUiState,
   normalizeMonitoringCenterUiState,
+  normalizeMonitoringApiKeyHashes,
   normalizeMonitoringAutoRefreshMs,
   normalizeMonitoringDataTab,
   normalizeMonitoringStatusFilter,
@@ -175,6 +176,35 @@ describe('monitoringCenterUiState', () => {
       apiKeyPageSize: 50,
       realtimePageSize: 150,
     });
+  });
+
+  it('normalizes and persists multi-key selections without sentinel values', () => {
+    expect(
+      normalizeMonitoringApiKeyHashes([
+        ' HASH-A ',
+        'hash-b',
+        'hash-a',
+        'all',
+        '__no_matching_api_key_id__',
+        '',
+      ])
+    ).toEqual(['hash-a', 'hash-b']);
+
+    writeMonitoringCenterUiState({
+      selectedApiKeyHash: '__no_matching_api_key_id__',
+      selectedApiKeyHashes: ['HASH-B', 'hash-a', 'hash-b', 'all'],
+    });
+    expect(readMonitoringCenterUiState()).toEqual({
+      ...getDefaultMonitoringCenterUiState(),
+      selectedApiKeyHash: 'hash-b',
+      selectedApiKeyHashes: ['hash-b', 'hash-a'],
+    });
+
+    writeMonitoringCenterUiState({
+      selectedApiKeyHash: '__no_matching_api_key_id__',
+      selectedApiKeyHashes: ['all', '__no_matching_api_key_id__'],
+    });
+    expect(readMonitoringCenterUiState()).toEqual(getDefaultMonitoringCenterUiState());
   });
 
   it('persists and reads ui state via localStorage', () => {

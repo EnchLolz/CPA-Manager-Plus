@@ -535,6 +535,79 @@ describe('monitoringCenterPageModel filter options', () => {
     expect(initialFromProviderUnknown.selectedProvider).toBe('unknown');
     expect(initialFromProviderUnknown.activeDataTab).toBe('realtime');
   });
+
+  it('parses repeated api_key_hashes, keeps legacy single-key compatibility, and preserves multi-selected options', () => {
+    const previousState = {
+      ...getDefaultMonitoringCenterUiState(),
+      selectedApiKeyHash: 'hash-old-a',
+      selectedApiKeyHashes: ['hash-old-a', 'hash-old-b'],
+    };
+    const multiState = buildMonitoringInitialStateFromQuery(
+      '?api_key_hashes=HASH-A&api_key_hashes=hash-b&api_key_hashes=hash-a&model=gpt-4o',
+      previousState
+    );
+    expect(multiState.selectedApiKeyHash).toBe('hash-a');
+    expect(multiState.selectedApiKeyHashes).toEqual(['hash-a', 'hash-b']);
+    expect(multiState.selectedModel).toBe('gpt-4o');
+    expect(multiState.activeDataTab).toBe('realtime');
+
+    const clearedState = buildMonitoringInitialStateFromQuery('?api_key_hashes=', previousState);
+    expect(clearedState.selectedApiKeyHash).toBe('all');
+    expect(clearedState.selectedApiKeyHashes).toBeUndefined();
+
+    for (const legacyKey of ['api_key_hash', 'apiKey']) {
+      const legacyState = buildMonitoringInitialStateFromQuery(
+        `?${legacyKey}=hash-legacy`,
+        previousState
+      );
+      expect(legacyState.selectedApiKeyHash).toBe('hash-legacy');
+      expect(legacyState.selectedApiKeyHashes).toBeUndefined();
+    }
+
+    const sentinelState = buildMonitoringInitialStateFromQuery(
+      '?api_key_hashes=hash-a&api_key_hashes=__no_matching_api_key_id__',
+      previousState
+    );
+    expect(sentinelState.selectedApiKeyHash).toBe('__no_matching_api_key_id__');
+    expect(sentinelState.selectedApiKeyHashes).toBeUndefined();
+
+    const displayMap = new Map([
+      [
+        'hash-zero-a',
+        {
+          label: 'Zero A',
+          masked: 'cpamp_sk_…000a',
+          displayName: 'Zero A (cpamp_sk_…000a)',
+          apiKeyId: 'key_a',
+          maskedPreview: 'cpamp_sk_…000a',
+        },
+      ],
+      [
+        'hash-zero-b',
+        {
+          label: 'Zero B',
+          masked: 'cpamp_sk_…000b',
+          displayName: 'Zero B (cpamp_sk_…000b)',
+          apiKeyId: 'key_b',
+          maskedPreview: 'cpamp_sk_…000b',
+        },
+      ],
+    ]);
+    const options = buildApiKeyOptionsFromRows(
+      [createApiKeyRow('hash-active', 'Active Key')],
+      'hash-zero-a',
+      t,
+      displayMap,
+      undefined,
+      ['hash-zero-a', 'hash-zero-b']
+    );
+    expect(options).toEqual([
+      { value: 'all', label: 'monitoring.filter_all_api_keys' },
+      { value: 'hash-active', label: 'Active Key' },
+      { value: 'hash-zero-a', label: 'Zero A (cpamp_sk_…000a)' },
+      { value: 'hash-zero-b', label: 'Zero B (cpamp_sk_…000b)' },
+    ]);
+  });
 });
 
 describe('monitoringCenterPageModel account quota', () => {

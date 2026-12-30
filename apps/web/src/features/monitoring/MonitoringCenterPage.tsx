@@ -144,6 +144,7 @@ import {
   type UsageImportProgress,
 } from '@/services/usageImportSession';
 import {
+  normalizeMonitoringApiKeyHashes,
   readMonitoringCenterUiState,
   writeMonitoringCenterUiState,
   type MonitoringCenterUiState,
@@ -217,7 +218,8 @@ const resolveMonitoringUrlOverrides = (search: string): Set<PersistedMonitoringU
   const { range, isAnalyticsDrilldown } = parseMonitoringDrilldownScope(params);
   const tab = params.get('tab')?.trim();
   const model = params.get('model')?.trim();
-  const apiKeyHash = params.get('api_key_hash')?.trim();
+  const hasApiKeyHashesParam = params.has('api_key_hashes');
+  const apiKeyHash = (params.get('api_key_hash') ?? params.get('apiKey'))?.trim();
   const apiKeyId = params.get('apiKeyId')?.trim();
   const status = params.get('status')?.trim();
   const provider = params.get('provider')?.trim();
@@ -241,6 +243,7 @@ const resolveMonitoringUrlOverrides = (search: string): Set<PersistedMonitoringU
     (tab && MONITORING_DATA_TAB_SET.has(tab)) ||
     isAnalyticsDrilldown ||
     model ||
+    hasApiKeyHashesParam ||
     apiKeyHash ||
     apiKeyId ||
     status ||
@@ -263,7 +266,10 @@ const resolveMonitoringUrlOverrides = (search: string): Set<PersistedMonitoringU
   if (isAnalyticsDrilldown || model) overridden.add('selectedModel');
   if (isAnalyticsDrilldown || provider) overridden.add('selectedProvider');
   if (isAnalyticsDrilldown || channel) overridden.add('selectedChannel');
-  if (isAnalyticsDrilldown || apiKeyHash || apiKeyId) overridden.add('selectedApiKeyHash');
+  if (isAnalyticsDrilldown || hasApiKeyHashesParam || apiKeyHash || apiKeyId) {
+    overridden.add('selectedApiKeyHash');
+    overridden.add('selectedApiKeyHashes');
+  }
   if (isAnalyticsDrilldown || status === 'success' || status === 'failed' || status === 'all') {
     overridden.add('selectedStatus');
   }
@@ -410,6 +416,9 @@ export function MonitoringCenterPage() {
   );
   const [selectedApiKeyHash, setSelectedApiKeyHash] = useState(
     () => initialMonitoringCenterUiState.current.selectedApiKeyHash
+  );
+  const [selectedApiKeyHashes, setSelectedApiKeyHashes] = useState<string[]>(
+    () => initialMonitoringCenterUiState.current.selectedApiKeyHashes ?? []
   );
   const [selectedHeaderTraceId, setSelectedHeaderTraceId] = useState(
     () => initialMonitoringCenterUiState.current.selectedHeaderTraceId
@@ -589,9 +598,23 @@ export function MonitoringCenterPage() {
     [location.pathname, location.search, navigate]
   );
 
-  const stripApiKeyIdQueryParam = useCallback(() => {
-    stripQueryParams('apiKeyId');
-  }, [stripQueryParams]);
+  const replaceApiKeyHashesQueryParam = useCallback(
+    (hashes: readonly string[]) => {
+      const params = new URLSearchParams(location.search);
+      const before = params.toString();
+      params.delete('apiKeyId');
+      params.delete('api_key_hash');
+      params.delete('apiKey');
+      params.delete('api_key_hashes');
+      hashes.forEach((hash) => params.append('api_key_hashes', hash));
+      const nextQuery = params.toString();
+      if (nextQuery === before) return;
+      const nextSearch = nextQuery ? `?${nextQuery}` : '';
+      lastAppliedSearchRef.current = nextSearch;
+      navigate({ pathname: location.pathname, search: nextSearch }, { replace: true });
+    },
+    [location.pathname, location.search, navigate]
+  );
 
   const applyMonitoringUrlState = useCallback((search: string) => {
     const nextUiState = buildMonitoringInitialStateFromQuery(
@@ -616,6 +639,7 @@ export function MonitoringCenterPage() {
     setAppliedApiKeyId('');
     setScopedApiKeySelection(null);
     setSelectedApiKeyHash(nextUiState.selectedApiKeyHash);
+    setSelectedApiKeyHashes(nextUiState.selectedApiKeyHashes ?? []);
     setSelectedHeaderTraceId(nextUiState.selectedHeaderTraceId);
     setSelectedStatus(nextUiState.selectedStatus);
     setActiveDataTab(nextUiState.activeDataTab);
@@ -674,6 +698,7 @@ export function MonitoringCenterPage() {
         primaryHash: unmatchedHash,
         hashes: [unmatchedHash],
       });
+      setSelectedApiKeyHashes([]);
       setSelectedApiKeyHash(unmatchedHash);
       setRealtimePage(1);
       return;
@@ -714,6 +739,7 @@ export function MonitoringCenterPage() {
       primaryHash: targetHash,
       hashes: matchingHashes.length > 0 ? matchingHashes : [targetHash],
     });
+    setSelectedApiKeyHashes([]);
     setSelectedApiKeyHash(targetHash);
     setRealtimePage(1);
   }, [apiKeyAliases, apiKeyAliasesLoaded, apiKeyIdParam, appliedApiKeyId, location.search]);
@@ -729,7 +755,9 @@ export function MonitoringCenterPage() {
   const activeScopedApiKeyHashes =
     scopedApiKeySelection && selectedApiKeyHash === scopedApiKeySelection.primaryHash
       ? scopedApiKeySelection.hashes
-      : undefined;
+      : selectedApiKeyHashes.length > 0
+        ? selectedApiKeyHashes
+        : undefined;
 
   const monitoringScopeFilters = useMemo(
     () => ({
@@ -1182,6 +1210,11 @@ export function MonitoringCenterPage() {
 
     const overridden = urlOverriddenFieldsRef.current;
     const baseline = persistedUiStateBaselineRef.current;
+    const nextSelectedApiKeyHashes = overridden.has('selectedApiKeyHashes')
+      ? baseline.selectedApiKeyHashes
+      : selectedApiKeyHashes.length > 0
+        ? selectedApiKeyHashes
+        : undefined;
     const nextState: MonitoringCenterUiState = {
       activeDataTab: overridden.has('activeDataTab') ? baseline.activeDataTab : activeDataTab,
       timeRange: overridden.has('timeRange') ? baseline.timeRange : timeRange,
@@ -1206,6 +1239,9 @@ export function MonitoringCenterPage() {
         : selectedApiKeyHash === '__no_matching_api_key_id__'
           ? 'all'
           : selectedApiKeyHash,
+      ...(nextSelectedApiKeyHashes && nextSelectedApiKeyHashes.length > 0
+        ? { selectedApiKeyHashes: nextSelectedApiKeyHashes }
+        : {}),
       selectedHeaderTraceId: overridden.has('selectedHeaderTraceId')
         ? baseline.selectedHeaderTraceId
         : selectedHeaderTraceId,
@@ -1228,6 +1264,7 @@ export function MonitoringCenterPage() {
     searchInput,
     selectedAccount,
     selectedApiKeyHash,
+    selectedApiKeyHashes,
     selectedChannel,
     selectedHeaderTraceId,
     selectedModel,
@@ -1269,9 +1306,11 @@ export function MonitoringCenterPage() {
         selectedApiKeyHash,
         t,
         monitoringApiKeyDisplayMap,
-        scopedApiKeySelection?.apiKeyId || apiKeyIdParam
+        scopedApiKeySelection?.apiKeyId || apiKeyIdParam,
+        activeScopedApiKeyHashes
       ),
     [
+      activeScopedApiKeyHashes,
       apiKeyIdParam,
       monitoringApiKeyDisplayMap,
       monitoringFilterOptions.apiKeyRows,
@@ -1407,6 +1446,7 @@ export function MonitoringCenterPage() {
       deferredSearch,
       selectedAccount,
       selectedApiKeyHash,
+      selectedApiKeyHashes,
       selectedChannel,
       selectedHeaderTraceId,
       selectedModel,
@@ -1420,6 +1460,7 @@ export function MonitoringCenterPage() {
       deferredSearch,
       selectedAccount,
       selectedApiKeyHash,
+      selectedApiKeyHashes,
       selectedChannel,
       selectedHeaderTraceId,
       selectedModel,
@@ -1521,6 +1562,7 @@ export function MonitoringCenterPage() {
     selectedModel !== 'all' ||
     selectedChannel !== 'all' ||
     selectedApiKeyHash !== 'all' ||
+    selectedApiKeyHashes.length > 0 ||
     selectedHeaderTraceId !== 'all' ||
     selectedStatus !== 'all' ||
     Boolean(drilldownAuthFile) ||
@@ -1648,9 +1690,23 @@ export function MonitoringCenterPage() {
     setSelectedModel(snapshot.selectedModel);
     setSelectedChannel(snapshot.selectedChannel);
     setSelectedApiKeyHash(snapshot.selectedApiKeyHash);
+    setSelectedApiKeyHashes(snapshot.selectedApiKeyHashes ?? []);
     setSelectedHeaderTraceId(snapshot.selectedHeaderTraceId);
     setSelectedStatus(snapshot.selectedStatus);
   }, [markPersistedMonitoringFieldsMutated]);
+
+  const handleApiKeyHashesChange = useCallback(
+    (values: string[]) => {
+      const nextHashes = normalizeMonitoringApiKeyHashes(values);
+      markPersistedMonitoringFieldsMutated('selectedApiKeyHash', 'selectedApiKeyHashes');
+      setScopedApiKeySelection(null);
+      setAppliedApiKeyId(apiKeyIdParam);
+      replaceApiKeyHashesQueryParam(nextHashes);
+      setSelectedApiKeyHashes(nextHashes);
+      setSelectedApiKeyHash(nextHashes[0] || 'all');
+    },
+    [apiKeyIdParam, markPersistedMonitoringFieldsMutated, replaceApiKeyHashesQueryParam]
+  );
 
   const handleApiKeyFilterChange = useCallback(
     (value: string) => {
@@ -1658,24 +1714,26 @@ export function MonitoringCenterPage() {
         if (scopedApiKeySelection?.primaryHash === '__no_matching_api_key_id__') {
           return;
         }
-        markPersistedMonitoringFieldsMutated('selectedApiKeyHash');
+        markPersistedMonitoringFieldsMutated('selectedApiKeyHash', 'selectedApiKeyHashes');
         setScopedApiKeySelection(null);
         setAppliedApiKeyId(apiKeyIdParam);
-        stripApiKeyIdQueryParam();
+        stripQueryParams('apiKeyId', 'api_key_hashes', 'apiKey');
+        setSelectedApiKeyHashes([]);
         setSelectedApiKeyHash('all');
         return;
       }
-      markPersistedMonitoringFieldsMutated('selectedApiKeyHash');
+      markPersistedMonitoringFieldsMutated('selectedApiKeyHash', 'selectedApiKeyHashes');
       setScopedApiKeySelection(null);
       setAppliedApiKeyId(apiKeyIdParam);
-      stripApiKeyIdQueryParam();
+      stripQueryParams('apiKeyId', 'api_key_hashes', 'apiKey');
+      setSelectedApiKeyHashes([]);
       setSelectedApiKeyHash(value);
     },
     [
       apiKeyIdParam,
       markPersistedMonitoringFieldsMutated,
       scopedApiKeySelection?.primaryHash,
-      stripApiKeyIdQueryParam,
+      stripQueryParams,
     ]
   );
 
@@ -1683,6 +1741,8 @@ export function MonitoringCenterPage() {
     () => [
       'apiKeyId',
       'api_key_hash',
+      'api_key_hashes',
+      'apiKey',
       'status',
       'model',
       'provider',
@@ -1714,6 +1774,7 @@ export function MonitoringCenterPage() {
       'selectedModel',
       'selectedChannel',
       'selectedApiKeyHash',
+      'selectedApiKeyHashes',
       'selectedHeaderTraceId',
       'selectedStatus'
     );
@@ -1726,6 +1787,7 @@ export function MonitoringCenterPage() {
     setSelectedModel('all');
     setSelectedChannel('all');
     setSelectedApiKeyHash('all');
+    setSelectedApiKeyHashes([]);
     setSelectedHeaderTraceId('all');
     setSelectedStatus('all');
     setDrilldownAuthFile('');
@@ -2169,6 +2231,7 @@ export function MonitoringCenterPage() {
           selectedModel,
           selectedChannel,
           selectedApiKeyHash,
+          ...(selectedApiKeyHashes.length > 0 ? { selectedApiKeyHashes } : {}),
           selectedHeaderTraceId,
           selectedStatus,
         };
@@ -2185,6 +2248,7 @@ export function MonitoringCenterPage() {
       searchInput,
       selectedAccount,
       selectedApiKeyHash,
+      selectedApiKeyHashes,
       selectedChannel,
       selectedHeaderTraceId,
       selectedModel,
@@ -2725,6 +2789,7 @@ export function MonitoringCenterPage() {
             selectedModel={selectedModel}
             selectedChannel={selectedChannel}
             selectedApiKeyHash={selectedApiKeyHash}
+            selectedApiKeyHashes={activeScopedApiKeyHashes}
             selectedStatus={selectedStatus}
             searchInput={searchInput}
             accountOptions={accountOptions}
@@ -2852,6 +2917,7 @@ export function MonitoringCenterPage() {
             onModelChange={handleModelChange}
             onChannelChange={handleChannelChange}
             onApiKeyChange={handleApiKeyFilterChange}
+            onApiKeyHashesChange={handleApiKeyHashesChange}
             onStatusChange={handleStatusChange}
             onSearchChange={handleSearchChange}
             onClearFilters={clearFilters}
