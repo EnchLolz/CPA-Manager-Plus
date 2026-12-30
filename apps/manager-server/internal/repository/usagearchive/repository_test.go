@@ -2671,6 +2671,35 @@ func BenchmarkRawCoverage100k(b *testing.B) {
 	}
 }
 
+func TestRawCoverageBoundsSkipsRetainedEvents(t *testing.T) {
+	db := openArchiveTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	from, to := 2*utcDayMS, 3*utcDayMS
+	archiveTestExec(t, db, `insert into usage_events (event_hash, timestamp_ms, timestamp, model, created_at_ms)
+		values ('live', ?, '1970-01-03T00:00:00Z', 'test', 1)`, from)
+	archiveTestExec(t, db, `insert into usage_archive_deleted_coverage_daily
+		(utc_day, deleted_event_count, min_timestamp_ms, max_timestamp_ms) values (2, 2, ?, ?)`, from+1, to-1)
+	mark := coverageincomplete.Day{Day: "1970-01-03", Reason: coverageincomplete.ReasonReconcileMismatch}
+	if _, err := coverageincomplete.New(db).Mark(ctx, []coverageincomplete.Day{mark}, 1); err != nil {
+		t.Fatal(err)
+	}
+	exact, err := repo.RawCoverage(ctx, from, to)
+	if err != nil || exact.RawEventCount != 1 {
+		t.Fatalf("exact coverage = %+v, err = %v", exact, err)
+	}
+
+	// Even with deletions, reading the bounds must not depend on the raw table.
+	archiveTestExec(t, db, `drop table usage_events`)
+	got, err := repo.RawCoverageBounds(ctx, from, to)
+	if err != nil || got.FromTimestampMS != from || got.ToTimestampMS != to || got.RawEventCount != 0 ||
+		got.RawDeletedEventCount != 2 || got.MinDeletedTimestampMS != from+1 ||
+		got.MaxDeletedTimestampMS != to-1 || !got.Incomplete || len(got.IncompleteDays) != 1 ||
+		got.IncompleteDays[0].Day != mark.Day || got.IncompleteDays[0].Reason != mark.Reason {
+		t.Fatalf("coverage bounds = %+v, err = %v", got, err)
+	}
+}
+
 func TestRawCoverageDailyAndPartialEdgesMatchExactRefs(t *testing.T) {
 	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "coverage.sqlite"))
 	if err != nil {

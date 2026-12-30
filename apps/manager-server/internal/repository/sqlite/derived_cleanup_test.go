@@ -1385,3 +1385,75 @@ func TestCleanupStaleDerivedTargetSkipsWriteLockWhenScannedZeroAndCursorMatches(
 		}
 	}
 }
+
+func TestCandidateIndexDeferredOnPopulatedTableAndActivatedOnlineOrOffline(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"online", "offline"} {
+		t.Run(mode, func(t *testing.T) {
+			db, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+			if err != nil {
+				t.Fatalf("open sqlite: %v", err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			if _, err := db.Exec(`insert into account_quota_snapshots (
+				account_key, provider, provider_window_id, window_kind, window_mode,
+				model_scope_kind, source, source_observation_id, observed_at_ms,
+				boundary_accuracy, duration_seconds, used_percent, remaining_percent,
+				created_at_ms
+			) values ('acc-1', 'codex', 'five-hour', 'five_hour', 'fixed', 'all',
+				'api_query', 'obs-1', 1000, 'exact', 18000, 10, 90, 1000)`); err != nil {
+				t.Fatalf("seed populated snapshot: %v", err)
+			}
+
+			if err := RunDerivedStartupMaintenance(ctx, db); err != nil {
+				t.Fatalf("startup maintenance: %v", err)
+			}
+			var exists bool
+			if err := db.QueryRow(`select exists(select 1 from sqlite_master where type = 'index' and name = ? and tbl_name = 'account_quota_snapshots')`,
+				quotasnapshotrepo.CandidateIndexName).Scan(&exists); err != nil {
+				t.Fatalf("check deferred candidate index: %v", err)
+			}
+			if exists {
+				t.Fatal("candidate index must stay deferred on populated account_quota_snapshots during startup")
+			}
+
+			plan, err := ReadDerivedMaintenancePlan(ctx, db)
+			if err != nil {
+				t.Fatalf("read maintenance plan: %v", err)
+			}
+			if !plan.Status.Required || plan.Status.DeferredIndexes == 0 {
+				t.Fatalf("expected deferred maintenance status, got %+v", plan.Status)
+			}
+			foundOnline := false
+			for _, name := range plan.OnlineIndexes {
+				if name == quotasnapshotrepo.CandidateIndexName {
+					foundOnline = true
+					break
+				}
+			}
+			if !foundOnline {
+				t.Fatalf("expected %s in OnlineIndexes, got %+v", quotasnapshotrepo.CandidateIndexName, plan.OnlineIndexes)
+			}
+
+			if mode == "online" {
+				if err := PrepareSingleDerivedIndex(ctx, db, quotasnapshotrepo.CandidateIndexName); err != nil {
+					t.Fatalf("prepare single derived index: %v", err)
+				}
+			} else {
+				if _, err := CleanupDerivedOffline(ctx, db); err != nil {
+					t.Fatalf("cleanup derived offline: %v", err)
+				}
+			}
+
+			if err := db.QueryRow(`select exists(select 1 from sqlite_master where type = 'index' and name = ? and tbl_name = 'account_quota_snapshots')`,
+				quotasnapshotrepo.CandidateIndexName).Scan(&exists); err != nil || !exists {
+				t.Fatalf("candidate index not created after %s activation: exists=%t err=%v", mode, exists, err)
+			}
+			var deferredCount int
+			if err := db.QueryRow(`select count(*) from usage_derived_deferred_indexes where index_name = ?`,
+				quotasnapshotrepo.CandidateIndexName).Scan(&deferredCount); err != nil || deferredCount != 0 {
+				t.Fatalf("deferred ledger entry not cleared after %s activation: count=%d err=%v", mode, deferredCount, err)
+			}
+		})
+	}
+}

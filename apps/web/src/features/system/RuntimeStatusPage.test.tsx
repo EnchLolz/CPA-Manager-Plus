@@ -1,14 +1,23 @@
+import { StrictMode, useEffect, type ReactNode } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PublicApiError, type PublicApiClient } from '@/fullweb/publicApi';
 import i18n from '@/i18n';
-import { RuntimeStatusPage } from './RuntimeStatusPage';
+import { RuntimeStatusPage, type RuntimeStatusResponse } from './RuntimeStatusPage';
+import { DatabaseMaintenanceProvider } from '@/components/common/DatabaseMaintenanceContext';
+import { triggerHeaderRefresh } from '@/hooks/useHeaderRefresh';
+import { RouteActivityContext } from '@/router/routeActivity';
 import { apiKeysApi } from '@/services/api/apiKeys';
+import { configApi } from '@/services/api/config';
 import { modelsApi } from '@/services/api/models';
 import { usageServiceApi } from '@/services/api/usageService';
+import { buildSwrScopeKey, clearSwrCache, readSwrSnapshot } from '@/services/cache/swrCache';
 import { memoryStorage } from './cpaUpdateTestFixtures';
 import { useAuthStore, useConfigStore, useModelsStore, useNotificationStore } from '@/stores';
+import type { Config } from '@/types';
+import { CACHE_EXPIRY_MS } from '@/utils/constants';
+import type { ModelInfo } from '@/utils/models';
 const availabilityMock = vi.hoisted(() => ({
   managerServiceAvailable: false,
   managerServiceBase: '',
@@ -33,6 +42,25 @@ function embeddedStatus() {
       capabilities: ['restart', 'stop'],
     },
   };
+}
+
+// The web app targets ES2020. Keep response timing controlled by each test.
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((onResolve, onReject) => {
+    resolve = onResolve;
+    reject = onReject;
+  });
+  return { promise, resolve, reject };
+}
+
+function InitialConfigLoad({ children }: { children: ReactNode }) {
+  const fetchConfig = useConfigStore((state) => state.fetchConfig);
+  useEffect(() => {
+    void fetchConfig().catch(() => {});
+  }, [fetchConfig]);
+  return children;
 }
 
 describe('RuntimeStatusPage artifact origin display', () => {
@@ -525,7 +553,7 @@ describe('RuntimeStatusPage artifact origin display', () => {
       );
       expect(JSON.stringify(renderer!.toJSON())).toContain('forced-model');
 
-      // Late resolution of initial refreshModels(false) must be ignored by refreshModelsSeqRef
+      // The manual intent now owns publication, so the old key lookup cannot issue a GET.
       await act(async () => {
         resolveInitialList(['sk-stale']);
         await Promise.resolve();
@@ -855,6 +883,1660 @@ describe('RuntimeStatusPage artifact origin display', () => {
       useConfigStore.setState({ config: prevConfig });
       useAuthStore.setState(prevAuth);
     }
+  });
+
+  describe('initial model read coordination', () => {
+    const base = '/console/api/v2/cpamp';
+    const managementKey = 'admin-secret';
+    let restoreStores: () => void;
+
+    beforeEach(() => {
+      const { apiBase, connectionStatus, sessionMode, managementKey: key, isAuthenticated } = useAuthStore.getState();
+      const { config, loading, error } = useConfigStore.getState();
+      restoreStores = () => {
+        clearSwrCache();
+        useModelsStore.getState().clearCache();
+        useConfigStore.getState().clearCache();
+        useConfigStore.setState({ config, loading, error });
+        useAuthStore.setState({ apiBase, connectionStatus, sessionMode, managementKey: key, isAuthenticated });
+        useNotificationStore.getState().clearAll();
+      };
+      vi.stubGlobal('localStorage', memoryStorage());
+      clearSwrCache();
+      useConfigStore.getState().clearCache();
+      useModelsStore.getState().clearCache();
+      useNotificationStore.getState().clearAll();
+      useAuthStore.setState({
+        apiBase: base,
+        connectionStatus: 'connected',
+        sessionMode: 'manager_embedded',
+        managementKey,
+        isAuthenticated: true,
+      });
+    });
+
+    afterEach(async () => {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+        renderer = undefined;
+      }
+      restoreStores();
+      vi.restoreAllMocks();
+    });
+
+    const client: PublicApiClient = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'runtime/status') return embeddedStatus();
+        throw new PublicApiError('network');
+      }) as PublicApiClient['get'],
+      post: vi.fn(),
+      put: vi.fn(),
+    };
+
+    async function renderModels(active = true, withInitialConfig = false) {
+      const page = <RuntimeStatusPage client={client} />;
+      const tree = (
+        <MemoryRouter>
+          <RouteActivityContext.Provider value={active}>
+            {withInitialConfig ? <InitialConfigLoad>{page}</InitialConfigLoad> : page}
+          </RouteActivityContext.Provider>
+        </MemoryRouter>
+      );
+      await act(async () => {
+        if (renderer) renderer.update(tree);
+        else renderer = create(tree);
+      });
+    }
+
+    const modelsButton = (action: 'refresh' | 'sync' | 'toggle') =>
+      renderer!.root.findByProps({ 'data-testid': `runtime-models-${action}-btn` });
+
+    it.each(['success', 'failure'] as const)(
+      'coalesces card and header refresh while the parent loads config (%s)',
+      async (outcome) => {
+        const configRead = deferred<Config>();
+        const modelRead = deferred<ModelInfo[]>();
+        const apiKey = outcome === 'success' ? 'sk-config' : '';
+        const previousModels = [{ name: 'same-scope-model' }];
+        useModelsStore.setState({
+          models: previousModels,
+          cache: { data: previousModels, timestamp: Date.now(), apiBase: base, apiKey: '', managementKey },
+        });
+        const getConfig = vi.spyOn(configApi, 'getConfig').mockReturnValue(configRead.promise);
+        const fetchModels = vi.spyOn(modelsApi, 'fetchModels').mockReturnValue(modelRead.promise);
+
+        await renderModels(true, true);
+        expect(getConfig).toHaveBeenCalledTimes(1);
+        expect(fetchModels).not.toHaveBeenCalled();
+        let headerDone = false;
+        let headerRefresh!: Promise<void>;
+        await act(async () => {
+          modelsButton('toggle').props.onClick();
+          modelsButton('refresh').props.onClick();
+          modelsButton('refresh').props.onClick();
+          headerRefresh = triggerHeaderRefresh().then(() => {
+            headerDone = true;
+          });
+        });
+        expect(headerDone).toBe(false);
+        expect(fetchModels).not.toHaveBeenCalled();
+
+        await act(async () => {
+          if (outcome === 'success') configRead.resolve({ apiKeys: [apiKey] });
+          else configRead.reject(new Error('Initial configuration unavailable'));
+        });
+        expect(fetchModels).toHaveBeenCalledExactlyOnceWith(
+          base,
+          apiKey || undefined,
+          { Authorization: `Bearer ${managementKey}` }
+        );
+        expect(headerDone).toBe(false);
+        expect(JSON.stringify(renderer!.toJSON())).toContain('same-scope-model');
+
+        await act(async () => {
+          modelRead.resolve([]);
+          await headerRefresh;
+        });
+        expect(headerDone).toBe(true);
+        expect(JSON.stringify(renderer!.toJSON())).not.toContain('same-scope-model');
+        expect(JSON.stringify(renderer!.toJSON())).toContain(i18n.t('system_info.models_empty'));
+
+        await renderModels(false, true);
+        await renderModels(true, true);
+        expect(fetchModels).toHaveBeenCalledTimes(1);
+        expect(useModelsStore.getState().cache?.data).toEqual([]);
+      }
+    );
+
+    it('does not wait indefinitely when mounted without a config loader', async () => {
+      const fetchModels = vi.spyOn(modelsApi, 'fetchModels').mockResolvedValue([{ name: 'standalone-model' }]);
+      await renderModels();
+      expect(fetchModels).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(renderer!.toJSON())).toContain('standalone-model');
+    });
+
+    it('finishes warm sync after an ordinary refresh and route re-entry during POST', async () => {
+      const sync = deferred<{ status: string }>();
+      const refreshUpstream = vi.spyOn(modelsApi, 'refreshUpstreamModels').mockReturnValue(sync.promise);
+      const fetchModels = vi
+        .spyOn(modelsApi, 'fetchModels')
+        .mockResolvedValueOnce([{ name: 'first-model' }])
+        .mockResolvedValueOnce([{ name: 'reloaded-model' }])
+        .mockResolvedValueOnce([{ name: 'synced-model' }]);
+      useConfigStore.setState({ config: { apiKeys: ['sk-current'] }, loading: false });
+      await renderModels();
+
+      await act(async () => modelsButton('sync').props.onClick());
+      expect(refreshUpstream).toHaveBeenCalledExactlyOnceWith(base, managementKey);
+      expect(fetchModels).toHaveBeenCalledTimes(1);
+      expect(modelsButton('sync').props.loading).toBe(true);
+
+      await act(async () => triggerHeaderRefresh());
+      await renderModels(false);
+      await renderModels(true);
+      expect(fetchModels).toHaveBeenCalledTimes(2);
+      expect(modelsButton('sync').props.loading).toBe(true);
+
+      await act(async () => { sync.resolve({ status: 'ok' }); });
+      expect(fetchModels).toHaveBeenCalledTimes(3);
+      expect(fetchModels).toHaveBeenLastCalledWith(base, 'sk-current', {
+        Authorization: `Bearer ${managementKey}`,
+      });
+      expect(modelsButton('sync').props.loading).toBe(false);
+      expect(modelsButton('toggle').props['aria-expanded']).toBe(true);
+      expect(JSON.stringify(renderer!.toJSON())).toContain('synced-model');
+      expect(useNotificationStore.getState().notifications).toMatchObject([
+        { type: 'success', message: i18n.t('system_info.models_sync_upstream_success', { count: 1 }) },
+      ]);
+    });
+
+    it.each(['post-first', 'config-first', 'config-failure'] as const)(
+      'shares one cold sync read with the header across route changes (%s)',
+      async (order) => {
+        const initial = deferred<Config>();
+        const config = deferred<Config>();
+        const post = deferred<unknown>();
+        const read = deferred<ModelInfo[]>();
+        const getConfig = vi.spyOn(configApi, 'getConfig')
+          .mockReturnValueOnce(initial.promise)
+          .mockReturnValueOnce(config.promise);
+        vi.spyOn(modelsApi, 'refreshUpstreamModels').mockReturnValue(post.promise);
+        const fetchModels = vi.spyOn(modelsApi, 'fetchModels').mockReturnValue(read.promise);
+        await renderModels(true, true);
+        expect(modelsButton('sync').props.disabled).toBe(false);
+        await act(async () => modelsButton('sync').props.onClick());
+        if (order !== 'config-first') await act(async () => post.resolve({}));
+        expect(fetchModels).not.toHaveBeenCalled();
+
+        let headerState: 'pending' | 'resolved' | 'rejected' = 'pending';
+        let configRejection: unknown;
+        await act(async () => {
+          // Same order as MainLayout.handleRefreshAll, superseding the initial config request.
+          void useConfigStore
+            .getState()
+            .fetchConfig(undefined, true)
+            .catch((err: unknown) => {
+              configRejection = err;
+            });
+          void triggerHeaderRefresh().then(
+            () => {
+              headerState = 'resolved';
+            },
+            () => {
+              headerState = 'rejected';
+            }
+          );
+          initial.resolve({ apiKeys: ['sk-initial'] });
+        });
+        await renderModels(false, true);
+        expect(fetchModels).not.toHaveBeenCalled();
+        await act(async () => {
+          if (order === 'config-failure') config.reject(new Error('config unavailable'));
+          else config.resolve({ apiKeys: ['sk-current'] });
+        });
+        if (order === 'config-failure') {
+          expect(configRejection).toMatchObject({ message: 'config unavailable' });
+        } else {
+          expect(configRejection).toBeUndefined();
+        }
+        if (order === 'config-first') {
+          expect(fetchModels).not.toHaveBeenCalled();
+          await act(async () => post.resolve({}));
+        }
+        await renderModels(true, true);
+        expect(getConfig).toHaveBeenCalledTimes(2);
+        expect(fetchModels).toHaveBeenCalledExactlyOnceWith(
+          base, order === 'config-failure' ? undefined : 'sk-current', { Authorization: `Bearer ${managementKey}` }
+        );
+        expect(headerState).toBe('pending');
+        expect(modelsButton('sync').props.loading).toBe(true);
+        expect(useNotificationStore.getState().notifications).toEqual([]);
+        await act(async () => read.resolve([]));
+        expect(headerState).toBe('resolved');
+        expect(fetchModels).toHaveBeenCalledTimes(1);
+        expect(modelsButton('sync').props.loading).toBe(false);
+        expect(useNotificationStore.getState().notifications).toMatchObject([
+          { type: 'success', message: i18n.t('system_info.models_sync_upstream_success', { count: 0 }) },
+        ]);
+      }
+    );
+
+    it.each(['same', 'changed', 'failed'] as const)(
+      'holds the sync result until global refresh resolves the current key and read (%s)',
+      async (outcome) => {
+        const config = deferred<Config>();
+        const read = deferred<ModelInfo[]>();
+        const replacement = deferred<ModelInfo[]>();
+        const getConfig = vi.spyOn(configApi, 'getConfig').mockReturnValue(config.promise);
+        useConfigStore.setState({ config: { apiKeys: ['sk-current'] } });
+        vi.spyOn(modelsApi, 'refreshUpstreamModels').mockResolvedValue({});
+        const fetchModels = vi.spyOn(modelsApi, 'fetchModels')
+          .mockResolvedValueOnce([{ name: 'previous' }])
+          .mockReturnValueOnce(read.promise)
+          .mockReturnValueOnce(replacement.promise);
+        await renderModels();
+        await act(async () => modelsButton('sync').props.onClick());
+        expect(fetchModels).toHaveBeenCalledTimes(2);
+        await renderModels(false);
+        await renderModels(true);
+        let header: 'pending' | 'done' | 'failed' = 'pending';
+        let headerError: unknown;
+        await act(async () => {
+          void useConfigStore.getState().fetchConfig(undefined, true);
+          void triggerHeaderRefresh().then(
+            () => {
+              header = 'done';
+            },
+            (err: unknown) => {
+              header = 'failed';
+              headerError = err;
+            }
+          );
+        });
+        expect(fetchModels).toHaveBeenCalledTimes(2);
+        await act(async () => {
+          if (outcome === 'failed') read.reject(new Error('read unavailable'));
+          else read.resolve([{ name: 'one' }, { name: 'two' }]);
+        });
+        expect(header).toBe('pending');
+        expect(modelsButton('sync').props.loading).toBe(true);
+        expect(useNotificationStore.getState().notifications).toEqual([]);
+        await act(async () => config.resolve({ apiKeys: [outcome === 'changed' ? 'sk-new' : 'sk-current'] }));
+        if (outcome === 'changed') {
+          expect(fetchModels).toHaveBeenLastCalledWith(base, 'sk-new', { Authorization: `Bearer ${managementKey}` });
+          expect(header).toBe('pending');
+          expect(useNotificationStore.getState().notifications).toEqual([]);
+          await act(async () => replacement.resolve([{ name: 'replacement' }]));
+          expect(JSON.stringify(renderer!.toJSON())).toContain('replacement');
+        }
+        expect(getConfig).toHaveBeenCalledTimes(1);
+        expect(fetchModels).toHaveBeenCalledTimes(outcome === 'changed' ? 3 : 2);
+        expect(modelsButton('sync').props.loading).toBe(false);
+        expect(header).toBe(outcome === 'failed' ? 'failed' : 'done');
+        if (outcome === 'failed') {
+          expect(headerError).toBeInstanceOf(Error);
+          if (headerError instanceof Error) {
+            expect(headerError.message).toBe(i18n.t('system_info.models_error'));
+          }
+          expect(JSON.stringify(renderer!.toJSON())).toContain('previous');
+          expect(JSON.stringify(renderer!.toJSON())).toContain('read unavailable');
+          expect(useNotificationStore.getState().notifications).toMatchObject([
+            { type: 'error', message: i18n.t('system_info.models_error') },
+          ]);
+        } else {
+          expect(headerError).toBeUndefined();
+          expect(useNotificationStore.getState().notifications).toMatchObject([
+            {
+              type: 'success',
+              message: i18n.t('system_info.models_sync_upstream_success', {
+                count: outcome === 'changed' ? 1 : 2,
+              }),
+            },
+          ]);
+        }
+      }
+    );
+
+    it('uses a post-mutation read even if the header started a pending read before POST returned', async () => {
+      useConfigStore.setState({ config: { apiKeys: ['sk-current'] } });
+      const post = deferred<unknown>();
+      const previous = deferred<ModelInfo[]>();
+      const current = deferred<ModelInfo[]>();
+      vi.spyOn(modelsApi, 'refreshUpstreamModels').mockReturnValue(post.promise);
+      const fetchModels = vi.spyOn(modelsApi, 'fetchModels')
+        .mockResolvedValueOnce([])
+        .mockReturnValueOnce(previous.promise)
+        .mockReturnValueOnce(current.promise);
+      await renderModels();
+      await act(async () => modelsButton('sync').props.onClick());
+      let headerDone = false;
+      let header!: Promise<PromiseSettledResult<void>[]>;
+      await act(async () => {
+        header = Promise.allSettled([triggerHeaderRefresh().then(() => { headerDone = true; })]);
+      });
+      expect(fetchModels).toHaveBeenCalledTimes(2);
+      await act(async () => post.resolve({}));
+      expect(fetchModels).toHaveBeenCalledTimes(3);
+      await act(async () => previous.resolve([{ name: 'obsolete-model' }]));
+      expect(headerDone).toBe(false);
+      expect(useNotificationStore.getState().notifications).toEqual([]);
+      await act(async () => {
+        current.resolve([{ name: 'current-model' }]);
+        await expect(header).resolves.toEqual([{ status: 'fulfilled', value: undefined }]);
+      });
+      expect(headerDone).toBe(true);
+      expect(JSON.stringify(renderer!.toJSON())).toContain('current-model');
+      expect(JSON.stringify(renderer!.toJSON())).not.toContain('obsolete-model');
+    });
+
+    it('does not report a successful readback when no model key is available', async () => {
+      useAuthStore.setState({ apiBase: 'https://panel.test' });
+      vi.spyOn(apiKeysApi, 'list').mockResolvedValue([]);
+      vi.spyOn(modelsApi, 'refreshUpstreamModels').mockResolvedValue({});
+      const fetchModels = vi.spyOn(modelsApi, 'fetchModels').mockResolvedValue([]);
+      await renderModels();
+      await act(async () => modelsButton('sync').props.onClick());
+      expect(fetchModels).not.toHaveBeenCalled();
+      expect(useNotificationStore.getState().notifications).toMatchObject([
+        { type: 'error', message: i18n.t('system_info.models_error') },
+      ]);
+    });
+
+    it.each(['newer request', 'reconnect', 'current'] as const)(
+      'checks status request ownership after waiting for the artifact (%s)',
+      async (change) => {
+        const artifact = deferred<unknown>();
+        const onUnauthorized = vi.fn();
+        vi.spyOn(modelsApi, 'fetchModels').mockResolvedValue([]);
+        const get = vi.fn(async (resource: string) => {
+          if (resource === 'runtime/artifact') return artifact.promise;
+          throw new PublicApiError('authentication');
+        });
+        await act(async () => {
+          renderer = create(
+            <MemoryRouter>
+              <RuntimeStatusPage client={{ ...client, get: get as PublicApiClient['get'] }} onUnauthorized={onUnauthorized} />
+            </MemoryRouter>
+          );
+        });
+        expect(onUnauthorized).not.toHaveBeenCalled();
+        let header: Promise<PromiseSettledResult<void>[]> | undefined;
+        if (change === 'newer request') {
+          await act(async () => { header = Promise.allSettled([triggerHeaderRefresh()]); });
+          expect(get.mock.calls.filter(([path]) => path === 'runtime/status')).toHaveLength(2);
+        } else if (change === 'reconnect') {
+          await act(async () => {
+            useAuthStore.setState({ connectionStatus: 'disconnected' });
+            useAuthStore.setState({ connectionStatus: 'connected' });
+          });
+        }
+        await act(async () => {
+          artifact.resolve(null);
+          if (header) await expect(header).resolves.toEqual([{ status: 'fulfilled', value: undefined }]);
+        });
+        expect(onUnauthorized).toHaveBeenCalledTimes(change === 'reconnect' ? 0 : 1);
+      }
+    );
+
+    it('discards old refresh intent and sync ownership even when the connection returns to the same values', async () => {
+      const previousSync = deferred<{ status: string }>();
+      const currentSync = deferred<{ status: string }>();
+      vi.spyOn(modelsApi, 'refreshUpstreamModels')
+        .mockReturnValueOnce(previousSync.promise)
+        .mockReturnValueOnce(currentSync.promise);
+      const fetchModels = vi
+        .spyOn(modelsApi, 'fetchModels')
+        .mockResolvedValueOnce([{ name: 'current-model' }])
+        .mockResolvedValueOnce([{ name: 'current-synced-model' }]);
+      useConfigStore.setState({ loading: true });
+      await renderModels();
+      let previousRefreshState: 'pending' | 'resolved' | 'rejected' = 'pending';
+      await act(async () => {
+        modelsButton('sync').props.onClick();
+        void triggerHeaderRefresh().then(
+          () => {
+            previousRefreshState = 'resolved';
+          },
+          () => {
+            previousRefreshState = 'rejected';
+          }
+        );
+      });
+      expect(previousRefreshState).toBe('pending');
+
+      await act(async () => {
+        useAuthStore.setState({ connectionStatus: 'disconnected' });
+        useAuthStore.setState({ connectionStatus: 'connected' });
+      });
+      expect(previousRefreshState).toBe('resolved');
+      expect(fetchModels).not.toHaveBeenCalled();
+      expect(modelsButton('sync').props.loading).toBe(false);
+
+      await act(async () => {
+        useConfigStore.setState({ config: { apiKeys: ['sk-current'] }, loading: false });
+      });
+      await act(async () => modelsButton('sync').props.onClick());
+      await act(async () => { previousSync.resolve({ status: 'ok' }); });
+      expect(fetchModels).toHaveBeenCalledTimes(1);
+      expect(modelsButton('sync').props.loading).toBe(true);
+      expect(useNotificationStore.getState().notifications).toEqual([]);
+
+      await act(async () => { currentSync.resolve({ status: 'ok' }); });
+      expect(fetchModels).toHaveBeenCalledTimes(2);
+      expect(modelsButton('sync').props.loading).toBe(false);
+      expect(JSON.stringify(renderer!.toJSON())).toContain('current-synced-model');
+      expect(useNotificationStore.getState().notifications).toHaveLength(1);
+    });
+
+    it('does not publish an old model reply while a new connection is waiting for config', async () => {
+      const oldRead = deferred<ModelInfo[]>();
+      const fetchModels = vi
+        .spyOn(modelsApi, 'fetchModels')
+        .mockReturnValueOnce(oldRead.promise)
+        .mockResolvedValueOnce([{ name: 'new-connection-model' }]);
+      useConfigStore.setState({ config: { apiKeys: ['sk-old'] }, loading: true });
+      await renderModels();
+      expect(fetchModels).toHaveBeenCalledTimes(1); // A retained config is sufficient for first read.
+
+      await act(async () => {
+        useConfigStore.setState({ config: null, loading: true });
+        useAuthStore.setState({ managementKey: 'new-management-key' });
+        oldRead.resolve([{ name: 'old-connection-model' }]);
+      });
+      expect(fetchModels).toHaveBeenCalledTimes(1);
+      expect(useModelsStore.getState().cache).toBeNull();
+      expect(JSON.stringify(renderer!.toJSON())).not.toContain('old-connection-model');
+
+      await act(async () => {
+        useConfigStore.setState({ config: { apiKeys: ['sk-new'] }, loading: false });
+      });
+      expect(fetchModels).toHaveBeenCalledTimes(2);
+      expect(fetchModels).toHaveBeenLastCalledWith(base, 'sk-new', {
+        Authorization: 'Bearer new-management-key',
+      });
+      expect(JSON.stringify(renderer!.toJSON())).toContain('new-connection-model');
+    });
+
+    it.each(['unmount-during-post', 'unmount-during-get'] as const)(
+      'completes sync POST and forced readback in the shared store across real unmount and Dashboard bridge reads (%s)',
+      async (phase) => {
+        const post = deferred<{ status: string }>();
+        const previous = [{ name: 'before-sync' }];
+        const syncRead = deferred<ModelInfo[]>();
+        useConfigStore.setState({ config: { apiKeys: ['sk-current'] }, loading: false });
+        vi.spyOn(modelsApi, 'refreshUpstreamModels').mockReturnValue(post.promise);
+        const fetchModels = vi
+          .spyOn(modelsApi, 'fetchModels')
+          .mockResolvedValueOnce(previous)
+          .mockReturnValueOnce(syncRead.promise)
+          .mockRejectedValue(new Error('bridge revalidation failed'));
+
+        await renderModels();
+        expect(useModelsStore.getState().models).toEqual([{ name: 'before-sync' }]);
+
+        await act(async () => modelsButton('sync').props.onClick());
+        if (phase === 'unmount-during-get') {
+          await act(async () => post.resolve({ status: 'ok' }));
+          expect(fetchModels).toHaveBeenCalledTimes(2);
+          expect(fetchModels).toHaveBeenLastCalledWith(base, 'sk-current', {
+            Authorization: `Bearer ${managementKey}`,
+          });
+        }
+
+        // Real mobile route unmount (not RouteActivityContext toggle).
+        await act(async () => {
+          renderer!.unmount();
+        });
+        renderer = undefined;
+
+        // DashboardPage in manager_embedded bridge mode calls fetchModels with primaryKey=undefined.
+        let dashboardRead!: Promise<PromiseSettledResult<ModelInfo[]>[]>;
+        await act(async () => {
+          dashboardRead = Promise.allSettled([
+            useModelsStore.getState().fetchModels(base, undefined, false, managementKey),
+          ]);
+        });
+        expect(useModelsStore.getState().models).toEqual(previous);
+        if (phase === 'unmount-during-post') {
+          await expect(dashboardRead).resolves.toEqual([{ status: 'fulfilled', value: previous }]);
+          expect(fetchModels).toHaveBeenCalledTimes(1);
+          await act(async () => post.resolve({ status: 'ok' }));
+        }
+        expect(fetchModels).toHaveBeenCalledTimes(2);
+        expect(useModelsStore.getState().syncing).toBe(true);
+        expect(useNotificationStore.getState().notifications).toEqual([]);
+
+        const syncedPayload = phase === 'unmount-during-post' ? [{ name: 'synced-while-unmounted' }] : [];
+        await act(async () => {
+          syncRead.resolve(syncedPayload);
+        });
+        if (phase === 'unmount-during-get') {
+          await expect(dashboardRead).resolves.toEqual([{ status: 'fulfilled', value: syncedPayload }]);
+        }
+        expect(useModelsStore.getState().syncing).toBe(false);
+        expect(useModelsStore.getState().models).toEqual(syncedPayload);
+        expect(useModelsStore.getState().cache).toMatchObject({
+          apiBase: base,
+          apiKey: '', // The configured client key is inert on the admin bridge.
+          managementKey,
+          data: syncedPayload,
+        });
+        expect(useNotificationStore.getState().notifications).toMatchObject([
+          {
+            type: 'success',
+            message: i18n.t('system_info.models_sync_upstream_success', {
+              count: syncedPayload.length,
+            }),
+          },
+        ]);
+
+        // Mobile Dashboard can be entered only after protection is released.
+        // Its real store call must still see the just-published snapshot (including []).
+        await act(async () => {
+          await expect(useModelsStore.getState().fetchModels(base, undefined, false, managementKey))
+            .resolves.toEqual(syncedPayload);
+        });
+        expect(fetchModels).toHaveBeenCalledTimes(2);
+        expect(useModelsStore.getState().cache?.data).toBe(syncedPayload);
+        expect(useModelsStore.getState().error).toBeNull();
+
+        const callsBeforeRemount = fetchModels.mock.calls.length;
+        await renderModels();
+        expect(fetchModels).toHaveBeenCalledTimes(callsBeforeRemount);
+        expect(modelsButton('toggle').props['aria-expanded']).toBe(true);
+        if (syncedPayload.length > 0) {
+          expect(JSON.stringify(renderer!.toJSON())).toContain('synced-while-unmounted');
+        } else {
+          expect(JSON.stringify(renderer!.toJSON())).toContain(i18n.t('system_info.models_empty'));
+        }
+
+        // A genuine later Dashboard revalidation failure still retains the same scope.
+        await act(async () => {
+          vi.advanceTimersByTime(CACHE_EXPIRY_MS + 1);
+          await expect(useModelsStore.getState().fetchModels(base, undefined, false, managementKey))
+            .rejects.toThrow('bridge revalidation failed');
+        });
+        expect(fetchModels).toHaveBeenCalledTimes(3);
+        expect(useModelsStore.getState().models).toBe(syncedPayload);
+        expect(useModelsStore.getState().cache?.data).toBe(syncedPayload);
+      }
+    );
+
+    it.each([
+      { label: 'bridge admin', apiBase: base, firstKey: 'sk-inert', nextKey: undefined, firstAdmin: 'admin-a', nextAdmin: 'admin-b' },
+      { label: 'bridge without admin', apiBase: base, firstKey: 'sk-a', nextKey: 'sk-b' },
+      { label: 'external client key', apiBase: 'https://external.test', firstKey: 'sk-a', nextKey: 'sk-b' },
+    ])('never reuses models across different $label credentials', async ({ apiBase, firstKey, nextKey, firstAdmin, nextAdmin }) => {
+      const otherCredentialRead = deferred<ModelInfo[]>();
+      const fetchModels = vi.spyOn(modelsApi, 'fetchModels')
+        .mockResolvedValueOnce([{ name: 'previous-credential' }])
+        .mockReturnValueOnce(otherCredentialRead.promise);
+      const { fetchModels: fetchFromStore } = useModelsStore.getState();
+      await fetchFromStore(apiBase, firstKey, false, firstAdmin);
+      const next = fetchFromStore(apiBase, nextKey, false, nextAdmin);
+      expect(useModelsStore.getState()).toMatchObject({ models: [], cache: null, loading: true });
+      otherCredentialRead.resolve([{ name: 'changed-credential' }]);
+      await expect(next).resolves.toEqual([{ name: 'changed-credential' }]);
+      expect(fetchModels).toHaveBeenCalledTimes(2);
+      expect(fetchModels).toHaveBeenLastCalledWith(apiBase, nextKey, nextAdmin ? { Authorization: `Bearer ${nextAdmin}` } : {});
+    });
+
+    it('coalesces same-scope reads during sync readback while preserving non-sync cache supersession', async () => {
+      const preDispatched = deferred<ModelInfo[]>();
+      const post = deferred<{ status: string }>();
+      const syncRead = deferred<ModelInfo[]>();
+      const laterRefresh = deferred<ModelInfo[]>();
+      useConfigStore.setState({ config: { apiKeys: [] }, loading: false });
+      vi.spyOn(modelsApi, 'refreshUpstreamModels').mockReturnValue(post.promise);
+      const fetchModels = vi
+        .spyOn(modelsApi, 'fetchModels')
+        .mockResolvedValueOnce([{ name: 'initial-empty-key' }])
+        .mockReturnValueOnce(preDispatched.promise)
+        .mockReturnValueOnce(syncRead.promise)
+        .mockReturnValueOnce(laterRefresh.promise);
+
+      await renderModels();
+      expect(fetchModels).toHaveBeenCalledTimes(1);
+
+      // Pre-dispatched forced read started before Sync begins.
+      const preReadPromise = useModelsStore.getState().fetchModels(base, undefined, true, managementKey);
+      expect(fetchModels).toHaveBeenCalledTimes(2);
+
+      await act(async () => modelsButton('sync').props.onClick());
+      // Dashboard ordinary read during Sync POST hits same-scope valid cache without cancelling Sync.
+      const duringPostCached = await useModelsStore
+        .getState()
+        .fetchModels(base, undefined, false, managementKey);
+      expect(duringPostCached).toEqual([{ name: 'initial-empty-key' }]);
+      expect(fetchModels).toHaveBeenCalledTimes(2);
+
+      await act(async () => post.resolve({ status: 'ok' }));
+      expect(fetchModels).toHaveBeenCalledTimes(3);
+
+      // Pre-POST read settling after POST must not overwrite state or complete Sync.
+      await act(async () => {
+        preDispatched.resolve([{ name: 'stale-pre-sync' }]);
+        await preReadPromise;
+      });
+      expect(useModelsStore.getState().models).toEqual([{ name: 'initial-empty-key' }]);
+      expect(useNotificationStore.getState().notifications).toEqual([]);
+
+      // Same-scope Dashboard non-forced read and concurrent forced read coalesce onto the post-POST GET.
+      const coalescedNormal = useModelsStore.getState().fetchModels(base, undefined, false, managementKey);
+      const coalescedForced = useModelsStore.getState().fetchModels(base, undefined, true, managementKey);
+      expect(fetchModels).toHaveBeenCalledTimes(3);
+
+      await act(async () => {
+        syncRead.resolve([{ name: 'authoritative-synced' }]);
+      });
+      await expect(coalescedNormal).resolves.toEqual([{ name: 'authoritative-synced' }]);
+      await expect(coalescedForced).resolves.toEqual([{ name: 'authoritative-synced' }]);
+      expect(useModelsStore.getState().models).toEqual([{ name: 'authoritative-synced' }]);
+
+      // Once Sync has settled, non-sync direct forced refresh remains supersedable by a valid cache read.
+      const nonSyncPending = useModelsStore.getState().fetchModels(base, undefined, true, managementKey);
+      expect(fetchModels).toHaveBeenCalledTimes(4);
+      await useModelsStore.getState().fetchModels(base, undefined, false, managementKey);
+      expect(useModelsStore.getState().loading).toBe(false);
+      await act(async () => {
+        laterRefresh.resolve([{ name: 'superseded-after-sync' }]);
+        await nonSyncPending;
+      });
+      expect(useModelsStore.getState().models).toEqual([{ name: 'authoritative-synced' }]);
+    });
+
+    it('does not dispatch an old models GET when logout clears the pending config', async () => {
+      const configRead = deferred<Config>();
+      vi.spyOn(configApi, 'getConfig').mockReturnValue(configRead.promise);
+      const fetchModels = vi.spyOn(modelsApi, 'fetchModels').mockResolvedValue([]);
+      const pendingConfig = expect(useConfigStore.getState().fetchConfig()).rejects.toMatchObject({
+        code: 'CONFIG_REQUEST_SUPERSEDED',
+      });
+      const refresh = useModelsStore.getState().requestSessionModelRefresh();
+      expect(useConfigStore.getState().loading).toBe(true);
+      expect(useModelsStore.getState().forcePending).toBe(true);
+      expect(fetchModels).not.toHaveBeenCalled();
+
+      useAuthStore.getState().logout();
+      await expect(refresh).resolves.toEqual({ status: 'aborted' });
+      expect(useConfigStore.getState().loading).toBe(false);
+      expect(useModelsStore.getState().forcePending).toBe(false);
+      expect(fetchModels).not.toHaveBeenCalled();
+
+      configRead.resolve({ apiKeys: ['sk-old'] });
+      await pendingConfig;
+      expect(fetchModels).not.toHaveBeenCalled();
+    });
+
+    it.each(['logout', 'a-b-a', 'reconnect'] as const)(
+      'suppresses stale results, errors, and notifications across %s while unmounted',
+      async (transition) => {
+        const post = deferred<{ status: string }>();
+        const read = deferred<ModelInfo[]>();
+        useConfigStore.setState({ config: { apiKeys: ['sk-a'] }, loading: false });
+        vi.spyOn(modelsApi, 'refreshUpstreamModels').mockReturnValue(post.promise);
+        vi.spyOn(modelsApi, 'fetchModels')
+          .mockResolvedValueOnce([{ name: 'session-a-initial' }])
+          .mockReturnValueOnce(read.promise);
+
+        await renderModels();
+        await act(async () => modelsButton('sync').props.onClick());
+        await act(async () => post.resolve({ status: 'ok' }));
+        await act(async () => {
+          renderer!.unmount();
+        });
+        renderer = undefined;
+
+        await act(async () => {
+          if (transition === 'logout') {
+            useAuthStore.getState().logout();
+          } else if (transition === 'a-b-a') {
+            useAuthStore.setState({ managementKey: 'other-admin-key' });
+            useAuthStore.setState({ managementKey });
+          } else {
+            useAuthStore.setState({ connectionStatus: 'disconnected' });
+            useAuthStore.setState({ connectionStatus: 'connected' });
+          }
+        });
+
+        await act(async () => {
+          if (transition === 'logout') {
+            read.reject(new Error('stale-session-failure'));
+          } else {
+            read.resolve([{ name: 'stale-session-a-model' }]);
+          }
+        });
+        expect(useModelsStore.getState().models).toEqual([]);
+        expect(useModelsStore.getState().cache).toBeNull();
+        expect(useModelsStore.getState().error).toBeNull();
+        expect(useModelsStore.getState().lastFailure).toBeNull();
+        expect(useModelsStore.getState().syncing).toBe(false);
+        expect(useNotificationStore.getState().notifications).toEqual([]);
+      }
+    );
+
+    it('distinguishes skipped, unmount-aborted, and genuinely failed ordinary header refreshes', async () => {
+      // 1. External panel without configured API key -> skipped (must not reject).
+      useAuthStore.setState({
+        apiBase: 'https://cpa.example/v0/management',
+        connectionStatus: 'connected',
+        sessionMode: 'external_panel',
+        managementKey: 'panel-secret',
+      });
+      useConfigStore.setState({ config: { apiKeys: [] }, loading: false });
+      vi.spyOn(apiKeysApi, 'list').mockResolvedValue([]);
+      const fetchModels = vi.spyOn(modelsApi, 'fetchModels');
+
+      await renderModels();
+      await expect(triggerHeaderRefresh()).resolves.toBeUndefined();
+      expect(fetchModels).not.toHaveBeenCalled();
+
+      // 2. Real unmount during in-flight ordinary header refresh -> aborted (must not reject even if GET later fails).
+      await act(async () => {
+        renderer!.unmount();
+      });
+      renderer = undefined;
+      useAuthStore.setState({
+        apiBase: base,
+        connectionStatus: 'connected',
+        sessionMode: 'manager_embedded',
+        managementKey,
+      });
+      useConfigStore.setState({ config: { apiKeys: ['sk-current'] }, loading: false });
+      const slowHeaderGet = deferred<ModelInfo[]>();
+      fetchModels
+        .mockResolvedValueOnce([{ name: 'retained-model' }])
+        .mockReturnValueOnce(slowHeaderGet.promise)
+        .mockRejectedValueOnce(new Error('genuine-upstream-502'));
+
+      await renderModels();
+      let unmountRefreshState: 'pending' | 'resolved' | 'rejected' = 'pending';
+      await act(async () => {
+        void triggerHeaderRefresh().then(
+          () => {
+            unmountRefreshState = 'resolved';
+          },
+          () => {
+            unmountRefreshState = 'rejected';
+          }
+        );
+      });
+      expect(unmountRefreshState).toBe('pending');
+      await act(async () => {
+        renderer!.unmount();
+      });
+      renderer = undefined;
+      await act(async () => {
+        slowHeaderGet.reject(new Error('cancelled-after-unmount'));
+      });
+      expect(unmountRefreshState).toBe('resolved');
+
+      // 3. Mounted active header refresh with genuine model failure -> rejects with models_error & retains previous list.
+      useModelsStore.setState({
+        models: [{ name: 'retained-model' }],
+        cache: {
+          data: [{ name: 'retained-model' }],
+          timestamp: Date.now(),
+          apiBase: base,
+          apiKey: '',
+          managementKey,
+        },
+        error: null,
+        lastFailure: null,
+      });
+      await renderModels();
+      let genuineFailure: unknown;
+      await act(async () => {
+        await triggerHeaderRefresh().catch((err: unknown) => {
+          genuineFailure = err;
+        });
+      });
+      expect(genuineFailure).toBeInstanceOf(Error);
+      if (genuineFailure instanceof Error) {
+        expect(genuineFailure.message).toBe(i18n.t('system_info.models_error'));
+      }
+      expect(JSON.stringify(renderer!.toJSON())).toContain('retained-model');
+      expect(JSON.stringify(renderer!.toJSON())).toContain('genuine-upstream-502');
+    });
+
+    it('recovers the single initial model read after a cold sync POST fails and never polls or refetches empty lists', async () => {
+      const configRead = deferred<Config>();
+      const coldPost = deferred<unknown>();
+      vi.spyOn(configApi, 'getConfig').mockReturnValue(configRead.promise);
+      vi.spyOn(modelsApi, 'refreshUpstreamModels').mockReturnValue(coldPost.promise);
+      const fetchModels = vi.spyOn(modelsApi, 'fetchModels').mockResolvedValue([]);
+
+      await renderModels(true, true);
+      await act(async () => modelsButton('sync').props.onClick());
+      await act(async () => configRead.resolve({ apiKeys: ['sk-cold'] }));
+      // Cold sync still reserves the first read while POST is pending.
+      expect(fetchModels).not.toHaveBeenCalled();
+
+      await act(async () => {
+        coldPost.reject(Object.assign(new Error('upstream sync unavailable'), { status: 500 }));
+      });
+      expect(useNotificationStore.getState().notifications).toMatchObject([
+        {
+          type: 'error',
+          message: i18n.t('system_info.models_sync_upstream_failed', {
+            error: 'upstream sync unavailable',
+          }),
+        },
+      ]);
+      // Initial model read automatically recovers once after cold POST failure.
+      expect(fetchModels).toHaveBeenCalledExactlyOnceWith(base, 'sk-cold', {
+        Authorization: `Bearer ${managementKey}`,
+      });
+
+      await act(async () => {
+        modelsButton('toggle').props.onClick();
+        vi.advanceTimersByTime(90_000);
+      });
+      await renderModels(true, true);
+      expect(fetchModels).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { label: 'old key', staleKeys: ['sk-obsolete'] },
+      { label: 'no key', staleKeys: [] },
+    ])(
+      'waits for config-first header rotation and discards the pending ordinary lookup ($label)',
+      async ({ staleKeys }) => {
+        const panelBase = 'https://external.test';
+        const retained = [{ name: 'retained-external-model' }];
+        const staleLookup = deferred<string[]>();
+        const rotatedConfig = deferred<Config>();
+        const rotatedModels = deferred<ModelInfo[]>();
+        useAuthStore.setState({ apiBase: panelBase, sessionMode: 'external_panel' });
+        useConfigStore.setState({ config: { apiKeys: ['sk-***'] }, loading: false });
+        useModelsStore.setState({
+          models: retained,
+          cache: { data: retained, timestamp: Date.now(), apiBase: panelBase, apiKey: 'sk-old', managementKey: '' },
+        });
+        const list = vi.spyOn(apiKeysApi, 'list').mockReturnValueOnce(staleLookup.promise);
+        const getConfig = vi.spyOn(configApi, 'getConfig').mockReturnValue(rotatedConfig.promise);
+        const fetchModels = vi.spyOn(modelsApi, 'fetchModels')
+          .mockImplementation(async (_base, key) => {
+            if (key === 'sk-rotated') return rotatedModels.promise;
+            throw new Error('an obsolete key cannot be read');
+          });
+
+        await renderModels();
+        expect(list).toHaveBeenCalledTimes(1);
+        expect(fetchModels).not.toHaveBeenCalled();
+
+        let headerDone = false;
+        let batch!: Promise<PromiseSettledResult<unknown>[]>;
+        await act(async () => {
+          batch = Promise.allSettled([
+            useConfigStore.getState().fetchConfig(undefined, true),
+            triggerHeaderRefresh().then(() => { headerDone = true; }),
+          ]);
+        });
+        await act(async () => staleLookup.resolve(staleKeys));
+        expect(fetchModels).not.toHaveBeenCalled();
+        expect(useModelsStore.getState().models).toBe(retained);
+        expect(useModelsStore.getState().cache?.data).toBe(retained);
+        expect(useModelsStore.getState().error).toBeNull();
+        expect(headerDone).toBe(false);
+
+        await act(async () => rotatedConfig.resolve({ apiKeys: ['sk-rotated'] }));
+        expect(headerDone).toBe(false);
+        expect(fetchModels).toHaveBeenCalledExactlyOnceWith(panelBase, 'sk-rotated', {});
+        expect(getConfig).toHaveBeenCalledTimes(1);
+        expect(list).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+          rotatedModels.resolve([{ name: 'rotated-key-model' }]);
+          await expect(batch).resolves.toEqual([
+            { status: 'fulfilled', value: { apiKeys: ['sk-rotated'] } },
+            { status: 'fulfilled', value: undefined },
+          ]);
+        });
+        expect(headerDone).toBe(true);
+        expect(useModelsStore.getState().cache?.apiKey).toBe('sk-rotated');
+        expect(JSON.stringify(renderer!.toJSON())).toContain('rotated-key-model');
+      }
+    );
+
+    it.each([
+      { label: 'obsolete key before successful POST', staleKeys: ['sk-obsolete'], failAfterUnmount: false },
+      { label: 'empty key list before successful POST', staleKeys: [], failAfterUnmount: false },
+      { label: 'empty key list before failed POST after unmount', staleKeys: [], failAfterUnmount: true },
+    ])('reserves model publication from Sync intent ($label)', async ({ staleKeys, failAfterUnmount }) => {
+      const panelBase = 'https://external.test';
+      const retained = [{ name: 'retained-before-sync' }];
+      const staleLookup = deferred<string[]>();
+      const configRead = deferred<Config>();
+      const post = deferred<unknown>();
+      useAuthStore.setState({ apiBase: panelBase, sessionMode: 'external_panel' });
+      useConfigStore.setState({ config: { apiKeys: [] }, loading: false });
+      useModelsStore.setState({
+        models: retained,
+        cache: { data: retained, timestamp: Date.now(), apiBase: panelBase, apiKey: 'sk-old', managementKey: '' },
+      });
+      const list = vi.spyOn(apiKeysApi, 'list').mockReturnValueOnce(staleLookup.promise);
+      const fetchConfig = vi.spyOn(configApi, 'getConfig').mockReturnValue(configRead.promise);
+      const sync = vi.spyOn(modelsApi, 'refreshUpstreamModels').mockReturnValue(post.promise);
+      const fetchModels = vi.spyOn(modelsApi, 'fetchModels').mockResolvedValue([{ name: 'post-sync-model' }]);
+
+      await renderModels();
+      expect(list).toHaveBeenCalledTimes(1);
+      expect(modelsButton('sync').props.disabled).toBe(false);
+      await act(async () => modelsButton('sync').props.onClick());
+      expect(sync).toHaveBeenCalledExactlyOnceWith(panelBase, managementKey);
+
+      // Resolve the old lookup while POST is still in flight, before any header intent exists.
+      await act(async () => staleLookup.resolve(staleKeys));
+      expect(fetchModels).not.toHaveBeenCalled();
+      expect(useModelsStore.getState().models).toBe(retained);
+      expect(useModelsStore.getState().cache?.data).toBe(retained);
+      expect(useModelsStore.getState().error).toBeNull();
+
+      let batch!: Promise<PromiseSettledResult<unknown>[]>;
+      await act(async () => {
+        batch = Promise.allSettled([
+          useConfigStore.getState().fetchConfig(undefined, true),
+          triggerHeaderRefresh(),
+        ]);
+      });
+      expect(useModelsStore.getState().forcePending).toBe(true);
+      if (failAfterUnmount) {
+        await act(async () => renderer!.unmount());
+        renderer = undefined;
+        await act(async () => post.reject(new Error('sync POST failed')));
+        expect(useConfigStore.getState().loading).toBe(true);
+        expect(useModelsStore.getState()).toMatchObject({ forcePending: false, syncing: false, models: retained });
+      } else {
+        await act(async () => post.resolve({}));
+        expect(useModelsStore.getState().syncing).toBe(true);
+      }
+      expect(fetchModels).not.toHaveBeenCalled();
+      await act(async () => {
+        configRead.resolve({ apiKeys: ['sk-current'] });
+        const [configResult, headerResult] = await batch;
+        expect(configResult.status).toBe('fulfilled');
+        expect(headerResult).toEqual({ status: 'fulfilled', value: undefined });
+      });
+      expect(fetchConfig).toHaveBeenCalledTimes(1);
+      expect(list).toHaveBeenCalledTimes(1);
+      if (failAfterUnmount) {
+        expect(fetchModels).not.toHaveBeenCalled();
+        expect(useModelsStore.getState().models).toBe(retained);
+        expect(useNotificationStore.getState().notifications).toMatchObject([{ type: 'error' }]);
+      } else {
+        expect(fetchModels).toHaveBeenCalledExactlyOnceWith(panelBase, 'sk-current', {});
+        expect(JSON.stringify(renderer!.toJSON())).toContain('post-sync-model');
+        expect(useNotificationStore.getState().notifications).toMatchObject([{ type: 'success' }]);
+      }
+    });
+
+    it.each([
+      {
+        label: 'cold external with plaintext config key before POST and stale lookup error',
+        preseedOldCache: false,
+        staleOutcome: 'error' as const,
+        resolvedConfigKeys: ['sk-current'],
+      },
+      {
+        label: 'retained external cache with masked config before POST and stale obsolete key',
+        preseedOldCache: true,
+        staleOutcome: 'obsolete' as const,
+        resolvedConfigKeys: ['sk-***'],
+      },
+    ])(
+      'blocks header refresh from pre-empting cold external sync when config finishes before POST, while keeping warm header refresh ($label)',
+      async ({ preseedOldCache, staleOutcome, resolvedConfigKeys }) => {
+        const panelBase = 'https://external.test';
+        const retained = [{ name: 'retained-old-key-model' }];
+        const staleLookup = deferred<string[]>();
+        const configRead = deferred<Config>();
+        const post = deferred<unknown>();
+        const postRead = deferred<ModelInfo[]>();
+        const warmPost = deferred<unknown>();
+        useAuthStore.setState({ apiBase: panelBase, sessionMode: 'external_panel' });
+        useConfigStore.setState({ config: { apiKeys: ['sk-***'] }, loading: false });
+        if (preseedOldCache) {
+          useModelsStore.setState({
+            models: retained,
+            cache: {
+              data: retained,
+              timestamp: Date.now(),
+              apiBase: panelBase,
+              apiKey: 'sk-old',
+              managementKey: '',
+            },
+          });
+        }
+        const list = vi
+          .spyOn(apiKeysApi, 'list')
+          .mockReturnValueOnce(staleLookup.promise)
+          .mockResolvedValue(['sk-discovered']);
+        vi.spyOn(configApi, 'getConfig').mockReturnValue(configRead.promise);
+        vi.spyOn(modelsApi, 'refreshUpstreamModels')
+          .mockReturnValueOnce(post.promise)
+          .mockReturnValueOnce(warmPost.promise);
+        const fetchModels = vi
+          .spyOn(modelsApi, 'fetchModels')
+          .mockReturnValueOnce(postRead.promise)
+          .mockResolvedValueOnce([{ name: 'warm-header-during-post' }])
+          .mockResolvedValueOnce([{ name: 'warm-post-readback' }]);
+
+        await renderModels();
+        expect(list).toHaveBeenCalledTimes(1);
+        expect(fetchModels).not.toHaveBeenCalled();
+
+        await act(async () => modelsButton('sync').props.onClick());
+        let headerDone = false;
+        let batch!: Promise<PromiseSettledResult<unknown>[]>;
+        await act(async () => {
+          batch = Promise.allSettled([
+            useConfigStore.getState().fetchConfig(undefined, true),
+            triggerHeaderRefresh().then(() => {
+              headerDone = true;
+            }),
+          ]);
+        });
+
+        await act(async () => {
+          if (staleOutcome === 'error') staleLookup.reject(new Error('stale key lookup failed'));
+          else staleLookup.resolve(['sk-obsolete']);
+        });
+        expect(useModelsStore.getState().error).toBeNull();
+        if (preseedOldCache) {
+          expect(useModelsStore.getState().models).toBe(retained);
+        }
+
+        // Config finishes BEFORE Sync POST settles: still 0 model GETs and 0 extra key lookups before POST.
+        await act(async () => configRead.resolve({ apiKeys: resolvedConfigKeys }));
+        expect(fetchModels).not.toHaveBeenCalled();
+        expect(list).toHaveBeenCalledTimes(1);
+        expect(headerDone).toBe(false);
+        expect(useNotificationStore.getState().notifications).toEqual([]);
+
+        await act(async () => post.resolve({ status: 'ok' }));
+        const expectedKey = resolvedConfigKeys[0] === 'sk-current' ? 'sk-current' : 'sk-discovered';
+        expect(fetchModels).toHaveBeenCalledExactlyOnceWith(panelBase, expectedKey, {});
+        expect(headerDone).toBe(false);
+        expect(useNotificationStore.getState().notifications).toEqual([]);
+
+        await act(async () => {
+          postRead.resolve([{ name: 'cold-external-synced' }]);
+          const [configResult, headerResult] = await batch;
+          expect(configResult.status).toBe('fulfilled');
+          expect(headerResult).toEqual({ status: 'fulfilled', value: undefined });
+        });
+        expect(headerDone).toBe(true);
+        expect(fetchModels).toHaveBeenCalledTimes(1);
+        expect(useModelsStore.getState().models).toEqual([{ name: 'cold-external-synced' }]);
+        expect(useNotificationStore.getState().notifications).toMatchObject([
+          {
+            type: 'success',
+            message: i18n.t('system_info.models_sync_upstream_success', { count: 1 }),
+          },
+        ]);
+
+        // Once warm (a model GET has actually been dispatched), header refresh during POST still runs.
+        useNotificationStore.getState().clearAll();
+        await act(async () => modelsButton('sync').props.onClick());
+        await act(async () => {
+          await expect(triggerHeaderRefresh()).resolves.toBeUndefined();
+        });
+        expect(fetchModels).toHaveBeenCalledTimes(2);
+        expect(useModelsStore.getState().models).toEqual([{ name: 'warm-header-during-post' }]);
+
+        await act(async () => warmPost.resolve({ status: 'ok' }));
+        expect(fetchModels).toHaveBeenCalledTimes(3);
+        expect(useModelsStore.getState().models).toEqual([{ name: 'warm-post-readback' }]);
+      }
+    );
+
+    it('retains same-scope external models and rejects header refresh on transient key lookup failure, while skipping cleanly on confirmed empty keys', async () => {
+      const panelBase = 'https://external.test';
+      useAuthStore.setState({ apiBase: panelBase, sessionMode: 'external_panel' });
+      useConfigStore.setState({ config: { apiKeys: ['sk-***'] }, loading: false });
+      const list = vi
+        .spyOn(apiKeysApi, 'list')
+        .mockResolvedValueOnce(['sk-ext-1'])
+        .mockRejectedValueOnce(new Error('key lookup 502'))
+        .mockResolvedValueOnce(['sk-ext-1'])
+        .mockResolvedValueOnce([])
+        .mockRejectedValueOnce(new Error('cold lookup 503'));
+      const fetchModels = vi
+        .spyOn(modelsApi, 'fetchModels')
+        .mockResolvedValueOnce([{ name: 'retained-ext-model' }])
+        .mockResolvedValueOnce([{ name: 'recovered-ext-model' }]);
+
+      await renderModels();
+      await act(async () => modelsButton('toggle').props.onClick());
+      expect(fetchModels).toHaveBeenCalledExactlyOnceWith(panelBase, 'sk-ext-1', {});
+      expect(JSON.stringify(renderer!.toJSON())).toContain('retained-ext-model');
+      const initialModels = useModelsStore.getState().models;
+
+      // Transient key lookup failure: retain same-scope snapshot, mark stale, surface error, reject header refresh.
+      let refreshError: unknown;
+      await act(async () => {
+        await triggerHeaderRefresh().catch((err: unknown) => {
+          refreshError = err;
+        });
+      });
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(fetchModels).toHaveBeenCalledTimes(1);
+      expect(refreshError).toEqual(new Error(i18n.t('system_info.models_error')));
+      expect(useModelsStore.getState().models).toBe(initialModels);
+      expect(useModelsStore.getState().cache).toMatchObject({
+        apiBase: panelBase,
+        apiKey: 'sk-ext-1',
+        managementKey: '',
+        data: initialModels,
+        stale: true,
+      });
+      expect(JSON.stringify(renderer!.toJSON())).toContain('retained-ext-model');
+      expect(JSON.stringify(renderer!.toJSON())).toContain('key lookup 502');
+
+      // Stale flag triggers automatic recovery on hot-route re-entry.
+      await renderModels(false);
+      await renderModels(true);
+      expect(list).toHaveBeenCalledTimes(3);
+      expect(fetchModels).toHaveBeenCalledTimes(2);
+      expect(useModelsStore.getState().error).toBeNull();
+      expect(useModelsStore.getState().lastFailure).toBeNull();
+      expect(JSON.stringify(renderer!.toJSON())).toContain('recovered-ext-model');
+
+      // Confirmed empty key list: skip cleanly without reporting a failure, clearing the now-keyless snapshot.
+      await act(async () => {
+        await expect(triggerHeaderRefresh()).resolves.toBeUndefined();
+      });
+      expect(list).toHaveBeenCalledTimes(4);
+      expect(fetchModels).toHaveBeenCalledTimes(2);
+      expect(useModelsStore.getState()).toMatchObject({
+        models: [],
+        cache: null,
+        error: null,
+        lastFailure: null,
+      });
+
+      // Cold external key lookup failure also rejects header refresh instead of reporting false success.
+      await act(async () => {
+        await expect(triggerHeaderRefresh()).rejects.toThrow(i18n.t('system_info.models_error'));
+      });
+      expect(list).toHaveBeenCalledTimes(5);
+      expect(fetchModels).toHaveBeenCalledTimes(2);
+      expect(useModelsStore.getState().error).toBe('cold lookup 503');
+    });
+
+    it.each(['cold', 'expired', 'unattached'] as const)(
+      'runs one recovery read for attached fetchModels waiters after mobile unmount and sync POST failure without leaking unattached intents (%s)',
+      async (mode) => {
+        const configRead = deferred<Config>();
+        const post = deferred<unknown>();
+        vi.spyOn(modelsApi, 'refreshUpstreamModels').mockReturnValue(post.promise);
+        const fetchModels = vi.spyOn(modelsApi, 'fetchModels');
+
+        if (mode === 'expired') {
+          useConfigStore.setState({ config: { apiKeys: ['sk-current'] }, loading: false });
+          fetchModels
+            .mockResolvedValueOnce([{ name: 'before-expiry' }])
+            .mockResolvedValueOnce([{ name: 'recovered-after-post-fail' }]);
+          await renderModels();
+          expect(fetchModels).toHaveBeenCalledTimes(1);
+          await act(async () => {
+            vi.advanceTimersByTime(CACHE_EXPIRY_MS + 1);
+          });
+        } else {
+          vi.spyOn(configApi, 'getConfig').mockReturnValue(configRead.promise);
+          fetchModels.mockResolvedValueOnce([{ name: 'recovered-after-post-fail' }]);
+          await renderModels(true, true);
+          expect(fetchModels).not.toHaveBeenCalled();
+        }
+
+        await act(async () => modelsButton('sync').props.onClick());
+        let unattachedHeader: Promise<PromiseSettledResult<void>[]> | undefined;
+        if (mode === 'unattached') {
+          await act(async () => {
+            unattachedHeader = Promise.allSettled([triggerHeaderRefresh()]);
+          });
+        }
+
+        // Real mobile unmount before POST settles.
+        await act(async () => {
+          renderer!.unmount();
+        });
+        renderer = undefined;
+
+        if (mode === 'unattached') {
+          await act(async () => {
+            post.reject(Object.assign(new Error('sync unsupported'), { status: 404 }));
+          });
+          expect(useModelsStore.getState()).toMatchObject({
+            forcePending: false,
+            loading: false,
+            syncing: false,
+            pendingSyncOpen: false,
+          });
+          await act(async () => {
+            configRead.resolve({ apiKeys: ['sk-after-unmount'] });
+            useConfigStore.setState({ config: { apiKeys: ['sk-second-update'] }, loading: false });
+            if (unattachedHeader) {
+              await expect(unattachedHeader).resolves.toEqual([
+                { status: 'fulfilled', value: undefined },
+              ]);
+            }
+          });
+          expect(fetchModels).not.toHaveBeenCalled();
+          return;
+        }
+
+        // DashboardPage / SystemPage attach via fetchModels while Sync POST is still pending.
+        let attachedBatch!: Promise<[ModelInfo[], ModelInfo[]]>;
+        await act(async () => {
+          attachedBatch = Promise.all([
+            useModelsStore.getState().fetchModels(base, undefined, false, managementKey),
+            useModelsStore.getState().fetchModels(base, 'sk-current', false, managementKey),
+          ]);
+        });
+        const callsBeforePostFailure = mode === 'expired' ? 1 : 0;
+        expect(fetchModels).toHaveBeenCalledTimes(callsBeforePostFailure);
+        if (mode === 'expired') {
+          expect(useModelsStore.getState().models).toEqual([{ name: 'before-expiry' }]);
+        }
+
+        if (mode === 'cold') {
+          await act(async () => configRead.resolve({ apiKeys: ['sk-current'] }));
+          // Still waiting on cold Sync POST before issuing any GET.
+          expect(fetchModels).toHaveBeenCalledTimes(0);
+        }
+
+        await act(async () => {
+          post.reject(Object.assign(new Error('upstream sync failed'), { status: 500 }));
+        });
+        await expect(attachedBatch).resolves.toEqual([
+          [{ name: 'recovered-after-post-fail' }],
+          [{ name: 'recovered-after-post-fail' }],
+        ]);
+        expect(fetchModels).toHaveBeenCalledTimes(callsBeforePostFailure + 1);
+        expect(useModelsStore.getState()).toMatchObject({
+          models: [{ name: 'recovered-after-post-fail' }],
+          forcePending: false,
+          loading: false,
+          syncing: false,
+          pendingSyncOpen: false,
+        });
+        expect(useNotificationStore.getState().notifications).toMatchObject([
+          {
+            type: 'error',
+            message: i18n.t('system_info.models_sync_upstream_failed', {
+              error: 'upstream sync failed',
+            }),
+          },
+        ]);
+      }
+    );
+
+    it.each([
+      { transition: 'logout', last: 'status' },
+      { transition: 'unmount', last: 'artifact' },
+      { transition: 'credential switch', last: 'maintenance' },
+      { transition: 'no change', last: 'maintenance' },
+    ])('settles the whole header batch after a model failure ($transition / $last)', async ({ transition, last }) => {
+      vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible' }));
+      const modelRead = deferred<ModelInfo[]>();
+      const statusRead = deferred<RuntimeStatusResponse>();
+      const artifactRead = deferred<unknown>();
+      const maintenanceRead = deferred<never>();
+      let statusCalls = 0;
+      let artifactCalls = 0;
+      let maintenanceCalls = 0;
+      availabilityMock.managerServiceBase = 'https://manager.test';
+      availabilityMock.managerServiceAvailable = true;
+      const healthyUsage = { service: 'ok', events: 0, deadLetters: 0 };
+      const getUsage = vi.spyOn(usageServiceApi, 'getStatus').mockImplementation(async (_base, _key, scope) => {
+        if (scope === 'database-maintenance' && ++maintenanceCalls === 2 && last === 'maintenance') {
+          return maintenanceRead.promise;
+        }
+        return healthyUsage;
+      });
+      useConfigStore.setState({ config: { apiKeys: ['sk-current'] } });
+      vi.spyOn(configApi, 'getConfig').mockResolvedValue({ apiKeys: ['sk-current'] });
+      vi.spyOn(modelsApi, 'fetchModels')
+        .mockResolvedValueOnce([{ name: 'before-header' }])
+        .mockReturnValueOnce(modelRead.promise)
+        .mockResolvedValue([{ name: 'current-session' }]);
+      const get = vi.fn(async (resource: string) => {
+        if (resource === 'runtime/status') {
+          if (++statusCalls === 2 && last === 'status') return statusRead.promise;
+          return embeddedStatus();
+        }
+        if (resource === 'runtime/artifact' && ++artifactCalls === 2 && last === 'artifact') {
+          return artifactRead.promise;
+        }
+        return null;
+      });
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <DatabaseMaintenanceProvider>
+              <RuntimeStatusPage client={{ ...client, get: get as PublicApiClient['get'] }} />
+            </DatabaseMaintenanceProvider>
+          </MemoryRouter>
+        );
+      });
+      expect(getUsage).toHaveBeenCalledWith('https://manager.test', managementKey, 'database-maintenance');
+
+      let headerSettled = false;
+      let batch!: Promise<PromiseSettledResult<unknown>[]>;
+      await act(async () => {
+        batch = Promise.allSettled([
+          useConfigStore.getState().fetchConfig(undefined, true),
+          triggerHeaderRefresh().finally(() => { headerSettled = true; }),
+        ]);
+      });
+      expect(statusCalls).toBe(2);
+      expect(artifactCalls).toBe(2);
+      expect(maintenanceCalls).toBe(2);
+      await act(async () => modelRead.reject(new Error('model failed before the last batch member')));
+      expect(useModelsStore.getState().error).toBe('model failed before the last batch member');
+      expect(headerSettled).toBe(false);
+
+      await act(async () => {
+        if (transition === 'logout') useAuthStore.getState().logout();
+        if (transition === 'credential switch') useAuthStore.setState({ managementKey: 'other-admin' });
+        if (transition === 'unmount') renderer!.unmount();
+      });
+      if (transition === 'unmount') renderer = undefined;
+      expect(headerSettled).toBe(false);
+
+      await act(async () => {
+        if (last === 'status') statusRead.resolve(embeddedStatus());
+        if (last === 'artifact') artifactRead.resolve(null);
+        if (last === 'maintenance') maintenanceRead.reject(new Error('maintenance unavailable'));
+        const [configResult, headerResult] = await batch;
+        expect(configResult.status).toBe('fulfilled');
+        if (transition === 'no change') {
+          expect(headerResult).toEqual({
+            status: 'rejected',
+            reason: new Error(i18n.t('usage_service_errors.request_failed')),
+          });
+        } else {
+          expect(headerResult).toEqual({ status: 'fulfilled', value: undefined });
+        }
+      });
+      expect(headerSettled).toBe(true);
+    });
+
+    it('keeps a delayed operation on an unmounted page from claiming the new status SWR write', async () => {
+      const pendingOperation = deferred<unknown>();
+      const newStatus = deferred<RuntimeStatusResponse>();
+      vi.spyOn(modelsApi, 'fetchModels').mockResolvedValue([]);
+      const oldGet = vi.fn(async (resource: string) => {
+        if (resource === 'runtime/status') return embeddedStatus();
+        if (resource.startsWith('runtime/operations/')) return pendingOperation.promise;
+        return null;
+      });
+      const oldClient = {
+        ...client,
+        get: oldGet as PublicApiClient['get'],
+        post: vi.fn(async () => ({ operationId: 'old-op', action: 'restart', state: 'unknown' })) as PublicApiClient['post'],
+      };
+      await mount(oldClient);
+      const restart = renderer!.root.findByProps({ 'data-testid': 'runtime-status-restart' });
+      await act(async () => restart.props.onClick());
+      let submission!: Promise<unknown>;
+      await act(async () => {
+        const { options } = useNotificationStore.getState().confirmation;
+        expect(options?.onConfirm).toBeTypeOf('function');
+        submission = Promise.resolve(options?.onConfirm());
+      });
+      expect(oldGet.mock.calls.some(([resource]) => resource.startsWith('runtime/operations/'))).toBe(true);
+
+      await mount({
+        ...client,
+        get: (async (resource: string) => resource === 'runtime/status' ? newStatus.promise : null) as PublicApiClient['get'],
+      });
+      await act(async () => {
+        pendingOperation.resolve({ operationId: 'old-op', action: 'restart', state: 'succeeded' });
+        await submission;
+      });
+      expect(oldGet.mock.calls.filter(([path]) => path === 'runtime/status')).toHaveLength(1);
+
+      await act(async () => newStatus.resolve({ ...embeddedStatus(), status: 'degraded' }));
+      const scope = buildSwrScopeKey([base, managementKey, '']);
+      expect(readSwrSnapshot<{ status: RuntimeStatusResponse }>(scope, ['runtime-status'])?.data.status.status)
+        .toBe('degraded');
+    });
+
+    it('revalidates on hot-route re-entry after a background refresh finishes when failed or expired', async () => {
+      const bgSuccess = deferred<ModelInfo[]>();
+      const bgFail = deferred<ModelInfo[]>();
+      useConfigStore.setState({ config: { apiKeys: ['sk-current'] }, loading: false });
+      const fetchModels = vi
+        .spyOn(modelsApi, 'fetchModels')
+        .mockResolvedValueOnce([{ name: 'v1' }])
+        .mockReturnValueOnce(bgSuccess.promise)
+        .mockReturnValueOnce(bgFail.promise)
+        .mockResolvedValueOnce([{ name: 'v3-recovered' }])
+        .mockResolvedValueOnce([{ name: 'v4-after-expiry' }]);
+
+      await renderModels(true);
+      await act(async () => {
+        modelsButton('toggle').props.onClick();
+        modelsButton('refresh').props.onClick();
+      });
+      expect(fetchModels).toHaveBeenCalledTimes(2);
+
+      // Leave hot route before background refresh finishes.
+      await renderModels(false);
+      await act(async () => bgSuccess.resolve([{ name: 'v2-bg' }]));
+
+      // Immediate re-entry uses the fresh background snapshot without an extra GET.
+      await renderModels(true);
+      expect(fetchModels).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(renderer!.toJSON())).toContain('v2-bg');
+
+      // Background refresh that fails while parked must trigger revalidation on re-entry.
+      await act(async () => modelsButton('refresh').props.onClick());
+      expect(fetchModels).toHaveBeenCalledTimes(3);
+      await renderModels(false);
+      await act(async () => bgFail.reject(new Error('transient background error')));
+      await renderModels(true);
+      expect(fetchModels).toHaveBeenCalledTimes(4);
+      expect(JSON.stringify(renderer!.toJSON())).toContain('v3-recovered');
+
+      // Once cache expires while parked, re-entry revalidates again.
+      await renderModels(false);
+      await act(async () => {
+        vi.advanceTimersByTime(CACHE_EXPIRY_MS + 1);
+      });
+      await renderModels(true);
+      expect(fetchModels).toHaveBeenCalledTimes(5);
+      expect(JSON.stringify(renderer!.toJSON())).toContain('v4-after-expiry');
+    });
+
+    it('deduplicates StrictMode initial 401/network errors, ignores delayed 401 after unmount, and blocks old instance SWR pollution', async () => {
+      vi.spyOn(modelsApi, 'fetchModels').mockResolvedValue([]);
+      useConfigStore.setState({ config: { apiKeys: ['sk-current'] }, loading: false });
+
+      // 1. StrictMode first-screen 401 deduplication.
+      const strict401 = deferred<never>();
+      const onUnauthorizedStrict = vi.fn();
+      const strict401Get = vi.fn((resource: string) => {
+        if (resource === 'runtime/status') return strict401.promise;
+        return Promise.resolve(null);
+      });
+      await act(async () => {
+        renderer = create(
+          <StrictMode>
+            <MemoryRouter>
+              <RuntimeStatusPage
+                client={{ ...client, get: strict401Get as PublicApiClient['get'] }}
+                onUnauthorized={onUnauthorizedStrict}
+              />
+            </MemoryRouter>
+          </StrictMode>
+        );
+      });
+      expect(strict401Get.mock.calls.filter(([path]) => path === 'runtime/status')).toHaveLength(1);
+      await act(async () => {
+        strict401.reject(new PublicApiError('authentication'));
+      });
+      expect(onUnauthorizedStrict).toHaveBeenCalledTimes(1);
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+
+      // 2. StrictMode first-screen network error deduplication.
+      const strictNet = deferred<never>();
+      const strictNetGet = vi.fn((resource: string) => {
+        if (resource === 'runtime/status') return strictNet.promise;
+        return Promise.resolve(null);
+      });
+      await act(async () => {
+        renderer = create(
+          <StrictMode>
+            <MemoryRouter>
+              <RuntimeStatusPage client={{ ...client, get: strictNetGet as PublicApiClient['get'] }} />
+            </MemoryRouter>
+          </StrictMode>
+        );
+      });
+      expect(strictNetGet.mock.calls.filter(([path]) => path === 'runtime/status')).toHaveLength(1);
+      await act(async () => {
+        strictNet.reject(new PublicApiError('network'));
+      });
+      expect(JSON.stringify(renderer!.toJSON())).toContain(
+        i18n.t('runtime_status.unknown_happened', {
+          defaultValue: 'The latest gateway observation is unavailable.',
+        })
+      );
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+
+      // 3. Real unmount before delayed 401 settles must not invoke onUnauthorized.
+      const delayed401 = deferred<never>();
+      const onUnauthorizedUnmounted = vi.fn();
+      const delayed401Get = vi.fn((resource: string) => {
+        if (resource === 'runtime/status') return delayed401.promise;
+        return Promise.resolve(null);
+      });
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <RuntimeStatusPage
+              client={{ ...client, get: delayed401Get as PublicApiClient['get'] }}
+              onUnauthorized={onUnauthorizedUnmounted}
+            />
+          </MemoryRouter>
+        );
+      });
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+      await act(async () => {
+        delayed401.reject(new PublicApiError('authentication'));
+      });
+      expect(onUnauthorizedUnmounted).not.toHaveBeenCalled();
+
+      // 4. Two concurrent instances & older request finally: older status response must not pollute SWR,
+      //    poison newer write token, or clear loading while a newer status request is still pending.
+      clearSwrCache();
+      const swrScopeKey = buildSwrScopeKey([base, managementKey, '']);
+      const instanceOneStatus = deferred<RuntimeStatusResponse>();
+      const instanceTwoStatus = deferred<RuntimeStatusResponse>();
+      let statusCallCount = 0;
+      const sharedGet = vi.fn((resource: string) => {
+        if (resource === 'runtime/status') {
+          statusCallCount += 1;
+          return statusCallCount === 1 ? instanceOneStatus.promise : instanceTwoStatus.promise;
+        }
+        return Promise.resolve(null);
+      });
+      const sharedClient: PublicApiClient = {
+        ...client,
+        get: sharedGet as PublicApiClient['get'],
+      };
+      let firstInstance: ReactTestRenderer | undefined;
+      try {
+        await act(async () => {
+          firstInstance = create(
+            <MemoryRouter>
+              <RuntimeStatusPage client={sharedClient} />
+            </MemoryRouter>
+          );
+          renderer = create(
+            <MemoryRouter>
+              <RuntimeStatusPage client={sharedClient} />
+            </MemoryRouter>
+          );
+        });
+        expect(statusCallCount).toBe(2);
+
+        await act(async () => {
+          instanceOneStatus.resolve({ ...embeddedStatus(), status: 'degraded' });
+        });
+        expect(readSwrSnapshot(swrScopeKey, ['runtime-status'])).toBeNull();
+        // Second instance is still awaiting instanceTwoStatus and remains in loading state.
+        expect(
+          renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).children
+        ).toContain(i18n.t('runtime_status.loading', { defaultValue: 'Loading' }));
+
+        await act(async () => {
+          instanceTwoStatus.resolve({ ...embeddedStatus(), status: 'healthy' });
+        });
+        expect(
+          readSwrSnapshot<{ status: RuntimeStatusResponse }>(swrScopeKey, [
+            'runtime-status',
+          ])?.data.status.status
+        ).toBe('healthy');
+      } finally {
+        if (firstInstance) {
+          await act(async () => firstInstance!.unmount());
+        }
+      }
+
+      // 5. Same-instance older status finally & same-value reconnect discard stale success/loading/SWR write.
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+      clearSwrCache();
+      const firstStatus = deferred<RuntimeStatusResponse>();
+      const secondStatus = deferred<RuntimeStatusResponse>();
+      let seqCount = 0;
+      const reconnectGet = vi.fn((resource: string) => {
+        if (resource === 'runtime/status') {
+          seqCount += 1;
+          return seqCount === 1 ? firstStatus.promise : secondStatus.promise;
+        }
+        return Promise.resolve(null);
+      });
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <RuntimeStatusPage client={{ ...client, get: reconnectGet as PublicApiClient['get'] }} />
+          </MemoryRouter>
+        );
+      });
+      let header!: Promise<PromiseSettledResult<void>[]>;
+      await act(async () => {
+        header = Promise.allSettled([triggerHeaderRefresh()]);
+      });
+      expect(seqCount).toBe(2);
+      await act(async () => {
+        firstStatus.resolve({ ...embeddedStatus(), status: 'degraded' });
+      });
+      // Older request's finally must not clear loading or publish degraded while secondStatus is pending.
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'runtime-status-state' }).children
+      ).toContain(i18n.t('runtime_status.loading', { defaultValue: 'Loading' }));
+      expect(readSwrSnapshot(swrScopeKey, ['runtime-status'])).toBeNull();
+
+      await act(async () => {
+        useAuthStore.setState({ connectionStatus: 'disconnected' });
+        useAuthStore.setState({ connectionStatus: 'connected' });
+      });
+      // Complete the same batch after its owning session has been invalidated.
+      await act(async () => {
+        secondStatus.resolve({ ...embeddedStatus(), status: 'healthy' });
+        await expect(header).resolves.toEqual([{ status: 'fulfilled', value: undefined }]);
+      });
+      expect(readSwrSnapshot(swrScopeKey, ['runtime-status'])).toBeNull();
+    });
   });
 });
 describe('RuntimeStatusPage state wording', () => {

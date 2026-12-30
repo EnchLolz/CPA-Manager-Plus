@@ -52,6 +52,8 @@ export type ApiClientRequestScope = Pick<ApiClientConfig, 'apiBase' | 'managemen
 export type ScopedApiRequestConfig = AxiosRequestConfig & {
   cpampScopedRequest?: true;
   cpampV8Namespace?: true;
+  /** Client-only ownership of this request (or of a multi-step read). */
+  cpampConnectionEpoch?: number;
 };
 
 export const toV8ManagementBaseUrl = (apiBase: string): string => {
@@ -108,17 +110,20 @@ class ApiClient {
       },
     });
 
+    (this.instance.defaults as ScopedApiRequestConfig).cpampConnectionEpoch = this.connectionEpoch;
     this.setupInterceptors();
   }
 
   /**
    * 设置 API 配置
    */
-  setConfig(config: ApiClientConfig): void {
+  setConfig(config: ApiClientConfig, { newSession = false } = {}): void {
     const nextApiBase = computeApiUrl(config.apiBase);
     const nextManagementKey = config.managementKey;
-    if (nextApiBase !== this.apiBase || nextManagementKey !== this.managementKey) {
+    if (newSession || nextApiBase !== this.apiBase || nextManagementKey !== this.managementKey) {
       this.connectionEpoch += 1;
+      // Axios merges defaults at invocation, before its async request interceptor runs.
+      (this.instance.defaults as ScopedApiRequestConfig).cpampConnectionEpoch = this.connectionEpoch;
     }
     this.apiBase = nextApiBase;
     this.managementKey = nextManagementKey;
@@ -200,7 +205,10 @@ class ApiClient {
     return null;
   }
 
-  private requestTargetsCurrentConfig(config?: AxiosRequestConfig): boolean {
+  private requestTargetsCurrentConfig(config?: ScopedApiRequestConfig): boolean {
+    if (config?.cpampConnectionEpoch !== this.connectionEpoch) {
+      return false;
+    }
     const stripManagementSuffix = (value: string) =>
       value.replace(/\/+$/, '').replace(/\/v(?:0|8)\/management$/i, '');
     const requestBase = stripManagementSuffix(String(config?.baseURL ?? ''));
@@ -222,6 +230,9 @@ class ApiClient {
     this.instance.interceptors.request.use(
       (config) => {
         const scopedConfig = config as ScopedApiRequestConfig;
+        if (scopedConfig.cpampConnectionEpoch !== this.connectionEpoch) {
+          throw new Error('Connection changed before request dispatch');
+        }
         const scopedRequest = scopedConfig.cpampScopedRequest === true;
         const v8Namespace = scopedConfig.cpampV8Namespace === true;
         // Explicitly scoped requests retain the connection captured when a multi-step
@@ -261,10 +272,9 @@ class ApiClient {
         const commit = this.readHeader(headers, COMMIT_HEADER_KEYS);
         const buildDate = this.readHeader(headers, BUILD_DATE_HEADER_KEYS);
         const supportsPlugin = this.readBooleanHeader(headers, CPA_SUPPORT_PLUGIN_HEADER_KEYS);
-        const targetsCurrentConfig = this.requestTargetsCurrentConfig(response.config);
 
         // 触发版本更新事件（后续通过 store 处理）
-        if (targetsCurrentConfig && (version || commit || buildDate)) {
+        if ((version || commit || buildDate) && this.requestTargetsCurrentConfig(response.config)) {
           window.dispatchEvent(
             new CustomEvent('server-version-update', {
               detail: {
@@ -275,12 +285,20 @@ class ApiClient {
             })
           );
         }
-        if (targetsCurrentConfig && supportsPlugin !== null) {
+        if (supportsPlugin !== null && this.requestTargetsCurrentConfig(response.config)) {
           window.dispatchEvent(
             new CustomEvent('server-plugin-support-update', {
               detail: { supportsPlugin },
             })
           );
+        }
+
+        // Never publish a late read result, but preserve confirmed mutation responses.
+        if (
+          response.config?.method === 'get' &&
+          (response.config as ScopedApiRequestConfig).cpampConnectionEpoch !== this.connectionEpoch
+        ) {
+          throw new Error('Connection changed during read');
         }
 
         return response;
@@ -369,7 +387,10 @@ class ApiClient {
       apiError.headers = responseHeaders;
       apiError.etag = normalizedEtag;
       // 401 未授权 - 触发登出事件
-      if (error.response?.status === 401 && this.requestTargetsCurrentConfig(error.config)) {
+      if (
+        error.response?.status === 401 &&
+        this.requestTargetsCurrentConfig(error.config ?? error.response.config)
+      ) {
         window.dispatchEvent(new Event('unauthorized'));
       }
 

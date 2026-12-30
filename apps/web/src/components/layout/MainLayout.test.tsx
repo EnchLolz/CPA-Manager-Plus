@@ -7,6 +7,8 @@ import { MainLayout } from './MainLayout';
 import { getPinnedNavStorageKey } from './navPreferences';
 import type { PluginExtensionManifest, PluginListEntry } from '@/types';
 import { STORAGE_KEY_SIDEBAR } from '@/utils/constants';
+import { useHeaderRefresh, type HeaderRefreshHandler } from '@/hooks/useHeaderRefresh';
+import { apiClient } from '@/services/api/client';
 
 const catalogListeners = new Set<() => void>();
 const notifyCatalog = () => {
@@ -18,6 +20,7 @@ const notifyCatalog = () => {
 const state = vi.hoisted(() => ({
   fetchConfig: vi.fn().mockResolvedValue({}),
   ensurePluginCatalogLoaded: vi.fn().mockResolvedValue(undefined),
+  showNotification: vi.fn(),
   pluginCatalog: {
     pluginsEnabled: false,
     plugins: [] as PluginListEntry[],
@@ -61,7 +64,7 @@ vi.mock('@/stores', () => {
       setMode: vi.fn(),
       language: 'en',
       setLanguage: vi.fn(),
-      showNotification: vi.fn(),
+      showNotification: state.showNotification,
     });
   const usePluginCatalogStore = <T,>(
     selector: (
@@ -80,7 +83,7 @@ vi.mock('@/stores', () => {
         })
     );
   return {
-    useAuthStore: store,
+    useAuthStore: Object.assign(store, { getState: () => state }),
     useConfigStore: store,
     useThemeStore: store,
     useVisualEffectsStore: store,
@@ -129,6 +132,10 @@ function Navigation() {
   }, [routerNavigate]);
   return null;
 }
+function HeaderRefreshFixture({ handler }: { handler: HeaderRefreshHandler }) {
+  useHeaderRefresh(handler);
+  return null;
+}
 const memory = new Map<string, string>();
 const windowListeners = new Map<string, Set<EventListener>>();
 const focusedLabels: string[] = [];
@@ -136,7 +143,11 @@ let footerTriggerMounts = 0;
 async function mount(
   path: string,
   hostRoutes = true,
-  options: { enablePinnedNav?: boolean; routeBase?: string } = {}
+  options: {
+    enablePinnedNav?: boolean;
+    routeBase?: string;
+    headerRefresh?: HeaderRefreshHandler;
+  } = {}
 ) {
   const routeBase = options.routeBase ?? '';
   const initialEntry = routeBase ? `${routeBase}${path === '/' ? '' : path}` : path;
@@ -144,6 +155,7 @@ async function mount(
     renderer = create(
       <MemoryRouter initialEntries={[initialEntry]}>
         <Navigation />
+        {options.headerRefresh && <HeaderRefreshFixture handler={options.headerRefresh} />}
         <MainLayout
           routeBase={routeBase}
           navigationBase={routeBase}
@@ -193,7 +205,8 @@ beforeEach(() => {
   focusedLabels.length = 0;
   footerTriggerMounts = 0;
   catalogListeners.clear();
-  state.fetchConfig.mockClear();
+  state.fetchConfig.mockReset().mockResolvedValue({});
+  state.showNotification.mockClear();
   state.ensurePluginCatalogLoaded.mockClear();
   state.ensurePluginCatalogLoaded.mockResolvedValue(undefined);
   state.pluginCatalog = {
@@ -243,6 +256,103 @@ afterEach(async () => {
   if (renderer) await act(async () => renderer?.unmount());
   renderer = undefined;
   vi.unstubAllGlobals();
+});
+
+describe('MainLayout header refresh notifications', () => {
+  const sessionA = { apiBase: 'https://cpa-a.test', managementKey: 'test-a-key' };
+  const sessionB = { apiBase: 'https://cpa-b.test', managementKey: 'test-b-key' };
+  const clickRefresh = (): Promise<void> =>
+    renderer!.root
+      .findAllByType('button')
+      .find((node) => node.props['aria-label'] === 'header.refresh_all')!
+      .props.onClick();
+
+  beforeEach(() => {
+    apiClient.setConfig(sessionA, { newSession: true });
+    state.apiBase = sessionA.apiBase;
+    state.connectionStatus = 'connected';
+    state.supportsPlugin = true;
+  });
+
+  it.each([
+    ['config', 'logout'],
+    ['plugin catalog', 'same-credentials reconnect'],
+    ['active page', 'A → B → A'],
+  ])('ignores a batch with %s still pending across %s', async (lastTask, transition) => {
+    // Test source targets ES2022; use an externally controlled promise for the last task.
+    let finish!: () => void;
+    const remaining = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const pageRefresh = vi.fn().mockResolvedValue(undefined);
+    await mount('/system/runtime', true, { headerRefresh: pageRefresh });
+    if (lastTask === 'config') {
+      state.fetchConfig.mockImplementationOnce(async () => {
+        await remaining;
+        throw new Error('Config store reset during fetch');
+      });
+    } else if (lastTask === 'plugin catalog') {
+      state.ensurePluginCatalogLoaded.mockReturnValueOnce(remaining);
+      pageRefresh.mockRejectedValueOnce(new Error('old model failure'));
+    } else {
+      pageRefresh.mockReturnValueOnce(remaining);
+    }
+
+    let refresh!: Promise<void>;
+    await act(async () => {
+      refresh = clickRefresh();
+    });
+    expect(state.fetchConfig).toHaveBeenCalledWith(undefined, true);
+    expect(state.ensurePluginCatalogLoaded).toHaveBeenCalledWith({ force: true });
+    expect(pageRefresh).toHaveBeenCalledOnce();
+    expect(state.showNotification).not.toHaveBeenCalled();
+
+    if (transition === 'logout') {
+      state.isAuthenticated = false;
+      apiClient.setConfig({ apiBase: '', managementKey: '' }, { newSession: true });
+    } else if (transition === 'same-credentials reconnect') {
+      apiClient.setConfig(sessionA, { newSession: true });
+    } else {
+      apiClient.setConfig(sessionB);
+      apiClient.setConfig(sessionA);
+    }
+    finish();
+    await act(async () => {
+      await refresh;
+    });
+    expect(state.showNotification).not.toHaveBeenCalled();
+  });
+
+  it('keeps current notifications and does not publish from a replaced layout instance', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    await mount('/system/runtime', true, { headerRefresh: () => pending });
+    let refresh!: Promise<void>;
+    await act(async () => {
+      refresh = clickRefresh();
+    });
+    await act(async () => {
+      renderer?.unmount();
+    });
+
+    const pageRefresh = vi.fn().mockRejectedValueOnce(new Error('current failure'));
+    await mount('/system/runtime', true, { headerRefresh: pageRefresh });
+    await act(clickRefresh);
+    expect(state.showNotification).toHaveBeenLastCalledWith(
+      'notification.refresh_failed: current failure',
+      'error'
+    );
+    await act(clickRefresh);
+    expect(state.showNotification).toHaveBeenLastCalledWith('notification.data_refreshed', 'success');
+
+    finish();
+    await act(async () => {
+      await refresh;
+    });
+    expect(state.showNotification).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('original MainLayout console navigation', () => {
