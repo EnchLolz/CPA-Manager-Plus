@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useVisualEffectsStore } from '@/stores';
+import { ANNUAL_STORY_FEATURED_YEAR } from '@/components/common/annualStoryPolicy';
 import { resolveBrowserTimeZone } from '../hooks/useWrappedData';
 import { AfterEnterStage, FIRST_LIGHT_HANDOFF_MS, type ScaleLensId } from './AfterEnterStage';
 import {
@@ -47,7 +48,7 @@ type ScaleLens = ScaleLensId;
 export default function AnnualStoryPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams] = useSearchParams();
   const visualEffectsMode = useVisualEffectsStore((s) => s.mode);
 
   const [prefersReduced, setPrefersReduced] = useState(() =>
@@ -64,10 +65,12 @@ export default function AnnualStoryPage() {
   }, []);
   const reducedMotion = prefersReduced || visualEffectsMode === 'reduced';
 
-  // Scope & year from query params
-  const currentYear = new Date().getFullYear();
+  // Scope & year from query params (featured 2026 edition by default)
   const parsedYear = Number.parseInt(searchParams.get('year') ?? '', 10);
-  const year = Number.isFinite(parsedYear) && parsedYear >= 2000 && parsedYear <= 2100 ? parsedYear : currentYear;
+  const year =
+    Number.isFinite(parsedYear) && parsedYear >= 2000 && parsedYear <= 2100
+      ? parsedYear
+      : ANNUAL_STORY_FEATURED_YEAR;
   const apiKeyHash = (searchParams.get('key') ?? '').trim();
   const scopeKind: 'instance' | 'api_key' = apiKeyHash ? 'api_key' : 'instance';
   const timezone = useMemo(() => resolveBrowserTimeZone(), []);
@@ -297,60 +300,6 @@ export default function AnnualStoryPage() {
     if (!ev.currentTarget.contains(ev.relatedTarget as Node | null)) {
       chromeFocusWithinRef.current = false;
     }
-  }, []);
-
-  const resetInteractiveForScope = useCallback(() => {
-    if (startTimerRef.current !== null) {
-      window.clearTimeout(startTimerRef.current);
-      startTimerRef.current = null;
-    }
-    if (firstLightExitTimerRef.current !== null) {
-      window.clearTimeout(firstLightExitTimerRef.current);
-      firstLightExitTimerRef.current = null;
-    }
-    if (replayTimerRef.current !== null) {
-      window.clearTimeout(replayTimerRef.current);
-      replayTimerRef.current = null;
-    }
-    setSceneIndex(0);
-    setKeycapPress(0);
-    setFirstLightExitStartedAt(null);
-    setScaleLens('total');
-    setScalePreviewLens(null);
-    setGuessedModel(null);
-    setGuessHoverModel(null);
-    setSoloModelName(null);
-    setSoloPulseNonce(0);
-    setGuessEnsembleNonce(0);
-    setSignaturePlayNonce(0);
-    setHighlightedCircadianBand(null);
-    setIdentityRoleOverride(null);
-    setIdentityHovered(false);
-    setUserSelectedDayHour(null);
-    setHoveredDayHour(null);
-    setSundialPulseNonce(0);
-    setShowMemoryInput(false);
-    setMemoryNote('');
-    climaxBloomedNonceRef.current = -1;
-    setClimaxEntryNonce(0);
-    setBloomedNonce(-1);
-    setSlowMo(false);
-    setPolyphonyHoverModel(null);
-    setShowReceiptPricing(true);
-    setReceiptTorn(false);
-    setCustomTitle('');
-    reelAbortRef.current?.abort();
-    reelAbortRef.current = null;
-    setReelRecording(false);
-    setReelProgress(0);
-    setReelMessage(null);
-    setFinaleLightboxOpen(false);
-    setIncludeTokens(true);
-    setIncludeModels(true);
-    setIncludeDates(true);
-    setIncludePricing(true);
-    setIncludeSignature(true);
-    setIncludeMemoryNote(true);
   }, []);
 
   // Instantiate & cleanly dispose audio engine
@@ -872,20 +821,9 @@ export default function AnnualStoryPage() {
     }, 1600);
   }, [currentScene, model, sceneIndex, shareOptions]);
 
-  const handleBackToReport = useCallback(() => {
-    const qs = searchParams.toString();
-    navigate(qs ? `/annual-review?${qs}` : '/annual-review');
-  }, [navigate, searchParams]);
-
-  const handleYearChange = useCallback(
-    (nextYear: number) => {
-      resetInteractiveForScope();
-      const next = new URLSearchParams(searchParams);
-      next.set('year', String(nextYear));
-      setSearchParams(next, { replace: true });
-    },
-    [resetInteractiveForScope, searchParams, setSearchParams]
-  );
+  const handleBackToAnalytics = useCallback(() => {
+    navigate('/usage-analytics');
+  }, [navigate]);
 
   // Orbit drag handlers for Act 00 & Act 07 keycap inspection
   const onStagePointerDown = useCallback((e: React.PointerEvent) => {
@@ -934,10 +872,6 @@ export default function AnnualStoryPage() {
     const endH = String(top.bucket * 3 + 3).padStart(2, '0');
     return { bucket: top.bucket, label: `${startH}:00–${endH}:00` };
   }, [model]);
-
-  const availableYears = snapshot?.summary?.available_years?.length
-    ? snapshot.summary.available_years
-    : [year];
 
   const primaryRoleKeys = model ? getRoleI18nKeys(model.primaryRole.id) : null;
 
@@ -1153,8 +1087,8 @@ export default function AnnualStoryPage() {
             <button type="button" className={styles.enterPrimaryBtn} onClick={refresh}>
               {t('wrapped_story.retry')}
             </button>
-            <button type="button" className={styles.ghostBtn} onClick={handleBackToReport}>
-              {t('wrapped_story.open_report')}
+            <button type="button" className={styles.ghostBtn} onClick={handleBackToAnalytics}>
+              {t('wrapped_story.open_usage_analytics')}
             </button>
           </div>
         </main>
@@ -1166,20 +1100,8 @@ export default function AnnualStoryPage() {
           <h1 className={styles.heroStatement}>{t('wrapped_story.empty_title')}</h1>
           <p className={styles.subStatement}>{t('wrapped_story.empty_desc', { year })}</p>
           <div className={styles.scopeBar}>
-            <select
-              className={styles.scopeSelect}
-              value={year}
-              aria-label={t('wrapped_story.select_year')}
-              onChange={(e) => handleYearChange(Number(e.target.value))}
-            >
-              {availableYears.map((y) => (
-                <option key={y} value={y}>
-                  {y}
-                </option>
-              ))}
-            </select>
-            <button type="button" className={styles.ghostBtn} onClick={handleBackToReport}>
-              {t('wrapped_story.open_report')}
+            <button type="button" className={styles.ghostBtn} onClick={handleBackToAnalytics}>
+              {t('wrapped_story.open_usage_analytics')}
             </button>
           </div>
         </main>

@@ -14,6 +14,8 @@ import { useTranslation } from 'react-i18next';
 import { configurationText } from '@/i18n/configurationWorkspace';
 import { Button } from '@/components/ui/Button';
 import { AppFooter } from '@/components/common/AppFooter';
+import { AnnualStoryTopbarButton } from '@/components/common/AnnualStoryEntry';
+import { isAnnualStoryAvailable } from '@/components/common/annualStoryPolicy';
 import { PageTransition } from '@/components/common/PageTransition';
 import { TopProgressBar } from '@/components/common/TopProgressBar';
 import { DatabaseMaintenanceBanner } from '@/components/common/DatabaseMaintenanceBanner';
@@ -1382,6 +1384,9 @@ function MainLayoutContent({
           </div>
 
           <div className="navbar-right">
+            {!__PANEL_LITE__ && isAnnualStoryAvailable(featureAvailability) ? (
+              <AnnualStoryTopbarButton from={routePathname} />
+            ) : null}
             <Button
               variant="ghost"
               size="sm"

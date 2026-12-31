@@ -7700,7 +7700,12 @@
       "persona_calm_wanderer_title": "從容漫遊者",
       "persona_calm_wanderer_word": "簡",
       "persona_calm_wanderer_tagline": "不被數字裹挾，只在真正需要靈感的時刻輕聲發問。"
-    }
+    },
+    "story_topbar_label": "{{year}} 年度故事",
+    "story_entry_tooltip": "開啟 {{year}} CPAMP 年度故事，產生高畫質黑卡與 8 秒高光影片",
+    "story_banner_title": "你的 {{year}} 年度故事已就緒",
+    "story_banner_subtitle": "9 幕沉浸式年度回顧，支援一鍵儲存每幕畫面、黑卡與 8 秒高光影片",
+    "story_banner_cta": "立即開啟"
   },
   "wrapped_story": {
     "film_title": "回車之後",
@@ -8074,6 +8079,7 @@
     "reel_price_est": "公開價估算 {{amount}}",
     "remember_stage_q_instance_evening": "那天晚上，這台機器經歷了什麼？",
     "remember_stage_q_personal_evening": "那天晚上，你是不是在趕什麼大活？",
-    "receipt_saved_done": "✓ 已帶走小票"
+    "receipt_saved_done": "✓ 已帶走小票",
+    "open_usage_analytics": "返回用量分析"
   }
 }

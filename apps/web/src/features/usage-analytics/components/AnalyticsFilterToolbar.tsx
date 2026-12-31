@@ -1,5 +1,4 @@
 import { useMemo, useState, type ReactNode } from 'react';
-import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { MobileFilterSheet } from '@/components/common/MobileFilterSheet';
 import { PageControlBar } from '@/components/common/PageControlBar';
@@ -58,7 +57,6 @@ export function AnalyticsFilterToolbar({
   canExportCsv: boolean;
 }) {
   const { t, i18n } = useTranslation();
-  const navigate = useNavigate();
   const [stableOptionCache, setStableOptionCache] = useState<StableUsageOptionCache>(() =>
     emptyStableOptionCache()
   );
@@ -510,18 +508,6 @@ export function AnalyticsFilterToolbar({
             <IconDownload size={15} />
             {t('usage_analytics.export')}
           </Button>
-          {!__PANEL_LITE__ ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              data-testid="usage-analytics-annual-review"
-              onClick={() => navigate('/annual-review', { state: { from: '/usage-analytics' } })}
-              title={t('wrapped.entry_button_tooltip')}
-            >
-              {t('wrapped.entry_button_label')}
-            </Button>
-          ) : null}
           <Button
             variant="secondary"
             size="sm"

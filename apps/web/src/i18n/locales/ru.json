@@ -7713,7 +7713,12 @@
       "persona_calm_wanderer_title": "Спокойный исследователь",
       "persona_calm_wanderer_word": "БАЛАНС",
       "persona_calm_wanderer_tagline": "Без гонки за цифрами — вы обращаетесь к ИИ, когда нужно вдохновение."
-    }
+    },
+    "story_topbar_label": "Итоги {{year}}",
+    "story_entry_tooltip": "Открыть годовую историю CPAMP {{year}} с картой и 8с роликом",
+    "story_banner_title": "Ваша годовая история {{year}} готова",
+    "story_banner_subtitle": "9 актов итогов года: снимки каждого акта, чёрная карта и 8-секундный ролик",
+    "story_banner_cta": "Открыть"
   },
   "wrapped_story": {
     "film_title": "ПОСЛЕ ENTER",
@@ -8087,6 +8092,7 @@
     "reel_price_est": "Оценка {{amount}}",
     "remember_stage_q_instance_evening": "Что держало сервер под нагрузкой тем вечером?",
     "remember_stage_q_personal_evening": "Тем вечером вас явно было не оторвать?",
-    "receipt_saved_done": "✓ Чек сохранён"
+    "receipt_saved_done": "✓ Чек сохранён",
+    "open_usage_analytics": "Аналитика"
   }
 }

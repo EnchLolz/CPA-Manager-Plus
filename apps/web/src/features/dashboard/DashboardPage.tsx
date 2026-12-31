@@ -2,6 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { PageControlBar } from '@/components/common/PageControlBar';
+import { AnnualStorySeasonBanner } from '@/components/common/AnnualStoryEntry';
+import { isAnnualStoryAvailable } from '@/components/common/annualStoryPolicy';
 import { Button } from '@/components/ui/Button';
 import { ConfigSectionSkeleton } from '@/components/ui/Skeleton';
 import {
@@ -205,11 +207,7 @@ export function DashboardPage() {
       useApiBaseAsCpaBase={useApiBaseAsCpaBase}
       isFullWebHost={isFullWebHost}
       modelPricesAvailable={featureAvailability.modelPricesAvailable}
-      annualReviewAvailable={
-        featureAvailability.requestMonitoringAvailable ||
-        featureAvailability.managerServiceAvailable ||
-        featureAvailability.reason === 'monitoring_disabled'
-      }
+      annualReviewAvailable={isAnnualStoryAvailable(featureAvailability)}
     />
   );
 }
@@ -1113,17 +1111,6 @@ function DashboardPageContent({
               <IconClock size={14} aria-hidden="true" />
               <span>{t('dashboard.last_refreshed_at', { time: formattedRefreshedTime })}</span>
             </span>
-            {!__PANEL_LITE__ && annualReviewAvailable ? (
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={() => navigate('/annual-review', { state: { from: '/dashboard' } })}
-                title={t('wrapped.entry_button_tooltip')}
-              >
-                <span>{t('wrapped.entry_button_label')}</span>
-              </Button>
-            ) : null}
             <Button
               variant="secondary"
               size="sm"
@@ -1147,6 +1134,21 @@ function DashboardPageContent({
           </div>
         }
       />
+      {!__PANEL_LITE__ && annualReviewAvailable ? (
+        <AnnualStorySeasonBanner
+          enabled={annualReviewAvailable}
+          hasData={
+            !(
+              collectorStatus !== null &&
+              (collectorStatus.events ?? 0) === 0 &&
+              (usageSummary.summary?.today.total_calls ?? 0) === 0 &&
+              (usageSummary.summary?.rolling_30m.total_calls ?? 0) === 0 &&
+              usageSummary.topModels.length === 0
+            )
+          }
+        />
+      ) : null}
+
       {/* 2. Top Overview Row (Version & Health) */}
       <section className={styles.overviewRow}>
         <VersionCard

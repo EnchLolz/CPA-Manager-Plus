@@ -362,6 +362,44 @@ $include-wrapped: true !default;
   --shadow-lg: none;
   --radius-md: var(--app-radius-md);
   --accent-tertiary: var(--app-accent-soft);
+
+  @if $include-wrapped {
+    --annual-story-pill-bg: linear-gradient(
+      135deg,
+      rgba(59, 130, 246, 0.1) 0%,
+      rgba(6, 182, 212, 0.11) 100%
+    );
+    --annual-story-pill-bg-hover: linear-gradient(
+      135deg,
+      rgba(59, 130, 246, 0.16) 0%,
+      rgba(6, 182, 212, 0.18) 100%
+    );
+    --annual-story-pill-border: rgba(37, 99, 235, 0.28);
+    --annual-story-pill-border-hover: rgba(37, 99, 235, 0.48);
+    --annual-story-pill-text: #1d4ed8;
+    --annual-story-pill-shimmer: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(255, 255, 255, 0.72) 50%,
+      transparent 100%
+    );
+    --annual-story-pill-glow: rgba(37, 99, 235, 0.36);
+    --annual-story-banner-bg:
+      radial-gradient(
+        420px 160px at 0% 50%,
+        rgba(59, 130, 246, 0.13) 0%,
+        rgba(6, 182, 212, 0.06) 55%,
+        transparent 100%
+      ),
+      rgba(255, 255, 255, 0.92);
+    --annual-story-banner-border: rgba(59, 130, 246, 0.26);
+    --annual-story-banner-accent: #1d4ed8;
+    --annual-story-banner-text: #0f172a;
+    --annual-story-banner-muted: #475569;
+    --annual-story-banner-cta-bg: #1d4ed8;
+    --annual-story-banner-cta-bg-hover: #1e40af;
+    --annual-story-banner-cta-text: #ffffff;
+  }
 }
 
 @if $include-wrapped {
@@ -1101,6 +1139,50 @@ $include-wrapped: true !default;
   --shadow: none;
   --shadow-lg: none;
 
+  @if $include-wrapped {
+    --annual-story-pill-bg: linear-gradient(
+      135deg,
+      rgba(56, 189, 248, 0.14) 0%,
+      rgba(59, 130, 246, 0.16) 58%,
+      rgba(139, 92, 246, 0.12) 100%
+    );
+    --annual-story-pill-bg-hover: linear-gradient(
+      135deg,
+      rgba(56, 189, 248, 0.22) 0%,
+      rgba(59, 130, 246, 0.24) 58%,
+      rgba(139, 92, 246, 0.18) 100%
+    );
+    --annual-story-pill-border: rgba(125, 211, 252, 0.34);
+    --annual-story-pill-border-hover: rgba(125, 211, 252, 0.58);
+    --annual-story-pill-text: #e0f2fe;
+    --annual-story-pill-shimmer: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(186, 230, 253, 0.36) 50%,
+      transparent 100%
+    );
+    --annual-story-pill-glow: rgba(56, 189, 248, 0.58);
+    --annual-story-banner-bg:
+      radial-gradient(
+        480px 180px at 0% 50%,
+        rgba(56, 189, 248, 0.15) 0%,
+        rgba(59, 130, 246, 0.08) 54%,
+        transparent 100%
+      ),
+      radial-gradient(
+        360px 140px at 96% 50%,
+        rgba(139, 92, 246, 0.12) 0%,
+        transparent 100%
+      ),
+      rgba(15, 23, 42, 0.86);
+    --annual-story-banner-border: rgba(125, 211, 252, 0.28);
+    --annual-story-banner-accent: #7dd3fc;
+    --annual-story-banner-text: #f8fafc;
+    --annual-story-banner-muted: #cbd5e1;
+    --annual-story-banner-cta-bg: #38bdf8;
+    --annual-story-banner-cta-bg-hover: #7dd3fc;
+    --annual-story-banner-cta-text: #061224;
+  }
 }
 
 @media (max-width: 768px),

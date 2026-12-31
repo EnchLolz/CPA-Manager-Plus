@@ -7701,7 +7701,12 @@
       "persona_calm_wanderer_title": "Calm Wanderer",
       "persona_calm_wanderer_word": "EASE",
       "persona_calm_wanderer_tagline": "Never chasing numbers—you reach for AI right when inspiration calls."
-    }
+    },
+    "story_topbar_label": "{{year}} Story",
+    "story_entry_tooltip": "Open your {{year}} CPAMP Annual Story with Obsidian Pass & 8s reel",
+    "story_banner_title": "Your {{year}} Annual Story is ready",
+    "story_banner_subtitle": "9-act immersive recap with live act snapshots, Obsidian Pass, and an 8s reel",
+    "story_banner_cta": "Open Story"
   },
   "wrapped_story": {
     "film_title": "AFTER ENTER",
@@ -8075,6 +8080,7 @@
     "reel_price_est": "Public est. {{amount}}",
     "remember_stage_q_instance_evening": "That evening, what kept this server humming?",
     "remember_stage_q_personal_evening": "That evening, what kept you locked in?",
-    "receipt_saved_done": "✓ Receipt saved"
+    "receipt_saved_done": "✓ Receipt saved",
+    "open_usage_analytics": "Usage Analytics"
   }
 }
