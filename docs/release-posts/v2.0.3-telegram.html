@@ -6,6 +6,7 @@
 • <b>账号凭证可用性与配额窗口判断统一（#1642 / #1645）</b>：修复多工作空间重登及 CPA v8 自动续期后闲置凭证误报「需重新登录」的问题，统一列表、指标卡、筛选排序与详情抽屉的可用性口径。
 • <b>客户端 User-Agent 识别与分类改进（#1643）</b>：Codex Desktop、<code>codex_exec</code>、GeminiCLI、Cursor、WorkBuddy 等客户端不再被折叠为 <code>other</code> 或 <code>Mozilla/5.0</code>。
 • <b>网关重试与流式启动配置语义明确（#1646）</b>：进一步理顺网关重试与流式引导项的含义及生效边界。
+• <b>修复请求监控表 Claude 状态列行高异常（#1652 / #1650）</b>：移除状态徽章下方多余的内联配额文本，保持各供应商列表行高一致。
 • <b>插件安装来源解析与全新重装校验统一（#1647）</b>：避免无关商店源异常阻塞操作与来源误降级，增强更新与全新重装的状态检查和分阶段失败反馈。
 
 ⚠️ <b>升级提醒</b>
@@ -17,6 +18,7 @@
 🤝 <b>致谢</b>
 
 • 感谢 <a href="https://github.com/kai-wei-kfuse">@kai-wei-kfuse</a>（#1570）反馈多工作空间重登后凭证状态问题。
+• 感谢 <a href="https://github.com/ste0815">@ste0815</a>（#1650）反馈请求监控页面 Claude 状态列行高异常问题。
 
 <b>反馈</b>：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a> · <a href="https://t.me/cpa_mp">Telegram 群</a> · <a href="https://qm.qq.com/q/p75iBd47Xc">QQ 群</a>
 
