@@ -1943,6 +1943,10 @@ func legacyBridgePathAllowed(resource, method string) bool {
 		return allowed(http.MethodGet, http.MethodPost)
 	case "v0/management/model-prices":
 		return allowed(http.MethodGet, http.MethodPut)
+	case "v0/management/model-prices/candidates":
+		return allowed(http.MethodGet)
+	case "v0/management/model-prices/association":
+		return allowed(http.MethodPut)
 	case "v0/management/model-prices/sync":
 		return allowed(http.MethodPost)
 	case "v0/management/account-action-candidates":
