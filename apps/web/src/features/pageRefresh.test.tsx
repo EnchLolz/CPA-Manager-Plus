@@ -361,7 +361,7 @@ const pluginData: PluginListResponse = {
       supportsOAuth: false,
       logo: '',
       configFields: [],
-      metadata: { name: 'Retained Plugin', version: '1.0', author: 'test', configFields: [], githubRepository: 'test/plugin', logo: '' },
+      metadata: { name: 'Retained Plugin', version: '1.0', author: 'test', configFields: [], githubRepository: 'https://github.com/router-for-me/retained-plugin', logo: '' },
       menus: [{ menu: 'Resource', path: '/v0/resource/plugins/retained-plugin/page', description: '' }],
     },
   ],
@@ -404,9 +404,38 @@ const storeData: PluginStoreResponse = {
   ],
 };
 
+const emptyPluginData: PluginListResponse = {
+  pluginsEnabled: true,
+  pluginsDir: 'plugins',
+  plugins: [],
+};
+
+const matchedInstalledStoreData: PluginStoreResponse = {
+  ...storeData,
+  sources: [{ id: 'official', name: 'official', url: '' }],
+  plugins: [
+    {
+      ...storeData.plugins[0],
+      installed: true,
+      installedVersion: '1.0',
+      installedSourceId: 'official',
+      installSourceStatus: 'matched',
+      path: 'plugins/retained.so',
+      configured: true,
+      registered: true,
+      enabled: true,
+      effectiveEnabled: true,
+    },
+  ],
+};
+
 const installOptions = () =>
   renderer.root.find(
     (node) => typeof node.type === 'function' && node.type.name === 'PluginInstallOptionsModal'
+  );
+const reinstallConfirmModal = () =>
+  renderer.root.find(
+    (node) => typeof node.type === 'function' && node.type.name === 'PluginReinstallConfirmModal'
   );
 const clickButton = (label: string) =>
   renderer.root
@@ -630,22 +659,34 @@ describe('page refresh interactions', () => {
     'never resumes an old reinstall after capability revoke and restore (%s)',
     async (phase) => {
       const { PluginStorePage } = await vi.importActual<typeof import('./plugins/PluginStorePage')>('./plugins/PluginStorePage');
-      const installed = { ...storeData, plugins: [{ ...storeData.plugins[0], installed: true }] };
+      const installed = matchedInstalledStoreData;
       mocks.plugins.mockResolvedValue(pluginData);
       mocks.pluginStore.mockResolvedValue(installed);
       mocks.deletePlugin.mockResolvedValue({ restartRequired: false });
       const element = () => phase === 'store-delete' ? <PluginStorePage /> : <PluginsPage />;
-      const open = () => {
-        if (phase === 'store-delete') clickButton('plugin_store.reinstall_plugin');
-        else renderer.root.findByType(DropdownMenu).props.items.find((item: {key: string}) => item.key === 'reinstall').onClick();
+      const open = async () => {
+        if (phase === 'store-delete') {
+          clickButton('plugin_store.reinstall_plugin');
+        } else {
+          await renderer.root
+            .findByType(DropdownMenu)
+            .props.items.find((item: { key: string }) => item.key === 'reinstall')
+            .onClick();
+        }
       };
       await mount(element());
-      act(open);
-      const staleConfirm = mocks.confirmation.mock.lastCall![0].onConfirm;
+      await act(async () => {
+        await open();
+      });
+      const staleConfirm = reinstallConfirmModal().props.onConfirm as () => Promise<unknown>;
       const next = deferred<unknown>();
       (phase === 'installed-read' ? mocks.pluginStore : mocks.deletePlugin).mockReturnValueOnce(next.promise);
       let pending!: Promise<unknown>;
-      await act(async () => { pending = staleConfirm(); });
+      await act(async () => {
+        pending = staleConfirm();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
       for (const supports of [false, true]) {
         mocks.auth.supportsPlugin = supports;
         await act(async () => { renderer.update(element()); });
@@ -658,8 +699,45 @@ describe('page refresh interactions', () => {
       });
       expect(mocks.installPlugin).not.toHaveBeenCalled();
       expect(mocks.deletePlugin).toHaveBeenCalledTimes(phase === 'installed-read' ? 0 : 1);
-      act(open);
-      await act(async () => { await mocks.confirmation.mock.lastCall![0].onConfirm(); });
+
+      // Fresh reinstall after restore succeeds end-to-end: preflight sees installed, post-delete sees clean slot, post-install sees v2.0.
+      const reinstalledPluginData: PluginListResponse = {
+        ...pluginData,
+        plugins: [
+          {
+            ...pluginData.plugins[0],
+            metadata: { ...pluginData.plugins[0].metadata!, version: '2.0' },
+          },
+        ],
+      };
+      const reinstalledStoreData: PluginStoreResponse = {
+        ...installed,
+        plugins: [{ ...installed.plugins[0], installedVersion: '2.0', updateAvailable: false }],
+      };
+      mocks.plugins
+        .mockReset()
+        .mockResolvedValueOnce(pluginData)
+        .mockResolvedValueOnce(emptyPluginData)
+        .mockResolvedValue(reinstalledPluginData);
+      mocks.pluginStore
+        .mockReset()
+        .mockResolvedValueOnce(installed)
+        .mockResolvedValueOnce(installed)
+        .mockResolvedValueOnce(storeData)
+        .mockResolvedValue(reinstalledStoreData);
+      if (phase === 'store-delete') {
+        mocks.pluginStore
+          .mockReset()
+          .mockResolvedValueOnce(installed)
+          .mockResolvedValueOnce(storeData)
+          .mockResolvedValue(reinstalledStoreData);
+      }
+      await act(async () => {
+        await open();
+      });
+      await act(async () => {
+        await reinstallConfirmModal().props.onConfirm();
+      });
       expect(mocks.installPlugin).toHaveBeenCalledOnce();
     }
   );
@@ -750,7 +828,8 @@ describe('page refresh interactions', () => {
       const { PluginStorePage } = await vi.importActual<typeof import('./plugins/PluginStorePage')>(
         './plugins/PluginStorePage'
       );
-      const installed = { ...storeData, plugins: [{ ...storeData.plugins[0], installed: true }] };
+      const installed = matchedInstalledStoreData;
+      mocks.plugins.mockResolvedValue(pluginData);
       mocks.pluginStore.mockResolvedValue(installed);
       await mount(<PluginStorePage />);
 
@@ -767,14 +846,21 @@ describe('page refresh interactions', () => {
         }
       });
       let abandonedPending!: Promise<unknown>;
-      act(() => {
-        abandonedPending = mocks.confirmation.mock.lastCall![0].onConfirm();
+      await act(async () => {
+        abandonedPending =
+          kind === 'delete'
+            ? mocks.confirmation.mock.lastCall![0].onConfirm()
+            : reinstallConfirmModal().props.onConfirm();
+        await Promise.resolve();
+        await Promise.resolve();
       });
 
       mocks.auth.supportsPlugin = false;
       await act(async () => {
         renderer.update(<PluginStorePage />);
       });
+      usePluginCatalogStore.getState().reset();
+      mocks.plugins.mockResolvedValue(emptyPluginData);
       mocks.pluginStore.mockResolvedValue(storeData);
       mocks.auth.supportsPlugin = true;
       await act(async () => {
@@ -788,8 +874,10 @@ describe('page refresh interactions', () => {
         clickButton('plugin_store.install');
       });
       let currentPending!: Promise<unknown>;
-      act(() => {
-        currentPending = installOptions().props.onConfirm();
+      await act(async () => {
+        currentPending = installOptions().props.onConfirm('');
+        await Promise.resolve();
+        await Promise.resolve();
       });
       expect(installOptions().props.installing).toBe(true);
 
@@ -815,12 +903,13 @@ describe('page refresh interactions', () => {
       const { PluginStorePage } = await vi.importActual<typeof import('./plugins/PluginStorePage')>(
         './plugins/PluginStorePage'
       );
-      const installed = { ...storeData, plugins: [{ ...storeData.plugins[0], installed: true }] };
-      mocks.pluginStore.mockResolvedValue(installed);
+      const installed = matchedInstalledStoreData;
+      mocks.plugins.mockResolvedValue(pluginData);
+      mocks.pluginStore.mockResolvedValueOnce(installed);
       await mount(<PluginStorePage />);
 
       const poll = deferred<PluginStoreResponse>();
-      mocks.pluginStore.mockReturnValueOnce(poll.promise);
+      mocks.pluginStore.mockResolvedValueOnce(installed).mockReturnValueOnce(poll.promise);
       mocks.deletePlugin.mockResolvedValueOnce({ restartRequired: true });
       act(() => {
         if (kind === 'delete') {
@@ -834,7 +923,11 @@ describe('page refresh interactions', () => {
       });
       let pending!: Promise<unknown>;
       await act(async () => {
-        pending = mocks.confirmation.mock.lastCall![0].onConfirm();
+        pending =
+          kind === 'delete'
+            ? mocks.confirmation.mock.lastCall![0].onConfirm()
+            : reinstallConfirmModal().props.onConfirm();
+        await Promise.resolve();
         await Promise.resolve();
       });
 
@@ -856,6 +949,7 @@ describe('page refresh interactions', () => {
     const { PluginStorePage } = await vi.importActual<typeof import('./plugins/PluginStorePage')>(
       './plugins/PluginStorePage'
     );
+    mocks.plugins.mockResolvedValue(emptyPluginData);
     mocks.pluginStore.mockResolvedValue(storeData);
     await mount(<PluginStorePage />);
 
@@ -865,8 +959,10 @@ describe('page refresh interactions', () => {
       clickButton('plugin_store.install');
     });
     let installPending!: Promise<unknown>;
-    act(() => {
-      installPending = installOptions().props.onConfirm();
+    await act(async () => {
+      installPending = installOptions().props.onConfirm('');
+      await Promise.resolve();
+      await Promise.resolve();
     });
     expect(mocks.installPlugin).toHaveBeenCalledOnce();
 
@@ -895,17 +991,13 @@ describe('page refresh interactions', () => {
       const { PluginStorePage } = await vi.importActual<typeof import('./plugins/PluginStorePage')>(
         './plugins/PluginStorePage'
       );
-      const before = {
-        ...storeData,
-        plugins: [
-          {
-            ...storeData.plugins[0],
-            installed: isUpdate,
-            installedVersion: isUpdate ? '1.0' : '',
-            updateAvailable: isUpdate,
-          },
-        ],
-      };
+      const before: PluginStoreResponse = isUpdate
+        ? {
+            ...matchedInstalledStoreData,
+            plugins: [{ ...matchedInstalledStoreData.plugins[0], updateAvailable: true }],
+          }
+        : storeData;
+      mocks.plugins.mockResolvedValue(isUpdate ? pluginData : emptyPluginData);
       mocks.pluginStore.mockResolvedValueOnce(before);
       await mount(<PluginStorePage />);
       const old = deferred<PluginStoreResponse>();
@@ -917,23 +1009,19 @@ describe('page refresh interactions', () => {
       act(() => {
         clickButton(isUpdate ? 'plugin_store.update' : 'plugin_store.install');
       });
-      const after = {
-        ...storeData,
+      const after: PluginStoreResponse = {
+        ...matchedInstalledStoreData,
         plugins: [
           {
-            ...storeData.plugins[0],
-            installed: true,
+            ...matchedInstalledStoreData.plugins[0],
             installedVersion: '2.0',
-            configured: true,
-            registered: true,
-            enabled: true,
-            effectiveEnabled: true,
+            updateAvailable: false,
           },
         ],
       };
-      mocks.pluginStore.mockResolvedValueOnce(after);
+      mocks.pluginStore.mockResolvedValueOnce(before).mockResolvedValueOnce(after);
       await act(async () => {
-        await installOptions().props.onConfirm();
+        await installOptions().props.onConfirm(isUpdate ? '2.0' : '');
       });
       expect(mocks.installPlugin).toHaveBeenCalledOnce();
       expect(text(renderer.root)).toContain('v2.0');
@@ -966,7 +1054,7 @@ describe('page refresh interactions', () => {
         './plugins/PluginStorePage'
       );
       mocks.auth.supportsPlugin = true;
-      mocks.plugins.mockResolvedValue(pluginData);
+      mocks.plugins.mockResolvedValue(kind === 'installed' ? pluginData : emptyPluginData);
       mocks.pluginStore.mockResolvedValue(storeData);
       const element = () => (kind === 'installed' ? <PluginsPage /> : <PluginStorePage />);
       await mount(element());
@@ -1013,10 +1101,7 @@ describe('page refresh interactions', () => {
         './plugins/PluginStorePage'
       );
       mocks.plugins.mockResolvedValue(pluginData);
-      mocks.pluginStore.mockResolvedValue({
-        ...storeData,
-        plugins: [{ ...storeData.plugins[0], installed: true }],
-      });
+      mocks.pluginStore.mockResolvedValue(matchedInstalledStoreData);
       const element = () => (kind === 'installed' ? <PluginsPage /> : <PluginStorePage />);
       await mount(element());
       act(() => {
@@ -1061,9 +1146,12 @@ describe('page refresh interactions', () => {
       const { PluginStorePage } = await vi.importActual<typeof import('./plugins/PluginStorePage')>(
         './plugins/PluginStorePage'
       );
-      mocks.plugins.mockResolvedValueOnce(pluginData);
+      mocks.plugins.mockResolvedValue(kind === 'installed' ? pluginData : emptyPluginData);
       mocks.pluginStore.mockResolvedValueOnce(storeData);
       await mount(kind === 'installed' ? <PluginsPage /> : <PluginStorePage />);
+      if (kind === 'store') {
+        mocks.pluginStore.mockResolvedValueOnce(storeData);
+      }
       (kind === 'installed' ? mocks.plugins : mocks.pluginStore).mockRejectedValueOnce(
         Object.assign(new Error('access revoked during reconciliation'), { status: 403 })
       );
@@ -1075,7 +1163,7 @@ describe('page refresh interactions', () => {
         }
       });
       if (kind === 'store') {
-        await act(async () => { await installOptions().props.onConfirm(); });
+        await act(async () => { await installOptions().props.onConfirm(''); });
       }
       expect(text(renderer.root)).not.toContain(
         kind === 'installed' ? 'Retained Plugin' : 'Retained Store Plugin'
@@ -1088,7 +1176,8 @@ describe('page refresh interactions', () => {
     const { PluginStorePage } = await vi.importActual<typeof import('./plugins/PluginStorePage')>(
       './plugins/PluginStorePage'
     );
-    mocks.pluginStore.mockResolvedValueOnce(storeData);
+    mocks.plugins.mockResolvedValue(emptyPluginData);
+    mocks.pluginStore.mockResolvedValueOnce(storeData).mockResolvedValueOnce(storeData);
     await mount(<PluginStorePage />);
     act(() => {
       clickButton('plugin_store.install');
@@ -1097,7 +1186,9 @@ describe('page refresh interactions', () => {
     mocks.pluginStore.mockReturnValueOnce(poll.promise);
     let mutation!: Promise<unknown>;
     await act(async () => {
-      mutation = installOptions().props.onConfirm();
+      mutation = installOptions().props.onConfirm('');
+      await Promise.resolve();
+      await Promise.resolve();
     });
     mocks.auth.supportsPlugin = false;
     await act(async () => {
@@ -1161,6 +1252,7 @@ describe('page refresh interactions', () => {
   it('keeps a restored connection install dialog when an older install completes', async () => {
     const { PluginStorePage } =
       await vi.importActual<typeof PluginStoreModule>('./plugins/PluginStorePage');
+    mocks.plugins.mockResolvedValue(emptyPluginData);
     mocks.pluginStore.mockResolvedValue(storeData);
     await mount(<PluginStorePage />);
     const old = deferred<{ restartRequired: boolean }>();
@@ -1169,8 +1261,10 @@ describe('page refresh interactions', () => {
       clickButton('plugin_store.install');
     });
     let oldPending!: Promise<unknown>;
-    act(() => {
-      oldPending = installOptions().props.onConfirm();
+    await act(async () => {
+      oldPending = installOptions().props.onConfirm('');
+      await Promise.resolve();
+      await Promise.resolve();
     });
     mocks.auth.supportsPlugin = false;
     await act(async () => {
@@ -1187,8 +1281,10 @@ describe('page refresh interactions', () => {
       clickButton('plugin_store.install');
     });
     let currentPending!: Promise<unknown>;
-    act(() => {
-      currentPending = installOptions().props.onConfirm();
+    await act(async () => {
+      currentPending = installOptions().props.onConfirm('');
+      await Promise.resolve();
+      await Promise.resolve();
     });
     expect(installOptions().props.entry).not.toBeNull();
     expect(installOptions().props.installing).toBe(true);

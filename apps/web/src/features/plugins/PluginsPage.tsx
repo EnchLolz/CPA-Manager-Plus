@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type MutableRefObject,
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -65,13 +66,34 @@ import type {
   PluginListEntry,
   PluginListResponse,
   PluginStoreEntry,
+  PluginStoreResponse,
 } from '@/types';
 import {
   buildRepositoryURL,
   isTrustedOfficialStorePlugin,
   notifyPluginResourcesChanged,
 } from './pluginResources';
-import { isPluginPollingAbortError, waitForPluginState } from './pluginPolling';
+import {
+  createLocalPluginDeleteSnapshot,
+  createPluginOperationSnapshot,
+  formatProvenanceReasonMessage,
+  formatSnapshotValidationMessage,
+  getPluginRepositoryDisplayPath,
+  isTerminalCpaInstallRejection,
+  resolvePluginInstallProvenance,
+  resolveStoreSourceDisplayLabel,
+  validateLocalPluginDeleteSnapshot,
+  validatePluginOperationSnapshot,
+  validatePostDeleteReinstallTarget,
+  type PluginInstallProvenanceResolution,
+  type PluginMutationLockState,
+  type PluginOperationSnapshot,
+} from './pluginStoreLogic';
+import {
+  isPluginPollingAbortError,
+  pluginVersionMatches,
+  waitForPluginState,
+} from './pluginPolling';
 import {
   arePluginFieldValuesEqual,
   buildPluginDisplay,
@@ -83,6 +105,7 @@ import {
   type PluginStatusTone,
 } from './pluginDisplay';
 import { PluginInstallGateModal } from './components/PluginInstallGateModal';
+import { PluginReinstallConfirmModal } from './components/PluginReinstallConfirmModal';
 import { PluginStorePage } from './PluginStorePage';
 import {
   buildPluginConfigPatch,
@@ -161,8 +184,20 @@ function PluginsPageContent() {
   const { t } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
   const activeTab = resolvePluginPageTab(searchParams.get('tab'));
+  const [installedMounted, setInstalledMounted] = useState(activeTab === 'installed');
   const [storeMounted, setStoreMounted] = useState(activeTab === 'store');
+  const [storeSnapshot, setStoreSnapshot] = useState<PluginStoreResponse | null>(null);
+  // One shared token-owned mutation lock across Installed and Store tabs for this
+  // connection scope so destructive operations in one tab cannot overlap with writes
+  // in the other, and a non-owner clearPluginData can never release the other tab's lock.
+  const sharedMutationLockRef = useRef<PluginMutationLockState>({
+    activeToken: null,
+    nextToken: 0,
+  });
 
+  if (activeTab === 'installed' && !installedMounted) {
+    setInstalledMounted(true);
+  }
   if (activeTab === 'store' && !storeMounted) {
     setStoreMounted(true);
   }
@@ -176,7 +211,9 @@ function PluginsPageContent() {
 
   const handleTabChange = useCallback(
     (tab: PluginPageTab) => {
-      if (tab === 'store') {
+      if (tab === 'installed') {
+        setInstalledMounted(true);
+      } else {
         setStoreMounted(true);
       }
       const next = new URLSearchParams(searchParams);
@@ -201,11 +238,17 @@ function PluginsPageContent() {
 
   return (
     <>
-      {activeTab === 'installed' ? (
-        <InstalledPluginsView
-          tabsControl={tabsControl}
-          onOpenStore={() => handleTabChange('store')}
-        />
+      {installedMounted ? (
+        <div hidden={activeTab !== 'installed'}>
+          <InstalledPluginsView
+            active={activeTab === 'installed'}
+            tabsControl={tabsControl}
+            onOpenStore={() => handleTabChange('store')}
+            storeSnapshot={storeSnapshot}
+            onStoreSnapshotChange={setStoreSnapshot}
+            sharedMutationLockRef={sharedMutationLockRef}
+          />
+        </div>
       ) : null}
       {storeMounted ? (
         <div hidden={activeTab !== 'store'}>
@@ -213,6 +256,8 @@ function PluginsPageContent() {
             active={activeTab === 'store'}
             tabsControl={tabsControl}
             onManageInstalled={() => handleTabChange('installed')}
+            onStoreDataChange={setStoreSnapshot}
+            sharedMutationLockRef={sharedMutationLockRef}
           />
         </div>
       ) : null}
@@ -220,12 +265,27 @@ function PluginsPageContent() {
   );
 }
 
+interface PendingReinstallTarget {
+  plugin: PluginListEntry;
+  entry: PluginStoreEntry;
+  snapshot: PluginOperationSnapshot;
+  sourceLabel: string;
+}
+
 function InstalledPluginsView({
+  active = true,
   tabsControl,
   onOpenStore,
+  storeSnapshot,
+  onStoreSnapshotChange,
+  sharedMutationLockRef,
 }: {
+  active?: boolean;
   tabsControl: ReactNode;
   onOpenStore: () => void;
+  storeSnapshot: PluginStoreResponse | null;
+  onStoreSnapshotChange: (snapshot: PluginStoreResponse | null) => void;
+  sharedMutationLockRef: MutableRefObject<PluginMutationLockState>;
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -316,11 +376,12 @@ function InstalledPluginsView({
   const [initialDraft, setInitialDraft] = useState<PluginConfigDraft | null>(null);
   const [mutatingID, setMutatingID] = useState('');
   const [openingConfigID, setOpeningConfigID] = useState('');
-  const [reinstallGate, setReinstallGate] = useState<{
-    plugin: PluginListEntry;
-    entry: PluginStoreEntry;
-  } | null>(null);
+  const [reinstallConfirm, setReinstallConfirm] = useState<PendingReinstallTarget | null>(null);
+  const [reinstallGate, setReinstallGate] = useState<PendingReinstallTarget | null>(null);
   const [revealedSecrets, setRevealedSecrets] = useState<Set<string>>(() => new Set());
+  const connectionScopeKey = `${apiBase}\u0000${managementKey}`;
+  const connectionScopeKeyRef = useRef(connectionScopeKey);
+  connectionScopeKeyRef.current = connectionScopeKey;
   const configRequestSeq = useRef(0);
   const pendingDiscardPromiseRef = useRef<Promise<boolean> | null>(null);
   const pollingAbortControllerRef = useRef<AbortController | null>(null);
@@ -351,17 +412,39 @@ function InstalledPluginsView({
     [operationEpoch]
   );
 
-  // Only the newest mutation may clear the shared busy state in its finally.
-  const mutationTokenRef = useRef(0);
-  const beginMutation = (id: string) => {
-    const token = mutationTokenRef.current + 1;
-    mutationTokenRef.current = token;
-    setMutatingID(id);
-    return token;
-  };
-  const endMutation = (token: number) => {
-    if (mutationTokenRef.current === token) setMutatingID('');
-  };
+  // Only the owning token may release the cross-tab lock; a non-owner clearPluginData
+  // (e.g. a hidden-tab 403/404) never releases another tab's active write lock.
+  const ownedMutationTokenRef = useRef<number | null>(null);
+  const isMutationBusy = useCallback(
+    () => sharedMutationLockRef.current.activeToken !== null,
+    [sharedMutationLockRef]
+  );
+  const beginMutation = useCallback(
+    (id: string): number | null => {
+      const lock = sharedMutationLockRef.current;
+      if (lock.activeToken !== null) return null;
+      const token = lock.nextToken + 1;
+      lock.nextToken = token;
+      lock.activeToken = token;
+      ownedMutationTokenRef.current = token;
+      setMutatingID(id);
+      return token;
+    },
+    [sharedMutationLockRef]
+  );
+  const endMutation = useCallback(
+    (token: number) => {
+      const lock = sharedMutationLockRef.current;
+      if (lock.activeToken === token) {
+        lock.activeToken = null;
+      }
+      if (ownedMutationTokenRef.current === token) {
+        ownedMutationTokenRef.current = null;
+        setMutatingID('');
+      }
+    },
+    [sharedMutationLockRef]
+  );
 
   const listRequestIdRef = useRef(0);
   const clearPluginData = useCallback(() => {
@@ -369,14 +452,19 @@ function InstalledPluginsView({
     operationEpochRef.current += 1;
     listRequestIdRef.current += 1;
     abortActivePolling();
-    // Abandoned mutations must not keep the restored connection busy: drop the
-    // busy marker now and bump the token so their late `finally` cannot clear a
-    // newer operation's busy state.
-    mutationTokenRef.current += 1;
+    // Release the cross-tab lock ONLY if this view owns the active token.
+    const lock = sharedMutationLockRef.current;
+    if (ownedMutationTokenRef.current !== null && lock.activeToken === ownedMutationTokenRef.current) {
+      lock.activeToken = null;
+    }
+    ownedMutationTokenRef.current = null;
     setMutationSnapshot(null);
+    setReinstallConfirm(null);
+    setReinstallGate(null);
+    onStoreSnapshotChange(null);
     resetConfigDrawerState();
     setMutatingID('');
-  }, [abortActivePolling, resetConfigDrawerState]);
+  }, [abortActivePolling, onStoreSnapshotChange, resetConfigDrawerState, sharedMutationLockRef]);
   const accessRevoked =
     !connected ||
     !supportsPlugin ||
@@ -432,8 +520,17 @@ function InstalledPluginsView({
     abortActivePolling();
     setLocalError('');
     setMutationSnapshot(null);
+    onStoreSnapshotChange(null);
     await ensurePluginCatalogLoaded({ force: true });
-  }, [abortActivePolling, clearPluginData, connected, ensurePluginCatalogLoaded, supportsPlugin, t]);
+  }, [
+    abortActivePolling,
+    clearPluginData,
+    connected,
+    ensurePluginCatalogLoaded,
+    onStoreSnapshotChange,
+    supportsPlugin,
+    t,
+  ]);
 
   const loadPluginsAfterMutation = useCallback(
     async (
@@ -541,7 +638,7 @@ function InstalledPluginsView({
     ]
   );
 
-  useHeaderRefresh(loadPlugins, connected && supportsPlugin);
+  useHeaderRefresh(loadPlugins, active && connected && supportsPlugin);
 
   useEffect(() => {
     if (!connected || !supportsPlugin) return;
@@ -659,6 +756,7 @@ function InstalledPluginsView({
   const handleTogglePlugin = async (plugin: PluginListEntry, enabled: boolean) => {
     if (!canContinueOperation()) return;
     const mutationToken = beginMutation(plugin.id);
+    if (mutationToken === null) return;
     try {
       await pluginsApi.updateEnabled(plugin.id, enabled, requestScope);
       if (!canContinueOperation()) return;
@@ -669,6 +767,7 @@ function InstalledPluginsView({
         (item) => item.enabled === enabled
       );
       if (syncResult.aborted || !canContinueOperation()) return;
+      onStoreSnapshotChange(null);
       notifyPluginResourcesChanged();
       if (!syncResult.timedOut) {
         showNotification(t('plugin_management.toggle_success'), 'success');
@@ -688,12 +787,15 @@ function InstalledPluginsView({
   };
 
   const handleDeletePlugin = (plugin: PluginListEntry) => {
-    if (!canContinueOperation() || openingConfigID || mutatingID) return;
-
+    if (!canContinueOperation() || openingConfigID || mutatingID || isMutationBusy())
+      return;
+    const displayName = decodePlainHtmlEntities(getPluginTitle(plugin));
+    const localSnapshot = createLocalPluginDeleteSnapshot(connectionScopeKeyRef.current, plugin);
     showConfirmation({
       title: t('plugin_management.delete_confirm_title'),
       message: t('plugin_management.delete_confirm_message', {
-        name: decodePlainHtmlEntities(getPluginTitle(plugin)),
+        name: displayName,
+        id: plugin.id,
       }),
       confirmText: t('plugin_management.delete_plugin'),
       cancelText: t('common.cancel'),
@@ -701,10 +803,27 @@ function InstalledPluginsView({
       onConfirm: async () => {
         if (!canContinueOperation()) return;
         const mutationToken = beginMutation(plugin.id);
+        if (mutationToken === null) return;
         try {
+          // Re-verify the confirmed local slot before ID-only DELETE without
+          // depending on any plugin store source availability.
+          const freshPlugins = await pluginsApi.list(requestScope);
+          if (!canContinueOperation()) return;
+          const localCheck = validateLocalPluginDeleteSnapshot(
+            localSnapshot,
+            freshPlugins,
+            connectionScopeKeyRef.current
+          );
+          if (!localCheck.valid) {
+            void loadPluginsAfterMutation(false).catch(() => undefined);
+            showNotification(formatSnapshotValidationMessage(localCheck.reason, t), 'warning');
+            return;
+          }
+
           const result = await pluginsApi.deletePlugin(plugin.id, requestScope);
           if (!canContinueOperation()) return;
           clearConfigCache('plugins');
+          onStoreSnapshotChange(null);
           if (editingPlugin?.id === plugin.id) {
             resetConfigDrawerState();
           }
@@ -719,6 +838,7 @@ function InstalledPluginsView({
           );
         } catch (err: unknown) {
           if (!canContinueOperation()) return;
+          void loadPluginsAfterMutation(false).catch(() => undefined);
           showNotification(
             hasStatus(err, 409) && hasRestartRequired(err)
               ? t('plugin_management.delete_restart_required')
@@ -735,12 +855,57 @@ function InstalledPluginsView({
     });
   };
 
+  const provenanceByPluginId = useMemo(() => {
+    if (!storeSnapshot || !data?.plugins) {
+      return null;
+    }
+    const map = new Map<string, PluginInstallProvenanceResolution>();
+    for (const plugin of data.plugins) {
+      map.set(
+        plugin.id,
+        resolvePluginInstallProvenance({
+          pluginId: plugin.id,
+          installedPlugin: plugin,
+          storeEntries: storeSnapshot.plugins,
+          sources: storeSnapshot.sources,
+          sourceErrors: storeSnapshot.sourceErrors,
+        })
+      );
+    }
+    return map;
+  }, [data?.plugins, storeSnapshot]);
+
   const executeReinstallPlugin = useCallback(
-    async (plugin: PluginListEntry, storeEntry: PluginStoreEntry) => {
+    async (target: PendingReinstallTarget) => {
       if (!canContinueOperation()) return;
+      const { plugin, snapshot, sourceLabel } = target;
+      const displayName = decodePlainHtmlEntities(getPluginTitle(plugin));
       const mutationKey = `${plugin.id}:reinstall`;
       const mutationToken = beginMutation(mutationKey);
+      if (mutationToken === null) return;
+      let stage: 'preflight' | 'deleting' | 'post_delete_verify' | 'installing' | 'reconciling' =
+        'preflight';
       try {
+        // Re-verify live plugin + store provenance right before deletion so any
+        // drift after confirmation invalidates the action with zero writes.
+        const [freshPlugins, freshStore] = await Promise.all([
+          pluginsApi.list(requestScope),
+          pluginStoreApi.list(requestScope),
+        ]);
+        if (!canContinueOperation()) return;
+        onStoreSnapshotChange(freshStore);
+        const preflight = validatePluginOperationSnapshot(
+          snapshot,
+          freshPlugins,
+          freshStore,
+          connectionScopeKeyRef.current
+        );
+        if (!preflight.valid) {
+          showNotification(formatSnapshotValidationMessage(preflight.reason, t), 'warning');
+          return;
+        }
+
+        stage = 'deleting';
         const deleteResult = await pluginsApi.deletePlugin(plugin.id, requestScope);
         if (!canContinueOperation()) return;
         clearConfigCache('plugins');
@@ -755,28 +920,179 @@ function InstalledPluginsView({
           return;
         }
 
-        const sourceId = storeEntry.sourceId || undefined;
+        // Post-delete verification: confirm the local slot is clean and the
+        // exact pre-confirmed source/target still matches (never re-select by ID).
+        stage = 'post_delete_verify';
+        const [postDeletePlugins, postDeleteStore] = await Promise.all([
+          pluginsApi.list(requestScope),
+          pluginStoreApi.list(requestScope),
+        ]);
         if (!canContinueOperation()) return;
-        const installResult = await pluginStoreApi.install(storeEntry.id, {
-          sourceId,
+        onStoreSnapshotChange(postDeleteStore);
+        const postDeleteCheck = validatePostDeleteReinstallTarget(
+          snapshot,
+          postDeletePlugins,
+          postDeleteStore,
+          connectionScopeKeyRef.current
+        );
+        if (!postDeleteCheck.valid) {
+          await loadPluginsAfterMutation(false);
+          if (!canContinueOperation()) return;
+          notifyPluginResourcesChanged();
+          showNotification(
+            postDeleteCheck.reason === 'delete_incomplete'
+              ? t('plugin_store.reinstall_post_delete_incomplete', {
+                  name: displayName,
+                  id: plugin.id,
+                })
+              : t('plugin_store.reinstall_post_delete_target_unavailable', {
+                  name: displayName,
+                  id: plugin.id,
+                  source: sourceLabel,
+                }),
+            'warning'
+          );
+          return;
+        }
+
+        stage = 'installing';
+        const installResult = await pluginStoreApi.install(snapshot.pluginId, {
+          sourceId: snapshot.sourceId,
+          version: snapshot.targetVersion,
           requestScope,
         });
         if (!canContinueOperation()) return;
         clearConfigCache('plugins');
+        stage = 'reconciling';
+        if (installResult.restartRequired) {
+          await loadPluginsAfterMutation(false);
+          if (!canContinueOperation()) return;
+          notifyPluginResourcesChanged();
+          showNotification(t('plugin_management.reinstall_restart_required'), 'warning');
+          return;
+        }
+
         const syncResult = await loadPluginsAfterMutation(
-          !installResult.restartRequired,
+          true,
           plugin.id,
-          (item) => item.registered || item.configured || item.enabled
+          (item) =>
+            (item.registered || item.configured || item.enabled) &&
+            (!snapshot.targetVersion ||
+              !item.metadata?.version?.trim() ||
+              pluginVersionMatches(item.metadata.version, snapshot.targetVersion))
         );
         if (syncResult.aborted || !canContinueOperation()) return;
         notifyPluginResourcesChanged();
-        if (installResult.restartRequired) {
-          showNotification(t('plugin_management.reinstall_restart_required'), 'warning');
-        } else if (!syncResult.timedOut) {
+        if (!syncResult.timedOut) {
           showNotification(t('plugin_management.reinstall_success'), 'success');
         }
       } catch (err: unknown) {
         if (!canContinueOperation()) return;
+        if (stage === 'reconciling') {
+          notifyPluginResourcesChanged();
+          showNotification(
+            t('plugin_store.reinstall_install_sent_sync_failed', {
+              name: displayName,
+              id: plugin.id,
+              source: sourceLabel,
+              reason: getErrorMessage(err, t('plugin_management.load_failed')),
+            }),
+            'warning'
+          );
+          throw err;
+        }
+        if (stage === 'post_delete_verify') {
+          void loadPluginsAfterMutation(false).catch(() => undefined);
+          notifyPluginResourcesChanged();
+          showNotification(
+            t('plugin_store.reinstall_post_delete_verify_failed', {
+              name: displayName,
+              id: plugin.id,
+              source: sourceLabel,
+              reason: getErrorMessage(err, t('plugin_management.load_failed')),
+            }),
+            'warning'
+          );
+          throw err;
+        }
+        if (stage === 'installing') {
+          notifyPluginResourcesChanged();
+          if (hasRestartRequired(err)) {
+            void loadPluginsAfterMutation(false).catch(() => undefined);
+            showNotification(t('plugin_store.install_restart_before_retry_notice'), 'warning');
+            throw err;
+          }
+          // Reconcile actual local state before advising manual reinstall: CPA may have
+          // written the binary before failing config save, or the response may have dropped.
+          const reason = getErrorMessage(err, t('plugin_management.reinstall_failed'));
+          const isTerminalHttpRejection = isTerminalCpaInstallRejection(err);
+          let reconciledOutcome: 'absent' | 'present' | 'unknown' = 'unknown';
+          try {
+            const observed = await pluginsApi.list(requestScope);
+            if (!canContinueOperation()) return;
+            const remaining = observed.plugins.find(
+              (item) =>
+                item.id === plugin.id &&
+                (item.configured || item.registered || Boolean(item.path.trim()))
+            );
+            reconciledOutcome = remaining
+              ? 'present'
+              : isTerminalHttpRejection
+                ? 'absent'
+                : 'unknown';
+          } catch {
+            if (!canContinueOperation()) return;
+            reconciledOutcome = 'unknown';
+          }
+          void loadPluginsAfterMutation(false).catch(() => undefined);
+          if (reconciledOutcome === 'present') {
+            showNotification(
+              t('plugin_store.reinstall_install_partial_check_state', {
+                name: displayName,
+                id: plugin.id,
+                source: sourceLabel,
+                reason,
+              }),
+              'warning'
+            );
+          } else if (reconciledOutcome === 'unknown') {
+            showNotification(
+              t('plugin_store.reinstall_install_outcome_unknown', {
+                name: displayName,
+                id: plugin.id,
+                source: sourceLabel,
+                reason,
+              }),
+              'warning'
+            );
+          } else {
+            showNotification(
+              t('plugin_store.reinstall_deleted_install_failed', {
+                name: displayName,
+                id: plugin.id,
+                source: sourceLabel,
+                reason,
+              }),
+              'error'
+            );
+          }
+          throw err;
+        }
+        if (stage === 'deleting') {
+          void loadPluginsAfterMutation(false).catch(() => undefined);
+          notifyPluginResourcesChanged();
+          showNotification(
+            hasRestartRequired(err)
+              ? t('plugin_management.reinstall_delete_restart_required')
+              : t('plugin_store.reinstall_delete_failed_check_state', {
+                  name: displayName,
+                  id: plugin.id,
+                  reason: getErrorMessage(err, t('plugin_management.reinstall_failed')),
+                }),
+            hasRestartRequired(err) ? 'warning' : 'error'
+          );
+          throw err;
+        }
         const sourceRequired = getErrorDetailCode(err) === 'plugin_store_source_required';
         showNotification(
           sourceRequired
@@ -795,11 +1111,13 @@ function InstalledPluginsView({
       }
     },
     [
+      beginMutation,
       canContinueOperation,
       clearConfigCache,
       editingPlugin?.id,
+      endMutation,
       loadPluginsAfterMutation,
-      notifyPluginResourcesChanged,
+      onStoreSnapshotChange,
       requestScope,
       resetConfigDrawerState,
       showNotification,
@@ -807,63 +1125,108 @@ function InstalledPluginsView({
     ]
   );
 
-  const handleReinstallPlugin = (plugin: PluginListEntry) => {
-    if (!canContinueOperation() || openingConfigID || mutatingID) return;
+  const handleReinstallPlugin = async (plugin: PluginListEntry) => {
+    if (!canContinueOperation() || openingConfigID || mutatingID || isMutationBusy())
+      return;
 
-    showConfirmation({
-      title: t('plugin_management.reinstall_confirm_title'),
-      message: t('plugin_management.reinstall_confirm_message', {
-        name: decodePlainHtmlEntities(getPluginTitle(plugin)),
-      }),
-      confirmText: t('plugin_management.reinstall_plugin'),
-      cancelText: t('common.cancel'),
-      variant: 'danger',
-      onConfirm: async () => {
+    // CPA cannot preserve `enabled = false` across install/reinstall; stop early
+    // before touching store sources or prompting for deletion.
+    if (!plugin.enabled) {
+      showNotification(t('plugin_store.provenance_disabled_cannot_preserve'), 'warning');
+      return;
+    }
+
+    let store = storeSnapshot;
+    if (!store) {
+      const lookupToken = beginMutation(`${plugin.id}:reinstall-lookup`);
+      if (lookupToken === null) return;
+      try {
+        store = await pluginStoreApi.list(requestScope);
         if (!canContinueOperation()) return;
-        // Resolve the store entry BEFORE deletion so the third-party install
-        // gate can run before the plugin is removed. A non-official entry that
-        // never opened the gate would otherwise delete first and then fail the
-        // install behind it, leaving the plugin gone.
-        let storeEntry: PluginStoreEntry | null = null;
-        const mutationToken = beginMutation(`${plugin.id}:reinstall`);
-        try {
-          const store = await pluginStoreApi.list(requestScope);
-          if (!canContinueOperation()) return;
-          const candidates = store.plugins.filter((entry) => entry.id === plugin.id);
-          storeEntry =
-            candidates.find((entry) => entry.installed) ??
-            (candidates.length === 1 ? candidates[0] : null);
-          if (!storeEntry) {
-            showNotification(t('plugin_management.reinstall_store_entry_not_found'), 'warning');
-            return;
-          }
-        } catch (err: unknown) {
-          if (!canContinueOperation()) return;
-          showNotification(
-            `${t('plugin_management.reinstall_failed')}: ${getErrorMessage(
-              err,
-              t('plugin_management.reinstall_failed')
-            )}`,
-            'error'
-          );
-          return;
-        } finally {
-          // Clear the lookup lock before opening the gate or handing off to
-          // executeReinstallPlugin; its own token keeps busy state accurate.
-          endMutation(mutationToken);
-        }
-        if (!isTrustedOfficialStorePlugin(storeEntry)) {
-          setReinstallGate({ plugin, entry: storeEntry });
-          return;
-        }
-        try {
-          await executeReinstallPlugin(plugin, storeEntry);
-        } catch {
-          // executeReinstallPlugin already surfaces its notification.
-        }
-      },
+        onStoreSnapshotChange(store);
+      } catch (err: unknown) {
+        if (!canContinueOperation()) return;
+        showNotification(
+          `${t('plugin_management.reinstall_failed')}: ${getErrorMessage(
+            err,
+            t('plugin_management.reinstall_failed')
+          )}`,
+          'error'
+        );
+        return;
+      } finally {
+        endMutation(lookupToken);
+      }
+    }
+
+    const resolution = resolvePluginInstallProvenance({
+      pluginId: plugin.id,
+      installedPlugin: plugin,
+      storeEntries: store.plugins,
+      sources: store.sources,
+      sourceErrors: store.sourceErrors,
+    });
+
+    if (
+      resolution.status !== 'matched' ||
+      !resolution.selectedEntry ||
+      !resolution.allowedActions.reinstall
+    ) {
+      showNotification(
+        formatProvenanceReasonMessage(resolution, t, {
+          action: 'reinstall',
+          sources: store.sources,
+          sourceErrors: store.sourceErrors,
+        }),
+        'warning'
+      );
+      return;
+    }
+
+    const entry = resolution.selectedEntry;
+    const sourceLabel = resolveStoreSourceDisplayLabel(entry, t, store.sources);
+    const snapshot = createPluginOperationSnapshot({
+      action: 'reinstall',
+      scopeKey: connectionScopeKeyRef.current,
+      entry,
+      installedPlugin: plugin,
+      targetVersion: entry.version.trim(),
+      pinTargetVersion: true,
+      provenanceStatus: 'matched',
+    });
+
+    setReinstallConfirm({
+      plugin,
+      entry,
+      snapshot,
+      sourceLabel,
     });
   };
+
+  const handleReinstallConfirmClose = useCallback(() => {
+    if (mutatingID) return;
+    setReinstallConfirm(null);
+  }, [mutatingID]);
+
+  const handleReinstallConfirmProceed = useCallback(async () => {
+    if (!canContinueOperation() || !reinstallConfirm || mutatingID || isMutationBusy())
+      return;
+    const target = reinstallConfirm;
+    if (!isTrustedOfficialStorePlugin(target.entry)) {
+      setReinstallConfirm(null);
+      setReinstallGate(target);
+      return;
+    }
+    try {
+      await executeReinstallPlugin(target);
+    } catch {
+      // executeReinstallPlugin already surfaces its notification.
+    } finally {
+      if (canContinueOperation()) {
+        setReinstallConfirm(null);
+      }
+    }
+  }, [canContinueOperation, executeReinstallPlugin, isMutationBusy, mutatingID, reinstallConfirm]);
 
   const handleReinstallGateClose = useCallback(() => {
     if (mutatingID) return;
@@ -871,15 +1234,16 @@ function InstalledPluginsView({
   }, [mutatingID]);
 
   const handleReinstallGateConfirm = useCallback(async () => {
-    if (!canContinueOperation() || !reinstallGate || mutatingID) return;
-    const { plugin, entry } = reinstallGate;
+    if (!canContinueOperation() || !reinstallGate || mutatingID || isMutationBusy())
+      return;
+    const target = reinstallGate;
     setReinstallGate(null);
     try {
-      await executeReinstallPlugin(plugin, entry);
+      await executeReinstallPlugin(target);
     } catch {
       // executeReinstallPlugin already surfaces its notification.
     }
-  }, [canContinueOperation, executeReinstallPlugin, mutatingID, reinstallGate]);
+  }, [canContinueOperation, executeReinstallPlugin, isMutationBusy, mutatingID, reinstallGate]);
 
   const handleSaveConfig = async () => {
     if (!canContinueOperation() || !editingPlugin || !draft || openingConfigID || mutatingID)
@@ -906,6 +1270,7 @@ function InstalledPluginsView({
     }
 
     const mutationToken = beginMutation(editingPlugin.id);
+    if (mutationToken === null) return;
     try {
       await pluginsApi.patchConfig(editingPlugin.id, patch, requestScope);
       if (!canContinueOperation()) return;
@@ -916,6 +1281,9 @@ function InstalledPluginsView({
         (item) => item.enabled === true
       );
       if (syncResult.aborted || !canContinueOperation()) return;
+      if (patch.enabled !== undefined) {
+        onStoreSnapshotChange(null);
+      }
       notifyPluginResourcesChanged();
       resetConfigDrawerState();
       if (!syncResult.timedOut) {
@@ -1427,13 +1795,42 @@ function InstalledPluginsView({
                 disabled: !connected || actionBusy,
                 onClick: () => navigate(entryDetail.href),
               })),
-              {
-                key: 'reinstall',
-                label: t('plugin_management.reinstall_plugin'),
-                icon: <IconRefreshCw size={14} />,
-                disabled: !connected || actionBusy,
-                onClick: () => handleReinstallPlugin(plugin),
-              },
+              ...(() => {
+                const pluginProvenance = provenanceByPluginId?.get(plugin.id) ?? null;
+                const reinstallBlockedByState = !plugin.enabled;
+                const reinstallBlockedByProvenance = Boolean(
+                  pluginProvenance && !pluginProvenance.allowedActions.reinstall
+                );
+                const reinstallDisabled =
+                  !connected ||
+                  actionBusy ||
+                  reinstallBlockedByState ||
+                  reinstallBlockedByProvenance;
+                const blockedHint = reinstallBlockedByState
+                  ? t('plugin_store.provenance_disabled_cannot_preserve')
+                  : reinstallBlockedByProvenance && pluginProvenance
+                    ? formatProvenanceReasonMessage(pluginProvenance, t, {
+                        action: 'reinstall',
+                        sources: storeSnapshot?.sources,
+                        sourceErrors: storeSnapshot?.sourceErrors,
+                      })
+                    : '';
+                return [
+                  {
+                    key: 'reinstall',
+                    label: blockedHint ? (
+                      <span title={blockedHint}>
+                        {t('plugin_management.reinstall_plugin')}
+                      </span>
+                    ) : (
+                      t('plugin_management.reinstall_plugin')
+                    ),
+                    icon: <IconRefreshCw size={14} />,
+                    disabled: reinstallDisabled,
+                    onClick: () => void handleReinstallPlugin(plugin),
+                  },
+                ];
+              })(),
               {
                 key: 'delete',
                 label: t('plugin_management.delete_plugin'),
@@ -1735,10 +2132,51 @@ function InstalledPluginsView({
         ) : null}
       </Drawer>
 
+      <PluginReinstallConfirmModal
+        open={Boolean(reinstallConfirm)}
+        pluginName={
+          reinstallConfirm
+            ? decodePlainHtmlEntities(getPluginTitle(reinstallConfirm.plugin))
+            : ''
+        }
+        pluginId={reinstallConfirm?.plugin.id ?? ''}
+        currentSourceLabel={reinstallConfirm?.sourceLabel ?? ''}
+        targetSourceLabel={reinstallConfirm?.sourceLabel ?? ''}
+        repositoryDisplay={
+          reinstallConfirm
+            ? getPluginRepositoryDisplayPath(reinstallConfirm.entry.repository)
+            : ''
+        }
+        repositoryUrl={
+          reinstallConfirm ? buildRepositoryURL(reinstallConfirm.entry.repository) : ''
+        }
+        currentVersion={
+          reinstallConfirm
+            ? formatPluginVersion(
+                reinstallConfirm.plugin.metadata?.version ||
+                  reinstallConfirm.entry.installedVersion
+              )
+            : ''
+        }
+        targetVersion={
+          reinstallConfirm ? formatPluginVersion(reinstallConfirm.snapshot.targetVersion) : ''
+        }
+        thirdPartyFollowUp={
+          reinstallConfirm ? !isTrustedOfficialStorePlugin(reinstallConfirm.entry) : false
+        }
+        submitting={Boolean(mutatingID)}
+        onClose={handleReinstallConfirmClose}
+        onConfirm={handleReinstallConfirmProceed}
+      />
+
       <PluginInstallGateModal
         open={Boolean(reinstallGate)}
         entry={reinstallGate?.entry ?? null}
         isUpdate={false}
+        mode="reinstall"
+        targetVersion={
+          reinstallGate ? formatPluginVersion(reinstallGate.snapshot.targetVersion) : ''
+        }
         installing={Boolean(mutatingID)}
         onClose={handleReinstallGateClose}
         onConfirm={handleReinstallGateConfirm}
