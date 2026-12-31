@@ -1141,9 +1141,9 @@ function DashboardPageContent({
             !(
               collectorStatus !== null &&
               (collectorStatus.events ?? 0) === 0 &&
-              (usageSummary.summary?.today.total_calls ?? 0) === 0 &&
-              (usageSummary.summary?.rolling_30m.total_calls ?? 0) === 0 &&
-              usageSummary.topModels.length === 0
+              (usageSummary.summary?.today?.total_calls ?? 0) === 0 &&
+              (usageSummary.summary?.rolling_30m?.total_calls ?? 0) === 0 &&
+              (usageSummary.topModels?.length ?? 0) === 0
             )
           }
         />

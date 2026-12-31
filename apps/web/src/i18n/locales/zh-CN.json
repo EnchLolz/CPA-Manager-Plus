@@ -8080,6 +8080,7 @@
     "remember_stage_q_instance_evening": "那天晚上，这台机器经历了什么？",
     "remember_stage_q_personal_evening": "那天晚上，你是不是在赶什么大活？",
     "receipt_saved_done": "✓ 已带走小票",
-    "open_usage_analytics": "返回用量分析"
+    "open_usage_analytics": "返回用量分析",
+    "cast_headline_other": "今年请来 {{count}} 款模型打工，猜猜谁最累？"
   }
 }

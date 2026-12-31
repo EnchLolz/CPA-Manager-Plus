@@ -8081,6 +8081,7 @@
     "remember_stage_q_instance_evening": "That evening, what kept this server humming?",
     "remember_stage_q_personal_evening": "That evening, what kept you locked in?",
     "receipt_saved_done": "✓ Receipt saved",
-    "open_usage_analytics": "Usage Analytics"
+    "open_usage_analytics": "Usage Analytics",
+    "cast_headline_other": "{{count}} models on payroll this year. Guess who worked hardest?"
   }
 }

@@ -8093,6 +8093,8 @@
     "remember_stage_q_instance_evening": "Что держало сервер под нагрузкой тем вечером?",
     "remember_stage_q_personal_evening": "Тем вечером вас явно было не оторвать?",
     "receipt_saved_done": "✓ Чек сохранён",
-    "open_usage_analytics": "Аналитика"
+    "open_usage_analytics": "Аналитика",
+    "cast_headline_few": "{{count}} модели работали в этом году. Кто устал сильнее?",
+    "cast_headline_other": "{{count}} моделей работали в этом году. Кто устал сильнее?"
   }
 }

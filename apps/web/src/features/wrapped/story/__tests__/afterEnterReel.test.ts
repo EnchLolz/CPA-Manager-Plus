@@ -366,11 +366,15 @@ describe('afterEnterReel', () => {
         .sort();
 
     for (const [loc, dict] of Object.entries(locales)) {
-      expect(Object.keys(dict).sort(), `key parity for ${loc}`).toEqual(baseKeys);
+      const normalizedKeys = Object.keys(dict)
+        .filter((k) => !(loc === 'ru' && k.endsWith('_few')))
+        .sort();
+      expect(normalizedKeys, `key parity for ${loc}`).toEqual(baseKeys);
       for (const [k, v] of Object.entries(dict)) {
         expect(String(v).trim().length, `non-empty ${loc}.${k}`).toBeGreaterThan(0);
+        const refKey = loc === 'ru' && k.endsWith('_few') ? k.replace(/_few$/, '_other') : k;
         expect(extractVars(v), `placeholder parity ${loc}.${k}`).toEqual(
-          extractVars(locales['zh-CN'][k])
+          extractVars(locales['zh-CN'][refKey])
         );
       }
       for (const [k, maxLen] of Object.entries(compactBudget)) {
