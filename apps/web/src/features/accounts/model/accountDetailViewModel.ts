@@ -68,7 +68,9 @@ import {
 } from '@/entities/accounts/siwcBinding';
 import {
   classifyAccountCredentialStatusEvidence,
+  evaluateAccountQuotaWindowEvidence,
   getAccountRequestCredentialEvidence,
+  getEffectiveAccountQuota,
   isAccountCredentialStatusProblemCurrent,
   isAccountCredentialStatusSupersededByPositiveEvidence,
   isAccountInspectionAuthenticationFailure,
@@ -1093,7 +1095,14 @@ const buildOverviewCapacity = (
     (row.provider === 'antigravity' || candidateGroupedAvailability.totalGroupCount > 1)
       ? candidateGroupedAvailability
       : null;
-  const observedAtMs = getQuotaObservedAtMs(row);
+  const effectiveWindowEvaluation =
+    effectiveQuotaWindows.length > 0
+      ? evaluateAccountQuotaWindowEvidence(row, effectiveQuotaWindows)
+      : (row.quotaSnapshotEvidence ?? null);
+  const effectiveQuota = getEffectiveAccountQuota(row, effectiveWindowEvaluation);
+  const observedAtMs = effectiveQuota.fromSnapshot
+    ? (effectiveQuota.observedAtMs ?? getQuotaObservedAtMs(row))
+    : getQuotaObservedAtMs(row);
 
   if (groupedAvailability) {
     const limitedGroups = groupedAvailability.groups
@@ -1110,7 +1119,7 @@ const buildOverviewCapacity = (
           : groupedAvailability.state === 'exhausted'
             ? 'accounts.quota_status_exhausted'
             : 'accounts.quota_status_ok',
-      remainingPercent: groupedAvailability.remainingPercent ?? row.quota.remainingPercent,
+      remainingPercent: groupedAvailability.remainingPercent ?? effectiveQuota.remainingPercent,
       availableGroupCount: groupedAvailability.availableGroupCount,
       totalGroupCount: groupedAvailability.totalGroupCount,
       hasData: true,
@@ -1129,7 +1138,12 @@ const buildOverviewCapacity = (
           resetValue,
           typeof resetValue === 'number' ? 'quota_reset' : 'text'
         ),
-        field('source', 'accounts.detail_source', quotaSourceLabelKey(row.quota.source), 'i18n'),
+        field(
+          'source',
+          'accounts.detail_source',
+          quotaSourceLabelKey(effectiveQuota.source),
+          'i18n'
+        ),
         field(
           'overviewQuotaObservedAt',
           'accounts.detail_overview_capacity_checked',
@@ -1154,6 +1168,7 @@ const buildOverviewCapacity = (
     kind: 'percent',
     statusLabelKey: listItem.quota.statusLabelKey,
     remainingPercent:
+      listItem.quota.remainingPercent ??
       row.quota.remainingPercent ??
       (row.provider === 'xai' ? quotaWindow?.remainingPercent ?? null : null),
     availableGroupCount: null,
@@ -1179,7 +1194,12 @@ const buildOverviewCapacity = (
         resetValue,
         typeof resetValue === 'number' ? 'quota_reset' : 'text'
       ),
-      field('source', 'accounts.detail_source', quotaSourceLabelKey(row.quota.source), 'i18n'),
+      field(
+        'source',
+        'accounts.detail_source',
+        quotaSourceLabelKey(effectiveQuota.source),
+        'i18n'
+      ),
       field(
         'overviewQuotaObservedAt',
         'accounts.detail_overview_capacity_checked',

@@ -69,6 +69,7 @@ export interface AccountCredentialEvidenceBoundary {
   fallbackCooldownAtMs: number;
   fallbackCooldownBaselinePending?: boolean;
   authenticationAtMs: number;
+  availabilityAtMs?: number;
   rawStatusAtMs: number;
   rawStatusMessages: readonly string[];
   rawStatusCodes: readonly number[];

@@ -23,12 +23,17 @@ import {
   classifyAccountCredentialStatusEvidence,
   classifyAccountObservedDiagnosticEvidence,
   classifyAccountQuotaRefreshEvidence,
+  doesQuotaWindowEvidenceSupersedeRowQuota,
+  evaluateAccountQuotaWindowEvidence,
+  filterEligibleAccountQuotaWindows,
   getAccountAvailabilityQuotaObservedAtMs,
   getAccountRequestCredentialEvidence,
+  getEffectiveAccountQuota,
   getAccountRequestEvidenceDetail,
   getAccountRequestQuotaEvidenceDetail,
   hasAccountNonSpendControlQuotaLimitEvidence,
   hasAccountQuotaLimitEvidence,
+  hasAvailablePaygQuotaWindow,
   isAccountAvailabilityQuotaCurrent,
   isAccountCredentialQuotaLimitCurrent,
   isAccountCredentialStatusProblemCurrent,
@@ -40,6 +45,7 @@ import {
   isAccountRequestCredentialEvidenceCurrent,
   isAccountRequestHealthEvidenceCurrent,
   isAccountRequestQuotaEvidenceCurrent,
+  isCoveredBillingQuotaWindow,
   resolveAccountAuthenticationProblemEvidence,
   resolveAccountExceptionProblemEvidence,
   resolveAccountRequestHealthEvidence,
@@ -88,6 +94,7 @@ export interface AccountListQuotaWindowPresentation {
   modelScope?: QuotaModelScope;
   observationSource?: QuotaObservationSource;
   observedAtMs?: number | null;
+  quotaObservedAtMs?: number | null;
   quotaProgressObservedAtMs?: number | null;
   stale?: boolean;
   availability?: string;
@@ -524,27 +531,16 @@ const getHighestWindowKind = (
 ): AccountListSupportedLimitKind =>
   left === null || windowKindRank[right] > windowKindRank[left] ? right : left;
 
-const hasAvailablePaygWindow = (quotaWindows: AccountListQuotaWindowPresentation[]): boolean =>
-  quotaWindows.some((window) => {
-    if (window.remainingPercent === null || window.remainingPercent <= 0) return false;
-    return inferQuotaWindowKind(window) === 'payg';
-  });
-
-const isCoveredBillingWindow = (
-  window: AccountListQuotaWindowPresentation,
-  hasPaygRemaining: boolean
-): boolean => hasPaygRemaining && inferQuotaWindowKind(window) === 'billing';
-
 const resolveQuotaWindowLimitKind = (
   quotaWindows: AccountListQuotaWindowPresentation[] = []
 ): AccountListQuotaLimitKind | null => {
   let selected: AccountListSupportedLimitKind | null = null;
   let hasUnknownLimitedWindow = false;
-  const hasPaygRemaining = hasAvailablePaygWindow(quotaWindows);
+  const hasPaygRemaining = hasAvailablePaygQuotaWindow(quotaWindows);
 
   quotaWindows.forEach((window) => {
     if (window.remainingPercent === null || window.remainingPercent > 0) return;
-    if (isCoveredBillingWindow(window, hasPaygRemaining)) return;
+    if (isCoveredBillingQuotaWindow(window, hasPaygRemaining)) return;
     const windowKind = inferQuotaWindowKind(window);
     if (!isSupportedLimitWindowKind(windowKind)) {
       hasUnknownLimitedWindow = true;
@@ -686,9 +682,9 @@ const hasKnownAvailableQuota = (
       antigravityAvailability.state === 'available' || antigravityAvailability.state === 'partial'
     );
   }
-  const hasPaygRemaining = hasAvailablePaygWindow(quotaWindows);
+  const hasPaygRemaining = hasAvailablePaygQuotaWindow(quotaWindows);
   const knownWindowRemaining = quotaWindows
-    .filter((window) => !isCoveredBillingWindow(window, hasPaygRemaining))
+    .filter((window) => !isCoveredBillingQuotaWindow(window, hasPaygRemaining))
     .map((window) => window.remainingPercent)
     .filter((value): value is number => value !== null && Number.isFinite(value));
 
@@ -727,19 +723,6 @@ const getWindowObservationBasisLabelKey = (
   return getAvailableQuotaBasisLabelKey(row);
 };
 
-const getQuotaWindowProgressObservedAtMs = (
-  window: AccountListQuotaWindowPresentation
-): number | null => {
-  if (window.quotaProgressObservedAtMs !== undefined) {
-    const progressAtMs = normalizeAvailableEvidenceTimestamp(window.quotaProgressObservedAtMs);
-    if (progressAtMs !== null) return progressAtMs;
-    if (window.usedPercent !== null && Number.isFinite(window.usedPercent)) {
-      return null;
-    }
-  }
-  return normalizeAvailableEvidenceTimestamp(window.observedAtMs);
-};
-
 const resolveAvailableQuotaEvidence = (
   row: AccountRow,
   quotaWindows: AccountListQuotaWindowPresentation[],
@@ -747,6 +730,22 @@ const resolveAvailableQuotaEvidence = (
 ): AccountAvailableEvidence | null => {
   if (!hasKnownAvailableQuota(row, quotaWindows, antigravityAvailability)) {
     return null;
+  }
+  const windowEvaluation =
+    quotaWindows.length > 0
+      ? evaluateAccountQuotaWindowEvidence(row, quotaWindows)
+      : (row.quotaSnapshotEvidence ?? null);
+  if (
+    windowEvaluation &&
+    (windowEvaluation.state === 'available' || windowEvaluation.state === 'partial') &&
+    doesQuotaWindowEvidenceSupersedeRowQuota(row, windowEvaluation)
+  ) {
+    return {
+      source: 'quota',
+      observedAtMs: windowEvaluation.observedAtMs,
+      priority: 1,
+      basisLabelKey: getWindowObservationBasisLabelKey(windowEvaluation.observationSource, row),
+    };
   }
   if (isAccountAvailabilityQuotaCurrent(row)) {
     return {
@@ -756,60 +755,7 @@ const resolveAvailableQuotaEvidence = (
       basisLabelKey: getAvailableQuotaBasisLabelKey(row),
     };
   }
-  if (row.quota.status !== 'unknown') {
-    return null;
-  }
-  const eligibleWindows = quotaWindows.filter(
-    (window) =>
-      window.stale !== true &&
-      window.availability !== 'inactive' &&
-      window.availability !== 'pending_absent'
-  );
-  if (eligibleWindows.length === 0) {
-    return null;
-  }
-  const boundaryQualifiedWindows = eligibleWindows
-    .map((window) => ({
-      window,
-      remainingPercent:
-        window.remainingPercent !== null && Number.isFinite(window.remainingPercent)
-          ? window.remainingPercent
-          : null,
-      observedAtMs: getQuotaWindowProgressObservedAtMs(window),
-    }))
-    .filter(
-      (entry) =>
-        entry.remainingPercent !== null &&
-        (row.availabilityBoundaryAtMs <= 0 ||
-          (entry.observedAtMs !== null && entry.observedAtMs >= row.availabilityBoundaryAtMs))
-    );
-  if (boundaryQualifiedWindows.length === 0) {
-    return null;
-  }
-  const hasPaygRemaining = hasAvailablePaygWindow(
-    boundaryQualifiedWindows.map((entry) => entry.window)
-  );
-  const qualifyingWindows = boundaryQualifiedWindows.filter(
-    (entry) => !isCoveredBillingWindow(entry.window, hasPaygRemaining)
-  );
-  if (
-    qualifyingWindows.length === 0 ||
-    !qualifyingWindows.every((entry) => (entry.remainingPercent ?? 0) > 0)
-  ) {
-    return null;
-  }
-  const latestQualifying = [...qualifyingWindows].sort((left, right) => {
-    const leftUnknown = left.observedAtMs === null;
-    const rightUnknown = right.observedAtMs === null;
-    if (leftUnknown !== rightUnknown) return leftUnknown ? 1 : -1;
-    return (right.observedAtMs ?? 0) - (left.observedAtMs ?? 0);
-  })[0];
-  return {
-    source: 'quota',
-    observedAtMs: latestQualifying.observedAtMs,
-    priority: 1,
-    basisLabelKey: getWindowObservationBasisLabelKey(latestQualifying.window.observationSource, row),
-  };
+  return null;
 };
 
 const resolveLatestAvailableEvidence = (
@@ -938,7 +884,17 @@ const resolveHealthStatus = (
     codexStatus?.needsReauth === true &&
     !hasRowAuthenticationEvidence &&
     requestCredentialEvidence?.direction !== 'positive';
-  const antigravityAvailability = resolveAntigravityAvailability(row, quotaWindows);
+  const activeQuotaWindows = filterEligibleAccountQuotaWindows(row, quotaWindows);
+  const activeWindowEvaluation =
+    activeQuotaWindows.length > 0
+      ? evaluateAccountQuotaWindowEvidence(row, activeQuotaWindows)
+      : (row.quotaSnapshotEvidence ?? null);
+  const rowExhaustedSupersededByNewerWindows =
+    (row.quota.status === 'exhausted' || row.quota.remainingPercent === 0) &&
+    activeWindowEvaluation !== null &&
+    (activeWindowEvaluation.state === 'available' || activeWindowEvaluation.state === 'partial') &&
+    doesQuotaWindowEvidenceSupersedeRowQuota(row, activeWindowEvaluation);
+  const antigravityAvailability = resolveAntigravityAvailability(row, activeQuotaWindows);
   const resolveEffectiveQuotaWindowLimitKind = () =>
     antigravityAvailability
       ? antigravityAvailability.state !== 'exhausted'
@@ -948,7 +904,7 @@ const resolveHealthStatus = (
             )
           ? (antigravityAvailability.resetKind as AccountListSupportedLimitKind)
           : 'unknown'
-      : resolveQuotaWindowLimitKind(quotaWindows);
+      : resolveQuotaWindowLimitKind(activeQuotaWindows);
 
   if (authenticationProblem || providerStatusNeedsReauth) {
     const authenticationSource =
@@ -1138,7 +1094,10 @@ const resolveHealthStatus = (
     };
   }
 
-  if (row.quota.status === 'exhausted' || row.quota.remainingPercent === 0) {
+  if (
+    !rowExhaustedSupersededByNewerWindows &&
+    (row.quota.status === 'exhausted' || row.quota.remainingPercent === 0)
+  ) {
     return {
       status: 'limited',
       tooltipKey: 'accounts.health_tip_limited',
@@ -1219,7 +1178,7 @@ const resolveHealthStatus = (
 
   const availableEvidence = resolveLatestAvailableEvidence(
     row,
-    quotaWindows,
+    activeQuotaWindows,
     antigravityAvailability,
     requestEvidence
   );
@@ -1398,6 +1357,11 @@ export const buildAccountListItem = (
           )
           .sort((a, b) => a.remainingPercent! - b.remainingPercent!)[0]
       : undefined;
+  const reconciledWindowEvaluation =
+    accountQuotaWindows.length > 0
+      ? evaluateAccountQuotaWindowEvidence(row, accountQuotaWindows)
+      : (row.quotaSnapshotEvidence ?? null);
+  const effectiveQuota = getEffectiveAccountQuota(row, reconciledWindowEvaluation);
 
   return {
     identity: {
@@ -1424,13 +1388,23 @@ export const buildAccountListItem = (
       observedAtMs: health.observedAtMs ?? null,
     },
     quota: {
-      remainingPercent: row.quota.remainingPercent ?? observedXaiWindow?.remainingPercent ?? null,
-      usedPercent: row.quota.usedPercent ?? observedXaiWindow?.usedPercent ?? null,
-      resetLabel: observedXaiWindow?.resetLabel ?? row.quota.resetLabel,
-      resetAtMs: observedXaiWindow?.resetAtMs ?? row.quota.resetAtMs,
-      resetAccuracy: observedXaiWindow?.resetAccuracy ?? row.quota.resetAccuracy,
-      statusLabelKey: quotaStatusLabelKey(row.quota.status),
-      sourceShortLabelKey: quotaSourceShortLabelKey(row.quota.source),
+      remainingPercent: effectiveQuota.fromSnapshot
+        ? effectiveQuota.remainingPercent
+        : (effectiveQuota.remainingPercent ?? observedXaiWindow?.remainingPercent ?? null),
+      usedPercent: effectiveQuota.fromSnapshot
+        ? effectiveQuota.usedPercent
+        : (effectiveQuota.usedPercent ?? observedXaiWindow?.usedPercent ?? null),
+      resetLabel: effectiveQuota.fromSnapshot
+        ? effectiveQuota.resetLabel
+        : (observedXaiWindow?.resetLabel ?? effectiveQuota.resetLabel),
+      resetAtMs: effectiveQuota.fromSnapshot
+        ? effectiveQuota.resetAtMs
+        : (observedXaiWindow?.resetAtMs ?? effectiveQuota.resetAtMs),
+      resetAccuracy: effectiveQuota.fromSnapshot
+        ? effectiveQuota.resetAccuracy
+        : (observedXaiWindow?.resetAccuracy ?? effectiveQuota.resetAccuracy),
+      statusLabelKey: quotaStatusLabelKey(effectiveQuota.status),
+      sourceShortLabelKey: quotaSourceShortLabelKey(effectiveQuota.source),
     },
     activity: {
       recentTotal,

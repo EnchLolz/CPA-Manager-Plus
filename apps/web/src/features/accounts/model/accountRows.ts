@@ -20,9 +20,13 @@ import {
 import {
   compareQuotaResetLabels,
   compareQuotaResets,
+  hasAuthFileVerifiedAutomaticRefreshProvenance,
+  isAuthFileVerifiedAutomaticRefresh,
   normalizeAccountProvider,
+  readAuthFileAvailabilityRefreshBoundaryAtMs,
   readAuthFileCreatedAtMs,
   readAuthFileCredentialRefreshAtMs,
+  readAuthFileUnverifiedAdoptedReplacementAtMs,
   readAuthFileVerifiedAuthAtMs,
   readAuthFileUpdatedAtMs,
   resolveAccountQuota,
@@ -31,10 +35,21 @@ import {
   type AccountQuotaStores,
   type AccountQuotaSummary,
 } from '@/features/accounts/model/accountQuotaSummary';
-import { getConfirmedApiQueryQuotaSnapshotAtMs } from '@/features/accounts/model/accountQuotaSnapshots';
+import {
+  buildAccountQuotaDisplayWindows,
+  type TranslateQuotaWindowLabel,
+} from '@/features/accounts/model/accountQuotaDisplayWindows';
+import { buildAccountQuotaWindowDefinitions } from '@/features/accounts/model/accountQuotaWindowDefinitions';
+import {
+  getConfirmedApiQueryQuotaSnapshotAtMs,
+  mergeAccountQuotaSnapshotWindows,
+  toAccountQuotaWindowEvidenceInputFromDefinition,
+} from '@/features/accounts/model/accountQuotaSnapshots';
 import {
   classifyRawCredentialStatusEvidence,
+  evaluateAccountQuotaWindowEvidence,
   getAccountRequestCredentialEvidence,
+  getEffectiveAccountQuota,
   hasAccountQuotaLimitEvidence,
   isAccountAvailabilityQuotaCurrent,
   isAccountCredentialStatusProblemCurrent,
@@ -46,6 +61,7 @@ import {
   isAccountRequestHealthEvidenceCurrent,
   resolveAccountAuthenticationProblemEvidence,
   resolveAccountRequestHealthEvidence,
+  type AccountQuotaWindowEvidenceEvaluation,
   type AccountRequestEvidenceBySelectionKey,
 } from './accountHealthEvidence';
 import {
@@ -66,9 +82,13 @@ import { parseTrustedAntigravityActionUrl } from '@/utils/antigravityErrorLinks'
 export {
   compareQuotaResetLabels,
   compareQuotaResets,
+  hasAuthFileVerifiedAutomaticRefreshProvenance,
+  isAuthFileVerifiedAutomaticRefresh,
   normalizeAccountProvider,
+  readAuthFileAvailabilityRefreshBoundaryAtMs,
   readAuthFileCreatedAtMs,
   readAuthFileCredentialRefreshAtMs,
+  readAuthFileUnverifiedAdoptedReplacementAtMs,
   readAuthFileVerifiedAuthAtMs,
   readAuthFileUpdatedAtMs,
   resolveAccountQuota,
@@ -210,6 +230,7 @@ export interface AccountRow {
   availabilityBoundaryAtMs: number;
   rawCredentialStatusSuperseded: boolean;
   quota: AccountQuotaSummary;
+  quotaSnapshotEvidence?: AccountQuotaWindowEvidenceEvaluation | null;
   usage: AccountUsageSummary;
   inspection: AccountInspectionSummary | null;
   raw: AuthFileItem;
@@ -423,6 +444,12 @@ const buildUsageSummary = (file: AuthFileItem): AccountUsageSummary => {
   };
 };
 
+const identityQuotaT = ((key: string, options?: { defaultValue?: string }) =>
+  options?.defaultValue ?? key) as unknown as TFunction;
+
+const identityTranslateQuotaWindowLabel: TranslateQuotaWindowLabel = (label, labelKey) =>
+  label || labelKey || '';
+
 export const getAccountAvailabilityBoundaryAtMs = (
   file: AuthFileItem,
   evidenceBoundary?: AccountCredentialEvidenceBoundary,
@@ -432,7 +459,9 @@ export const getAccountAvailabilityBoundaryAtMs = (
     0,
     evidenceBoundary?.authenticationAtMs ?? 0,
     statusBoundary?.authenticationAtMs ?? 0,
-    readAuthFileCredentialRefreshAtMs(file) ?? 0
+    evidenceBoundary?.availabilityAtMs ?? 0,
+    statusBoundary?.availabilityAtMs ?? 0,
+    readAuthFileAvailabilityRefreshBoundaryAtMs(file)
   );
 
 export const buildAccountRows = (
@@ -485,12 +514,14 @@ export const buildAccountRows = (
     const availabilityBoundaryAtMs = Math.max(
       0,
       credentialAuthenticationBoundaryAtMs,
-      credentialRefreshAtMs
+      evidenceBoundary?.availabilityAtMs ?? 0,
+      statusBoundary?.availabilityAtMs ?? 0,
+      readAuthFileAvailabilityRefreshBoundaryAtMs(file)
     );
-    const persistedQuotaAuthAtMs = getConfirmedApiQueryQuotaSnapshotAtMs(
+    const persistedSnapshots =
       overrides?.quotaSnapshotsBySelectionKey?.get(selectionKey) ??
-        overrides?.claudeQuotaSnapshotsBySelectionKey?.get(selectionKey)
-    );
+      overrides?.claudeQuotaSnapshotsBySelectionKey?.get(selectionKey);
+    const persistedQuotaAuthAtMs = getConfirmedApiQueryQuotaSnapshotAtMs(persistedSnapshots);
     const datedAuthProofAtMs = Math.max(
       persistedQuotaAuthAtMs,
       readAuthFileVerifiedAuthAtMs(file) ?? 0
@@ -572,7 +603,7 @@ export const buildAccountRows = (
       },
       codexQuota: subscriptionCodexQuota,
     }).subscriptionUntilMs;
-    return {
+    const row: AccountRow = {
       key: file.name,
       selectionKey,
       fileName: file.name,
@@ -611,6 +642,36 @@ export const buildAccountRows = (
       inspection,
       raw: file,
     };
+    if (effectiveFile.disabled !== true && persistedSnapshots && persistedSnapshots.length > 0) {
+      const liveDisplayWindows = buildAccountQuotaDisplayWindows(
+        { ...row, raw: effectiveFile },
+        {
+          stores,
+          getDisplayCodexQuota: (targetFile) =>
+            overrides?.codexQuotaBySelectionKey?.get(selectionKey) ??
+            getCredentialScopedQuotaState(stores.codexQuota, targetFile),
+          translateQuotaWindowLabel: identityTranslateQuotaWindowLabel,
+          t: identityQuotaT,
+        }
+      );
+      const mergedDefinitions = mergeAccountQuotaSnapshotWindows(
+        buildAccountQuotaWindowDefinitions(liveDisplayWindows),
+        persistedSnapshots,
+        { provider }
+      );
+      const quotaSnapshotEvidence = evaluateAccountQuotaWindowEvidence(
+        {
+          provider,
+          planType,
+          availabilityBoundaryAtMs,
+        },
+        mergedDefinitions.map(toAccountQuotaWindowEvidenceInputFromDefinition)
+      );
+      if (quotaSnapshotEvidence) {
+        row.quotaSnapshotEvidence = quotaSnapshotEvidence;
+      }
+    }
+    return row;
   });
 };
 
@@ -650,7 +711,7 @@ const hasOperationalItems = (
 ): boolean => (itemsByRowKey?.get(rowKey)?.length ?? 0) > 0;
 
 const hasPartialGroupedQuota = (row: AccountRow): boolean =>
-  row.quota.groupedAvailabilityState === 'partial';
+  getEffectiveAccountQuota(row).groupedAvailabilityState === 'partial';
 
 const getRowRequestHealthEvidence = (
   row: AccountRow,
@@ -695,23 +756,33 @@ const needsAccountAttention = (
   );
 };
 
-const hasAccountQuotaRisk = (row: AccountRow, context: AccountMetricOperationalContext): boolean =>
-  row.quota.status === 'low' ||
-  row.quota.status === 'exhausted' ||
-  hasAccountQuotaLimitEvidence(
-    row,
-    getRowRequestEvidenceInput(row, context.requestEvidenceBySelectionKey)
-  ) ||
-  hasPartialGroupedQuota(row) ||
-  hasOperationalItems(context.quotaCooldownsByRowKey, row.selectionKey);
+const hasAccountQuotaRisk = (row: AccountRow, context: AccountMetricOperationalContext): boolean => {
+  const effectiveQuota = getEffectiveAccountQuota(row);
+  return (
+    effectiveQuota.status === 'low' ||
+    effectiveQuota.status === 'exhausted' ||
+    hasAccountQuotaLimitEvidence(
+      row,
+      getRowRequestEvidenceInput(row, context.requestEvidenceBySelectionKey)
+    ) ||
+    hasPartialGroupedQuota(row) ||
+    hasOperationalItems(context.quotaCooldownsByRowKey, row.selectionKey)
+  );
+};
 
 const hasConfirmedAvailableEvidence = (
   row: AccountRow,
   context: AccountMetricOperationalContext
 ): boolean => {
   const requestEvidence = getRowRequestHealthEvidence(row, context.requestEvidenceBySelectionKey);
+  const effectiveQuota = getEffectiveAccountQuota(row);
+  const hasCurrentQuotaEvidence = effectiveQuota.fromSnapshot
+    ? effectiveQuota.status === 'ok' ||
+      effectiveQuota.status === 'low' ||
+      effectiveQuota.groupedAvailabilityState === 'partial'
+    : isAccountAvailabilityQuotaCurrent(row);
   return (
-    (row.quota.status === 'ok' && isAccountAvailabilityQuotaCurrent(row)) ||
+    hasCurrentQuotaEvidence ||
     isAccountInspectionHealthyEvidence(row) ||
     (isAccountRequestHealthEvidenceCurrent(row, requestEvidence) &&
       requestEvidence?.kind === 'success')
@@ -761,23 +832,28 @@ export const buildAccountMetrics = (
 
 const isAccountRowAvailable = (
   row: AccountRow,
-  requestEvidenceBySelectionKey?: AccountRequestEvidenceBySelectionKey
+  context: AccountMetricOperationalContext = {}
 ): boolean => {
-  const requestEvidenceInput = getRowRequestEvidenceInput(row, requestEvidenceBySelectionKey);
+  const requestEvidenceInput = getRowRequestEvidenceInput(
+    row,
+    context.requestEvidenceBySelectionKey
+  );
   const requestEvidence = resolveAccountRequestHealthEvidence(requestEvidenceInput);
   const currentRequestEvidence = isAccountRequestHealthEvidenceCurrent(row, requestEvidence)
     ? requestEvidence
     : null;
+  const effectiveQuota = getEffectiveAccountQuota(row);
   return (
     !row.disabled &&
+    !hasOperationalItems(context.quotaCooldownsByRowKey, row.selectionKey) &&
     !resolveAccountAuthenticationProblemEvidence(row, requestEvidence) &&
     !hasAccountQuotaLimitEvidence(row, requestEvidenceInput) &&
     !isAccountQuotaRefreshProblemCurrent(row, requestEvidence) &&
-    row.quota.status !== 'exhausted' &&
+    effectiveQuota.status !== 'exhausted' &&
     !isAccountObservedDiagnosticProblemCurrent(row, requestEvidence) &&
     !isAccountInspectionActionable(row, requestEvidence) &&
     currentRequestEvidence?.direction !== 'negative' &&
-    hasConfirmedAvailableEvidence(row, { requestEvidenceBySelectionKey })
+    hasConfirmedAvailableEvidence(row, context)
   );
 };
 
@@ -1012,7 +1088,7 @@ const matchesStatusFilter = (
     );
   }
   if (status === 'available') {
-    return isAccountRowAvailable(row, context.requestEvidenceBySelectionKey);
+    return isAccountRowAvailable(row, context);
   }
   if (status === 'enabled') return !row.disabled;
   if (status === 'disabled') return row.disabled;
@@ -1036,8 +1112,12 @@ const matchesStatusFilter = (
       currentRequestEvidence?.direction === 'negative'
     );
   }
-  if (status === 'low') return row.quota.status === 'low';
-  if (status === 'exhausted') return row.quota.status === 'exhausted';
+  if (status === 'low') {
+    return getEffectiveAccountQuota(row).status === 'low';
+  }
+  if (status === 'exhausted') {
+    return getEffectiveAccountQuota(row).status === 'exhausted';
+  }
   if (status === 'inspection') {
     return isAccountInspectionActionable(
       row,
@@ -1049,7 +1129,7 @@ const matchesStatusFilter = (
 
 const matchesQuotaBand = (row: AccountRow, band: AccountQuotaBand) => {
   if (band === 'all') return true;
-  const remaining = row.quota.remainingPercent;
+  const remaining = getEffectiveAccountQuota(row).remainingPercent;
   if (band === 'spent') return remaining !== null && remaining <= 0;
   if (band === 'lt20')
     return remaining !== null && remaining > 0 && remaining < QUOTA_LOW_THRESHOLD;
@@ -1072,8 +1152,9 @@ const getRiskRank = (
   const authenticationProblem = resolveAccountAuthenticationProblemEvidence(row, requestEvidence);
   if (authenticationProblem) return 7;
   if (isAccountInspectionActionable(row, requestEvidence)) return 7;
-  if (row.quota.status === 'exhausted') return 6;
-  if (row.quota.status === 'low') return 5;
+  const effectiveQuota = getEffectiveAccountQuota(row);
+  if (effectiveQuota.status === 'exhausted') return 6;
+  if (effectiveQuota.status === 'low') return 5;
   if (hasAccountQuotaLimitEvidence(row, requestEvidenceInput)) return 5;
   if (currentRequestEvidence?.kind === 'transient_failure') return 4;
   if (isAccountQuotaRefreshProblemCurrent(row, requestEvidence)) return 4;
@@ -1159,8 +1240,8 @@ const compareAccountRowsBySort = (left: AccountRow, right: AccountRow, sort: Acc
   }
   if (sort.key === 'quota') {
     return compareNullableNumbers(
-      left.quota.remainingPercent,
-      right.quota.remainingPercent,
+      getEffectiveAccountQuota(left).remainingPercent,
+      getEffectiveAccountQuota(right).remainingPercent,
       sort.direction
     );
   }
@@ -1168,7 +1249,11 @@ const compareAccountRowsBySort = (left: AccountRow, right: AccountRow, sort: Acc
     return compareNullableNumbers(left.createdAtMs, right.createdAtMs, sort.direction);
   }
   if (sort.key === 'reset') {
-    return compareQuotaResets(left.quota, right.quota, sort.direction);
+    return compareQuotaResets(
+      getEffectiveAccountQuota(left),
+      getEffectiveAccountQuota(right),
+      sort.direction
+    );
   }
   if (sort.key === 'remaining') {
     return compareNullableNumbers(
