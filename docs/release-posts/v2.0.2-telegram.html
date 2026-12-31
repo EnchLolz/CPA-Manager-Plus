@@ -1,0 +1,24 @@
+🚀 <b>12 月 31 日 · v2.0.2 正式版发布</b>
+
+✨ <b>核心更新</b>
+
+• <b>多选客户端 API Key 过滤（#1626）</b>：实时监控与用量分析支持一次勾选多个 Key 合并统计、URL 分享与跨页钻取，并消除切换过程中的页面闪烁与列表闪空（#1639）。
+• <b>模型价格重新关联 <code>models.dev</code>（#1634）</b>：支持搜索目录、对比费率并固定映射（<code>models.dev · 已固定</code>），随时可恢复自动匹配。
+• <b>网关 Payload 规则体验升级（#1637）</b>：6 类规则统一展示参数摘要与敏感凭据脱敏，支持外部只读详情查阅、未保存变更 Diff、并发三方冲突对比与本地搜索。
+• <b>配置页控制栏滚动吸顶（#1629）</b>：网关配置与 Panel Lite 系统配置长页面操作栏自动吸顶，切换页签自动回顶。
+• <b>Linux 非 root 用户级外接部署与回退核验（#1636）</b>：新增 <code>linux-user-external</code> 无 root 原生模式（<code>systemd --user</code> 托管）及只读 <code>upgrade rollback-check</code>。
+• <b>大库 1.x → v2 升级提速</b>：去重升级校验哈希、单锁衔接预检与定向对账准入，进一步缩短停机时间（#1630 / #1633 / #1635）。
+
+⚠️ <b>升级提醒</b>
+
+• v2 现有用户可在「系统更新」在线升级，或拉取 <code>seakee/cpamp:latest</code> / <code>:full</code>（精确标签 <code>2.0.2</code> / <code>2.0.2-full</code>）；Linux 用户级与 macOS / Windows 原生部署请停机离线替换包。
+• 从 1.x 迁移请先将 CPA 升级至 <code>v8.0.55+</code>（推荐 <code>v8.1.29+</code>）并使用受控迁移脚本，切勿直接覆盖原 1.x 数据卷：<a href="https://cpamp-docs.seakee.dev/operations/update.html">升级与回退指南</a>。
+• 升级前请停写并完整备份数据目录、SQLite、<code>data.key</code>、配置与认证文件。
+
+🤝 <b>致谢</b>
+
+• 感谢 <a href="https://github.com/crmky">@crmky</a>（#555）、<a href="https://github.com/lpoto">@lpoto</a>（#1207）、<a href="https://github.com/arrenxxxxx">@arrenxxxxx</a>（#1611）、<a href="https://github.com/lzlQWQ">@lzlQWQ</a>（#1620）、<a href="https://github.com/tuandtb0801">@tuandtb0801</a>（#1625）、<a href="https://github.com/ramonmi">@ramonmi</a>（#1627）、<a href="https://github.com/hurleychin">@hurleychin</a>（#1631 / #1632）的反馈与贡献。
+
+<b>反馈</b>：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a> · <a href="https://t.me/cpa_mp">Telegram 群</a> · <a href="https://qm.qq.com/q/p75iBd47Xc">QQ 群</a>
+
+<a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.2/docs/release-notes/v2.0.2-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.2/docs/release-notes/v2.0.2-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.2/docs/release-notes/v2.0.2-ja.md">日本語</a>
