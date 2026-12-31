@@ -48,6 +48,8 @@ with (state / 'lock').open('w') as lock:
     except BlockingIOError:
         sys.exit('The updater is running. Try again when it has finished.')
     updater.recover()
+    # The updater and Evolve read the deployed source from this clone.
+    updater.run('git', '-C', str(state / 'repo'), 'fetch', '--quiet', 'origin', 'personal')
     smoke = updater.NAME + '-smoke'
     updater.docker('rm', '-f', smoke, check=False)
     try:
