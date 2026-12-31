@@ -1,3 +1,58 @@
 # CPAMP frontend is part of the application,
 # but exclude it from GitHub repository language statistics.
 apps/web/** -linguist-detectable
+
+# Qualification profiles/code and byte-pinned evidence must survive Windows checkout.
+apps/manager-server/internal/service/freshstrategy/qualification/** -text
+apps/manager-server/internal/domain/bootstrap/qualification.go text eol=lf
+apps/manager-server/internal/domain/bootstrap/adoption.go text eol=lf
+apps/manager-server/internal/domain/bootstrap/fresh.go text eol=lf
+apps/manager-server/internal/domain/bootstrap/implementation.go text eol=lf
+apps/manager-server/internal/service/freshstrategy/production.go text eol=lf
+apps/manager-server/internal/service/freshstrategy/service.go text eol=lf
+apps/manager-server/internal/service/freshstrategy/adoption.go text eol=lf
+apps/manager-server/internal/service/freshstrategy/legacy_transition.go text eol=lf
+apps/manager-server/internal/service/freshstrategy/adoption_resource.go text eol=lf
+apps/manager-server/internal/service/cpa/v8.go text eol=lf
+apps/manager-server/internal/service/cpa/v8_adoption.go text eol=lf
+apps/manager-server/internal/service/cpa/legacy_adoption.go text eol=lf
+apps/manager-server/internal/service/cpa/adoption_ref.go text eol=lf
+apps/manager-server/internal/model/runtime.go text eol=lf
+apps/manager-server/internal/model/runtime_destination.go text eol=lf
+apps/manager-server/internal/service/runtime/destination.go text eol=lf
+apps/manager-server/internal/service/runtime/embedded.go text eol=lf
+apps/runtime-supervisor/cmd/cpamp-runtime-supervisor/runtime.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/acquire_artifact.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/activate_update.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/adopt_baseline.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/destination.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/destination_sync_unix.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/destination_sync_windows.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/plugin_migration.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/plugin_migration_other.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/plugin_migration_rename_darwin.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/plugin_migration_rename_linux.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/plugin_migration_rename_unix_other.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/plugin_migration_unix.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/plugin_migration_windows.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/start.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/restart.go text eol=lf
+apps/runtime-supervisor/internal/lifecycle/recovery.go text eol=lf
+apps/runtime-supervisor/internal/protocol/destination.go text eol=lf
+apps/runtime-supervisor/internal/protocol/handler.go text eol=lf
+apps/manager-server/tests/qualification/src11/*.go text eol=lf
+bin/qualification/*.py text eol=lf
+tests/fixtures/phase4a-src11/** text eol=lf
+tests/fixtures/phase4a-evidence/src-11/** -text
+# Preserve actual Windows CI JSON bytes, including native CRLF observations.
+tests/fixtures/phase4a-evidence/src-11/packaging-replay/ci/windows-latest/*.json -text whitespace=cr-at-eol
+
+tests/fixtures/phase4a-evidence/ret-01/** text eol=lf
+tests/fixtures/phase4a-evidence/ret-02/** text eol=lf
+tests/fixtures/phase4a-evidence/ret-03/** text eol=lf
+tests/fixtures/phase4a-evidence/ret-07/** -text
+tests/fixtures/phase4a-evidence/mig-01/** -text
+tests/fixtures/phase4a-evidence/mig-02/** -text
+tests/fixtures/phase4a-evidence/mig-03/** -text
+tests/fixtures/phase4a-evidence/bak-01/** -text
+tests/fixtures/phase4a-evidence/bak-02/** -text

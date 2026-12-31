@@ -31,9 +31,9 @@ func Run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 	if err := validateDatabaseFile(dbPath); err != nil {
 		return err
 	}
-	databaseLock, err := processlock.Acquire(dbPath)
+	databaseLock, err := acquireOfflineLock(dbPath, "offline cleanup")
 	if err != nil {
-		return fmt.Errorf("acquire offline cleanup lock; stop Manager Server and retry: %w", err)
+		return err
 	}
 	defer func() { _ = databaseLock.Close() }()
 	dbPath = databaseLock.DatabasePath()
@@ -62,13 +62,48 @@ type options struct {
 	DBPath string
 }
 
+// acquireOfflineLock takes the exclusive Manager ownership lock the cleanup
+// needs. Only genuine contention means Manager Server is running; every other
+// failure names the environment condition (permission, invalid marker,
+// read-only mount, unsupported filesystem) instead of advising a stop that would
+// not help.
+func acquireOfflineLock(dbPath, command string) (*processlock.Lock, error) {
+	lock, err := processlock.Acquire(dbPath)
+	if err == nil {
+		return lock, nil
+	}
+	if errors.Is(err, processlock.ErrLocked) {
+		return nil, fmt.Errorf("acquire %s lock; stop Manager Server and retry: %w", command, err)
+	}
+	return nil, fmt.Errorf("acquire %s lock (%s): %w", command, offlineLockFault(err), err)
+}
+
+// offlineLockFault names the environment condition behind a non-contention lock
+// failure without echoing a host path.
+func offlineLockFault(err error) string {
+	switch processlock.ClassifyError(err) {
+	case processlock.LockErrorPermissionDenied:
+		return "permission denied opening the database or its ownership lock file"
+	case processlock.LockErrorInvalid:
+		return "the database or its ownership lock file failed symlink, hardlink, or regular-file validation"
+	case processlock.LockErrorReadOnly:
+		return "the data filesystem is read-only"
+	case processlock.LockErrorUnsupported:
+		return "the data filesystem does not support advisory file locking"
+	case processlock.LockErrorNotFound:
+		return "the database ownership lock file is missing"
+	default:
+		return "environment or filesystem error"
+	}
+}
+
 func parseArgs(args []string, stderr io.Writer) (options, error) {
 	var opts options
 	fs := flag.NewFlagSet("cleanup-derived", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&opts.DBPath, "db-path", "", "SQLite database path; defaults to Manager Server config")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stderr, "Usage: cpa-manager-plus cleanup-derived [--db-path PATH]")
+		_, _ = fmt.Fprintln(stderr, "Usage: cpamp cleanup-derived [--db-path PATH]")
 		_, _ = fmt.Fprintln(stderr, "Stop Manager Server before running this offline command.")
 		fs.PrintDefaults()
 	}
@@ -121,7 +156,7 @@ func validateManagerDB(ctx context.Context, dbPath string) error {
 		return fmt.Errorf("validate sqlite %s: %w", dbPath, err)
 	}
 	if count != 2 {
-		return fmt.Errorf("SQLite database at %s does not look like a CPA Manager Plus Manager Server database", dbPath)
+		return fmt.Errorf("SQLite database at %s does not look like a CPAMP Manager Server database", dbPath)
 	}
 	return nil
 }

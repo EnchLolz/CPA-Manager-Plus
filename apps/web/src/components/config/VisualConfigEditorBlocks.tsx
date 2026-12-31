@@ -167,7 +167,7 @@ function buildProtocolOptions(
   return options;
 }
 
-export const StringListEditor = memo(function StringListEditor({
+const StringListEditor = memo(function StringListEditor({
   value,
   disabled,
   placeholder,

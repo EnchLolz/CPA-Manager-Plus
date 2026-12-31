@@ -11,8 +11,12 @@ import (
 )
 
 // TestDailyRollupsSplitSuccessAndFailure exercises the actual INSERT ... SELECT
-// and ON CONFLICT paths.  Without grouping on failed (SELECT column 19), SQLite
-// is free to choose an arbitrary outcome for a whole bucket/dimension group.
+// and ON CONFLICT paths of upsertAccountDailyBatch and upsertAPIKeyDailyBatch.
+// The SELECT projects `failed` as output column 19; without grouping on it,
+// SQLite may collapse every event in one day/dimension bucket into a single
+// arbitrary outcome. This fixture reuses the production rollup column names and
+// uniqueness dimensions but stays in memory, so it never opens or mutates an
+// operator's usage.sqlite.
 func TestDailyRollupsSplitSuccessAndFailure(t *testing.T) {
 	ctx := context.Background()
 	db, err := sql.Open("sqlite", ":memory:")
@@ -52,76 +56,109 @@ func TestDailyRollupsSplitSuccessAndFailure(t *testing.T) {
 		}
 	}
 
-	// Two batches also cover UPSERT into already-existing daily groups.
-	for _, bounds := range [][2]int64{{0, 50}, {50, 100}} {
-		tx, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := upsertAccountDailyBatch(ctx, tx, "fixture-revision", bounds[0], bounds[1], eventTimeMS); err != nil {
-			_ = tx.Rollback()
-			t.Fatalf("account rollup (%v): %v", bounds, err)
-		}
-		if err := upsertAPIKeyDailyBatch(ctx, tx, "fixture-revision", bounds[0], bounds[1], eventTimeMS); err != nil {
-			_ = tx.Rollback()
-			t.Fatalf("API key rollup (%v): %v", bounds, err)
-		}
-		if err := tx.Commit(); err != nil {
-			t.Fatal(err)
+	// Two batches also cover UPSERT into already-existing daily groups, and a
+	// revision reset followed by a full re-rollup proves recomputation is
+	// idempotent: the second pass must reproduce the identical per-outcome rows.
+	roll := func(t *testing.T, revision string, bounds [][2]int64) {
+		t.Helper()
+		for _, bound := range bounds {
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := upsertAccountDailyBatch(ctx, tx, revision, bound[0], bound[1], eventTimeMS); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("account rollup (%v): %v", bound, err)
+			}
+			if err := upsertAPIKeyDailyBatch(ctx, tx, revision, bound[0], bound[1], eventTimeMS); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("API key rollup (%v): %v", bound, err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
+	const revision = "fixture-revision"
+	roll(t, revision, [][2]int64{{0, 50}, {50, 100}})
 
 	for _, table := range []string{
 		"usage_monitoring_account_daily_rollups_v1",
 		"usage_monitoring_api_key_daily_rollups_v1",
 	} {
-		t.Run(table, func(t *testing.T) {
-			rows, err := db.QueryContext(ctx,
-				"select failed, sum(calls), sum(total_tokens), sum(zero_token_calls) from "+table+
-					" where structure_revision = ? group by failed order by failed", "fixture-revision")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer rows.Close()
-			var got, tokensByOutcome, zeroTokensByOutcome [2]int64
-			var tokens, zeroTokens int64
-			var states int
-			for rows.Next() {
-				var status int
-				var calls, sumTokens, zeros int64
-				if err := rows.Scan(&status, &calls, &sumTokens, &zeros); err != nil {
-					t.Fatal(err)
-				}
-				if status < 0 || status > 1 {
-					t.Fatalf("unexpected failed=%d", status)
-				}
-				got[status] += calls
-				tokensByOutcome[status] += sumTokens
-				zeroTokensByOutcome[status] += zeros
-				tokens += sumTokens
-				zeroTokens += zeros
-				states++
-			}
-			if err := rows.Err(); err != nil {
-				t.Fatal(err)
-			}
-			if states != 2 || got != [2]int64{98, 2} {
-				t.Fatalf("failed buckets: got status count=%d, success=%d, failure=%d; want 2, 98, 2", states, got[0], got[1])
-			}
-			if tokens != 9700 || zeroTokens != 3 {
-				t.Fatalf("token accounting: got total=%d, zero-token success=%d; want 9700, 3", tokens, zeroTokens)
-			}
-			if tokensByOutcome != [2]int64{9500, 200} || zeroTokensByOutcome != [2]int64{3, 0} {
-				t.Fatalf("per-outcome accounting: got tokens=[%d,%d] zero-token=[%d,%d]; want [9500,200] [3,0]",
-					tokensByOutcome[0], tokensByOutcome[1], zeroTokensByOutcome[0], zeroTokensByOutcome[1])
-			}
-		})
+		assertDailyOutcomeRows(t, ctx, db, table, revision)
+	}
+
+	// Reset the revision exactly like the stats rollup reset does, then rebuild
+	// the whole range in one batch. Aggregated per-outcome totals must be stable.
+	for _, table := range []string{
+		"usage_monitoring_account_daily_rollups_v1",
+		"usage_monitoring_api_key_daily_rollups_v1",
+	} {
+		if _, err := db.ExecContext(ctx, "delete from "+table+" where structure_revision = ?", revision); err != nil {
+			t.Fatalf("reset %s revision: %v", table, err)
+		}
+	}
+	roll(t, revision, [][2]int64{{0, 100}})
+	for _, table := range []string{
+		"usage_monitoring_account_daily_rollups_v1",
+		"usage_monitoring_api_key_daily_rollups_v1",
+	} {
+		assertDailyOutcomeRows(t, ctx, db, table, revision)
 	}
 }
 
-// The fixture deliberately uses the same rollup column names and uniqueness
-// dimensions as production, but only the upstream fields read by these two
-// statements. It does not open or mutate an operator's usage.sqlite.
+func assertDailyOutcomeRows(t *testing.T, ctx context.Context, db *sql.DB, table, revision string) {
+	t.Helper()
+	t.Run(table, func(t *testing.T) {
+		rows, err := db.QueryContext(ctx,
+			"select failed, sum(calls), sum(total_tokens), sum(zero_token_calls), sum(latency_sum_ms), sum(latency_samples) from "+table+
+				" where structure_revision = ? group by failed order by failed", revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+
+		type outcome struct {
+			calls, tokens, zeroTokenCalls, latencySumMS, latencySamples int64
+		}
+		got := map[int]outcome{}
+		for rows.Next() {
+			var status int
+			var row outcome
+			if err := rows.Scan(&status, &row.calls, &row.tokens, &row.zeroTokenCalls, &row.latencySumMS, &row.latencySamples); err != nil {
+				t.Fatal(err)
+			}
+			if status < 0 || status > 1 {
+				t.Fatalf("unexpected failed=%d", status)
+			}
+			if _, duplicate := got[status]; duplicate {
+				t.Fatalf("duplicate failed=%d group in %s", status, table)
+			}
+			got[status] = row
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+
+		want := map[int]outcome{
+			0: {calls: 98, tokens: 9_500, zeroTokenCalls: 3, latencySumMS: 9_800, latencySamples: 98},
+			1: {calls: 2, tokens: 200, zeroTokenCalls: 0, latencySumMS: 200, latencySamples: 2},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%s outcome groups = %d, want %d (%+v)", table, len(got), len(want), got)
+		}
+		for status, expected := range want {
+			if actual, ok := got[status]; !ok || actual != expected {
+				t.Fatalf("%s failed=%d = %+v (present=%v), want %+v", table, status, actual, ok, expected)
+			}
+		}
+	})
+}
+
+// createDailyRollupFixture uses the same rollup column names and uniqueness
+// dimensions as production, but only the upstream usage_events fields read by
+// the two daily rollup statements.
 func createDailyRollupFixture(t *testing.T, db *sql.DB) {
 	t.Helper()
 	statements := []string{

@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
+	"strings"
 
 	quotasnapshotrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotasnapshot"
 )
@@ -32,6 +34,24 @@ type DerivedMaintenanceStatus struct {
 // existence probes for unrecorded missing indexes, and small maintenance
 // metadata tables. It never creates, drops, or rebuilds derived data.
 func ReadDerivedMaintenanceStatus(ctx context.Context, db *sql.DB) (DerivedMaintenanceStatus, error) {
+	return readDerivedMaintenanceStatus(ctx, db, nil)
+}
+
+// DerivedMaintenancePlan is internal scheduling data, not an API payload.
+type DerivedMaintenancePlan struct {
+	Status           DerivedMaintenanceStatus
+	OnlineIndexes    []string `json:"-"`
+	OfflineOnlyCount int
+}
+
+func ReadDerivedMaintenancePlan(ctx context.Context, db *sql.DB) (DerivedMaintenancePlan, error) {
+	var plan DerivedMaintenancePlan
+	status, err := readDerivedMaintenanceStatus(ctx, db, &plan)
+	plan.Status = status
+	return plan, err
+}
+
+func readDerivedMaintenanceStatus(ctx context.Context, db *sql.DB, plan *DerivedMaintenancePlan) (DerivedMaintenanceStatus, error) {
 	status := DerivedMaintenanceStatus{Reasons: []string{}}
 	if db == nil {
 		return status, nil
@@ -82,7 +102,6 @@ func ReadDerivedMaintenanceStatus(ctx context.Context, db *sql.DB) (DerivedMaint
 			legacyReplacementPending = true
 			continue
 		}
-
 		if !tables[index.tableName] {
 			continue
 		}
@@ -120,14 +139,11 @@ func ReadDerivedMaintenanceStatus(ctx context.Context, db *sql.DB) (DerivedMaint
 		},
 	} {
 		legacyTable, legacyExists := indexes[replacement.legacyIndexName]
-		replacementTable, replacementExists := indexes[replacement.replacementName]
 		if !legacyExists || legacyTable != replacement.tableName {
 			continue
 		}
-		if !replacementExists || replacementTable != replacement.tableName {
-			pendingIndexes[replacement.replacementName] = struct{}{}
-			legacyReplacementPending = true
-		}
+		pendingIndexes[replacement.replacementName] = struct{}{}
+		legacyReplacementPending = true
 	}
 
 	status.DeferredIndexes = len(pendingIndexes)
@@ -144,6 +160,19 @@ func ReadDerivedMaintenanceStatus(ctx context.Context, db *sql.DB) (DerivedMaint
 		return status, err
 	}
 	status.OfflineJobs = offlineDerivedJobs + offlineQuotaJobs
+	if plan != nil {
+		for _, index := range derivedIndexStatements {
+			if _, pending := pendingIndexes[index.name]; !pending || !isOnlineQueryIndex(index.name, index.sql) || !tables[index.tableName] {
+				continue
+			}
+			if _, exists := indexes[index.name]; exists {
+				continue
+			}
+			plan.OnlineIndexes = append(plan.OnlineIndexes, index.name)
+		}
+		sort.Strings(plan.OnlineIndexes)
+		plan.OfflineOnlyCount = status.DeferredIndexes + status.OfflineJobs - len(plan.OnlineIndexes)
+	}
 
 	if status.DeferredIndexes > 0 {
 		status.Reasons = append(status.Reasons, DerivedMaintenanceReasonDeferredIndexes)
@@ -209,7 +238,9 @@ func readOfflineQuotaSnapshotJobs(ctx context.Context, db *sql.DB, tables map[st
 	return jobs, nil
 }
 
-func readDerivedMaintenanceSchema(ctx context.Context, db *sql.DB) (map[string]bool, map[string]string, error) {
+func readDerivedMaintenanceSchema(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) (map[string]bool, map[string]string, error) {
 	tables := make(map[string]bool)
 	indexes := make(map[string]string)
 	rows, err := db.QueryContext(ctx, `select type, name, tbl_name
@@ -227,9 +258,9 @@ func readDerivedMaintenanceSchema(ctx context.Context, db *sql.DB) (map[string]b
 		}
 		switch objectType {
 		case "table":
-			tables[name] = true
+			tables[strings.ToLower(name)] = true
 		case "index":
-			indexes[name] = tableName
+			indexes[strings.ToLower(name)] = strings.ToLower(tableName)
 		}
 	}
 	if err := rows.Err(); err != nil {

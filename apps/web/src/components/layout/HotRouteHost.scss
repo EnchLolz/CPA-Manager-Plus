@@ -1,0 +1,36 @@
+.hot-route-host {
+  display: contents;
+}
+
+.hot-route-slot {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-gap);
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  animation: cpampRouteEnter 180ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+.hot-route-slot--inactive {
+  display: none;
+  animation: none;
+}
+
+@supports (content-visibility: hidden) {
+  .hot-route-slot--inactive {
+    display: flex;
+    content-visibility: hidden;
+    position: absolute;
+    inset: 0 0 auto 0;
+    width: 100%;
+    pointer-events: none;
+    animation: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hot-route-slot {
+    animation: none;
+  }
+}

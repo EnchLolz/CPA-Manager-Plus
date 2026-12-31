@@ -1,0 +1,39 @@
+{
+  "artifactObservation": {
+    "candidateRef": "CPA8-8.1.29-linux-amd64-plugin",
+    "observedArchiveSha256": "bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77",
+    "observedBinarySha256": "1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c",
+    "provenance": "locally-verified"
+  },
+  "contractId": "cpamp-cpa-v8-qualification",
+  "evidence": [
+    {
+      "id": "fresh-legacy-managed-stage-v8-r1",
+      "kind": "sanitized-trace",
+      "sha256": "d4bd7bf556272d8aee09bbcf5e50a53e9a907b719f77e0e416761ae21f86ad38"
+    }
+  ],
+  "manifestRevision": "fresh-legacy-managed-stage-v8-r1",
+  "manifestSha256": "b40f651cb3f7058446845a8cf4644e7b2bf5e8bf3391171e3033fce6e01d3532",
+  "results": [
+    {
+      "assertionOutcome": "pass",
+      "capability": "supported",
+      "caseRef": "fresh-legacy-managed-stage-v8-r1",
+      "evidenceRefs": [
+        "fresh-legacy-managed-stage-v8-r1"
+      ],
+      "executionState": "completed"
+    }
+  ],
+  "run": {
+    "id": "cpamp-fresh-legacy-transition-amd64-727e04f922a0",
+    "runnerCommit": "727e04f922a0aed0693f57ae37e621cf0dada646",
+    "testedTree": "be8c46b0fb243515b91e9af54e76784307ee1139"
+  },
+  "runtime": {
+    "arch": "amd64",
+    "platform": "linux/amd64"
+  },
+  "schemaVersion": 1
+}

@@ -12,13 +12,20 @@ import {
   formatCompactNumber,
   formatCompactUsd,
   formatUsd,
+  getCacheHitTotals,
   getServiceTierMultiplier,
   inferCacheInputMode,
   isOpaqueUsageSourceId,
+  isReasoningSeparateFromOutput,
+  clearModelPriceFallback,
+  loadModelPriceFallback,
   loadModelPrices,
+  resetModelPriceFallbacks,
+  saveModelPriceFallback,
   normalizeAnalyticsModel,
   normalizeCacheAccounting,
   normalizeUsageSourceId,
+  type ModelPrice,
 } from './usage';
 import { sha256Hex } from './apiKeyHash';
 import { maskSensitiveText } from './format';
@@ -196,13 +203,22 @@ describe('usage source candidates', () => {
       isOpaqueUsageSourceId('h:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef')
     ).toBe(true);
     expect(isOpaqueUsageSourceId('k:0123456789abcdef')).toBe(true);
+    expect(isOpaqueUsageSourceId('k:0123456789ABCDEF')).toBe(true);
     expect(isOpaqueUsageSourceId('m:sk-1...cdef')).toBe(true);
     expect(isOpaqueUsageSourceId('m:sk******ef')).toBe(true);
     expect(isOpaqueUsageSourceId('t:codex')).toBe(false);
     expect(isOpaqueUsageSourceId('codex')).toBe(false);
     expect(isOpaqueUsageSourceId('api.example.com')).toBe(false);
     expect(isOpaqueUsageSourceId('h:not-a-64-char-hex')).toBe(false);
+    expect(isOpaqueUsageSourceId('k:not-16-char-hex')).toBe(false);
+    expect(isOpaqueUsageSourceId('k:legacy-short')).toBe(false);
+    expect(isOpaqueUsageSourceId('k:1234')).toBe(false);
     expect(isOpaqueUsageSourceId('')).toBe(false);
+  });
+
+  it('preserves non-standard historical k: usage sources without stripping or failing', () => {
+    expect(normalizeUsageSourceId('k:legacy-short')).toBe('k:legacy-short');
+    expect(normalizeUsageSourceId('k:upstream-key')).toBe('k:upstream-key');
   });
 });
 
@@ -541,7 +557,7 @@ describe('usage token helpers', () => {
           cache_creation_tokens: 1,
         },
       })
-    ).toBe(43);
+    ).toBe(40);
   });
 
   it('uses Anthropic cache input fields when total tokens are missing', () => {
@@ -907,6 +923,89 @@ describe('cache input accounting semantics', () => {
     expect(accounting.totalInputTokens).toBe(14414);
     expect(accounting.uncachedInputTokens).toBe(3);
     expect(promptTokens).toBe(3);
+  });
+
+  it('uses auth_type to add Gemini reasoning tokens in readTokens', () => {
+    const usageData = {
+      apis: {
+        'POST /v1/chat/completions': {
+          models: {
+            'my-alias': {
+              details: [
+                {
+                  timestamp: '2026-07-15T00:00:00Z',
+                  source: 'account',
+                  auth_index: 'auth-1',
+                  auth_type: 'gemini',
+                  tokens: {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    reasoning_tokens: 30,
+                  },
+                  failed: false,
+                },
+              ],
+            },
+          },
+        },
+      },
+    };
+    const [detail] = collectUsageDetails(usageData);
+
+    expect(detail.auth_type).toBe('gemini');
+    expect(detail.tokens.total_tokens).toBe(180);
+  });
+
+  it('applies canonical v2 token_breakdown accounting in readTokens', () => {
+    const usageData = {
+      apis: {
+        'POST /v1/chat/completions': {
+          models: {
+            'claude-alias': {
+              details: [
+                {
+                  timestamp: '2026-07-15T00:00:00Z',
+                  source: 'account',
+                  auth_index: 'auth-1',
+                  tokens: {
+                    input_tokens: 100,
+                    output_tokens: 40,
+                    reasoning_tokens: 10,
+                    cached_tokens: 20,
+                    cache_read_tokens: 20,
+                    total_tokens: 140,
+                  },
+                  accounting_version: 2,
+                  token_breakdown: {
+                    schema_version: 2,
+                    quality: 'complete',
+                    total_tokens: 140,
+                    input: {
+                      total_tokens: 100,
+                      uncached_tokens: 80,
+                      cache_read_tokens: 20,
+                      cache_write_tokens: 0,
+                    },
+                    output: {
+                      total_tokens: 40,
+                      non_reasoning_tokens: 30,
+                      reasoning_tokens: 10,
+                    },
+                    unclassified_tokens: 0,
+                  },
+                  failed: false,
+                },
+              ],
+            },
+          },
+        },
+      },
+    };
+    const [detail] = collectUsageDetails(usageData);
+
+    expect(detail.tokens.input_tokens).toBe(100);
+    expect(detail.tokens.total_tokens).toBe(140);
+    expect(detail.tokens.cache_read_tokens).toBe(20);
   });
 });
 
@@ -1717,5 +1816,1002 @@ describe('model price storage', () => {
       expect.objectContaining({ mode: 'fast', serviceTier: 'priority', prompt: 12.5 }),
     ]);
     expect(prices['gpt-ambiguous'].serviceTiers).toBeUndefined();
+  });
+});
+
+describe('model price failed-save fallback', () => {
+  const scopeKey = JSON.stringify([
+    'https://gateway.test',
+    'sk-management-secret',
+    'https://manager.test',
+  ]);
+  const prices = { 'a-model': { prompt: 1, completion: 2, cache: 0 } };
+
+  afterEach(() => {
+    resetModelPriceFallbacks();
+  });
+
+  it('keeps a failed save in memory without persisting the management key', () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => store.clear(),
+      key: (index: number) => Array.from(store.keys())[index] ?? null,
+      get length() {
+        return store.size;
+      },
+    });
+
+    saveModelPriceFallback(scopeKey, prices);
+
+    expect(loadModelPriceFallback(scopeKey)).toEqual(prices);
+    expect(store.size).toBe(0);
+    expect(Array.from(store.entries()).flat().join('\u0000')).not.toContain('sk-management-secret');
+
+    clearModelPriceFallback(scopeKey);
+    expect(loadModelPriceFallback(scopeKey)).toEqual({});
+
+    saveModelPriceFallback(scopeKey, prices);
+    resetModelPriceFallbacks();
+    expect(loadModelPriceFallback(scopeKey)).toEqual({});
+  });
+
+  it('never returns another scope fallback', () => {
+    saveModelPriceFallback(scopeKey, prices);
+    expect(loadModelPriceFallback(JSON.stringify(['https://other.test', 'b', 'c']))).toEqual({});
+    expect(loadModelPriceFallback('')).toEqual({});
+  });
+});
+
+describe('extractTotalTokens fallback accounting', () => {
+  it('does not double count cached or reasoning tokens for OpenAI included_in_input payloads', () => {
+    expect(
+      extractTotalTokens({
+        provider: 'openai',
+        model: 'gpt-5',
+        tokens: {
+          input_tokens: 100,
+          output_tokens: 50,
+          reasoning_tokens: 30,
+          cached_tokens: 40,
+        },
+      })
+    ).toBe(150);
+  });
+
+  it('adds separate cache buckets for Anthropic without double counting reasoning tokens', () => {
+    expect(
+      extractTotalTokens({
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        tokens: {
+          input_tokens: 100,
+          output_tokens: 50,
+          reasoning_tokens: 30,
+          cache_read_tokens: 20,
+          cache_creation_tokens: 10,
+        },
+      })
+    ).toBe(180);
+  });
+
+  it('adds separate reasoning tokens for Gemini without double counting cached input', () => {
+    expect(
+      extractTotalTokens({
+        provider: 'gemini',
+        model: 'gemini-2.5-pro',
+        tokens: {
+          input_tokens: 100,
+          output_tokens: 50,
+          reasoning_tokens: 30,
+          cached_tokens: 40,
+        },
+      })
+    ).toBe(180);
+  });
+
+  it('classifies Gemini via auth_type when the model name is a custom alias', () => {
+    expect(
+      extractTotalTokens({
+        auth_type: 'gemini',
+        model: 'my-alias',
+        tokens: {
+          input_tokens: 100,
+          output_tokens: 50,
+          reasoning_tokens: 30,
+        },
+      })
+    ).toBe(180);
+  });
+
+  it('does not add reasoning tokens for OpenAI or Claude models even with auth_type metadata', () => {
+    expect(
+      extractTotalTokens({
+        auth_type: 'gemini',
+        model: 'gpt-5',
+        tokens: { input_tokens: 100, output_tokens: 50, reasoning_tokens: 30 },
+      })
+    ).toBe(150);
+    expect(
+      extractTotalTokens({
+        auth_type: 'gemini',
+        model: 'claude-sonnet-4-5',
+        tokens: { input_tokens: 100, output_tokens: 50, reasoning_tokens: 30 },
+      })
+    ).toBe(150);
+  });
+
+  it('fails closed over canonical v2 token_breakdown in extractTotalTokens when no total is reported', () => {
+    // With no reported total, canonicalCacheAccounting cannot correlate raw totals, so
+    // extractTotalTokens falls back to raw classification.
+    expect(
+      extractTotalTokens({
+        tokens: {
+          input_tokens: 100,
+          output_tokens: 40,
+          reasoning_tokens: 10,
+          cache_read_tokens: 20,
+        },
+        accounting_version: 2,
+        token_breakdown: {
+          schema_version: 2,
+          quality: 'complete',
+          total_tokens: 140,
+          input: {
+            total_tokens: 100,
+            uncached_tokens: 80,
+            cache_read_tokens: 20,
+            cache_write_tokens: 0,
+          },
+          output: { total_tokens: 40, non_reasoning_tokens: 30, reasoning_tokens: 10 },
+          unclassified_tokens: 0,
+        },
+      })
+    ).toBe(160);
+  });
+});
+
+describe('canonical token breakdown v2 accounting', () => {
+  const canonicalRaw = {
+    accounting_version: 2,
+    token_breakdown: {
+      schema_version: 2,
+      quality: 'complete',
+      unclassified_tokens: 0,
+      total_tokens: 140,
+      input: {
+        total_tokens: 100,
+        uncached_tokens: 80,
+        cache_read_tokens: 20,
+        cache_write_tokens: 0,
+      },
+      output: {
+        total_tokens: 40,
+        non_reasoning_tokens: 30,
+        reasoning_tokens: 10,
+      },
+    },
+  };
+
+  it('lets a canonical breakdown override a weak alias label (TA-C04)', () => {
+    const accounting = normalizeCacheAccounting({
+      context: { displayModel: 'claude-alias' },
+      inputTokens: 100,
+      outputTokens: 40,
+      reasoningTokens: 10,
+      totalTokens: 140,
+      cachedTokens: 20,
+      cacheTokens: 0,
+      cacheReadTokens: 20,
+      cacheCreationTokens: 0,
+      raw: canonicalRaw,
+    });
+
+    expect(accounting).toMatchObject({
+      mode: 'included_in_input',
+      uncachedInputTokens: 80,
+      totalInputTokens: 100,
+      cacheReadTokens: 20,
+      cacheCreationTokens: 0,
+    });
+  });
+
+  it('still lets a strong executor classification win over the canonical breakdown', () => {
+    const accounting = normalizeCacheAccounting({
+      context: { executorType: 'claude', displayModel: 'claude-alias' },
+      inputTokens: 100,
+      outputTokens: 40,
+      reasoningTokens: 10,
+      totalTokens: 140,
+      cachedTokens: 20,
+      cacheTokens: 0,
+      cacheReadTokens: 20,
+      cacheCreationTokens: 0,
+      raw: canonicalRaw,
+    });
+
+    expect(accounting).toMatchObject({
+      mode: 'separate_from_input',
+      uncachedInputTokens: 100,
+      totalInputTokens: 120,
+    });
+  });
+
+  it('rejects a breakdown with invalid accounting_version, quality, fractions or conservation breaks', () => {
+    const base = {
+      inputTokens: 100,
+      outputTokens: 40,
+      reasoningTokens: 10,
+      totalTokens: 140,
+      cachedTokens: 20,
+      cacheTokens: 0,
+      cacheReadTokens: 20,
+      cacheCreationTokens: 0,
+    };
+    const expectWeakFallback = (raw: Record<string, unknown>) => {
+      const accounting = normalizeCacheAccounting({
+        context: { displayModel: 'claude-alias' },
+        ...base,
+        raw,
+      });
+      expect(accounting).toMatchObject({
+        mode: 'separate_from_input',
+        uncachedInputTokens: 100,
+        totalInputTokens: 120,
+      });
+    };
+
+    expectWeakFallback({ ...canonicalRaw, accounting_version: 3 });
+    expectWeakFallback({ ...canonicalRaw, accounting_version: 2.5 });
+    expectWeakFallback({ ...canonicalRaw, accounting_version: '2' });
+    expectWeakFallback({
+      ...canonicalRaw,
+      token_breakdown: { ...canonicalRaw.token_breakdown, quality: 'unclassified' },
+    });
+    expectWeakFallback({
+      ...canonicalRaw,
+      token_breakdown: { ...canonicalRaw.token_breakdown, schema_version: 1 },
+    });
+    expectWeakFallback({
+      ...canonicalRaw,
+      token_breakdown: { ...canonicalRaw.token_breakdown, unclassified_tokens: 1 },
+    });
+    expectWeakFallback({
+      ...canonicalRaw,
+      token_breakdown: {
+        ...canonicalRaw.token_breakdown,
+        input: { total_tokens: 100, uncached_tokens: 79, cache_read_tokens: 20, cache_write_tokens: 0 },
+      },
+    });
+    expectWeakFallback({
+      ...canonicalRaw,
+      token_breakdown: {
+        ...canonicalRaw.token_breakdown,
+        output: { total_tokens: 40, non_reasoning_tokens: 30, reasoning_tokens: 10.5 },
+      },
+    });
+    expectWeakFallback({
+      ...canonicalRaw,
+      token_breakdown: {
+        ...canonicalRaw.token_breakdown,
+        input: { total_tokens: 100, uncached_tokens: 80, cache_read_tokens: 20 },
+      },
+    });
+  });
+
+  it('matches the #941 canonical breakdown fixture and supports raw JSON strings', () => {
+    const raw = JSON.stringify({
+      accounting_version: 2,
+      token_breakdown: {
+        schema_version: 2,
+        quality: 'complete',
+        total_tokens: 234853,
+        input: {
+          total_tokens: 233705,
+          uncached_tokens: 1129,
+          cache_read_tokens: 232576,
+          cache_write_tokens: 0,
+        },
+        output: {
+          total_tokens: 1148,
+          non_reasoning_tokens: 690,
+          reasoning_tokens: 458,
+        },
+        unclassified_tokens: 0,
+      },
+    });
+
+    const accounting = normalizeCacheAccounting({
+      context: {
+        provider: 'workbuddy',
+        executorType: 'executorAdapter',
+        resolvedModel: 'Deepseek-V4.1-Flash',
+      },
+      inputTokens: 233705,
+      outputTokens: 1148,
+      reasoningTokens: 458,
+      totalTokens: 234853,
+      cachedTokens: 232576,
+      cacheTokens: 0,
+      cacheReadTokens: 232576,
+      cacheCreationTokens: 0,
+      raw,
+    });
+
+    expect(accounting).toMatchObject({
+      mode: 'included_in_input',
+      uncachedInputTokens: 1129,
+      totalInputTokens: 233705,
+      cacheReadTokens: 232576,
+      cacheCreationTokens: 0,
+    });
+  });
+
+  it('uses a marked cpamp_usage_export derived_cache_input_mode only when no identity is known', () => {
+    const exported = {
+      format: 'cpamp_usage_export',
+      derived_cache_input_mode: 'read_included_creation_separate',
+    };
+    const common = {
+      inputTokens: 120,
+      outputTokens: 10,
+      reasoningTokens: 0,
+      totalTokens: 135,
+      cachedTokens: 25,
+      cacheTokens: 0,
+      cacheReadTokens: 20,
+      cacheCreationTokens: 5,
+    };
+
+    expect(
+      normalizeCacheAccounting({ context: {}, ...common, raw: exported })
+    ).toMatchObject({
+      mode: 'read_included_creation_separate',
+      uncachedInputTokens: 100,
+      totalInputTokens: 125,
+    });
+
+    // Known provider classification must not be overridden by the export's derived mode.
+    expect(
+      normalizeCacheAccounting({ context: { provider: 'openai' }, ...common, raw: exported })
+    ).toMatchObject({ mode: 'included_in_input', uncachedInputTokens: 95, totalInputTokens: 120 });
+
+    // Unmarked payloads and unknown formats are ignored.
+    expect(
+      normalizeCacheAccounting({
+        context: {},
+        ...common,
+        raw: { derived_cache_input_mode: 'read_included_creation_separate' },
+      })
+    ).toMatchObject({ mode: 'separate_from_input', uncachedInputTokens: 120, totalInputTokens: 145 });
+    expect(
+      normalizeCacheAccounting({
+        context: {},
+        ...common,
+        raw: { format: 'unknown', derived_cache_input_mode: 'read_included_creation_separate' },
+      })
+    ).toMatchObject({ mode: 'separate_from_input', uncachedInputTokens: 120, totalInputTokens: 145 });
+  });
+
+  it('keeps strong explicit mode authoritative over canonical breakdown strings', () => {
+    const accounting = normalizeCacheAccounting({
+      context: { explicitMode: 'separate_from_input' },
+      inputTokens: 100,
+      outputTokens: 40,
+      reasoningTokens: 10,
+      totalTokens: 140,
+      cachedTokens: 20,
+      cacheTokens: 0,
+      cacheReadTokens: 20,
+      cacheCreationTokens: 0,
+      raw: JSON.stringify(canonicalRaw),
+    });
+
+    expect(accounting).toMatchObject({
+      mode: 'separate_from_input',
+      uncachedInputTokens: 100,
+      totalInputTokens: 120,
+    });
+  });
+});
+
+describe('isReasoningSeparateFromOutput', () => {
+  it.each([
+    ['gemini', { authType: 'gemini' }],
+    ['aistudio', { authType: 'aistudio' }],
+    ['ai_studio', { authType: 'ai_studio' }],
+    ['ai-studio', { authType: 'ai-studio' }],
+    ['model name gemini', { displayModel: 'gemini-2.5-pro' }],
+    ['executor gemini', { executorType: 'GeminiExecutor' }],
+    ['provider gemini', { provider: 'gemini' }],
+  ])('treats %s as separate', (_name, context) => {
+    expect(isReasoningSeparateFromOutput(context)).toBe(true);
+  });
+
+  it.each([
+    ['claude', { displayModel: 'claude-sonnet-4-5', authType: 'gemini' }],
+    ['gpt-5', { displayModel: 'gpt-5', authType: 'gemini' }],
+    ['o3', { displayModel: 'o3', authType: 'gemini' }],
+    ['codex', { displayModel: 'codex-mini', authType: 'gemini' }],
+    ['unknown', { authType: 'openai' }],
+  ])('treats %s as included', (_name, context) => {
+    expect(isReasoningSeparateFromOutput(context)).toBe(false);
+  });
+});
+
+describe('calculateCost reasoning token pricing', () => {
+  const geminiPrice = {
+    'gemini-2.5-pro': { prompt: 1.25, completion: 10, cache: 0.3125 },
+    'my-alias': { prompt: 1.25, completion: 10, cache: 0.3125 },
+  };
+
+  it('prices Gemini reasoning tokens at the completion rate by model name', () => {
+    const cost = calculateCost(
+      {
+        tokens: { input_tokens: 100, output_tokens: 10, reasoning_tokens: 10 },
+        __modelName: 'gemini-2.5-pro',
+      },
+      geminiPrice
+    );
+    // input 100 * 1.25 / 1e6 = 125 micros; output 10 * 10 / 1e6 = 100 micros;
+    // reasoning 10 * 10 / 1e6 = 100 micros -> total 325 micros.
+    expect(Math.round(cost * 1_000_000)).toBe(325);
+  });
+
+  it('prices Gemini reasoning tokens for a custom alias whose resolved model is Gemini (Go parity)', () => {
+    const cost = calculateCost(
+      {
+        tokens: { input_tokens: 100, output_tokens: 10, reasoning_tokens: 10 },
+        __modelName: 'my-alias',
+        __resolvedModel: 'gemini-2.5-pro',
+        auth_type: 'gemini',
+      },
+      geminiPrice
+    );
+    expect(Math.round(cost * 1_000_000)).toBe(325);
+  });
+
+  it('matches Go pricing.CostForModel for an unresolved custom alias without Gemini model slug', () => {
+    const cost = calculateCost(
+      {
+        tokens: { input_tokens: 100, output_tokens: 10, reasoning_tokens: 10 },
+        __modelName: 'my-alias',
+        auth_type: 'gemini',
+      },
+      geminiPrice
+    );
+    // Go pricing keys strictly on behaviorModel (resolved || display); unresolved
+    // non-gemini aliases do not bill separate reasoning so Web and Go stay equal.
+    expect(Math.round(cost * 1_000_000)).toBe(225);
+  });
+
+  it('does not double-bill reasoning tokens for OpenAI or Claude', () => {
+    const cost = calculateCost(
+      {
+        tokens: { input_tokens: 100, output_tokens: 10, reasoning_tokens: 10 },
+        __modelName: 'gpt-5',
+        auth_type: 'gemini',
+      },
+      { 'gpt-5': { prompt: 1.25, completion: 10, cache: 0.3125 } }
+    );
+    // input 125 micros + output 100 micros; reasoning is already inside output.
+    expect(Math.round(cost * 1_000_000)).toBe(225);
+  });
+});
+
+describe('#162 token-accounting conversion vectors parity (TS vs Go)', () => {
+  const fixturePrice: ModelPrice = {
+    prompt: 1,
+    cache: 0.1,
+    cacheRead: 0.1,
+    cacheReadConfigured: true,
+    cacheCreation: 1.25,
+    cacheCreationConfigured: true,
+    completion: 4,
+  };
+
+  it('matches TA-C04 (weak label claude-alias + canonical v2 breakdown -> I=100, T=140, hit=20/100, 242 micros)', () => {
+    const rawPayload = {
+      accounting_version: 2,
+      token_breakdown: {
+        schema_version: 2,
+        quality: 'complete',
+        unclassified_tokens: 0,
+        total_tokens: 140,
+        input: {
+          total_tokens: 100,
+          uncached_tokens: 80,
+          cache_read_tokens: 20,
+          cache_write_tokens: 0,
+        },
+        output: {
+          total_tokens: 40,
+          non_reasoning_tokens: 30,
+          reasoning_tokens: 10,
+        },
+      },
+    };
+
+    const details = collectUsageDetails({
+      apis: {
+        'POST /v1/chat/completions': {
+          models: {
+            'claude-alias': {
+              details: [
+                {
+                  timestamp: '2026-12-20T00:00:00Z',
+                  tokens: {
+                    input_tokens: 100,
+                    output_tokens: 40,
+                    reasoning_tokens: 10,
+                    cache_read_tokens: 20,
+                    cache_creation_tokens: 0,
+                    total_tokens: 140,
+                  },
+                  raw_json: JSON.stringify(rawPayload),
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+
+    expect(details).toHaveLength(1);
+    expect(details[0].tokens.input_tokens).toBe(100);
+    expect(details[0].tokens.total_tokens).toBe(140);
+    expect(
+      getCacheHitTotals({
+        modelName: details[0].__modelName,
+        inputTokens: details[0].tokens.input_tokens,
+        cachedTokens: details[0].tokens.cached_tokens,
+        cacheReadTokens: details[0].tokens.cache_read_tokens,
+        cacheCreationTokens: details[0].tokens.cache_creation_tokens,
+      })
+    ).toEqual({ hitTokens: 20, inputTokens: 100 });
+    const costMicros = Math.round(
+      calculateCost(details[0], { 'claude-alias': fixturePrice }) * 1_000_000
+    );
+    expect(costMicros).toBe(242);
+  });
+
+  it('matches Gemini thoughts sample (I=100, R=20, V=30, Q=10 -> T=140, 242 micros vs old 202 micros)', () => {
+    const details = collectUsageDetails({
+      apis: {
+        'POST /v1beta/models:generateContent': {
+          models: {
+            'gemini-2.5-pro': {
+              details: [
+                {
+                  timestamp: '2026-12-20T00:00:01Z',
+                  provider: 'gemini',
+                  tokens: {
+                    input_tokens: 100,
+                    output_tokens: 30,
+                    reasoning_tokens: 10,
+                    cache_read_tokens: 20,
+                    cache_creation_tokens: 0,
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+
+    expect(details).toHaveLength(1);
+    expect(details[0].tokens.input_tokens).toBe(100);
+    expect(details[0].tokens.total_tokens).toBe(140);
+    const costMicros = Math.round(
+      calculateCost(details[0], { 'gemini-2.5-pro': fixturePrice }) * 1_000_000
+    );
+    expect(costMicros).toBe(242);
+  });
+
+  it('matches TA-C10 price revision locked vs current valuation (242 vs 484 micros)', () => {
+    const detail = {
+      __modelName: 'gpt-5',
+      tokens: {
+        input_tokens: 100,
+        output_tokens: 40,
+        reasoning_tokens: 10,
+        cache_read_tokens: 20,
+        cache_creation_tokens: 0,
+        total_tokens: 140,
+      },
+    };
+    const newPrice: ModelPrice = {
+      prompt: 2,
+      cache: 0.2,
+      cacheRead: 0.2,
+      cacheReadConfigured: true,
+      cacheCreation: 1.25,
+      cacheCreationConfigured: true,
+      completion: 8,
+    };
+    expect(Math.round(calculateCost(detail, { 'gpt-5': fixturePrice }) * 1_000_000)).toBe(242);
+    expect(Math.round(calculateCost(detail, { 'gpt-5': newPrice }) * 1_000_000)).toBe(484);
+  });
+
+  // v2 compatibility projection of TA-C03 (prior to TA-3 unknown-vs-zero split).
+  it('matches TA-C03 v2 compatibility projection (I=100, O=40, T=140, hit=20/100, 242 micros)', () => {
+    const details = collectUsageDetails({
+      apis: {
+        'POST /v1/chat/completions': {
+          models: {
+            'gpt-5': {
+              details: [
+                {
+                  timestamp: '2026-12-20T00:00:02Z',
+                  provider: 'openai',
+                  tokens: {
+                    input_tokens: 100,
+                    output_tokens: 40,
+                    cache_read_tokens: 20,
+                    cache_creation_tokens: 0,
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+
+    expect(details).toHaveLength(1);
+    expect(details[0].tokens.input_tokens).toBe(100);
+    expect(details[0].tokens.output_tokens).toBe(40);
+    expect(details[0].tokens.reasoning_tokens).toBe(0);
+    expect(details[0].tokens.total_tokens).toBe(140);
+    expect(
+      getCacheHitTotals({
+        modelName: details[0].__modelName,
+        inputTokens: details[0].tokens.input_tokens,
+        cachedTokens: details[0].tokens.cached_tokens,
+        cacheReadTokens: details[0].tokens.cache_read_tokens,
+        cacheCreationTokens: details[0].tokens.cache_creation_tokens,
+      })
+    ).toEqual({ hitTokens: 20, inputTokens: 100 });
+    expect(Math.round(calculateCost(details[0], { 'gpt-5': fixturePrice }) * 1_000_000)).toBe(242);
+  });
+
+  // v2 compatibility projection of TA-C15 (prior to TA-3 unknown-vs-zero split).
+  it('matches TA-C15 v2 compatibility projection (reported total 123 without fabricating input or cost)', () => {
+    const details = collectUsageDetails({
+      apis: {
+        'POST /v1/chat/completions': {
+          models: {
+            'gpt-5': {
+              details: [
+                {
+                  timestamp: '2026-12-20T00:00:03Z',
+                  provider: 'openai',
+                  tokens: {
+                    total_tokens: 123,
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+
+    expect(details).toHaveLength(1);
+    expect(details[0].tokens.total_tokens).toBe(123);
+    expect(details[0].tokens.input_tokens).toBe(0);
+    expect(details[0].tokens.output_tokens).toBe(0);
+    expect(
+      getCacheHitTotals({
+        modelName: details[0].__modelName,
+        inputTokens: details[0].tokens.input_tokens,
+        cachedTokens: details[0].tokens.cached_tokens,
+        cacheReadTokens: details[0].tokens.cache_read_tokens,
+        cacheCreationTokens: details[0].tokens.cache_creation_tokens,
+      })
+    ).toEqual({ hitTokens: 0, inputTokens: 0 });
+    expect(calculateCost(details[0], { 'gpt-5': fixturePrice })).toBe(0);
+  });
+
+  it('rejects canonical v2 breakdown when any raw token field is negative (Go parity)', () => {
+    const accounting = normalizeCacheAccounting({
+      context: { displayModel: 'claude-alias' },
+      inputTokens: 100,
+      cachedTokens: -1,
+      cacheTokens: 0,
+      cacheReadTokens: 20,
+      cacheCreationTokens: 0,
+      outputTokens: 40,
+      reasoningTokens: 10,
+      totalTokens: 140,
+      raw: {
+        accounting_version: 2,
+        token_breakdown: {
+          schema_version: 2,
+          quality: 'complete',
+          unclassified_tokens: 0,
+          total_tokens: 140,
+          input: { total_tokens: 100, uncached_tokens: 80, cache_read_tokens: 20, cache_write_tokens: 0 },
+          output: { total_tokens: 40, non_reasoning_tokens: 30, reasoning_tokens: 10 },
+        },
+      },
+    });
+    // Rejected canonical breakdown falls back to weak label ('claude-alias' -> separate_from_input)
+    expect(accounting.mode).toBe('separate_from_input');
+    expect(accounting.totalInputTokens).toBe(120);
+  });
+
+  it('honors strong explicit cache_input_mode inside nested raw_json over canonical v2 breakdown (Go parity)', () => {
+    const rawJson = JSON.stringify({
+      tokens: { cache_input_mode: 'separate_from_input' },
+      accounting_version: 2,
+      token_breakdown: {
+        schema_version: 2,
+        quality: 'complete',
+        unclassified_tokens: 0,
+        total_tokens: 140,
+        input: { total_tokens: 100, uncached_tokens: 80, cache_read_tokens: 20, cache_write_tokens: 0 },
+        output: { total_tokens: 40, non_reasoning_tokens: 30, reasoning_tokens: 10 },
+      },
+    });
+    const details = collectUsageDetails({
+      apis: {
+        'POST /v1/chat/completions': {
+          models: {
+            'claude-alias': {
+              details: [
+                {
+                  timestamp: '2026-12-20T00:00:02Z',
+                  tokens: {
+                    input_tokens: 100,
+                    output_tokens: 40,
+                    reasoning_tokens: 10,
+                    cache_read_tokens: 20,
+                    total_tokens: 140,
+                  },
+                  raw_json: rawJson,
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+    expect(details).toHaveLength(1);
+    // Strong explicit cache_input_mode='separate_from_input' inside raw_json beats included breakdown:
+    expect(details[0].tokens.input_tokens).toBe(120);
+  });
+
+  it('uses Go explicit cache_input_mode priority (tokens -> usage -> top-level) in readTokens and extractTotalTokens', () => {
+    const detail = {
+      timestamp: '2026-12-20T00:00:03Z',
+      cache_input_mode: 'separate_from_input',
+      usage: { cache_input_mode: 'included_in_input' },
+      tokens: {
+        input_tokens: 100,
+        output_tokens: 40,
+        reasoning_tokens: 10,
+        cache_read_tokens: 20,
+      },
+    };
+    const details = collectUsageDetails({
+      apis: {
+        'POST /v1/chat/completions': {
+          models: {
+            'claude-alias': {
+              details: [detail],
+            },
+          },
+        },
+      },
+    });
+    expect(details).toHaveLength(1);
+    // usage.cache_input_mode ('included_in_input') beats top-level ('separate_from_input'), matching Go:
+    expect(details[0].tokens.input_tokens).toBe(100);
+    expect(extractTotalTokens({ ...detail, __modelName: 'claude-alias' })).toBe(140);
+  });
+
+  it('falls back to auth_type as provider for cache input mode on alias-only Gemini details with fine-grained cache read', () => {
+    const detail = {
+      timestamp: '2026-12-20T00:00:04Z',
+      auth_type: 'gemini',
+      tokens: {
+        input_tokens: 100,
+        output_tokens: 30,
+        reasoning_tokens: 10,
+        cache_read_tokens: 20,
+      },
+    };
+    const details = collectUsageDetails({
+      apis: {
+        'POST /v1beta/models:generateContent': {
+          models: {
+            'custom-alias': {
+              details: [detail],
+            },
+          },
+        },
+      },
+    });
+    expect(details).toHaveLength(1);
+    // auth_type='gemini' implies included_in_input (I=100) + separate thoughts (T=140), matching Go:
+    expect(details[0].tokens.input_tokens).toBe(100);
+    expect(details[0].tokens.total_tokens).toBe(140);
+    expect(extractTotalTokens({ ...detail, __modelName: 'custom-alias' })).toBe(140);
+  });
+
+  it('falls back from invalid outer token_breakdown (null/wrong version) to valid nested raw_json (Go parity)', () => {
+    const nestedRaw = JSON.stringify({
+      accounting_version: 2,
+      token_breakdown: {
+        schema_version: 2,
+        quality: 'complete',
+        unclassified_tokens: 0,
+        total_tokens: 140,
+        input: { total_tokens: 100, uncached_tokens: 80, cache_read_tokens: 20, cache_write_tokens: 0 },
+        output: { total_tokens: 40, non_reasoning_tokens: 30, reasoning_tokens: 10 },
+      },
+    });
+    for (const outer of [{ token_breakdown: null }, { accounting_version: 1, token_breakdown: {} }]) {
+      const details = collectUsageDetails({
+        apis: {
+          'POST /v1/chat/completions': {
+            models: {
+              'claude-alias': {
+                details: [
+                  {
+                    timestamp: '2026-12-20T00:00:05Z',
+                    tokens: {
+                      input_tokens: 100,
+                      output_tokens: 40,
+                      reasoning_tokens: 10,
+                      cache_read_tokens: 20,
+                      total_tokens: 140,
+                    },
+                    ...outer,
+                    raw_json: nestedRaw,
+                  },
+                ],
+              },
+            },
+          },
+        },
+      });
+      expect(details[0].tokens.input_tokens).toBe(100);
+    }
+  });
+
+  it('preserves root canonical v2 breakdown even when an unrelated detail object is present (M8 Go parity)', () => {
+    const accounting = normalizeCacheAccounting({
+      context: { displayModel: 'claude-alias' },
+      inputTokens: 100,
+      outputTokens: 40,
+      reasoningTokens: 10,
+      totalTokens: 140,
+      cachedTokens: 20,
+      cacheTokens: 0,
+      cacheReadTokens: 20,
+      cacheCreationTokens: 0,
+      raw: {
+        detail: { note: 'unrelated metadata' },
+        accounting_version: 2,
+        token_breakdown: {
+          schema_version: 2,
+          quality: 'complete',
+          unclassified_tokens: 0,
+          total_tokens: 140,
+          input: { total_tokens: 100, uncached_tokens: 80, cache_read_tokens: 20, cache_write_tokens: 0 },
+          output: { total_tokens: 40, non_reasoning_tokens: 30, reasoning_tokens: 10 },
+        },
+      },
+    });
+    expect(accounting).toMatchObject({
+      mode: 'included_in_input',
+      uncachedInputTokens: 80,
+      totalInputTokens: 100,
+    });
+  });
+
+  it('prefers valid outer canonical breakdown over conflicting valid nested raw_json (M8 Go parity)', () => {
+    const nestedConflicting = JSON.stringify({
+      accounting_version: 2,
+      token_breakdown: {
+        schema_version: 2,
+        quality: 'complete',
+        unclassified_tokens: 0,
+        total_tokens: 160,
+        input: { total_tokens: 120, uncached_tokens: 100, cache_read_tokens: 20, cache_write_tokens: 0 },
+        output: { total_tokens: 40, non_reasoning_tokens: 30, reasoning_tokens: 10 },
+      },
+    });
+    const accounting = normalizeCacheAccounting({
+      context: { displayModel: 'claude-alias' },
+      inputTokens: 100,
+      outputTokens: 40,
+      reasoningTokens: 10,
+      totalTokens: 140,
+      cachedTokens: 20,
+      cacheTokens: 0,
+      cacheReadTokens: 20,
+      cacheCreationTokens: 0,
+      raw: {
+        accounting_version: 2,
+        token_breakdown: {
+          schema_version: 2,
+          quality: 'complete',
+          unclassified_tokens: 0,
+          total_tokens: 140,
+          input: { total_tokens: 100, uncached_tokens: 80, cache_read_tokens: 20, cache_write_tokens: 0 },
+          output: { total_tokens: 40, non_reasoning_tokens: 30, reasoning_tokens: 10 },
+        },
+        raw_json: nestedConflicting,
+      },
+    });
+    expect(accounting).toMatchObject({
+      mode: 'included_in_input',
+      uncachedInputTokens: 80,
+      totalInputTokens: 100,
+    });
+  });
+
+  it('preserves root-first traversal for cpamp_usage_export derived_cache_input_mode alongside detail/raw_json (Go parity)', () => {
+    const base = {
+      context: { displayModel: 'unknown-alias' },
+      inputTokens: 100,
+      outputTokens: 30,
+      reasoningTokens: 0,
+      totalTokens: 130,
+      cachedTokens: 0,
+      cacheTokens: 0,
+      cacheReadTokens: 20,
+      cacheCreationTokens: 0,
+    };
+    // 1. Root derived mode with unrelated detail object
+    expect(
+      normalizeCacheAccounting({
+        ...base,
+        raw: {
+          format: 'cpamp_usage_export',
+          derived_cache_input_mode: 'included_in_input',
+          detail: { note: 'unrelated metadata' },
+        },
+      })
+    ).toMatchObject({ mode: 'included_in_input', uncachedInputTokens: 80, totalInputTokens: 100 });
+
+    // 2. Unrelated detail object with root raw_json fallback
+    expect(
+      normalizeCacheAccounting({
+        ...base,
+        raw: {
+          detail: { note: 'unrelated metadata' },
+          raw_json: JSON.stringify({
+            format: 'cpamp_usage_export',
+            derived_cache_input_mode: 'included_in_input',
+          }),
+        },
+      })
+    ).toMatchObject({ mode: 'included_in_input', uncachedInputTokens: 80, totalInputTokens: 100 });
+
+    // 3. Conflicting root vs detail: root wins (matching Go rawCacheAccountingHintsFromJSON)
+    expect(
+      normalizeCacheAccounting({
+        ...base,
+        raw: {
+          format: 'cpamp_usage_export',
+          derived_cache_input_mode: 'included_in_input',
+          detail: {
+            format: 'cpamp_usage_export',
+            derived_cache_input_mode: 'separate_from_input',
+          },
+        },
+      })
+    ).toMatchObject({ mode: 'included_in_input', uncachedInputTokens: 80, totalInputTokens: 100 });
   });
 });

@@ -1,5 +1,3 @@
-const STORAGE_KEY = 'cpa_manager_accounts_pinned_v1';
-
 /** Pinned selection keys in pin order; the first pinned credential stays first. */
 export const normalizeAccountPinnedKeys = (value: unknown): string[] => {
   if (!Array.isArray(value)) return [];
@@ -11,29 +9,6 @@ export const normalizeAccountPinnedKeys = (value: unknown): string[] => {
     keys.push(item);
   });
   return keys;
-};
-
-export const readAccountPinnedKeys = (): string[] => {
-  if (typeof window === 'undefined' || !window.localStorage) return [];
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    return raw ? normalizeAccountPinnedKeys(JSON.parse(raw) as unknown) : [];
-  } catch {
-    return [];
-  }
-};
-
-export const writeAccountPinnedKeys = (keys: readonly string[]): void => {
-  if (typeof window === 'undefined' || !window.localStorage) return;
-  try {
-    if (keys.length === 0) {
-      window.localStorage.removeItem(STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(keys));
-    }
-  } catch {
-    // UI preferences are best-effort only.
-  }
 };
 
 /** Unpins an already pinned key; otherwise appends it after existing pins. */

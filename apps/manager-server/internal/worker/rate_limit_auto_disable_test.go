@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -516,6 +518,87 @@ func TestExtendExistingCooldownKeepsEvidenceForLaterRecovery(t *testing.T) {
 	}
 }
 
+// TestExtendExistingCooldownPrefersTheLegacyRowOverAnIndexedSibling covers an
+// already-disabled credential owned by two active rows: an indexed row recorded
+// through UpsertActive and the legacy empty-index row that the same evidence
+// falls back to. New legacy evidence carries no auth_index, so it must extend
+// the legacy row instead of stopping at an indexed sibling it cannot address.
+func TestExtendExistingCooldownPrefersTheLegacyRowOverAnIndexedSibling(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := context.Background()
+	now := time.Now()
+	indexedRecoverAt := now.Add(time.Hour)
+	indexed, err := st.UpsertQuotaCooldown(ctx, store.QuotaCooldownUpsert{
+		AuthFileName:    "xai-auth.json",
+		AuthIndex:       "auth-xai-1",
+		AccountSnapshot: "alice@example.com",
+		Provider:        "xai",
+		RecoverAtMS:     indexedRecoverAt.UnixMilli(),
+		Owner:           model.QuotaCooldownOwnerXAIFreeUsage,
+		DisabledAtMS:    now.Add(-time.Hour).UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("seed indexed cooldown: %v", err)
+	}
+	legacy, err := st.UpsertQuotaCooldown(ctx, store.QuotaCooldownUpsert{
+		AuthFileName:    "xai-auth.json",
+		AccountSnapshot: "alice@example.com",
+		Provider:        "xai",
+		RecoverAtMS:     now.Add(2 * time.Hour).UnixMilli(),
+		Owner:           model.QuotaCooldownOwnerXAIFreeUsage,
+		DisabledAtMS:    now.Add(-time.Hour).UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("seed legacy cooldown: %v", err)
+	}
+	if legacy.ID == indexed.ID {
+		t.Fatalf("legacy evidence reused the indexed row %d", indexed.ID)
+	}
+
+	worker := NewRateLimitAutoDisableWorker(st)
+	resetAt := now.Add(6 * time.Hour)
+	candidate := quotaAutoDisableCandidate{
+		FileName:        "xai-auth.json",
+		AccountSnapshot: "alice@example.com",
+		Provider:        "xai",
+		Owner:           model.QuotaCooldownOwnerXAIFreeUsage,
+		ResetAt:         resetAt,
+	}
+	if !worker.extendExistingCooldown(ctx, candidate, authFile{
+		Name:            candidate.FileName,
+		Provider:        candidate.Provider,
+		AccountSnapshot: candidate.AccountSnapshot,
+		Disabled:        true,
+	}) {
+		t.Fatal("legacy cooldown was not extended")
+	}
+
+	active, err := st.QuotaCooldowns.ListActive(ctx)
+	if err != nil {
+		t.Fatalf("list active cooldowns: %v", err)
+	}
+	byID := make(map[int64]store.QuotaCooldown, len(active))
+	for _, item := range active {
+		byID[item.ID] = item
+	}
+	if len(byID) != 2 {
+		t.Fatalf("active cooldowns = %#v, want the indexed and the legacy row", active)
+	}
+	extended, ok := byID[legacy.ID]
+	if !ok || extended.RecoverAtMS != resetAt.UnixMilli() {
+		t.Fatalf("legacy cooldown = %#v, want its recovery at %d", extended, resetAt.UnixMilli())
+	}
+	if untouched, ok := byID[indexed.ID]; !ok || untouched.RecoverAtMS != indexedRecoverAt.UnixMilli() ||
+		untouched.UpdatedAtMS != indexed.UpdatedAtMS || untouched.AuthIndex != "auth-xai-1" {
+		t.Fatalf("indexed cooldown = %#v, want the untouched generation %#v", untouched, indexed)
+	}
+}
+
 func TestExtendExistingCooldownKeepsWinningRecoveryMetadata(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
 	if err != nil {
@@ -760,14 +843,14 @@ func TestRateLimitAutoDisableWorkerSkipsOwnershipWithoutStableIdentity(t *testin
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":       "runtime-auth",
 				"name":     "auth.json",
 				"provider": "codex",
 				"disabled": false,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
 		default:
@@ -807,7 +890,7 @@ func TestRateLimitAutoDisableWorkerPersistsVerifiedFallbackSnapshot(t *testing.T
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-auth",
 				"name":       "auth.json",
@@ -817,7 +900,7 @@ func TestRateLimitAutoDisableWorkerPersistsVerifiedFallbackSnapshot(t *testing.T
 				"account_id": "workspace-1",
 				"disabled":   false,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
 		default:
 			http.NotFound(w, r)
@@ -853,14 +936,14 @@ func TestRateLimitAutoDisableWorkerRejectsFallbackIdentityWithoutProvider(t *tes
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":       "runtime-auth",
 				"name":     "auth.json",
 				"account":  "verified@example.com",
 				"disabled": false,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
 		default:
@@ -1095,12 +1178,12 @@ func TestRateLimitAutoDisableWorkerRejectsAmbiguousStatusMutationScope(t *testin
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": "shared.json", "name": "shared.json", "auth_index": "auth-1", "provider": "codex", "account": "user@example.com", "disabled": false},
 				{"id": "runtime-auth-2", "name": "shared.json", "auth_index": "auth-2", "provider": "codex", "disabled": false},
 			})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -1147,7 +1230,7 @@ func TestRateLimitAutoDisableWorkerRejectsSamePathReplacementIdentity(t *testing
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-replacement",
 				"name":       "codex-auth.json",
@@ -1156,7 +1239,7 @@ func TestRateLimitAutoDisableWorkerRejectsSamePathReplacementIdentity(t *testing
 				"account":    "replacement@example.com",
 				"disabled":   false,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -1200,7 +1283,7 @@ func TestRateLimitAutoDisableWorkerDoesNotRollbackSamePathReplacementAfterPersis
 	patchStates := make([]bool, 0, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			getCalls++
 			account := "original@example.com"
 			runtimeID := "runtime-original"
@@ -1217,7 +1300,7 @@ func TestRateLimitAutoDisableWorkerDoesNotRollbackSamePathReplacementAfterPersis
 				"account_id": "workspace-1",
 				"disabled":   getCalls > 1,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -1270,7 +1353,7 @@ func TestRateLimitAutoDisableWorkerCompensatesAfterParentCancellation(t *testing
 	patchStates := make([]bool, 0, 2)
 	client := &http.Client{Transport: workerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.Method + " " + r.URL.Path {
-		case http.MethodGet + " /v0/management/auth-files":
+		case http.MethodGet + " /v8/management/credentials":
 			getCalls++
 			disabled := len(patchStates) > 0 && patchStates[len(patchStates)-1]
 			body := fmt.Sprintf(
@@ -1278,7 +1361,7 @@ func TestRateLimitAutoDisableWorkerCompensatesAfterParentCancellation(t *testing
 				disabled,
 			)
 			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(body))), nil
-		case http.MethodPatch + " /v0/management/auth-files/status":
+		case http.MethodPatch + " /v8/management/credentials/status":
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -1331,7 +1414,7 @@ func TestRateLimitAutoDisableWorkerCompensationHasTotalTimeout(t *testing.T) {
 	rollbackCanceled := make(chan error, 1)
 	client := &http.Client{Transport: workerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.Method + " " + r.URL.Path {
-		case http.MethodGet + " /v0/management/auth-files":
+		case http.MethodGet + " /v8/management/credentials":
 			getCalls++
 			if getCalls > 1 {
 				<-r.Context().Done()
@@ -1341,7 +1424,7 @@ func TestRateLimitAutoDisableWorkerCompensationHasTotalTimeout(t *testing.T) {
 			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(
 				`[{"id":"runtime-codex-7","name":"codex-auth.json","auth_index":"auth-1","provider":"codex","account":"user@example.com","account_id":"workspace-1","disabled":false}]`,
 			))), nil
-		case http.MethodPatch + " /v0/management/auth-files/status":
+		case http.MethodPatch + " /v8/management/credentials/status":
 			_ = st.Close()
 			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(`{"ok":true}`))), nil
 		default:
@@ -1411,7 +1494,7 @@ func TestSharedMutationCoordinatorSerializesAccountActionAndQuotaWorker(t *testi
 	releaseFirstGet := make(chan struct{})
 	client := &http.Client{Transport: workerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.Method + " " + r.URL.Path {
-		case http.MethodGet + " /v0/management/auth-files":
+		case http.MethodGet + " /v8/management/credentials":
 			stateMu.Lock()
 			getCalls++
 			call := getCalls
@@ -1426,7 +1509,7 @@ func TestSharedMutationCoordinatorSerializesAccountActionAndQuotaWorker(t *testi
 				currentDisabled,
 			)
 			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(body))), nil
-		case http.MethodPatch + " /v0/management/auth-files/status":
+		case http.MethodPatch + " /v8/management/credentials/status":
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -1522,12 +1605,12 @@ func TestRateLimitAutoDisableWorkerDoesNotRecoverAmbiguousStatusMutationScope(t 
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": "shared.json", "name": "shared.json", "auth_index": "auth-1", "provider": "codex", "account": "user@example.com", "account_id": "workspace-1", "disabled": true},
 				{"id": "runtime-auth-2", "name": "shared.json", "auth_index": "auth-2", "provider": "codex", "account": "other@example.com", "account_id": "workspace-1", "disabled": true},
 			})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -1801,7 +1884,11 @@ func TestRateLimitAutoDisableWorkerEarlyRecoveryIsEventDriven(t *testing.T) {
 		CPAUpstreamURL: server.URL,
 		ManagementKey:  "mgmt",
 	})
-	recovered, err := worker.RecoverOwnedCooldown(ctx, "codex-auth.json", "auth-1", "codex", nil)
+	verified, err := st.QuotaCooldowns.ListActive(ctx)
+	if err != nil || len(verified) != 1 {
+		t.Fatalf("read recovery generation: %v, %#v", err, verified)
+	}
+	recovered, err := worker.RecoverOwnedCooldown(ctx, "codex-auth.json", "auth-1", "codex", &model.QuotaCooldownRecoveryExpectation{ID: verified[0].ID, UpdatedAtMS: verified[0].UpdatedAtMS})
 	if err != nil {
 		t.Fatalf("early recover: %v", err)
 	}
@@ -1820,107 +1907,124 @@ func TestRateLimitAutoDisableWorkerEarlyRecoveryIsEventDriven(t *testing.T) {
 	}
 }
 
-func TestConditionalRecoveryRejectsExtendedOrReplacedCooldown(t *testing.T) {
-	for _, replacement := range []bool{false, true} {
-		name := "extended"
-		if replacement {
-			name = "replaced"
-		}
-		t.Run(name, func(t *testing.T) {
-			st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = st.Close() })
-			ctx := context.Background()
-			seed := model.QuotaCooldownUpsert{
-				AuthFileName: "codex.json", AuthIndex: "auth-1", Provider: "codex",
-				Owner: model.QuotaCooldownOwnerUsage429, RecoverAtMS: time.Now().Add(time.Hour).UnixMilli(),
-				AccountSnapshot: "alice@example.com",
-			}
-			observed, err := st.QuotaCooldowns.UpsertActive(ctx, seed)
-			if err != nil {
-				t.Fatal(err)
-			}
-			// The Worker recorded a new 429 after the client's final list read.
-			if replacement {
-				seed.ObservedEnabledAtMS = observed.DisabledAtMS
-			}
-			seed.RecoverAtMS += 600_000
-			current, err := st.QuotaCooldowns.UpsertActive(ctx, seed)
-			if err != nil || (current.ID != observed.ID) != replacement {
-				t.Fatalf("new cooldown = %#v, error = %v", current, err)
-			}
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				t.Errorf("stale conditional recovery reached CPA: %s %s", r.Method, r.URL.Path)
-				http.NotFound(w, r)
-			}))
-			defer server.Close()
-			worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
-				CPAUpstreamURL: server.URL, ManagementKey: "mgmt",
-			})
-			for _, expected := range []*model.QuotaCooldownRecoveryExpectation{
-				{ID: observed.ID, UpdatedAtMS: observed.UpdatedAtMS, AccountSnapshot: "alice@example.com"},
-				{ID: current.ID}, // Missing generation must never opt into legacy recovery.
-			} {
-				recovered, err := worker.RecoverOwnedCooldown(ctx, seed.AuthFileName, seed.AuthIndex, seed.Provider, expected)
-				if recovered || err != nil {
-					t.Fatalf("stale recovery = %v, %v", recovered, err)
-				}
-			}
-			active, err := st.QuotaCooldowns.ListActive(ctx)
-			if err != nil || len(active) != 1 || active[0].ID != current.ID || active[0].UpdatedAtMS != current.UpdatedAtMS {
-				t.Fatalf("current cooldown was changed: %#v, %v", active, err)
-			}
-		})
-	}
-}
-
-func TestConditionalRecoveryRequiresTheObservedCredential(t *testing.T) {
+func TestRateLimitAutoDisableWorkerEarlyRecoveryRejectsNew429Generation(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	defer st.Close()
 	ctx := context.Background()
-	item, err := st.QuotaCooldowns.UpsertActive(ctx, model.QuotaCooldownUpsert{
-		AuthFileName: "codex.json", AuthIndex: "auth-1", Provider: "codex",
-		Owner: model.QuotaCooldownOwnerUsage429, RecoverAtMS: time.Now().Add(time.Hour).UnixMilli(),
+	upsert := store.QuotaCooldownUpsert{
+		AuthFileName: "codex-auth.json", AuthIndex: "auth-1", Provider: "codex",
 		AccountSnapshot: "alice@example.com",
-	})
+		EvidenceJSON:    codexCooldownIdentityEvidenceJSON("workspace-1", "alice@example.com"),
+		Owner:           model.QuotaCooldownOwnerUsage429,
+		RecoverAtMS:     time.Now().Add(time.Hour).UnixMilli(), EventHash: "old-429",
+	}
+	verified, err := st.UpsertQuotaCooldown(ctx, upsert)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The one-shot healthy observation has completed for verified. A new 429
+	// arrives before the recovery request acquires operationMu.
+	upsert.EventHash = "new-429"
+	upsert.RecoverAtMS += 3600000
+	current, err := st.UpsertQuotaCooldown(ctx, upsert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.ID != verified.ID || current.UpdatedAtMS <= verified.UpdatedAtMS {
+		t.Fatalf("new generation not advanced: old=%+v new=%+v", verified, current)
+	}
+	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/v0/management/auth-files" {
-			t.Errorf("unexpected CPA request: %s %s", r.Method, r.URL.Path)
-			http.NotFound(w, r)
-			return
+		if r.Method == http.MethodPatch {
+			patchCalls++
 		}
-		_, _ = w.Write([]byte(`[{"id":"runtime-alice","name":"codex.json","auth_index":"auth-1","provider":"codex","account":"alice@example.com","account_id":"new-workspace","disabled":false}]`))
+		http.Error(w, "stale recovery must not contact CPA", http.StatusInternalServerError)
 	}))
 	defer server.Close()
-	worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{CPAUpstreamURL: server.URL, ManagementKey: "mgmt"})
-	expected := model.QuotaCooldownRecoveryExpectation{
-		ID: item.ID, UpdatedAtMS: item.UpdatedAtMS, AccountSnapshot: "alice@example.com", AccountID: "old-workspace",
+	worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL, ManagementKey: "mgmt",
+	})
+	for _, generation := range [][2]int64{
+		{verified.ID, verified.UpdatedAtMS},
+		{verified.ID + 1, current.UpdatedAtMS},
+	} {
+		recovered, err := worker.RecoverOwnedCooldown(ctx, "codex-auth.json", "auth-1", "codex", &model.QuotaCooldownRecoveryExpectation{ID: generation[0], UpdatedAtMS: generation[1]})
+		if err != nil || recovered {
+			t.Fatalf("stale recovery = %v, %v", recovered, err)
+		}
 	}
-	if recovered, err := worker.RecoverOwnedCooldown(ctx, item.AuthFileName, item.AuthIndex, item.Provider, &expected); recovered || err != nil {
-		t.Fatalf("mismatched credential = %v, %v", recovered, err)
+	active, err := st.QuotaCooldowns.ListActive(ctx)
+	if err != nil || len(active) != 1 || active[0] != current || patchCalls != 0 {
+		t.Fatalf("new cooldown changed: active=%+v err=%v patchCalls=%d", active, err, patchCalls)
 	}
-	if _, active, err := st.QuotaCooldowns.GetActiveByID(ctx, item.ID); err != nil || !active {
-		t.Fatalf("mismatched credential cleared the record: active=%v err=%v", active, err)
+
+	// Also force the update after the first active-list snapshot, but before
+	// recovery takes the credential mutation lock. The second read must fence it.
+	read, resume := make(chan struct{}), make(chan struct{})
+	st.QuotaCooldowns = &pausedActiveQuotaCooldownRepository{
+		Repository: st.QuotaCooldowns, read: read, resume: resume,
 	}
-	expected.AccountID = "new-workspace"
-	if recovered, err := worker.RecoverOwnedCooldown(ctx, item.AuthFileName, item.AuthIndex, item.Provider, &expected); !recovered || err != nil {
-		t.Fatalf("matching credential = %v, %v", recovered, err)
+	result := make(chan struct {
+		recovered bool
+		err       error
+	}, 1)
+	go func() {
+		recovered, err := worker.RecoverOwnedCooldown(ctx, "codex-auth.json", "auth-1", "codex", &model.QuotaCooldownRecoveryExpectation{ID: current.ID, UpdatedAtMS: current.UpdatedAtMS})
+		result <- struct {
+			recovered bool
+			err       error
+		}{recovered, err}
+	}()
+	select {
+	case <-read:
+	case <-time.After(5 * time.Second):
+		close(resume)
+		t.Fatal("recovery did not capture the initial generation")
 	}
-	if _, active, err := st.QuotaCooldowns.GetActiveByID(ctx, item.ID); err != nil || active {
-		t.Fatalf("matching enabled credential was not reconciled: active=%v err=%v", active, err)
+	upsert.EventHash = "concurrent-new-429"
+	upsert.RecoverAtMS += 3600000
+	latest, upsertErr := st.UpsertQuotaCooldown(ctx, upsert)
+	close(resume)
+	if upsertErr != nil {
+		t.Fatal(upsertErr)
 	}
+	select {
+	case outcome := <-result:
+		if outcome.err != nil || outcome.recovered {
+			t.Fatalf("late generation recovery = %+v", outcome)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("recovery did not finish")
+	}
+	active, err = st.QuotaCooldowns.ListActive(ctx)
+	if err != nil || len(active) != 1 || active[0] != latest || patchCalls != 0 {
+		t.Fatalf("concurrent cooldown changed: active=%+v err=%v patchCalls=%d", active, err, patchCalls)
+	}
+}
+
+type pausedActiveQuotaCooldownRepository struct {
+	quotacooldownrepo.Repository
+	read   chan struct{}
+	resume chan struct{}
+	paused bool
+}
+
+func (r *pausedActiveQuotaCooldownRepository) ListActive(ctx context.Context) ([]model.QuotaCooldown, error) {
+	items, err := r.Repository.ListActive(ctx)
+	if !r.paused {
+		r.paused = true
+		close(r.read)
+		<-r.resume
+	}
+	return items, err
 }
 
 func TestRateLimitAutoDisableWorkerEarlyRecoveryRequiresEnabledPostCondition(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	st, err := store.Open(path)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -1950,7 +2054,7 @@ func TestRateLimitAutoDisableWorkerEarlyRecoveryRequiresEnabledPostCondition(t *
 
 	ctx := context.Background()
 	now := time.Now()
-	if _, err := st.UpsertQuotaCooldown(ctx, store.QuotaCooldownUpsert{
+	seeded, err := st.UpsertQuotaCooldown(ctx, store.QuotaCooldownUpsert{
 		AuthFileName:     "codex-auth.json",
 		AuthIndex:        "auth-1",
 		AccountSnapshot:  "alice@example.com",
@@ -1961,7 +2065,8 @@ func TestRateLimitAutoDisableWorkerEarlyRecoveryRequiresEnabledPostCondition(t *
 		EventHash:        "evt-post-condition",
 		PreDisabledState: false,
 		DisabledAtMS:     now.Add(-time.Minute).UnixMilli(),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("seed cooldown: %v", err)
 	}
 
@@ -1969,9 +2074,9 @@ func TestRateLimitAutoDisableWorkerEarlyRecoveryRequiresEnabledPostCondition(t *
 		CPAUpstreamURL: server.URL,
 		ManagementKey:  "mgmt",
 	})
-	recovered, err := worker.RecoverOwnedCooldown(ctx, "codex-auth.json", "auth-1", "codex", nil)
-	if err == nil || !strings.Contains(err.Error(), "remains disabled") {
-		t.Fatalf("early recover error = %v, want remains-disabled verification failure", err)
+	recovered, err := worker.RecoverOwnedCooldown(ctx, "codex-auth.json", "auth-1", "codex", &model.QuotaCooldownRecoveryExpectation{ID: seeded.ID, UpdatedAtMS: seeded.UpdatedAtMS})
+	if err == nil || !strings.Contains(err.Error(), "could not be confirmed") {
+		t.Fatalf("early recover error = %v, want unconfirmed-enable failure", err)
 	}
 	if recovered {
 		t.Fatal("early recover = true, want false when post-condition is not observed")
@@ -1979,13 +2084,390 @@ func TestRateLimitAutoDisableWorkerEarlyRecoveryRequiresEnabledPostCondition(t *
 	if patchCalls != 1 {
 		t.Fatalf("patch calls = %d, want 1", patchCalls)
 	}
+	// The enable PATCH already applied, so the generation that issued it keeps no
+	// automatic enable authority. A later due tick or a retry with the same
+	// generation must not enable the credential again on stale evidence.
+	worker.enableDue(ctx, now.Add(2*time.Hour))
+	if patchCalls != 1 {
+		t.Fatalf("patch calls after due tick = %d, want 1; unconfirmed enable must not stay retryable", patchCalls)
+	}
+	again, err := worker.RecoverOwnedCooldown(ctx, "codex-auth.json", "auth-1", "codex", &model.QuotaCooldownRecoveryExpectation{ID: seeded.ID, UpdatedAtMS: seeded.UpdatedAtMS})
+	if err != nil {
+		t.Fatalf("retry with old generation: %v", err)
+	}
+	if again || patchCalls != 1 {
+		t.Fatalf("retry = %v patches = %d, want no second enable", again, patchCalls)
+	}
 	active, err := st.QuotaCooldowns.ListActive(ctx)
 	if err != nil {
 		t.Fatalf("list active cooldowns: %v", err)
 	}
-	if len(active) != 1 || !strings.Contains(active[0].LastError, "remains disabled") {
-		t.Fatalf("active cooldowns = %#v, want retained cooldown with post-condition failure", active)
+	if len(active) != 0 {
+		t.Fatalf("active cooldowns = %#v, want terminal cooldown after unconfirmed enable", active)
 	}
+	status, reason, _ := readQuotaCooldownRow(t, path, seeded.ID)
+	if status != model.QuotaCooldownStatusSkipped {
+		t.Fatalf("cooldown status = %q, want %q", status, model.QuotaCooldownStatusSkipped)
+	}
+	if !strings.Contains(reason, "manual verification required") {
+		t.Fatalf("cooldown reason = %q, want manual verification marker", reason)
+	}
+}
+
+func TestRateLimitAutoDisableWorkerRetiresEnableWhoseResultIsUnconfirmed(t *testing.T) {
+	now := time.Now()
+	fixtures := []struct {
+		name      string
+		owner     string
+		provider  string
+		fileName  string
+		authIndex string
+		account   string
+		accountID string
+		evidence  string
+	}{
+		{
+			name: "usage429", owner: model.QuotaCooldownOwnerUsage429, provider: "codex",
+			fileName: "codex-auth.json", authIndex: "auth-1",
+			account: "alice@example.com", accountID: "workspace-1",
+			evidence: codexCooldownIdentityEvidenceJSON("workspace-1", "alice@example.com"),
+		},
+		{
+			name: "xai-free-usage", owner: model.QuotaCooldownOwnerXAIFreeUsage, provider: "xai",
+			fileName: "xai-auth.json", authIndex: "auth-xai-1",
+		},
+	}
+	for _, fixture := range fixtures {
+		for _, verification := range []string{"verification-error", "stale-disabled", "cancelled-request"} {
+			t.Run(fixture.name+"/"+verification, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "usage.sqlite")
+				st, err := store.Open(path)
+				if err != nil {
+					t.Fatalf("open store: %v", err)
+				}
+				defer st.Close()
+
+				var mu sync.Mutex
+				disabled := true
+				patched := false
+				patches := make([]bool, 0, 2)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					currentDisabled, alreadyPatched := disabled, patched
+					mu.Unlock()
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+						if verification == "verification-error" && alreadyPatched {
+							http.Error(w, "verification unavailable", http.StatusInternalServerError)
+							return
+						}
+						if verification == "stale-disabled" {
+							currentDisabled = true
+						}
+						file := map[string]any{
+							"id":         "runtime-" + fixture.authIndex,
+							"name":       fixture.fileName,
+							"auth_index": fixture.authIndex,
+							"provider":   fixture.provider,
+							"disabled":   currentDisabled,
+						}
+						if fixture.account != "" {
+							file["account"] = fixture.account
+						}
+						if fixture.accountID != "" {
+							file["account_id"] = fixture.accountID
+						}
+						_ = json.NewEncoder(w).Encode([]map[string]any{file})
+					case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+						var payload struct {
+							Disabled bool `json:"disabled"`
+						}
+						if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+							http.Error(w, err.Error(), http.StatusBadRequest)
+							return
+						}
+						mu.Lock()
+						disabled = payload.Disabled
+						patched = true
+						patches = append(patches, payload.Disabled)
+						mu.Unlock()
+						_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer server.Close()
+
+				ctx := context.Background()
+				var cancel context.CancelFunc
+				if verification == "cancelled-request" {
+					ctx, cancel = context.WithCancel(context.Background())
+					defer cancel()
+				}
+				worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+					CPAUpstreamURL: server.URL,
+					ManagementKey:  "mgmt",
+				})
+				if verification == "cancelled-request" {
+					// Cancel at the end of the PATCH response so the enable is
+					// applied but the same call can no longer verify it.
+					clientCancel := cancel
+					worker.client = &http.Client{Transport: workerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+						response, err := http.DefaultTransport.RoundTrip(r)
+						if err == nil && r.Method == http.MethodPatch {
+							response.Body = &cancelAtEOFReadCloser{reader: response.Body, cancel: clientCancel}
+						}
+						return response, err
+					})}
+				}
+
+				seeded, err := st.UpsertQuotaCooldown(ctx, store.QuotaCooldownUpsert{
+					AuthFileName:     fixture.fileName,
+					AuthIndex:        fixture.authIndex,
+					AccountSnapshot:  fixture.account,
+					Provider:         fixture.provider,
+					EvidenceJSON:     fixture.evidence,
+					RecoverAtMS:      now.Add(-time.Minute).UnixMilli(),
+					Owner:            fixture.owner,
+					EventHash:        "evt-unconfirmed-" + verification,
+					PreDisabledState: false,
+					DisabledAtMS:     now.Add(-2 * time.Minute).UnixMilli(),
+				})
+				if err != nil {
+					t.Fatalf("seed cooldown: %v", err)
+				}
+
+				worker.enableDue(ctx, now)
+
+				mu.Lock()
+				firstPatches := append([]bool(nil), patches...)
+				mu.Unlock()
+				if len(firstPatches) != 1 || firstPatches[0] {
+					t.Fatalf("patches = %v, want exactly the enable PATCH", firstPatches)
+				}
+
+				// The enable really applied, then a human disables the credential
+				// again before the cooldown would come due.
+				mu.Lock()
+				disabled = true
+				mu.Unlock()
+
+				followUpCtx := context.Background()
+				worker.enableDue(followUpCtx, now.Add(2*time.Hour))
+				if fixture.provider == "codex" {
+					recovered, recoverErr := worker.RecoverOwnedCooldown(
+						followUpCtx,
+						fixture.fileName,
+						fixture.authIndex,
+						"codex",
+						&model.QuotaCooldownRecoveryExpectation{ID: seeded.ID, UpdatedAtMS: seeded.UpdatedAtMS},
+					)
+					if recoverErr != nil {
+						t.Fatalf("retry with old generation: %v", recoverErr)
+					}
+					if recovered {
+						t.Fatal("old generation recovered a cooldown whose enable was never confirmed")
+					}
+				}
+
+				mu.Lock()
+				finalPatches := append([]bool(nil), patches...)
+				finalDisabled := disabled
+				mu.Unlock()
+				if len(finalPatches) != 1 {
+					t.Fatalf("patches = %v, want no second enable PATCH", finalPatches)
+				}
+				if !finalDisabled {
+					t.Fatal("credential ended enabled; the manual disable was overridden")
+				}
+				status, reason, _ := readQuotaCooldownRow(t, path, seeded.ID)
+				if status != model.QuotaCooldownStatusSkipped {
+					t.Fatalf("cooldown status = %q, want %q", status, model.QuotaCooldownStatusSkipped)
+				}
+				if !strings.Contains(reason, "could not be confirmed") || !strings.Contains(reason, "manual verification required") {
+					t.Fatalf("cooldown reason = %q, want unconfirmed-enable reason with manual verification", reason)
+				}
+			})
+		}
+	}
+}
+
+func TestRateLimitAutoDisableWorkerKeepsNewerCooldownGenerationOnRecoveryConflict(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	// A second store handle on the same database file stands in for another
+	// writer that records newer quota evidence for the same credential.
+	otherWriter, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open second store: %v", err)
+	}
+	defer otherWriter.Close()
+
+	ctx := context.Background()
+	now := time.Now()
+	upsert := store.QuotaCooldownUpsert{
+		AuthFileName:     "codex-auth.json",
+		AuthIndex:        "auth-1",
+		AccountSnapshot:  "alice@example.com",
+		Provider:         "codex",
+		EvidenceJSON:     codexCooldownIdentityEvidenceJSON("workspace-1", "alice@example.com"),
+		RecoverAtMS:      now.Add(-time.Minute).UnixMilli(),
+		Owner:            model.QuotaCooldownOwnerUsage429,
+		EventHash:        "evt-recovery-cas-old",
+		PreDisabledState: false,
+		DisabledAtMS:     now.Add(-time.Hour).UnixMilli(),
+	}
+	seeded, err := st.UpsertQuotaCooldown(ctx, upsert)
+	if err != nil {
+		t.Fatalf("seed cooldown: %v", err)
+	}
+
+	var mu sync.Mutex
+	disabled := true
+	patches := make([]bool, 0, 2)
+	var newer store.QuotaCooldown
+	var newerErr error
+	var advanceOnce sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+			mu.Lock()
+			currentDisabled := disabled
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id":         "runtime-alice",
+				"name":       "codex-auth.json",
+				"auth_index": "auth-1",
+				"provider":   "codex",
+				"account":    "alice@example.com",
+				"account_id": "workspace-1",
+				"disabled":   currentDisabled,
+			}})
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+			var payload struct {
+				Disabled bool `json:"disabled"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			disabled = payload.Disabled
+			patches = append(patches, payload.Disabled)
+			mu.Unlock()
+			// Between the enable PATCH and the recovery marker, newer quota
+			// evidence advances the same cooldown row.
+			advanceOnce.Do(func() {
+				next := upsert
+				next.EventHash = "evt-recovery-cas-new"
+				next.RecoverAtMS = now.Add(time.Hour).UnixMilli()
+				next.DisabledAtMS = now.Add(-time.Minute).UnixMilli()
+				newer, newerErr = otherWriter.UpsertQuotaCooldown(context.Background(), next)
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL,
+		ManagementKey:  "mgmt",
+	})
+	recovered, err := worker.RecoverOwnedCooldown(ctx, "codex-auth.json", "auth-1", "codex", &model.QuotaCooldownRecoveryExpectation{ID: seeded.ID, UpdatedAtMS: seeded.UpdatedAtMS})
+	if err == nil || !strings.Contains(err.Error(), "generation conflict") {
+		t.Fatalf("recovery error = %v, want generation conflict", err)
+	}
+	if recovered {
+		t.Fatal("old writer recovered a cooldown generation it no longer owns")
+	}
+	if newerErr != nil {
+		t.Fatalf("advance cooldown generation: %v", newerErr)
+	}
+	if newer.ID == 0 || newer.ID == seeded.ID {
+		t.Fatalf("newer generation did not take over the credential: old=%+v new=%+v", seeded, newer)
+	}
+
+	mu.Lock()
+	gotPatches := append([]bool(nil), patches...)
+	gotDisabled := disabled
+	mu.Unlock()
+	if len(gotPatches) != 2 || gotPatches[0] || !gotPatches[1] {
+		t.Fatalf("patches = %v, want enable followed by compensating disable", gotPatches)
+	}
+	if !gotDisabled {
+		t.Fatal("credential ended enabled although newer quota evidence owns the cooldown")
+	}
+	// The newer generation owns the credential and must stay untouched.
+	newerStatus, newerReason, newerUpdatedAtMS := readQuotaCooldownRow(t, path, newer.ID)
+	if newerStatus != model.QuotaCooldownStatusActive {
+		t.Fatalf("newer cooldown status = %q, want %q", newerStatus, model.QuotaCooldownStatusActive)
+	}
+	if newerUpdatedAtMS != newer.UpdatedAtMS {
+		t.Fatalf("newer cooldown generation = %d, want untouched generation %d", newerUpdatedAtMS, newer.UpdatedAtMS)
+	}
+	if newerReason != "" {
+		t.Fatalf("newer generation last_error = %q, want untouched", newerReason)
+	}
+	// The generation that issued the enable stays terminal: it can never enable
+	// the credential again on its stale evidence.
+	retiredStatus, retiredReason, _ := readQuotaCooldownRow(t, path, seeded.ID)
+	if retiredStatus != model.QuotaCooldownStatusSkipped {
+		t.Fatalf("retired cooldown status = %q, want %q", retiredStatus, model.QuotaCooldownStatusSkipped)
+	}
+	if !strings.Contains(retiredReason, "newer cooldown generation") || !strings.Contains(retiredReason, "manual verification required") {
+		t.Fatalf("retired cooldown reason = %q, want newer-generation evidence with manual verification", retiredReason)
+	}
+	// A tick after the retired generation's recover_at but before the newer
+	// generation comes due must not enable anything.
+	worker.enableDue(ctx, now.Add(30*time.Minute))
+	mu.Lock()
+	gotPatches = append([]bool(nil), patches...)
+	mu.Unlock()
+	if len(gotPatches) != 2 {
+		t.Fatalf("patches = %v, want no further enable from the retired generation", gotPatches)
+	}
+}
+
+func readQuotaCooldownRow(t *testing.T, path string, id int64) (string, string, int64) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open cooldown database: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	var status string
+	var lastError sql.NullString
+	var updatedAtMS int64
+	if err := db.QueryRow(
+		`select status, last_error, updated_at_ms from quota_cooldowns where id = ?`,
+		id,
+	).Scan(&status, &lastError, &updatedAtMS); err != nil {
+		t.Fatalf("read cooldown %d: %v", id, err)
+	}
+	return status, lastError.String, updatedAtMS
+}
+
+func readQuotaCooldownRecoverAt(t *testing.T, path string, id int64) int64 {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open cooldown database: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	var recoverAtMS int64
+	if err := db.QueryRow(
+		`select recover_at_ms from quota_cooldowns where id = ?`,
+		id,
+	).Scan(&recoverAtMS); err != nil {
+		t.Fatalf("read cooldown %d recover_at: %v", id, err)
+	}
+	return recoverAtMS
 }
 
 func TestRateLimitAutoDisableWorkerEarlyRecoveryDoesNotEnablePreDisabledCredential(t *testing.T) {
@@ -2026,7 +2508,7 @@ func TestRateLimitAutoDisableWorkerEarlyRecoveryDoesNotEnablePreDisabledCredenti
 		"manual-disabled.json",
 		"auth-manual",
 		"codex",
-		nil,
+		&model.QuotaCooldownRecoveryExpectation{ID: 1, UpdatedAtMS: now.UnixMilli()},
 	)
 	if err != nil {
 		t.Fatalf("early recover: %v", err)
@@ -2129,7 +2611,7 @@ func TestRateLimitAutoDisableWorkerSkipsRecoveryAfterCredentialIdentityChanges(t
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-replacement",
 				"name":       "codex-auth.json",
@@ -2139,7 +2621,7 @@ func TestRateLimitAutoDisableWorkerSkipsRecoveryAfterCredentialIdentityChanges(t
 				"account_id": "workspace-1",
 				"disabled":   true,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -2257,7 +2739,7 @@ func TestRateLimitAutoDisableWorkerSerializesRecoveryAndCooldownExtension(t *tes
 	releaseFirstGet := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			stateMu.Lock()
 			getCalls++
 			call := getCalls
@@ -2276,7 +2758,7 @@ func TestRateLimitAutoDisableWorkerSerializesRecoveryAndCooldownExtension(t *tes
 				"account_id": "workspace-1",
 				"disabled":   currentDisabled,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -2365,7 +2847,7 @@ func TestRateLimitAutoDisableWorkerRecoversDueCooldownFromManagerRuntimeConfigAf
 			return
 		}
 		switch r.URL.Path {
-		case "/v0/management/auth-files":
+		case "/v8/management/credentials":
 			if r.Method != http.MethodGet {
 				http.NotFound(w, r)
 				return
@@ -2382,7 +2864,7 @@ func TestRateLimitAutoDisableWorkerRecoversDueCooldownFromManagerRuntimeConfigAf
 				"account_id": "workspace-1",
 				"disabled":   currentDisabled,
 			}})
-		case "/v0/management/auth-files/status":
+		case "/v8/management/credentials/status":
 			if r.Method != http.MethodPatch {
 				http.NotFound(w, r)
 				return
@@ -2476,6 +2958,239 @@ func TestRateLimitAutoDisableWorkerRecoversDueCooldownFromManagerRuntimeConfigAf
 	}
 }
 
+func TestConditionalRecoveryRejectsExtendedOrReplacedCooldown(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	patchCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v0/management/auth-files":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id":         "runtime-alice",
+				"name":       "codex-auth.json",
+				"auth_index": "auth-1",
+				"provider":   "codex",
+				"account":    "alice@example.com",
+				"account_id": "workspace-1",
+				"disabled":   true,
+			}})
+		case "PATCH /v0/management/auth-files/status":
+			patchCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	now := time.Now()
+	seed := store.QuotaCooldownUpsert{
+		AuthFileName:    "codex-auth.json",
+		AuthIndex:       "auth-1",
+		AccountSnapshot: "alice@example.com",
+		Provider:        "codex",
+		EvidenceJSON:    codexCooldownIdentityEvidenceJSON("workspace-1", "alice@example.com"),
+		RecoverAtMS:     now.Add(time.Hour).UnixMilli(),
+		Owner:           model.QuotaCooldownOwnerUsage429,
+		EventHash:       "evt-observed",
+		DisabledAtMS:    now.Add(-time.Minute).UnixMilli(),
+	}
+	observed, err := st.UpsertQuotaCooldown(ctx, seed)
+	if err != nil {
+		t.Fatalf("seed observed cooldown: %v", err)
+	}
+	seed.RecoverAtMS = now.Add(2 * time.Hour).UnixMilli()
+	seed.EventHash = "evt-extended"
+	current, err := st.UpsertQuotaCooldown(ctx, seed)
+	if err != nil {
+		t.Fatalf("extend cooldown: %v", err)
+	}
+
+	worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL,
+		ManagementKey:  "mgmt",
+	})
+	recovered, err := worker.RecoverOwnedCooldown(ctx, seed.AuthFileName, seed.AuthIndex, seed.Provider, &model.QuotaCooldownRecoveryExpectation{
+		ID:              observed.ID,
+		UpdatedAtMS:     observed.UpdatedAtMS,
+		AccountID:       "workspace-1",
+		AccountSnapshot: "alice@example.com",
+		Conditional:     true,
+	})
+	if recovered || err != nil {
+		t.Fatalf("stale conditional recovery = %v, %v; want false, nil", recovered, err)
+	}
+
+	// Missing generation must fail closed rather than downgrade to unguarded recovery.
+	recoveredMissing, errMissing := worker.RecoverOwnedCooldown(ctx, seed.AuthFileName, seed.AuthIndex, seed.Provider, &model.QuotaCooldownRecoveryExpectation{
+		ID:          current.ID,
+		Conditional: true,
+	})
+	if recoveredMissing || errMissing == nil {
+		t.Fatalf("missing generation conditional recovery = %v, %v; want false, error", recoveredMissing, errMissing)
+	}
+
+	if patchCalls != 0 {
+		t.Fatalf("patch calls = %d, want 0", patchCalls)
+	}
+	active, err := st.QuotaCooldowns.ListActive(ctx)
+	if err != nil || len(active) != 1 || active[0].UpdatedAtMS != current.UpdatedAtMS {
+		t.Fatalf("active cooldowns = %#v (err=%v), want extended cooldown preserved", active, err)
+	}
+}
+
+func TestConditionalRecoveryRequiresTheObservedCredential(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	patchCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v0/management/auth-files":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id":         "runtime-alice",
+				"name":       "codex-auth.json",
+				"auth_index": "auth-1",
+				"provider":   "codex",
+				"account":    "alice@example.com",
+				"account_id": "new-workspace",
+				"disabled":   true,
+			}})
+		case "PATCH /v0/management/auth-files/status":
+			patchCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	now := time.Now()
+	seeded, err := st.UpsertQuotaCooldown(ctx, store.QuotaCooldownUpsert{
+		AuthFileName:    "codex-auth.json",
+		AuthIndex:       "auth-1",
+		AccountSnapshot: "alice@example.com",
+		Provider:        "codex",
+		RecoverAtMS:     now.Add(time.Hour).UnixMilli(),
+		Owner:           model.QuotaCooldownOwnerUsage429,
+		EventHash:       "evt-legacy-no-workspace",
+		DisabledAtMS:    now.Add(-time.Minute).UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("seed cooldown: %v", err)
+	}
+
+	worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL,
+		ManagementKey:  "mgmt",
+	})
+	recovered, err := worker.RecoverOwnedCooldown(ctx, seeded.AuthFileName, seeded.AuthIndex, seeded.Provider, &model.QuotaCooldownRecoveryExpectation{
+		ID:              seeded.ID,
+		UpdatedAtMS:     seeded.UpdatedAtMS,
+		AccountID:       "old-workspace",
+		AccountSnapshot: "alice@example.com",
+		Conditional:     true,
+	})
+	if recovered || err != nil {
+		t.Fatalf("mismatched workspace conditional recovery = %v, %v; want false, nil", recovered, err)
+	}
+	if patchCalls != 0 {
+		t.Fatalf("patch calls = %d, want 0", patchCalls)
+	}
+	// Conditional mismatch must leave the active cooldown intact (not skipped).
+	active, err := st.QuotaCooldowns.ListActive(ctx)
+	if err != nil || len(active) != 1 || active[0].ID != seeded.ID {
+		t.Fatalf("active cooldowns = %#v (err=%v), want cooldown preserved", active, err)
+	}
+}
+
+func TestConditionalRecoveryEnablesAndRecoversMatchingCredential(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	disabled := true
+	patchCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v0/management/auth-files":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id":         "runtime-alice",
+				"name":       "codex-auth.json",
+				"auth_index": "auth-1",
+				"provider":   "codex",
+				"account":    "alice@example.com",
+				"account_id": "workspace-1",
+				"disabled":   disabled,
+			}})
+		case "PATCH /v0/management/auth-files/status":
+			var payload struct {
+				Disabled bool `json:"disabled"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			patchCalls++
+			disabled = payload.Disabled
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	now := time.Now()
+	seeded, err := st.UpsertQuotaCooldown(ctx, store.QuotaCooldownUpsert{
+		AuthFileName:    "codex-auth.json",
+		AuthIndex:       "auth-1",
+		AccountSnapshot: "alice@example.com",
+		Provider:        "codex",
+		EvidenceJSON:    codexCooldownIdentityEvidenceJSON("workspace-1", "alice@example.com"),
+		RecoverAtMS:     now.Add(time.Hour).UnixMilli(),
+		Owner:           model.QuotaCooldownOwnerUsage429,
+		EventHash:       "evt-conditional-ok",
+		DisabledAtMS:    now.Add(-time.Minute).UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("seed cooldown: %v", err)
+	}
+
+	worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL,
+		ManagementKey:  "mgmt",
+	})
+	recovered, err := worker.RecoverOwnedCooldown(ctx, seeded.AuthFileName, seeded.AuthIndex, seeded.Provider, &model.QuotaCooldownRecoveryExpectation{
+		ID:              seeded.ID,
+		UpdatedAtMS:     seeded.UpdatedAtMS,
+		AccountID:       "workspace-1",
+		AccountSnapshot: "ALICE@example.com",
+		Conditional:     true,
+	})
+	if err != nil || !recovered {
+		t.Fatalf("matching conditional recovery = %v, %v; want true, nil", recovered, err)
+	}
+	if patchCalls != 1 || disabled {
+		t.Fatalf("patchCalls=%d disabled=%v, want 1 and false", patchCalls, disabled)
+	}
+	active, err := st.QuotaCooldowns.ListActive(ctx)
+	if err != nil || len(active) != 0 {
+		t.Fatalf("active cooldowns = %#v (err=%v), want empty", active, err)
+	}
+}
+
 func TestRateLimitAutoDisableWorkerXAIEventDisablesAndRecoversEndToEnd(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
 	if err != nil {
@@ -2511,9 +3226,9 @@ func TestRateLimitAutoDisableWorkerXAIEventDisablesAndRecoversEndToEnd(t *testin
 			return
 		}
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "runtime-xai-auth-1", "name": "xai-auth.json", "authIndex": "auth-xai-1", "provider": "xai", "disabled": disabled}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			var item struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -2590,13 +3305,13 @@ func TestRateLimitAutoDisableWorkerRecoversXAICooldownWithoutTouchingManualDisab
 			return
 		}
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			files := []map[string]any{}
 			for name, state := range states {
 				files = append(files, map[string]any{"id": name, "name": name, "authIndex": name, "provider": "xai", "disabled": state.disabled})
 			}
 			_ = json.NewEncoder(w).Encode(files)
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			var item struct {
 				Name     string `json:"name"`
 				Disabled bool   `json:"disabled"`
@@ -2638,7 +3353,8 @@ func TestRateLimitAutoDisableWorkerRecoversXAICooldownWithoutTouchingManualDisab
 }
 
 func TestRateLimitAutoDisableWorkerRollsBackEnableWhenRecoveryPersistenceFails(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	st, err := store.Open(path)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -2655,7 +3371,7 @@ func TestRateLimitAutoDisableWorkerRollsBackEnableWhenRecoveryPersistenceFails(t
 	patches := make([]bool, 0, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-auth-1",
 				"name":       "shared.json",
@@ -2665,7 +3381,7 @@ func TestRateLimitAutoDisableWorkerRollsBackEnableWhenRecoveryPersistenceFails(t
 				"account_id": "workspace-1",
 				"disabled":   disabled,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -2684,7 +3400,7 @@ func TestRateLimitAutoDisableWorkerRollsBackEnableWhenRecoveryPersistenceFails(t
 
 	ctx := context.Background()
 	now := time.Now()
-	if _, err := st.UpsertQuotaCooldown(ctx, store.QuotaCooldownUpsert{
+	seeded, err := st.UpsertQuotaCooldown(ctx, store.QuotaCooldownUpsert{
 		AuthFileName:     "shared.json",
 		AuthIndex:        "auth-1",
 		AccountSnapshot:  "user@example.com",
@@ -2695,7 +3411,8 @@ func TestRateLimitAutoDisableWorkerRollsBackEnableWhenRecoveryPersistenceFails(t
 		EventHash:        "recovery-persistence-failure",
 		PreDisabledState: false,
 		DisabledAtMS:     now.Add(-time.Hour).UnixMilli(),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("upsert cooldown: %v", err)
 	}
 
@@ -2708,12 +3425,26 @@ func TestRateLimitAutoDisableWorkerRollsBackEnableWhenRecoveryPersistenceFails(t
 	if !disabled || len(patches) != 2 || patches[0] || !patches[1] {
 		t.Fatalf("disabled=%v patches=%v, want enable followed by rollback disable", disabled, patches)
 	}
+	// The generation that issued the enable is retired, not kept active: after the
+	// marker failure the row must never regain automatic enable authority.
+	status, reason, _ := readQuotaCooldownRow(t, path, seeded.ID)
+	if status != model.QuotaCooldownStatusSkipped {
+		t.Fatalf("cooldown status = %q, want %q", status, model.QuotaCooldownStatusSkipped)
+	}
+	if !strings.Contains(reason, "recovery marker persistence failed") {
+		t.Fatalf("cooldown reason = %q, want recovery marker failure evidence", reason)
+	}
 	active, err := st.QuotaCooldowns.ListActive(ctx)
 	if err != nil {
 		t.Fatalf("list active cooldowns: %v", err)
 	}
-	if len(active) != 1 || !strings.Contains(active[0].LastError, "recovery marker persistence failed") {
-		t.Fatalf("active cooldown = %#v, want retained ownership with failure evidence", active)
+	if len(active) != 0 {
+		t.Fatalf("active cooldowns = %#v, want none after a failed recovery marker", active)
+	}
+	worker.enableDue(ctx, now.Add(2*time.Hour))
+	worker.enableDue(ctx, now.Add(4*time.Hour))
+	if len(patches) != 2 {
+		t.Fatalf("patches = %v, want no further enable after the marker failure", patches)
 	}
 }
 
@@ -2736,7 +3467,7 @@ func TestRateLimitAutoDisableWorkerPersistsAndRecoversAfterRestart(t *testing.T)
 			http.Error(w, "missing auth", http.StatusUnauthorized)
 			return
 		}
-		if r.URL.Path != "/v0/management/auth-files" && r.URL.Path != "/v0/management/auth-files/status" {
+		if r.URL.Path != "/v8/management/credentials" && r.URL.Path != "/v8/management/credentials/status" {
 			http.NotFound(w, r)
 			return
 		}
@@ -2755,7 +3486,7 @@ func TestRateLimitAutoDisableWorkerPersistsAndRecoversAfterRestart(t *testing.T)
 				"disabled":   currentDisabled,
 			}})
 		case http.MethodPatch:
-			if r.URL.Path != "/v0/management/auth-files/status" {
+			if r.URL.Path != "/v8/management/credentials/status" {
 				http.NotFound(w, r)
 				return
 			}
@@ -2851,7 +3582,7 @@ func TestRateLimitAutoDisableWorkerStartsNewCycleAfterExternalEnable(t *testing.
 	patchStates := make([]bool, 0, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			mu.Lock()
 			currentDisabled := disabled
 			mu.Unlock()
@@ -2864,7 +3595,7 @@ func TestRateLimitAutoDisableWorkerStartsNewCycleAfterExternalEnable(t *testing.
 				"account_id": "workspace-1",
 				"disabled":   currentDisabled,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -2965,12 +3696,12 @@ func TestRateLimitAutoDisableWorkerSkipsSameNameCredentialWithoutAuthIndex(t *te
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": "runtime-first", "name": "shared.json", "provider": "codex", "account": "first@example.com", "disabled": false},
 				{"id": "runtime-second", "name": "shared.json", "provider": "codex", "account": "second@example.com", "disabled": false},
 			})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -3020,10 +3751,1543 @@ type failMarkRecoveredQuotaCooldownRepository struct {
 	err       error
 }
 
-func (r *failMarkRecoveredQuotaCooldownRepository) MarkRecovered(ctx context.Context, id int64, recoveredAtMS int64) error {
+func (r *failMarkRecoveredQuotaCooldownRepository) MarkRecovered(ctx context.Context, id int64, expectedUpdatedAtMS int64, recoveredAtMS int64) error {
 	if r.remaining > 0 {
 		r.remaining--
 		return r.err
 	}
-	return r.Repository.MarkRecovered(ctx, id, recoveredAtMS)
+	return r.Repository.MarkRecovered(ctx, id, expectedUpdatedAtMS, recoveredAtMS)
+}
+
+func (r *failMarkRecoveredQuotaCooldownRepository) MarkClaimedRecovered(ctx context.Context, id int64, claimedUpdatedAtMS int64, recoveredAtMS int64) error {
+	if r.remaining > 0 {
+		r.remaining--
+		return r.err
+	}
+	return r.Repository.MarkClaimedRecovered(ctx, id, claimedUpdatedAtMS, recoveredAtMS)
+}
+
+type quotaEnableFixture struct {
+	name      string
+	owner     string
+	provider  string
+	fileName  string
+	authIndex string
+	account   string
+	accountID string
+	evidence  string
+}
+
+func quotaEnableFixtures() []quotaEnableFixture {
+	return []quotaEnableFixture{
+		{
+			name: "usage429", owner: model.QuotaCooldownOwnerUsage429, provider: "codex",
+			fileName: "codex-auth.json", authIndex: "auth-1",
+			account: "alice@example.com", accountID: "workspace-1",
+			evidence: codexCooldownIdentityEvidenceJSON("workspace-1", "alice@example.com"),
+		},
+		{
+			name: "xai-free-usage", owner: model.QuotaCooldownOwnerXAIFreeUsage, provider: "xai",
+			fileName: "xai-auth.json", authIndex: "auth-xai-1",
+		},
+	}
+}
+
+func (f quotaEnableFixture) authFilePayload(disabled bool) map[string]any {
+	file := map[string]any{
+		"id":         "runtime-" + f.authIndex,
+		"name":       f.fileName,
+		"auth_index": f.authIndex,
+		"provider":   f.provider,
+		"disabled":   disabled,
+	}
+	if f.account != "" {
+		file["account"] = f.account
+	}
+	if f.accountID != "" {
+		file["account_id"] = f.accountID
+	}
+	return file
+}
+
+func seedDueQuotaCooldown(t *testing.T, st *store.Store, fixture quotaEnableFixture, eventHash string) store.QuotaCooldown {
+	t.Helper()
+	now := time.Now()
+	seeded, err := st.UpsertQuotaCooldown(context.Background(), store.QuotaCooldownUpsert{
+		AuthFileName:     fixture.fileName,
+		AuthIndex:        fixture.authIndex,
+		AccountSnapshot:  fixture.account,
+		Provider:         fixture.provider,
+		EvidenceJSON:     fixture.evidence,
+		RecoverAtMS:      now.Add(-time.Minute).UnixMilli(),
+		Owner:            fixture.owner,
+		EventHash:        eventHash,
+		PreDisabledState: false,
+		DisabledAtMS:     now.Add(-2 * time.Minute).UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("seed cooldown: %v", err)
+	}
+	return seeded
+}
+
+// TestRateLimitAutoDisableWorkerRetiresEnableWhoseResponseWasLost covers the
+// case where CPA applied the enable PATCH but the caller never learned it: the
+// connection dropped after the request was sent, the 2xx body did not confirm
+// success, or a gateway answered 5xx. None of these proves the credential was
+// not enabled, so the generation that issued the request must never enable the
+// credential again.
+func TestRateLimitAutoDisableWorkerRetiresEnableWhoseResponseWasLost(t *testing.T) {
+	for _, fixture := range quotaEnableFixtures() {
+		for _, mode := range []string{"connection-closed", "unconfirmed-body", "gateway-5xx"} {
+			t.Run(fixture.name+"/"+mode, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "usage.sqlite")
+				st, err := store.Open(path)
+				if err != nil {
+					t.Fatalf("open store: %v", err)
+				}
+				defer st.Close()
+
+				var mu sync.Mutex
+				disabled := true
+				patches := make([]bool, 0, 2)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+						mu.Lock()
+						current := disabled
+						mu.Unlock()
+						_ = json.NewEncoder(w).Encode([]map[string]any{fixture.authFilePayload(current)})
+					case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+						var payload struct {
+							Disabled bool `json:"disabled"`
+						}
+						if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+							http.Error(w, err.Error(), http.StatusBadRequest)
+							return
+						}
+						// CPA applies the request before the caller loses the answer.
+						mu.Lock()
+						disabled = payload.Disabled
+						patches = append(patches, payload.Disabled)
+						mu.Unlock()
+						switch mode {
+						case "connection-closed":
+							hijacker, ok := w.(http.Hijacker)
+							if !ok {
+								t.Error("response writer does not support hijacking")
+								return
+							}
+							conn, _, err := hijacker.Hijack()
+							if err != nil {
+								t.Errorf("hijack connection: %v", err)
+								return
+							}
+							_ = conn.Close()
+						case "unconfirmed-body":
+							w.WriteHeader(http.StatusOK)
+							_, _ = w.Write([]byte(`{"message":"accepted"}`))
+						case "gateway-5xx":
+							w.WriteHeader(http.StatusBadGateway)
+							_, _ = w.Write([]byte(`{"error":"bad gateway"}`))
+						}
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer server.Close()
+
+				ctx := context.Background()
+				now := time.Now()
+				seeded := seedDueQuotaCooldown(t, st, fixture, "evt-lost-enable-"+mode)
+				worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+					CPAUpstreamURL: server.URL,
+					ManagementKey:  "mgmt",
+				})
+				worker.enableDue(ctx, now)
+
+				mu.Lock()
+				firstPatches := append([]bool(nil), patches...)
+				firstDisabled := disabled
+				mu.Unlock()
+				if len(firstPatches) != 1 || firstPatches[0] {
+					t.Fatalf("patches = %v, want exactly the enable request", firstPatches)
+				}
+				if firstDisabled {
+					t.Fatal("fake CPA did not apply the enable whose response was lost")
+				}
+				// A human disables the credential again before the cooldown is due.
+				mu.Lock()
+				disabled = true
+				mu.Unlock()
+
+				followUp := context.Background()
+				worker.enableDue(followUp, now.Add(2*time.Hour))
+				worker.enableDue(followUp, now.Add(4*time.Hour))
+				if fixture.provider == "codex" {
+					recovered, recoverErr := worker.RecoverOwnedCooldown(
+						followUp, fixture.fileName, fixture.authIndex, "codex",
+						&model.QuotaCooldownRecoveryExpectation{ID: seeded.ID, UpdatedAtMS: seeded.UpdatedAtMS},
+					)
+					if recoverErr != nil {
+						t.Fatalf("retry with the old generation: %v", recoverErr)
+					}
+					if recovered {
+						t.Fatal("old generation recovered a cooldown whose enable response was lost")
+					}
+				}
+
+				mu.Lock()
+				finalPatches := append([]bool(nil), patches...)
+				finalDisabled := disabled
+				mu.Unlock()
+				if len(finalPatches) != 1 {
+					t.Fatalf("patches = %v, want no second enable request", finalPatches)
+				}
+				if !finalDisabled {
+					t.Fatal("credential ended enabled; the manual disable was overridden")
+				}
+				status, reason, _ := readQuotaCooldownRow(t, path, seeded.ID)
+				if status != model.QuotaCooldownStatusSkipped {
+					t.Fatalf("cooldown status = %q, want %q", status, model.QuotaCooldownStatusSkipped)
+				}
+				if !strings.Contains(reason, "manual verification required") {
+					t.Fatalf("cooldown reason = %q, want the manual verification marker", reason)
+				}
+				active, err := st.QuotaCooldowns.ListActive(ctx)
+				if err != nil {
+					t.Fatalf("list active cooldowns: %v", err)
+				}
+				if len(active) != 0 {
+					t.Fatalf("active cooldowns = %#v, want the lost-response generation retired", active)
+				}
+			})
+		}
+	}
+}
+
+func TestRateLimitAutoDisableWorkerRetriesEnableRejectedByCPA(t *testing.T) {
+	for _, fixture := range quotaEnableFixtures() {
+		t.Run(fixture.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "usage.sqlite")
+			st, err := store.Open(path)
+			if err != nil {
+				t.Fatalf("open store: %v", err)
+			}
+			defer st.Close()
+
+			var mu sync.Mutex
+			disabled := true
+			attempts := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+					mu.Lock()
+					current := disabled
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode([]map[string]any{fixture.authFilePayload(current)})
+				case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+					var payload struct {
+						Disabled bool `json:"disabled"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					mu.Lock()
+					attempts++
+					first := attempts == 1
+					if !first {
+						disabled = payload.Disabled
+					}
+					mu.Unlock()
+					if first {
+						// A definite CPA rejection: nothing was applied.
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = w.Write([]byte(`{"error":"credential is locked by policy"}`))
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			ctx := context.Background()
+			now := time.Now()
+			seeded := seedDueQuotaCooldown(t, st, fixture, "evt-rejected-enable")
+			worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+				CPAUpstreamURL: server.URL,
+				ManagementKey:  "mgmt",
+			})
+			worker.enableDue(ctx, now)
+
+			mu.Lock()
+			firstAttempts := attempts
+			firstDisabled := disabled
+			mu.Unlock()
+			if firstAttempts != 1 {
+				t.Fatalf("patch attempts = %d, want 1", firstAttempts)
+			}
+			if !firstDisabled {
+				t.Fatal("rejected enable changed the credential")
+			}
+			status, lastError, _ := readQuotaCooldownRow(t, path, seeded.ID)
+			if status != model.QuotaCooldownStatusActive {
+				t.Fatalf("cooldown status = %q, want %q for a definite rejection", status, model.QuotaCooldownStatusActive)
+			}
+			if !strings.Contains(lastError, "credential is locked by policy") {
+				t.Fatalf("cooldown last_error = %q, want the CPA rejection", lastError)
+			}
+
+			worker.enableDue(ctx, now.Add(time.Minute))
+
+			mu.Lock()
+			finalAttempts := attempts
+			finalDisabled := disabled
+			mu.Unlock()
+			if finalAttempts != 2 {
+				t.Fatalf("patch attempts = %d, want a retry after a definite rejection", finalAttempts)
+			}
+			if finalDisabled {
+				t.Fatal("retried enable did not enable the credential")
+			}
+			status, _, _ = readQuotaCooldownRow(t, path, seeded.ID)
+			if status != model.QuotaCooldownStatusRecovered {
+				t.Fatalf("cooldown status = %q, want %q after the retry succeeded", status, model.QuotaCooldownStatusRecovered)
+			}
+		})
+	}
+}
+
+type supersedingReopenQuotaCooldownRepository struct {
+	quotacooldownrepo.Repository
+	prepare func() error
+	once    sync.Once
+}
+
+// ReopenClaim inserts another writer's active generation for the same
+// credential just before delegating, reproducing the window between the
+// worker's newer-generation check and its reopen of a rejected enable.
+func (r *supersedingReopenQuotaCooldownRepository) ReopenClaim(ctx context.Context, id int64, claimedUpdatedAtMS int64, reason string) error {
+	r.once.Do(func() {
+		if r.prepare != nil {
+			_ = r.prepare()
+		}
+	})
+	return r.Repository.ReopenClaim(ctx, id, claimedUpdatedAtMS, reason)
+}
+
+// TestRateLimitAutoDisableWorkerKeepsSupersededClaimSkipped covers a second
+// writer recording newer active cooldown evidence for the same credential
+// after the worker checked for newer generations but before it reopened a
+// rejected enable. The claimed generation must stay skipped with a reason that
+// names the superseding owner instead of becoming a second active owner.
+func TestRateLimitAutoDisableWorkerKeepsSupersededClaimSkipped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	otherWriter, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open second store: %v", err)
+	}
+	defer otherWriter.Close()
+
+	fixture := quotaEnableFixtures()[0]
+	var mu sync.Mutex
+	disabled := true
+	patches := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+			mu.Lock()
+			current := disabled
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode([]map[string]any{fixture.authFilePayload(current)})
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+			mu.Lock()
+			patches++
+			mu.Unlock()
+			// A definite CPA rejection: nothing was applied.
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"credential is locked by policy"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	now := time.Now()
+	seeded := seedDueQuotaCooldown(t, st, fixture, "evt-superseded-claim")
+	var sibling store.QuotaCooldown
+	var siblingErr error
+	st.QuotaCooldowns = &supersedingReopenQuotaCooldownRepository{
+		Repository: st.QuotaCooldowns,
+		prepare: func() error {
+			sibling, siblingErr = otherWriter.UpsertQuotaCooldown(context.Background(), store.QuotaCooldownUpsert{
+				AuthFileName:     fixture.fileName,
+				AuthIndex:        fixture.authIndex,
+				AccountSnapshot:  fixture.account,
+				Provider:         fixture.provider,
+				EvidenceJSON:     fixture.evidence,
+				RecoverAtMS:      now.Add(time.Hour).UnixMilli(),
+				Owner:            fixture.owner,
+				EventHash:        "evt-superseding-evidence",
+				PreDisabledState: false,
+				DisabledAtMS:     now.Add(-time.Minute).UnixMilli(),
+			})
+			return siblingErr
+		},
+	}
+	worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL,
+		ManagementKey:  "mgmt",
+	})
+	worker.enableDue(ctx, now)
+
+	if siblingErr != nil {
+		t.Fatalf("record superseding cooldown evidence: %v", siblingErr)
+	}
+	if sibling.ID == 0 || sibling.ID == seeded.ID {
+		t.Fatalf("superseding evidence did not take its own generation: seeded=%+v sibling=%+v", seeded, sibling)
+	}
+	mu.Lock()
+	gotPatches := patches
+	gotDisabled := disabled
+	mu.Unlock()
+	if gotPatches != 1 {
+		t.Fatalf("patch attempts = %d, want 1", gotPatches)
+	}
+	if !gotDisabled {
+		t.Fatal("rejected enable changed the credential")
+	}
+	owners, err := st.QuotaCooldowns.ListActive(ctx)
+	if err != nil {
+		t.Fatalf("list active cooldowns: %v", err)
+	}
+	if len(owners) != 1 || owners[0].ID != sibling.ID {
+		t.Fatalf("active cooldowns = %#v, want only the superseding generation %d", owners, sibling.ID)
+	}
+	status, reason, updatedAtMS := readQuotaCooldownRow(t, path, seeded.ID)
+	if status != model.QuotaCooldownStatusSkipped {
+		t.Fatalf("claimed cooldown status = %q, want %q", status, model.QuotaCooldownStatusSkipped)
+	}
+	if !strings.Contains(reason, "superseded by a newer active cooldown") {
+		t.Fatalf("claimed cooldown reason = %q, want the superseded reason", reason)
+	}
+	if updatedAtMS <= seeded.UpdatedAtMS {
+		t.Fatalf("claimed cooldown generation = %d, want it advanced past %d", updatedAtMS, seeded.UpdatedAtMS)
+	}
+	siblingStatus, siblingReason, siblingUpdatedAtMS := readQuotaCooldownRow(t, path, sibling.ID)
+	if siblingStatus != model.QuotaCooldownStatusActive || siblingReason != "" || siblingUpdatedAtMS != sibling.UpdatedAtMS {
+		t.Fatalf("superseding cooldown = (%q, %q, %d), want the untouched active generation (%d)", siblingStatus, siblingReason, siblingUpdatedAtMS, sibling.UpdatedAtMS)
+	}
+}
+
+// TestRateLimitAutoDisableWorkerKeepsNewerEvidenceOnUnconfirmedEnable covers a
+// second database writer recording newer quota evidence for the same credential
+// between the enable request and its verification. The newer generation owns the
+// credential, stays untouched, and the stale enable is compensated.
+func TestRateLimitAutoDisableWorkerKeepsNewerEvidenceOnUnconfirmedEnable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	otherWriter, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open second store: %v", err)
+	}
+	defer otherWriter.Close()
+
+	fixture := quotaEnableFixtures()[0]
+	upsert := store.QuotaCooldownUpsert{
+		AuthFileName:     fixture.fileName,
+		AuthIndex:        fixture.authIndex,
+		AccountSnapshot:  fixture.account,
+		Provider:         fixture.provider,
+		EvidenceJSON:     fixture.evidence,
+		RecoverAtMS:      time.Now().Add(time.Hour).UnixMilli(),
+		Owner:            fixture.owner,
+		EventHash:        "evt-newer-evidence",
+		PreDisabledState: false,
+		DisabledAtMS:     time.Now().Add(-time.Minute).UnixMilli(),
+	}
+
+	var mu sync.Mutex
+	disabled := true
+	patched := false
+	verifyFailures := 0
+	patches := make([]bool, 0, 2)
+	var newer store.QuotaCooldown
+	var newerErr error
+	var advanceOnce sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+			mu.Lock()
+			alreadyPatched := patched
+			// The verification read right after the enable fails once; later
+			// reads (the compensating revalidation) succeed.
+			failOnce := alreadyPatched && verifyFailures == 0
+			if failOnce {
+				verifyFailures++
+			}
+			current := disabled
+			mu.Unlock()
+			if failOnce {
+				http.Error(w, "verification unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{fixture.authFilePayload(current)})
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+			var payload struct {
+				Disabled bool `json:"disabled"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			disabled = payload.Disabled
+			patched = true
+			patches = append(patches, payload.Disabled)
+			mu.Unlock()
+			// Newer quota evidence from another writer lands after the enable
+			// request and before its verification.
+			advanceOnce.Do(func() {
+				newer, newerErr = otherWriter.UpsertQuotaCooldown(context.Background(), upsert)
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	seeded := seedDueQuotaCooldown(t, st, fixture, "evt-unconfirmed-old")
+	worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL,
+		ManagementKey:  "mgmt",
+	})
+	recovered, err := worker.RecoverOwnedCooldown(ctx, fixture.fileName, fixture.authIndex, "codex", &model.QuotaCooldownRecoveryExpectation{ID: seeded.ID, UpdatedAtMS: seeded.UpdatedAtMS})
+	if recovered {
+		t.Fatal("old writer recovered a generation that newer evidence owns")
+	}
+	if newerErr != nil {
+		t.Fatalf("record newer evidence: %v", newerErr)
+	}
+	if newer.ID == 0 || newer.UpdatedAtMS <= seeded.UpdatedAtMS {
+		t.Fatalf("newer evidence did not take over the credential: old=%+v new=%+v", seeded, newer)
+	}
+	mu.Lock()
+	gotDisabled := disabled
+	mu.Unlock()
+	if !gotDisabled {
+		t.Fatal("credential ended enabled although newer quota evidence owns it")
+	}
+	newerStatus, newerReason, newerUpdatedAtMS := readQuotaCooldownRow(t, path, newer.ID)
+	if newerStatus != model.QuotaCooldownStatusActive {
+		t.Fatalf("newer cooldown status = %q, want %q", newerStatus, model.QuotaCooldownStatusActive)
+	}
+	if newerUpdatedAtMS != newer.UpdatedAtMS || newerReason != "" {
+		t.Fatalf("newer generation was modified: updated_at=%d last_error=%q want updated_at=%d last_error=\"\"", newerUpdatedAtMS, newerReason, newer.UpdatedAtMS)
+	}
+	mu.Lock()
+	gotPatches := append([]bool(nil), patches...)
+	mu.Unlock()
+	if len(gotPatches) != 2 || gotPatches[0] || !gotPatches[1] {
+		t.Fatalf("patches = %v, want enable followed by compensating disable", gotPatches)
+	}
+	retiredStatus, retiredReason, _ := readQuotaCooldownRow(t, path, seeded.ID)
+	if retiredStatus != model.QuotaCooldownStatusSkipped || !strings.Contains(retiredReason, "manual verification required") {
+		t.Fatalf("retired cooldown status=%q reason=%q, want a terminal generation", retiredStatus, retiredReason)
+	}
+	// A later tick before the newer generation is due must not enable anything.
+	worker.enableDue(ctx, time.Now().Add(30*time.Minute))
+	mu.Lock()
+	gotPatches = append([]bool(nil), patches...)
+	mu.Unlock()
+	if len(gotPatches) != 2 {
+		t.Fatalf("patches = %v, want no enable from the retired generation", gotPatches)
+	}
+	if err == nil || !strings.Contains(err.Error(), "generation conflict") {
+		t.Fatalf("recovery error = %v, want a generation conflict", err)
+	}
+}
+
+// TestRateLimitAutoDisableWorkerKeepsNewerIndexedEvidenceOverLegacyClaim covers
+// a second writer recording newer quota evidence for the same physical
+// credential under its auth_index while this worker holds the claim of the
+// legacy empty-index row. UpsertActive resolves both row shapes to one
+// credential, so the newer indexed generation must own it before a stale enable
+// is confirmed.
+func TestRateLimitAutoDisableWorkerKeepsNewerIndexedEvidenceOverLegacyClaim(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	otherWriter, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open second store: %v", err)
+	}
+	defer otherWriter.Close()
+
+	fixture := quotaEnableFixture{
+		name: "xai-legacy", owner: model.QuotaCooldownOwnerXAIFreeUsage, provider: "xai",
+		fileName: "xai-auth.json", account: "alice@example.com",
+	}
+	var mu sync.Mutex
+	disabled := true
+	patches := make([]bool, 0, 2)
+	var indexed store.QuotaCooldown
+	var indexedErr error
+	var recordOnce sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+			mu.Lock()
+			current := disabled
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode([]map[string]any{fixture.authFilePayload(current)})
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+			var payload struct {
+				Disabled bool `json:"disabled"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			disabled = payload.Disabled
+			patches = append(patches, payload.Disabled)
+			mu.Unlock()
+			// The second writer records newer evidence for the same credential
+			// under its auth_index right after this worker claimed the legacy
+			// row, so the claim and the newer generation coexist.
+			recordOnce.Do(func() {
+				indexed, indexedErr = otherWriter.UpsertQuotaCooldown(context.Background(), store.QuotaCooldownUpsert{
+					AuthFileName:     fixture.fileName,
+					AuthIndex:        "auth-xai-1",
+					AccountSnapshot:  fixture.account,
+					Provider:         fixture.provider,
+					RecoverAtMS:      time.Now().Add(time.Hour).UnixMilli(),
+					Owner:            fixture.owner,
+					EventHash:        "evt-newer-indexed-evidence",
+					PreDisabledState: false,
+					DisabledAtMS:     time.Now().Add(-time.Minute).UnixMilli(),
+				})
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	now := time.Now()
+	seeded := seedDueQuotaCooldown(t, st, fixture, "evt-legacy-claim")
+	worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL,
+		ManagementKey:  "mgmt",
+	})
+	worker.enableDue(ctx, now)
+
+	if indexedErr != nil {
+		t.Fatalf("record newer indexed evidence: %v", indexedErr)
+	}
+	if indexed.ID == 0 || indexed.ID == seeded.ID {
+		t.Fatalf("newer indexed evidence did not take its own generation: seeded=%+v indexed=%+v", seeded, indexed)
+	}
+	mu.Lock()
+	gotDisabled := disabled
+	gotPatches := append([]bool(nil), patches...)
+	mu.Unlock()
+	if !gotDisabled {
+		t.Fatal("credential ended enabled although newer indexed evidence owns it")
+	}
+	if len(gotPatches) != 2 || gotPatches[0] || !gotPatches[1] {
+		t.Fatalf("patches = %v, want enable followed by compensating disable", gotPatches)
+	}
+	status, reason, updatedAtMS := readQuotaCooldownRow(t, path, seeded.ID)
+	if status != model.QuotaCooldownStatusSkipped {
+		t.Fatalf("claimed cooldown status = %q, want %q", status, model.QuotaCooldownStatusSkipped)
+	}
+	if !strings.Contains(reason, "newer cooldown generation") {
+		t.Fatalf("claimed cooldown reason = %q, want the superseding generation reason", reason)
+	}
+	if updatedAtMS <= seeded.UpdatedAtMS {
+		t.Fatalf("claimed cooldown generation = %d, want it advanced past %d", updatedAtMS, seeded.UpdatedAtMS)
+	}
+	indexedStatus, indexedReason, indexedUpdatedAtMS := readQuotaCooldownRow(t, path, indexed.ID)
+	if indexedStatus != model.QuotaCooldownStatusActive || indexedReason != "" || indexedUpdatedAtMS != indexed.UpdatedAtMS {
+		t.Fatalf("newer indexed cooldown = (%q, %q, %d), want the untouched active generation (%d)", indexedStatus, indexedReason, indexedUpdatedAtMS, indexed.UpdatedAtMS)
+	}
+	// A later tick before the newer generation is due must not enable anything.
+	worker.enableDue(ctx, now.Add(30*time.Minute))
+	mu.Lock()
+	gotPatches = append([]bool(nil), patches...)
+	mu.Unlock()
+	if len(gotPatches) != 2 {
+		t.Fatalf("patches = %v, want no enable from the retired legacy generation", gotPatches)
+	}
+}
+
+// TestRateLimitAutoDisableWorkerKeepsCooldownOnAnotherAuthFileOutOfRecovery
+// covers two credential files that share a provider and account snapshot. The
+// fallback identity cannot tell them apart, but a cooldown recorded for the
+// sibling file neither owns this credential nor is due. The claimed generation
+// must recover instead of being retired by the sibling and disabled again.
+func TestRateLimitAutoDisableWorkerKeepsCooldownOnAnotherAuthFileOutOfRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	claimedFixture := quotaEnableFixture{
+		name: "xai-legacy", owner: model.QuotaCooldownOwnerXAIFreeUsage, provider: "xai",
+		fileName: "xai-a.json", account: "alice@example.com",
+	}
+	siblingFixture := quotaEnableFixture{
+		name: "xai-indexed", owner: model.QuotaCooldownOwnerXAIFreeUsage, provider: "xai",
+		fileName: "xai-b.json", authIndex: "auth-b", account: "alice@example.com",
+	}
+	type statusPatch struct {
+		name     string
+		disabled bool
+	}
+	var mu sync.Mutex
+	disabled := map[string]bool{"runtime-xai-a": true, "runtime-xai-b": true}
+	patches := make([]statusPatch, 0, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+			mu.Lock()
+			payload := []map[string]any{
+				{
+					"id":       "runtime-xai-a",
+					"name":     claimedFixture.fileName,
+					"provider": claimedFixture.provider,
+					"account":  claimedFixture.account,
+					"disabled": disabled["runtime-xai-a"],
+				},
+				{
+					"id":         "runtime-xai-b",
+					"name":       siblingFixture.fileName,
+					"auth_index": siblingFixture.authIndex,
+					"provider":   siblingFixture.provider,
+					"account":    siblingFixture.account,
+					"disabled":   disabled["runtime-xai-b"],
+				},
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(payload)
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+			var payload struct {
+				Name     string `json:"name"`
+				Disabled bool   `json:"disabled"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			name := strings.TrimSpace(payload.Name)
+			mu.Lock()
+			patches = append(patches, statusPatch{name: name, disabled: payload.Disabled})
+			disabled[name] = payload.Disabled
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	now := time.Now()
+	claimed := seedDueQuotaCooldown(t, st, claimedFixture, "evt-claimed-file")
+	sibling, err := st.UpsertQuotaCooldown(ctx, store.QuotaCooldownUpsert{
+		AuthFileName:     siblingFixture.fileName,
+		AuthIndex:        siblingFixture.authIndex,
+		AccountSnapshot:  siblingFixture.account,
+		Provider:         siblingFixture.provider,
+		RecoverAtMS:      now.Add(time.Hour).UnixMilli(),
+		Owner:            siblingFixture.owner,
+		EventHash:        "evt-sibling-file",
+		PreDisabledState: false,
+		DisabledAtMS:     now.Add(-time.Minute).UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("seed sibling cooldown: %v", err)
+	}
+	if sibling.ID == 0 || sibling.ID == claimed.ID {
+		t.Fatalf("sibling cooldown took over the claimed generation: claimed=%+v sibling=%+v", claimed, sibling)
+	}
+
+	worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL,
+		ManagementKey:  "mgmt",
+	})
+	worker.enableDue(ctx, now)
+
+	mu.Lock()
+	gotPatches := append([]statusPatch(nil), patches...)
+	siblingDisabled := disabled["runtime-xai-b"]
+	mu.Unlock()
+	if !siblingDisabled {
+		t.Fatal("sibling credential was enabled despite its own active cooldown")
+	}
+	enables := 0
+	for _, patch := range gotPatches {
+		switch {
+		case patch.name == "runtime-xai-a" && !patch.disabled:
+			enables++
+		case patch.name == "runtime-xai-a":
+			t.Fatalf("patches = %+v, want no disable after enabling the claimed credential", gotPatches)
+		case patch.name == "runtime-xai-b":
+			t.Fatalf("patches = %+v, want no mutation of the sibling credential file", gotPatches)
+		}
+	}
+	if enables != 1 {
+		t.Fatalf("enable patches for %q = %d in %+v, want exactly one", claimedFixture.fileName, enables, gotPatches)
+	}
+
+	status, reason, updatedAtMS := readQuotaCooldownRow(t, path, claimed.ID)
+	if status != model.QuotaCooldownStatusRecovered {
+		t.Fatalf("claimed cooldown status = %q, want %q", status, model.QuotaCooldownStatusRecovered)
+	}
+	if reason != "" {
+		t.Fatalf("claimed cooldown last_error = %q, want none", reason)
+	}
+	if updatedAtMS <= claimed.UpdatedAtMS {
+		t.Fatalf("claimed cooldown generation = %d, want it advanced past %d", updatedAtMS, claimed.UpdatedAtMS)
+	}
+	siblingStatus, siblingReason, siblingUpdatedAtMS := readQuotaCooldownRow(t, path, sibling.ID)
+	if siblingStatus != model.QuotaCooldownStatusActive || siblingReason != "" || siblingUpdatedAtMS != sibling.UpdatedAtMS {
+		t.Fatalf("sibling cooldown = (%q, %q, %d), want the untouched active generation (%d)", siblingStatus, siblingReason, siblingUpdatedAtMS, sibling.UpdatedAtMS)
+	}
+	if got := readQuotaCooldownRecoverAt(t, path, sibling.ID); got != sibling.RecoverAtMS {
+		t.Fatalf("sibling cooldown recover_at = %d, want untouched %d", got, sibling.RecoverAtMS)
+	}
+}
+
+type failClaimedMarkerQuotaCooldownRepository struct {
+	quotacooldownrepo.Repository
+	fail bool
+	err  error
+}
+
+func (r *failClaimedMarkerQuotaCooldownRepository) MarkClaimedSkipped(ctx context.Context, id int64, claimedUpdatedAtMS int64, reason string) error {
+	if r.fail {
+		return r.err
+	}
+	return r.Repository.MarkClaimedSkipped(ctx, id, claimedUpdatedAtMS, reason)
+}
+
+// TestRateLimitAutoDisableWorkerKeepsClaimedGenerationTerminalWhenMarkerFails
+// covers a database that rejects the terminal marker write after the enable was
+// applied. The claim written before the request keeps the generation terminal,
+// so neither the recovered database, a manual disable, nor a restarted worker
+// can turn stale evidence into another enable.
+func TestRateLimitAutoDisableWorkerKeepsClaimedGenerationTerminalWhenMarkerFails(t *testing.T) {
+	for _, fixture := range quotaEnableFixtures() {
+		t.Run(fixture.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "usage.sqlite")
+			st, err := store.Open(path)
+			if err != nil {
+				t.Fatalf("open store: %v", err)
+			}
+			defer st.Close()
+
+			baseRepository := st.QuotaCooldowns
+			failing := &failClaimedMarkerQuotaCooldownRepository{
+				Repository: baseRepository,
+				fail:       true,
+				err:        errors.New("database is busy"),
+			}
+			st.QuotaCooldowns = failing
+
+			var mu sync.Mutex
+			disabled := true
+			patched := false
+			verifyFailures := 0
+			patches := make([]bool, 0, 2)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+					mu.Lock()
+					// The verification read right after the enable fails once; later
+					// reads see the real credential state again.
+					failOnce := patched && verifyFailures == 0
+					if failOnce {
+						verifyFailures++
+					}
+					current := disabled
+					mu.Unlock()
+					if failOnce {
+						http.Error(w, "verification unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					_ = json.NewEncoder(w).Encode([]map[string]any{fixture.authFilePayload(current)})
+				case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+					var payload struct {
+						Disabled bool `json:"disabled"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					mu.Lock()
+					disabled = payload.Disabled
+					patched = true
+					patches = append(patches, payload.Disabled)
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			ctx := context.Background()
+			now := time.Now()
+			seeded := seedDueQuotaCooldown(t, st, fixture, "evt-marker-failure")
+			worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+				CPAUpstreamURL: server.URL,
+				ManagementKey:  "mgmt",
+			})
+			worker.enableDue(ctx, now)
+
+			mu.Lock()
+			firstPatches := append([]bool(nil), patches...)
+			mu.Unlock()
+			if len(firstPatches) != 1 || firstPatches[0] {
+				t.Fatalf("patches = %v, want exactly the enable request", firstPatches)
+			}
+			// The database recovers and a human disables the credential again.
+			failing.fail = false
+			mu.Lock()
+			disabled = true
+			mu.Unlock()
+
+			followUp := context.Background()
+			worker.enableDue(followUp, now.Add(2*time.Hour))
+			worker.enableDue(followUp, now.Add(4*time.Hour))
+
+			// A restarted worker over the same database must not revive it either.
+			restartedStore, err := store.Open(path)
+			if err != nil {
+				t.Fatalf("reopen store: %v", err)
+			}
+			defer restartedStore.Close()
+			restarted := NewRateLimitAutoDisableWorker(restartedStore, collectorpkg.RuntimeConfig{
+				CPAUpstreamURL: server.URL,
+				ManagementKey:  "mgmt",
+			})
+			restarted.enableDue(followUp, now.Add(6*time.Hour))
+			restarted.enableDue(followUp, now.Add(8*time.Hour))
+
+			mu.Lock()
+			finalPatches := append([]bool(nil), patches...)
+			finalDisabled := disabled
+			mu.Unlock()
+			if len(finalPatches) != 1 {
+				t.Fatalf("patches = %v, want no enable after the failed terminal marker", finalPatches)
+			}
+			if !finalDisabled {
+				t.Fatal("credential ended enabled; the manual disable was overridden")
+			}
+			// Only the claim reason survives the failed detail write.
+			status, reason, _ := readQuotaCooldownRow(t, path, seeded.ID)
+			if status != model.QuotaCooldownStatusSkipped {
+				t.Fatalf("cooldown status = %q, want %q", status, model.QuotaCooldownStatusSkipped)
+			}
+			if !strings.Contains(reason, "manual verification required") {
+				t.Fatalf("cooldown reason = %q, want the claim reason to keep manual verification", reason)
+			}
+			active, err := st.QuotaCooldowns.ListActive(ctx)
+			if err != nil {
+				t.Fatalf("list active cooldowns: %v", err)
+			}
+			if len(active) != 0 {
+				t.Fatalf("active cooldowns = %#v, want none after the claim", active)
+			}
+		})
+	}
+}
+
+type failClaimRecoveryQuotaCooldownRepository struct {
+	quotacooldownrepo.Repository
+	err error
+}
+
+func (r *failClaimRecoveryQuotaCooldownRepository) ClaimRecovery(ctx context.Context, id int64, expectedUpdatedAtMS int64, reason string) (int64, error) {
+	return 0, r.err
+}
+
+func TestRateLimitAutoDisableWorkerDoesNotEnableWithoutClaim(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	st.QuotaCooldowns = &failClaimRecoveryQuotaCooldownRepository{
+		Repository: st.QuotaCooldowns,
+		err:        errors.New("database is busy"),
+	}
+
+	patches := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+			_ = json.NewEncoder(w).Encode([]map[string]any{quotaEnableFixtures()[0].authFilePayload(true)})
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+			patches++
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	now := time.Now()
+	fixture := quotaEnableFixtures()[0]
+	seeded := seedDueQuotaCooldown(t, st, fixture, "evt-claim-failure")
+	worker := NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL,
+		ManagementKey:  "mgmt",
+	})
+	worker.enableDue(ctx, now)
+
+	if patches != 0 {
+		t.Fatalf("patch calls = %d, want none while the claim cannot be persisted", patches)
+	}
+	status, lastError, _ := readQuotaCooldownRow(t, path, seeded.ID)
+	if status != model.QuotaCooldownStatusActive {
+		t.Fatalf("cooldown status = %q, want the claimable active generation", status)
+	}
+	if !strings.Contains(lastError, "database is busy") {
+		t.Fatalf("cooldown last_error = %q, want the claim failure", lastError)
+	}
+	due, err := st.QuotaCooldowns.ListDue(ctx, now.UnixMilli(), 10)
+	if err != nil {
+		t.Fatalf("list due cooldowns: %v", err)
+	}
+	if len(due) != 1 || due[0].ID != seeded.ID {
+		t.Fatalf("due cooldowns = %#v, want the still-retryable generation", due)
+	}
+}
+
+func TestRateLimitAutoDisableWorkerStopsPresentingRejectedCredentialUntilRebound(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var authHeaders []string
+	var mu sync.Mutex
+	disabled := true
+	var worker *RateLimitAutoDisableWorker
+	var rejectOnFirstMidBatchGet atomic.Bool
+	var midBatchURL string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdr := r.Header.Get("Authorization")
+		mu.Lock()
+		authHeaders = append(authHeaders, hdr)
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+			if rejectOnFirstMidBatchGet.CompareAndSwap(true, false) {
+				mu.Unlock()
+				worker.RejectRuntimeConfig(collectorpkg.RuntimeConfig{
+					CPAUpstreamURL: midBatchURL,
+					ManagementKey:  "midbatch-mgmt",
+				})
+				http.Error(w, `{"error":"invalid management key"}`, http.StatusUnauthorized)
+				return
+			}
+			curDisabled := disabled
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode([]map[string]any{quotaEnableFixtures()[0].authFilePayload(curDisabled)})
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+			disabled = false
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			mu.Unlock()
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	midBatchURL = server.URL
+
+	ctx := context.Background()
+	now := time.Now()
+	fixture := quotaEnableFixtures()[0]
+	seeded := seedDueQuotaCooldown(t, st, fixture, "evt-rejected-cred")
+	worker = NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL,
+		ManagementKey:  "rejected-mgmt",
+	})
+	_, genA := worker.setRuntimeConfig(context.Background(), server.URL, "rejected-mgmt")
+	staleCandidateFromGenA := quotaAutoDisableCandidate{
+		ConfigGen:      genA,
+		BaseURL:        server.URL,
+		ManagementKey:  "rejected-mgmt",
+		FileName:       "auth.json",
+		AuthIndex:      "auth-1",
+		DisplayAccount: "auth.json",
+		Provider:       "codex",
+		ReasonCode:     quotaReasonCodexUsageLimit,
+		WindowKind:     "five_hour",
+		ResetAt:        now.Add(10 * time.Minute),
+		EventHash:      "evt-stale-candidate",
+		Reason:         "rate limit",
+	}
+
+	// Retire the rejected credential via the collector rejection hook.
+	worker.RejectRuntimeConfig(collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL,
+		ManagementKey:  "rejected-mgmt",
+	})
+	// An out-of-order UpdateRuntimeConfig carrying the same rejected credential must not re-enable it.
+	worker.UpdateRuntimeConfig(ctx, collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL,
+		ManagementKey:  "rejected-mgmt",
+	})
+	worker.enableDue(ctx, now)
+	worker.handleCandidate(ctx, staleCandidateFromGenA)
+
+	mu.Lock()
+	hitsWhileRejected := len(authHeaders)
+	mu.Unlock()
+	if hitsWhileRejected != 0 {
+		t.Fatalf("CPA requests while credential is rejected = %d (%v), want 0", hitsWhileRejected, authHeaders)
+	}
+
+	// Mid-batch rejection: with 2 due cooldowns under "midbatch-mgmt", if item #1 triggers
+	// RejectRuntimeConfig("midbatch-mgmt"), item #2 in the same enableDue batch must NOT send a 2nd request.
+	fixture2 := quotaEnableFixtures()[1]
+	_ = seedDueQuotaCooldown(t, st, fixture2, "evt-rejected-cred-2")
+	_, _ = worker.setRuntimeConfig(context.Background(), server.URL, "midbatch-mgmt")
+	rejectOnFirstMidBatchGet.Store(true)
+	worker.enableDue(ctx, now)
+	mu.Lock()
+	midBatchHits := append([]string(nil), authHeaders...)
+	authHeaders = nil
+	mu.Unlock()
+	if len(midBatchHits) != 1 || midBatchHits[0] != "Bearer midbatch-mgmt" {
+		t.Fatalf("mid-batch CPA requests = %v, want exactly 1 request before rejection halted batch", midBatchHits)
+	}
+
+	// Rebinding to a new credential restores recovery, while draining the old genA candidate
+	// AFTER rebind still drops it without ever presenting "rejected-mgmt".
+	worker.UpdateRuntimeConfig(ctx, collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL,
+		ManagementKey:  "rebound-mgmt",
+	})
+	worker.handleCandidate(ctx, staleCandidateFromGenA)
+
+	status, _, _ := readQuotaCooldownRow(t, path, seeded.ID)
+	if status != model.QuotaCooldownStatusRecovered {
+		t.Fatalf("cooldown status after rebind = %q, want %q", status, model.QuotaCooldownStatusRecovered)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(authHeaders) == 0 {
+		t.Fatal("expected recovery requests after credential rebind")
+	}
+	for _, got := range authHeaders {
+		if got != "Bearer rebound-mgmt" {
+			t.Fatalf("Authorization header after rebind = %q, want Bearer rebound-mgmt (stale candidate leaked?)", got)
+		}
+	}
+}
+
+func TestRateLimitAutoDisableWorkerSkipsFollowUpVerificationAndPreservesTerminalClaimWhenRejectedDuringPatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	type recordedReq struct {
+		method string
+		path   string
+		auth   string
+	}
+	var reqs []recordedReq
+	var mu sync.Mutex
+	disabled := true
+	var worker *RateLimitAutoDisableWorker
+	var srvURL string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs = append(reqs, recordedReq{
+			method: r.Method,
+			path:   r.URL.Path,
+			auth:   r.Header.Get("Authorization"),
+		})
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+			curDisabled := disabled
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode([]map[string]any{quotaEnableFixtures()[0].authFilePayload(curDisabled)})
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+			disabled = false
+			mu.Unlock()
+			// Rejection arrives from another probe while this enable PATCH is in flight and succeeds.
+			worker.RejectRuntimeConfig(collectorpkg.RuntimeConfig{
+				CPAUpstreamURL: srvURL,
+				ManagementKey:  "inflight-patch-mgmt",
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			mu.Unlock()
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	srvURL = server.URL
+
+	ctx := context.Background()
+	now := time.Now()
+	fixture := quotaEnableFixtures()[0]
+	seeded := seedDueQuotaCooldown(t, st, fixture, "evt-inflight-patch-reject")
+	worker = NewRateLimitAutoDisableWorker(st, collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: server.URL,
+		ManagementKey:  "inflight-patch-mgmt",
+	})
+	worker.enableDue(ctx, now)
+
+	mu.Lock()
+	gotReqs := append([]recordedReq(nil), reqs...)
+	mu.Unlock()
+	if len(gotReqs) != 2 ||
+		gotReqs[0].method != http.MethodGet || gotReqs[0].path != "/v8/management/credentials" ||
+		gotReqs[1].method != http.MethodPatch || gotReqs[1].path != "/v8/management/credentials/status" {
+		t.Fatalf("requests = %+v, want only pre-claim GET + enable PATCH with zero post-rejection follow-up GET/PATCH", gotReqs)
+	}
+
+	status, reason, _ := readQuotaCooldownRow(t, path, seeded.ID)
+	if status != model.QuotaCooldownStatusSkipped {
+		t.Fatalf("cooldown status after in-flight PATCH rejection = %q (reason=%q), want %q (terminal claim preserved)", status, reason, model.QuotaCooldownStatusSkipped)
+	}
+}
+
+func claudeCooldownTestEvent(now time.Time) usage.Event {
+	return usage.Event{EventHash: "claude-event", TimestampMS: now.UnixMilli(), Failed: true, FailStatusCode: 429,
+		Provider: "claude", AuthType: "oauth", AuthFileSnapshot: "claude.json", AuthIndex: "claude-index",
+		AccountSnapshot: " Team Claude ", ResponseMetadata: &usage.ResponseHeaderMetadata{ClaudeQuota: &usage.ClaudeHeaderQuotaMetadata{
+			FiveHour: &usage.ClaudeHeaderQuotaWindow{Status: "rejected", ResetAtMS: now.Add(5*time.Hour + time.Second).UnixMilli()},
+			SevenDay: &usage.ClaudeHeaderQuotaWindow{Status: "rejected", ResetAtMS: now.Add(7*24*time.Hour + time.Minute).UnixMilli()},
+		}},
+	}
+}
+
+func TestClaudeQuotaCandidateRequiresAllRejectedSharedWindowResets(t *testing.T) {
+	now := time.Unix(1794538800, 0)
+	base := claudeCooldownTestEvent(now)
+	candidate, ok := quotaAutoDisableCandidateFromEvent(base, "http://cpa", "key", now)
+	if !ok || candidate.Owner != model.QuotaCooldownOwnerClaudeUsage429 || candidate.ReasonCode != "claude_shared_quota_exhausted" || candidate.WindowKind != "weekly" || candidate.ResetAt.UnixMilli() != base.ResponseMetadata.ClaudeQuota.SevenDay.ResetAtMS+30000 || candidate.AccountSnapshot != "team claude" {
+		t.Fatalf("candidate: %+v / %v", candidate, ok)
+	}
+	var evidence usage.ClaudeHeaderQuotaMetadata
+	if err := json.Unmarshal([]byte(candidate.EvidenceJSON), &evidence); err != nil || evidence.FiveHour.ResetAtMS != candidate.ClaudeValidUntilMS || evidence.SevenDay.ResetAtMS+30000 != candidate.ResetAt.UnixMilli() {
+		t.Fatalf("evidence: %s / %v", candidate.EvidenceJSON, err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*usage.Event, *usage.ClaudeHeaderQuotaMetadata)
+	}{
+		{"future observation and reset", func(e *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			e.TimestampMS += int64((48 * time.Hour) / time.Millisecond)
+			q.FiveHour.ResetAtMS += int64((48 * time.Hour) / time.Millisecond)
+			q.SevenDay.ResetAtMS += int64((48 * time.Hour) / time.Millisecond)
+		}},
+		{"not failed", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.Failed = false }},
+		{"200", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.FailStatusCode = 200 }},
+		{"403", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.FailStatusCode = 403 }},
+		{"499", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.FailStatusCode = 499 }},
+		{"API key", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.AuthType = "api-key" }},
+		{"missing OAuth", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.AuthType = "" }},
+		{"custom URL", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) {
+			e.RawJSON = `{"metadata":{"base_url":"https://anthropic.example"}}`
+		}},
+		{"missing index", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.AuthIndex = "" }},
+		{"missing event time", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.TimestampMS = 0 }},
+		{"missing five-hour reset", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			q.FiveHour.ResetAtMS = 0
+			q.UnifiedResetAtMS = now.Add(time.Hour).UnixMilli()
+		}},
+		{"out-of-bounds five-hour reset", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			q.FiveHour.ResetAtMS = now.Add(5*time.Hour + 121*time.Second).UnixMilli()
+		}},
+		{"out-of-bounds weekly reset", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			q.SevenDay.ResetAtMS = now.Add(7*24*time.Hour + 121*time.Second).UnixMilli()
+		}},
+		{"expired reset", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) { q.SevenDay.ResetAtMS = now.UnixMilli() }},
+		{"overage only", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			q.OverageStatus, q.OverageResetAtMS = "rejected", q.SevenDay.ResetAtMS
+			q.FiveHour, q.SevenDay = nil, nil
+		}},
+		{"OI only", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			q.SevenDayOIStatus, q.SevenDayOIResetAtMS = "rejected", q.SevenDay.ResetAtMS
+			q.FiveHour, q.SevenDay = nil, nil
+		}},
+		{"unified only", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			q.UnifiedStatus, q.UnifiedResetAtMS = "rejected", q.SevenDay.ResetAtMS
+			q.FiveHour, q.SevenDay = nil, nil
+		}},
+		{"full without rejection", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			full := 100.0
+			q.FiveHour.UsedPercent, q.FiveHour.Status, q.SevenDay.Status = &full, "allowed_warning", "allowed"
+		}},
+		{"rate limited without window", func(e *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			e.FailSummary = "RPM / TPM / fast mode"
+			q.FiveHour, q.SevenDay = nil, nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := claudeCooldownTestEvent(now)
+			tc.change(&event, event.ResponseMetadata.ClaudeQuota)
+			if candidate, ok := quotaAutoDisableCandidateFromEvent(event, "http://cpa", "key", now); ok {
+				t.Fatalf("invalid candidate qualified: %+v", candidate)
+			}
+		})
+	}
+	base.ResponseMetadata.ClaudeQuota.SevenDay.Status = "allowed"
+	candidate, ok = quotaAutoDisableCandidateFromEvent(base, "http://cpa", "key", now)
+	if !ok || candidate.WindowKind != "five_hour" || candidate.ResetAt.UnixMilli() != base.ResponseMetadata.ClaudeQuota.FiveHour.ResetAtMS+30000 {
+		t.Fatalf("only rejected window counts: %+v", candidate)
+	}
+}
+
+func TestClaudeCooldownDisablesOnceAndRecoversDueOrConditionally(t *testing.T) {
+	for _, mode := range []string{"due", "conditional", "new-generation-during-enable", "switch-off", "lost-disable-ack"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "usage.sqlite")
+			st, err := store.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			var disabled atomic.Bool
+			var patches atomic.Int32
+			var liveAccount atomic.Value
+			var quotaState atomic.Int32
+			liveAccount.Store("  TEAM CLAUDE ")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+					_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "runtime-claude", "name": "claude.json", "auth_index": "claude-index", "provider": "claude", "account_type": "oauth", "email": liveAccount.Load(), "disabled": disabled.Load()}})
+				case r.Method == http.MethodPost && r.URL.Path == "/v8/management/requests/api-call":
+					payload := `{"five_hour":{"utilization":20},"seven_day":{"utilization":30}}`
+					if quotaState.Load() == 1 {
+						payload = `{"five_hour":{"utilization":20}}`
+					} else if quotaState.Load() == 2 {
+						payload = `{"five_hour":{"utilization":20},"seven_day":{"utilization":100}}`
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"status_code": 200, "body": payload})
+				case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+					var payload struct {
+						Name, AuthIndex string
+						Disabled        bool
+					}
+					var raw map[string]json.RawMessage
+					if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+						t.Error(err)
+						w.WriteHeader(400)
+						return
+					}
+					_ = json.Unmarshal(raw["name"], &payload.Name)
+					_ = json.Unmarshal(raw["auth_index"], &payload.AuthIndex)
+					_ = json.Unmarshal(raw["disabled"], &payload.Disabled)
+					if payload.Name != "runtime-claude" || payload.AuthIndex != "claude-index" {
+						t.Errorf("wrong mutation locator: %+v", payload)
+						w.WriteHeader(400)
+						return
+					}
+					patches.Add(1)
+					disabled.Store(payload.Disabled)
+					if payload.Disabled && mode == "lost-disable-ack" {
+						http.Error(w, "disable outcome not acknowledged", http.StatusBadGateway)
+						return
+					}
+					if !payload.Disabled && mode == "new-generation-during-enable" {
+						_, err := st.UpsertQuotaCooldown(ctx, model.QuotaCooldownUpsert{AuthFileName: "claude.json", AuthIndex: "claude-index", Provider: "claude", AccountSnapshot: "team claude", Owner: model.QuotaCooldownOwnerClaudeUsage429, EventHash: "in-flight-429", RecoverAtMS: time.Now().Add(time.Hour).UnixMilli()})
+						if err != nil {
+							t.Error(err)
+						}
+					}
+					_, _ = io.WriteString(w, `{"status":"ok"}`)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+			cfg := collectorpkg.RuntimeConfig{CPAUpstreamURL: srv.URL, ManagementKey: "test"}
+			worker := NewRateLimitAutoDisableWorker(st, cfg)
+			now := time.Now()
+			event := claudeCooldownTestEvent(now)
+			worker.HandleUsageEvents(ctx, cfg, []usage.Event{event})
+			select {
+			case candidate := <-worker.jobs:
+				if mode == "switch-off" {
+					worker.claudeAdmission = func(context.Context) bool { return false }
+				}
+				worker.handleCandidate(ctx, candidate)
+				worker.handleCandidate(ctx, candidate)
+			default:
+				t.Fatal("live event not queued")
+			}
+			rows, err := st.QuotaCooldowns.ListActive(ctx)
+			if mode == "switch-off" {
+				if err != nil || len(rows) != 0 || disabled.Load() || patches.Load() != 0 {
+					t.Fatalf("queued disable ignored policy change: rows=%+v patches=%d err=%v", rows, patches.Load(), err)
+				}
+				return
+			}
+			if err != nil || len(rows) != 1 || !disabled.Load() || patches.Load() != 1 {
+				t.Fatalf("disable: rows=%+v patches=%d err=%v", rows, patches.Load(), err)
+			}
+			row := rows[0]
+			if mode == "lost-disable-ack" {
+				if row.ReasonCode != model.QuotaCooldownReasonClaudeDisablePending || !row.PreDisabledState {
+					t.Fatalf("uncertain disable must have a durable record without enable authority: %+v", row)
+				}
+				restarted := NewRateLimitAutoDisableWorker(st, cfg)
+				restarted.enableDue(ctx, time.UnixMilli(row.RecoverAtMS))
+				if !disabled.Load() || patches.Load() != 1 {
+					t.Fatal("uncertain disable granted automatic enable authority")
+				}
+				return
+			}
+			if row.AccountSnapshot != "team claude" || row.RecoverAtMS != event.ResponseMetadata.ClaudeQuota.SevenDay.ResetAtMS+30000 || row.EventHash != event.EventHash || row.Owner != model.QuotaCooldownOwnerClaudeUsage429 {
+				t.Fatalf("persisted ownership: %+v", row)
+			}
+			if mode == "due" {
+				worker.enableDue(ctx, time.UnixMilli(row.RecoverAtMS-1))
+				if !disabled.Load() || patches.Load() != 1 {
+					t.Fatal("enabled before due time")
+				}
+				worker.enableDue(ctx, time.UnixMilli(row.RecoverAtMS))
+			} else {
+				expect := model.QuotaCooldownRecoveryExpectation{ID: row.ID, UpdatedAtMS: row.UpdatedAtMS, Conditional: true, AccountSnapshot: " TEAM CLAUDE "}
+				for _, check := range []struct {
+					name, file, index, live, snapshot string
+					version                           int64
+				}{
+					{"generation", row.AuthFileName, row.AuthIndex, "team claude", expect.AccountSnapshot, row.UpdatedAtMS + 1},
+					{"file", "other.json", row.AuthIndex, "team claude", expect.AccountSnapshot, row.UpdatedAtMS},
+					{"index", row.AuthFileName, "other-index", "team claude", expect.AccountSnapshot, row.UpdatedAtMS},
+					{"stored snapshot", row.AuthFileName, row.AuthIndex, "team claude", "other", row.UpdatedAtMS},
+					{"live snapshot", row.AuthFileName, row.AuthIndex, "other", expect.AccountSnapshot, row.UpdatedAtMS},
+					{"live snapshot disappeared", row.AuthFileName, row.AuthIndex, "", expect.AccountSnapshot, row.UpdatedAtMS},
+					{"missing expected snapshot", row.AuthFileName, row.AuthIndex, "team claude", "", row.UpdatedAtMS},
+				} {
+					liveAccount.Store(check.live)
+					wrong := expect
+					wrong.AccountSnapshot, wrong.UpdatedAtMS = check.snapshot, check.version
+					if got, err := worker.RecoverOwnedCooldown(ctx, check.file, check.index, "claude", &wrong); got || err != nil {
+						t.Fatalf("%s: recovered=%v err=%v", check.name, got, err)
+					}
+					if current, ok, err := st.QuotaCooldowns.GetActiveByID(ctx, row.ID); err != nil || !ok || current.UpdatedAtMS != row.UpdatedAtMS || patches.Load() != 1 {
+						t.Fatalf("%s changed ownership: %+v / %v", check.name, current, err)
+					}
+				}
+				liveAccount.Store("Team Claude")
+				for _, state := range []int32{1, 2} {
+					quotaState.Store(state)
+					if got, err := worker.RecoverOwnedCooldown(ctx, row.AuthFileName, row.AuthIndex, "claude", &expect); got || err != nil || patches.Load() != 1 || !disabled.Load() {
+						t.Fatalf("incomplete/exhausted quota enabled the credential: state=%d recovered=%t err=%v", state, got, err)
+					}
+				}
+				quotaState.Store(0)
+				got, err := worker.RecoverOwnedCooldown(ctx, row.AuthFileName, row.AuthIndex, "claude", &expect)
+				if mode == "new-generation-during-enable" {
+					if got || !disabled.Load() || patches.Load() != 3 {
+						t.Fatalf("new 429 lost: recovered=%t disabled=%t patches=%d err=%v", got, disabled.Load(), patches.Load(), err)
+					}
+					active, err := st.QuotaCooldowns.ListActive(ctx)
+					if err != nil || len(active) != 1 || active[0].EventHash != "in-flight-429" {
+						t.Fatalf("new 429 ownership: %+v / %v", active, err)
+					}
+					return
+				}
+				if !got || err != nil {
+					t.Fatalf("conditional recovery=%t / %v", got, err)
+				}
+			}
+			status, _, _ := readQuotaCooldownRow(t, path, row.ID)
+			if disabled.Load() || patches.Load() != 2 || status != model.QuotaCooldownStatusRecovered {
+				t.Fatalf("recovery: disabled=%t patches=%d status=%s", disabled.Load(), patches.Load(), status)
+			}
+		})
+	}
+}
+
+func TestClaudeCooldownSkipsUnverifiedOrPreDisabledCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name, authType, baseURL, email, modtime string
+		disabled                                bool
+	}{
+		{"OAuth missing", "", "", "team claude", "", false},
+		{"API key", "api_key", "", "team claude", "", false},
+		{"custom host", "oauth", "https://other.example", "team claude", "", false},
+		{"manual disable", "oauth", "", "team claude", "", true},
+		{"replaced account", "oauth", "", "other claude", "", false},
+		{"replaced modtime after event", "oauth", "", "team claude", time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					t.Errorf("unexpected mutation: %s", r.Method)
+					w.WriteHeader(500)
+					return
+				}
+				row := map[string]any{"id": "runtime-claude", "name": "claude.json", "auth_index": "claude-index", "provider": "claude", "auth_type": tc.authType, "email": tc.email, "disabled": tc.disabled, "attributes": map[string]string{"base_url": tc.baseURL}}
+				if tc.modtime != "" {
+					row["modtime"] = tc.modtime
+				}
+				_ = json.NewEncoder(w).Encode([]map[string]any{row})
+			}))
+			defer srv.Close()
+			cfg := collectorpkg.RuntimeConfig{CPAUpstreamURL: srv.URL, ManagementKey: "test"}
+			worker := NewRateLimitAutoDisableWorker(st, cfg)
+			ctx := context.Background()
+			worker.HandleUsageEvents(ctx, cfg, []usage.Event{claudeCooldownTestEvent(time.Now())})
+			select {
+			case candidate := <-worker.jobs:
+				worker.handleCandidate(ctx, candidate)
+			default:
+				t.Fatal("valid event not queued")
+			}
+			if rows, err := st.QuotaCooldowns.ListActive(ctx); err != nil || len(rows) != 0 {
+				t.Fatalf("unexpected ownership: %+v / %v", rows, err)
+			}
+		})
+	}
 }

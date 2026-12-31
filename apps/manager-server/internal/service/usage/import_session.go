@@ -12,6 +12,7 @@ import (
 	"hash"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -19,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 )
 
 type ImportSessionStatus string
@@ -35,20 +38,30 @@ const (
 type ImportSessionErrorCode string
 
 const (
-	ImportSessionErrorInvalidRequest ImportSessionErrorCode = "usage_import_session_invalid_request"
-	ImportSessionErrorNotFound       ImportSessionErrorCode = "usage_import_session_not_found"
-	ImportSessionErrorConflict       ImportSessionErrorCode = "usage_import_session_conflict"
-	ImportSessionErrorTooLarge       ImportSessionErrorCode = "usage_import_session_too_large"
-	ImportSessionErrorQuotaExceeded  ImportSessionErrorCode = "usage_import_session_quota_exceeded"
-	ImportSessionErrorLimitExceeded  ImportSessionErrorCode = "usage_import_session_limit_exceeded"
-	ImportSessionErrorFileMismatch   ImportSessionErrorCode = "usage_import_session_file_mismatch"
-	ImportSessionErrorUnavailable    ImportSessionErrorCode = "usage_import_session_unavailable"
+	ImportSessionErrorInvalidRequest  ImportSessionErrorCode = "usage_import_session_invalid_request"
+	ImportSessionErrorNotFound        ImportSessionErrorCode = "usage_import_session_not_found"
+	ImportSessionErrorConflict        ImportSessionErrorCode = "usage_import_session_conflict"
+	ImportSessionErrorTooLarge        ImportSessionErrorCode = "usage_import_session_too_large"
+	ImportSessionErrorQuotaExceeded   ImportSessionErrorCode = "usage_import_session_quota_exceeded"
+	ImportSessionErrorLimitExceeded   ImportSessionErrorCode = "usage_import_session_limit_exceeded"
+	ImportSessionErrorFileMismatch    ImportSessionErrorCode = "usage_import_session_file_mismatch"
+	ImportSessionErrorUnavailable     ImportSessionErrorCode = "usage_import_session_unavailable"
+	ImportSessionErrorTrialHoldActive ImportSessionErrorCode = ImportSessionErrorCode(middleware.TrialHoldErrorCode)
 )
 
 type ImportSessionError struct {
-	Code    ImportSessionErrorCode
-	Message string
-	err     error
+	Code       ImportSessionErrorCode
+	Message    string
+	HTTPStatus int
+	err        error
+}
+
+func newImportSessionTrialHoldError() error {
+	return &ImportSessionError{
+		Code:       ImportSessionErrorTrialHoldActive,
+		Message:    middleware.TrialHoldErrorMessage,
+		HTTPStatus: http.StatusServiceUnavailable,
+	}
 }
 
 func (e *ImportSessionError) Error() string {
@@ -181,6 +194,10 @@ type importSessionManager struct {
 	initErr        error
 	started        bool
 	rootCtx        context.Context
+	stopping       bool
+	stopCtx        context.Context
+	stopCancel     context.CancelFunc
+	wg             sync.WaitGroup
 }
 
 type importSessionImporter func(context.Context, io.Reader) (ImportResult, error)
@@ -194,16 +211,33 @@ func newImportSessionManager(config ImportSessionConfig) *importSessionManager {
 	if config.Now == nil {
 		config.Now = time.Now
 	}
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	return &importSessionManager{
 		config:         config,
 		sessions:       make(map[string]*importSessionState),
 		cleanupPending: make(map[string]struct{}),
+		stopCtx:        stopCtx,
+		stopCancel:     stopCancel,
 	}
+}
+
+func (m *importSessionManager) checkAcceptingLocked() error {
+	if m.stopping {
+		return newImportSessionError(
+			ImportSessionErrorUnavailable,
+			"usage import sessions are shutting down",
+			nil,
+		)
+	}
+	return nil
 }
 
 func (m *importSessionManager) Start(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkAcceptingLocked(); err != nil {
+		return err
+	}
 	if err := m.ensureInitializedLocked(); err != nil {
 		return err
 	}
@@ -219,8 +253,70 @@ func (m *importSessionManager) Start(ctx context.Context) error {
 	if interval < time.Second {
 		interval = time.Second
 	}
-	go m.cleanupLoop(ctx, interval)
+	loopCtx, loopCancel := context.WithCancel(ctx)
+	stopAfter := context.AfterFunc(m.stopCtx, loopCancel)
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		defer stopAfter()
+		defer loopCancel()
+		m.cleanupLoop(loopCtx, interval)
+	}()
 	return nil
+}
+
+func (m *importSessionManager) StopAndWait(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.mu.Lock()
+	m.stopping = true
+	stopCancel := m.stopCancel
+	cancels := make([]context.CancelFunc, 0, len(m.sessions)*2)
+	closers := make([]io.Closer, 0, len(m.sessions))
+	for _, state := range m.sessions {
+		if state == nil {
+			continue
+		}
+		if state.cancel != nil {
+			cancels = append(cancels, state.cancel)
+		}
+		if state.chunkCancel != nil {
+			cancels = append(cancels, state.chunkCancel)
+		}
+		if state.chunkClose != nil {
+			closers = append(closers, state.chunkClose)
+		}
+	}
+	m.mu.Unlock()
+
+	if stopCancel != nil {
+		stopCancel()
+	}
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, closer := range closers {
+		_ = closer.Close()
+	}
+	if ctx.Done() == nil {
+		m.wg.Wait()
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (m *importSessionManager) cleanupLoop(ctx context.Context, interval time.Duration) {
@@ -247,8 +343,16 @@ func (m *importSessionManager) Create(
 	if err := ctx.Err(); err != nil {
 		return ImportSession{}, err
 	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return ImportSession{}, newImportSessionTrialHoldError()
+	}
+	defer done()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkAcceptingLocked(); err != nil {
+		return ImportSession{}, err
+	}
 	if err := m.ensureInitializedLocked(); err != nil {
 		return ImportSession{}, err
 	}
@@ -361,12 +465,39 @@ func (m *importSessionManager) Get(ctx context.Context, id string) (ImportSessio
 	if err := ctx.Err(); err != nil {
 		return ImportSession{}, err
 	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if !blocked {
+		defer done()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	nowMS := m.nowMS()
+	if blocked {
+		sessions, err := m.snapshotSessionsReadOnlyLocked(nowMS)
+		if err != nil {
+			return ImportSession{}, err
+		}
+		if !validImportSessionID(id) {
+			return ImportSession{}, newImportSessionError(
+				ImportSessionErrorNotFound,
+				"usage import session not found",
+				nil,
+			)
+		}
+		session, ok := sessions[id]
+		if !ok {
+			return ImportSession{}, newImportSessionError(
+				ImportSessionErrorNotFound,
+				"usage import session not found",
+				nil,
+			)
+		}
+		return cloneImportSession(session), nil
+	}
 	if err := m.ensureInitializedLocked(); err != nil {
 		return ImportSession{}, err
 	}
-	m.cleanupExpiredForRequestLocked(m.nowMS())
+	m.cleanupExpiredForRequestLocked(nowMS)
 	state, err := m.findSessionLocked(id)
 	if err != nil {
 		return ImportSession{}, err
@@ -390,6 +521,11 @@ func (m *importSessionManager) ValidatePrefix(ctx context.Context, id, prefixSHA
 			nil,
 		)
 	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return ImportSession{}, newImportSessionTrialHoldError()
+	}
+	defer done()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ensureInitializedLocked(); err != nil {
@@ -478,20 +614,54 @@ func (m *importSessionManager) List(ctx context.Context, options ImportSessionLi
 		return ImportSessionList{}, err
 	}
 
+	done, blocked := middleware.BeginBackgroundMutation()
+	if !blocked {
+		defer done()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.ensureInitializedLocked(); err != nil {
-		return ImportSessionList{}, err
-	}
-	m.cleanupExpiredForRequestLocked(m.nowMS())
+	nowMS := m.nowMS()
 	all := make([]ImportSession, 0, len(m.sessions))
 	statusCounts := make(map[ImportSessionStatus]int)
-	for _, state := range m.sessions {
-		statusCounts[state.session.Status]++
-		if status != "" && state.session.Status != status {
-			continue
+	activeCount := 0
+	if blocked {
+		sessions, err := m.snapshotSessionsReadOnlyLocked(nowMS)
+		if err != nil {
+			return ImportSessionList{}, err
 		}
-		all = append(all, cloneImportSession(state.session))
+		if m.initialized {
+			for _, state := range m.sessions {
+				if state == nil || importSessionStateExpired(state, nowMS) {
+					continue
+				}
+				if state.chunkInProgress || state.cancel != nil || state.cancelRequested || sessionReservesDisk(state.session) {
+					activeCount++
+				}
+			}
+		}
+		for _, session := range sessions {
+			if !m.initialized && (session.cancelRequested || sessionReservesDisk(session)) {
+				activeCount++
+			}
+			statusCounts[session.Status]++
+			if status != "" && session.Status != status {
+				continue
+			}
+			all = append(all, cloneImportSession(session))
+		}
+	} else {
+		if err := m.ensureInitializedLocked(); err != nil {
+			return ImportSessionList{}, err
+		}
+		m.cleanupExpiredForRequestLocked(nowMS)
+		activeCount = m.activeSessionCountLocked()
+		for _, state := range m.sessions {
+			statusCounts[state.session.Status]++
+			if status != "" && state.session.Status != status {
+				continue
+			}
+			all = append(all, cloneImportSession(state.session))
+		}
 	}
 	sort.Slice(all, func(i, j int) bool {
 		if all[i].UpdatedAtMS != all[j].UpdatedAtMS {
@@ -526,7 +696,7 @@ func (m *importSessionManager) List(ctx context.Context, options ImportSessionLi
 		Total:          total,
 		StatusCounts:   statusCounts,
 		NextCursor:     nextCursor,
-		ActiveSessions: m.activeSessionCountLocked(),
+		ActiveSessions: activeCount,
 		MaxSessions:    m.config.MaxSessions,
 		ChunkSizeBytes: m.config.ChunkSizeBytes,
 		DiskQuotaBytes: m.config.DiskQuotaBytes,
@@ -589,7 +759,16 @@ func (m *importSessionManager) WriteChunk(
 	if err := ctx.Err(); err != nil {
 		return ImportSession{}, err
 	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return ImportSession{}, newImportSessionTrialHoldError()
+	}
+	defer done()
 	m.mu.Lock()
+	if err := m.checkAcceptingLocked(); err != nil {
+		m.mu.Unlock()
+		return ImportSession{}, err
+	}
 	if err := m.ensureInitializedLocked(); err != nil {
 		m.mu.Unlock()
 		return ImportSession{}, err
@@ -713,7 +892,9 @@ func (m *importSessionManager) WriteChunk(
 		state.chunkClose = closer
 	}
 	state.chunkDone = chunkDone
+	m.wg.Add(1)
 	m.mu.Unlock()
+	defer m.wg.Done()
 
 	limited := &io.LimitedReader{R: &contextReader{ctx: chunkCtx, reader: reader}, N: maxChunkBytes + 1}
 	if state.prefixHash == nil {
@@ -839,8 +1020,21 @@ func (m *importSessionManager) Complete(
 	if err := ctx.Err(); err != nil {
 		return ImportSession{}, err
 	}
+	bgDone, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return ImportSession{}, newImportSessionTrialHoldError()
+	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			bgDone()
+		}
+	}()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkAcceptingLocked(); err != nil {
+		return ImportSession{}, err
+	}
 	if err := m.ensureInitializedLocked(); err != nil {
 		return ImportSession{}, err
 	}
@@ -926,13 +1120,21 @@ func (m *importSessionManager) Complete(
 	}
 	rootCtx := m.rootCtx
 	if rootCtx == nil {
-		rootCtx = context.Background()
+		rootCtx = m.stopCtx
 	}
 	processingCtx, cancel := context.WithCancel(rootCtx)
+	stopAfter := context.AfterFunc(m.stopCtx, cancel)
 	state.session = next
 	state.cancel = cancel
 	state.cancelRequested = false
-	go m.runImport(id, dataPath, processingCtx, importer)
+	m.wg.Add(1)
+	transferred = true
+	go func() {
+		defer bgDone()
+		defer m.wg.Done()
+		defer stopAfter()
+		m.runImport(id, dataPath, processingCtx, importer)
+	}()
 	return cloneImportSession(next), nil
 }
 
@@ -940,6 +1142,11 @@ func (m *importSessionManager) Cancel(ctx context.Context, id string) (ImportSes
 	if err := ctx.Err(); err != nil {
 		return ImportSession{}, err
 	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return ImportSession{}, newImportSessionTrialHoldError()
+	}
+	defer done()
 	m.mu.Lock()
 	if err := m.ensureInitializedLocked(); err != nil {
 		m.mu.Unlock()
@@ -1033,6 +1240,11 @@ func (m *importSessionManager) CleanupExpired(ctx context.Context) (int, error) 
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return 0, nil
+	}
+	defer done()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ensureInitializedLocked(); err != nil {
@@ -1389,8 +1601,7 @@ func (m *importSessionManager) cleanupExpiredLocked(nowMS int64) (int, error) {
 		delete(m.cleanupPending, id)
 	}
 	for id, state := range m.sessions {
-		if state.chunkInProgress || state.cancel != nil || state.session.Status == ImportSessionStatusProcessing ||
-			state.session.ExpiresAtMS <= 0 || nowMS < state.session.ExpiresAtMS {
+		if !importSessionStateExpired(state, nowMS) {
 			continue
 		}
 		if err := m.removeSessionFiles(id, true); err != nil {
@@ -1411,9 +1622,106 @@ func (m *importSessionManager) cleanupExpiredLocked(nowMS int64) (int, error) {
 }
 
 func (m *importSessionManager) cleanupExpiredForRequestLocked(nowMS int64) {
+	// Callers (Create, ValidatePrefix, WriteChunk, Complete, Cancel, and unblocked Get/List)
+	// already hold a BeginBackgroundMutation lease through completion.
 	if _, err := m.cleanupExpiredLocked(nowMS); err != nil {
 		log.Printf("cleanup usage import sessions during request: %v", err)
 	}
+}
+func importSessionStateExpired(state *importSessionState, nowMS int64) bool {
+	if state == nil || state.chunkInProgress || state.cancel != nil || state.session.Status == ImportSessionStatusProcessing {
+		return false
+	}
+	return state.session.ExpiresAtMS > 0 && nowMS >= state.session.ExpiresAtMS
+}
+
+
+func (m *importSessionManager) snapshotSessionsReadOnlyLocked(nowMS int64) (map[string]ImportSession, error) {
+	if m.initialized {
+		if m.initErr != nil {
+			return nil, m.initErr
+		}
+		out := make(map[string]ImportSession, len(m.sessions))
+		for id, state := range m.sessions {
+			if state == nil || importSessionStateExpired(state, nowMS) {
+				continue
+			}
+			out[id] = cloneImportSession(state.session)
+		}
+		return out, nil
+	}
+	if strings.TrimSpace(m.config.Directory) == "" || m.config.ChunkSizeBytes <= 0 ||
+		m.config.DiskQuotaBytes <= 0 || m.config.MaxSessions <= 0 || m.config.TTL <= 0 {
+		return nil, newImportSessionError(
+			ImportSessionErrorUnavailable,
+			"usage import session configuration is invalid",
+			nil,
+		)
+	}
+	directoryInfo, err := os.Lstat(m.config.Directory)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return map[string]ImportSession{}, nil
+		}
+		return nil, newImportSessionError(
+			ImportSessionErrorUnavailable,
+			"validate usage import session directory",
+			err,
+		)
+	}
+	if directoryInfo.Mode()&os.ModeSymlink != 0 || !directoryInfo.IsDir() {
+		return nil, newImportSessionError(
+			ImportSessionErrorUnavailable,
+			"validate usage import session directory",
+			errors.New("path is not a directory"),
+		)
+	}
+	entries, err := os.ReadDir(m.config.Directory)
+	if err != nil {
+		return nil, newImportSessionError(
+			ImportSessionErrorUnavailable,
+			"read usage import session directory",
+			err,
+		)
+	}
+	out := make(map[string]ImportSession)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".json")
+		if !validImportSessionID(id) {
+			continue
+		}
+		metadataPath := filepath.Join(m.config.Directory, name)
+		info, statErr := os.Lstat(metadataPath)
+		if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		data, readErr := os.ReadFile(metadataPath)
+		var metadata importSessionMetadata
+		if readErr != nil || json.Unmarshal(data, &metadata) != nil {
+			continue
+		}
+		session := metadata.ImportSession
+		session.resumeKey = strings.TrimSpace(metadata.ResumeKey)
+		session.cancelRequested = metadata.CancelRequested
+		if session.ID != id ||
+			session.SizeBytes <= 0 || session.ReceivedBytes < 0 || session.ReceivedBytes > session.SizeBytes ||
+			!validImportSessionStatus(session.Status) ||
+			(session.resumeKey != "" && !validImportSessionToken(session.resumeKey)) {
+			continue
+		}
+		if session.ExpiresAtMS > 0 && nowMS >= session.ExpiresAtMS && session.Status != ImportSessionStatusProcessing {
+			continue
+		}
+		if session.cancelRequested && session.Status != ImportSessionStatusProcessing {
+			continue
+		}
+		out[id] = cloneImportSession(session)
+	}
+	return out, nil
 }
 
 func (m *importSessionManager) finishChunkLocked(state *importSessionState) {

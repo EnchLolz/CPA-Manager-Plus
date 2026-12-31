@@ -5,17 +5,15 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"path/filepath"
 	"strings"
-	"time"
 )
 
 var errNonCanonicalProxyRequestPath = errors.New("proxy request path must be canonical")
 
 // IsCanonicalProxyRequest enforces the unified Proxy Path Canonicalization
 // contract before route classification, auth/permission dispatch, body
-// rewriting, mutation guards, saved management-key injection, or upstream
-// forwarding.
+// rewriting, mutation guards/fences, saved management-key injection, or
+// upstream forwarding.
 //
 // A request is canonical only when:
 //  1. r and r.URL are non-nil and r.URL.Path is a rooted, non-empty ASCII path
@@ -28,7 +26,7 @@ var errNonCanonicalProxyRequestPath = errors.New("proxy request path must be can
 //     prior to "?" matches r.URL.Path byte-for-byte (supporting both origin-form
 //     "/path" and RFC 7230 / httptest absolute-form "scheme://host/path").
 func IsCanonicalProxyRequest(r *http.Request) bool {
-	if r == nil || r.URL == nil || !isCanonicalRequestPath(r.URL) {
+	if r == nil || r.URL == nil || !isCanonicalRequestPath(r.URL) || isTrailingSlashFencedManagementPath(r.URL.Path) {
 		return false
 	}
 	if r.RequestURI != "" {
@@ -69,56 +67,264 @@ func isCanonicalRequestPath(u *url.URL) bool {
 	return isCanonicalDecodedProxyPath(u.Path)
 }
 
-// CloseUnreadRequestBody aborts post-handler keep-alive draining on early
-// rejection paths. Over HTTP/1.x it also marks the response Connection: close;
-// over HTTP/2+ it avoids Connection: close so Go's HTTP/2 server resets only
-// the rejected stream without retiring the multiplexed TCP connection.
-func CloseUnreadRequestBody(w http.ResponseWriter, r *http.Request) {
-	if r == nil || r.Body == nil || r.Body == http.NoBody || (r.ContentLength == 0 && len(r.TransferEncoding) == 0) {
-		return
+// IsCanonicalControlWireRequest validates wire-level path canonicality for an
+// outer Full Web / Upgrade Canonical request whose prefix may contain
+// characters permitted by ValidControlBasePath (including ';') while forbidding
+// percent-encoding differences, dot segments, repeated slashes, backslashes,
+// query/fragment delimiters in Path, spaces, and control/non-ASCII bytes.
+func IsCanonicalControlWireRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil || r.URL.Path == "" || r.URL.RawPath != "" || r.URL.Opaque != "" || r.URL.Fragment != "" {
+		return false
 	}
-	if w == nil {
-		return
+	if r.URL.EscapedPath() != r.URL.Path {
+		return false
 	}
-	if !r.ProtoAtLeast(2, 0) {
-		w.Header().Set("Connection", "close")
+	if r.RequestURI != "" {
+		if strings.Contains(r.RequestURI, "#") {
+			return false
+		}
+		rawTarget, _, _ := strings.Cut(r.RequestURI, "?")
+		if !matchesCanonicalRequestTarget(rawTarget, r.URL) {
+			return false
+		}
 	}
-	_ = http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0))
+	p := r.URL.Path
+	if !strings.HasPrefix(p, "/") || strings.Contains(p, "//") || strings.ContainsAny(p, "\\%?#") {
+		return false
+	}
+	for i := range len(p) {
+		if p[i] <= 0x20 || p[i] >= 0x7f {
+			return false
+		}
+	}
+	for _, segment := range strings.Split(p, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
 }
 
-func wrapWriteErrorClosingUnreadBody(r *http.Request, writeError func(http.ResponseWriter, int, error)) func(http.ResponseWriter, int, error) {
-	if writeError == nil {
-		return nil
+// IsCanonicalBridgedOuterRequest validates an outer Full Web / Upgrade
+// `/<controlBasePath>/api/v2/<resource>` request before bridging into legacy
+// controllers or proxy handlers: the outer request must satisfy wire
+// canonicality (`IsCanonicalControlWireRequest`), and the post-prefix
+// `<resource>` must satisfy strict proxy path canonicality (no `;`, `%`, `//`,
+// `.`/`..`, `\`, `?`, `#`, spaces, or control bytes).
+func IsCanonicalBridgedOuterRequest(r *http.Request, resource string) bool {
+	if !IsCanonicalControlWireRequest(r) || resource == "" {
+		return false
 	}
-	return func(w http.ResponseWriter, status int, err error) {
-		CloseUnreadRequestBody(w, r)
-		writeError(w, status, err)
+	if !strings.HasSuffix(r.URL.Path, "/api/v2/"+resource) {
+		return false
 	}
+	if !isCanonicalDecodedProxyPath("/" + resource) {
+		return false
+	}
+	if strings.HasPrefix(resource, "cpamp/") {
+		legacyPath := strings.TrimPrefix(resource, "cpamp")
+		if isTrailingSlashFencedManagementPath(legacyPath) {
+			return false
+		}
+		if IsCPAPluginResourcePath(legacyPath) && !IsCanonicalPluginResourcePath(legacyPath) {
+			return false
+		}
+	}
+	return true
 }
 
-func wrapMethodNotAllowedClosingUnreadBody(r *http.Request, methodNotAllowed func(http.ResponseWriter)) func(http.ResponseWriter) {
-	if methodNotAllowed == nil {
-		return nil
+// RequestWithinControlPrefix reports whether r addresses controlPrefix itself
+// or a slash-delimited subpath beneath it on either the decoded path or wire
+// request target.
+func RequestWithinControlPrefix(r *http.Request, controlPrefix string) bool {
+	if r == nil || r.URL == nil || controlPrefix == "" || controlPrefix == "/" {
+		return false
 	}
-	return func(w http.ResponseWriter) {
-		CloseUnreadRequestBody(w, r)
-		methodNotAllowed(w)
+	if r.URL.Path == controlPrefix || strings.HasPrefix(r.URL.Path, controlPrefix+"/") {
+		return true
 	}
+	for _, raw := range rawProxyRequestCandidates(r) {
+		if raw == controlPrefix || strings.HasPrefix(raw, controlPrefix+"/") {
+			return true
+		}
+		cleaned := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(raw, "\\", "/"), "/"))
+		if cleaned == controlPrefix || strings.HasPrefix(cleaned, controlPrefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
-func rejectNonCanonicalRequest(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), err error) {
-	CloseUnreadRequestBody(w, r)
+// IsNonCanonicalBridgedControlRequest reports whether an outer request under
+// controlPrefix addresses or traverses the bridged `/api/v2/cpamp` namespace
+// (or escapes into a top-level proxied CPA namespace) in a non-canonical form.
+// Callers run this check before static-shell normalization and authentication
+// so every non-canonical bridged target fails closed with 404 and
+// Cache-Control: no-store.
+func IsNonCanonicalBridgedControlRequest(r *http.Request, controlPrefix string) bool {
+	if !RequestWithinControlPrefix(r, controlPrefix) {
+		return false
+	}
+	if IsCanonicalControlWireRequest(r) {
+		if r.URL.Path != controlPrefix && !strings.HasPrefix(r.URL.Path, controlPrefix+"/") {
+			return false
+		}
+		suffix := strings.TrimPrefix(r.URL.Path, controlPrefix)
+		if !hasBoundaryPrefix(suffix, "/api/v2/cpamp") && !hasBoundaryPrefix(stripMatrixParameters(suffix), "/api/v2/cpamp") {
+			return false
+		}
+		if !strings.HasPrefix(suffix, "/api/v2/") {
+			return true
+		}
+		return !IsCanonicalBridgedOuterRequest(r, strings.TrimPrefix(suffix, "/api/v2/"))
+	}
+	for _, raw := range rawProxyRequestCandidates(r) {
+		cleaned := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(raw, "\\", "/"), "/"))
+		for _, candidate := range []string{raw, cleaned} {
+			if !strings.HasPrefix(candidate, controlPrefix) {
+				continue
+			}
+			suffix := strings.TrimPrefix(candidate, controlPrefix)
+			if suffix != "" && !strings.HasPrefix(suffix, "/") {
+				continue
+			}
+			if candidateTouchesBridgedCPAMP(suffix) || candidateTouchesProxiedNamespace(suffix) || candidateTouchesProxiedNamespace(raw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func candidateTouchesBridgedCPAMP(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	const maxUnescapePasses = 8
+	current := raw
+	converged := false
+	for range maxUnescapePasses + 1 {
+		normalized := strings.ReplaceAll(current, "\\", "/")
+		if !strings.HasPrefix(normalized, "/") {
+			normalized = "/" + normalized
+		}
+		for _, variant := range []string{normalized, stripMatrixParameters(normalized)} {
+			if hasBoundaryPrefix(variant, "/api/v2/cpamp") || hasBoundaryPrefix(path.Clean(variant), "/api/v2/cpamp") {
+				return true
+			}
+		}
+		decoded, err := url.PathUnescape(current)
+		if err != nil {
+			return true
+		}
+		if decoded == current {
+			converged = true
+			break
+		}
+		current = decoded
+	}
+	return !converged
+}
+
+func rejectNonCanonicalRequest(w http.ResponseWriter, writeError func(http.ResponseWriter, int, error), err error) {
 	if w != nil {
 		w.Header().Set("Cache-Control", "no-store")
 	}
 	writeError(w, http.StatusNotFound, err)
 }
 
-func isCanonicalDecodedProxyPath(p string) bool {
-	if p == "" || !strings.HasPrefix(p, "/") {
+func isTrailingSlashFencedManagementPath(p string) bool {
+	lower := strings.ToLower(p)
+	if strings.HasPrefix(lower, "/v8/management/") && strings.HasSuffix(lower, "/") {
+		return true
+	}
+	switch lower {
+	case "/v0/management/api-keys/",
+		"/v0/management/auth-files/",
+		"/v0/management/auth-files/status/",
+		"/v0/management/auth-files/fields/",
+		"/v0/management/auth-files/download/",
+		"/v0/management/auth-files/models/",
+		"/v0/management/auth-files/refresh/",
+		"/v0/management/config/",
+		"/v0/management/config.yaml/",
+		"/v0/management/vertex/import/",
+		"/v0/management/oauth-callback/":
+		return true
+	default:
 		return false
 	}
-	if isTrailingSlashFencedManagementPath(p) {
+}
+
+// sanitizeUpstreamProxyHeaders strips inbound hop-by-hop headers (including
+// headers nominated by Connection, Upgrade, Te, Trailer, Transfer-Encoding,
+// and Expect), cookies, and client-supplied forwarding headers before the
+// reverse proxy Director sets upstream headers so httputil.ReverseProxy's
+// post-Director hop-by-hop removal cannot drop proxy-managed headers and
+// caller cookies or forwarding metadata never leak upstream. Setting
+// X-Forwarded-For to nil also suppresses ReverseProxy's automatic
+// X-Forwarded-For synthesis. When useSavedManagementKey is true,
+// caller-supplied X-Management-Key is also removed so upstream authenticates
+// strictly with the proxy-managed Bearer credential.
+func sanitizeUpstreamProxyHeaders(header http.Header, useSavedManagementKey bool) {
+	if header == nil {
+		return
+	}
+	var connectionValues []string
+	for k, vals := range header {
+		if strings.EqualFold(k, "Connection") {
+			connectionValues = append(connectionValues, vals...)
+		}
+	}
+	for _, value := range connectionValues {
+		for _, rawToken := range strings.Split(value, ",") {
+			token := strings.TrimSpace(rawToken)
+			if token == "" {
+				continue
+			}
+			deleteProxyHeaderCaseInsensitive(header, token)
+		}
+	}
+	for _, name := range []string{
+		"Upgrade",
+		"Connection",
+		"Proxy-Connection",
+		"Keep-Alive",
+		"Te",
+		"Trailer",
+		"Transfer-Encoding",
+		"Expect",
+		"Cookie",
+		"Cookie2",
+		"Forwarded",
+		"X-Real-IP",
+		"X-Url-Scheme",
+		"Front-End-Https",
+	} {
+		deleteProxyHeaderCaseInsensitive(header, name)
+	}
+	for k := range header {
+		if strings.HasPrefix(strings.ToLower(k), "x-forwarded-") {
+			delete(header, k)
+		}
+	}
+	header["X-Forwarded-For"] = nil
+	if useSavedManagementKey {
+		deleteProxyHeaderCaseInsensitive(header, "X-Management-Key")
+	}
+}
+
+func deleteProxyHeaderCaseInsensitive(header http.Header, name string) {
+	header.Del(name)
+	for k := range header {
+		if strings.EqualFold(k, name) {
+			delete(header, k)
+		}
+	}
+}
+
+func isCanonicalDecodedProxyPath(p string) bool {
+	if p == "" || !strings.HasPrefix(p, "/") {
 		return false
 	}
 	if strings.Contains(p, "//") || strings.ContainsAny(p, "\\%?#;") {
@@ -140,9 +346,9 @@ func isCanonicalDecodedProxyPath(p string) bool {
 // IsNonCanonicalProxyNamespaceRequest reports whether r is non-canonical while
 // addressing or traversing any CPAMP-proxied CPA namespace (/v0/management,
 // /v0/resource, /v8/management, /v1/models, /models), including trailing-slash
-// variants on exact-match v8 routes and fenced v0 management routes. Router
-// middleware uses this predicate to fail closed with 404 before http.ServeMux
-// can emit 301/307 clean-path redirects or dispatch non-canonical paths.
+// variants on exact-match v8 routes. Router middleware uses this predicate to
+// fail closed with 404 before http.ServeMux can emit 301/307 clean-path
+// redirects or dispatch non-canonical paths.
 func IsNonCanonicalProxyNamespaceRequest(r *http.Request) bool {
 	if r == nil || r.URL == nil {
 		return false
@@ -150,8 +356,18 @@ func IsNonCanonicalProxyNamespaceRequest(r *http.Request) bool {
 	if isTrailingSlashFencedManagementPath(r.URL.Path) {
 		return true
 	}
+	if IsNonCanonicalV8APIKeysConfigRequest(r) ||
+		IsNonCanonicalV8ModelsRefreshRequest(r) ||
+		IsNonCanonicalV8CredentialsRequest(r) ||
+		IsNonCanonicalV8OAuthRequest(r) ||
+		IsNonCanonicalV8PluginQuotaRequest(r) ||
+		IsNonCanonicalV8PluginRouteRequest(r) ||
+		IsNonCanonicalV8ManagementRequest(r) {
+		return true
+	}
 	if IsCanonicalProxyRequest(r) {
-		return isTrailingSlashV8ManagementPath(r.URL.Path)
+		return (strings.HasPrefix(r.URL.Path, "/v8/management/") && strings.HasSuffix(r.URL.Path, "/")) ||
+			(IsCPAPluginResourcePath(r.URL.Path) && !IsCanonicalPluginResourceRequest(r))
 	}
 	for _, raw := range rawProxyRequestCandidates(r) {
 		if candidateTouchesProxiedNamespace(raw) {
@@ -159,25 +375,6 @@ func IsNonCanonicalProxyNamespaceRequest(r *http.Request) bool {
 		}
 	}
 	return false
-}
-
-func isTrailingSlashV8ManagementPath(p string) bool {
-	return strings.HasPrefix(p, "/v8/management/") && strings.HasSuffix(p, "/")
-}
-
-func isTrailingSlashFencedManagementPath(p string) bool {
-	switch strings.ToLower(p) {
-	case "/v0/management/api-keys/",
-		"/v0/management/auth-files/",
-		"/v0/management/auth-files/status/",
-		"/v0/management/auth-files/fields/",
-		"/v0/management/auth-files/download/",
-		"/v0/management/auth-files/models/",
-		"/v0/management/auth-files/refresh/":
-		return true
-	default:
-		return false
-	}
 }
 
 func rawProxyRequestCandidates(r *http.Request) []string {
@@ -215,7 +412,7 @@ func candidateTouchesProxiedNamespace(raw string) bool {
 	const maxUnescapePasses = 8
 	current := raw
 	converged := false
-	for pass := 0; pass <= maxUnescapePasses; pass++ {
+	for range maxUnescapePasses + 1 {
 		normalized := strings.ReplaceAll(current, "\\", "/")
 		if !strings.HasPrefix(normalized, "/") {
 			normalized = "/" + normalized
@@ -252,11 +449,12 @@ func stripMatrixParameters(p string) string {
 }
 
 func matchesProxiedNamespacePrefix(p string) bool {
-	return hasBoundaryPrefix(p, "/v0/management") ||
-		hasBoundaryPrefix(p, "/v0/resource") ||
-		hasBoundaryPrefix(p, "/v8/management") ||
-		hasBoundaryPrefix(p, "/v1/models") ||
-		hasBoundaryPrefix(p, "/models")
+	lowered := strings.ToLower(p)
+	return hasBoundaryPrefix(lowered, "/v0/management") ||
+		hasBoundaryPrefix(lowered, "/v0/resource") ||
+		hasBoundaryPrefix(lowered, "/v8/management") ||
+		hasBoundaryPrefix(lowered, "/v1/models") ||
+		hasBoundaryPrefix(lowered, "/models")
 }
 
 func hasBoundaryPrefix(p, prefix string) bool {
@@ -267,191 +465,4 @@ func hasBoundaryPrefix(p, prefix string) bool {
 		return false
 	}
 	return strings.ContainsRune("/%?#;", rune(p[len(prefix)]))
-}
-
-var cpaCompleteBuiltinManagementPathHeads = map[string]struct{}{
-	"account-action-candidates":   {},
-	"accounts":                    {},
-	"api-call":                    {},
-	"api-key-aliases":             {},
-	"api-key-usage":               {},
-	"api-keys":                    {},
-	"auth-files":                  {},
-	"claude-api-key":              {},
-	"codex-api-key":               {},
-	"codex-inspection":            {},
-	"config":                      {},
-	"config.yaml":                 {},
-	"cpa-connection":              {},
-	"dashboard":                   {},
-	"debug":                       {},
-	"error-logs-max-files":        {},
-	"force-model-prefix":          {},
-	"gemini-api-key":              {},
-	"get-auth-status":             {},
-	"interactions-api-key":        {},
-	"latest-version":              {},
-	"logging-to-file":             {},
-	"logs":                        {},
-	"logs-max-total-size-mb":      {},
-	"max-retry-credentials":       {},
-	"max-retry-interval":          {},
-	"meta-api-key":                {},
-	"model-definitions":           {},
-	"model-prices":                {},
-	"monitoring":                  {},
-	"oauth-callback":              {},
-	"oauth-excluded-models":       {},
-	"oauth-model-alias":           {},
-	"oauth-request-scoped-errors": {},
-	"oauth-session":               {},
-	"openai-compatibility":        {},
-	"plugin-store":                {},
-	"plugins":                     {},
-	"proxy-url":                   {},
-	"quota":                       {},
-	"quota-exceeded":              {},
-	"quota-snapshots":             {},
-	"reload":                      {},
-	"request-error-logs":          {},
-	"request-log":                 {},
-	"request-log-by-id":           {},
-	"request-retry":               {},
-	"reset-quota":                 {},
-	"routing":                     {},
-	"usage":                       {},
-	"usage-queue":                 {},
-	"usage-statistics-enabled":    {},
-	"vertex":                      {},
-	"vertex-api-key":              {},
-	"ws-auth":                     {},
-	"xai-api-key":                 {},
-}
-
-func isCPABuiltinManagementHead(head, rest string) bool {
-	lowerHead := strings.ToLower(head)
-	if lowerHead == "" {
-		return false
-	}
-	if _, reserved := cpaBuiltinManagementPathHeads[lowerHead]; reserved {
-		return true
-	}
-	if _, reserved := cpaCompleteBuiltinManagementPathHeads[lowerHead]; reserved {
-		return true
-	}
-	if !strings.Contains(rest, "/") && strings.HasSuffix(lowerHead, "-auth-url") && len(lowerHead) > len("-auth-url") {
-		return true
-	}
-	return false
-}
-
-// sanitizeUpstreamProxyHeaders removes client-supplied hop-by-hop headers,
-// upgrade and forwarding headers, cookies, and X-Management-Key when
-// substituting the saved CPA management key.
-func sanitizeUpstreamProxyHeaders(header http.Header, useSavedManagementKey bool) {
-	if header == nil {
-		return
-	}
-	var connectionValues []string
-	for k, vals := range header {
-		if strings.EqualFold(k, "Connection") {
-			connectionValues = append(connectionValues, vals...)
-		}
-	}
-	for _, rawConnection := range connectionValues {
-		for _, token := range strings.Split(rawConnection, ",") {
-			token = strings.TrimSpace(token)
-			if token == "" {
-				continue
-			}
-			deleteHeaderCaseInsensitive(header, token)
-		}
-	}
-	for _, name := range []string{
-		"Upgrade",
-		"Connection",
-		"Proxy-Connection",
-		"Keep-Alive",
-		"Te",
-		"Trailer",
-		"Transfer-Encoding",
-		"Expect",
-		"Cookie",
-		"Cookie2",
-		"Forwarded",
-		"X-Real-IP",
-		"X-Url-Scheme",
-		"Front-End-Https",
-	} {
-		deleteHeaderCaseInsensitive(header, name)
-	}
-	for k := range header {
-		if strings.HasPrefix(strings.ToLower(k), "x-forwarded-") {
-			delete(header, k)
-		}
-	}
-	// Setting X-Forwarded-For to nil tells httputil.ReverseProxy (Director mode)
-	// not to synthesize or append X-Forwarded-For headers.
-	header["X-Forwarded-For"] = nil
-	if useSavedManagementKey {
-		deleteHeaderCaseInsensitive(header, "X-Management-Key")
-	}
-}
-
-func deleteHeaderCaseInsensitive(header http.Header, name string) {
-	header.Del(name)
-	for k := range header {
-		if strings.EqualFold(k, name) {
-			delete(header, k)
-		}
-	}
-}
-
-func headerValuesCaseInsensitive(header http.Header, key string) []string {
-	if len(header) == 0 {
-		return nil
-	}
-	var values []string
-	for k, vals := range header {
-		if strings.EqualFold(k, key) {
-			values = append(values, vals...)
-		}
-	}
-	return values
-}
-
-func hasNonEmptyHeaderValue(header http.Header, key string) bool {
-	for _, value := range headerValuesCaseInsensitive(header, key) {
-		if strings.TrimSpace(value) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func normalizeRawUploadAuthFileName(name string) (string, error) {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" ||
-		trimmed == "." ||
-		trimmed == ".." ||
-		strings.ContainsAny(trimmed, "/\\") ||
-		filepath.VolumeName(trimmed) != "" {
-		return "", errors.New("invalid auth file name")
-	}
-	base := filepath.Base(trimmed)
-	if base == "" || base == "." || base == ".." {
-		return "", errors.New("invalid auth file name")
-	}
-	if !strings.HasSuffix(strings.ToLower(base), ".json") {
-		return "", errors.New("auth file name must end with .json")
-	}
-	return base, nil
-}
-
-func normalizeMultipartAuthFileName(rawName string) (string, error) {
-	base := filepath.Base(strings.TrimSpace(rawName))
-	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
-		return "", errors.New("invalid uploaded auth file name")
-	}
-	return base, nil
 }

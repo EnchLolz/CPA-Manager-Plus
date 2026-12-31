@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import type { TFunction } from 'i18next';
-import type { AuthFileItem, CodexQuotaState, CredentialScopedQuotaState } from '@/types';
+import type {
+  AuthFileItem,
+  CodexQuotaState,
+  CredentialScopedQuotaState,
+  XaiBillingSummary,
+} from '@/types';
 import type { MonitoringAccountWindowUsageItem } from '@/services/api';
+import type { AccountQuotaSnapshotWindow } from '@/services/api/usageService';
 import { buildAccountRows, type AccountQuotaStores } from './accountRows';
 import {
   buildAccountQuotaDisplayWindow,
   buildAccountQuotaDisplayWindows,
+  buildGenericQuotaDisplayWindows,
   getAccountQuotaSemanticGroup,
   getQuotaWindowShortLabel,
   isIntervalAccountQuotaWindow,
@@ -15,10 +22,17 @@ import {
   type TranslateQuotaWindowLabel,
 } from './accountQuotaDisplayWindows';
 import {
+  getQuotaWindowReadableLabel,
+  selectAccountQuotaMainListWindows,
+} from './accountsPagePresentation';
+import {
   buildQuotaCredentialIdentity,
   getQuotaCredentialStoreKey,
 } from '@/utils/quota/credentialScope';
+import { parseGenericQuotaResponse } from '@/utils/quota';
 import { buildAccountDetailViewModel } from './accountDetailViewModel';
+import { buildAccountListItem } from './accountListPresentation';
+import { buildAccountRecommendation } from './quotaRecommendations';
 import { buildAccountQuotaWindowDefinitions } from './accountQuotaWindowDefinitions';
 import { accountWindowUsageRequestKey } from './accountWindowUsageRows';
 
@@ -26,9 +40,7 @@ const emptyStores = (): AccountQuotaStores => ({
   antigravityQuota: {},
   claudeQuota: {},
   codexQuota: {},
-  devinQuota: {},
   kimiQuota: {},
-  metaQuota: {},
   xaiQuota: {},
 });
 
@@ -37,8 +49,8 @@ const t = ((key: string, options?: Record<string, string | number>) => {
     'antigravity_quota.group_gemini_models': 'Gemini models',
     'antigravity_quota.daily_limit': 'Daily limit',
     'claude_quota.extra_usage_label': 'Extra Usage',
-    'devin_quota.daily': 'Daily limit',
-    'devin_quota.weekly': 'Weekly limit',
+    'claude_quota.five_hour': '5-hour limit',
+    'claude_quota.seven_day': '7-day limit',
     'kimi_quota.reset_hint': `resets in ${options?.hint ?? ''}`,
     'kimi_quota.weekly_limit': 'Weekly limit',
     'xai_quota.weekly_credits': 'Weekly credits',
@@ -58,9 +70,7 @@ const buildRow = (file: AuthFileItem, stores: AccountQuotaStores = emptyStores()
     stores.antigravityQuota,
     stores.claudeQuota,
     stores.codexQuota,
-    stores.devinQuota,
     stores.kimiQuota,
-    stores.metaQuota,
     stores.xaiQuota,
   ] as Array<Record<string, CredentialScopedQuotaState>>;
   records.forEach((record) => {
@@ -71,6 +81,32 @@ const buildRow = (file: AuthFileItem, stores: AccountQuotaStores = emptyStores()
     record[storeKey] = { ...legacy, ...identity, authFileKey: storeKey };
   });
   return buildAccountRows([file], stores)[0];
+};
+
+const makeXaiBilling = (overrides: Partial<XaiBillingSummary> = {}): XaiBillingSummary => ({
+  periodType: 'weekly',
+  usagePercent: null,
+  productUsage: [],
+  monthlyLimitCents: null,
+  usedCents: null,
+  includedUsedCents: null,
+  onDemandCapCents: null,
+  onDemandUsedCents: null,
+  onDemandUsedPercent: null,
+  usedPercent: null,
+  ...overrides,
+});
+
+const buildXaiObservedWindows = (billing: XaiBillingSummary, planType?: string) => {
+  const stores = emptyStores();
+  const file = { name: 'xai-observed.json', type: 'xai', authIndex: '1', planType } as AuthFileItem;
+  stores.xaiQuota[file.name] = { status: 'success', billing };
+  const row = buildRow(file, stores);
+  return {
+    row,
+    stores,
+    windows: buildAccountQuotaDisplayWindows(row, { stores, translateQuotaWindowLabel, t }),
+  };
 };
 
 describe('accountQuotaDisplayWindows', () => {
@@ -522,8 +558,8 @@ describe('accountQuotaDisplayWindows', () => {
   });
 
   it('carries non-Codex fetchedAt through the production forecast chain', () => {
-    const fetchedAtMs = Date.parse('2026-07-01T00:00:00Z');
-    const resetAtMs = fetchedAtMs + 5 * 60 * 60 * 1000;
+    const fetchedAtMs = Date.parse('2026-07-01T01:00:00Z');
+    const resetAtMs = fetchedAtMs + 4 * 60 * 60 * 1000;
     const nowMs = fetchedAtMs + 60 * 60 * 1000;
     const stores = {
       ...emptyStores(),
@@ -574,19 +610,44 @@ describe('accountQuotaDisplayWindows', () => {
       sync_status: 'ready',
       scope_match_status: 'complete',
     };
-    const detail = buildAccountDetailViewModel(row, {
+    const usageByKey = new Map([
+      [
+        accountWindowUsageRequestKey(
+          row.selectionKey,
+          definition.providerWindowId,
+          'current',
+          definition.modelScope
+        ),
+        currentUsage,
+      ],
+    ]);
+    const unconfirmedDetail = buildAccountDetailViewModel(row, {
       quotaWindows: [{ ...definition, resetLabel: definition.display.resetLabel }],
-      windowUsageByKey: new Map([
-        [
-          accountWindowUsageRequestKey(
-            row.selectionKey,
-            definition.providerWindowId,
-            'current',
-            definition.modelScope
-          ),
-          currentUsage,
-        ],
-      ]),
+      windowUsageByKey: usageByKey,
+    });
+    const detail = buildAccountDetailViewModel(row, {
+      quotaWindows: [
+        {
+          ...definition,
+          availability: 'active',
+          currentCycle: {
+            id: 1,
+            activationId: 1,
+            state: 'active',
+            scheduledStartMs: definition.cycleStartMs ?? fetchedAtMs,
+            scheduledEndMs: definition.cycleEndMs ?? resetAtMs,
+            actualStartMs: definition.cycleStartMs ?? fetchedAtMs,
+            actualEndMs: null,
+            durationSeconds: definition.durationSeconds ?? 5 * 60 * 60,
+            boundaryAccuracy: 'exact',
+            endReason: '',
+            parentCycleId: null,
+            forecastEligible: true,
+          },
+          resetLabel: definition.display.resetLabel,
+        },
+      ],
+      windowUsageByKey: usageByKey,
     });
 
     expect(displayWindows[0]).toMatchObject({
@@ -598,6 +659,7 @@ describe('accountQuotaDisplayWindows', () => {
       observedAtMs: fetchedAtMs,
       quotaProgressObservedAtMs: fetchedAtMs,
     });
+    expect(unconfirmedDetail.quota.windows[0].forecast).toBeNull();
     expect(detail.quota.windows[0].forecast).toMatchObject({ basis: 'quota' });
   });
 
@@ -685,187 +747,6 @@ describe('accountQuotaDisplayWindows', () => {
     expect(getAccountQuotaSemanticGroup(windows[0])).toBe('standard');
     expect(isIntervalAccountQuotaWindow(windows[0])).toBe(true);
     expect(isStandardAccountQuotaListWindow(windows[0])).toBe(true);
-  });
-
-  it('builds Devin daily and weekly display windows with exact reset and clamp percent', () => {
-    const dailyResetAtMs = Date.parse('2026-09-15T12:00:00Z');
-    const weeklyResetAtMs = Date.parse('2026-09-22T12:00:00Z');
-    const stores = {
-      ...emptyStores(),
-      devinQuota: {
-        'devin.json::d-1': {
-          status: 'success',
-          authFileKey: 'devin.json::d-1',
-          authFileName: 'devin.json',
-          authIndex: 'd-1',
-          authFileIdentityVerified: true,
-          windows: [
-            {
-              id: 'daily',
-              remainingPercent: 0,
-              resetAtMs: dailyResetAtMs,
-              periodHours: 24,
-            },
-            {
-              id: 'weekly',
-              remainingPercent: 75,
-              resetAtMs: weeklyResetAtMs,
-              periodHours: 168,
-            },
-          ],
-          plan: 'Pro',
-          planStartMs: null,
-          planEndMs: null,
-          observedAtMs: Date.parse('2026-09-15T10:00:00Z'),
-        },
-      },
-    } satisfies AccountQuotaStores;
-    const row = buildRow({ name: 'devin.json', type: 'devin', authIndex: 'd-1' }, stores);
-
-    const windows = buildAccountQuotaDisplayWindows(row, {
-      stores,
-      translateQuotaWindowLabel,
-      t,
-    });
-
-    expect(windows).toHaveLength(2);
-    expect(windows[0]).toMatchObject({
-      key: 'devin:daily',
-      label: 'Daily limit',
-      kind: 'daily',
-      remainingPercent: 0,
-      usedPercent: 100,
-      resetAtMs: dailyResetAtMs,
-      resetAccuracy: 'exact',
-      limitWindowSeconds: 24 * 3600,
-      source: 'devin',
-      modelScope: { kind: 'all', complete: true },
-      windowMode: 'fixed',
-      cycleStartMs: dailyResetAtMs - 24 * 3600 * 1000,
-      cycleEndMs: dailyResetAtMs,
-    });
-    expect(isIntervalAccountQuotaWindow(windows[0])).toBe(true);
-    expect(isStandardAccountQuotaListWindow(windows[0])).toBe(true);
-    expect(getAccountQuotaSemanticGroup(windows[0])).toBe('standard');
-
-    expect(windows[1]).toMatchObject({
-      key: 'devin:weekly',
-      label: 'Weekly limit',
-      kind: 'weekly',
-      remainingPercent: 75,
-      usedPercent: 25,
-      resetAtMs: weeklyResetAtMs,
-      resetAccuracy: 'exact',
-      limitWindowSeconds: 168 * 3600,
-      source: 'devin',
-      modelScope: { kind: 'all', complete: true },
-      windowMode: 'fixed',
-      cycleStartMs: weeklyResetAtMs - 168 * 3600 * 1000,
-      cycleEndMs: weeklyResetAtMs,
-    });
-    expect(isIntervalAccountQuotaWindow(windows[1])).toBe(true);
-    expect(isStandardAccountQuotaListWindow(windows[1])).toBe(true);
-    expect(getAccountQuotaSemanticGroup(windows[1])).toBe('standard');
-  });
-
-  it('keeps Devin windowMode unknown without cycle boundaries when resetAtMs is missing or invalid', () => {
-    const stores = {
-      ...emptyStores(),
-      devinQuota: {
-        'devin.json::d-1': {
-          status: 'success',
-          authFileKey: 'devin.json::d-1',
-          authFileName: 'devin.json',
-          authIndex: 'd-1',
-          authFileIdentityVerified: true,
-          windows: [
-            {
-              id: 'daily',
-              remainingPercent: 50,
-              resetAtMs: null,
-              periodHours: 24,
-            },
-          ],
-          plan: 'Pro',
-          planStartMs: null,
-          planEndMs: null,
-          observedAtMs: Date.parse('2026-09-15T10:00:00Z'),
-        },
-      },
-    } satisfies AccountQuotaStores;
-    const row = buildRow({ name: 'devin.json', type: 'devin', authIndex: 'd-1' }, stores);
-
-    const windows = buildAccountQuotaDisplayWindows(row, {
-      stores,
-      translateQuotaWindowLabel,
-      t,
-    });
-
-    expect(windows).toHaveLength(1);
-    expect(windows[0]).toMatchObject({
-      key: 'devin:daily',
-      kind: 'daily',
-      windowMode: 'unknown',
-      cycleStartMs: null,
-      cycleEndMs: null,
-    });
-    expect(isIntervalAccountQuotaWindow(windows[0])).toBe(false);
-    expect(isStandardAccountQuotaListWindow(windows[0])).toBe(false);
-  });
-
-  it('preserves Devin daily and weekly windows on transient refresh error when previous windows exist', () => {
-    const stores = {
-      ...emptyStores(),
-      devinQuota: {
-        'devin.json::d-1': {
-          status: 'error',
-          error: 'temporary failure',
-          errorStatus: 502,
-          failedAtMs: Date.parse('2026-09-15T10:05:00Z'),
-          authFileKey: 'devin.json::d-1',
-          authFileName: 'devin.json',
-          authIndex: 'd-1',
-          authFileIdentityVerified: true,
-          plan: 'Pro',
-          planStartMs: Date.parse('2026-09-01T00:00:00Z'),
-          planEndMs: Date.parse('2026-10-01T00:00:00Z'),
-          windows: [
-            {
-              id: 'daily',
-              remainingPercent: 50,
-              resetAtMs: Date.parse('2026-09-15T12:00:00Z'),
-              periodHours: 24,
-            },
-            {
-              id: 'weekly',
-              remainingPercent: 80,
-              resetAtMs: Date.parse('2026-09-22T12:00:00Z'),
-              periodHours: 168,
-            },
-          ],
-          observedAtMs: Date.parse('2026-09-15T10:00:00Z'),
-        },
-      },
-    } satisfies AccountQuotaStores;
-    const row = buildRow({ name: 'devin.json', type: 'devin', authIndex: 'd-1' }, stores);
-
-    const windows = buildAccountQuotaDisplayWindows(row, {
-      stores,
-      translateQuotaWindowLabel,
-      t,
-    });
-
-    expect(windows).toHaveLength(2);
-    expect(windows[0]).toMatchObject({
-      key: 'devin:daily',
-      label: 'Daily limit',
-      remainingPercent: 50,
-    });
-    expect(windows[1]).toMatchObject({
-      key: 'devin:weekly',
-      label: 'Weekly limit',
-      remainingPercent: 80,
-    });
   });
 
   it('splits xAI billing into monthly and pay-as-you-go windows', () => {
@@ -1071,6 +952,198 @@ describe('accountQuotaDisplayWindows', () => {
     expect(windows.map((window) => window.key)).toEqual(['credits-period', 'pay-as-you-go']);
   });
 
+  it.each([0, 42])(
+    'shows observed weekly usage %s while unknown plan remains ineligible',
+    (usagePercent) => {
+      const { row, windows } = buildXaiObservedWindows(
+        makeXaiBilling({
+          usagePercent,
+          monthlyLimitCents: 10_000,
+          usedPercent: 20,
+          onDemandCapCents: 5_000,
+        })
+      );
+      expect(windows.map((window) => window.key)).toEqual(['credits-period']);
+      expect(windows[0]).toMatchObject({
+        remainingPercent: 100 - usagePercent,
+        usedPercent: usagePercent,
+      });
+      expect(row.quota).toMatchObject({ status: 'unknown', remainingPercent: null });
+    }
+  );
+
+  it.each([undefined, 'unknown'])(
+    'keeps observed windows separate from list and drawer health for plan %s',
+    (planType) => {
+      for (const usagePercent of [0, 42, 100]) {
+        const { row, windows } = buildXaiObservedWindows(
+          makeXaiBilling({
+            usagePercent,
+            periodStart: '2026-07-01T00:00:00Z',
+            periodEnd: '2026-07-08T00:00:00Z',
+            productUsage: [{ product: 'Grok', usagePercent }],
+          }),
+          planType
+        );
+        expect(windows.map((window) => window.kind)).toEqual(['weekly', 'product']);
+        expect(row.quota.status).toBe('unknown');
+        expect(buildAccountListItem(row, { t, quotaWindows: windows }).health.status).toBe('raw');
+        const detail = buildAccountDetailViewModel(row, { t, quotaWindows: windows });
+        expect(detail.health.status).toBe('raw');
+        expect(detail.quota.windows).toHaveLength(2);
+        expect(buildAccountRecommendation(row)).toBeNull();
+      }
+    }
+  );
+
+  it.each([
+    [42, 'available'],
+    [100, 'weekly_exhausted'],
+  ] as const)('retains confirmed paid xAI health for observed usage %s', (usagePercent, health) => {
+    const { row, windows } = buildXaiObservedWindows(makeXaiBilling({ usagePercent }), 'SuperGrok');
+    expect(buildAccountListItem(row, { t, quotaWindows: windows }).health.status).toBe(health);
+    expect(buildAccountDetailViewModel(row, { t, quotaWindows: windows }).health.status).toBe(
+      health
+    );
+  });
+
+  it.each(['periodStart', 'periodEnd'] as const)(
+    'shows unknown-plan weekly period with only valid %s',
+    (field) => {
+      const { windows } = buildXaiObservedWindows(
+        makeXaiBilling({ [field]: '2026-07-01T00:00:00Z' })
+      );
+      expect(windows).toHaveLength(1);
+      expect(windows[0]).toMatchObject({ key: 'credits-period', usedPercent: null });
+      if (field === 'periodStart')
+        expect(windows[0]).toMatchObject({ resetAtMs: null, resetAccuracy: 'unknown' });
+    }
+  );
+
+  it('shows only finite product observations for an unknown plan', () => {
+    const { row, windows } = buildXaiObservedWindows(
+      makeXaiBilling({
+        periodType: 'unknown',
+        productUsage: [
+          { product: 'observed', usagePercent: 0 },
+          { product: 'unobserved', usagePercent: null },
+          { product: 'invalid', usagePercent: NaN },
+        ],
+        billingPeriodEnd: '2026-08-01T00:00:00Z',
+      })
+    );
+    expect(windows).toHaveLength(1);
+    expect(windows[0]).toMatchObject({
+      kind: 'product',
+      usedPercent: 0,
+      resetLabel: '-',
+      resetAtMs: null,
+      resetAccuracy: 'unknown',
+    });
+    expect(row.quota.status).toBe('unknown');
+  });
+
+  it.each(['free', 'Free Tier'])(
+    'does not expose observed OAuth quota for explicit %s plan',
+    (planType) => {
+      expect(
+        buildXaiObservedWindows(
+          makeXaiBilling({
+            usagePercent: 42,
+            productUsage: [{ product: 'Grok', usagePercent: 37 }],
+          }),
+          planType
+        ).windows
+      ).toEqual([]);
+    }
+  );
+
+  it('does not expose OAuth windows from official API health', () => {
+    expect(
+      buildXaiObservedWindows(
+        makeXaiBilling({
+          usagePercent: 42,
+          officialApiHealth: {
+            source: 'api.x.ai/v1/me',
+            userId: 'u',
+            teamId: 't',
+            teamBlocked: false,
+          },
+        }),
+        'SuperGrok'
+      ).windows
+    ).toEqual([]);
+  });
+
+  it('does not turn malformed weekly evidence into an unknown-plan window', () => {
+    expect(
+      buildXaiObservedWindows(
+        makeXaiBilling({
+          usagePercent: NaN,
+          periodStart: 'invalid',
+          periodEnd: 'invalid',
+          productUsage: [{ product: 'Grok', usagePercent: Infinity }],
+        })
+      ).windows
+    ).toEqual([]);
+  });
+
+  it('keeps weekly and product resets unknown when only the monthly boundary exists', () => {
+    const { windows } = buildXaiObservedWindows(
+      makeXaiBilling({
+        usagePercent: 25,
+        productUsage: [{ product: 'Grok', usagePercent: 37 }],
+        monthlyLimitCents: 10_000,
+        onDemandCapCents: 5_000,
+        billingPeriodEnd: '2026-08-01T00:00:00Z',
+      }),
+      'SuperGrok'
+    );
+    for (const window of windows.filter(
+      (entry) => entry.key === 'credits-period' || entry.kind === 'product'
+    )) {
+      expect(window).toMatchObject({
+        resetLabel: '-',
+        resetAtMs: null,
+        resetAccuracy: 'unknown',
+        cycleEndMs: null,
+      });
+    }
+    for (const window of windows.filter(
+      (entry) => entry.key === 'billing' || entry.key === 'pay-as-you-go'
+    )) {
+      expect(window.resetAtMs).toBe(Date.parse('2026-08-01T00:00:00Z'));
+    }
+  });
+
+  it.each([0, null, NaN])(
+    'does not synthesize monthly quota from monthly limit %s without usage',
+    (monthlyLimitCents) => {
+      const { windows } = buildXaiObservedWindows(
+        makeXaiBilling({ periodType: 'monthly', monthlyLimitCents }),
+        'SuperGrok'
+      );
+      expect(windows).toEqual([]);
+    }
+  );
+
+  it('preserves genuinely observed zero monthly usage even with a zero limit', () => {
+    const { windows } = buildXaiObservedWindows(
+      makeXaiBilling({ periodType: 'monthly', monthlyLimitCents: 0, usedPercent: 0 }),
+      'SuperGrok'
+    );
+    expect(windows).toHaveLength(1);
+    expect(windows[0]).toMatchObject({ key: 'billing', usedPercent: 0, remainingPercent: 100 });
+  });
+
+  it('does not reuse observed xAI quota after credential identity changes', () => {
+    const { row, stores } = buildXaiObservedWindows(makeXaiBilling({ usagePercent: 42 }));
+    const changed = buildAccountRows([{ ...row.raw, authIndex: '2' }], stores)[0];
+    expect(
+      buildAccountQuotaDisplayWindows(changed, { stores, translateQuotaWindowLabel, t })
+    ).toEqual([]);
+  });
+
   it('does not create quota windows for unknown plan even when positive limits exist', () => {
     const stores = {
       ...emptyStores(),
@@ -1104,7 +1177,7 @@ describe('accountQuotaDisplayWindows', () => {
     ).toEqual([]);
   });
 
-  it('does not create a monthly window from weekly protobuf zero placeholders', () => {
+  it('shows observed weekly zero without creating monthly quota from protobuf placeholders', () => {
     const stores = {
       ...emptyStores(),
       xaiQuota: {
@@ -1136,140 +1209,16 @@ describe('accountQuotaDisplayWindows', () => {
       t,
     });
 
-    expect(windows.map((window) => window.key)).toEqual(['credits-period']);
+    expect(windows).toHaveLength(1);
     expect(windows[0]).toMatchObject({
       key: 'credits-period',
-      kind: 'weekly',
       remainingPercent: 100,
       usedPercent: 0,
     });
+    expect(row.quota.status).toBe('unknown');
   });
 
-  it('creates weekly and product quota windows for unknown plan with valid weekly observation (issue #744)', () => {
-    const stores = {
-      ...emptyStores(),
-      xaiQuota: {
-        'xai.json': {
-          status: 'success',
-          billing: {
-            periodType: 'weekly',
-            usagePercent: 2.0,
-            periodStart: '2026-09-11T13:42:16.586061+00:00',
-            periodEnd: '2026-09-18T13:42:16.586061+00:00',
-            productUsage: [{ product: 'GrokBuild', usagePercent: 2.0 }],
-            monthlyLimitCents: 0,
-            usedCents: 0,
-            includedUsedCents: 0,
-            onDemandCapCents: 0,
-            onDemandUsedCents: 0,
-            onDemandUsedPercent: null,
-            billingPeriodEnd: '2026-10-01T00:00:00Z',
-            usedPercent: 0,
-          },
-        },
-      },
-    } satisfies AccountQuotaStores;
-    const row = buildRow({ name: 'xai.json', type: 'xai', planType: null }, stores);
-
-    const windows = buildAccountQuotaDisplayWindows(row, {
-      stores,
-      translateQuotaWindowLabel,
-      t,
-    });
-
-    expect(windows.map((w) => w.key)).toEqual(['credits-period', 'product-0-grokbuild']);
-    expect(windows[0]).toMatchObject({
-      key: 'credits-period',
-      kind: 'weekly',
-      remainingPercent: 98,
-      usedPercent: 2,
-    });
-    expect(windows[1]).toMatchObject({
-      key: 'product-0-grokbuild',
-      kind: 'product',
-      label: 'GrokBuild',
-      remainingPercent: 98,
-      usedPercent: 2,
-    });
-    expect(windows.some((w) => w.key === 'billing')).toBe(false);
-    expect(windows.some((w) => w.key === 'pay-as-you-go')).toBe(false);
-  });
-
-  it('creates weekly quota window with 0% remaining when unknown plan weekly usage is 100%', () => {
-    const stores = {
-      ...emptyStores(),
-      xaiQuota: {
-        'xai.json': {
-          status: 'success',
-          billing: {
-            periodType: 'weekly',
-            usagePercent: 100,
-            periodStart: '2026-09-11T13:42:16.586061+00:00',
-            periodEnd: '2026-09-18T13:42:16.586061+00:00',
-            productUsage: [],
-            monthlyLimitCents: 0,
-            usedCents: 0,
-            includedUsedCents: 0,
-            onDemandCapCents: 0,
-            onDemandUsedCents: 0,
-            onDemandUsedPercent: null,
-            billingPeriodEnd: '2026-10-01T00:00:00Z',
-            usedPercent: 0,
-          },
-        },
-      },
-    } satisfies AccountQuotaStores;
-    const row = buildRow({ name: 'xai.json', type: 'xai', planType: null }, stores);
-
-    const windows = buildAccountQuotaDisplayWindows(row, {
-      stores,
-      translateQuotaWindowLabel,
-      t,
-    });
-
-    expect(windows.map((w) => w.key)).toEqual(['credits-period']);
-    expect(windows[0]).toMatchObject({
-      key: 'credits-period',
-      kind: 'weekly',
-      remainingPercent: 0,
-      usedPercent: 100,
-    });
-  });
-
-  it('does not create quota windows for unknown plan when only PAYG limits exist', () => {
-    const stores = {
-      ...emptyStores(),
-      xaiQuota: {
-        'xai.json': {
-          status: 'success',
-          billing: {
-            periodType: 'weekly',
-            usagePercent: null,
-            productUsage: [],
-            monthlyLimitCents: 0,
-            usedCents: 0,
-            includedUsedCents: 0,
-            onDemandCapCents: 5_000,
-            onDemandUsedCents: 2_500,
-            onDemandUsedPercent: 50,
-            billingPeriodEnd: '2026-07-31T00:00:00Z',
-            usedPercent: 0,
-          },
-        },
-      },
-    } satisfies AccountQuotaStores;
-    const row = buildRow({ name: 'xai.json', type: 'xai', planType: null }, stores);
-
-    expect(
-      buildAccountQuotaDisplayWindows(row, {
-        stores,
-        translateQuotaWindowLabel,
-        t,
-      })
-    ).toEqual([]);
-  });
-
-  it('creates weekly quota window for unknown plan with provider-observed weekly period metadata even when usagePercent is null', () => {
+  it('shows an observed weekly period without granting unknown-plan monthly quota', () => {
     const stores = {
       ...emptyStores(),
       xaiQuota: {
@@ -1294,7 +1243,7 @@ describe('accountQuotaDisplayWindows', () => {
         },
       },
     } satisfies AccountQuotaStores;
-    const row = buildRow({ name: 'xai.json', type: 'xai', planType: null }, stores);
+    const row = buildRow({ name: 'xai.json', type: 'xai' }, stores);
 
     const windows = buildAccountQuotaDisplayWindows(row, {
       stores,
@@ -1302,238 +1251,13 @@ describe('accountQuotaDisplayWindows', () => {
       t,
     });
 
-    expect(windows.map((w) => w.key)).toEqual(['credits-period']);
+    expect(windows).toHaveLength(1);
     expect(windows[0]).toMatchObject({
       key: 'credits-period',
-      label: 'Weekly credits',
-      kind: 'weekly',
-      remainingPercent: null,
-      usedPercent: null,
-      resetAtMs: Date.parse('2026-09-12T00:00:00Z'),
-      cycleStartMs: Date.parse('2026-09-05T00:00:00Z'),
-      cycleEndMs: Date.parse('2026-09-12T00:00:00Z'),
-      windowMode: 'fixed',
-      limitWindowSeconds: 7 * 24 * 60 * 60,
-      source: 'xai',
-    });
-    expect(windows.some((w) => w.key === 'billing')).toBe(false);
-    expect(windows.some((w) => w.key === 'pay-as-you-go')).toBe(false);
-  });
-
-  it('creates weekly quota window for unknown plan with only periodEnd metadata and unknown usage', () => {
-    const stores = {
-      ...emptyStores(),
-      xaiQuota: {
-        'xai.json': {
-          status: 'success',
-          billing: {
-            periodType: 'weekly',
-            usagePercent: null,
-            periodEnd: '2026-09-12T00:00:00Z',
-            productUsage: [],
-            monthlyLimitCents: 0,
-            usedCents: 0,
-            includedUsedCents: 0,
-            onDemandCapCents: 0,
-            onDemandUsedCents: 0,
-            onDemandUsedPercent: null,
-            billingPeriodEnd: '2026-09-12T00:00:00Z',
-            usedPercent: null,
-          },
-        },
-      },
-    } satisfies AccountQuotaStores;
-    const row = buildRow({ name: 'xai.json', type: 'xai', planType: null }, stores);
-
-    const windows = buildAccountQuotaDisplayWindows(row, {
-      stores,
-      translateQuotaWindowLabel,
-      t,
-    });
-
-    expect(windows.map((w) => w.key)).toEqual(['credits-period']);
-    expect(windows[0]).toMatchObject({
-      key: 'credits-period',
-      kind: 'weekly',
-      remainingPercent: null,
-      usedPercent: null,
-      resetAtMs: Date.parse('2026-09-12T00:00:00Z'),
-      cycleStartMs: null,
-      cycleEndMs: Date.parse('2026-09-12T00:00:00Z'),
-      limitWindowSeconds: null,
-      windowMode: 'unknown',
-      source: 'xai',
-    });
-  });
-
-  it('creates weekly quota window for unknown plan with only periodStart metadata and does not fallback to billingPeriodEnd', () => {
-    const stores = {
-      ...emptyStores(),
-      xaiQuota: {
-        'xai.json': {
-          status: 'success',
-          billing: {
-            periodType: 'weekly',
-            usagePercent: null,
-            periodStart: '2026-09-05T00:00:00Z',
-            productUsage: [],
-            monthlyLimitCents: 0,
-            usedCents: 0,
-            includedUsedCents: 0,
-            onDemandCapCents: 0,
-            onDemandUsedCents: 0,
-            onDemandUsedPercent: null,
-            billingPeriodEnd: '2026-10-01T00:00:00Z',
-            usedPercent: null,
-          },
-        },
-      },
-    } satisfies AccountQuotaStores;
-    const row = buildRow({ name: 'xai.json', type: 'xai', planType: null }, stores);
-
-    const windows = buildAccountQuotaDisplayWindows(row, {
-      stores,
-      translateQuotaWindowLabel,
-      t,
-    });
-
-    expect(windows.map((w) => w.key)).toEqual(['credits-period']);
-    expect(windows[0]).toMatchObject({
-      key: 'credits-period',
-      kind: 'weekly',
       usedPercent: null,
       remainingPercent: null,
-      cycleStartMs: Date.parse('2026-09-05T00:00:00Z'),
-      cycleEndMs: null,
-      resetAtMs: null,
-      limitWindowSeconds: null,
-      windowMode: 'unknown',
-      source: 'xai',
     });
-    expect(windows[0].resetAtMs).not.toBe(Date.parse('2026-10-01T00:00:00Z'));
-    expect(windows[0].resetLabel).toBe('-');
-  });
-
-  it('does not create quota windows for unknown plan with only unconfirmed financial monthly/PAYG data', () => {
-    const stores = {
-      ...emptyStores(),
-      xaiQuota: {
-        'xai.json': {
-          status: 'success',
-          billing: {
-            periodType: 'monthly',
-            usagePercent: null,
-            productUsage: [],
-            monthlyLimitCents: 10_000,
-            usedCents: 2_000,
-            includedUsedCents: 2_000,
-            onDemandCapCents: 5_000,
-            onDemandUsedCents: 2_500,
-            onDemandUsedPercent: 50,
-            billingPeriodEnd: '2026-10-01T00:00:00Z',
-            usedPercent: 20,
-          },
-        },
-      },
-    } satisfies AccountQuotaStores;
-    const row = buildRow({ name: 'xai.json', type: 'xai', planType: null }, stores);
-
-    expect(
-      buildAccountQuotaDisplayWindows(row, {
-        stores,
-        translateQuotaWindowLabel,
-        t,
-      })
-    ).toEqual([]);
-  });
-
-  it('does not create xAI quota windows for explicit Free plan with metadata-only weekly period', () => {
-    const stores = {
-      ...emptyStores(),
-      xaiQuota: {
-        'xai-free-meta.json': {
-          status: 'success',
-          billing: {
-            periodType: 'weekly',
-            usagePercent: null,
-            periodStart: '2026-09-05T00:00:00Z',
-            periodEnd: '2026-09-12T00:00:00Z',
-            productUsage: [],
-            monthlyLimitCents: 0,
-            usedCents: null,
-            includedUsedCents: null,
-            onDemandCapCents: null,
-            onDemandUsedCents: null,
-            onDemandUsedPercent: null,
-            billingPeriodEnd: '2026-09-12T00:00:00Z',
-            usedPercent: null,
-          },
-        },
-      },
-    } satisfies AccountQuotaStores;
-    const row = buildRow(
-      { name: 'xai-free-meta.json', type: 'xai', planType: 'free' },
-      stores
-    );
-
-    expect(
-      buildAccountQuotaDisplayWindows(row, {
-        stores,
-        translateQuotaWindowLabel,
-        t,
-      })
-    ).toEqual([]);
-  });
-
-  it('creates weekly quota window and ignores zero monthly limit for confirmed paid plan SuperGrok', () => {
-    const stores = {
-      ...emptyStores(),
-      xaiQuota: {
-        'xai-supergrok-zero.json': {
-          status: 'success',
-          billing: {
-            periodType: 'weekly',
-            usagePercent: null,
-            periodStart: '2026-09-05T00:00:00Z',
-            periodEnd: '2026-09-12T00:00:00Z',
-            productUsage: [],
-            monthlyLimitCents: 0,
-            usedCents: 0,
-            includedUsedCents: 0,
-            onDemandCapCents: 0,
-            onDemandUsedCents: 0,
-            onDemandUsedPercent: null,
-            billingPeriodEnd: '2026-10-01T00:00:00Z',
-            usedPercent: null,
-          },
-        },
-      },
-    } satisfies AccountQuotaStores;
-    const row = buildRow(
-      { name: 'xai-supergrok-zero.json', type: 'xai', planType: 'SuperGrok' },
-      stores
-    );
-
-    const windows = buildAccountQuotaDisplayWindows(row, {
-      stores,
-      translateQuotaWindowLabel,
-      t,
-    });
-
-    expect(windows.map((w) => w.key)).toEqual(['credits-period']);
-    expect(windows[0]).toMatchObject({
-      key: 'credits-period',
-      label: 'Weekly credits',
-      kind: 'weekly',
-      remainingPercent: null,
-      usedPercent: null,
-      cycleStartMs: Date.parse('2026-09-05T00:00:00Z'),
-      cycleEndMs: Date.parse('2026-09-12T00:00:00Z'),
-      windowMode: 'fixed',
-      limitWindowSeconds: 7 * 24 * 60 * 60,
-      source: 'xai',
-    });
-    expect(windows.some((w) => w.key === 'billing')).toBe(false);
+    expect(row.quota.status).toBe('unknown');
   });
 
   it('does not create xAI quota windows for an explicit Free plan', () => {
@@ -1758,137 +1482,494 @@ describe('accountQuotaDisplayWindows', () => {
     ).toEqual([]);
   });
 
-  describe('Meta quota display windows', () => {
-    it('builds display windows with fixed window duration and weekly duration null', () => {
-      const stores = emptyStores();
-      const file: AuthFileItem = { name: 'meta.json', type: 'meta', authIndex: 'm-1' };
-      const storeKey = 'meta.json::m-1';
-      const cycleStartMs = 1726396400000;
-      const cycleEndMs = 1726400000000;
-      const weeklyEndMs = 1726900000000;
-      const observedAtMs = 1726398000000;
+  it('builds generic plugin display windows for percentage buckets and summary metrics', () => {
+    const resetIso = '2026-12-08T12:00:00Z';
+    const fetchedAtMs = Date.parse('2026-12-08T10:00:00Z');
+    const pluginFile: AuthFileItem = {
+      name: 'acme.json',
+      type: 'acme-ai',
+      supports_quota: true,
+      quota_provider: 'acme-ai',
+      quota_plugin_id: 'acme-quota',
+    };
+    const storeKey = getQuotaCredentialStoreKey(pluginFile);
+    const stores: AccountQuotaStores = {
+      ...emptyStores(),
+      genericQuota: {
+        [storeKey]: {
+          ...buildQuotaCredentialIdentity(pluginFile),
+          status: 'success',
+          pluginId: 'acme-quota',
+          provider: 'acme-ai',
+          fetchedAtMs,
+          serverTimeOffsetMs: 60_000,
+          subscription: { plan: 'pro', tierName: 'Pro', tierId: 'pro-1' },
+          groups: [
+            {
+              displayName: 'Chat',
+              buckets: [
+                {
+                  window: '5h',
+                  remainingFraction: 0.75,
+                  resetTime: resetIso,
+                  description: '5-hour rolling',
+                },
+              ],
+            },
+          ],
+          summary: [
+            {
+              key: 'balance',
+              label: 'Balance',
+              value: 12.5,
+              unit: 'USD',
+              format: 'currency',
+              currency: 'USD',
+            },
+            {
+              key: 'requests',
+              label: 'Requests',
+              value: 320,
+              unit: 'requests',
+            },
+          ],
+        },
+      },
+    };
+    const row = buildRow(pluginFile, stores);
+    expect(row.supportsQuota).toBe(true);
+    expect(row.quotaPluginId).toBe('acme-quota');
+    expect(row.planType).toBe('Pro');
 
-      stores.metaQuota[storeKey] = {
+    const windows = buildAccountQuotaDisplayWindows(row, {
+      stores,
+      translateQuotaWindowLabel,
+      t,
+      locale: 'en-US',
+    });
+
+    expect(windows).toHaveLength(3);
+    expect(windows[0]).toMatchObject({
+      key: 'generic:bucket:Chat:5h',
+      label: '5h',
+      groupLabel: 'Chat',
+      source: 'generic',
+      remainingPercent: 75,
+      usedPercent: 25,
+      resetAtMs: Date.parse(resetIso) - 60_000,
+      description: '5-hour rolling',
+      windowMode: 'fixed',
+      modelScope: { kind: 'family', key: 'Chat', complete: true },
+      planType: 'Pro',
+    });
+    expect(windows[1]).toMatchObject({
+      key: 'generic:summary:balance',
+      label: 'Balance',
+      kind: 'summary',
+      windowMode: 'non_window',
+      source: 'generic',
+      remainingPercent: null,
+      usedPercent: null,
+      amountLabel: '$12.50',
+      usedValue: 12.5,
+      quotaUnit: 'currency:USD',
+      modelScope: { kind: 'feature', key: 'Balance', complete: true },
+      planType: 'Pro',
+    });
+    expect(windows[2]).toMatchObject({
+      key: 'generic:summary:requests',
+      label: 'Requests',
+      kind: 'summary',
+      windowMode: 'non_window',
+      source: 'generic',
+      remainingPercent: null,
+      amountLabel: '320 requests',
+      usedValue: 320,
+      quotaUnit: 'requests',
+    });
+
+    expect(getQuotaWindowReadableLabel(windows[0], t)).toBe('Chat 5h');
+    expect(getQuotaWindowReadableLabel(windows[1], t)).toBe('Balance');
+    expect(selectAccountQuotaMainListWindows(row, windows, 3).map((item) => item.key)).toEqual([
+      'generic:bucket:Chat:5h',
+      'generic:summary:balance',
+      'generic:summary:requests',
+    ]);
+
+    const directWindows = buildGenericQuotaDisplayWindows(stores.genericQuota![storeKey], {
+      locale: 'en-US',
+      t,
+    });
+    expect(directWindows.map((item) => item.key)).toEqual(windows.map((item) => item.key));
+  });
+
+  it('uses unknown windowMode for resetTime buckets without duration and produces order-independent lossless keys', () => {
+    const resetIso = '2026-12-31T00:00:00Z';
+    const forward = buildGenericQuotaDisplayWindows(
+      {
         status: 'success',
-        authFileKey: storeKey,
-        authFileName: 'meta.json',
-        authIndex: 'm-1',
-        authFileIdentityVerified: true,
-        windows: [
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        fetchedAtMs: 1_773_000_000_000,
+        groups: [
           {
-            id: 'window',
-            usedPercent: 15,
-            resetAtMs: cycleEndMs,
-            resetAccuracy: 'exact',
-            limitWindowSeconds: 3600,
-            quotaProgressObservedAtMs: observedAtMs,
+            id: 'grp:1',
+            displayName: 'A B',
+            buckets: [
+              { id: 'bkt#1', window: 'monthly', remainingFraction: 0.8, resetTime: resetIso },
+              { id: 'bkt#2', window: 'Session Window', remainingFraction: 0.6, resetTime: resetIso },
+            ],
           },
           {
-            id: 'weekly',
-            usedPercent: 60,
-            resetAtMs: weeklyEndMs,
-            resetAccuracy: 'exact',
-            limitWindowSeconds: null,
-            quotaProgressObservedAtMs: observedAtMs,
+            displayName: 'A-B',
+            buckets: [{ window: 'A B', remainingFraction: 0.4, resetTime: resetIso }],
           },
-        ],
-        plan: 'Meta Pro',
-        isSubscriptionActive: true,
-        quotaInventoryObserved: true,
-        observedAtMs,
-        fetchedAtMs: observedAtMs,
-      };
-
-      const row = buildRow(file, stores);
-      const windows = buildAccountQuotaDisplayWindows(row, {
-        stores,
-        translateQuotaWindowLabel,
-        t,
-      });
-
-      expect(windows).toHaveLength(2);
-
-      // window
-      expect(windows[0]).toMatchObject({
-        key: 'meta:window',
-        source: 'meta',
-        windowMode: 'fixed',
-        remainingPercent: 85,
-        usedPercent: 15,
-        limitWindowSeconds: 3600,
-        resetAccuracy: 'exact',
-        resetAtMs: cycleEndMs,
-        fromMs: cycleStartMs,
-        toMs: cycleEndMs,
-        observedAtMs,
-        quotaProgressObservedAtMs: observedAtMs,
-      });
-
-      // weekly: limitWindowSeconds MUST be null, fromMs/toMs null because duration is unknown
-      expect(windows[1]).toMatchObject({
-        key: 'meta:weekly',
-        source: 'meta',
-        windowMode: 'unknown',
-        remainingPercent: 40,
-        usedPercent: 60,
-        limitWindowSeconds: null,
-        resetAccuracy: 'exact',
-        resetAtMs: weeklyEndMs,
-        fromMs: null,
-        toMs: null,
-        observedAtMs,
-        quotaProgressObservedAtMs: observedAtMs,
-      });
-      expect(isIntervalAccountQuotaWindow(windows[1])).toBe(false);
-      expect(isStandardAccountQuotaListWindow(windows[1])).toBe(false);
-      expect(isIntervalAccountQuotaWindow(windows[0])).toBe(true);
-    });
-
-    it('handles Meta quota with unknown remaining values', () => {
-      const stores = emptyStores();
-      const file: AuthFileItem = { name: 'meta-unknown.json', type: 'meta', authIndex: 'm-unknown' };
-      const storeKey = 'meta-unknown.json::m-unknown';
-
-      stores.metaQuota[storeKey] = {
-        status: 'idle',
-        authFileKey: storeKey,
-        authFileName: 'meta-unknown.json',
-        authIndex: 'm-unknown',
-        authFileIdentityVerified: true,
-        windows: [
           {
-            id: 'window',
-            usedPercent: null,
-            resetAtMs: null,
-            resetAccuracy: 'unknown',
-            limitWindowSeconds: null,
-            quotaProgressObservedAtMs: null,
+            displayName: 'A B',
+            buckets: [{ window: 'A-B', remainingFraction: 0.2, resetTime: resetIso }],
+          },
+          {
+            displayName: '对话额度',
+            buckets: [{ window: '每5小时', remainingFraction: 0.5 }],
           },
         ],
-        plan: null,
-        isSubscriptionActive: null,
-        quotaInventoryObserved: false,
-        observedAtMs: 1000,
-        fetchedAtMs: 1000,
-      };
+        summary: [
+          { key: 'balance', label: 'Balance', value: -5.25, currency: 'USD' },
+          { key: 'A B', label: 'A B', value: 10 },
+          { key: 'A-B', label: 'A-B', value: 20 },
+        ],
+      },
+      { locale: 'en-US', t }
+    );
+    const reversed = buildGenericQuotaDisplayWindows(
+      {
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        fetchedAtMs: 1_773_000_000_000,
+        groups: [
+          {
+            displayName: '对话额度',
+            buckets: [{ window: '每5小时', remainingFraction: 0.5 }],
+          },
+          {
+            displayName: 'A B',
+            buckets: [{ window: 'A-B', remainingFraction: 0.2, resetTime: resetIso }],
+          },
+          {
+            displayName: 'A-B',
+            buckets: [{ window: 'A B', remainingFraction: 0.4, resetTime: resetIso }],
+          },
+          {
+            id: 'grp:1',
+            displayName: 'A B',
+            buckets: [
+              { id: 'bkt#2', window: 'Session Window', remainingFraction: 0.6, resetTime: resetIso },
+              { id: 'bkt#1', window: 'monthly', remainingFraction: 0.8, resetTime: resetIso },
+            ],
+          },
+        ],
+        summary: [
+          { key: 'A-B', label: 'A-B', value: 20 },
+          { key: 'A B', label: 'A B', value: 10 },
+          { key: 'balance', label: 'Balance', value: -5.25, currency: 'USD' },
+        ],
+      },
+      { locale: 'en-US', t }
+    );
 
-      const row = buildRow(file, stores);
-      const windows = buildAccountQuotaDisplayWindows(row, {
-        stores,
-        translateQuotaWindowLabel,
-        t,
-      });
-
-      expect(windows).toHaveLength(1);
-      expect(windows[0]).toMatchObject({
-        key: 'meta:window',
-        source: 'meta',
-        remainingPercent: null,
-        usedPercent: null,
-        resetLabel: '-',
-        resetAtMs: null,
-        quotaProgressObservedAtMs: null,
-      });
+    const byKeyForward = new Map(forward.map((w) => [w.key, w]));
+    const byKeyReversed = new Map(reversed.map((w) => [w.key, w]));
+    expect(Array.from(byKeyForward.keys()).sort()).toEqual(
+      Array.from(byKeyReversed.keys()).sort()
+    );
+    expect(byKeyForward.size).toBe(8);
+    expect(byKeyForward.get('generic:bucket:id=grp%3A1:id=bkt%231')).toMatchObject({
+      windowMode: 'unknown',
+      resetAtMs: Date.parse(resetIso),
+      resetAccuracy: 'exact',
+      modelScope: { kind: 'family', key: 'A B', complete: true },
     });
+    expect(byKeyForward.get('generic:bucket:id=grp%3A1:id=bkt%232')).toMatchObject({
+      windowMode: 'unknown',
+      resetAtMs: Date.parse(resetIso),
+      resetAccuracy: 'exact',
+    });
+    expect(byKeyForward.get('generic:summary:balance')).toMatchObject({
+      usedValue: -5.25,
+      amountLabel: '-$5.25',
+      quotaUnit: 'currency:USD',
+    });
+  });
+
+  it('assigns order-independent keys to distinguishable duplicate buckets and summary metrics when response order reverses', () => {
+    const bucketA = { window: '5h', remainingFraction: 0.8, description: 'Fast tier' };
+    const bucketB = { window: '5h', remainingFraction: 0.3, description: 'Slow tier' };
+    const metricA = { key: 'balance', label: 'Balance', value: 10, currency: 'USD' };
+    const metricB = { key: 'balance', label: 'Balance', value: 25, currency: 'EUR' };
+
+    const forward = buildGenericQuotaDisplayWindows(
+      {
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        fetchedAtMs: 1_773_000_000_000,
+        groups: [{ displayName: 'Chat', buckets: [bucketA, bucketB] }],
+        summary: [metricA, metricB],
+      },
+      { locale: 'en-US', t }
+    );
+    const reversed = buildGenericQuotaDisplayWindows(
+      {
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        fetchedAtMs: 1_773_000_000_000,
+        groups: [{ displayName: 'Chat', buckets: [bucketB, bucketA] }],
+        summary: [metricB, metricA],
+      },
+      { locale: 'en-US', t }
+    );
+
+    const forwardByDesc = new Map(forward.map((w) => [w.description ?? w.amountLabel, w.key]));
+    const reversedByDesc = new Map(reversed.map((w) => [w.description ?? w.amountLabel, w.key]));
+    expect(forwardByDesc.get('Fast tier')).toBe('generic:bucket:Chat:5h');
+    expect(forwardByDesc.get('Slow tier')).toBe('generic:bucket:Chat:5h#2');
+    expect(forwardByDesc.get('Fast tier')).toBe(reversedByDesc.get('Fast tier'));
+    expect(forwardByDesc.get('Slow tier')).toBe(reversedByDesc.get('Slow tier'));
+    expect(forwardByDesc.get('Fast tier')).not.toBe(forwardByDesc.get('Slow tier'));
+    expect(forwardByDesc.get('$10.00')).toBe(reversedByDesc.get('$10.00'));
+    expect(forwardByDesc.get('€25.00')).toBe(reversedByDesc.get('€25.00'));
+    expect(forwardByDesc.get('$10.00')).not.toBe(forwardByDesc.get('€25.00'));
+    expect(forward.every((w) => w.ambiguousIdentity === true)).toBe(true);
+  });
+
+  it('keeps order-independent UI keys for tied-percentage duplicate buckets and marks only colliding entries ambiguous', () => {
+    const resetIso = '2026-12-08T15:00:00Z';
+    const tiedA = {
+      window: '5h',
+      remainingFraction: 0.5,
+      resetTime: resetIso,
+      description: 'Alpha tier',
+    };
+    const tiedB = {
+      window: '5h',
+      remainingFraction: 0.5,
+      resetTime: resetIso,
+      description: 'Beta tier',
+    };
+    const stableA = {
+      id: 'pool-a',
+      window: '5h',
+      remainingFraction: 0.5,
+      resetTime: resetIso,
+      description: 'A: 100 / 200',
+    };
+    const stableB = {
+      id: 'pool-b',
+      window: '5h',
+      remainingFraction: 0.5,
+      resetTime: resetIso,
+      description: 'M: 100 / 200',
+    };
+
+    const forward = buildGenericQuotaDisplayWindows(
+      {
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        fetchedAtMs: 1_773_000_000_000,
+        groups: [{ displayName: 'Chat', buckets: [tiedA, tiedB, stableA, stableB] }],
+        summary: [],
+      },
+      { locale: 'en-US', t }
+    );
+    const reversed = buildGenericQuotaDisplayWindows(
+      {
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        fetchedAtMs: 1_773_000_000_000,
+        groups: [
+          {
+            displayName: 'Chat',
+            buckets: [tiedB, tiedA, { ...stableA, description: 'Z: 99 / 200' }, stableB],
+          },
+        ],
+        summary: [],
+      },
+      { locale: 'en-US', t }
+    );
+
+    const forwardByDesc = new Map(forward.map((w) => [w.description, w]));
+    const reversedByDesc = new Map(reversed.map((w) => [w.description, w]));
+    expect(forwardByDesc.get('Alpha tier')?.key).toBe('generic:bucket:Chat:5h');
+    expect(forwardByDesc.get('Beta tier')?.key).toBe('generic:bucket:Chat:5h#2');
+    expect(reversedByDesc.get('Alpha tier')?.key).toBe('generic:bucket:Chat:5h');
+    expect(reversedByDesc.get('Beta tier')?.key).toBe('generic:bucket:Chat:5h#2');
+    expect(forwardByDesc.get('Alpha tier')?.ambiguousIdentity).toBe(true);
+    expect(forwardByDesc.get('Beta tier')?.ambiguousIdentity).toBe(true);
+
+    // Explicit stable IDs are unambiguous and keep exact key when description changes.
+    const stableForwardA = forward.find((w) => w.key === 'generic:bucket:Chat:id=pool-a');
+    const stableReversedA = reversed.find((w) => w.key === 'generic:bucket:Chat:id=pool-a');
+    expect(stableForwardA?.ambiguousIdentity).toBeUndefined();
+    expect(stableReversedA?.ambiguousIdentity).toBeUndefined();
+    expect(stableForwardA?.description).toBe('A: 100 / 200');
+    expect(stableReversedA?.description).toBe('Z: 99 / 200');
+  });
+
+  it('preserves HEAD duplicate key ranking through parseGenericQuotaResponse while sanitizing displayed descriptions', () => {
+    const resetIso = '2026-12-08T15:00:00Z';
+    const parsed = parseGenericQuotaResponse({
+      groups: [
+        {
+          displayName: 'Chat',
+          buckets: [
+            { window: '5h', remainingFraction: 0.5, resetTime: resetIso, description: 'A\nB' },
+            { window: '5h', remainingFraction: 0.5, resetTime: resetIso, description: 'A Z' },
+          ],
+        },
+      ],
+    });
+    expect(parsed.ok).toBe(true);
+    const windows = buildGenericQuotaDisplayWindows(
+      {
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        fetchedAtMs: 1_773_000_000_000,
+        groups: parsed.data.groups,
+        summary: parsed.data.summary,
+      },
+      { locale: 'en-US', t }
+    );
+    const byDesc = new Map(windows.map((w) => [w.description, w]));
+    // At HEAD JSON.stringify("A Z") < JSON.stringify("A\\nB"), so "A Z" owns the base key.
+    expect(byDesc.get('A Z')?.key).toBe('generic:bucket:Chat:5h');
+    expect(byDesc.get('A B')?.key).toBe('generic:bucket:Chat:5h#2');
+    expect(windows.every((w) => w.ambiguousIdentity === true)).toBe(true);
+  });
+
+  it('renders passive Claude snapshot windows when manual claudeQuota store is absent or idle, preserving 0% and billing separation', () => {
+    const file = {
+      name: 'claude-passive.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-c1',
+    } as AuthFileItem;
+    const [row] = buildAccountRows([file], emptyStores(), []);
+    const nowMs = 1_794_550_000_000;
+    const snapshots: AccountQuotaSnapshotWindow[] = [
+      {
+        provider_window_id: 'five-hour',
+        window_kind: 'five_hour',
+        window_mode: 'fixed',
+        model_scope_kind: 'all',
+        source: 'response_header',
+        observed_at_ms: nowMs - 1_000,
+        boundary_accuracy: 'derived',
+        duration_seconds: 18_000,
+        cycle_start_ms: nowMs - 20_000_000,
+        cycle_end_ms: nowMs - 2_000_000,
+        used_percent: 0,
+        remaining_percent: 100,
+        stale: false,
+        availability: 'active',
+      },
+      {
+        provider_window_id: 'seven-day',
+        window_kind: 'weekly',
+        window_mode: 'unknown',
+        model_scope_kind: 'all',
+        source: 'response_header',
+        observed_at_ms: nowMs - 1_000,
+        boundary_accuracy: 'unknown',
+        duration_seconds: 604_800,
+        cycle_start_ms: undefined,
+        cycle_end_ms: undefined,
+        used_percent: 32,
+        remaining_percent: 68,
+        stale: false,
+        availability: 'active',
+      },
+      {
+        provider_window_id: 'extra-usage',
+        window_kind: 'billing',
+        window_mode: 'non_window',
+        model_scope_kind: 'all',
+        source: 'api_query',
+        observed_at_ms: nowMs - 5_000,
+        boundary_accuracy: 'unknown',
+        duration_seconds: undefined,
+        cycle_start_ms: undefined,
+        cycle_end_ms: undefined,
+        used_percent: 15,
+        remaining_percent: 85,
+        stale: false,
+        availability: 'active',
+      },
+    ];
+
+    const windows = buildAccountQuotaDisplayWindows(row, {
+      stores: emptyStores(),
+      translateQuotaWindowLabel: (label, key) => (key ? t(key) : (label ?? '')),
+      t,
+      nowMs,
+      quotaSnapshotWindows: snapshots,
+    });
+
+    expect(windows).toHaveLength(3);
+    expect(windows[0]).toMatchObject({
+      key: 'five-hour',
+      label: '5-hour limit',
+      kind: 'five_hour',
+      windowMode: 'fixed',
+      usedPercent: 0,
+      remainingPercent: 100,
+      observationSource: 'response_header',
+    });
+    expect(windows[1]).toMatchObject({
+      key: 'seven-day',
+      label: '7-day limit',
+      kind: 'weekly',
+      windowMode: 'unknown',
+      resetAtMs: null,
+      usedPercent: 32,
+      remainingPercent: 68,
+    });
+    expect(windows[2]).toMatchObject({
+      key: 'extra-usage',
+      label: 'Extra Usage',
+      kind: 'billing',
+      windowMode: 'non_window',
+    });
+    const definitions = buildAccountQuotaWindowDefinitions(windows, nowMs);
+    const byKey = new Map(definitions.map((item) => [item.key, item]));
+    expect(byKey.get('five-hour')?.stale).toBe(true);
+    expect(byKey.get('seven-day')?.stale).toBe(false);
+  });
+
+  it('does not synthesize a summary window for Claude rows when manual store and snapshot windows are omitted', () => {
+    const baseRow = buildRow({
+      name: 'claude-summary-only.json',
+      type: 'claude',
+      provider: 'claude',
+    });
+    const row = {
+      ...baseRow,
+      quota: {
+        ...baseRow.quota,
+        status: 'ok' as const,
+        remainingPercent: 80,
+        usedPercent: 20,
+      },
+    };
+    const windows = buildAccountQuotaDisplayWindows(row, {
+      stores: emptyStores(),
+      translateQuotaWindowLabel: (label, key) => (key ? t(key) : (label ?? '')),
+      t,
+    });
+    expect(windows).toEqual([]);
   });
 });

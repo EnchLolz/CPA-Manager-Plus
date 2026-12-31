@@ -32,7 +32,7 @@ func newSharedFixture(t *testing.T) *sharedFixture {
 	f := &sharedFixture{}
 	f.mode.Store("json")
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/api-keys" {
+		if r.URL.Path == "/v8/management/config/access/api-keys" {
 			if r.Header.Get("Authorization") != "Bearer management-key" {
 				t.Error("management authentication missing")
 			}

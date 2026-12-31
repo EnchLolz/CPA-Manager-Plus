@@ -243,6 +243,17 @@ export const formatPlanType = (planType: string | null): string | null => {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase();
 };
 
+/**
+ * The plan of a Claude login as CPA reports it, `claude_max` as `plan_max`. Known in
+ * every browser, unlike the plan from a quota refresh.
+ */
+export const claudePlanOf = (file: object): string | null => {
+  const type = (file as { organization_type?: unknown }).organization_type;
+  return typeof type === 'string' && /^claude_\w+$/.test(type)
+    ? type.replace('claude_', 'plan_')
+    : null;
+};
+
 /** Pro is the one paid Claude plan without a Fable allowance. */
 const planHasFable = (planType: string | null): boolean =>
   /max|team|enterprise/i.test(planType ?? '');

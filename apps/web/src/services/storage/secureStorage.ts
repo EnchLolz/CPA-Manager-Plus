@@ -4,9 +4,13 @@
  *
  * IMPORTANT: 这不是安全边界，仅用于避免“肉眼直读”的轻度混淆。
  */
-
-import { obfuscateData, deobfuscateData, isObfuscated } from '@/utils/encryption';
-
+import {
+  obfuscateData,
+  deobfuscateData,
+  deobfuscateLegacyCPAMPV2Data,
+  ENC_PREFIX_V2,
+  isObfuscated,
+} from '@/utils/encryption';
 interface StorageOptions {
   /**
    * Whether to obfuscate the stored value. This was historically called `encrypt`,
@@ -47,6 +51,13 @@ class ObfuscatedStorageService {
       const decrypted = obfuscate ? deobfuscateData(raw) : raw;
       return JSON.parse(decrypted) as T;
     } catch {
+      if (obfuscate && raw.startsWith(ENC_PREFIX_V2)) {
+        try {
+          return JSON.parse(deobfuscateLegacyCPAMPV2Data(raw)) as T;
+        } catch {
+          // Fall through to legacy non-JSON handling
+        }
+      }
       // JSON解析失败,尝试兼容旧的纯字符串数据 (非JSON格式)
       try {
         // 如果是加密的,尝试解密后直接返回
@@ -86,7 +97,7 @@ class ObfuscatedStorageService {
       const raw = localStorage.getItem(key);
       if (!raw) return;
 
-      // 如果已经是混淆格式（v1 或 v2），跳过，避免二次混淆
+      // 已识别的 v1 / v2 混淆缓存保持原字节，避免重复包裹
       if (isObfuscated(raw)) {
         return;
       }
@@ -103,6 +114,30 @@ class ObfuscatedStorageService {
         this.setItem(key, parsed);
       } catch (error) {
         console.warn(`Failed to migrate key "${key}":`, error);
+      }
+    });
+  }
+
+  /**
+   * 将历史 CPAMP `|v2|` 盐编码的 enc::v2:: 值迁移为与官方 CPAMC 插件一致的标准格式
+   */
+  migrateLegacyCPAMPV2Keys(keys: string[]): void {
+    keys.forEach((key) => {
+      const raw = localStorage.getItem(key);
+      if (!raw || !raw.startsWith(ENC_PREFIX_V2)) return;
+
+      try {
+        JSON.parse(deobfuscateData(raw));
+        return;
+      } catch {
+        // Current CPAMC-compatible key did not produce valid JSON; check legacy key.
+      }
+
+      try {
+        const legacyParsed = JSON.parse(deobfuscateLegacyCPAMPV2Data(raw));
+        this.setItem(key, legacyParsed);
+      } catch {
+        // Leave unrecognized bytes untouched.
       }
     });
   }

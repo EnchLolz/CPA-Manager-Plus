@@ -3,7 +3,11 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AuthFileItem } from '@/types';
 import type { AuthFileModelItem } from '@/features/authFiles/constants';
-import { useAuthFilesModels, type UseAuthFilesModelsResult } from './useAuthFilesModels';
+import {
+  getAuthFileModelsTargetKey,
+  useAuthFilesModels,
+  type UseAuthFilesModelsResult,
+} from './useAuthFilesModels';
 
 const { mocks } = vi.hoisted(() => ({
   mocks: {
@@ -52,8 +56,15 @@ describe('useAuthFilesModels', () => {
   let renderer: ReactTestRenderer | null = null;
   let latest: UseAuthFilesModelsResult | null = null;
 
-  function Harness({ connectionKey = 'connection-a' }: { connectionKey?: string }) {
+  function Harness({
+    connectionKey = 'connection-a',
+    preload = false,
+  }: { connectionKey?: string; preload?: boolean }) {
     const result = useAuthFilesModels({ connectionKey });
+    const { showModels } = result;
+    useEffect(() => {
+      if (preload) void showModels(file, { silent: true });
+    }, [preload, showModels]);
     useEffect(() => {
       latest = result;
     }, [result]);
@@ -193,7 +204,7 @@ describe('useAuthFilesModels', () => {
       'auth_files.models_refresh_success',
       'success'
     );
-    expect(latest?.modelsSelectionKey).toBe('shared.json\u0000auth-1');
+    expect(latest?.modelsTargetKey).toBe(getAuthFileModelsTargetKey(file));
   });
 
   it('refreshes the currently open credential when no item is supplied', async () => {
@@ -386,7 +397,7 @@ describe('useAuthFilesModels', () => {
       await Promise.resolve();
     });
     expect(latest?.modelsList).toEqual([]);
-    expect(latest?.modelsSelectionKey).toBe('');
+    expect(latest?.modelsTargetKey).toBe('');
 
     await act(async () => {
       await latest?.showModels(file);
@@ -402,5 +413,43 @@ describe('useAuthFilesModels', () => {
     expect(latest?.modelsList).toEqual([{ id: 'connection-b-model' }]);
     expect(mocks.getModelsForAuthFile).toHaveBeenCalledTimes(2);
     expect(mocks.getModelDefinitions).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the target when a detail drawer starts a preload on connection setup', async () => {
+    await act(async () => {
+      renderer = create(<Harness preload />);
+    });
+    expect(latest?.modelsTargetKey).toBe(getAuthFileModelsTargetKey(file));
+    expect(latest?.modelsList).toEqual([{ id: 'gpt-5-codex' }]);
+
+    mocks.getModelsForAuthFile.mockResolvedValueOnce([{ id: 'other-connection-model' }]);
+    await act(async () => {
+      renderer?.update(<Harness preload connectionKey="connection-b" />);
+    });
+    expect(latest?.modelsTargetKey).toBe(getAuthFileModelsTargetKey(file));
+    expect(latest?.modelsList).toEqual([{ id: 'other-connection-model' }]);
+  });
+
+  it('distinguishes a confirmed empty model list from a failed background load', async () => {
+    await mount();
+    expect(latest?.modelsLoaded).toBe(false);
+    mocks.getModelsForAuthFile.mockResolvedValueOnce([]);
+    await act(async () => {
+      await latest!.showModels(file, { silent: true });
+    });
+    expect(latest?.modelsModalOpen).toBe(false);
+    expect(latest?.modelsLoaded).toBe(true);
+    expect(latest?.modelsList).toEqual([]);
+
+    // Same row identity, but a new runtime target must not reuse the old cache.
+    const replacement = { ...file, id: 'replacement-runtime' };
+    mocks.getModelsForAuthFile.mockRejectedValueOnce(new Error('network error'));
+    await act(async () => {
+      await latest!.showModels(replacement, { silent: true });
+    });
+    expect(mocks.getModelsForAuthFile).toHaveBeenLastCalledWith('replacement-runtime');
+    expect(latest?.modelsLoaded).toBe(false);
+    expect(latest?.modelsError).toBe('failed');
+    expect(mocks.showNotification).not.toHaveBeenCalled();
   });
 });

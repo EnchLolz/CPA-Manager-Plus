@@ -22,7 +22,6 @@ import {
 import { useAuthStore, useQuotaStore } from '@/stores';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
-import { isDemoMode } from '@/features/demo/demoMode';
 import type { AuthFileItem } from '@/types/authFile';
 import type { CredentialScopedQuotaState } from '@/types';
 import { buildAccountRows, type AccountRow } from '@/features/accounts/model/accountRows';
@@ -51,6 +50,7 @@ import {
 import { fetchLiveUsage, type LiveUsage } from '@/features/usage/services/usageMetricsApi';
 import {
   buildOverviewCredential,
+  claudePlanOf,
   labelForSnapshotWindowId,
   type OverviewCredential,
 } from '../model/overviewModel';
@@ -144,9 +144,7 @@ export function useOverviewData(): OverviewData {
       antigravityQuota: state.antigravityQuota,
       claudeQuota: state.claudeQuota,
       codexQuota: state.codexQuota,
-      devinQuota: state.devinQuota,
       kimiQuota: state.kimiQuota,
-      metaQuota: state.metaQuota,
       xaiQuota: state.xaiQuota,
     }))
   );
@@ -180,7 +178,7 @@ export function useOverviewData(): OverviewData {
         managerBase,
         managementKey ?? undefined,
         accounts,
-        { latestOnly: true }
+        { includePreviousPeriodEvidence: false }
       );
       setLimitsLoaded(true);
       setSnapshots(new Map(response.items.map((item) => [item.row_key, item.windows])));
@@ -189,7 +187,7 @@ export function useOverviewData(): OverviewData {
   );
 
   const loadRouting = useCallback(async () => {
-    if (!managerBase && !(__DEMO_SITE__ && isDemoMode())) {
+    if (!managerBase) {
       setRouting({});
       return;
     }
@@ -235,7 +233,7 @@ export function useOverviewData(): OverviewData {
 
   const pinRouting = useCallback(
     async (provider: string, authIndex: string | null) => {
-      if (!managerBase && !(__DEMO_SITE__ && isDemoMode())) return;
+      if (!managerBase) return;
       setPinningProvider(provider);
       try {
         setRouting(await setRoutingPin(managerBase, managementKey, provider, authIndex));
@@ -344,9 +342,8 @@ export function useOverviewData(): OverviewData {
         (entry) => entry.auth_index === row.authIndex && entry.name === row.fileName
       );
       return {
-        // A browser only knows the plans it has refreshed itself; the manager knows them all.
         ...buildOverviewCredential(
-          account?.plan ? { ...row, planType: account.plan } : row,
+          { ...row, planType: claudePlanOf(row.raw) ?? row.planType },
           merged,
           nowMs,
           account?.fable

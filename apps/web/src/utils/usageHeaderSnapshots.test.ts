@@ -6,6 +6,10 @@ import {
   buildObservedCodexQuotaFromHeaderSnapshot,
   buildUsageHeaderSnapshotLookup,
   filterFreshUsageHeaderQuotaSnapshots,
+  extractClaudeHeaderQuotaWindows,
+  formatClaudeHeaderQuotaParts,
+  getClaudeHeaderQuotaMetadata,
+  hasClaudeHeaderQuotaSignal,
   getHeaderSnapshotReachedWindowKind,
   getHeaderSnapshotPlanType,
   getHeaderSnapshotSummaryWindowKind,
@@ -417,5 +421,69 @@ describe('buildObservedCodexQuotaFromHeaderSnapshot', () => {
     ).toEqual(['active-quota', 'mixed-quota', 'diagnostic-only']);
     expect(isUsageHeaderQuotaSnapshotExpired(snapshots[2], nowMs)).toBe(false);
     expect(hasExpiredUsageHeaderQuotaWindow(snapshots[2], nowMs)).toBe(true);
+  });
+});
+
+describe('Claude header quota selectors and formatters', () => {
+  it('extracts and formats claude_quota windows without polluting Codex helpers', () => {
+    const snapshot: UsageHeaderSnapshot = {
+      event_hash: 'claude-event-1',
+      timestamp_ms: 1_794_540_000_000,
+      response_metadata: {
+        claude_quota: {
+          five_hour: {
+            used_percent: 28,
+            reset_at_ms: 1_794_542_400_000,
+            status: 'allowed',
+          },
+          seven_day: {
+            used_percent: 32,
+            reset_at_ms: 1_794_654_000_000,
+            status: 'allowed_warning',
+          },
+          unified_status: 'allowed_warning',
+          representative_claim: 'five_hour',
+          overage_status: 'rejected',
+          overage_disabled_reason: 'org_level_disabled',
+        },
+        trace: {
+          anthropic_request_id: 'req_01_test',
+        },
+      },
+    };
+
+    const claudeQuota = getClaudeHeaderQuotaMetadata(snapshot.response_metadata);
+    expect(hasClaudeHeaderQuotaSignal(claudeQuota)).toBe(true);
+    expect(hasUsageHeaderQuotaSignal(snapshot)).toBe(false);
+    expect(extractClaudeHeaderQuotaWindows(claudeQuota)).toEqual([
+      {
+        key: 'five_hour',
+        id: 'five-hour',
+        shortLabel: '5h',
+        usedPercent: 28,
+        resetAtMs: 1_794_542_400_000,
+        status: 'allowed',
+      },
+      {
+        key: 'seven_day',
+        id: 'seven-day',
+        shortLabel: '7d',
+        usedPercent: 32,
+        resetAtMs: 1_794_654_000_000,
+        status: 'allowed_warning',
+      },
+    ]);
+
+    const parts = formatClaudeHeaderQuotaParts(claudeQuota, {
+      formatResetAt: (ms) => `T${ms}`,
+      resetLabel: 'recovers',
+      statusLabel: 'Status',
+      claimLabel: 'Claim',
+      overageLabel: 'Overage',
+    });
+    expect(parts).toContain('5h 28% (allowed) recovers T1794542400000');
+    expect(parts).toContain('7d 32% (allowed_warning) recovers T1794654000000');
+    expect(parts).toContain('Claim: five_hour');
+    expect(parts).toContain('Overage: rejected (org_level_disabled)');
   });
 });

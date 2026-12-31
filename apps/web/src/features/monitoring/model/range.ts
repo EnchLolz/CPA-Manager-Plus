@@ -1,3 +1,4 @@
+import { getUsageVisibleRangeBounds } from '@/components/usage/timeRangePresets';
 import type { MonitoringCustomTimeRange, MonitoringTimeRange } from './types';
 
 export const padNumber = (value: number) => String(value).padStart(2, '0');
@@ -12,18 +13,6 @@ export const buildHourLabel = (timestampMs: number) =>
 
 export const buildDayLabel = (dayKey: string) => dayKey.slice(5).replace('-', '/');
 
-const startOfTodayMs = (nowMs: number) => {
-  const now = new Date(nowMs);
-  now.setHours(0, 0, 0, 0);
-  return now.getTime();
-};
-
-const startOfPreviousLocalDayMs = (todayStartMs: number) => {
-  const previousDay = new Date(todayStartMs);
-  previousDay.setDate(previousDay.getDate() - 1);
-  return previousDay.getTime();
-};
-
 const isValidCustomTimeRange = (
   range: MonitoringCustomTimeRange | null | undefined
 ): range is MonitoringCustomTimeRange =>
@@ -31,7 +20,7 @@ const isValidCustomTimeRange = (
     range &&
       Number.isFinite(range.startMs) &&
       Number.isFinite(range.endMs) &&
-      range.startMs <= range.endMs
+      range.startMs < range.endMs
   );
 
 export const getRangeBounds = (
@@ -45,30 +34,18 @@ export const getRangeBounds = (
       : null;
   }
 
-  const todayStart = startOfTodayMs(nowMs);
-
-  switch (range) {
-    case 'today':
-      return { startMs: todayStart, endMs: nowMs };
-    case 'yesterday':
-      return { startMs: startOfPreviousLocalDayMs(todayStart), endMs: todayStart };
-    case '7d':
-      return { startMs: todayStart - 6 * 24 * 60 * 60 * 1000, endMs: nowMs };
-    case '14d':
-      return { startMs: todayStart - 13 * 24 * 60 * 60 * 1000, endMs: nowMs };
-    case '30d':
-      return { startMs: todayStart - 29 * 24 * 60 * 60 * 1000, endMs: nowMs };
-    case 'all':
-    default:
-      return { startMs: Number.NEGATIVE_INFINITY, endMs: nowMs };
-  }
+  return getUsageVisibleRangeBounds(range, nowMs);
 };
+
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export const shouldUseHourlyTimeline = (
   range: MonitoringTimeRange,
   customRange?: MonitoringCustomTimeRange | null
 ) =>
-  (range === 'today' || range === 'yesterday') ||
+  range === 'today' ||
+  range === 'yesterday' ||
   (range === 'custom' &&
     isValidCustomTimeRange(customRange) &&
-    buildLocalDayKey(customRange.startMs) === buildLocalDayKey(customRange.endMs));
+    (buildLocalDayKey(customRange.startMs) === buildLocalDayKey(customRange.endMs) ||
+      customRange.endMs - customRange.startMs <= DAY_MS));

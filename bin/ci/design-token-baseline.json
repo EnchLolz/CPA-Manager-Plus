@@ -1,0 +1,29 @@
+{
+  "version": 2,
+  "rules": {
+    "undefined-var": {},
+    "radius": {
+      "apps/web/src/components/modelAlias/ModelMappingDiagram.module.scss": 3,
+      "apps/web/src/styles/themes.scss": 2
+    },
+    "font-weight": {},
+    "scss-radius-var": {
+      "apps/web/src/components/modelAlias/ModelMappingDiagram.module.scss": 1,
+      "apps/web/src/styles/variables.scss": 4
+    },
+    "color-literal": {
+      "apps/web/src/features/config/ConfigPage.module.scss": 5,
+      "apps/web/src/features/system/SystemPage.module.scss": 1,
+      "apps/web/src/styles/layout.scss": 4
+    },
+    "important": {
+      "apps/web/src/components/ui/Drawer.module.scss": 1
+    }
+  },
+  "scssRadiusDefinitions": {
+    "$radius-full": "9999px",
+    "$radius-lg": "12px",
+    "$radius-md": "8px",
+    "$radius-sm": "4px"
+  }
+}

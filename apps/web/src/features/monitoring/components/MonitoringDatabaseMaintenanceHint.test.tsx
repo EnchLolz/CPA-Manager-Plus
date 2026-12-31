@@ -33,4 +33,41 @@ describe('MonitoringDatabaseMaintenanceHint', () => {
       )
     ).toBe('');
   });
+
+  it('stays hidden when the global banner is visible or maintenance is actively running', () => {
+    expect(
+      renderToStaticMarkup(
+        <MonitoringDatabaseMaintenanceHint
+          performanceDegraded
+          longRange
+          bannerCollapsed={false}
+        />
+      )
+    ).toBe('');
+    expect(
+      renderToStaticMarkup(
+        <MonitoringDatabaseMaintenanceHint
+          performanceDegraded
+          longRange
+          bannerCollapsed
+          maintenanceActive
+        />
+      )
+    ).toBe('');
+  });
+
+  it('renders inline start and details actions when banner is collapsed and optimization can start', () => {
+    const markup = renderToStaticMarkup(
+      <MonitoringDatabaseMaintenanceHint
+        performanceDegraded
+        longRange={false}
+        bannerCollapsed
+        canStart
+        onStart={() => {}}
+        onShowDetails={() => {}}
+      />
+    );
+    expect(markup).toContain('database_maintenance.action_start');
+    expect(markup).toContain('database_maintenance.action_details');
+  });
 });

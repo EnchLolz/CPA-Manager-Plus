@@ -2,6 +2,7 @@ package usage
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -413,5 +414,124 @@ func TestResponseHeaderMetadataFromRecordSanitizesImportedMetadata(t *testing.T)
 	}
 	if metadata.Errors.Code != "token_revoked" || metadata.Errors.Kind != "auth" {
 		t.Fatalf("metadata error classification = %#v", metadata.Errors)
+	}
+}
+
+func TestClaudeQuotaHeadersPHXFixtures(t *testing.T) {
+	for _, tc := range []struct {
+		code                  int
+		five, seven, overage  string
+		wantsFive, wantsSeven float64
+	}{
+		{200, "0.28", "0.32", "rejected", 28, 32},
+		{499, "0", "0.28", "allowed", 0, 28},
+		{429, "1", "0.32", "rejected", 100, 32},
+	} {
+		base := time.Unix(1794538800, 0)
+		metadata := ResponseHeaderMetadataFromRecord(map[string]any{
+			"fail_status_code": tc.code,
+			"response_headers": map[string]any{
+				"Anthropic-Ratelimit-Unified-5H-Utilization":        []any{tc.five},
+				claudeQuotaHeaderPrefix + "5h-reset":                "1794542400.350",
+				claudeQuotaHeaderPrefix + "5h-status":               " ALLOWED ",
+				claudeQuotaHeaderPrefix + "7d-utilization":          tc.seven,
+				claudeQuotaHeaderPrefix + "7d-reset":                time.Unix(1794654000, 0).UTC().Format(time.RFC3339),
+				claudeQuotaHeaderPrefix + "7d-status":               "allowed_warning",
+				claudeQuotaHeaderPrefix + "status":                  "allowed_warning",
+				claudeQuotaHeaderPrefix + "reset":                   "1794542400",
+				claudeQuotaHeaderPrefix + "representative-claim":    "five_hour",
+				claudeQuotaHeaderPrefix + "overage-status":          tc.overage,
+				claudeQuotaHeaderPrefix + "overage-disabled-reason": "org_level_disabled",
+				claudeQuotaHeaderPrefix + "overage-reset":           "1796000000",
+				claudeQuotaHeaderPrefix + "7d_oi-status":            "allowed",
+				claudeQuotaHeaderPrefix + "7d_oi-reset":             "1794654000",
+				"Request-Id":                                        "req_abc123", "X-Request-ID": "other-id",
+			},
+		}, base)
+		if metadata == nil || metadata.ClaudeQuota == nil {
+			t.Fatalf("HTTP %d: missing Claude quota", tc.code)
+		}
+		q := metadata.ClaudeQuota
+		if q.FiveHour == nil || q.FiveHour.UsedPercent == nil || math.Abs(*q.FiveHour.UsedPercent-tc.wantsFive) > 1e-9 || q.FiveHour.ResetAtMS != 1794542400350 || q.FiveHour.Status != "allowed" ||
+			q.SevenDay == nil || q.SevenDay.UsedPercent == nil || math.Abs(*q.SevenDay.UsedPercent-tc.wantsSeven) > 1e-9 || q.SevenDay.ResetAtMS != 1794654000000 || q.SevenDay.Status != "allowed_warning" {
+			t.Fatalf("HTTP %d: five=%+v seven=%+v", tc.code, q.FiveHour, q.SevenDay)
+		}
+		if q.UnifiedStatus != "allowed_warning" || q.UnifiedResetAtMS != 1794542400000 || q.RepresentativeClaim != "five_hour" || q.OverageStatus != tc.overage || q.OverageDisabledReason != "org_level_disabled" || q.OverageResetAtMS != 1796000000000 || q.SevenDayOIStatus != "allowed" || q.SevenDayOIResetAtMS != 1794654000000 {
+			t.Fatalf("unified diagnostics: %+v", q)
+		}
+		if metadata.Trace.AnthropicRequestID != "req_abc123" || metadata.Trace.RequestID != "other-id" || metadata.Trace.PrimaryTraceID != "other-id" {
+			t.Fatalf("trace: %+v", metadata.Trace)
+		}
+		derived := DeriveResponseHeaderMetadata(metadata)
+		if metadata.Quota != nil || derived.QuotaUsedPercent != nil || derived.QuotaRecoverAtMS != 0 || derived.QuotaPlanType != "" {
+			t.Fatalf("Claude populated Codex quota: %+v", derived)
+		}
+		encoded, err := json.Marshal(metadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roundTrip := ResponseHeaderMetadataFromJSON(string(encoded))
+		if roundTrip == nil || roundTrip.ClaudeQuota.FiveHour.UsedPercent == nil {
+			t.Fatalf("round trip: %s", encoded)
+		}
+	}
+}
+
+func TestClaudeQuotaHeadersFailClosedPerField(t *testing.T) {
+	for _, bad := range []any{"-0.01", "1.001", "NaN", "+Inf", "0.28%", "0.28, 0.32", []any{"", "0.28"}, []string{"0.28", "0.32"}, []any{nil, "0.28"}} {
+		got := ParseResponseHeaderMetadata(map[string]any{
+			claudeQuotaHeaderPrefix + "5h-utilization": bad,
+			claudeQuotaHeaderPrefix + "5h-reset":       "9223372036854776",
+			claudeQuotaHeaderPrefix + "5h-status":      "unknown",
+			claudeQuotaHeaderPrefix + "7d-utilization": []string{"0.32", "0.32"},
+		}, time.Time{})
+		if got == nil || got.ClaudeQuota == nil || got.ClaudeQuota.FiveHour != nil || got.ClaudeQuota.SevenDay.UsedPercent == nil {
+			t.Errorf("bad utilization %#v: %+v", bad, got)
+		}
+	}
+	got := ParseResponseHeaderMetadata(map[string]any{
+		claudeQuotaHeaderPrefix + "5h-reset": "0", strings.ToUpper(claudeQuotaHeaderPrefix + "5h-reset"): "1794542400",
+		claudeQuotaHeaderPrefix + "5h-status": "allowed", strings.ToUpper(claudeQuotaHeaderPrefix + "5h-status"): "rejected",
+		claudeQuotaHeaderPrefix + "7d-reset":          "Tue, 10 Nov 2026 12:00:00 GMT",
+		claudeQuotaHeaderPrefix + "unexpected-status": "rejected",
+	}, time.Time{})
+	if got.ClaudeQuota.FiveHour != nil || got.ClaudeQuota.SevenDay.ResetAtMS != time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC).UnixMilli() {
+		t.Fatalf("duplicate or HTTP-date handling: %+v", got.ClaudeQuota)
+	}
+	if isResponseHeaderAllowed(claudeQuotaHeaderPrefix+"unexpected-status") || parseClaudeReset("60") != 60000 || parseClaudeReset("1794542400000") != 1794542400000000 {
+		t.Fatal("allowlist or seconds-only contract violated")
+	}
+	for _, bad := range []any{"req_ok\r\n", strings.Repeat("a", 257), "Bearer fictitious-secret", "sk-ant-123456789012345678901234567890", []string{"", "req_ok"}, []string{"req_a", "req_b"}} {
+		got := ParseResponseHeaderMetadata(map[string]any{"request-id": bad, "x-request-id": "safe"}, time.Time{})
+		if got.Trace.AnthropicRequestID != "" || got.Trace.RequestID != "safe" {
+			t.Errorf("ignored bad request-id %#v: %+v", bad, got.Trace)
+		}
+	}
+}
+
+func TestClaudeQuotaMetadataValidatesStructuredAndMergedFields(t *testing.T) {
+	got := ResponseHeaderMetadataFromJSON(`{"trace":{"request_id":"safe","anthropic_request_id":"req_bad\n"}, "claude_quota":{"five_hour":{"used_percent":101,"reset_at_ms":9223372036854775809,"status":"allowed","STATUS":"rejected"},"seven_day":{"used_percent":0,"reset_at_ms":1794542400350,"status":" ALLOWED_WARNING "}}}`)
+	if got == nil || got.ClaudeQuota.FiveHour != nil || got.ClaudeQuota.SevenDay.UsedPercent == nil || *got.ClaudeQuota.SevenDay.UsedPercent != 0 || got.ClaudeQuota.SevenDay.Status != "allowed_warning" || got.Trace.AnthropicRequestID != "" {
+		t.Fatalf("structured metadata: %+v", got)
+	}
+	merged := MergeResponseHeaderMetadata(got, &ResponseHeaderMetadata{ClaudeQuota: &ClaudeHeaderQuotaMetadata{
+		FiveHour: &ClaudeHeaderQuotaWindow{UsedPercent: float64Pointer(math.NaN()), ResetAtMS: -1},
+		SevenDay: &ClaudeHeaderQuotaWindow{Status: "rejected", UsedPercent: float64Pointer(101)},
+	}})
+	if merged == nil || merged.ClaudeQuota.FiveHour != nil || merged.ClaudeQuota.SevenDay.Status != "" || merged.ClaudeQuota.SevenDay.UsedPercent == nil || *merged.ClaudeQuota.SevenDay.UsedPercent != 0 || merged.ClaudeQuota.SevenDay.ResetAtMS != 1794542400350 {
+		t.Fatalf("invalid overlay affected a sibling field: %+v", merged)
+	}
+}
+
+func TestClaudeRawHeadersRejectRepeatedJSONKeys(t *testing.T) {
+	raw := `{"timestamp":"2026-11-13T04:20:00Z","provider":"claude","auth_type":"oauth","response_headers":{"anthropic-ratelimit-unified-5h-status":"allowed","anthropic-ratelimit-unified-5h-status":"rejected","anthropic-ratelimit-unified-7d-utilization":["0"],"request-id":"req_a","Request-ID":"req_b","x-request-id":"safe"}}`
+	event, err := NormalizeRaw([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, got := range []*ResponseHeaderMetadata{event.ResponseMetadata, ParseResponseHeaderMetadataFromRawJSON(raw, time.Time{}), ParseResponseHeaderMetadataFromRawJSON(event.RawJSON, time.Time{})} {
+		if got == nil || got.ClaudeQuota == nil || got.ClaudeQuota.FiveHour != nil || got.ClaudeQuota.SevenDay == nil || got.ClaudeQuota.SevenDay.UsedPercent == nil || *got.ClaudeQuota.SevenDay.UsedPercent != 0 || got.Trace == nil || got.Trace.AnthropicRequestID != "" || got.Trace.RequestID != "safe" {
+			t.Fatalf("repeated keys were trusted or affected sibling evidence: %+v", got)
+		}
 	}
 }

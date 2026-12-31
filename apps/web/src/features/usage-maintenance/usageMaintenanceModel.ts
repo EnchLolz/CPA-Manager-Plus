@@ -1,9 +1,19 @@
-import type { UsageArchiveRunSummary, UsageArchiveStatus } from '@/services/api/usageService';
+import type {
+  UsageArchiveRunSummary,
+  UsageArchiveStatusSummary,
+  UsageImportResponse,
+  UsageImportSession,
+  UsageImportSessionStatus,
+  UsageMaintenanceCoverage,
+} from '@/services/api/usageService';
 
 export const retentionPresetDays = [7, 30, 90] as const;
 
 export type RetentionPresetDays = (typeof retentionPresetDays)[number];
 export type RetentionSelection = RetentionPresetDays | 'custom';
+
+export type UsageMaintenanceTab = 'archives' | 'transfer' | 'account-links' | 'diagnostics';
+export type MaintenanceIntent = 'archive' | 'cleanup';
 
 export type ArchiveRunPresentationStage =
   | 'archiving'
@@ -12,16 +22,6 @@ export type ArchiveRunPresentationStage =
   | 'deleting'
   | 'completed'
   | 'attention';
-
-export type UsageMaintenanceView =
-  | 'overview'
-  | 'create'
-  | 'active'
-  | 'history'
-  | 'detail'
-  | 'transfer'
-  | 'advanced'
-  | 'diagnostics';
 
 export type ArchiveHistoryFilter =
   | 'all'
@@ -191,12 +191,12 @@ export const resolveArchiveProgressPresentation = (
 };
 
 export const pickFreshestArchiveStatus = (
-  selected: UsageArchiveStatus | null,
-  operation: UsageArchiveStatus | null
-): UsageArchiveStatus | null => {
+  selected: UsageArchiveStatusSummary | null,
+  operation: UsageArchiveStatusSummary | null
+): UsageArchiveStatusSummary | null => {
   if (!selected) return operation;
   if (!operation || selected.run.id !== operation.run.id) return selected;
-  const freshness = (status: UsageArchiveStatus) =>
+  const freshness = (status: UsageArchiveStatusSummary) =>
     Math.max(status.run.progress?.updated_at_ms ?? 0, status.run.updated_at_ms);
   const selectedTime = freshness(selected);
   const operationTime = freshness(operation);
@@ -286,4 +286,180 @@ export const isArchiveRunCancellable = (run: {
   if (run.archived_event_count > 0) return false;
   if (run.status === 'previewed') return true;
   return false;
+};
+
+export const isArchiveRunActiveStatus = (status?: string | null): boolean =>
+  status === 'previewed' ||
+  status === 'archiving' ||
+  status === 'verifying' ||
+  status === 'deleting';
+
+
+export const isRecentCutoffWarning = (
+  intent: MaintenanceIntent,
+  cutoffTimestampMS: number | null,
+  nowMS: number
+): boolean =>
+  intent === 'cleanup' &&
+  cutoffTimestampMS !== null &&
+  nowMS - cutoffTimestampMS < 14 * dayMS;
+
+export type ArchiveStepName = 'archive' | 'verify' | 'delete';
+
+export interface ArchiveStepState {
+  step: ArchiveStepName;
+  complete: boolean;
+  current: boolean;
+  failed: boolean;
+  running: boolean;
+}
+
+export const computeArchiveSteps = (
+  run: {
+    status: string;
+    resume_status?: string;
+    has_error: boolean;
+  },
+  intent: MaintenanceIntent = 'archive',
+  working = false
+): ArchiveStepState[] => {
+  const deleting =
+    run.status === 'deleting' || run.resume_status === 'deleting' || run.status === 'completed';
+  const steps: ArchiveStepName[] =
+    deleting || intent === 'cleanup' ? ['archive', 'verify', 'delete'] : ['archive', 'verify'];
+  const stepOrder = deleting
+    ? run.status === 'completed'
+      ? 4
+      : 3
+    : run.status === 'verified'
+      ? 3
+      : run.status === 'verifying' || run.status === 'archived' || run.resume_status === 'verifying'
+        ? 2
+        : 1;
+
+  return steps.map((step, index) => {
+    const complete = stepOrder > index + 1;
+    const current = stepOrder === index + 1;
+    const failed = current && (run.status === 'failed' || run.has_error);
+    const running =
+      !failed &&
+      run.status !== 'cancelled' &&
+      run.status !== 'completed' &&
+      ((step === 'archive' &&
+        (run.status === 'archiving' ||
+          (working && current && run.status === 'previewed'))) ||
+        (step === 'verify' &&
+          (run.status === 'verifying' || (working && current && run.status === 'archived'))) ||
+        (step === 'delete' &&
+          (run.status === 'deleting' || (working && current && run.status === 'verified'))));
+    return { step, complete, current, failed, running };
+  });
+};
+
+export type ArchiveMilestoneKey =
+  | 'created'
+  | 'started'
+  | 'archived'
+  | 'verified'
+  | 'delete_started'
+  | 'completed';
+
+const MILESTONE_FIELDS: ReadonlyArray<readonly [keyof UsageArchiveRunSummary, ArchiveMilestoneKey]> =
+  [
+    ['created_at_ms', 'created'],
+    ['started_at_ms', 'started'],
+    ['archived_at_ms', 'archived'],
+    ['verified_at_ms', 'verified'],
+    ['delete_started_at_ms', 'delete_started'],
+    ['completed_at_ms', 'completed'],
+  ];
+
+export const computeRunMilestones = (
+  run: UsageArchiveRunSummary
+): Array<{ key: ArchiveMilestoneKey; timestampMS: number }> => {
+  const items: Array<{ key: ArchiveMilestoneKey; timestampMS: number }> = [];
+  for (const [field, key] of MILESTONE_FIELDS) {
+    const value = run[field];
+    if (typeof value === 'number' && value > 0) {
+      items.push({ key, timestampMS: value });
+    }
+  }
+  return items;
+};
+
+export const computeCoveragePercent = (
+  coverage?: UsageMaintenanceCoverage
+): number | null => {
+  if (!coverage) return null;
+  if (coverage.complete) return 100;
+  return resolveProgressPercent(coverage.watermark_event_id, coverage.target_event_id);
+};
+
+export const filterArchiveRunsByQuery = (
+  runs: UsageArchiveRunSummary[],
+  query: string
+): UsageArchiveRunSummary[] => {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return runs;
+  return runs.filter(
+    (run) =>
+      run.id.toLowerCase().includes(normalized) ||
+      run.mode.toLowerCase().includes(normalized) ||
+      run.status.toLowerCase().includes(normalized)
+  );
+};
+
+export const sumStatusCounts = (counts?: Record<string, number>): number | null => {
+  if (!counts) return null;
+  return Object.values(counts).reduce((sum, value) => sum + value, 0);
+};
+
+export const importSessionProgressPercent = (session: UsageImportSession): number => {
+  if (session.size_bytes <= 0) return 0;
+  return Math.min(
+    100,
+    Math.max(0, Math.floor((session.received_bytes / session.size_bytes) * 100))
+  );
+};
+
+export const hasImportIssues = (result?: UsageImportResponse): boolean =>
+  Boolean((result?.failed ?? 0) > 0 || (result?.unsupported ?? 0) > 0 || result?.warnings?.length);
+
+const RESUMABLE_IMPORT_STATUSES: Partial<Record<UsageImportSessionStatus, true>> = {
+  uploading: true,
+  ready: true,
+};
+const ACTIVE_IMPORT_STATUSES: Partial<Record<UsageImportSessionStatus, true>> = {
+  uploading: true,
+  ready: true,
+  processing: true,
+};
+
+export const isActiveImportSessionStatus = (status: UsageImportSessionStatus): boolean =>
+  Boolean(ACTIVE_IMPORT_STATUSES[status]);
+
+export const isResumableImportSession = (session: UsageImportSession): boolean =>
+  Boolean(RESUMABLE_IMPORT_STATUSES[session.status]) ||
+  (session.status === 'failed' && session.retryable === true);
+
+export const isActionableImportSession = (session: UsageImportSession): boolean =>
+  session.status === 'processing' || isResumableImportSession(session);
+
+export type ArchiveResumeStage = 'archiving' | 'verifying' | 'deleting';
+
+export const resumeExpectedStage = (run: UsageArchiveRunSummary): ArchiveResumeStage | null => {
+  const stage = run.status === 'failed' ? run.resume_status : run.status;
+  if (stage === 'previewed' || stage === 'archiving') return 'archiving';
+  if (stage === 'archived' || stage === 'verifying') return 'verifying';
+  if (stage === 'verified' || stage === 'deleting') return 'deleting';
+  return null;
+};
+
+export const actionRequiresMigrationReady = (
+  run: UsageArchiveRunSummary,
+  action: ArchiveRunAction
+): boolean => action === 'verify' || (action === 'resume' && resumeExpectedStage(run) !== 'deleting');
+export const parseUsageMaintenanceTab = (raw: string | null): UsageMaintenanceTab => {
+  if (raw === 'transfer' || raw === 'account-links' || raw === 'diagnostics') return raw;
+  return 'archives';
 };

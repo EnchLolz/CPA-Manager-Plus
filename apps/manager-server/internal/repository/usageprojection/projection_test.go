@@ -215,3 +215,135 @@ func TestVerifyRetainedEdgeTx(t *testing.T) {
 		}
 	})
 }
+
+func TestUpsertEventsPopulatesResponseModelFailCodeAndClientCategory(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	schema := `
+		create table usage_events (
+			id integer primary key,
+			request_id text,
+			event_hash text,
+			timestamp_ms integer,
+			provider text,
+			executor_type text,
+			model text,
+			requested_model text,
+			resolved_model text,
+			response_model text,
+			endpoint text,
+			method text,
+			path text,
+			client_ip text,
+			x_forwarded_for text,
+			user_agent text,
+			client_category text,
+			auth_index text,
+			source text,
+			source_hash text,
+			api_key_hash text,
+			account_snapshot text,
+			auth_label_snapshot text,
+			auth_file_snapshot text,
+			auth_provider_snapshot text,
+			auth_account_id_snapshot text,
+			auth_project_id_snapshot text,
+			reasoning_effort text,
+			service_tier text,
+			failed integer,
+			fail_code text,
+			fail_summary text,
+			latency_ms integer,
+			input_tokens integer,
+			output_tokens integer,
+			reasoning_tokens integer,
+			cached_tokens integer,
+			cache_tokens integer,
+			cache_read_tokens integer,
+			cache_creation_tokens integer,
+			normalized_total_input_tokens integer,
+			total_tokens integer,
+			header_quota_plan_type text,
+			header_error_kind text,
+			header_error_code text,
+			header_trace_id text
+		);
+		create table usage_monitoring_event_projection_v1 (
+			event_id integer primary key,
+			timestamp_ms integer not null,
+			search_text text not null,
+			account_key text not null,
+			provider text not null,
+			executor_type text not null,
+			model text not null,
+			requested_model text not null default '',
+			analytics_model text not null,
+			resolved_model text not null,
+			response_model text not null default '',
+			auth_index text not null,
+			source text not null,
+			source_hash text not null,
+			api_key_hash text not null,
+			account_snapshot text not null,
+			auth_label_snapshot text not null,
+			auth_file_snapshot text not null,
+			auth_provider_snapshot text not null,
+			auth_account_id_snapshot text not null default '',
+			auth_project_id_snapshot text not null,
+			reasoning_effort text not null,
+			service_tier text not null,
+			failed integer not null,
+			fail_code text not null default '',
+			client_category text not null default '',
+			latency_ms integer,
+			input_tokens integer not null,
+			output_tokens integer not null,
+			reasoning_tokens integer not null,
+			cached_tokens integer not null,
+			cache_tokens integer not null,
+			cache_read_tokens integer not null,
+			cache_creation_tokens integer not null,
+			normalized_total_input_tokens integer not null,
+			total_tokens integer not null,
+			header_quota_plan_type text not null,
+			header_error_kind text not null,
+			header_error_code text not null,
+			header_trace_id text not null,
+			updated_at_ms integer not null
+		);
+		insert into usage_events (
+			id, event_hash, timestamp_ms, model, response_model, failed, fail_code, client_category,
+			input_tokens, output_tokens, reasoning_tokens, cached_tokens, cache_tokens,
+			cache_read_tokens, cache_creation_tokens, normalized_total_input_tokens, total_tokens
+		) values (
+			1, 'hash-1', 1000, 'gpt-4o', 'gpt-4o-2026-08', 1, 'rate_limit_exceeded', 'cursor',
+			10, 5, 0, 0, 0, 0, 0, 10, 15
+		);
+	`
+	if _, err := db.ExecContext(ctx, schema); err != nil {
+		t.Fatalf("create fixture: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertEventIDs(ctx, tx, []int64{1}, 2000); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UpsertEventIDs: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var respModel, failCode, clientCat string
+	if err := db.QueryRowContext(ctx, `select response_model, fail_code, client_category from usage_monitoring_event_projection_v1 where event_id = 1`).Scan(&respModel, &failCode, &clientCat); err != nil {
+		t.Fatalf("read projection row: %v", err)
+	}
+	if respModel != "gpt-4o-2026-08" || failCode != "rate_limit_exceeded" || clientCat != "cursor" {
+		t.Fatalf("projection fields = (%q, %q, %q)", respModel, failCode, clientCat)
+	}
+}

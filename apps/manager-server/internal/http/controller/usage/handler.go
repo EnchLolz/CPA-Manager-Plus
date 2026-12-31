@@ -13,6 +13,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
 	usagesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usage"
 )
@@ -215,6 +216,16 @@ func writeHourlyIdentityRepairRequestError(w http.ResponseWriter, err error) {
 }
 
 func writeHourlyIdentityRepairError(w http.ResponseWriter, err error) {
+	if errors.Is(err, usagesvc.ErrHourlyIdentityRepairTrialHoldActive) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Retry-After", "5")
+		response.JSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":   middleware.TrialHoldErrorMessage,
+			"message": middleware.TrialHoldErrorMessage,
+			"code":    middleware.TrialHoldErrorCode,
+		})
+		return
+	}
 	status := http.StatusInternalServerError
 	code := "usage_hourly_identity_repair_failed"
 	message := "usage hourly identity repair failed"
@@ -465,6 +476,16 @@ func writeArchiveRequestError(w http.ResponseWriter, err error) {
 }
 
 func writeArchiveError(w http.ResponseWriter, err error) {
+	if errors.Is(err, usagesvc.ErrArchiveTrialHoldActive) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Retry-After", "5")
+		response.JSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":   middleware.TrialHoldErrorMessage,
+			"message": middleware.TrialHoldErrorMessage,
+			"code":    middleware.TrialHoldErrorCode,
+		})
+		return
+	}
 	status := http.StatusInternalServerError
 	switch {
 	case errors.Is(err, usagesvc.ErrArchiveInvalidID), errors.Is(err, usagesvc.ErrArchiveInvalidRequest):
@@ -476,7 +497,8 @@ func writeArchiveError(w http.ResponseWriter, err error) {
 		errors.Is(err, usagesvc.ErrArchiveCancelUnsafe),
 		errors.Is(err, usagesvc.ErrArchiveCancelPublished),
 		errors.Is(err, usagesvc.ErrArchiveCoverageIncomplete),
-		errors.Is(err, usagesvc.ErrArchiveDeleteUnavailable):
+		errors.Is(err, usagesvc.ErrArchiveDeleteUnavailable),
+		errors.Is(err, usagesvc.ErrArchiveHistoricalBackfillPending):
 		status = http.StatusConflict
 	case errors.Is(err, usagesvc.ErrArchiveNotFound):
 		status = http.StatusNotFound
@@ -510,6 +532,8 @@ func archiveErrorMessage(err error) string {
 		return "usage archive coverage is not ready"
 	case errors.Is(err, usagesvc.ErrArchiveDeleteUnavailable):
 		return "usage archive deletion is not enabled"
+	case errors.Is(err, usagesvc.ErrArchiveHistoricalBackfillPending):
+		return "Usage archive actions are unavailable until the deferred upgrade historical backfill completes."
 	case errors.Is(err, usagesvc.ErrArchiveNotFound):
 		return "usage archive run was not found"
 	case errors.Is(err, usagesvc.ErrArchiveUnavailable):
@@ -541,6 +565,8 @@ func archiveErrorCode(err error) string {
 		return "usage_archive_coverage_incomplete"
 	case errors.Is(err, usagesvc.ErrArchiveDeleteUnavailable):
 		return "usage_archive_delete_unavailable"
+	case errors.Is(err, usagesvc.ErrArchiveHistoricalBackfillPending):
+		return "historical_backfill_pending"
 	case errors.Is(err, usagesvc.ErrArchiveNotFound):
 		return "usage_archive_not_found"
 	case errors.Is(err, usagesvc.ErrArchiveUnavailable):
@@ -648,12 +674,15 @@ func (h *Handler) writeImportSessionChunk(w http.ResponseWriter, r *http.Request
 		response.Error(w, http.StatusBadRequest, errors.New("usage import chunk offset is invalid"))
 		return
 	}
+	body, stopBody := requestbody.Wrap(r.Context(), r.Body, w, requestbody.DefaultReadIdleTimeout)
+	defer stopBody()
+	defer func() { _ = body.Close() }()
 	session, err := h.App.UsageService.WriteImportSessionChunk(
 		r.Context(),
 		id,
 		offset,
 		r.ContentLength,
-		r.Body,
+		body,
 		r.Header.Get("X-Usage-Import-Prefix-SHA256"),
 	)
 	if err != nil {
@@ -734,6 +763,9 @@ func writeImportSessionError(w http.ResponseWriter, err error) {
 	var sessionErr *usagesvc.ImportSessionError
 	if errors.As(err, &sessionErr) {
 		code = sessionErr.Code
+		if sessionErr.HTTPStatus >= 400 && sessionErr.HTTPStatus <= 599 {
+			status = sessionErr.HTTPStatus
+		}
 		switch sessionErr.Code {
 		case usagesvc.ImportSessionErrorInvalidRequest:
 			status = http.StatusBadRequest
@@ -749,6 +781,20 @@ func writeImportSessionError(w http.ResponseWriter, err error) {
 			status = http.StatusTooManyRequests
 		case usagesvc.ImportSessionErrorFileMismatch:
 			status = http.StatusConflict
+		case usagesvc.ImportSessionErrorTrialHoldActive:
+			status = http.StatusServiceUnavailable
+			message = sessionErr.Message
+			if message == "" {
+				message = middleware.TrialHoldErrorMessage
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Retry-After", "5")
+			response.JSON(w, status, map[string]any{
+				"error":   message,
+				"message": message,
+				"code":    code,
+			})
+			return
 		}
 		if status < http.StatusInternalServerError {
 			message = sessionErr.Message
@@ -789,6 +835,18 @@ func (w *countingWriter) Write(data []byte) (int, error) {
 }
 
 func (h *Handler) Import(w http.ResponseWriter, r *http.Request) {
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Retry-After", "5")
+		response.JSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":   middleware.TrialHoldErrorMessage,
+			"message": middleware.TrialHoldErrorMessage,
+			"code":    middleware.TrialHoldErrorCode,
+		})
+		return
+	}
+	defer done()
 	if r.ContentLength > maxUsageImportBytes {
 		response.Error(w, http.StatusRequestEntityTooLarge, errors.New("http: request body too large"))
 		return

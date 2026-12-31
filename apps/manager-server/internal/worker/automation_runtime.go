@@ -23,13 +23,17 @@ type accountAutomationWorker interface {
 
 type AutomationRuntime struct {
 	settings      *automationsvc.Service
-	manager       *collectorpkg.Manager
 	quotaWorker   quotaAutomationWorker
 	accountWorker accountAutomationWorker
 	handler       *automationUsageHandler
 }
 
-func NewAutomationRuntime(settings *automationsvc.Service, manager *collectorpkg.Manager, quotaWorker quotaAutomationWorker, accountWorker accountAutomationWorker) *AutomationRuntime {
+func NewAutomationRuntime(settings *automationsvc.Service, quotaWorker quotaAutomationWorker, accountWorker accountAutomationWorker) *AutomationRuntime {
+	if worker, ok := quotaWorker.(*RateLimitAutoDisableWorker); ok && settings != nil {
+		worker.claudeAdmission = func(ctx context.Context) bool {
+			return settings.RuntimeSettings(ctx).QuotaCooldownEnabled
+		}
+	}
 	handler := &automationUsageHandler{
 		settings:      settings,
 		quotaWorker:   quotaWorker,
@@ -37,7 +41,6 @@ func NewAutomationRuntime(settings *automationsvc.Service, manager *collectorpkg
 	}
 	return &AutomationRuntime{
 		settings:      settings,
-		manager:       manager,
 		quotaWorker:   quotaWorker,
 		accountWorker: accountWorker,
 		handler:       handler,
@@ -54,10 +57,19 @@ func (r *AutomationRuntime) Start(ctx context.Context) {
 	if r.accountWorker != nil {
 		r.accountWorker.Start(ctx)
 	}
-	if r.manager != nil && r.handler != nil {
-		r.manager.SetUsageEventHandler(r.handler)
-	}
 	r.logState(ctx, "loaded")
+}
+
+func (r *AutomationRuntime) Wait() {
+	if r == nil {
+		return
+	}
+	if waiter, ok := r.quotaWorker.(interface{ Wait() }); ok {
+		waiter.Wait()
+	}
+	if waiter, ok := r.accountWorker.(interface{ Wait() }); ok {
+		waiter.Wait()
+	}
 }
 
 func (r *AutomationRuntime) UsageEventHandler() collectorpkg.UsageEventHandler {
@@ -94,12 +106,18 @@ type automationUsageHandler struct {
 }
 
 func (h *automationUsageHandler) HandleUsageEvents(ctx context.Context, cfg collectorpkg.RuntimeConfig, events []usage.Event) {
-	if h == nil || len(events) == 0 || h.settings == nil {
+	if h == nil || len(events) == 0 || h.settings == nil || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
 	settings := h.settings.RuntimeSettings(ctx)
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	if settings.QuotaCooldownEnabled && h.quotaWorker != nil {
 		h.quotaWorker.HandleUsageEvents(ctx, cfg, events)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
 	}
 	if settings.AccountActionsEnabled && h.accountWorker != nil {
 		h.accountWorker.SetAutoDisable(settings.AccountActionsAutoDisable)
@@ -107,11 +125,58 @@ func (h *automationUsageHandler) HandleUsageEvents(ctx context.Context, cfg coll
 	}
 }
 
+func (h *automationUsageHandler) BindRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig) {
+	if h == nil || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	if h.accountWorker != nil {
+		if binder, ok := h.accountWorker.(interface {
+			BindRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig)
+		}); ok {
+			binder.BindRuntimeConfig(ctx, cfg)
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	if h.quotaWorker != nil {
+		if binder, ok := h.quotaWorker.(interface {
+			BindRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig)
+		}); ok {
+			binder.BindRuntimeConfig(ctx, cfg)
+		}
+	}
+}
+
 func (h *automationUsageHandler) UpdateRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig) {
-	if h == nil {
+	if h == nil || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	if h.accountWorker != nil {
+		if runtimeHandler, ok := h.accountWorker.(collectorpkg.UsageRuntimeConfigHandler); ok {
+			runtimeHandler.UpdateRuntimeConfig(ctx, cfg)
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return
 	}
 	if h.quotaWorker != nil {
 		h.quotaWorker.UpdateRuntimeConfig(ctx, cfg)
+	}
+}
+
+func (h *automationUsageHandler) RejectRuntimeConfig(cfg collectorpkg.RuntimeConfig) {
+	if h == nil {
+		return
+	}
+	if h.quotaWorker != nil {
+		if rejecter, ok := h.quotaWorker.(collectorpkg.UsageRuntimeConfigRejecter); ok {
+			rejecter.RejectRuntimeConfig(cfg)
+		}
+	}
+	if h.accountWorker != nil {
+		if rejecter, ok := h.accountWorker.(collectorpkg.UsageRuntimeConfigRejecter); ok {
+			rejecter.RejectRuntimeConfig(cfg)
+		}
 	}
 }

@@ -542,121 +542,198 @@ describe('accountWindowUsageRows', () => {
     expect(entries[0].windowKey).toBe('5h');
   });
 
-  it('builds current and previous usage target entries for Devin fixed daily window with strong identity', () => {
-    const devinRow = makeRow({
-      selectionKey: 'devin.json\x00auth-devin-1',
-      fileName: 'devin.json',
-      provider: 'devin',
-      authIndex: 'auth-devin-1',
-      raw: {
-        name: 'devin.json',
-        provider: 'devin',
-        auth_index: 'auth-devin-1',
-        account: 'devin@example.com',
-        label: 'Devin Pro',
-      },
-    });
-    const nowMs = 1_780_050_000_000;
-    const currentStartMs = 1_780_000_000_000;
-    const currentEndMs = currentStartMs + 86400 * 1000;
-    const previousStartMs = currentStartMs - 86400 * 1000;
-    const previousEndMs = currentStartMs;
-
+  it('preserves wire period current with distinct request keys for observed and segment variants and deduplicates identical ranges', () => {
+    const row = makeRow({});
     const definition: AccountQuotaWindowDefinition = {
-      key: 'devin:daily',
-      providerWindowId: 'devin:daily',
-      provider: 'devin',
-      label: 'Daily limit',
-      kind: 'daily',
+      key: 'seven-day',
+      providerWindowId: 'seven-day',
+      provider: 'claude',
+      label: '7d',
+      kind: 'weekly',
       windowMode: 'fixed',
       modelScope: { kind: 'all', complete: true },
-      observationSource: 'api_query',
-      observedAtMs: nowMs,
-      quotaProgressObservedAtMs: nowMs,
+      observationSource: 'response_header',
+      observedAtMs: 30_000,
+      quotaProgressObservedAtMs: 25_000,
       boundaryAccuracy: 'exact',
-      cycleStartMs: currentStartMs,
-      cycleEndMs: currentEndMs,
-      durationSeconds: 86400,
-      remainingPercent: 70,
-      usedPercent: 30,
+      cycleStartMs: 20_000,
+      cycleEndMs: 50_000,
+      durationSeconds: 30,
+      remainingPercent: 80,
+      usedPercent: 20,
       stale: false,
-      display: {
-        key: 'devin:daily',
-        label: 'Daily limit',
-        kind: 'daily',
-        remainingPercent: 70,
-        usedPercent: 30,
-        resetLabel: '-',
-        resetAccuracy: 'exact',
-        limitWindowSeconds: 86400,
-        resetAtMs: currentEndMs,
-        fromMs: currentStartMs,
-        toMs: nowMs,
+      accountingCycle: {
+        startMs: 10_000,
+        endMs: 50_000,
+        refillCount: 1,
+        complete: true,
+        lastRefillAtMs: 20_000,
+      },
+      forecastSegment: {
+        startMs: 20_000,
+        baselineObservedAtMs: 20_000,
+        baselineUsedPercent: 5,
+        observedAtMs: 25_000,
+        usedPercent: 20,
+        transitionKind: 'quota_refill',
+        eligible: true,
       },
       currentCycle: {
         id: 2,
         activationId: 1,
         state: 'active',
-        scheduledStartMs: currentStartMs,
-        scheduledEndMs: currentEndMs,
-        actualStartMs: currentStartMs,
+        scheduledStartMs: 10_000,
+        scheduledEndMs: 50_000,
+        actualStartMs: 20_000,
         actualEndMs: null,
-        durationSeconds: 86400,
+        durationSeconds: 30,
         boundaryAccuracy: 'exact',
         endReason: '',
-        parentCycleId: null,
+        parentCycleId: 1,
         forecastEligible: true,
       },
-      previousCycle: {
-        id: 1,
-        activationId: 1,
-        state: 'closed',
-        scheduledStartMs: previousStartMs,
-        scheduledEndMs: previousEndMs,
-        actualStartMs: previousStartMs,
-        actualEndMs: previousEndMs,
-        durationSeconds: 86400,
-        boundaryAccuracy: 'exact',
-        endReason: 'scheduled',
-        parentCycleId: null,
-        forecastEligible: true,
+      display: {
+        key: 'seven-day',
+        label: '7d',
+        remainingPercent: 80,
+        usedPercent: 20,
+        resetLabel: '-',
+        resetAccuracy: 'exact',
+        limitWindowSeconds: 30,
+        resetAtMs: 50_000,
+        fromMs: 20_000,
+        toMs: 30_000,
       },
     };
 
     const entries = buildAccountWindowUsageTargetEntries(
-      [devinRow],
-      new Map([[devinRow.selectionKey, [definition]]]),
-      nowMs
+      [row],
+      new Map([[row.selectionKey, [definition]]]),
+      30_000
     );
+    expect(entries).toHaveLength(3);
+    expect(entries.map((e) => e.period)).toEqual(['current', 'current', 'current']);
+    expect(entries.map((e) => e.target.period)).toEqual(['current', 'current', 'current']);
+    expect(entries.map((e) => e.variant)).toEqual([undefined, 'observed', 'segment']);
+    expect(entries.map((e) => [e.target.from_ms, e.target.to_ms])).toEqual([
+      [10_000, 30_000],
+      [10_000, 25_001],
+      [20_001, 25_001],
+    ]);
+    expect(new Set(entries.map((e) => e.requestKey)).size).toBe(3);
 
-    expect(entries).toHaveLength(2);
-    expect(entries.map((e) => e.period)).toEqual(['current', 'previous']);
-    expect(entries[0].requestKey).not.toBe(entries[1].requestKey);
+    // Deduplicates identical wire target ranges.
+    const dupEntries = buildAccountWindowUsageTargetEntries(
+      [row],
+      new Map([
+        [
+          row.selectionKey,
+          [
+            { key: '5h', fromMs: 1_000, toMs: 2_000, period: 'current' },
+            { key: '5h', fromMs: 1_000, toMs: 2_000, period: 'current', variant: 'observed' },
+          ],
+        ],
+      ])
+    );
+    expect(dupEntries).toHaveLength(1);
+    expect(dupEntries[0].variant).toBeUndefined();
+  });
 
-    const currentEntry = entries.find((e) => e.period === 'current');
-    expect(currentEntry).toBeDefined();
-    expect(currentEntry?.target).toMatchObject({
-      row_key: devinRow.selectionKey,
-      window_key: 'devin:daily',
-      from_ms: currentStartMs,
-      to_ms: nowMs,
-      auth_provider_snapshot: 'devin',
-      auth_file_snapshot: 'devin.json',
-      auth_index: 'auth-devin-1',
-      account_snapshot: 'devin@example.com',
+  it('enforces exact request_key and range matching for observed/segment variants without fallback confusion', () => {
+    const row = makeRow({});
+    const entries = buildAccountWindowUsageTargetEntries(
+      [row],
+      new Map([
+        [
+          row.selectionKey,
+          [
+            { key: '5h', fromMs: 1_000, toMs: 5_000, period: 'current' },
+            { key: '5h', fromMs: 1_000, toMs: 3_001, period: 'current', variant: 'observed' },
+            { key: '5h', fromMs: 2_001, toMs: 3_001, period: 'current', variant: 'segment' },
+          ],
+        ],
+      ])
+    );
+    const [currentEntry, observedEntry, segmentEntry] = entries;
+    const byKey = buildAccountWindowUsageByKey(entries, [
+      {
+        request_key: currentEntry.requestKey,
+        row_key: row.selectionKey,
+        window_key: '5h',
+        period: 'current',
+        from_ms: 1_000,
+        to_ms: 5_000,
+        matched: true,
+        total_requests: 10,
+        success_calls: 10,
+        failure_calls: 0,
+        total_tokens: 1_000,
+        total_cost: 1,
+        success_rate: 1,
+        last_seen_ms: 4_000,
+        sync_status: 'ready',
+      },
+      // Wrong to_ms on observed must be rejected even with matching request_key.
+      {
+        request_key: observedEntry.requestKey,
+        row_key: row.selectionKey,
+        window_key: '5h',
+        period: 'current',
+        from_ms: 1_000,
+        to_ms: 3_000,
+        matched: true,
+        total_requests: 8,
+        success_calls: 8,
+        failure_calls: 0,
+        total_tokens: 800,
+        total_cost: 0.8,
+        success_rate: 1,
+        last_seen_ms: 2_900,
+        sync_status: 'ready',
+      },
+      // Missing request_key on segment must NOT match via fallback steps.
+      {
+        row_key: row.selectionKey,
+        window_key: '5h',
+        period: 'current',
+        from_ms: 2_001,
+        to_ms: 3_001,
+        matched: true,
+        total_requests: 3,
+        success_calls: 3,
+        failure_calls: 0,
+        total_tokens: 300,
+        total_cost: 0.3,
+        success_rate: 1,
+        last_seen_ms: 3_000,
+        sync_status: 'ready',
+      },
+    ]);
+
+    expect(byKey.get(currentEntry.requestKey)?.total_requests).toBe(10);
+    expect(byKey.get(observedEntry.requestKey)).toBeUndefined();
+    expect(byKey.get(segmentEntry.requestKey)).toBeUndefined();
+
+    // filterAccountWindowUsageByTargetRanges also enforces request_key on variants.
+    const forged = new Map(byKey);
+    forged.set(segmentEntry.requestKey, {
+      row_key: row.selectionKey,
+      window_key: '5h',
+      period: 'current',
+      from_ms: 2_001,
+      to_ms: 3_001,
+      matched: true,
+      total_requests: 3,
+      success_calls: 3,
+      failure_calls: 0,
+      total_tokens: 300,
+      total_cost: 0.3,
+      success_rate: 1,
+      last_seen_ms: 3_000,
+      sync_status: 'ready',
     });
-
-    const previousEntry = entries.find((e) => e.period === 'previous');
-    expect(previousEntry).toBeDefined();
-    expect(previousEntry?.target).toMatchObject({
-      row_key: devinRow.selectionKey,
-      window_key: 'devin:daily',
-      from_ms: previousStartMs,
-      to_ms: previousEndMs,
-      auth_provider_snapshot: 'devin',
-      auth_file_snapshot: 'devin.json',
-      auth_index: 'auth-devin-1',
-      account_snapshot: 'devin@example.com',
-    });
+    const filtered = filterAccountWindowUsageByTargetRanges(entries, forged);
+    expect(filtered.get(currentEntry.requestKey)?.total_requests).toBe(10);
+    expect(filtered.get(segmentEntry.requestKey)).toBeUndefined();
   });
 });

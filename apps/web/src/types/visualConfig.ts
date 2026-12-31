@@ -151,7 +151,6 @@ export type VisualConfigValues = {
   codexHeaderBetaFeatures: string;
   codexIdentityConfuse: boolean;
   codexIdentityConfuseSupported: boolean;
-  devinSensitiveWords: string[];
   payloadDefaultRules: PayloadRule[];
   payloadDefaultRawRules: PayloadRule[];
   payloadOverrideRules: PayloadRule[];
@@ -228,7 +227,6 @@ export const DEFAULT_VISUAL_VALUES: VisualConfigValues = {
   codexHeaderBetaFeatures: '',
   codexIdentityConfuse: false,
   codexIdentityConfuseSupported: true,
-  devinSensitiveWords: [],
   payloadDefaultRules: [],
   payloadDefaultRawRules: [],
   payloadOverrideRules: [],

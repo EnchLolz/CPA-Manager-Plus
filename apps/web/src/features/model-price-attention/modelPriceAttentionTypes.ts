@@ -19,5 +19,6 @@ export interface ModelPriceAttentionStorageData {
 
 export interface ModelPriceAttentionSnapshot {
   scope: string;
+  scopeGeneration?: number;
   models: string[];
 }

@@ -15,7 +15,13 @@ const THEMES: Array<{ key: Theme; labelKey: string }> = [
   { key: 'dark', labelKey: 'theme.dark' },
 ];
 
-export function HeaderMenu({ onLogout }: { onLogout: () => void }) {
+export function HeaderMenu({
+  onLogout,
+  logoutDisabled = false,
+}: {
+  onLogout: () => void;
+  logoutDisabled?: boolean;
+}) {
   const { t } = useTranslation();
   const theme = useThemeStore((state) => state.theme);
   const setTheme = useThemeStore((state) => state.setTheme);
@@ -85,7 +91,12 @@ export function HeaderMenu({ onLogout }: { onLogout: () => void }) {
               </option>
             ))}
           </select>
-          <button type="button" className={styles.logout} onClick={onLogout}>
+          <button
+            type="button"
+            className={styles.logout}
+            disabled={logoutDisabled}
+            onClick={onLogout}
+          >
             {t('header.logout')}
           </button>
         </div>

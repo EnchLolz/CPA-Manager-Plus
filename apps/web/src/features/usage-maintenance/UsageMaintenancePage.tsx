@@ -1,1092 +1,1104 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
-import { Drawer } from '@/components/ui/Drawer';
-import { DropdownMenu } from '@/components/ui/DropdownMenu';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
-  IconMoreVertical,
+  MetricSummaryGrid,
+  type MetricSummaryCardProps,
+} from '@/components/common/MetricSummaryCard';
+import { PageControlBar } from '@/components/common/PageControlBar';
+import { LocalizedPaginationFooter } from '@/components/common/LocalizedPaginationFooter';
+import { WorkspaceListPanel } from '@/components/common/WorkspaceListPanel';
+import { SplashScreen } from '@/components/common/SplashScreen';
+import { useDatabaseMaintenance } from '@/components/common/useDatabaseMaintenance';
+import {
+  DRAWER_WIDTH,
+  DrawerActionFooter,
+  DrawerBodyShell,
+  DrawerCopyableMeta,
+  DrawerIdentityHeader,
+  DrawerStatusPill,
+  DrawerViewport,
+  useDrawerSubViewEscape,
+  type DrawerStatusTone,
+} from '@/components/common/WorkspaceDrawer';
+import { Button } from '@/components/ui/Button';
+import { Drawer } from '@/components/ui/Drawer';
+import { EmptyState } from '@/components/ui/EmptyState';
+import { Modal } from '@/components/ui/Modal';
+import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
+import { Select } from '@/components/ui/Select';
+import { WorkspaceTableSkeleton } from '@/components/ui/Skeleton';
+import {
+  IconCheck,
+  IconChevronRight,
+  IconCircleHelp,
+  IconClock,
+  IconCopy,
+  IconEye,
+  IconEyeOff,
   IconPlus,
   IconRefreshCw,
-  IconArrowUpFromLine,
-  IconDownload,
-  IconArchive,
-  IconDatabaseZap,
-  IconHardDrive,
-  IconSparkles,
-  IconChevronRight,
+  IconSearch,
+  IconTrash2,
+  IconTriangleAlert,
+  IconX,
 } from '@/components/ui/icons';
-import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
+import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
+import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
+import { useIsRouteActive } from '@/router/routeActivity';
+import { normalizeHistoricalBackfillPercent } from '@/services/api/historicalBackfill';
 import {
-  readUsageMaintenanceNavigation,
-  writeUsageMaintenanceNavigation,
-  type UsageMaintenanceNavigation,
-} from './usageMaintenanceNavigation';
-import { Button } from '@/components/ui/Button';
-import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
+  isCredentialHistoryUpgradeWaiting,
+  type CredentialHistoryDisplayMode,
+} from '@/services/api/credentialHistory';
 import {
   getUsageServiceErrorCode,
   usageServiceApi,
-  type UsageArchiveList,
   type UsageArchivePreview,
-  type UsageArchiveProgress,
-  type UsageArchiveResumeStage,
   type UsageArchiveRunSummary,
-  type UsageArchiveSegmentSummary,
-  type UsageArchiveStatus,
+  type UsageArchiveStatusSummary,
   type UsageMaintenanceStatus,
+  type UsageServiceStatus,
 } from '@/services/api/usageService';
+import {
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  invalidateSwr,
+  readSwrSnapshot,
+  trackSwrActivity,
+  writeSwrSnapshot,
+} from '@/services/cache/swrCache';
+import { invalidateUsageAnalyticsCaches } from '@/services/cache/swrInvalidation';
 import { useAuthStore, useNotificationStore } from '@/stores';
-import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
+import {
+  usePluginCatalogStore,
+  type PluginCatalogSelectorState,
+} from '@/stores/usePluginCatalogStore';
+import { useThemeStore } from '@/stores/useThemeStore';
+import { copyToClipboard } from '@/utils/clipboard';
 import { formatDateTime, formatFileSize } from '@/utils/format';
 import {
+  CredentialHistoryPanel,
+  type CredentialHistoryConfirmOptions,
+} from './components/CredentialHistoryPanel';
+import { CredentialHistoryToolbar } from './components/CredentialHistoryToolbar';
+import {
+  buildHistoryFilterTabs,
+  buildHistoryProviderOptions,
+  filterHistoryItemsByScope,
+  sortCredentialHistoryItems,
+  type HistoryFilterGroup,
+} from './components/credentialHistoryModel';
+import { useCredentialHistory } from './hooks/useCredentialHistory';
+import { UsageMaintenanceCreateDrawerContent } from './UsageMaintenanceCreateDrawerContent';
+import { UsageMaintenanceDiagnosticsSection } from './UsageMaintenanceDiagnosticsSection';
+import {
+  UsageMaintenanceDeleteConfirmationView,
+  UsageMaintenanceRunDrawerContent,
+} from './UsageMaintenanceRunDrawerContent';
+import { UsageMaintenanceTransferSection } from './UsageMaintenanceTransferSection';
+import {
+  actionRequiresMigrationReady,
   archiveHistoryFilterStatus,
+  resumeExpectedStage,
+  filterArchiveRunsByQuery,
+  getArchiveRunAction,
+  getArchiveRunPresentationStage,
+  isArchiveRunActiveStatus,
+  isArchiveRunCancellable,
+  parseUsageMaintenanceTab,
   pickFreshestArchiveStatus,
   recommendRetentionDays,
   resolveArchiveProgressPresentation,
   resolveRawEventRange,
   resolveRetentionCutoff,
+  sumStatusCounts,
+  toLocalDateTimeValue,
   type ArchiveHistoryFilter,
   type ArchiveHistorySource,
-  type ArchiveRunAction,
+  type MaintenanceIntent,
   type RetentionSelection,
-  type UsageMaintenanceView,
+  type UsageMaintenanceTab,
 } from './usageMaintenanceModel';
 import {
-  UsageArchiveHistoryView,
-  UsageArchiveRunView,
-  UsageArchiveRunActions,
-  UsageMaintenanceOverviewView,
-} from './UsageMaintenanceArchiveViews';
-import { UsageMaintenanceCreateView, type GuidedArchiveStage } from './UsageMaintenanceCreateView';
-import { UsageMaintenanceDeleteConfirmation } from './UsageMaintenanceDeleteConfirmation';
-import { UsageMaintenanceTransferView } from './UsageMaintenanceTransferView';
-import {
-  UsageMaintenanceAdvancedView,
-  UsageMaintenanceDiagnosticsView,
-} from './UsageMaintenanceCapabilityViews';
-import { COMPACT_DOCKER_COMPOSE_COMMAND } from './usageMaintenanceCommands';
+  ARCHIVE_STATUS_FILTERS,
+  PAGE_SIZE_OPTIONS,
+  readUsageMaintenanceUiState,
+  writeUsageMaintenanceUiState,
+} from './usageMaintenanceUiState';
 import styles from './UsageMaintenancePage.module.scss';
 
-const isUnsupportedError = (error: unknown) => {
-  const candidate = error as { status?: number } | null;
-  return candidate?.status === 404 || candidate?.status === 405;
-};
+function extractHttpStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const errObj = error as { status?: unknown; response?: { status?: unknown } };
+  if (typeof errObj.status === 'number') return errObj.status;
+  if (typeof errObj.response?.status === 'number') return errObj.response.status;
+  return undefined;
+}
 
-const formatArchiveActionError = (
-  error: unknown,
-  t: (key: string, options?: Record<string, unknown>) => string
-) => {
-  const code = getUsageServiceErrorCode(error);
-  if (code === 'usage_archive_cancel_unsafe') {
-    return t('usage_maintenance.cancel_unsafe', {
-      defaultValue:
-        'This task has started raw deletion and cannot be abandoned. Continue or recover the deletion stage.',
-    });
+function getRunStatusToneClass(status: string): string {
+  if (status === 'completed' || status === 'verified' || status === 'archived') {
+    return styles.statusSuccess;
   }
-  if (code === 'usage_archive_cancel_cleanup_failed') {
-    return t('usage_maintenance.cancel_cleanup_failed', {
-      defaultValue:
-        'The task could not be abandoned because temporary-file cleanup failed. Retry the abandon action or inspect the server logs.',
-    });
+  if (status === 'failed') return styles.statusDanger;
+  if (status === 'cancelled') return styles.statusNeutral;
+  if (status === 'archiving' || status === 'verifying' || status === 'deleting') {
+    return styles.statusWarning;
   }
-  if (code === 'usage_archive_cancel_published') {
-    return t('usage_maintenance.cancel_published', {
-      defaultValue:
-        'This published archive cannot be abandoned in its current state. Continue the existing archive workflow or leave the archive in place.',
-    });
-  }
-  if (code === 'request_failed' || (error as { status?: number })?.status === 500) {
-    return t('usage_maintenance.error_server_internal', {
-      defaultValue:
-        'Server internal error (HTTP 500). Database or storage operation failed, please check server logs.',
-    });
-  }
-  return error instanceof Error ? error.message : String(error);
-};
-
-const activeRefreshIntervalMs = 5_000;
-const archiveProgressStatuses = new Set(['archiving', 'verifying', 'deleting']);
-type OperationToken = {
-  generation: number;
-  controller: AbortController;
-  serviceBase: string;
-  managementKey?: string;
-};
-
-type ConfirmationToken = {
-  generation: number;
-  serviceBase: string;
-  managementKey?: string;
-};
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === 'object' && !Array.isArray(value);
-
-const hasString = (value: Record<string, unknown>, key: string) => typeof value[key] === 'string';
-
-const hasNumber = (value: Record<string, unknown>, key: string) => {
-  const candidate = value[key];
-  return typeof candidate === 'number' && Number.isFinite(candidate);
-};
-
-const hasBoolean = (value: Record<string, unknown>, key: string) => typeof value[key] === 'boolean';
-
-const hasOptionalNumber = (value: Record<string, unknown>, key: string) =>
-  value[key] === undefined || hasNumber(value, key);
-
-const hasOptionalString = (value: Record<string, unknown>, key: string) =>
-  value[key] === undefined || hasString(value, key);
-
-const isNumberRecord = (value: unknown) =>
-  isRecord(value) &&
-  Object.values(value).every(
-    (candidate) => typeof candidate === 'number' && Number.isFinite(candidate)
-  );
-
-const isUsageArchivePreview = (value: unknown): value is UsageArchivePreview =>
-  isRecord(value) &&
-  hasNumber(value, 'cutoff_timestamp_ms') &&
-  hasNumber(value, 'target_event_id') &&
-  hasNumber(value, 'event_count') &&
-  hasNumber(value, 'estimated_bytes') &&
-  hasOptionalNumber(value, 'min_timestamp_ms') &&
-  hasOptionalNumber(value, 'max_timestamp_ms');
-
-const isUsageArchiveProgress = (value: unknown): value is UsageArchiveProgress =>
-  isRecord(value) &&
-  hasString(value, 'phase') &&
-  hasNumber(value, 'current') &&
-  hasNumber(value, 'total') &&
-  hasOptionalString(value, 'unit') &&
-  hasOptionalNumber(value, 'updated_at_ms');
-
-const isUsageArchiveRunSummary = (value: unknown): value is UsageArchiveRunSummary => {
-  if (!isRecord(value)) return false;
-  return (
-    hasString(value, 'id') &&
-    hasString(value, 'mode') &&
-    hasString(value, 'status') &&
-    hasOptionalString(value, 'resume_status') &&
-    hasOptionalString(value, 'requested_stage') &&
-    (value.progress === undefined || isUsageArchiveProgress(value.progress)) &&
-    hasNumber(value, 'cutoff_timestamp_ms') &&
-    hasNumber(value, 'target_event_id') &&
-    hasNumber(value, 'event_count') &&
-    hasNumber(value, 'estimated_bytes') &&
-    hasNumber(value, 'last_archived_event_id') &&
-    hasNumber(value, 'archived_event_count') &&
-    hasNumber(value, 'archived_uncompressed_bytes') &&
-    hasNumber(value, 'archived_compressed_bytes') &&
-    hasNumber(value, 'last_deleted_event_id') &&
-    hasNumber(value, 'deleted_event_count') &&
-    hasNumber(value, 'created_at_ms') &&
-    hasNumber(value, 'updated_at_ms') &&
-    hasOptionalNumber(value, 'started_at_ms') &&
-    hasOptionalNumber(value, 'archived_at_ms') &&
-    hasOptionalNumber(value, 'verified_at_ms') &&
-    hasOptionalNumber(value, 'delete_started_at_ms') &&
-    hasOptionalNumber(value, 'completed_at_ms') &&
-    hasBoolean(value, 'has_error')
-  );
-};
-
-const isUsageArchiveList = (value: unknown): value is UsageArchiveList =>
-  isRecord(value) &&
-  Array.isArray(value.runs) &&
-  value.runs.every(isUsageArchiveRunSummary) &&
-  hasOptionalNumber(value, 'total') &&
-  (value.status_counts === undefined || isNumberRecord(value.status_counts)) &&
-  hasOptionalString(value, 'next_cursor');
-
-const isUsageArchiveSegmentSummary = (value: unknown): value is UsageArchiveSegmentSummary => {
-  if (!isRecord(value)) return false;
-  return (
-    hasString(value, 'run_id') &&
-    hasNumber(value, 'sequence') &&
-    hasString(value, 'status') &&
-    hasNumber(value, 'first_event_id') &&
-    hasNumber(value, 'last_event_id') &&
-    hasNumber(value, 'min_timestamp_ms') &&
-    hasNumber(value, 'max_timestamp_ms') &&
-    hasNumber(value, 'event_count') &&
-    hasNumber(value, 'uncompressed_bytes') &&
-    hasNumber(value, 'compressed_bytes') &&
-    hasNumber(value, 'created_at_ms') &&
-    hasOptionalNumber(value, 'verified_at_ms')
-  );
-};
-
-const isUsageArchiveStatus = (value: unknown): value is UsageArchiveStatus =>
-  isRecord(value) &&
-  isUsageArchiveRunSummary(value.run) &&
-  Array.isArray(value.segments) &&
-  value.segments.every(isUsageArchiveSegmentSummary);
-
-const isUsageMaintenanceLock = (value: unknown) =>
-  isRecord(value) &&
-  hasString(value, 'run_id') &&
-  hasString(value, 'operation') &&
-  hasNumber(value, 'acquired_at_ms') &&
-  hasNumber(value, 'updated_at_ms');
-
-const isUsageMaintenanceCoverage = (value: unknown) =>
-  isRecord(value) &&
-  hasString(value, 'status') &&
-  hasNumber(value, 'watermark_event_id') &&
-  hasNumber(value, 'target_event_id') &&
-  hasBoolean(value, 'complete');
-
-const isUsageMaintenanceStatus = (value: unknown): value is UsageMaintenanceStatus => {
-  if (!isRecord(value)) return false;
-  const migration = value.migration;
-  const aggregate = value.hourly_aggregate;
-  const readiness = value.readiness;
-  const storage = value.storage;
-  if (!isRecord(migration) || !isRecord(aggregate) || !isRecord(readiness) || !isRecord(storage)) {
-    return false;
-  }
-  if (value.active_run !== undefined && !isUsageArchiveRunSummary(value.active_run)) return false;
-  if (value.active_lock !== undefined && !isUsageMaintenanceLock(value.active_lock)) return false;
-  if (
-    value.migration_coverage !== undefined &&
-    !isUsageMaintenanceCoverage(value.migration_coverage)
-  ) {
-    return false;
-  }
-  if (
-    value.hourly_aggregate_coverage !== undefined &&
-    !isUsageMaintenanceCoverage(value.hourly_aggregate_coverage)
-  ) {
-    return false;
-  }
-  return (
-    hasNumber(value, 'raw_event_count') &&
-    hasOptionalNumber(value, 'raw_min_timestamp_ms') &&
-    hasOptionalNumber(value, 'raw_max_timestamp_ms') &&
-    hasOptionalNumber(value, 'raw_archived_event_count') &&
-    hasNumber(value, 'raw_deleted_event_count') &&
-    hasString(migration, 'name') &&
-    hasString(migration, 'status') &&
-    hasNumber(migration, 'last_event_id') &&
-    hasNumber(migration, 'target_event_id') &&
-    hasNumber(migration, 'processed_rows') &&
-    hasNumber(migration, 'changed_rows') &&
-    hasNumber(migration, 'updated_at_ms') &&
-    hasString(aggregate, 'name') &&
-    hasString(aggregate, 'status') &&
-    hasNumber(aggregate, 'schema_version') &&
-    hasNumber(aggregate, 'coverage_event_id') &&
-    hasNumber(aggregate, 'target_event_id') &&
-    hasNumber(aggregate, 'updated_at_ms') &&
-    hasBoolean(readiness, 'migration_ready') &&
-    hasBoolean(readiness, 'hourly_aggregate_ready') &&
-    hasBoolean(readiness, 'archive_delete_enabled') &&
-    hasNumber(storage, 'page_size') &&
-    hasNumber(storage, 'page_count') &&
-    hasNumber(storage, 'freelist_count') &&
-    hasNumber(storage, 'reclaimable_bytes') &&
-    hasNumber(storage, 'database_bytes') &&
-    hasNumber(storage, 'wal_bytes') &&
-    hasNumber(storage, 'shm_bytes') &&
-    hasNumber(storage, 'total_bytes') &&
-    value.compact_requires_stopped_server === true
-  );
-};
-
-const actionIsDestructive = (
-  run: UsageArchiveRunSummary,
-  action: 'resume' | 'verify' | 'delete' | 'cancel'
-) =>
-  action === 'delete' ||
-  (action === 'resume' &&
-    (run.status === 'deleting' || (run.status === 'failed' && run.resume_status === 'deleting')));
-
-const actionRequiresMigrationReady = (
-  run: UsageArchiveRunSummary,
-  action: 'resume' | 'verify' | 'delete' | 'cancel'
-) => {
-  if (action !== 'resume') return false;
-  const resumeStage = run.status === 'failed' ? run.resume_status : run.status;
-  return resumeStage === 'previewed' || resumeStage === 'archiving';
-};
-
-const resumeExpectedStage = (run: UsageArchiveRunSummary): UsageArchiveResumeStage | null => {
-  const resumeStage = run.status === 'failed' ? run.resume_status : run.status;
-  if (resumeStage === 'previewed' || resumeStage === 'archiving') return 'archiving';
-  if (resumeStage === 'verifying') return 'verifying';
-  if (resumeStage === 'deleting') return 'deleting';
-  return null;
-};
-
-const expectedActionStatuses = (
-  run: UsageArchiveRunSummary,
-  action: 'resume' | 'verify' | 'delete' | 'cancel'
-): ReadonlySet<string> => {
-  if (action === 'cancel') return new Set(['cancelled']);
-  if (action === 'delete') return new Set(['completed']);
-  if (action === 'verify') return new Set(['verified', 'deleting', 'completed']);
-  const resumeStage = run.status === 'failed' ? run.resume_status : run.status;
-  if (resumeStage === 'previewed' || resumeStage === 'archiving') {
-    return new Set(['archived', 'verifying', 'verified', 'deleting', 'completed']);
-  }
-  if (resumeStage === 'verifying') return new Set(['verified', 'deleting', 'completed']);
-  if (resumeStage === 'deleting') return new Set(['completed']);
-  return new Set();
-};
-
-const findScrollContainer = (element: HTMLElement | null) => {
-  let container = element?.parentElement ?? null;
-  while (container) {
-    if (
-      /(auto|scroll)/.test(window.getComputedStyle(container).overflowY) &&
-      container.scrollHeight > container.clientHeight
-    )
-      return container;
-    container = container.parentElement;
-  }
-  return null;
-};
-
-type DrawerConfirmation = {
-  title: string;
-  message: ReactNode;
-  confirmText: string;
-  cancelText: string;
-  variant: 'primary' | 'danger';
-  width?: number;
-  onConfirm: () => void;
-  kind?: 'delete';
-  deleteRun?: UsageArchiveRunSummary;
-};
+  return styles.statusNeutral;
+}
 
 export function UsageMaintenancePage() {
-  const { t, i18n } = useTranslation();
-  const availability = usePanelFeatureAvailability();
-  const navigate = useNavigate();
-  const navigateRef = useRef(navigate);
-  const [navigation, setNavigation] = useState(readUsageMaintenanceNavigation);
-  const [drawerConfirmation, setDrawerConfirmation] = useState<DrawerConfirmation | null>(null);
-  const drawerConfirmationRef = useRef<DrawerConfirmation | null>(null);
-  const [deleteAcknowledged, setDeleteAcknowledged] = useState(false);
-  const setPendingConfirmation = useCallback((value: DrawerConfirmation | null) => {
-    drawerConfirmationRef.current = value;
-    setDrawerConfirmation(value);
-    setDeleteAcknowledged(false);
-  }, []);
-  const [transferRefreshToken, setTransferRefreshToken] = useState(0);
-  const [transferVisited, setTransferVisited] = useState(navigation.tab === 'transfer');
-  const navigationRef = useRef(navigation);
-  const pageRef = useRef<HTMLDivElement | null>(null);
-  const panelRef = useRef<HTMLDivElement | null>(null);
-  const drawerBodyRef = useRef<HTMLDivElement | null>(null);
-  const [drawerVisible, setDrawerVisible] = useState(false);
-  const setDrawerBodyRef = useCallback((node: HTMLDivElement | null) => {
-    drawerBodyRef.current = node;
-    setDrawerVisible(node !== null);
-  }, []);
-  const drawerScrollRef = useRef<{
-    tab: UsageMaintenanceNavigation['tab'];
-    window: number;
-    container: HTMLElement | null;
-    containerTop: number;
-  } | null>(null);
-  const scrollPositionsRef = useRef(new Map<string, { window: number; container: number }>());
-  const view =
-    navigation.panel === 'create'
-      ? 'create'
-      : navigation.tab === 'organize'
-        ? 'history'
-        : 'transfer';
-  const historyFilter = navigation.filter;
-  const historySource = navigation.source;
-  const selectedRunId = navigation.runId;
-  const retentionSelection = navigation.retention;
-  const customCutoff = navigation.customCutoff;
-  const referenceNowMS = navigation.referenceNowMS;
-  useLayoutEffect(() => {
-    navigateRef.current = navigate;
-  }, [navigate]);
-
-  const updateNavigation = useCallback(
-    (patch: Partial<UsageMaintenanceNavigation>, replace = false) => {
-      const next = { ...navigationRef.current, ...patch };
-      navigationRef.current = next;
-      setNavigation(next);
-      navigateRef.current(
-        { pathname: '/usage-maintenance', search: writeUsageMaintenanceNavigation(next) },
-        { replace }
-      );
-    },
-    []
+  const connectionScope = useAuthStore(
+    (state) => `${state.sessionMode}:${state.apiBase}:${state.managementKey ? 'auth' : 'anon'}`
   );
-  const closeDrawer = useCallback(() => {
-    setPendingConfirmation(null);
-    updateNavigation({ panel: null, runId: null, sessionId: null });
-  }, [setPendingConfirmation, updateNavigation]);
+  const { managerServiceBase } = usePanelFeatureAvailability();
+  return <UsageMaintenancePageContent key={`${connectionScope}:${managerServiceBase}`} />;
+}
 
-  useEffect(() => {
-    if (navigation.tab === 'transfer') setTransferVisited(true);
-  }, [navigation.tab]);
+function resolveUsageRunDrawerTone(status: string): DrawerStatusTone {
+  if (status === 'completed' || status === 'verified' || status === 'archived') {
+    return 'success';
+  }
+  if (status === 'failed') return 'danger';
+  if (status === 'cancelled') return 'neutral';
+  if (status === 'archiving' || status === 'verifying' || status === 'deleting') {
+    return 'warning';
+  }
+  return 'info';
+}
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const syncFromHash = () => {
-      const pathname = window.location.hash.split('?')[0];
-      if (
-        pathname !== '#/usage-maintenance' &&
-        !(__DEMO_SITE__ && pathname === '#/demo/usage-maintenance')
-      )
-        return;
-      const next = readUsageMaintenanceNavigation();
-      if (
-        next.filter !== navigationRef.current.filter ||
-        next.source !== navigationRef.current.source
-      ) {
-        setHistoryCursor(undefined);
-        setHistoryCursorStack([]);
-        setHistoryList({ runs: [] });
-        setHistoryError(null);
-      }
-      if (
-        writeUsageMaintenanceNavigation(next) !==
-        writeUsageMaintenanceNavigation(navigationRef.current)
-      ) {
-        setPendingConfirmation(null);
-      }
-      navigationRef.current = next;
-      setNavigation(next);
-    };
-    window.addEventListener('hashchange', syncFromHash);
-    return () => window.removeEventListener('hashchange', syncFromHash);
-  }, [setPendingConfirmation]);
+function UsageMaintenanceSubViewEscape({
+  createConfirmStep,
+  createWorking,
+  onBackCreateConfirm,
+  deleteStepOpen,
+  deleteWorking,
+  onBackDeleteConfirm,
+}: {
+  createConfirmStep: boolean;
+  createWorking: boolean;
+  onBackCreateConfirm: () => void;
+  deleteStepOpen: boolean;
+  deleteWorking: boolean;
+  onBackDeleteConfirm: () => void;
+}) {
+  useDrawerSubViewEscape(createConfirmStep, onBackCreateConfirm, createWorking);
+  useDrawerSubViewEscape(deleteStepOpen, onBackDeleteConfirm, deleteWorking);
+  return null;
+}
 
+function UsageMaintenancePageContent() {
+  const { t, i18n } = useTranslation();
+  const isRouteActive = useIsRouteActive();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const sessionMode = useAuthStore((state) => state.sessionMode);
+  const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
-  const { showConfirmation, showNotification } = useNotificationStore();
-  const serviceBase = availability.managerServiceBase;
-  const [maintenance, setMaintenance] = useState<UsageMaintenanceStatus | null>(null);
-  const maintenanceLoaded = maintenance !== null;
-  const [archiveList, setArchiveList] = useState<UsageArchiveList>({ runs: [] });
-  const archives = archiveList.runs;
-  const [historyCursor, setHistoryCursor] = useState<string | undefined>();
-  const [historyCursorStack, setHistoryCursorStack] = useState<string[]>([]);
-  const [historyList, setHistoryList] = useState<UsageArchiveList>({ runs: [] });
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [historyError, setHistoryError] = useState<string | null>(null);
-  const showingRecentArchives =
-    historyFilter === 'all' && historySource === 'all' && !historyCursor;
-  const displayedHistory = showingRecentArchives ? archiveList : historyList;
-  const [selectedArchive, setSelectedArchive] = useState<UsageArchiveStatus | null>(null);
-  const [selectedArchiveLoading, setSelectedArchiveLoading] = useState(false);
-  const [selectedArchiveRefreshToken, setSelectedArchiveRefreshToken] = useState(0);
+  const connectionStatus = useAuthStore((state) => state.connectionStatus);
+  const showNotification = useNotificationStore((state) => state.showNotification);
+  const showConfirmation = useNotificationStore((state) => state.showConfirmation);
+  const hideConfirmation = useNotificationStore((state) => state.hideConfirmation);
+  const featureAvailability = usePanelFeatureAvailability();
+  const maintenanceContext = useDatabaseMaintenance();
+  const managerBase = featureAvailability.managerServiceBase;
+
+  const activeTab = parseUsageMaintenanceTab(searchParams.get('tab'));
+  const isAccountLinksTab = activeTab === 'account-links';
+  const selectedRunId = isAccountLinksTab ? null : searchParams.get('run');
+  const activeTabRef = useRef<UsageMaintenanceTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const [documentVisible, setDocumentVisible] = useState(
+    () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
+  );
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const updateVisibility = () => setDocumentVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', updateVisibility);
+    return () => document.removeEventListener('visibilitychange', updateVisibility);
+  }, []);
+
+  const [accountDisplayMode, setAccountDisplayMode] =
+    useState<CredentialHistoryDisplayMode>('masked');
+  const [historySearchQuery, setHistorySearchQuery] = useState('');
+  const [historyProviderFilter, setHistoryProviderFilter] = useState('all');
+  const [historyFilterGroup, setHistoryFilterGroup] = useState<HistoryFilterGroup>('all');
+  const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
+  const pluginsEnabled = usePluginCatalogStore((state) => state.pluginsEnabled);
+  const plugins = usePluginCatalogStore((state) => state.plugins);
+  const manifestsByPluginId = usePluginCatalogStore((state) => state.manifestsByPluginId);
+  const historyPluginCatalog = useMemo<PluginCatalogSelectorState>(
+    () => ({ pluginsEnabled, plugins, manifestsByPluginId }),
+    [manifestsByPluginId, plugins, pluginsEnabled]
+  );
+
+  const credentialHistoryEnabled =
+    !__PANEL_LITE__ &&
+    !featureAvailability.checking &&
+    connectionStatus === 'connected' &&
+    featureAvailability.managerServiceAvailable === true &&
+    Boolean(managerBase) &&
+    Boolean(managementKey);
+  const credentialHistory = useCredentialHistory({
+    enabled: credentialHistoryEnabled,
+    serviceBase: managerBase,
+    managementKey,
+    active: isRouteActive && documentVisible,
+    displayMode: accountDisplayMode,
+    onNotify: showNotification,
+    t,
+  });
+  const accountLinksUnavailable = !credentialHistoryEnabled || credentialHistory.unavailable;
+  const refreshCredentialHistory = credentialHistory.refresh;
+  const prevActiveTabRef = useRef<UsageMaintenanceTab>(activeTab);
+  useEffect(() => {
+    const becameAccountLinks =
+      prevActiveTabRef.current !== 'account-links' && activeTab === 'account-links';
+    prevActiveTabRef.current = activeTab;
+    if (becameAccountLinks && !accountLinksUnavailable && isRouteActive && documentVisible) {
+      void refreshCredentialHistory();
+    }
+  }, [
+    accountLinksUnavailable,
+    activeTab,
+    documentVisible,
+    isRouteActive,
+    refreshCredentialHistory,
+  ]);
+  const sortedHistoryItems = useMemo(
+    () =>
+      accountLinksUnavailable
+        ? []
+        : sortCredentialHistoryItems(credentialHistory.status?.items ?? []),
+    [accountLinksUnavailable, credentialHistory.status?.items]
+  );
+  const historyProviderOptions = useMemo(
+    () =>
+      buildHistoryProviderOptions({
+        items: sortedHistoryItems,
+        providerFilter: historyProviderFilter,
+        resolvedTheme,
+        locale: i18n.language,
+        pluginCatalog: historyPluginCatalog,
+        apiBase,
+        t,
+      }),
+    [
+      apiBase,
+      historyPluginCatalog,
+      historyProviderFilter,
+      i18n.language,
+      resolvedTheme,
+      sortedHistoryItems,
+      t,
+    ]
+  );
+  const scopedHistoryItems = useMemo(
+    () =>
+      filterHistoryItemsByScope({
+        items: sortedHistoryItems,
+        providerFilter: historyProviderFilter,
+        searchQuery: historySearchQuery,
+        displayMode: accountDisplayMode,
+      }),
+    [accountDisplayMode, historyProviderFilter, historySearchQuery, sortedHistoryItems]
+  );
+  const historyFilterTabs = useMemo(
+    () =>
+      buildHistoryFilterTabs({
+        items: sortedHistoryItems,
+        scopedItems: scopedHistoryItems,
+        filterGroup: historyFilterGroup,
+        t,
+      }),
+    [historyFilterGroup, scopedHistoryItems, sortedHistoryItems, t]
+  );
+  const resetHistoryFilters = useCallback(() => {
+    setHistorySearchQuery('');
+    setHistoryProviderFilter('all');
+    setHistoryFilterGroup('all');
+  }, []);
+  const needsReviewCount = useMemo(() => {
+    if (accountLinksUnavailable) return 0;
+    const items = credentialHistory.status?.items;
+    if (!items || items.length === 0) return 0;
+    let count = 0;
+    for (const item of items) {
+      if (item.state === 'needs_review') count += 1;
+    }
+    return count;
+  }, [accountLinksUnavailable, credentialHistory.status?.items]);
+  const formatTimestamp = useCallback(
+    (value?: number) => (value ? formatDateTime(new Date(value), i18n.language) : '—'),
+    [i18n.language]
+  );
+
+  // Archive history filters & cursor pagination
+  const initialUiState = useMemo(() => readUsageMaintenanceUiState(), []);
+  const [statusFilter, setStatusFilter] = useState<ArchiveHistoryFilter>(
+    initialUiState.statusFilter
+  );
+  const [sourceFilter, setSourceFilter] = useState<ArchiveHistorySource>(
+    initialUiState.sourceFilter
+  );
+  const [searchQuery, setSearchQuery] = useState('');
+  const [pageSize, setPageSize] = useState<number>(initialUiState.pageSize);
+  const [currentCursor, setCurrentCursor] = useState<string | undefined>(undefined);
+  const [cursorStack, setCursorStack] = useState<string[]>([]);
+
+  useEffect(() => {
+    writeUsageMaintenanceUiState({ pageSize, statusFilter, sourceFilter });
+  }, [pageSize, sourceFilter, statusFilter]);
+
+  const swrScopeKey = buildSwrScopeKey([apiBase, managerBase, managementKey]);
+  const swrQueryKey = useMemo(
+    () =>
+      [
+        'usage-maintenance',
+        {
+          pageSize,
+          statusFilter,
+          sourceFilter,
+          currentCursor: currentCursor ?? '',
+        },
+      ] as const,
+    [currentCursor, pageSize, sourceFilter, statusFilter]
+  );
+
+  interface UsageMaintenanceCachePayload {
+    maintenance: UsageMaintenanceStatus;
+    runs: UsageArchiveRunSummary[];
+    runsTotal: number;
+    statusCounts?: Record<string, number>;
+    nextCursor?: string;
+    serviceStatus: UsageServiceStatus | null;
+  }
+
+  const [initialCacheSnapshot] = useState(() =>
+    managerBase && managementKey
+      ? readSwrSnapshot<UsageMaintenanceCachePayload>(swrScopeKey, swrQueryKey)
+      : null
+  );
+
+  const [maintenance, setMaintenance] = useState<UsageMaintenanceStatus | null>(
+    () => initialCacheSnapshot?.data.maintenance ?? null
+  );
+  const [serviceStatus, setServiceStatus] = useState<UsageServiceStatus | null>(
+    () => initialCacheSnapshot?.data.serviceStatus ?? null
+  );
+  const [runs, setRuns] = useState<UsageArchiveRunSummary[]>(
+    () => initialCacheSnapshot?.data.runs ?? []
+  );
+  const [runsTotal, setRunsTotal] = useState(() => initialCacheSnapshot?.data.runsTotal ?? 0);
+  const [statusCounts, setStatusCounts] = useState<Record<string, number> | undefined>(
+    () => initialCacheSnapshot?.data.statusCounts
+  );
+  const [nextCursor, setNextCursor] = useState<string | undefined>(
+    () => initialCacheSnapshot?.data.nextCursor
+  );
+  const [loaded, setLoaded] = useState(() => Boolean(initialCacheSnapshot));
+  const [loading, setLoading] = useState(() =>
+    Boolean(
+      !initialCacheSnapshot &&
+      !featureAvailability.checking &&
+      featureAvailability.managerServiceAvailable &&
+      !isAccountLinksTab
+    )
+  );
+  const [refreshing, setRefreshing] = useState(false);
+  const [unsupported, setUnsupported] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const prevSwrScopeKeyRef = useRef(swrScopeKey);
+  const swrQueryKeyRef = useRef(swrQueryKey);
+  useLayoutEffect(() => {
+    swrQueryKeyRef.current = swrQueryKey;
+  }, [swrQueryKey]);
+  useLayoutEffect(() => {
+    if (prevSwrScopeKeyRef.current === swrScopeKey) {
+      return;
+    }
+    prevSwrScopeKeyRef.current = swrScopeKey;
+    requestSeqRef.current += 1;
+    const nextSnapshot =
+      managerBase && managementKey
+        ? readSwrSnapshot<UsageMaintenanceCachePayload>(swrScopeKey, swrQueryKeyRef.current)
+        : null;
+    if (nextSnapshot) {
+      setMaintenance(nextSnapshot.data.maintenance);
+      setServiceStatus(nextSnapshot.data.serviceStatus);
+      setRuns(nextSnapshot.data.runs);
+      setRunsTotal(nextSnapshot.data.runsTotal);
+      setStatusCounts(nextSnapshot.data.statusCounts);
+      setNextCursor(nextSnapshot.data.nextCursor);
+      setLoaded(true);
+      setLoading(false);
+    } else {
+      setMaintenance(null);
+      setServiceStatus(null);
+      setRuns([]);
+      setRunsTotal(0);
+      setStatusCounts(undefined);
+      setNextCursor(undefined);
+      setLoaded(false);
+      setLoading(
+        Boolean(
+          !featureAvailability.checking &&
+          featureAvailability.managerServiceAvailable &&
+          activeTabRef.current !== 'account-links'
+        )
+      );
+    }
+    setUnsupported(false);
+    setLoadError('');
+    setRefreshing(false);
+  }, [
+    featureAvailability.checking,
+    featureAvailability.managerServiceAvailable,
+    managementKey,
+    managerBase,
+    swrScopeKey,
+  ]);
+
+  // Create archive drawer state
+  const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
+  const [createConfirmStep, setCreateConfirmStep] = useState(false);
+  const [createIntent, setCreateIntent] = useState<MaintenanceIntent>('archive');
+  const [retentionSelection, setRetentionSelection] = useState<RetentionSelection>(30);
+  const [referenceNowMS, setReferenceNowMS] = useState(() => Date.now());
+  const [customCutoff, setCustomCutoff] = useState(() =>
+    toLocalDateTimeValue(Date.now() - 30 * 24 * 60 * 60 * 1000)
+  );
   const [preview, setPreview] = useState<UsageArchivePreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
-  const [guidedArchiveStage, setGuidedArchiveStage] = useState<GuidedArchiveStage>('idle');
-  const [guidedArchiveRunId, setGuidedArchiveRunId] = useState<string | null>(null);
   const [previewRefreshToken, setPreviewRefreshToken] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [working, setWorking] = useState(false);
-  const [operationArchive, setOperationArchive] = useState<UsageArchiveStatus | null>(null);
-  const activeOperationRunIdRef = useRef<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [runActionError, setRunActionError] = useState<string | null>(null);
-  const [unsupported, setUnsupported] = useState(false);
+  const [createWorking, setCreateWorking] = useState(false);
+  const createAbortRef = useRef<AbortController | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
+  // Run actions, detail drawer, delete & cancel confirmations
+  const [actingRunId, setActingRunId] = useState('');
+  const [detailStatus, setDetailStatus] = useState<UsageArchiveStatusSummary | null>(null);
+  const [operationArchive, setOperationArchive] = useState<UsageArchiveStatusSummary | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState('');
+  const [deleteTargetRun, setDeleteTargetRun] = useState<UsageArchiveRunSummary | null>(null);
+  const [deleteAcknowledged, setDeleteAcknowledged] = useState(false);
+  const [cancelTargetRun, setCancelTargetRun] = useState<UsageArchiveRunSummary | null>(null);
   const [postDeleteNoticeVisible, setPostDeleteNoticeVisible] = useState(false);
-  const [postDeleteRefreshFailed, setPostDeleteRefreshFailed] = useState(false);
-  const preservePostDeleteErrorRef = useRef(false);
-  const mountedRef = useRef(false);
-  const loadControllerRef = useRef<AbortController | null>(null);
-  const loadGenerationRef = useRef(0);
-  const capabilityContextRef = useRef<{ serviceBase: string; managementKey?: string } | null>(null);
-  const hasLoadedMaintenanceRef = useRef(false);
-  const operationControllerRef = useRef<AbortController | null>(null);
-  const operationGenerationRef = useRef(0);
-  const previewControllerRef = useRef<AbortController | null>(null);
-  const previewGenerationRef = useRef(0);
-  const operationContextRef = useRef({ serviceBase, managementKey });
-  const contextGenerationRef = useRef(0);
-  const historyControllerRef = useRef<AbortController | null>(null);
-  const historyGenerationRef = useRef(0);
-  const selectedArchiveControllerRef = useRef<AbortController | null>(null);
-  const selectedArchiveGenerationRef = useRef(0);
 
-  const invalidatePreview = useCallback((resetState = false) => {
-    previewGenerationRef.current += 1;
-    previewControllerRef.current?.abort();
-    previewControllerRef.current = null;
-    if (!mountedRef.current) return;
-    setPreviewLoading(false);
-    if (resetState) {
-      setPreview(null);
-      setPreviewError(null);
-    }
-  }, []);
+  const mountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      drawerConfirmationRef.current = null;
-      loadGenerationRef.current += 1;
-      loadControllerRef.current?.abort();
-      loadControllerRef.current = null;
-      operationGenerationRef.current += 1;
-      operationControllerRef.current?.abort();
-      operationControllerRef.current = null;
-      previewGenerationRef.current += 1;
-      previewControllerRef.current?.abort();
-      previewControllerRef.current = null;
-      historyGenerationRef.current += 1;
-      historyControllerRef.current?.abort();
-      historyControllerRef.current = null;
-      selectedArchiveGenerationRef.current += 1;
-      selectedArchiveControllerRef.current?.abort();
-      selectedArchiveControllerRef.current = null;
-      contextGenerationRef.current += 1;
+      createAbortRef.current?.abort();
+      previewAbortRef.current?.abort();
     };
   }, []);
 
-  const invalidateOperation = useCallback((resetWorking = false) => {
-    operationGenerationRef.current += 1;
-    operationControllerRef.current?.abort();
-    operationControllerRef.current = null;
-    activeOperationRunIdRef.current = null;
-    if (resetWorking && mountedRef.current) setWorking(false);
-  }, []);
+  type AccountLinksConfirmationOptions = CredentialHistoryConfirmOptions & {
+    onCancel?: () => void;
+  };
 
-  const beginWorking = useCallback(
-    (capturedServiceBase: string, capturedManagementKey?: string): OperationToken | null => {
-      if (!mountedRef.current || operationControllerRef.current) return null;
-      const currentContext = operationContextRef.current;
-      if (
-        currentContext.serviceBase !== capturedServiceBase ||
-        currentContext.managementKey !== capturedManagementKey
-      ) {
-        return null;
-      }
-      const controller = new AbortController();
-      const generation = ++operationGenerationRef.current;
-      operationControllerRef.current = controller;
-      activeOperationRunIdRef.current = null;
-      setOperationArchive(null);
-      loadGenerationRef.current += 1;
-      loadControllerRef.current?.abort();
-      loadControllerRef.current = null;
-      setWorking(true);
-      return {
-        generation,
-        controller,
-        serviceBase: capturedServiceBase,
-        managementKey: capturedManagementKey,
-      };
-    },
-    []
-  );
+  const accountLinksConnectionKey = `${sessionMode}\u001f${apiBase}\u001f${managerBase}\u001f${managementKey}\u001f${connectionStatus}`;
+  const isRouteActiveRef = useRef(isRouteActive);
+  const managerBaseRef = useRef(managerBase);
+  const accountLinksUnavailableRef = useRef(accountLinksUnavailable);
+  const accountLinksConnectionKeyRef = useRef(accountLinksConnectionKey);
+  isRouteActiveRef.current = isRouteActive;
+  managerBaseRef.current = managerBase;
+  accountLinksUnavailableRef.current = accountLinksUnavailable;
+  accountLinksConnectionKeyRef.current = accountLinksConnectionKey;
 
-  const publishOperationArchive = useCallback((archive: UsageArchiveStatus) => {
-    activeOperationRunIdRef.current = archive.run.id;
-    setOperationArchive(archive);
-    if (
-      navigationRef.current.runId === archive.run.id ||
-      navigationRef.current.panel === 'create'
-    ) {
-      setSelectedArchive(archive);
+  const accountLinksConfirmGenerationRef = useRef(0);
+  const ownedAccountLinksConfirmationRef = useRef<AccountLinksConfirmationOptions | null>(null);
+
+  const closeOwnedAccountLinksConfirmation = useCallback(() => {
+    accountLinksConfirmGenerationRef.current += 1;
+    const owned = ownedAccountLinksConfirmationRef.current;
+    ownedAccountLinksConfirmationRef.current = null;
+    if (!owned) return;
+    const current = useNotificationStore.getState().confirmation;
+    if (current.isOpen && current.options === owned) {
+      hideConfirmation();
     }
-  }, []);
+  }, [hideConfirmation]);
 
-  const confirmationIsCurrent = useCallback((confirmation: ConfirmationToken) => {
-    const currentContext = operationContextRef.current;
-    return (
-      mountedRef.current &&
-      confirmation.generation === contextGenerationRef.current &&
-      confirmation.serviceBase === currentContext.serviceBase &&
-      confirmation.managementKey === currentContext.managementKey
-    );
-  }, []);
+  const handleShowAccountLinksConfirmation = useCallback(
+    (options: CredentialHistoryConfirmOptions) => {
+      if (
+        !mountedRef.current ||
+        !isRouteActiveRef.current ||
+        activeTabRef.current !== 'account-links' ||
+        accountLinksUnavailableRef.current
+      ) {
+        return;
+      }
 
-  const operationIsCurrent = useCallback((operation: OperationToken) => {
-    const currentContext = operationContextRef.current;
-    return (
-      mountedRef.current &&
-      !operation.controller.signal.aborted &&
-      operation.generation === operationGenerationRef.current &&
-      operation.controller === operationControllerRef.current &&
-      operation.serviceBase === currentContext.serviceBase &&
-      operation.managementKey === currentContext.managementKey
-    );
-  }, []);
+      const generation = ++accountLinksConfirmGenerationRef.current;
+      const expectedConnectionKey = accountLinksConnectionKeyRef.current;
+      let settled = false;
 
-  const finishOperation = useCallback(
-    (operation: OperationToken) => {
-      if (!operationIsCurrent(operation)) return;
-      operationControllerRef.current = null;
-      activeOperationRunIdRef.current = null;
-      setWorking(false);
+      const wrappedOptions: AccountLinksConfirmationOptions = {
+        ...options,
+        onCancel: () => {
+          if (ownedAccountLinksConfirmationRef.current === wrappedOptions) {
+            ownedAccountLinksConfirmationRef.current = null;
+          }
+          if (accountLinksConfirmGenerationRef.current === generation) {
+            accountLinksConfirmGenerationRef.current += 1;
+          }
+        },
+        onConfirm: async () => {
+          if (settled) return;
+          const liveAuth = useAuthStore.getState();
+          const liveConnectionKey = `${liveAuth.sessionMode}\u001f${liveAuth.apiBase}\u001f${managerBaseRef.current}\u001f${liveAuth.managementKey}\u001f${liveAuth.connectionStatus}`;
+          if (
+            !mountedRef.current ||
+            !isRouteActiveRef.current ||
+            activeTabRef.current !== 'account-links' ||
+            accountLinksUnavailableRef.current ||
+            accountLinksConfirmGenerationRef.current !== generation ||
+            accountLinksConnectionKeyRef.current !== expectedConnectionKey ||
+            liveConnectionKey !== expectedConnectionKey ||
+            ownedAccountLinksConfirmationRef.current !== wrappedOptions ||
+            useNotificationStore.getState().confirmation.options !== wrappedOptions
+          ) {
+            return;
+          }
+          settled = true;
+          accountLinksConfirmGenerationRef.current += 1;
+          try {
+            await options.onConfirm();
+          } finally {
+            if (ownedAccountLinksConfirmationRef.current === wrappedOptions) {
+              ownedAccountLinksConfirmationRef.current = null;
+            }
+          }
+        },
+      };
+
+      ownedAccountLinksConfirmationRef.current = wrappedOptions;
+      showConfirmation(wrappedOptions);
+      if (useNotificationStore.getState().confirmation.options !== wrappedOptions) {
+        if (ownedAccountLinksConfirmationRef.current === wrappedOptions) {
+          ownedAccountLinksConfirmationRef.current = null;
+        }
+        if (accountLinksConfirmGenerationRef.current === generation) {
+          accountLinksConfirmGenerationRef.current += 1;
+        }
+      }
     },
-    [operationIsCurrent]
+    [showConfirmation]
   );
 
   useLayoutEffect(() => {
-    const contextChanged =
-      operationContextRef.current.serviceBase !== serviceBase ||
-      operationContextRef.current.managementKey !== managementKey;
-    contextGenerationRef.current += 1;
-    operationContextRef.current = { serviceBase, managementKey };
-    capabilityContextRef.current = null;
-    invalidateOperation(true);
-    invalidatePreview(false);
-    if (contextChanged && hasLoadedMaintenanceRef.current) {
-      const next = { ...readUsageMaintenanceNavigation(''), tab: navigationRef.current.tab };
-      updateNavigation(next, true);
-    }
-    setPendingConfirmation(null);
-    setMaintenance(null);
-    setArchiveList({ runs: [] });
-    setHistoryCursor(undefined);
-    setHistoryCursorStack([]);
-    setHistoryList({ runs: [] });
-    setHistoryError(null);
-    setHistoryLoading(false);
-    setSelectedArchive(null);
-    setOperationArchive(null);
-    setSelectedArchiveLoading(false);
-    setSelectedArchiveRefreshToken(0);
-    setPreview(null);
-    setPreviewLoading(false);
-    setPreviewError(null);
-    setGuidedArchiveStage('idle');
-    setGuidedArchiveRunId(null);
-    setPostDeleteNoticeVisible(false);
-    setPostDeleteRefreshFailed(false);
-    setError(null);
-    setUnsupported(false);
-    setLoading(Boolean(serviceBase));
     return () => {
-      invalidateOperation(false);
-      invalidatePreview(false);
+      closeOwnedAccountLinksConfirmation();
     };
+  }, [closeOwnedAccountLinksConfirmation]);
+
+  const prevAccountLinksConfirmContextRef = useRef({
+    isAccountLinksTab,
+    isRouteActive,
+    connectionKey: accountLinksConnectionKey,
+    unavailable: accountLinksUnavailable,
+  });
+  useLayoutEffect(() => {
+    const prev = prevAccountLinksConfirmContextRef.current;
+    prevAccountLinksConfirmContextRef.current = {
+      isAccountLinksTab,
+      isRouteActive,
+      connectionKey: accountLinksConnectionKey,
+      unavailable: accountLinksUnavailable,
+    };
+    const leftTab = prev.isAccountLinksTab && !isAccountLinksTab;
+    const deactivatedRoute = prev.isRouteActive && !isRouteActive;
+    const connectionChanged = prev.connectionKey !== accountLinksConnectionKey;
+    const becameUnavailable = !prev.unavailable && accountLinksUnavailable;
+    if (leftTab || deactivatedRoute || connectionChanged || becameUnavailable) {
+      closeOwnedAccountLinksConfirmation();
+      if (accountDisplayMode === 'full') {
+        setAccountDisplayMode('masked');
+        setHistorySearchQuery('');
+      }
+    }
   }, [
-    invalidateOperation,
-    invalidatePreview,
-    managementKey,
-    serviceBase,
-    setPendingConfirmation,
-    updateNavigation,
+    accountDisplayMode,
+    accountLinksConnectionKey,
+    accountLinksUnavailable,
+    closeOwnedAccountLinksConfirmation,
+    isAccountLinksTab,
+    isRouteActive,
   ]);
 
-  const loadHistory = useCallback(
-    async ({
-      clearErrorOnSuccess = true,
-    }: {
-      clearErrorOnSuccess?: boolean;
-    } = {}) => {
+  const resolveApiError = useCallback(
+    (error: unknown, fallbackKey = 'usage_service_errors.request_failed') => {
+      const code = getUsageServiceErrorCode(error);
+      const status = extractHttpStatus(error);
+      if (code === 'request_failed' || status === 500) {
+        return t('usage_maintenance.error_server_internal');
+      }
+      if (code) {
+        return t(`usage_service_errors.${code}`, {
+          defaultValue: t(fallbackKey, { defaultValue: 'Request failed.' }),
+        });
+      }
+      if (error instanceof Error && error.message) return error.message;
+      return t(fallbackKey, { defaultValue: 'Request failed.' });
+    },
+    [t]
+  );
+
+  const loadWorkspace = useCallback(
+    async (isBackground = false) => {
+      if (!managerBase || !managementKey) return;
       if (
         !mountedRef.current ||
-        !serviceBase ||
-        navigationRef.current.tab !== 'organize' ||
-        showingRecentArchives
-      )
+        !isRouteActiveRef.current ||
+        activeTabRef.current === 'account-links'
+      ) {
+        if (isBackground) {
+          requestSeqRef.current += 1;
+          invalidateSwr('usage-maintenance', swrScopeKey);
+          if (mountedRef.current) {
+            setLoading(false);
+            setRefreshing(false);
+          }
+        }
         return;
-      const generation = ++historyGenerationRef.current;
-      historyControllerRef.current?.abort();
-      const controller = new AbortController();
-      historyControllerRef.current = controller;
-      setHistoryLoading(true);
-      try {
-        const result = await usageServiceApi.listUsageArchives(
-          serviceBase,
-          managementKey,
-          {
-            status: archiveHistoryFilterStatus(historyFilter),
-            mode: historySource === 'all' ? undefined : historySource,
-            limit: 20,
-            cursor: historyCursor,
-          },
-          controller.signal
-        );
-        if (controller.signal.aborted || generation !== historyGenerationRef.current) return;
-        if (!isUsageArchiveList(result)) {
-          setHistoryError(
-            t('usage_maintenance.archive_response_invalid', {
-              defaultValue: 'The server returned an invalid archive task response.',
-            })
-          );
+      }
+      const reqId = ++requestSeqRef.current;
+      const cached = readSwrSnapshot<UsageMaintenanceCachePayload>(swrScopeKey, swrQueryKey);
+      if (!isBackground && cached) {
+        setUnsupported(false);
+        setMaintenance(cached.data.maintenance);
+        setRuns(cached.data.runs);
+        setRunsTotal(cached.data.runsTotal);
+        setStatusCounts(cached.data.statusCounts);
+        setNextCursor(cached.data.nextCursor);
+        if (cached.data.serviceStatus) setServiceStatus(cached.data.serviceStatus);
+        setLoaded(true);
+        if (!cached.isStale) {
+          setLoadError('');
+          setLoading(false);
+          setRefreshing(false);
           return;
         }
-        setHistoryList(result);
-        if (clearErrorOnSuccess) {
-          setHistoryError(null);
+      }
+      if (isBackground) {
+        invalidateSwr('usage-maintenance', swrScopeKey);
+        setRefreshing(true);
+      } else if (cached) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      setLoadError('');
+      const swrWriteToken = captureSwrWriteToken(swrScopeKey, swrQueryKey);
+
+      try {
+        const [maintRes, listRes, statusRes] = await trackSwrActivity(
+          Promise.all([
+            usageServiceApi.getMaintenanceStatus(managerBase, managementKey),
+            usageServiceApi.listArchives(managerBase, managementKey, {
+              limit: pageSize,
+              status: archiveHistoryFilterStatus(statusFilter),
+              mode: sourceFilter === 'all' ? undefined : sourceFilter,
+              ...(currentCursor ? { cursor: currentCursor } : {}),
+            }),
+            usageServiceApi.getStatus(managerBase, managementKey).catch(() => null),
+          ])
+        );
+        if (!mountedRef.current || reqId !== requestSeqRef.current) return;
+        setUnsupported(false);
+        setMaintenance(maintRes);
+        setRuns(listRes.runs);
+        setRunsTotal(listRes.total);
+        setStatusCounts(listRes.status_counts);
+        setNextCursor(listRes.next_cursor);
+        if (statusRes) setServiceStatus(statusRes);
+        setLoaded(true);
+        writeSwrSnapshot<UsageMaintenanceCachePayload>(
+          swrScopeKey,
+          swrQueryKey,
+          {
+            maintenance: maintRes,
+            runs: listRes.runs,
+            runsTotal: listRes.total,
+            statusCounts: listRes.status_counts,
+            nextCursor: listRes.next_cursor,
+            serviceStatus: statusRes ?? null,
+          },
+          swrWriteToken
+        );
+      } catch (err) {
+        if (!mountedRef.current || reqId !== requestSeqRef.current) return;
+        if (extractHttpStatus(err) === 404) {
+          setUnsupported(true);
+        } else {
+          setLoadError(resolveApiError(err));
         }
-      } catch (cause) {
-        if (controller.signal.aborted || generation !== historyGenerationRef.current) return;
-        setHistoryError(cause instanceof Error ? cause.message : String(cause));
+        setLoaded(true);
       } finally {
-        if (generation === historyGenerationRef.current) {
-          historyControllerRef.current = null;
-          setHistoryLoading(false);
+        if (mountedRef.current && reqId === requestSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
         }
       }
     },
     [
-      historyCursor,
-      historyFilter,
-      historySource,
-      showingRecentArchives,
+      currentCursor,
       managementKey,
-      serviceBase,
-      t,
+      managerBase,
+      pageSize,
+      resolveApiError,
+      sourceFilter,
+      statusFilter,
+      swrQueryKey,
+      swrScopeKey,
     ]
   );
 
   useEffect(() => {
-    if (navigation.tab !== 'organize' || !maintenanceLoaded || unsupported) return;
-    void loadHistory();
-    return () => {
-      historyGenerationRef.current += 1;
-      historyControllerRef.current?.abort();
-      historyControllerRef.current = null;
-    };
-  }, [loadHistory, navigation.tab, maintenanceLoaded, unsupported]);
-
-  useEffect(() => {
-    if (!selectedRunId || !serviceBase || drawerConfirmation) return;
-    const generation = ++selectedArchiveGenerationRef.current;
-    selectedArchiveControllerRef.current?.abort();
-    const controller = new AbortController();
-    selectedArchiveControllerRef.current = controller;
-    setSelectedArchiveLoading(true);
-    setSelectedArchive((current) => (current?.run.id === selectedRunId ? current : null));
-    const loadSelectedArchive = async () => {
-      try {
-        const result = await usageServiceApi.getUsageArchive(
-          serviceBase,
-          selectedRunId,
-          managementKey,
-          controller.signal
-        );
-        if (controller.signal.aborted || generation !== selectedArchiveGenerationRef.current)
-          return;
-        if (!isUsageArchiveStatus(result) || result.run.id !== selectedRunId) {
-          setError(
-            t('usage_maintenance.archive_response_invalid', {
-              defaultValue: 'The server returned an invalid archive task response.',
-            })
-          );
-          return;
-        }
-        setSelectedArchive(result);
-        if (!operationControllerRef.current && !preservePostDeleteErrorRef.current) setError(null);
-      } catch (cause) {
-        if (controller.signal.aborted || generation !== selectedArchiveGenerationRef.current)
-          return;
-        setError(cause instanceof Error ? cause.message : String(cause));
-      } finally {
-        if (generation === selectedArchiveGenerationRef.current) {
-          selectedArchiveControllerRef.current = null;
-          setSelectedArchiveLoading(false);
-        }
-      }
-    };
-    void loadSelectedArchive();
-    return () => {
-      controller.abort();
-      if (selectedArchiveControllerRef.current === controller) {
-        selectedArchiveControllerRef.current = null;
-      }
-    };
+    if (
+      !isRouteActive ||
+      isAccountLinksTab ||
+      featureAvailability.checking ||
+      !featureAvailability.managerServiceAvailable
+    ) {
+      return;
+    }
+    void loadWorkspace(false);
   }, [
-    managementKey,
-    selectedArchiveRefreshToken,
-    selectedRunId,
-    serviceBase,
-    t,
-    drawerConfirmation,
+    featureAvailability.checking,
+    featureAvailability.managerServiceAvailable,
+    isAccountLinksTab,
+    isRouteActive,
+    loadWorkspace,
   ]);
 
-  const load = useCallback(
-    async ({
-      background = false,
-    }: { background?: boolean } = {}): Promise<UsageMaintenanceStatus | null> => {
-      if (!mountedRef.current) return null;
-      if (!serviceBase) {
-        if (!background) setLoading(false);
-        return null;
-      }
+  const wasBackfillBlocked = useRef(false);
+  const manualStatusReads = useRef(0);
 
-      const generation = ++loadGenerationRef.current;
-      loadControllerRef.current?.abort();
-      const controller = new AbortController();
-      loadControllerRef.current = controller;
-      if (!background) {
-        preservePostDeleteErrorRef.current = false;
-        setLoading(true);
-        setError(null);
+  const refreshWorkspace = async () => {
+    manualStatusReads.current++;
+    let nextStatus: UsageServiceStatus | null | void;
+    try {
+      nextStatus = await maintenanceContext.refresh();
+      if (
+        nextStatus &&
+        (!nextStatus.historicalBackfill || nextStatus.historicalBackfill.status === 'completed')
+      ) {
+        wasBackfillBlocked.current = false;
       }
+    } finally {
+      manualStatusReads.current--;
+    }
+    await loadWorkspace(true);
+    return nextStatus !== null;
+  };
+
+  useHeaderRefresh(
+    async () => {
+      if (isAccountLinksTab) {
+        if (!accountLinksUnavailable) {
+          await refreshCredentialHistory();
+        }
+        return;
+      }
+      if (!(await refreshWorkspace())) throw new Error(t('usage_service_errors.request_failed'));
+    },
+    !featureAvailability.checking &&
+      featureAvailability.managerServiceAvailable &&
+      (!isAccountLinksTab || !accountLinksUnavailable)
+  );
+
+  const refreshRunDetail = useCallback(
+    async (runId: string) => {
+      if (
+        !managerBase ||
+        !managementKey ||
+        !runId ||
+        !mountedRef.current ||
+        !isRouteActiveRef.current ||
+        activeTabRef.current === 'account-links'
+      ) {
+        return;
+      }
+      setDetailLoading(true);
+      setDetailError('');
       try {
-        const capabilityContext = capabilityContextRef.current;
-        if (
-          capabilityContext?.serviceBase !== serviceBase ||
-          capabilityContext.managementKey !== managementKey
-        ) {
-          await usageServiceApi.probeUsageMaintenance(
-            serviceBase,
-            managementKey,
-            controller.signal
-          );
-          if (controller.signal.aborted || generation !== loadGenerationRef.current) return null;
-          capabilityContextRef.current = { serviceBase, managementKey };
-        }
-        const [maintenanceResult, archiveResult] = await Promise.all([
-          usageServiceApi.getUsageMaintenance(serviceBase, managementKey, controller.signal),
-          usageServiceApi.listUsageArchives(serviceBase, managementKey, 20, controller.signal),
-        ]);
-        if (controller.signal.aborted || generation !== loadGenerationRef.current) return null;
-        if (!isUsageMaintenanceStatus(maintenanceResult) || !isUsageArchiveList(archiveResult)) {
-          setUnsupported(true);
-          setMaintenance(null);
-          setArchiveList({ runs: [] });
-          setError(null);
-          return null;
-        }
-        hasLoadedMaintenanceRef.current = true;
-        setMaintenance(maintenanceResult);
-        if (!background || !preservePostDeleteErrorRef.current) setPostDeleteRefreshFailed(false);
-        setArchiveList(archiveResult);
-        setUnsupported(false);
-        if (!background || !preservePostDeleteErrorRef.current) setError(null);
-        return maintenanceResult;
-      } catch (cause) {
-        if (generation !== loadGenerationRef.current || controller.signal.aborted) return null;
-        controller.abort();
-        if (isUnsupportedError(cause)) {
-          setUnsupported(true);
-          setMaintenance(null);
-          setArchiveList({ runs: [] });
-        } else {
-          setUnsupported(false);
-          setError(cause instanceof Error ? cause.message : String(cause));
-        }
-        return null;
+        const res = await usageServiceApi.getArchiveStatus(managerBase, managementKey, runId);
+        if (!mountedRef.current) return;
+        setDetailStatus((prev) => pickFreshestArchiveStatus(res, prev));
+      } catch (err) {
+        if (!mountedRef.current) return;
+        const message = resolveApiError(err);
+        setDetailError(message);
+        showNotification(message, 'error');
       } finally {
-        if (generation === loadGenerationRef.current) {
-          loadControllerRef.current = null;
-          if (!background) setLoading(false);
-        }
+        if (mountedRef.current) setDetailLoading(false);
       }
     },
-    [managementKey, serviceBase]
+    [managementKey, managerBase, resolveApiError, showNotification]
   );
 
   useEffect(() => {
-    setPreview(null);
-    void load();
-    return () => {
-      loadGenerationRef.current += 1;
-      loadControllerRef.current?.abort();
-      loadControllerRef.current = null;
-    };
-  }, [load]);
+    if (!selectedRunId) {
+      setDetailStatus(null);
+      setDetailError('');
+      return;
+    }
+    if (!isRouteActive) return;
+    void refreshRunDetail(selectedRunId);
+  }, [isRouteActive, refreshRunDetail, selectedRunId]);
 
-  const handleUsageChanged = useCallback(() => {
-    setPreviewRefreshToken((value) => value + 1);
-    if (!operationControllerRef.current) void load({ background: true });
-  }, [load]);
-
-  const shouldPollMaintenance = Boolean(
-    maintenance?.active_lock ||
-    (working && activeOperationRunIdRef.current) ||
-    (maintenance?.active_run &&
-      (maintenance.active_run.mode === 'retention' ||
-        archiveProgressStatuses.has(maintenance.active_run.status)))
+  const activeBackgroundRun = useMemo(
+    () =>
+      pickFreshestArchiveStatus(
+        maintenance?.active_run && isArchiveRunActiveStatus(maintenance.active_run.status)
+          ? { run: maintenance.active_run, segments: [] }
+          : null,
+        operationArchive?.run && isArchiveRunActiveStatus(operationArchive.run.status)
+          ? operationArchive
+          : null
+      )?.run ?? null,
+    [maintenance?.active_run, operationArchive]
   );
+
+  const shouldPollActive = Boolean(
+    isRouteActive &&
+    !isAccountLinksTab &&
+    (maintenance?.active_lock ||
+      activeBackgroundRun ||
+      (selectedRunId && detailStatus && isArchiveRunActiveStatus(detailStatus.run.status)))
+  );
+
   useEffect(() => {
-    if (!shouldPollMaintenance || !serviceBase) return;
-    const timer = setInterval(() => {
-      if (!loadControllerRef.current) {
-        void load({ background: true }).then(() => {
-          if (mountedRef.current && selectedRunId) {
-            setSelectedArchiveRefreshToken((value) => value + 1);
-          }
-        });
+    if (!shouldPollActive) return;
+    const timer = window.setInterval(() => {
+      if (selectedRunId) void refreshRunDetail(selectedRunId);
+      void loadWorkspace(true);
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [loadWorkspace, refreshRunDetail, selectedRunId, shouldPollActive]);
+
+  const setActiveTab = (tab: UsageMaintenanceTab) => {
+    activeTabRef.current = tab;
+    if (activeTab === 'account-links' && tab !== 'account-links') {
+      closeOwnedAccountLinksConfirmation();
+    }
+    if (tab !== 'archives') {
+      setDeleteTargetRun(null);
+      setDeleteAcknowledged(false);
+    }
+    if (tab === 'account-links') {
+      previewAbortRef.current?.abort();
+      setCreateDrawerOpen(false);
+      setCreateConfirmStep(false);
+      setCancelTargetRun(null);
+    }
+    setSearchParams((prev: URLSearchParams) => {
+      const next = new URLSearchParams(prev);
+      if (tab === 'archives') {
+        next.delete('tab');
+        if (activeTab === 'account-links') {
+          next.delete('run');
+        }
+      } else {
+        next.set('tab', tab);
+        next.delete('run');
       }
-    }, activeRefreshIntervalMs);
-    return () => clearInterval(timer);
-  }, [load, selectedRunId, serviceBase, shouldPollMaintenance]);
+      return next;
+    });
+  };
 
-  const cutoffTimestamp = useMemo(
-    () => resolveRetentionCutoff(retentionSelection, customCutoff, referenceNowMS),
-    [customCutoff, referenceNowMS, retentionSelection]
-  );
-  const rawEventRange = useMemo(
-    () => (maintenance ? resolveRawEventRange(maintenance) : null),
+  const openRunDetail = (runId: string) => {
+    setDeleteTargetRun(null);
+    setDeleteAcknowledged(false);
+    setCreateDrawerOpen(false);
+    setCreateConfirmStep(false);
+    setSearchParams((prev: URLSearchParams) => {
+      const next = new URLSearchParams(prev);
+      next.set('run', runId);
+      return next;
+    });
+  };
+
+  const closeRunDrawer = () => {
+    setDeleteTargetRun(null);
+    setDeleteAcknowledged(false);
+    setSearchParams((prev: URLSearchParams) => {
+      const next = new URLSearchParams(prev);
+      next.delete('run');
+      return next;
+    });
+  };
+
+  const rawRange = useMemo(
+    () =>
+      maintenance
+        ? resolveRawEventRange(maintenance)
+        : ({ kind: 'empty' } as ReturnType<typeof resolveRawEventRange>),
     [maintenance]
   );
-  const recommendedRetentionDays = useMemo(
-    () => (rawEventRange ? recommendRetentionDays(rawEventRange, referenceNowMS) : null),
-    [rawEventRange, referenceNowMS]
+
+  const recommendedDays = useMemo(() => {
+    if (!maintenance) return null;
+    return recommendRetentionDays(rawRange, referenceNowMS);
+  }, [maintenance, rawRange, referenceNowMS]);
+
+  const resolvedCutoffMS = resolveRetentionCutoff(retentionSelection, customCutoff, referenceNowMS);
+  const hasActiveMutex =
+    Boolean(maintenance?.active_run && isArchiveRunActiveStatus(maintenance.active_run.status)) ||
+    Boolean(maintenance?.active_lock);
+  const archiveReadinessBlocked = Boolean(maintenance && !maintenance.readiness.migration_ready);
+  // A successful scoped poll is authoritative, even when it omits backfill metadata.
+  const historicalBackfill = (maintenanceContext.status ?? serviceStatus)?.historicalBackfill;
+  const archiveBackfillBlocked = Boolean(
+    maintenanceContext.archiveBlockedByConflict ||
+    (historicalBackfill && historicalBackfill.status !== 'completed')
   );
+  const backfillFailed = historicalBackfill?.status === 'failed';
+  const backfillNotice = backfillFailed
+    ? t('usage_maintenance.historical_backfill_failed_notice')
+    : archiveBackfillBlocked && historicalBackfill && historicalBackfill.status !== 'completed'
+      ? t('usage_maintenance.historical_backfill_pending_progress', {
+          copied: Number.isFinite(historicalBackfill.copiedEvents)
+            ? historicalBackfill.copiedEvents.toLocaleString(i18n.language)
+            : '—',
+          total: Number.isFinite(historicalBackfill.totalEvents)
+            ? historicalBackfill.totalEvents.toLocaleString(i18n.language)
+            : '—',
+          percent: normalizeHistoricalBackfillPercent(historicalBackfill).toLocaleString(
+            i18n.language,
+            { maximumFractionDigits: 1 }
+          ),
+        })
+      : archiveBackfillBlocked
+        ? t('usage_service_errors.historical_backfill_pending')
+        : '';
 
   useEffect(() => {
-    if (
-      !maintenanceLoaded ||
-      !serviceBase ||
-      unsupported ||
-      view !== 'create' ||
-      selectedRunId ||
-      working
-    )
+    if (!isRouteActive || isAccountLinksTab) return;
+    const wasBlocked = wasBackfillBlocked.current;
+    wasBackfillBlocked.current = archiveBackfillBlocked;
+    if (wasBlocked && !archiveBackfillBlocked && manualStatusReads.current === 0)
+      void loadWorkspace(true);
+  }, [archiveBackfillBlocked, isAccountLinksTab, isRouteActive, loadWorkspace]);
+
+  // Auto-preview whenever Create Drawer is open and cutoff changes
+  useEffect(() => {
+    if (archiveBackfillBlocked) {
+      setCreateConfirmStep(false);
+      setPreview(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
       return;
-    previewGenerationRef.current += 1;
-    previewControllerRef.current?.abort();
-    previewControllerRef.current = null;
+    }
+    if (
+      isAccountLinksTab ||
+      !createDrawerOpen ||
+      createConfirmStep ||
+      createWorking ||
+      !loaded ||
+      unsupported ||
+      !managerBase ||
+      !managementKey
+    ) {
+      return;
+    }
+
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
     setPreview(null);
     setPreviewError(null);
 
-    if (!cutoffTimestamp) {
+    if (!resolvedCutoffMS) {
       setPreviewLoading(false);
-      setPreviewError(
-        t('usage_maintenance.invalid_cutoff', {
-          defaultValue: 'Choose a valid cutoff time that is not in the future.',
-        })
-      );
+      setPreviewError(t('usage_maintenance.invalid_cutoff'));
       return;
     }
 
     const controller = new AbortController();
-    const generation = ++previewGenerationRef.current;
-    previewControllerRef.current = controller;
+    previewAbortRef.current = controller;
     setPreviewLoading(true);
 
-    const previewIsCurrent = () => {
-      const currentContext = operationContextRef.current;
-      return (
-        mountedRef.current &&
-        !controller.signal.aborted &&
-        generation === previewGenerationRef.current &&
-        controller === previewControllerRef.current &&
-        currentContext.serviceBase === serviceBase &&
-        currentContext.managementKey === managementKey
-      );
-    };
-    const requestPreview = async () => {
+    const runPreview = async () => {
       try {
-        const result = await usageServiceApi.previewUsageArchive(
-          serviceBase,
-          cutoffTimestamp,
+        const res = await usageServiceApi.previewArchive(
+          managerBase,
           managementKey,
+          resolvedCutoffMS,
           controller.signal
         );
-        if (!previewIsCurrent()) return;
-        if (!isUsageArchivePreview(result)) {
-          setUnsupported(true);
-          return;
-        }
-        setPreview(result);
-      } catch (cause) {
-        if (!previewIsCurrent()) return;
-        if (isUnsupportedError(cause)) setUnsupported(true);
-        else setPreviewError(cause instanceof Error ? cause.message : String(cause));
+        if (!mountedRef.current || controller.signal.aborted) return;
+        setPreview(res);
+      } catch (err) {
+        if (!mountedRef.current || controller.signal.aborted) return;
+        const message = resolveApiError(err);
+        setPreviewError(message);
+        showNotification(message, 'error');
       } finally {
-        if (previewIsCurrent()) {
-          previewControllerRef.current = null;
+        if (mountedRef.current && previewAbortRef.current === controller) {
+          previewAbortRef.current = null;
           setPreviewLoading(false);
         }
       }
     };
 
     let timer: ReturnType<typeof setTimeout> | undefined;
-    if (retentionSelection === 'custom') {
-      timer = setTimeout(() => void requestPreview(), 250);
+    if (retentionSelection === 'custom' && previewRefreshToken === 0) {
+      timer = setTimeout(() => void runPreview(), 250);
     } else {
-      void requestPreview();
+      void runPreview();
     }
+
     return () => {
       if (timer) clearTimeout(timer);
       controller.abort();
-      if (controller === previewControllerRef.current) previewControllerRef.current = null;
+      if (previewAbortRef.current === controller) previewAbortRef.current = null;
     };
   }, [
-    cutoffTimestamp,
-    maintenanceLoaded,
+    createConfirmStep,
+    createDrawerOpen,
+    createWorking,
+    archiveBackfillBlocked,
+    isAccountLinksTab,
+    loaded,
     managementKey,
+    managerBase,
     previewRefreshToken,
+    resolveApiError,
+    resolvedCutoffMS,
     retentionSelection,
-    serviceBase,
+    showNotification,
     t,
     unsupported,
-    view,
-    selectedRunId,
-    working,
   ]);
 
-  const selectRetention = (selection: RetentionSelection) => {
-    if (working || selection === retentionSelection) return;
-    invalidatePreview(true);
-    setGuidedArchiveStage('idle');
-    setGuidedArchiveRunId(null);
-    updateNavigation({ retention: selection, referenceNowMS: Date.now() }, true);
+  const openCreateDrawer = () => {
+    if (archiveBackfillBlocked) return;
+    setReferenceNowMS(Date.now());
+    setCreateConfirmStep(false);
+    setPreview(null);
+    setPreviewError(null);
+    setCreateDrawerOpen(true);
   };
 
-  const updateCustomCutoff = (value: string) => {
-    if (working) return;
-    invalidatePreview(true);
-    setGuidedArchiveStage('idle');
-    setGuidedArchiveRunId(null);
-    updateNavigation({ customCutoff: value, referenceNowMS: Date.now() }, true);
+  const closeCreateDrawer = () => {
+    previewAbortRef.current?.abort();
+    setCreateDrawerOpen(false);
+    setCreateConfirmStep(false);
   };
 
-  const refreshMaintenance = () => {
-    setTransferRefreshToken((value) => value + 1);
-    void loadHistory();
-    setPreviewRefreshToken((value) => value + 1);
-    void load();
-    if (selectedRunId) setSelectedArchiveRefreshToken((value) => value + 1);
-  };
-
-  const requireArchiveResponse = (
-    value: unknown,
-    expectedRunID?: string,
-    expectedStatuses?: ReadonlySet<string>
-  ) => {
-    if (
-      !isUsageArchiveStatus(value) ||
-      (expectedRunID !== undefined && value.run.id !== expectedRunID) ||
-      (expectedStatuses !== undefined && !expectedStatuses.has(value.run.status))
-    ) {
-      throw new Error(
-        t('usage_maintenance.archive_response_invalid', {
-          defaultValue: 'The server returned an invalid archive task response.',
-        })
-      );
-    }
-    return value;
-  };
-
-  const showConcurrentDeleteWarning = () =>
-    showNotification(
-      t('usage_maintenance.archive_concurrent_delete', {
-        defaultValue:
-          'This task advanced to raw-data deletion in another session. Its latest state is shown in archive history.',
-      }),
-      'warning'
-    );
-
-  const cancelGuidedArchive = () => {
-    const guidedOperation = guidedArchiveStage !== 'idle' && guidedArchiveStage !== 'complete';
-    if (!guidedOperation && !working) return;
-    invalidateOperation(true);
-    if (guidedOperation) {
-      setGuidedArchiveStage('idle');
-      setGuidedArchiveRunId(null);
-    }
+  const handleStopGuidedCreate = () => {
+    createAbortRef.current?.abort();
+    createAbortRef.current = null;
+    setCreateWorking(false);
     showNotification(
       t('usage_maintenance.archive_prepare_cancelled', {
         defaultValue:
@@ -1094,1247 +1106,1504 @@ export function UsageMaintenancePage() {
       }),
       'warning'
     );
-    setSelectedArchiveRefreshToken((value) => value + 1);
-    void load({ background: true });
+    invalidateUsageAnalyticsCaches();
+    void loadWorkspace(true);
   };
 
-  const createArchive = async (
-    previewCutoffTimestamp: number,
-    confirmation?: ConfirmationToken
-  ) => {
-    if (confirmation && !confirmationIsCurrent(confirmation)) return;
-    invalidatePreview(false);
-    const operation = beginWorking(serviceBase, managementKey);
-    if (!operation) return;
-    setGuidedArchiveStage('creating');
-    setGuidedArchiveRunId(null);
-    try {
-      const createResponse = await usageServiceApi.createUsageArchive(
-        serviceBase,
-        previewCutoffTimestamp,
-        managementKey,
-        operation.controller.signal
-      );
-      if (!operationIsCurrent(operation)) return;
-      const created = requireArchiveResponse(createResponse, undefined, new Set(['previewed']));
-      const runID = created.run.id;
-      publishOperationArchive(created);
-      if (navigationRef.current.panel === 'create') {
-        updateNavigation({ runId: runID, panel: 'run' }, true);
-      }
-      setGuidedArchiveRunId(runID);
-      setGuidedArchiveStage('archiving');
-      const archiveResponse = await usageServiceApi.resumeUsageArchive(
-        serviceBase,
-        runID,
-        managementKey,
-        operation.controller.signal,
-        'archiving'
-      );
-      if (!operationIsCurrent(operation)) return;
-      const archived = requireArchiveResponse(
-        archiveResponse,
-        runID,
-        new Set(['archived', 'verifying', 'verified', 'deleting', 'completed'])
-      );
-      publishOperationArchive(archived);
-      let finalStatus = archived.run.status;
-      if (finalStatus === 'archived' || finalStatus === 'verifying') {
-        setGuidedArchiveStage('verifying');
-        const verifyResponse = await usageServiceApi.verifyUsageArchive(
-          serviceBase,
-          runID,
-          managementKey,
-          operation.controller.signal
-        );
-        if (!operationIsCurrent(operation)) return;
-        const verified = requireArchiveResponse(
-          verifyResponse,
-          runID,
-          new Set(['verified', 'deleting', 'completed'])
-        );
-        publishOperationArchive(verified);
-        finalStatus = verified.run.status;
-      }
-      if (finalStatus === 'deleting' || finalStatus === 'completed') {
-        setGuidedArchiveStage('idle');
-        setGuidedArchiveRunId(null);
-        setPreview(null);
-        showConcurrentDeleteWarning();
-        await load({ background: true });
-        return;
-      }
-      setGuidedArchiveStage('complete');
-      setPreview(null);
-      if (navigationRef.current.panel !== 'run' || navigationRef.current.runId !== runID) {
-        showNotification(
-          t('usage_maintenance.archive_prepare_success', {
-            defaultValue: 'Archive created and verified. Raw data was not deleted.',
-          }),
-          'success'
-        );
-      }
-      await load({ background: true });
-      if (operationIsCurrent(operation)) await loadHistory({ clearErrorOnSuccess: false });
-    } catch (cause) {
-      if (operationIsCurrent(operation)) {
-        setGuidedArchiveStage('attention');
-        showNotification(formatArchiveActionError(cause, t), 'error');
-        await load({ background: true });
-        if (operationIsCurrent(operation)) setSelectedArchiveRefreshToken((value) => value + 1);
-      }
-    } finally {
-      finishOperation(operation);
-    }
-  };
-
-  const confirmCreate = () => {
-    if (!preview) return;
-    const previewCutoffTimestamp = preview.cutoff_timestamp_ms;
-    const confirmation = {
-      generation: contextGenerationRef.current,
-      serviceBase,
-      managementKey,
-    };
-    setPendingConfirmation({
-      title: t('usage_maintenance.archive_prepare_confirm_title', {
-        defaultValue: 'Archive and verify this data?',
-      }),
-      message: (
-        <div className={styles.confirmSummary}>
-          <p>
-            {t('usage_maintenance.archive_prepare_confirm_message', {
-              defaultValue:
-                'The archive will be prepared and verified. Online details remain available until you separately confirm cleanup.',
-            })}
-          </p>
-          <dl>
-            <div>
-              <dt>
-                {t('usage_maintenance.preview_events', { defaultValue: 'New events to archive' })}
-              </dt>
-              <dd>{preview.event_count.toLocaleString(i18n.language)}</dd>
-            </div>
-            <div>
-              <dt>{t('usage_maintenance.cutoff', { defaultValue: 'Archive events before' })}</dt>
-              <dd>{formatTime(previewCutoffTimestamp)}</dd>
-            </div>
-            <div>
-              <dt>{t('usage_maintenance.preview_range', { defaultValue: 'Timestamp range' })}</dt>
-              <dd>
-                {formatTime(preview.min_timestamp_ms)} – {formatTime(preview.max_timestamp_ms)}
-              </dd>
-            </div>
-            <div>
-              <dt>
-                {t('usage_maintenance.preview_source_bytes', {
-                  defaultValue: 'Estimated source size',
-                })}
-              </dt>
-              <dd>{formatFileSize(preview.estimated_bytes)}</dd>
-            </div>
-          </dl>
-          <p>
-            {t('usage_maintenance.workspace_recalculate', {
-              defaultValue:
-                'The server recalculates eligible data when the operation starts. This estimate does not include existing archives or promise a disk-space saving.',
-            })}
-          </p>
-        </div>
-      ),
-      confirmText: t('usage_maintenance.archive_prepare_confirm_button', {
-        defaultValue: 'Archive and verify',
-      }),
-      cancelText: t('common.cancel'),
-      variant: 'primary',
-      onConfirm: () => {
-        void createArchive(previewCutoffTimestamp, confirmation);
-      },
-    });
-  };
-
-  const runAction = async (
-    run: UsageArchiveRunSummary,
-    action: 'resume' | 'verify' | 'delete' | 'cancel',
-    confirmation?: ConfirmationToken
-  ) => {
-    if (confirmation && !confirmationIsCurrent(confirmation)) return;
-    setRunActionError(null);
-    invalidatePreview(false);
-    const expectedResumeStage = action === 'resume' ? resumeExpectedStage(run) : null;
-    if (action === 'resume' && !expectedResumeStage) {
-      showNotification(
-        t('usage_maintenance.archive_response_invalid', {
-          defaultValue: 'The server returned an invalid archive task response.',
-        }),
-        'error'
-      );
-      return;
-    }
-    const destructive = actionIsDestructive(run, action);
-    if (destructive) {
-      setPostDeleteNoticeVisible(false);
-    }
-    const operation = beginWorking(serviceBase, managementKey);
-    if (!operation) return;
-    publishOperationArchive({
-      run,
-      segments: selectedArchive?.run.id === run.id ? selectedArchive.segments : [],
-    });
-    try {
-      const response =
-        action === 'resume'
-          ? await usageServiceApi.resumeUsageArchive(
-              serviceBase,
-              run.id,
-              managementKey,
-              operation.controller.signal,
-              expectedResumeStage ?? undefined
-            )
-          : action === 'verify'
-            ? await usageServiceApi.verifyUsageArchive(
-                serviceBase,
-                run.id,
-                managementKey,
-                operation.controller.signal
-              )
-            : action === 'delete'
-              ? await usageServiceApi.deleteUsageArchive(
-                  serviceBase,
-                  run.id,
-                  managementKey,
-                  operation.controller.signal
-                )
-              : await usageServiceApi.cancelUsageArchive(
-                  serviceBase,
-                  run.id,
-                  managementKey,
-                  operation.controller.signal
-                );
-      if (!operationIsCurrent(operation)) return;
-      const updated = requireArchiveResponse(response, run.id, expectedActionStatuses(run, action));
-      publishOperationArchive(updated);
-      if (
-        guidedArchiveRunId === run.id ||
-        (guidedArchiveStage === 'attention' && guidedArchiveRunId === null)
-      ) {
-        setGuidedArchiveStage('idle');
-        setGuidedArchiveRunId(null);
-      }
-      if (
-        !destructive &&
-        (updated.run.status === 'deleting' || updated.run.status === 'completed')
-      ) {
-        showConcurrentDeleteWarning();
-      } else {
-        showNotification(
-          t(`usage_maintenance.${destructive ? 'delete' : action}_success`, {
-            defaultValue: destructive
-              ? 'Logical deletion completed.'
-              : action === 'cancel'
-                ? 'Archive task abandoned; raw usage data was not deleted.'
-                : 'Archive run updated.',
-          }),
-          'success'
-        );
-      }
-      const destructiveCompleted = destructive && updated.run.status === 'completed';
-      if (destructiveCompleted) {
-        setPostDeleteNoticeVisible(true);
-        setPostDeleteRefreshFailed(true);
-      }
-      const refreshedMaintenance = await load({ background: true });
-      if (!operationIsCurrent(operation)) return;
-      if (destructiveCompleted) {
-        preservePostDeleteErrorRef.current = refreshedMaintenance === null;
-        setPostDeleteRefreshFailed(refreshedMaintenance === null);
-        // The mutation already succeeded. Keep its authoritative result even if a read fails.
-        if (navigationRef.current.runId === run.id) setSelectedArchive(updated);
-      }
-      if (navigationRef.current.tab === 'organize')
-        await loadHistory({ clearErrorOnSuccess: refreshedMaintenance !== null });
-      if (operationIsCurrent(operation)) {
-        if (destructiveCompleted) {
-          // A completed deletion is authoritative even when a subsequent list read is stale.
-          setArchiveList((list) => ({
-            ...list,
-            runs: list.runs.map((item) => (item.id === run.id ? updated.run : item)),
-          }));
-          setHistoryList((list) => ({
-            ...list,
-            runs: list.runs.map((item) => (item.id === run.id ? updated.run : item)),
-          }));
-        }
-        setPreviewRefreshToken((value) => value + 1);
-        if (!destructiveCompleted && navigationRef.current.runId === run.id) {
-          setSelectedArchiveRefreshToken((value) => value + 1);
-        }
-      }
-    } catch (cause) {
-      if (operationIsCurrent(operation)) {
-        const errorText = formatArchiveActionError(cause, t);
-        setRunActionError(errorText);
-        showNotification(errorText, 'error');
-        await load({ background: true });
-        if (operationIsCurrent(operation)) {
-          setPreviewRefreshToken((value) => value + 1);
-          if (navigationRef.current.runId === run.id) {
-            setSelectedArchiveRefreshToken((value) => value + 1);
-          }
-        }
-      }
-    } finally {
-      finishOperation(operation);
-    }
-  };
-
-  const formatTime = (value?: number) =>
-    value ? formatDateTime(new Date(value), i18n.language) : '-';
-  const confirmAction = (
-    run: UsageArchiveRunSummary,
-    action: 'resume' | 'verify' | 'delete' | 'cancel'
-  ) => {
-    if (action === 'cancel') {
-      const confirmation = {
-        generation: contextGenerationRef.current,
-        serviceBase,
-        managementKey,
-      };
-      showConfirmation({
-        title: t('usage_maintenance.cancel_confirm_title', {
-          defaultValue: 'Abandon this archive task?',
-        }),
-        message: t('usage_maintenance.cancel_confirm_message', {
-          defaultValue:
-            'This will release the maintenance task without deleting raw usage data. Any published archive files remain available.',
-        }),
-        confirmText: t('usage_maintenance.cancel_confirm_button', {
-          defaultValue: 'Abandon task',
-        }),
-        cancelText: t('common.cancel'),
-        variant: 'primary',
-        onConfirm: () => {
-          void runAction(run, action, confirmation);
-        },
-      });
-      return;
-    }
-    if (!actionIsDestructive(run, action)) {
-      openRun(run);
-      void runAction(run, action);
-      return;
-    }
-    const confirmation = {
-      generation: contextGenerationRef.current,
-      serviceBase,
-      managementKey,
-    };
-    openRun(run);
-    setPendingConfirmation({
-      kind: 'delete',
-      deleteRun: run,
-      title: t('usage_maintenance.delete_confirm_title', {
-        defaultValue: 'Delete online raw data?',
-      }),
-      width: 720,
-      message: (
-        <UsageMaintenanceDeleteConfirmation
-          run={run}
-          deletionEnabled={maintenance?.readiness.archive_delete_enabled === true}
-        />
-      ),
-      confirmText: t('usage_maintenance.delete_confirm_button', {
-        defaultValue: 'Delete {{count}} raw rows',
-        count: Math.max(0, run.event_count - run.deleted_event_count).toLocaleString(i18n.language),
-      }),
-      cancelText: t('common.cancel'),
-      variant: 'danger',
-      onConfirm: () => {
-        void runAction(run, action, confirmation);
-      },
-    });
-  };
-
-  const actionLabel = (run: UsageArchiveRunSummary, action: ArchiveRunAction | null) => {
-    if (!action) return '';
-    if (action === 'resume') {
-      const resumeStage = run.status === 'failed' ? run.resume_status : run.status;
-      if (resumeStage === 'verifying') {
-        return t('usage_maintenance.action_resume_verify', {
-          defaultValue: 'Continue verification',
-        });
-      }
-      if (resumeStage === 'deleting') {
-        return t('usage_maintenance.action_resume_delete', {
-          defaultValue: 'Continue deletion',
-        });
-      }
-    }
-    if (action === 'cancel') {
-      return t('usage_maintenance.action_cancel', { defaultValue: 'Abandon task' });
-    }
-    const fallback =
-      action === 'resume'
-        ? 'Continue archive'
-        : action === 'verify'
-          ? 'Verify archive'
-          : 'Delete raw data';
-    return t(`usage_maintenance.action_${action}`, { defaultValue: fallback });
-  };
-  const deleteDisabled = maintenance?.readiness.archive_delete_enabled === false;
-  const deleteReadinessHint = deleteDisabled
-    ? t('usage_maintenance.delete_disabled', {
-        defaultValue: 'Raw deletion is disabled until the server enables archive deletion.',
-      })
-    : maintenance &&
-        (!maintenance.readiness.migration_ready || !maintenance.readiness.hourly_aggregate_ready)
-      ? t('usage_maintenance.delete_readiness_pending', {
-          defaultValue:
-            'Global catch-up is still pending. The server will verify this run’s exact coverage before deletion.',
-        })
-      : '';
-  const resolvedCutoffTimestamp = preview?.cutoff_timestamp_ms ?? cutoffTimestamp ?? undefined;
-  const createBlockedByMaintenance = Boolean(maintenance?.active_run || maintenance?.active_lock);
-  const archiveReadinessPending = maintenance?.readiness.migration_ready === false;
-  const archiveReadinessHint = archiveReadinessPending
-    ? t('usage_maintenance.archive_readiness_pending', {
-        defaultValue:
-          'Archiving becomes available after usage accounting preparation completes. Previewing is still safe.',
-      })
-    : '';
-  const navigateTo = (nextView: UsageMaintenanceView) => {
-    setError(null);
-    setPendingConfirmation(null);
-    if (nextView === 'advanced' || nextView === 'diagnostics' || nextView === 'overview') {
-      updateNavigation({ panel: nextView });
-      return;
-    }
-    const tab = nextView === 'transfer' ? 'transfer' : 'organize';
-    updateNavigation({
-      tab,
-      panel: nextView === 'create' ? 'create' : null,
-      runId: null,
-      sessionId: null,
-    });
-    if (nextView === 'create') {
-      setSelectedArchive(null);
-      setGuidedArchiveStage('idle');
-      setGuidedArchiveRunId(null);
-      setPreviewRefreshToken((value) => value + 1);
-    }
-  };
-
-  const copyCompactCommand = useCallback(
-    async (customCommand?: string) => {
-      try {
-        if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
-        await navigator.clipboard.writeText(customCommand || COMPACT_DOCKER_COMPOSE_COMMAND);
-        showNotification(
-          t('usage_maintenance.advanced_copy_success', {
-            defaultValue: 'Offline compact command copied.',
-          }),
-          'success'
-        );
-      } catch {
-        showNotification(
-          t('usage_maintenance.advanced_copy_failed', {
-            defaultValue:
-              'The command could not be copied. Select it manually from the code block.',
-          }),
-          'warning'
-        );
-      }
-    },
-    [showNotification, t]
-  );
-
-  const openRun = (run: UsageArchiveRunSummary) => {
-    setPendingConfirmation(null);
-    setRunActionError(null);
-    setSelectedArchive((current) => (current?.run.id === run.id ? current : null));
-    setSelectedArchiveRefreshToken((value) => value + 1);
-    setError(null);
-    updateNavigation({ runId: run.id, panel: 'run' });
-  };
-
-  const updateHistoryFilter = (filter: ArchiveHistoryFilter) => {
-    setHistoryList({ runs: [] });
-    setHistoryCursor(undefined);
-    setHistoryCursorStack([]);
-    updateNavigation({ filter }, true);
-  };
-
-  const updateHistorySource = (source: ArchiveHistorySource) => {
-    setHistoryList({ runs: [] });
-    setHistoryCursor(undefined);
-    setHistoryCursorStack([]);
-    updateNavigation({ source }, true);
-  };
-
-  const nextHistoryPage = () => {
-    if (!displayedHistory.next_cursor) return;
-    setHistoryList({ runs: [] });
-    setHistoryCursorStack((stack) => [...stack, historyCursor ?? '']);
-    setHistoryCursor(displayedHistory.next_cursor);
-  };
-
-  const previousHistoryPage = () => {
-    setHistoryList({ runs: [] });
-    setHistoryCursorStack((stack) => {
-      if (stack.length === 0) return stack;
-      const previous = stack[stack.length - 1];
-      setHistoryCursor(previous || undefined);
-      return stack.slice(0, -1);
-    });
-  };
-
-  const archiveActionDisabled = (run: UsageArchiveRunSummary, action: ArchiveRunAction) => {
-    const waitingForMigration =
-      archiveReadinessPending && actionRequiresMigrationReady(run, action);
-    return waitingForMigration || (actionIsDestructive(run, action) && deleteDisabled);
-  };
-
-  const archiveActionTitle = (run: UsageArchiveRunSummary, action: ArchiveRunAction) => {
-    if (archiveReadinessPending && actionRequiresMigrationReady(run, action)) {
-      return archiveReadinessHint;
-    }
-    if (actionIsDestructive(run, action)) return deleteReadinessHint || undefined;
-    return undefined;
-  };
-
-  useLayoutEffect(() => {
-    if (typeof window === 'undefined' || !pageRef.current) return;
-    const container = findScrollContainer(pageRef.current);
-    const scrollPositions = scrollPositionsRef.current;
-    const saved = scrollPositions.get(navigation.tab);
-    window.scrollTo({ top: saved?.window ?? 0, behavior: 'instant' });
-    if (container) container.scrollTop = saved?.container ?? 0;
-    if (!document.activeElement?.closest('[role="tablist"]'))
-      panelRef.current?.focus({ preventScroll: true });
-    return () => {
-      scrollPositions.set(navigation.tab, {
-        window: window.scrollY,
-        container: container?.scrollTop ?? 0,
-      });
-    };
-  }, [navigation.tab, maintenanceLoaded]);
-
-  useLayoutEffect(() => {
+  const handleExecuteCreateArchive = async () => {
     if (
-      typeof window === 'undefined' ||
-      !pageRef.current ||
-      !navigation.panel ||
-      drawerScrollRef.current
+      !managerBase ||
+      !managementKey ||
+      createWorking ||
+      hasActiveMutex ||
+      archiveReadinessBlocked ||
+      archiveBackfillBlocked ||
+      !preview ||
+      preview.event_count <= 0 ||
+      previewLoading ||
+      previewError
+    ) {
+      return;
+    }
+    const cutoff = preview.cutoff_timestamp_ms;
+    if (!cutoff) {
+      showNotification(t('usage_maintenance.invalid_cutoff'), 'warning');
+      return;
+    }
+
+    createAbortRef.current?.abort();
+    const controller = new AbortController();
+    createAbortRef.current = controller;
+    setCreateWorking(true);
+
+    try {
+      const created = await usageServiceApi.createArchive(
+        managerBase,
+        managementKey,
+        cutoff,
+        controller.signal
+      );
+      if (!mountedRef.current || controller.signal.aborted) return;
+
+      const runId = created.run.id;
+      let latest: UsageArchiveStatusSummary = created;
+      setOperationArchive(latest);
+      setDetailStatus(latest);
+      setCreateDrawerOpen(false);
+      setCreateConfirmStep(false);
+      if (activeTabRef.current !== 'account-links') {
+        openRunDetail(runId);
+      }
+
+      if (latest.run.status === 'previewed') {
+        latest = await usageServiceApi.resumeArchive(
+          managerBase,
+          managementKey,
+          runId,
+          true,
+          controller.signal,
+          'archiving'
+        );
+        if (!mountedRef.current || controller.signal.aborted) return;
+        setOperationArchive(latest);
+        setDetailStatus((prev) => pickFreshestArchiveStatus(latest, prev));
+      }
+
+      if (latest.run.status === 'archived' || latest.run.status === 'verifying') {
+        latest = await usageServiceApi.verifyArchive(
+          managerBase,
+          managementKey,
+          runId,
+          true,
+          controller.signal
+        );
+        if (!mountedRef.current || controller.signal.aborted) return;
+        setOperationArchive(latest);
+        setDetailStatus((prev) => pickFreshestArchiveStatus(latest, prev));
+      }
+
+      setPreview(null);
+      showNotification(
+        t('usage_maintenance.archive_prepare_success', {
+          defaultValue: t('usage_maintenance.create_success'),
+        }),
+        'success'
+      );
+      invalidateUsageAnalyticsCaches();
+      await loadWorkspace(true);
+    } catch (err) {
+      if (!mountedRef.current || controller.signal.aborted) return;
+      showNotification(resolveApiError(err), 'error');
+      if (getUsageServiceErrorCode(err) === 'historical_backfill_pending') {
+        void maintenanceContext.refresh({ archiveConflict: true });
+      }
+      invalidateUsageAnalyticsCaches();
+      await loadWorkspace(true);
+    } finally {
+      if (createAbortRef.current === controller) createAbortRef.current = null;
+      if (mountedRef.current) {
+        setCreateWorking(false);
+        setOperationArchive(null);
+      }
+    }
+  };
+
+  const executeRunAction = async (
+    run: UsageArchiveRunSummary,
+    action: 'verify' | 'delete' | 'resume' | 'cancel'
+  ) => {
+    if (
+      !managerBase ||
+      !managementKey ||
+      actingRunId ||
+      (archiveBackfillBlocked && action !== 'cancel')
     )
       return;
-    const container = findScrollContainer(pageRef.current);
-    drawerScrollRef.current = {
-      tab: navigation.tab,
-      window: window.scrollY,
-      container,
-      containerTop: container?.scrollTop ?? 0,
-    };
-  }, [navigation.panel, navigation.tab, maintenanceLoaded]);
-
-  useEffect(() => {
-    // Wait for the drawer's exit animation and scroll unlock before restoring the page.
-    if (drawerVisible || navigation.panel || !drawerScrollRef.current) return;
-    const saved = drawerScrollRef.current;
-    drawerScrollRef.current = null;
-    if (saved.tab !== navigation.tab) return;
-    window.scrollTo({ top: saved.window, behavior: 'instant' });
-    if (saved.container?.isConnected) saved.container.scrollTop = saved.containerTop;
-  }, [drawerVisible, navigation.panel, navigation.tab]);
-
-  useLayoutEffect(() => {
-    if (drawerBodyRef.current) drawerBodyRef.current.scrollTop = 0;
-  }, [navigation.panel, selectedRunId, drawerConfirmation]);
-
-  const runActions = {
-    working,
-    onAction: confirmAction,
-    actionDisabled: archiveActionDisabled,
-    actionTitle: archiveActionTitle,
-    actionLabel: (run: UsageArchiveRunSummary, action: ArchiveRunAction) =>
-      actionLabel(run, action),
-    actionError: runActionError || error,
-  };
-  const currentRunWorking = working && activeOperationRunIdRef.current === selectedRunId;
-  const currentArchive = pickFreshestArchiveStatus(
-    selectedArchive?.run.id === selectedRunId ? selectedArchive : null,
-    operationArchive?.run.id === selectedRunId ? operationArchive : null
-  );
-  const renderRun = () =>
-    currentArchive && maintenance ? (
-      <UsageArchiveRunView
-        archive={currentArchive}
-        maintenance={maintenance}
-        active={archiveProgressStatuses.has(currentArchive.run.status)}
-        intent={navigation.intent}
-        {...runActions}
-        working={currentRunWorking}
-      />
-    ) : selectedArchiveLoading ? (
-      <LoadingSpinner />
-    ) : (
-      <div className={styles.error} role="alert">
-        {error ??
-          t('usage_maintenance.archive_response_invalid', {
-            defaultValue: 'The archive record could not be loaded.',
-          })}
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => setSelectedArchiveRefreshToken((value) => value + 1)}
-        >
-          {t('common.retry')}
-        </Button>
-      </div>
-    );
-
-  if (availability.checking || (loading && !maintenance)) return <LoadingSpinner />;
-  if (unsupported)
-    return (
-      <div className={styles.page}>
-        <p>
-          {t('usage_maintenance.unsupported', {
-            defaultValue:
-              'This Manager Server is older than the usage maintenance API. Upgrade the server to manage archives here.',
-          })}
-        </p>
-        <Button variant="secondary" onClick={refreshMaintenance}>
-          {t('common.refresh')}
-        </Button>
-      </div>
-    );
-  if (!maintenance)
-    return (
-      <div className={styles.page}>
-        {error ? (
-          <p className={styles.error} role="alert">
-            {error}
-          </p>
-        ) : null}
-        <Button variant="secondary" onClick={refreshMaintenance}>
-          {t('common.retry')}
-        </Button>
-      </div>
-    );
-
-  const renderDrawerTitle = () => {
-    if (drawerConfirmation) return drawerConfirmation.title;
-    switch (navigation.panel) {
-      case 'create':
-        return (
-          <div className={styles.drawerHeaderTitle}>
-            <span className={`${styles.drawerHeaderIcon} ${styles.iconBlue}`} aria-hidden="true">
-              <IconPlus size={18} />
-            </span>
-            <div className={styles.drawerHeaderContent}>
-              <strong className={styles.drawerTitleText}>
-                {t('usage_maintenance.new_archive')}
-              </strong>
-              <span className={styles.drawerSubtitleText}>
-                {t('usage_maintenance.archive_retention_hint', {
-                  defaultValue: '按保留期扫描并安全归档历史用量明细',
-                })}
-              </span>
-            </div>
-          </div>
+    const expectedStage = action === 'resume' ? resumeExpectedStage(run) : null;
+    if (action === 'resume' && !expectedStage) {
+      showNotification(t('usage_maintenance.archive_response_invalid'), 'error');
+      return;
+    }
+    setActingRunId(run.id);
+    if (action === 'delete') setPostDeleteNoticeVisible(false);
+    try {
+      let updated: UsageArchiveStatusSummary | null = null;
+      if (action === 'verify') {
+        updated = await usageServiceApi.verifyArchive(managerBase, managementKey, run.id, true);
+        showNotification(t('usage_maintenance.verify_success'), 'success');
+      } else if (action === 'delete') {
+        updated = await usageServiceApi.deleteArchive(managerBase, managementKey, run.id, true);
+        showNotification(t('usage_maintenance.delete_success'), 'success');
+        if (updated?.run.status === 'completed') {
+          setPostDeleteNoticeVisible(true);
+        }
+      } else if (action === 'resume') {
+        updated = await usageServiceApi.resumeArchive(
+          managerBase,
+          managementKey,
+          run.id,
+          true,
+          undefined,
+          expectedStage ?? undefined
         );
-      case 'run': {
-        const run = currentArchive?.run;
-        const status = run?.status;
-        return (
-          <div className={styles.drawerHeaderTitle}>
-            <span className={`${styles.drawerHeaderIcon} ${styles.iconPurple}`} aria-hidden="true">
-              <IconArchive size={18} />
-            </span>
-            <div className={styles.drawerHeaderContent}>
-              <div className={styles.drawerTitleRow}>
-                <strong className={styles.drawerTitleText}>
-                  {t('usage_maintenance.run_detail_title')}
-                </strong>
-                {status ? (
-                  <span className={styles.pill} data-status={status}>
-                    {t(`usage_maintenance.run_status_${status}`, { defaultValue: status })}
-                  </span>
-                ) : null}
-              </div>
-              {run?.id ? (
-                <div className={styles.drawerMetaRow}>
-                  <span className={styles.drawerSubtitleMono}>ID: {run.id.slice(0, 12)}</span>
-                  {run.created_at_ms ? (
-                    <>
-                      <span className={styles.drawerMetaDot} aria-hidden="true">
-                        ·
-                      </span>
-                      <span className={styles.drawerSubtitleText}>
-                        {formatTime(run.created_at_ms)}
-                      </span>
-                    </>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          </div>
-        );
+        showNotification(t('usage_maintenance.resume_success'), 'success');
+      } else {
+        updated = await usageServiceApi.cancelArchive(managerBase, managementKey, run.id);
+        showNotification(t('usage_maintenance.cancel_success'), 'success');
       }
-      case 'overview':
-        return (
-          <div className={styles.drawerHeaderTitle}>
-            <span className={`${styles.drawerHeaderIcon} ${styles.iconBlue}`} aria-hidden="true">
-              <IconDatabaseZap size={18} />
-            </span>
-            <div className={styles.drawerHeaderContent}>
-              <strong className={styles.drawerTitleText}>
-                {t('usage_maintenance.online_range_title')}
-              </strong>
-              <span className={styles.drawerSubtitleText}>
-                {t('usage_maintenance.online_range_subtitle', {
-                  defaultValue: '当前在线原始事件时间跨度与覆盖范围',
-                })}
-              </span>
-            </div>
-          </div>
-        );
-      case 'advanced':
-        return (
-          <div className={styles.drawerHeaderTitle}>
-            <span className={`${styles.drawerHeaderIcon} ${styles.iconCyan}`} aria-hidden="true">
-              <IconHardDrive size={18} />
-            </span>
-            <div className={styles.drawerHeaderContent}>
-              <strong className={styles.drawerTitleText}>
-                {t('usage_maintenance.storage_recovery')}
-              </strong>
-              <span className={styles.drawerSubtitleText}>
-                {t('usage_maintenance.advanced_compact_hint', {
-                  defaultValue: '物理文件存储分布与离线收缩 (VACUUM)',
-                })}
-              </span>
-            </div>
-          </div>
-        );
-      case 'diagnostics':
-        return (
-          <div className={styles.drawerHeaderTitle}>
-            <span className={`${styles.drawerHeaderIcon} ${styles.iconGreen}`} aria-hidden="true">
-              <IconSparkles size={18} />
-            </span>
-            <div className={styles.drawerHeaderContent}>
-              <strong className={styles.drawerTitleText}>
-                {t('usage_maintenance.diagnostics_title')}
-              </strong>
-              <span className={styles.drawerSubtitleText}>
-                {t('usage_maintenance.diagnostics_hint', {
-                  defaultValue: '服务就绪状态、后台锁与覆盖率诊断',
-                })}
-              </span>
-            </div>
-          </div>
-        );
-      default:
-        return null;
+      if (updated) {
+        setOperationArchive(updated);
+        if (selectedRunId === run.id) {
+          setDetailStatus((prev) => pickFreshestArchiveStatus(updated, prev));
+        }
+      }
+      const mutatesUsageRows =
+        action === 'delete' ||
+        action === 'cancel' ||
+        (action === 'resume' && expectedStage === 'deleting');
+      if (mutatesUsageRows) {
+        invalidateUsageAnalyticsCaches();
+      }
+      await loadWorkspace(true);
+    } catch (err) {
+      if (
+        action === 'delete' ||
+        action === 'cancel' ||
+        (action === 'resume' && expectedStage === 'deleting')
+      ) {
+        invalidateUsageAnalyticsCaches();
+      }
+      if (!mountedRef.current) return;
+      showNotification(resolveApiError(err), 'error');
+      if (getUsageServiceErrorCode(err) === 'historical_backfill_pending') {
+        void maintenanceContext.refresh({ archiveConflict: true });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setActingRunId('');
+        setOperationArchive(null);
+      }
     }
   };
 
-  const activeBackgroundRun =
-    pickFreshestArchiveStatus(
-      maintenance?.active_run && archiveProgressStatuses.has(maintenance.active_run.status)
-        ? { run: maintenance.active_run, segments: [] }
-        : null,
-      operationArchive?.run && archiveProgressStatuses.has(operationArchive.run.status)
-        ? operationArchive
-        : null
-    )?.run ?? null;
+  const openDeleteConfirmation = (run: UsageArchiveRunSummary) => {
+    setDeleteAcknowledged(false);
+    setDeleteTargetRun(run);
+    setSearchParams((prev: URLSearchParams) => {
+      const next = new URLSearchParams(prev);
+      next.set('run', run.id);
+      return next;
+    });
+  };
 
-  const isDrawerShowingActiveRun =
-    navigation.panel === 'run' && selectedRunId === activeBackgroundRun?.id;
-  const showFloatingProgress = Boolean(activeBackgroundRun && !isDrawerShowingActiveRun);
+  const handleConfirmDeleteRun = async () => {
+    if (!deleteTargetRun || !deleteAcknowledged || archiveBackfillBlocked) return;
+    const target = deleteTargetRun;
+    setDeleteTargetRun(null);
+    setDeleteAcknowledged(false);
+    await executeRunAction(target, 'delete');
+  };
 
-  const isCurrentRunActive = Boolean(
-    currentRunWorking ||
-    (currentArchive &&
-      archiveProgressStatuses.has(currentArchive.run.status) &&
-      (isDrawerShowingActiveRun ||
-        activeBackgroundRun?.id === currentArchive.run.id ||
-        maintenance?.active_lock?.run_id === currentArchive.run.id ||
-        maintenance?.active_run?.id === currentArchive.run.id))
+  const handleConfirmCancelRun = async () => {
+    if (!cancelTargetRun) return;
+    const target = cancelTargetRun;
+    setCancelTargetRun(null);
+    await executeRunAction(target, 'cancel');
+  };
+
+  const handleCopyText = async (text: string, message: string) => {
+    const copied = await copyToClipboard(text);
+    if (copied) {
+      showNotification(message, 'success');
+      return;
+    }
+    showNotification(t('notification.copy_failed', { defaultValue: 'Copy failed' }), 'error');
+  };
+
+  const filteredRuns = useMemo(
+    () => filterArchiveRunsByQuery(runs, searchQuery),
+    [runs, searchQuery]
   );
 
+  const currentPage = cursorStack.length + 1;
+  const totalFromCounts = sumStatusCounts(statusCounts);
+  const totalCount =
+    statusFilter === 'all'
+      ? (totalFromCounts ?? runsTotal ?? runs.length)
+      : (statusCounts?.[statusFilter] ?? runsTotal);
+  const totalPages = nextCursor ? currentPage + 1 : currentPage;
+  const startItem = filteredRuns.length === 0 ? 0 : (currentPage - 1) * pageSize + 1;
+  const endItem = (currentPage - 1) * pageSize + filteredRuns.length;
+
+  const handleCursorPageChange = (nextPage: number) => {
+    if (nextPage > currentPage && nextCursor) {
+      setCursorStack((prev) => [...prev, currentCursor ?? '']);
+      setCurrentCursor(nextCursor);
+    } else if (nextPage < currentPage && cursorStack.length > 0) {
+      const previous = cursorStack[cursorStack.length - 1];
+      setCursorStack((prev) => prev.slice(0, -1));
+      setCurrentCursor(previous || undefined);
+    }
+  };
+
+  if (featureAvailability.checking) {
+    return <SplashScreen variant="content" />;
+  }
+
+  if (!featureAvailability.managerServiceAvailable) {
+    return (
+      <div className={styles.page} data-testid="usage-maintenance-unsupported">
+        <section className={styles.panel}>
+          <EmptyState
+            variant="canvas"
+            title={t('usage_maintenance.title')}
+            description={t('usage_maintenance.unsupported')}
+            action={
+              <Link to="/system" className="btn btn-primary btn-sm">
+                {t('nav.system_config', { defaultValue: 'System Config' })}
+              </Link>
+            }
+          />
+        </section>
+      </div>
+    );
+  }
+
+  const storageTotalBytes =
+    maintenance?.storage?.total_bytes ?? serviceStatus?.database?.totalBytes ?? 0;
+  const reclaimableBytes = maintenance?.storage?.reclaimable_bytes ?? 0;
+
+  const summaryCards: MetricSummaryCardProps[] = [
+    {
+      label: t('usage_maintenance.raw_events'),
+      value: maintenance ? maintenance.raw_event_count.toLocaleString(i18n.language) : '—',
+      icon: 'calls',
+      accent: 'blue',
+      meta: t('usage_maintenance.workspace_archived_subset', {
+        count: maintenance
+          ? maintenance.raw_archived_event_count.toLocaleString(i18n.language)
+          : '—',
+      }),
+    },
+    {
+      label: t('usage_maintenance.deleted_events'),
+      value: maintenance ? maintenance.raw_deleted_event_count.toLocaleString(i18n.language) : '—',
+      icon: 'delete',
+      accent: 'amber',
+      meta: t('usage_maintenance.workspace_deleted_hint'),
+    },
+    {
+      label: t('usage_maintenance.sqlite_total'),
+      value: storageTotalBytes > 0 ? formatFileSize(storageTotalBytes) : '—',
+      icon: 'model',
+      accent: 'indigo',
+      meta: t('usage_maintenance.sqlite_total_hint'),
+    },
+    {
+      label: t('usage_maintenance.reclaimable'),
+      value: maintenance ? formatFileSize(reclaimableBytes) : '—',
+      icon: 'cache',
+      accent: 'teal',
+      meta:
+        reclaimableBytes > 0
+          ? t('usage_maintenance.sqlite_reclaimable_hint', {
+              size: formatFileSize(reclaimableBytes),
+            })
+          : t('usage_maintenance.advanced_sqlite_note_short', {
+              defaultValue: 'Offline compaction reclaims free pages',
+            }),
+    },
+  ];
+
+  const accountLinksTitle = t('monitoring.credential_history.title');
+  const mainTabs: SegmentedTabItem<UsageMaintenanceTab>[] = [
+    { id: 'archives', label: t('usage_maintenance.archive_management') },
+    { id: 'transfer', label: t('usage_maintenance.workspace_transfer') },
+    {
+      id: 'account-links',
+      label: (
+        <span className={styles.tabLabelWithBadge}>
+          <span>{accountLinksTitle}</span>
+          {needsReviewCount > 0 ? (
+            <span
+              className={styles.tabCountBadge}
+              data-testid="usage-maintenance-account-links-badge"
+            >
+              {needsReviewCount.toLocaleString(i18n.language)}
+            </span>
+          ) : null}
+        </span>
+      ),
+      ariaLabel: needsReviewCount > 0 ? `${accountLinksTitle} (${needsReviewCount})` : undefined,
+    },
+    { id: 'diagnostics', label: t('usage_maintenance.diagnostics_title') },
+  ];
+
+  const sourceTabs: SegmentedTabItem<ArchiveHistorySource>[] = [
+    { id: 'all', label: t('usage_maintenance.source_all') },
+    { id: 'manual', label: t('usage_maintenance.run_mode_manual') },
+    { id: 'retention', label: t('usage_maintenance.run_mode_retention') },
+  ];
+
+  const statusOptions = ARCHIVE_STATUS_FILTERS.map((status) => {
+    const baseLabel =
+      status === 'all'
+        ? t('usage_maintenance.history_filter_all')
+        : t(`usage_maintenance.run_status_${status}`, { defaultValue: status });
+    const countLabel =
+      statusCounts !== undefined
+        ? ` (${status === 'all' ? (totalFromCounts ?? 0) : (statusCounts[status] ?? 0)})`
+        : '';
+    return {
+      value: status,
+      label: `${baseLabel}${countLabel}`,
+    };
+  });
+
+  const getResumeLabelKey = (run: UsageArchiveRunSummary) => {
+    const stage = run.status === 'failed' ? run.resume_status : run.status;
+    if (stage === 'verifying') return 'usage_maintenance.action_resume_verify';
+    if (stage === 'deleting') return 'usage_maintenance.action_resume_delete';
+    return 'usage_maintenance.action_resume';
+  };
+
+  const renderRunActions = (run: UsageArchiveRunSummary, includeDetails = true) => {
+    const primaryAction = getArchiveRunAction(run.status);
+    const cancellable = isArchiveRunCancellable(run);
+    const rowBusy = actingRunId === run.id;
+    const deleteBlocked =
+      primaryAction === 'delete' && !maintenance?.readiness.archive_delete_enabled;
+    const migrationBlocked =
+      primaryAction !== null &&
+      archiveReadinessBlocked &&
+      actionRequiresMigrationReady(run, primaryAction);
+
+    return (
+      <div className={styles.rowActions}>
+        {primaryAction === 'verify' ? (
+          <Button
+            variant="secondary"
+            size="xs"
+            loading={rowBusy}
+            disabled={Boolean(actingRunId) || migrationBlocked || archiveBackfillBlocked}
+            title={migrationBlocked ? t('usage_maintenance.archive_readiness_pending') : undefined}
+            onClick={() => void executeRunAction(run, 'verify')}
+          >
+            {t('usage_maintenance.guided_step_verify')}
+          </Button>
+        ) : null}
+        {primaryAction === 'delete' ? (
+          <Button
+            variant="danger"
+            size="xs"
+            loading={rowBusy}
+            disabled={Boolean(actingRunId) || deleteBlocked || archiveBackfillBlocked}
+            title={deleteBlocked ? t('usage_maintenance.delete_disabled') : undefined}
+            onClick={() => openDeleteConfirmation(run)}
+          >
+            <IconTrash2 size={14} aria-hidden="true" />
+            <span>{t('usage_maintenance.guided_step_delete')}</span>
+          </Button>
+        ) : null}
+        {primaryAction === 'resume' ? (
+          <Button
+            variant="secondary"
+            size="xs"
+            loading={rowBusy}
+            disabled={Boolean(actingRunId) || migrationBlocked || archiveBackfillBlocked}
+            title={migrationBlocked ? t('usage_maintenance.archive_readiness_pending') : undefined}
+            onClick={() => void executeRunAction(run, 'resume')}
+          >
+            {t(getResumeLabelKey(run))}
+          </Button>
+        ) : null}
+        {cancellable ? (
+          <Button
+            variant="ghost"
+            size="xs"
+            loading={rowBusy}
+            disabled={Boolean(actingRunId)}
+            onClick={() => setCancelTargetRun(run)}
+          >
+            {t('common.cancel')}
+          </Button>
+        ) : null}
+        {includeDetails ? (
+          <Button variant="ghost" size="xs" onClick={() => openRunDetail(run.id)}>
+            {t('usage_maintenance.details')}
+          </Button>
+        ) : null}
+      </div>
+    );
+  };
+
+  const pendingContinuationRun = [maintenance?.active_run, ...runs].find(
+    (run): run is UsageArchiveRunSummary =>
+      Boolean(run && run.status !== 'verified' && getArchiveRunAction(run.status))
+  );
+
+  const freshestDetail = pickFreshestArchiveStatus(
+    detailStatus?.run.id === selectedRunId ? detailStatus : null,
+    operationArchive?.run.id === selectedRunId ? operationArchive : null
+  );
+
+  const showFloatingProgress = Boolean(
+    !isAccountLinksTab &&
+    activeBackgroundRun &&
+    (!selectedRunId || selectedRunId !== activeBackgroundRun.id)
+  );
   const activeRunProgress = activeBackgroundRun
     ? resolveArchiveProgressPresentation(activeBackgroundRun)
     : null;
 
+  const deleteBlocked = !maintenance?.readiness.archive_delete_enabled;
+  const accountLinksRefreshDisabled =
+    accountLinksUnavailable ||
+    credentialHistory.loading ||
+    credentialHistory.pendingAction !== null;
+  const accountLinksRescanDisabled =
+    accountLinksUnavailable ||
+    credentialHistory.loading ||
+    credentialHistory.pendingAction !== null ||
+    credentialHistory.status?.state === 'scanning' ||
+    credentialHistory.status?.state === 'idle' ||
+    isCredentialHistoryUpgradeWaiting(credentialHistory.status);
+  const accountLinksInitialLoading =
+    !accountLinksUnavailable &&
+    credentialHistory.loading &&
+    !credentialHistory.status &&
+    !credentialHistory.loadError;
+  const accountDisplayHint = t(
+    accountDisplayMode === 'masked'
+      ? 'monitoring.credential_history.display_show_full_hint'
+      : 'monitoring.credential_history.display_show_masked_hint'
+  );
+  const AccountDisplayIcon = accountDisplayMode === 'masked' ? IconEyeOff : IconEye;
+
   return (
-    <div className={styles.page} ref={pageRef}>
-      <div className={styles.controlsPanel}>
-        <SegmentedTabs
-          idBase="usage-maintenance"
-          className={styles.workspaceTabs}
-          equalWidth
-          activeTab={navigation.tab}
-          ariaLabel={t('usage_maintenance.title', { defaultValue: 'Usage maintenance' })}
-          items={[
-            {
-              id: 'organize',
-              label: t('usage_maintenance.archive_management'),
-            },
-            {
-              id: 'transfer',
-              label: t('usage_maintenance.workspace_transfer', { defaultValue: 'Import / export' }),
-            },
-          ]}
-          onChange={(tab) => {
-            setPendingConfirmation(null);
-            updateNavigation({ tab, panel: null, runId: null, sessionId: null });
-          }}
-        />
-        <div className={styles.actions}>
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={refreshMaintenance}
-            disabled={loading}
-            aria-label={t('common.refresh')}
-            title={t('common.refresh')}
-            aria-busy={loading ? 'true' : undefined}
-          >
-            <IconRefreshCw size={16} className={loading ? styles.refreshSpin : undefined} />
-          </Button>
-          <DropdownMenu
-            ariaLabel={t('usage_maintenance.more_maintenance')}
-            triggerLabel={
-              <span className={styles.toolbarLabel}>{t('usage_maintenance.more_maintenance')}</span>
-            }
-            triggerIcon={<IconMoreVertical size={16} />}
-            items={[
-              {
-                key: 'storage',
-                label: t('usage_maintenance.storage_recovery'),
-                onClick: () => navigateTo('advanced'),
-              },
-              {
-                key: 'diagnostics',
-                label: t('usage_maintenance.diagnostics_title'),
-                onClick: () => navigateTo('diagnostics'),
-              },
-            ]}
-          />
-          {navigation.tab === 'transfer' ? (
-            <>
+    <div className={styles.page} data-testid="usage-maintenance-page">
+      <PageControlBar
+        ariaLabel={t('usage_maintenance.title')}
+        leading={
+          <div className={styles.leadingRow}>
+            <SegmentedTabs<UsageMaintenanceTab>
+              activeTab={activeTab}
+              onChange={setActiveTab}
+              items={mainTabs}
+              ariaLabel={t('usage_maintenance.title')}
+              idBase="usage-maintenance-tabs"
+            />
+            {!isAccountLinksTab && !unsupported && maintenance?.active_lock ? (
+              <span className={`${styles.statusPill} ${styles.statusWarning}`}>
+                <span className={styles.statusDot} aria-hidden="true" />
+                <span>
+                  {t('usage_maintenance.diagnostics_lock_title')}:{' '}
+                  {maintenance.active_lock.operation}
+                </span>
+              </span>
+            ) : !isAccountLinksTab && !unsupported && archiveReadinessBlocked ? (
+              <span className={`${styles.statusPill} ${styles.statusWarning}`}>
+                <span className={styles.statusDot} aria-hidden="true" />
+                <span>{t('usage_maintenance.migration_status_pending')}</span>
+              </span>
+            ) : null}
+          </div>
+        }
+        actions={
+          isAccountLinksTab ? (
+            <div className={styles.controlBarActions}>
               <Button
-                size="sm"
                 variant="secondary"
-                onClick={() => updateNavigation({ panel: 'export', sessionId: null })}
+                size="sm"
+                className={
+                  accountDisplayMode === 'full' ? styles.accountDisplayModeButtonActive : ''
+                }
+                disabled={accountLinksUnavailable || !credentialHistory.status}
+                aria-pressed={accountDisplayMode === 'full'}
+                title={accountDisplayHint}
+                aria-label={accountDisplayHint}
+                onClick={() => {
+                  if (accountDisplayMode === 'full') setHistorySearchQuery('');
+                  setAccountDisplayMode(accountDisplayMode === 'masked' ? 'full' : 'masked');
+                }}
+                data-testid="usage-maintenance-account-links-display-toggle"
               >
-                <IconDownload size={16} />
-                <span className={styles.toolbarLabel}>{t('usage_maintenance.export_online')}</span>
-                <span className={styles.srOnlyMobile}>{t('usage_maintenance.export_online')}</span>
+                <AccountDisplayIcon size={15} aria-hidden="true" />
+                <span>
+                  {t(
+                    accountDisplayMode === 'masked'
+                      ? 'monitoring.credential_history.display_masked'
+                      : 'monitoring.credential_history.display_full'
+                  )}
+                </span>
               </Button>
               <Button
+                variant="secondary"
                 size="sm"
-                onClick={() => updateNavigation({ panel: 'import', sessionId: null })}
+                loading={credentialHistory.loading && credentialHistory.pendingAction === null}
+                disabled={accountLinksRefreshDisabled}
+                onClick={() => void refreshCredentialHistory()}
+                data-testid="usage-maintenance-refresh-btn"
               >
-                <IconArrowUpFromLine size={16} />
-                {t('usage_maintenance.import_file')}
+                <IconRefreshCw size={15} aria-hidden="true" />
+                <span>{t('common.refresh')}</span>
               </Button>
-            </>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={credentialHistory.pendingAction?.kind === 'rescan'}
+                disabled={accountLinksRescanDisabled}
+                onClick={() => void credentialHistory.rescan()}
+                data-testid="usage-maintenance-account-links-rescan-btn"
+              >
+                <span>{t('monitoring.credential_history.action_rescan')}</span>
+              </Button>
+            </div>
           ) : (
-            <Button size="sm" onClick={() => navigateTo('create')} disabled={working || loading}>
-              <IconPlus size={16} />
-              {t('usage_maintenance.new_archive')}
-            </Button>
-          )}
-        </div>
-      </div>
-      {error || (navigation.tab === 'organize' && historyError) ? (
-        <div className={styles.error} role="alert">
-          {error || historyError}
+            <div className={styles.controlBarActions}>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={refreshing || loading}
+                onClick={() => void refreshWorkspace()}
+                data-testid="usage-maintenance-refresh-btn"
+              >
+                <IconRefreshCw size={15} aria-hidden="true" />
+                <span>{t('common.refresh')}</span>
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={loading || createWorking || archiveBackfillBlocked || unsupported}
+                onClick={openCreateDrawer}
+                data-testid="usage-maintenance-open-create-btn"
+              >
+                <IconPlus size={15} aria-hidden="true" />
+                <span>{t('usage_maintenance.new_archive')}</span>
+              </Button>
+            </div>
+          )
+        }
+        toolbar={
+          activeTab === 'archives' && !unsupported ? (
+            <div className={styles.controlToolbar}>
+              <div className={styles.searchWrap}>
+                <input
+                  type="search"
+                  className={styles.searchInput}
+                  placeholder={t('usage_maintenance.search_runs_placeholder', {
+                    defaultValue: 'Search run ID or status…',
+                  })}
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  aria-label={t('usage_maintenance.search_runs_placeholder', {
+                    defaultValue: 'Search run ID or status…',
+                  })}
+                  data-testid="usage-maintenance-search-input"
+                />
+                {searchQuery ? (
+                  <button
+                    type="button"
+                    className={styles.searchClearBtn}
+                    onClick={() => setSearchQuery('')}
+                    aria-label={t('common.clear', { defaultValue: 'Clear' })}
+                  >
+                    <IconX size={12} />
+                  </button>
+                ) : (
+                  <IconSearch size={14} className={styles.searchIcon} aria-hidden="true" />
+                )}
+              </div>
+              <SegmentedTabs<ArchiveHistorySource>
+                variant="joined"
+                responsiveFullWidth={false}
+                activeTab={sourceFilter}
+                onChange={(next) => {
+                  setSourceFilter(next);
+                  setCurrentCursor(undefined);
+                  setCursorStack([]);
+                }}
+                items={sourceTabs}
+                ariaLabel={t('usage_maintenance.source_filter')}
+                idBase="usage-maintenance-source-tabs"
+              />
+              <div className={styles.statusSelectWrap}>
+                <Select
+                  size="sm"
+                  value={statusFilter}
+                  options={statusOptions}
+                  onChange={(value) => {
+                    setStatusFilter(value as ArchiveHistoryFilter);
+                    setCurrentCursor(undefined);
+                    setCursorStack([]);
+                  }}
+                  ariaLabel={t('usage_maintenance.status_title')}
+                />
+              </div>
+            </div>
+          ) : isAccountLinksTab && !accountLinksUnavailable ? (
+            <CredentialHistoryToolbar
+              searchQuery={historySearchQuery}
+              onSearchChange={setHistorySearchQuery}
+              providerFilter={historyProviderFilter}
+              providerOptions={historyProviderOptions}
+              onProviderChange={setHistoryProviderFilter}
+              filterGroup={historyFilterGroup}
+              filterTabs={historyFilterTabs}
+              onFilterGroupChange={setHistoryFilterGroup}
+              disabled={accountLinksInitialLoading}
+              t={t}
+            />
+          ) : undefined
+        }
+      />
+
+      {!isAccountLinksTab && !unsupported && backfillNotice ? (
+        <div
+          className={`${styles.alertBanner} ${backfillFailed ? styles.alertDanger : styles.alertWarn}`}
+          role={backfillFailed ? 'alert' : undefined}
+        >
+          {backfillNotice}
         </div>
       ) : null}
-      {postDeleteNoticeVisible ? (
-        <section
-          className={styles.postDeleteNotice}
-          aria-live="polite"
+
+      {!isAccountLinksTab && !unsupported && (loadError || maintenanceContext.error) ? (
+        <div className={`${styles.alertBanner} ${styles.alertDanger}`} role="alert">
+          <span>{loadError || maintenanceContext.error}</span>
+          <Button variant="secondary" size="xs" onClick={() => void refreshWorkspace()}>
+            {t('common.refresh')}
+          </Button>
+        </div>
+      ) : null}
+
+      {!isAccountLinksTab && !unsupported ? (
+        <MetricSummaryGrid cards={summaryCards} columns={4} />
+      ) : null}
+
+      {!isAccountLinksTab && !unsupported && postDeleteNoticeVisible ? (
+        <div
+          className={`${styles.alertBanner} ${styles.alertInfo}`}
+          role="status"
           data-testid="usage-post-delete-notice"
         >
-          <strong>
-            {t('usage_maintenance.cleanup_complete_title', {
-              defaultValue: 'Online detail cleanup complete',
-            })}
-          </strong>
-          <p>
-            {postDeleteRefreshFailed
-              ? t('usage_maintenance.workspace_cleanup_refresh_failed', {
-                  defaultValue:
-                    'Cleanup succeeded. Current storage statistics are unavailable; refresh to read them again.',
-                })
-              : maintenance.storage.reclaimable_bytes > 0
+          <div className={styles.alertStack}>
+            <strong className={styles.alertHeading}>
+              <IconCheck size={15} aria-hidden="true" />
+              <span>{t('usage_maintenance.cleanup_complete_title')}</span>
+            </strong>
+            <span>
+              {reclaimableBytes > 0
                 ? t('usage_maintenance.cleanup_complete_reclaimable', {
-                    size: formatFileSize(maintenance.storage.reclaimable_bytes),
-                    defaultValue:
-                      'The SQLite file does not shrink immediately. About {{size}} can be reclaimed by offline compaction.',
+                    size: formatFileSize(reclaimableBytes),
                   })
-                : t('usage_maintenance.cleanup_complete_no_reclaimable', {
-                    defaultValue:
-                      'No significant reclaimable free pages were detected. Physical compaction is not immediately necessary.',
-                  })}
-          </p>
-          <div className={styles.actions}>
-            {postDeleteRefreshFailed ? (
-              <Button size="sm" variant="secondary" onClick={refreshMaintenance}>
-                {t('common.refresh')}
-              </Button>
-            ) : null}
-            <Button size="sm" variant="secondary" onClick={() => navigateTo('advanced')}>
-              {t('usage_maintenance.cleanup_complete_open_advanced', {
-                defaultValue: 'View storage and compaction',
-              })}
+                : t('usage_maintenance.cleanup_complete_no_reclaimable')}
+            </span>
+          </div>
+          <div className={styles.rowActions}>
+            <Button size="xs" variant="secondary" onClick={() => setActiveTab('diagnostics')}>
+              {t('usage_maintenance.cleanup_complete_open_advanced')}
             </Button>
-            <Button size="sm" variant="ghost" onClick={() => setPostDeleteNoticeVisible(false)}>
+            <Button size="xs" variant="ghost" onClick={() => setPostDeleteNoticeVisible(false)}>
               {t('common.close')}
             </Button>
           </div>
+        </div>
+      ) : null}
+
+      {!isAccountLinksTab &&
+      !unsupported &&
+      !postDeleteNoticeVisible &&
+      reclaimableBytes > 50 * 1024 * 1024 &&
+      storageTotalBytes > 0 ? (
+        <div
+          className={`${styles.alertBanner} ${styles.alertInfo}`}
+          data-testid="usage-maintenance-reclaim-banner"
+        >
+          <span>
+            {t('usage_maintenance.reclaim_estimated_benefit', {
+              total: formatFileSize(storageTotalBytes),
+              compacted: formatFileSize(Math.max(0, storageTotalBytes - reclaimableBytes)),
+            })}
+          </span>
+          <Button size="xs" variant="secondary" onClick={() => setActiveTab('diagnostics')}>
+            {t('usage_maintenance.offline_reclaim')}
+          </Button>
+        </div>
+      ) : null}
+
+      {!isAccountLinksTab && unsupported ? (
+        <section className={styles.panel} data-testid="usage-maintenance-api-unsupported">
+          <EmptyState
+            variant="canvas"
+            title={t('usage_maintenance.title')}
+            description={t('usage_maintenance.unsupported')}
+            action={
+              <Link to="/system" className="btn btn-primary btn-sm">
+                {t('nav.system_config', { defaultValue: 'System Config' })}
+              </Link>
+            }
+          />
         </section>
       ) : null}
-      <div
-        role="tabpanel"
-        aria-labelledby={`usage-maintenance-${navigation.tab}`}
-        ref={panelRef}
-        tabIndex={-1}
-        className={styles.workspace}
-      >
-        {navigation.tab === 'organize' ? (
-          <>
-            <UsageMaintenanceOverviewView
-              maintenance={maintenance}
-              archives={
-                working && operationArchive ? [operationArchive.run, ...archives] : archives
-              }
-              stale={postDeleteRefreshFailed}
-              onNavigate={navigateTo}
-              onOpenRun={openRun}
-            />
-            {working && !operationArchive ? (
-              <div className={styles.preparingNotice} role="status">
-                <span>{t('usage_maintenance.archive_prepare_creating')}</span>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => updateNavigation({ panel: 'create' })}
-                >
-                  {t('usage_maintenance.details')}
-                </Button>
+
+      {activeTab === 'archives' && !unsupported ? (
+        <>
+          {pendingContinuationRun && selectedRunId !== pendingContinuationRun.id ? (
+            <div
+              className={`${styles.alertBanner} ${
+                pendingContinuationRun.status === 'failed' || pendingContinuationRun.has_error
+                  ? styles.alertDanger
+                  : styles.alertWarn
+              }`}
+              data-testid="usage-maintenance-continuation-banner"
+            >
+              <div className={styles.alertHeading}>
+                {pendingContinuationRun.status === 'failed' || pendingContinuationRun.has_error ? (
+                  <IconTriangleAlert size={15} aria-hidden="true" />
+                ) : (
+                  <IconClock size={15} aria-hidden="true" />
+                )}
+                <span>
+                  {t(`usage_maintenance.run_status_${pendingContinuationRun.status}`, {
+                    defaultValue: pendingContinuationRun.status,
+                  })}{' '}
+                  · #{pendingContinuationRun.id.slice(0, 8)} ·{' '}
+                  {formatTimestamp(pendingContinuationRun.created_at_ms)}
+                </span>
               </div>
-            ) : null}
-            <UsageArchiveHistoryView
-              archiveList={displayedHistory}
-              filter={historyFilter}
-              source={historySource}
-              loading={showingRecentArchives ? loading : historyLoading}
-              canGoBack={historyCursorStack.length > 0}
-              onFilter={updateHistoryFilter}
-              onSource={updateHistorySource}
-              onNextPage={nextHistoryPage}
-              onPreviousPage={previousHistoryPage}
-              onOpenRun={openRun}
-              {...runActions}
-            />
-          </>
-        ) : null}
-        {transferVisited ? (
-          <div hidden={view !== 'transfer'} className={styles.transferPanel}>
-            <UsageMaintenanceTransferView
-              key={`${serviceBase}\u0000${managementKey}`}
-              serviceBase={serviceBase}
-              managementKey={managementKey}
-              panel={
-                navigation.tab === 'transfer' &&
-                (navigation.panel === 'import' ||
-                  navigation.panel === 'export' ||
-                  navigation.panel === 'import-session')
-                  ? navigation.panel
-                  : null
-              }
-              sessionId={navigation.sessionId}
-              refreshToken={transferRefreshToken}
-              onUsageChanged={handleUsageChanged}
-              onOpenPanel={(panel, sessionId) =>
-                updateNavigation({ panel, sessionId: sessionId ?? null })
-              }
-              onClosePanel={closeDrawer}
-              drawerClassName={styles.drawer}
-              drawerBodyRef={setDrawerBodyRef}
-            />
-          </div>
-        ) : null}
-      </div>
-      <Drawer
-        open={
-          navigation.panel !== null &&
-          !['import', 'import-session', 'export'].includes(navigation.panel)
-        }
-        onClose={closeDrawer}
-        width="min(600px, 100vw)"
-        className={styles.drawer}
-        bodyRef={setDrawerBodyRef}
-        title={renderDrawerTitle()}
-        footer={
-          <div className={styles.drawerActions}>
-            {drawerConfirmation ? (
+              <Button
+                size="xs"
+                variant={
+                  pendingContinuationRun.status === 'failed' || pendingContinuationRun.has_error
+                    ? 'danger'
+                    : 'secondary'
+                }
+                onClick={() => openRunDetail(pendingContinuationRun.id)}
+              >
+                {t('usage_maintenance.workspace_continue_record')}
+              </Button>
+            </div>
+          ) : null}
+
+          <WorkspaceListPanel
+            testId="usage-maintenance-runs-card"
+            summary={t('usage_maintenance.archive_records')}
+            hint={t('usage_maintenance.workspace_cleanup_hint')}
+            loading={!loaded && loading}
+            loadingFallback={
+              <WorkspaceTableSkeleton
+                rows={6}
+                columns={5}
+                testId="usage-maintenance-loading-skeleton"
+                label={t('common.loading')}
+              />
+            }
+            empty={loaded && filteredRuns.length === 0}
+            emptyFallback={
+              <EmptyState
+                variant="canvas"
+                title={
+                  runs.length > 0
+                    ? t('usage_maintenance.no_matching_runs', {
+                        defaultValue: 'No matching archive records found',
+                      })
+                    : t('usage_maintenance.no_archive_records')
+                }
+                description={t('usage_maintenance.workspace_cleanup_hint')}
+                action={
+                  runs.length > 0 ? (
+                    <Button variant="secondary" size="sm" onClick={() => setSearchQuery('')}>
+                      {t('common.clear', { defaultValue: 'Clear filter' })}
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={loading || createWorking || archiveBackfillBlocked}
+                      onClick={openCreateDrawer}
+                    >
+                      <IconPlus size={14} aria-hidden="true" />
+                      <span>{t('usage_maintenance.new_archive')}</span>
+                    </Button>
+                  )
+                }
+              />
+            }
+            footer={
+              <LocalizedPaginationFooter
+                variant="flush"
+                showPageJump={false}
+                className={styles.paginationFooterSlot}
+                currentPage={currentPage}
+                totalPages={totalPages}
+                totalCount={totalCount}
+                startItem={startItem}
+                endItem={endItem}
+                disabled={!loaded || loading}
+                infoText={
+                  totalCount > 0
+                    ? `${startItem}-${endItem} / ${totalCount}`
+                    : t('usage_maintenance.records_on_page', { count: filteredRuns.length })
+                }
+                pageSize={pageSize}
+                pageSizeOptions={PAGE_SIZE_OPTIONS}
+                prevLabel={t('usage_maintenance.pagination_prev')}
+                nextLabel={t('usage_maintenance.pagination_next')}
+                onPageChange={handleCursorPageChange}
+                onPageSizeChange={(nextSize) => {
+                  setPageSize(nextSize);
+                  setCurrentCursor(undefined);
+                  setCursorStack([]);
+                }}
+              />
+            }
+          >
+            {filteredRuns.length > 0 ? (
               <>
-                <Button variant="secondary" onClick={() => setPendingConfirmation(null)}>
+                <div className={styles.tableWrap}>
+                  <table className={styles.table}>
+                    <thead>
+                      <tr>
+                        <th>{t('usage_maintenance.created_at')}</th>
+                        <th>{t('usage_maintenance.technical_mode')}</th>
+                        <th>
+                          <span className={styles.thWithHelp}>
+                            <span>{t('usage_maintenance.cutoff_short')}</span>
+                            <span
+                              className={styles.helpIcon}
+                              title={t('usage_maintenance.resolved_cutoff_hint')}
+                              aria-label={t('usage_maintenance.resolved_cutoff_hint')}
+                            >
+                              <IconCircleHelp size={13} />
+                            </span>
+                          </span>
+                        </th>
+                        <th>{t('usage_maintenance.workspace_record_count')}</th>
+                        <th>{t('usage_maintenance.progress_title')}</th>
+                        <th>{t('usage_maintenance.technical_status')}</th>
+                        <th className={styles.actionsCol}>
+                          {t('usage_maintenance.record_actions')}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredRuns.map((run) => {
+                        const progress = resolveArchiveProgressPresentation(run);
+                        const stage = getArchiveRunPresentationStage(run);
+                        const barWidth =
+                          progress && progress.percent === null
+                            ? undefined
+                            : progress?.percent !== undefined && progress?.percent !== null
+                              ? `${progress.percent}%`
+                              : run.status === 'completed' ||
+                                  run.status === 'verified' ||
+                                  run.status === 'archived'
+                                ? '100%'
+                                : run.event_count > 0 && run.archived_event_count > 0
+                                  ? `${Math.min(
+                                      100,
+                                      Math.round((run.archived_event_count / run.event_count) * 100)
+                                    )}%`
+                                  : '0%';
+                        const fillToneClass =
+                          run.status === 'completed' || run.status === 'verified'
+                            ? styles.progressFillSuccess
+                            : run.status === 'failed' || run.status === 'cancelled'
+                              ? styles.progressFillDanger
+                              : '';
+                        return (
+                          <tr
+                            key={run.id}
+                            data-testid={`usage-maintenance-run-row-${run.id}`}
+                            className={styles.clickableRow}
+                            onClick={(event) => {
+                              const target = event.target as HTMLElement | null;
+                              if (
+                                typeof target?.closest === 'function' &&
+                                target.closest('button, a, input')
+                              ) {
+                                return;
+                              }
+                              openRunDetail(run.id);
+                            }}
+                          >
+                            <td>
+                              <div className={styles.identityCell}>
+                                <button
+                                  type="button"
+                                  className={styles.runIdBtn}
+                                  title={run.id}
+                                  onClick={() => openRunDetail(run.id)}
+                                >
+                                  {formatTimestamp(run.created_at_ms)}
+                                </button>
+                                <span className={styles.identitySubRow} title={run.id}>
+                                  <span>#{run.id.slice(0, 8)}</span>
+                                  <button
+                                    type="button"
+                                    className={styles.iconActionBtn}
+                                    title={`${t('common.copy')} ID`}
+                                    aria-label={`${t('common.copy')} ${run.id}`}
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      void handleCopyText(
+                                        run.id,
+                                        t('usage_maintenance.run_id_copied', {
+                                          defaultValue: 'Task ID copied to clipboard',
+                                        })
+                                      );
+                                    }}
+                                  >
+                                    <IconCopy size={11} />
+                                  </button>
+                                </span>
+                              </div>
+                            </td>
+                            <td>
+                              <span className={styles.modeChip}>
+                                {t(`usage_maintenance.run_mode_${run.mode}`, {
+                                  defaultValue: run.mode,
+                                })}
+                              </span>
+                            </td>
+                            <td className={styles.mono}>
+                              {formatTimestamp(run.cutoff_timestamp_ms)}
+                            </td>
+                            <td>
+                              <div className={styles.identityCell}>
+                                <strong className={styles.mono}>
+                                  {run.event_count.toLocaleString(i18n.language)}{' '}
+                                  {t('usage_maintenance.events_suffix')}
+                                </strong>
+                                {run.deleted_event_count >= run.event_count &&
+                                run.event_count > 0 ? (
+                                  <span
+                                    className={`${styles.semanticMeta} ${styles.semanticMetaSuccess}`}
+                                  >
+                                    {t('usage_maintenance.meta_cleaned_all')}
+                                  </span>
+                                ) : run.deleted_event_count === 0 ? (
+                                  <span className={styles.semanticMeta}>
+                                    {t('usage_maintenance.meta_archived_only')}
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={`${styles.semanticMeta} ${styles.semanticMetaWarning}`}
+                                  >
+                                    {t('usage_maintenance.meta_partially_cleaned', {
+                                      deleted: run.deleted_event_count.toLocaleString(
+                                        i18n.language
+                                      ),
+                                      total: run.event_count.toLocaleString(i18n.language),
+                                    })}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td>
+                              <div className={styles.progressBlock}>
+                                <div className={styles.progressTrack}>
+                                  <div
+                                    className={`${styles.progressFill} ${fillToneClass} ${
+                                      progress && progress.percent === null
+                                        ? styles.progressFillIndeterminate
+                                        : ''
+                                    }`}
+                                    style={barWidth !== undefined ? { width: barWidth } : undefined}
+                                  />
+                                </div>
+                                <span className={styles.progressLabel}>
+                                  {progress
+                                    ? t(progress.labelKey)
+                                    : `${run.archived_event_count.toLocaleString()} / ${run.event_count.toLocaleString()}`}
+                                </span>
+                              </div>
+                            </td>
+                            <td>
+                              <div className={styles.statusStack}>
+                                <span
+                                  className={`${styles.statusPill} ${getRunStatusToneClass(run.status)}`}
+                                  title={stage}
+                                >
+                                  <span className={styles.statusDot} aria-hidden="true" />
+                                  {t(`usage_maintenance.run_status_${run.status}`, {
+                                    defaultValue: run.status,
+                                  })}
+                                </span>
+                                {run.status === 'verified' || run.status === 'completed' ? (
+                                  <span className={styles.statusSub}>
+                                    {t(
+                                      run.status === 'verified'
+                                        ? 'usage_maintenance.online_retained'
+                                        : 'usage_maintenance.archive_retained'
+                                    )}
+                                  </span>
+                                ) : null}
+                              </div>
+                            </td>
+                            <td className={styles.actionsCol}>{renderRunActions(run)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className={styles.mobileCardList}>
+                  {filteredRuns.map((run) => (
+                    <div key={run.id} className={styles.mobileRunRow}>
+                      <div className={styles.mobileRunHeader}>
+                        <button
+                          type="button"
+                          className={styles.runIdBtn}
+                          onClick={() => openRunDetail(run.id)}
+                        >
+                          {formatTimestamp(run.created_at_ms)} · #{run.id.slice(0, 8)}
+                        </button>
+                        <span
+                          className={`${styles.statusPill} ${getRunStatusToneClass(run.status)}`}
+                        >
+                          <span className={styles.statusDot} aria-hidden="true" />
+                          {t(`usage_maintenance.run_status_${run.status}`, {
+                            defaultValue: run.status,
+                          })}
+                        </span>
+                      </div>
+                      <div className={styles.mobileRunMeta}>
+                        <span>{formatTimestamp(run.cutoff_timestamp_ms)}</span>
+                        <span>
+                          {run.archived_event_count.toLocaleString()} /{' '}
+                          {run.event_count.toLocaleString()}
+                        </span>
+                      </div>
+                      {renderRunActions(run)}
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : null}
+          </WorkspaceListPanel>
+        </>
+      ) : null}
+
+      {activeTab === 'transfer' && !unsupported ? (
+        <UsageMaintenanceTransferSection
+          managerBase={managerBase}
+          managementKey={managementKey}
+          onUsageChanged={() => {
+            invalidateUsageAnalyticsCaches();
+            void loadWorkspace(true);
+          }}
+        />
+      ) : null}
+
+      {isAccountLinksTab ? (
+        <CredentialHistoryPanel
+          status={credentialHistory.status}
+          loading={credentialHistory.loading}
+          loadError={credentialHistory.loadError}
+          actionError={credentialHistory.actionError}
+          pendingAction={credentialHistory.pendingAction}
+          unavailable={accountLinksUnavailable}
+          displayMode={accountDisplayMode}
+          showToolbar={false}
+          searchQuery={historySearchQuery}
+          onSearchQueryChange={setHistorySearchQuery}
+          providerFilter={historyProviderFilter}
+          onProviderFilterChange={setHistoryProviderFilter}
+          filterGroup={historyFilterGroup}
+          onFilterGroupChange={setHistoryFilterGroup}
+          onResetFilters={resetHistoryFilters}
+          locale={i18n.language}
+          t={t}
+          onRefresh={credentialHistory.refresh}
+          onConfirm={credentialHistory.confirm}
+          onRevoke={credentialHistory.revoke}
+          onRestore={credentialHistory.restore}
+          onShowConfirmation={handleShowAccountLinksConfirmation}
+        />
+      ) : null}
+
+      {activeTab === 'diagnostics' && !unsupported ? (
+        <UsageMaintenanceDiagnosticsSection
+          maintenance={maintenance}
+          serviceStatus={serviceStatus}
+          onOpenRun={openRunDetail}
+          onCopyText={(text, message) => void handleCopyText(text, message)}
+        />
+      ) : null}
+
+      <UsageMaintenanceSubViewEscape
+        createConfirmStep={
+          isRouteActive && !isAccountLinksTab && createConfirmStep && createDrawerOpen
+        }
+        createWorking={createWorking}
+        onBackCreateConfirm={() => setCreateConfirmStep(false)}
+        deleteStepOpen={
+          isRouteActive && !isAccountLinksTab && Boolean(selectedRunId && deleteTargetRun)
+        }
+        deleteWorking={Boolean(actingRunId)}
+        onBackDeleteConfirm={() => {
+          setDeleteTargetRun(null);
+          setDeleteAcknowledged(false);
+        }}
+      />
+
+      <Drawer
+        open={createDrawerOpen && isRouteActive && !isAccountLinksTab}
+        onClose={closeCreateDrawer}
+        width={DRAWER_WIDTH.MD}
+        title={
+          <DrawerIdentityHeader
+            icon={<IconPlus size={18} />}
+            iconBoxed
+            title={
+              createConfirmStep
+                ? t('usage_maintenance.archive_prepare_confirm_title')
+                : t('usage_maintenance.new_archive')
+            }
+            metaItems={[
+              <DrawerStatusPill key="step" tone={createConfirmStep ? 'warning' : 'info'}>
+                {createConfirmStep ? '2 / 2' : '1 / 2'}
+              </DrawerStatusPill>,
+              <span key="intent">
+                {createIntent === 'cleanup'
+                  ? t('usage_maintenance.intent_cleanup', { defaultValue: '归档并清理' })
+                  : t('usage_maintenance.intent_archive', { defaultValue: '仅生成归档' })}
+              </span>,
+            ]}
+          />
+        }
+        footer={
+          createConfirmStep ? (
+            <DrawerActionFooter
+              left={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={createWorking}
+                  onClick={() => setCreateConfirmStep(false)}
+                >
                   {t('common.back')}
                 </Button>
+              }
+              right={
                 <Button
-                  variant={drawerConfirmation.variant}
+                  variant="primary"
+                  size="sm"
+                  loading={createWorking}
                   disabled={
-                    working ||
-                    (drawerConfirmation.variant === 'danger' &&
-                      (deleteDisabled ||
-                        (drawerConfirmation.kind === 'delete' && !deleteAcknowledged)))
-                  }
-                  onClick={() => {
-                    if (!mountedRef.current || drawerConfirmationRef.current !== drawerConfirmation)
-                      return;
-                    setPendingConfirmation(null);
-                    drawerConfirmation.onConfirm();
-                  }}
-                >
-                  {drawerConfirmation.confirmText}
-                </Button>
-              </>
-            ) : navigation.panel === 'create' ? (
-              <>
-                <Button variant="secondary" onClick={closeDrawer}>
-                  {t('common.cancel')}
-                </Button>
-                {working ? (
-                  <Button variant="secondary" onClick={cancelGuidedArchive}>
-                    {t('usage_maintenance.archive_prepare_stop')}
-                  </Button>
-                ) : null}
-                <Button
-                  onClick={confirmCreate}
-                  title={
-                    !preview || preview.event_count <= 0
-                      ? t('usage_maintenance.create_button_no_data_tooltip', {
-                          defaultValue: '当前时间范围暂无待处理明细，请调整时间范围',
-                        })
-                      : undefined
-                  }
-                  disabled={
-                    working ||
+                    hasActiveMutex ||
+                    archiveReadinessBlocked ||
+                    archiveBackfillBlocked ||
                     !preview ||
                     preview.event_count <= 0 ||
                     previewLoading ||
-                    Boolean(previewError) ||
-                    createBlockedByMaintenance ||
-                    archiveReadinessPending
+                    Boolean(previewError)
                   }
+                  onClick={() => void handleExecuteCreateArchive()}
+                  data-testid="usage-maintenance-create-confirm-btn"
                 >
-                  {working
-                    ? t(`usage_maintenance.archive_prepare_${guidedArchiveStage}`, {
-                        defaultValue: guidedArchiveStage,
-                      })
-                    : t('common.next')}
+                  {t('usage_maintenance.archive_prepare_confirm_button')}
                 </Button>
-              </>
-            ) : navigation.panel === 'run' && currentArchive ? (
-              <>
-                {currentRunWorking ? (
-                  <>
-                    <Button variant="secondary" onClick={cancelGuidedArchive}>
-                      {t('usage_maintenance.archive_prepare_stop')}
-                    </Button>
-                    <Button onClick={closeDrawer}>{t('usage_maintenance.minimize')}</Button>
-                  </>
-                ) : isCurrentRunActive ? (
-                  <>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={refreshMaintenance}
-                      disabled={loading}
-                      aria-label={t('common.refresh')}
-                      title={t('common.refresh')}
-                      aria-busy={loading ? 'true' : undefined}
-                    >
-                      <IconRefreshCw
-                        size={16}
-                        className={loading ? styles.refreshSpin : undefined}
-                      />
-                    </Button>
-                    <Button variant="secondary" onClick={closeDrawer}>
-                      {t('usage_maintenance.minimize')}
-                    </Button>
-                  </>
-                ) : (
-                  <>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={refreshMaintenance}
-                      disabled={loading}
-                      aria-label={t('common.refresh')}
-                      title={t('common.refresh')}
-                      aria-busy={loading ? 'true' : undefined}
-                    >
-                      <IconRefreshCw
-                        size={16}
-                        className={loading ? styles.refreshSpin : undefined}
-                      />
-                    </Button>
-                    <UsageArchiveRunActions
-                      run={currentArchive.run}
-                      intent={navigation.intent}
-                      {...runActions}
-                    />
-                    <Button
-                      variant={
-                        currentArchive.run.status === 'completed' ||
-                        (currentArchive.run.status === 'verified' &&
-                          navigation.intent === 'archive')
-                          ? 'primary'
-                          : 'secondary'
-                      }
-                      onClick={closeDrawer}
-                    >
-                      {currentArchive.run.status === 'completed' ||
-                      currentArchive.run.status === 'verified' ||
-                      currentArchive.run.status === 'cancelled'
-                        ? t('usage_maintenance.done')
-                        : t('common.close')}
-                    </Button>
-                  </>
-                )}
-              </>
-            ) : (
-              <>
-                <Button
-                  variant="secondary"
-                  onClick={refreshMaintenance}
-                  disabled={loading}
-                  aria-busy={loading ? 'true' : undefined}
-                >
-                  <IconRefreshCw size={16} className={loading ? styles.refreshSpin : undefined} />
-                  {t('common.refresh')}
-                </Button>
-                <Button variant="secondary" onClick={closeDrawer}>
-                  {t('common.close')}
-                </Button>
-              </>
-            )}
-          </div>
-        }
-      >
-        {drawerConfirmation ? (
-          drawerConfirmation.kind === 'delete' && drawerConfirmation.deleteRun ? (
-            <UsageMaintenanceDeleteConfirmation
-              run={drawerConfirmation.deleteRun}
-              deletionEnabled={maintenance?.readiness.archive_delete_enabled === true}
-              acknowledged={deleteAcknowledged}
-              onToggleAcknowledged={setDeleteAcknowledged}
+              }
             />
           ) : (
-            drawerConfirmation.message
+            <DrawerActionFooter
+              left={
+                createWorking ? (
+                  <Button variant="secondary" size="sm" onClick={handleStopGuidedCreate}>
+                    {t('usage_maintenance.archive_prepare_stop')}
+                  </Button>
+                ) : undefined
+              }
+              right={
+                <>
+                  <Button variant="secondary" size="sm" onClick={closeCreateDrawer}>
+                    {t('common.cancel')}
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={
+                      createWorking ||
+                      !preview ||
+                      preview.event_count <= 0 ||
+                      previewLoading ||
+                      Boolean(previewError) ||
+                      hasActiveMutex ||
+                      archiveReadinessBlocked ||
+                      archiveBackfillBlocked
+                    }
+                    onClick={() => setCreateConfirmStep(true)}
+                    data-testid="usage-maintenance-create-btn"
+                  >
+                    {t('common.next')}
+                  </Button>
+                </>
+              }
+            />
           )
-        ) : (
-          <>
-            {navigation.panel === 'create' ? (
-              <UsageMaintenanceCreateView
+        }
+      >
+        <DrawerBodyShell>
+          <DrawerViewport>
+            {maintenance ? (
+              <UsageMaintenanceCreateDrawerContent
                 maintenance={maintenance}
-                preview={preview}
-                previewLoading={previewLoading}
-                previewError={previewError}
+                intent={createIntent}
                 retentionSelection={retentionSelection}
                 customCutoff={customCutoff}
                 referenceNowMS={referenceNowMS}
-                resolvedCutoffTimestamp={resolvedCutoffTimestamp}
-                recommendedRetentionDays={recommendedRetentionDays}
-                intent={navigation.intent}
-                onIntent={(intent) => updateNavigation({ intent }, true)}
-                working={working}
-                createBlockedByMaintenance={createBlockedByMaintenance}
-                archiveReadinessPending={archiveReadinessPending}
-                archiveReadinessHint={archiveReadinessHint}
-                onHistory={() => navigateTo('history')}
-                onSelectRetention={selectRetention}
-                onUpdateCustomCutoff={updateCustomCutoff}
-                onRetryPreview={() => setPreviewRefreshToken((value) => value + 1)}
-              />
-            ) : null}
-            {navigation.panel === 'run' ? renderRun() : null}
-            {navigation.panel === 'overview' ? (
-              <div className={styles.confirmSummary}>
-                <p>
-                  {postDeleteRefreshFailed ? (
-                    t('usage_maintenance.workspace_cleanup_refresh_failed')
-                  ) : rawEventRange?.kind === 'empty' ? (
-                    t('usage_maintenance.raw_range_empty')
-                  ) : rawEventRange?.kind === 'available' ? (
-                    <>
-                      {formatTime(rawEventRange.minTimestampMS)}
-                      <br />
-                      {formatTime(rawEventRange.maxTimestampMS)}
-                    </>
-                  ) : (
-                    t('usage_maintenance.raw_range_unavailable')
-                  )}
-                </p>
-                <p>{t('usage_maintenance.preview_excludes_existing')}</p>
-              </div>
-            ) : null}
-            {navigation.panel === 'advanced' ? (
-              <UsageMaintenanceAdvancedView
-                maintenance={maintenance}
-                stale={postDeleteRefreshFailed}
-                onCopyCommand={(command) => void copyCompactCommand(command)}
-              />
-            ) : null}
-            {navigation.panel === 'diagnostics' ? (
-              <UsageMaintenanceDiagnosticsView
-                maintenance={maintenance}
-                onOpenActive={() => {
-                  if (maintenance.active_run) openRun(maintenance.active_run);
+                resolvedCutoffMS={resolvedCutoffMS}
+                recommendedDays={recommendedDays}
+                rawRange={rawRange}
+                preview={preview}
+                previewLoading={previewLoading}
+                previewError={previewError}
+                working={createWorking}
+                hasActiveMutex={hasActiveMutex}
+                archiveReadinessBlocked={archiveReadinessBlocked}
+                backfillNotice={backfillNotice}
+                backfillFailed={backfillFailed}
+                confirmStep={createConfirmStep}
+                onChangeIntent={setCreateIntent}
+                onSelectRetention={(next) => {
+                  setReferenceNowMS(Date.now());
+                  setRetentionSelection(next);
                 }}
+                onChangeCustomCutoff={(value) => {
+                  setReferenceNowMS(Date.now());
+                  setCustomCutoff(value);
+                }}
+                onRetryPreview={() => setPreviewRefreshToken((value) => value + 1)}
+                onViewHistory={closeCreateDrawer}
+              />
+            ) : (
+              <SplashScreen variant="content" />
+            )}
+          </DrawerViewport>
+        </DrawerBodyShell>
+      </Drawer>
+
+      <Drawer
+        open={Boolean(selectedRunId) && isRouteActive && !isAccountLinksTab}
+        onClose={closeRunDrawer}
+        width={DRAWER_WIDTH.MD}
+        title={
+          <DrawerIdentityHeader
+            icon={deleteTargetRun ? <IconTrash2 size={18} /> : <IconClock size={18} />}
+            iconBoxed
+            title={
+              deleteTargetRun
+                ? t('usage_maintenance.delete_confirm_title')
+                : t('usage_maintenance.run_detail_title', {
+                    defaultValue: selectedRunId
+                      ? t('usage_maintenance.archive_task_label', { runId: selectedRunId })
+                      : undefined,
+                  })
+            }
+            metaItems={[
+              freshestDetail ? (
+                <DrawerStatusPill
+                  key="run-status"
+                  tone={resolveUsageRunDrawerTone(freshestDetail.run.status)}
+                  dot
+                >
+                  {t(`usage_maintenance.run_status_${freshestDetail.run.status}`, {
+                    defaultValue: freshestDetail.run.status,
+                  })}
+                </DrawerStatusPill>
+              ) : null,
+              selectedRunId ? (
+                <DrawerCopyableMeta
+                  key="run-id"
+                  onCopy={() =>
+                    void handleCopyText(
+                      selectedRunId,
+                      t('usage_maintenance.run_id_copied', {
+                        defaultValue: 'Task ID copied to clipboard',
+                      })
+                    )
+                  }
+                  title={`${t('common.copy')} ID`}
+                >
+                  {selectedRunId}
+                </DrawerCopyableMeta>
+              ) : null,
+            ]}
+          />
+        }
+        footer={
+          deleteTargetRun ? (
+            <DrawerActionFooter
+              left={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setDeleteTargetRun(null);
+                    setDeleteAcknowledged(false);
+                  }}
+                >
+                  {t('common.back')}
+                </Button>
+              }
+              right={
+                <Button
+                  variant="danger"
+                  size="sm"
+                  loading={actingRunId === deleteTargetRun.id}
+                  disabled={
+                    deleteBlocked ||
+                    !deleteAcknowledged ||
+                    Boolean(actingRunId) ||
+                    archiveBackfillBlocked
+                  }
+                  onClick={() => void handleConfirmDeleteRun()}
+                  data-testid="usage-maintenance-confirm-delete-btn"
+                >
+                  {t('usage_maintenance.delete_confirm_button', {
+                    count: Math.max(
+                      0,
+                      deleteTargetRun.event_count - deleteTargetRun.deleted_event_count
+                    ).toLocaleString(i18n.language),
+                  })}
+                </Button>
+              }
+            />
+          ) : freshestDetail ? (
+            <DrawerActionFooter
+              left={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={detailLoading}
+                  onClick={() => {
+                    if (selectedRunId) void refreshRunDetail(selectedRunId);
+                  }}
+                >
+                  <IconRefreshCw size={14} aria-hidden="true" />
+                  <span>{t('common.refresh')}</span>
+                </Button>
+              }
+              right={
+                <>
+                  {renderRunActions(freshestDetail.run, false)}
+                  <Button variant="secondary" size="sm" onClick={closeRunDrawer}>
+                    {isArchiveRunActiveStatus(freshestDetail.run.status)
+                      ? t('usage_maintenance.minimize')
+                      : freshestDetail.run.status === 'completed' ||
+                          freshestDetail.run.status === 'verified' ||
+                          freshestDetail.run.status === 'cancelled'
+                        ? t('usage_maintenance.done')
+                        : t('common.close')}
+                  </Button>
+                </>
+              }
+            />
+          ) : (
+            <DrawerActionFooter
+              right={
+                <Button variant="secondary" size="sm" onClick={closeRunDrawer}>
+                  {t('common.close')}
+                </Button>
+              }
+            />
+          )
+        }
+      >
+        <DrawerBodyShell>
+          <DrawerViewport>
+            {deleteTargetRun ? (
+              <>
+                {backfillNotice ? (
+                  <div
+                    className={`${styles.alertBanner} ${backfillFailed ? styles.alertDanger : styles.alertWarn}`}
+                    role={backfillFailed ? 'alert' : undefined}
+                  >
+                    {backfillNotice}
+                  </div>
+                ) : null}
+                <UsageMaintenanceDeleteConfirmationView
+                  run={deleteTargetRun}
+                  deletionEnabled={Boolean(maintenance?.readiness.archive_delete_enabled)}
+                  acknowledged={deleteAcknowledged}
+                  onToggleAcknowledged={setDeleteAcknowledged}
+                />
+              </>
+            ) : detailLoading && !freshestDetail ? (
+              <SplashScreen variant="content" />
+            ) : detailError && !freshestDetail ? (
+              <EmptyState
+                variant="inline"
+                title={t('usage_maintenance.archive_response_invalid')}
+                description={detailError}
+              />
+            ) : freshestDetail ? (
+              <UsageMaintenanceRunDrawerContent
+                archive={freshestDetail}
+                maintenance={maintenance}
+                intent={createIntent}
+                working={actingRunId === freshestDetail.run.id || createWorking}
+                actionError={detailError || null}
+                statusToneClass={getRunStatusToneClass}
+                renderActions={(run) => renderRunActions(run, false)}
+                onCopyText={(text, message) => void handleCopyText(text, message)}
               />
             ) : null}
-          </>
-        )}
+          </DrawerViewport>
+        </DrawerBodyShell>
       </Drawer>
+
+      <Modal
+        open={Boolean(cancelTargetRun) && isRouteActive && !isAccountLinksTab}
+        title={t('usage_maintenance.cancel_confirm_title')}
+        onClose={() => setCancelTargetRun(null)}
+        footer={
+          <div className={styles.rowActions}>
+            <Button variant="secondary" size="sm" onClick={() => setCancelTargetRun(null)}>
+              {t('common.back')}
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              loading={Boolean(cancelTargetRun && actingRunId === cancelTargetRun.id)}
+              onClick={() => void handleConfirmCancelRun()}
+              data-testid="usage-maintenance-confirm-cancel-btn"
+            >
+              {t('usage_maintenance.cancel_confirm_button')}
+            </Button>
+          </div>
+        }
+      >
+        <div className={styles.modalBody}>
+          <p>{t('usage_maintenance.cancel_confirm_message')}</p>
+        </div>
+      </Modal>
+
       {showFloatingProgress && activeBackgroundRun ? (
         <button
           type="button"
           className={styles.floatingProgress}
-          onClick={() => openRun(activeBackgroundRun)}
-          title={t('usage_maintenance.view_active_progress', {
-            defaultValue: '点击展开任务进度抽屉',
-          })}
-          aria-label={`${t(`usage_maintenance.run_status_${activeBackgroundRun.status}`, { defaultValue: activeBackgroundRun.status })} - ${t('usage_maintenance.view_active_progress', { defaultValue: '点击展开任务进度抽屉' })}`}
+          onClick={() => openRunDetail(activeBackgroundRun.id)}
+          title={t('usage_maintenance.view_active_progress')}
+          data-testid="usage-maintenance-floating-progress"
         >
           <span className={styles.floatingProgressDot} aria-hidden="true" />
-          <div className={styles.floatingProgressContent}>
-            <span className={styles.floatingProgressTitle}>
+          <span className={styles.floatingProgressContent}>
+            <span>
               {activeRunProgress
                 ? t(activeRunProgress.labelKey)
-                : t(`usage_maintenance.run_status_${activeBackgroundRun.status}`)}
+                : t(`usage_maintenance.run_status_${activeBackgroundRun.status}`, {
+                    defaultValue: activeBackgroundRun.status,
+                  })}
             </span>
             {activeRunProgress?.percent !== null && activeRunProgress?.percent !== undefined ? (
-              <span className={styles.floatingProgressPercent}>
-                {activeRunProgress.percent.toFixed(1)}%
-              </span>
+              <span className={styles.mono}>{activeRunProgress.percent.toFixed(1)}%</span>
             ) : null}
-            {activeRunProgress && activeRunProgress.total > 0 ? (
-              <span className={styles.floatingProgressCount}>
-                ({activeRunProgress.current.toLocaleString(i18n.language)} /{' '}
-                {activeRunProgress.total.toLocaleString(i18n.language)})
-              </span>
-            ) : null}
-          </div>
-          <IconChevronRight size={14} className={styles.floatingProgressArrow} aria-hidden="true" />
+          </span>
+          <IconChevronRight size={14} aria-hidden="true" />
         </button>
       ) : null}
     </div>

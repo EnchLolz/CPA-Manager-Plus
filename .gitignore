@@ -1,5 +1,7 @@
 # Logs
 logs
+/bin/native/run/
+/bin/native/logs/
 !apps/web/src/features/logs/
 !apps/web/src/features/logs/**
 *.log
@@ -19,7 +21,6 @@ style.md
 
 node_modules
 dist
-dist-demo
 dist-ssr
 *.local
 skills
@@ -43,9 +44,21 @@ TODO.md
 
 /bin/tmp/
 /bin/cpa-manager
+/bin/cpamp
+/bin/cpamp-ingress
+/bin/cpamp-runtime-supervisor
+/bin/cpamp-launcher
 /data/usage.sqlite*
 /run/*.pid
 /run/*.log
+
+# Generated Full Web embed (keep the unbuilt fail-closed directory).
+/apps/manager-server/internal/httpapi/web/fullweb/*
+!/apps/manager-server/internal/httpapi/web/fullweb/.gitkeep
+
+# Python bytecode
+__pycache__/
+*.py[cod]
 
 # Local temp scratch files
 .tmp-*

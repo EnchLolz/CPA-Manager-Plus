@@ -1,0 +1,25 @@
+🚀 <b>CPAMP v2.0.0-beta.6 发布</b>
+
+✨ <b>本次主要更新</b>
+• <b>六平台原生发行包齐全</b>：在 Linux 双架构基础上新增 <code>darwin/amd64</code>、<code>darwin/arm64</code> 与 <code>windows/amd64</code>、<code>windows/arm64</code> 原生安装包（均内置 CPA <code>v8.1.12</code>）。
+• <b>1.x 迁移只读计划预览与独立停机确认</b>：<code>upgrade-cpamp-v2.sh</code> 默认先输出只读迁移计划预览；停止并导入存量受管 CPA 拆分为显式参数 <code>--authorize-cpa-stop-import</code>，并修复归档迁移恢复阶段参数传递（#1345、#1351、#1361）。
+• <b>代理请求规范化、请求体控制与防收录配置</b>：统一规范 Ingress 与管理代理请求路径、允许方法、凭据/OAuth/配置更新并发串行与失败鉴权频次控制；凭据字段更新上限设为 <code>10 MiB</code>，插件管理 JSON 解析与插件资源请求上限设为 <code>256 KiB</code>（保留管理员非 JSON 流式上传兼容），端到端对未启用压缩编码返回 <code>415</code>；默认提供 <code>/robots.txt</code>、HTML <code>noindex</code> 与单值 <code>X-Robots-Tag</code> 响应头防止搜索引擎收录，统一标题为 <code>CPAMP</code>，升级 Go <code>1.26.12</code>。
+• <b>账号、提供商与 CPA v8 配置增强</b>：新增账号套餐多选筛选与 Codex 剩余时间排序、AI 提供商上游缺失模型清理、CPA v8 可视化配置与 YAML 锚点校验、按需局部凭据查询提速（#1365、#1367、#1368、#1371、#1377、#1378）。
+• <b>大库计费、采集与视觉打磨</b>：大库改价限时转后台重建、采集待处理批次保留、Token/缓存与 Gemini 思考计费修正、Codex 五小时窗口模式与 Antigravity Effort 价格/模型匹配优化，以及 iOS 主屏幕图标与浏览器 Favicon 精修。
+
+🔄 <b>升级与注意事项</b>
+• 推荐 <code>v2.0.0-beta.1</code> 至 <code>beta.5</code> Linux / Docker 实例在后台 <b>「系统更新」</b> 一键签名自更新（或拉取 <code>2.0.0-beta.6-full</code> / <code>2.0.0-beta.6</code> 镜像）；macOS 与 Windows 原生环境请备份后替换完整原生包升级。
+• 1.x 生产稳定通道与 <code>seakee/cpa-manager-plus:latest</code> 完全不受影响。
+
+🙏 <b>致谢</b>
+• <b>Qedix by Qohere</b>（<a href="https://github.com/qedix">@qedix</a> — <a href="https://qedix.qohere.ai">qedix.qohere.ai</a>）：反馈管理代理与边缘路由请求路径及方法处理问题
+• <a href="https://github.com/naroSEC">@naroSEC</a>：反馈插件代理请求体大小限制与流读取处理问题
+• <a href="https://github.com/a12110">@a12110</a> · <a href="https://github.com/MariaPaypoint">@MariaPaypoint</a> · <a href="https://github.com/bogorad">@bogorad</a> · <a href="https://github.com/Bob6474">@Bob6474</a>：提供生产环境问题反馈与诊断线索
+• <a href="https://github.com/beimou888">@beimou888</a>：贡献账号筛选排序、缺失模型清理、局部凭据查询、Codex 巡检窗口与 Effort 定价/监控改进
+
+💬 <b>欢迎体验与反馈</b>
+• 问题与建议：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a>
+• Telegram 群：<a href="https://t.me/cpa_mp">https://t.me/cpa_mp</a>
+• QQ 群：<a href="https://qm.qq.com/q/p75iBd47Xc">https://qm.qq.com/q/p75iBd47Xc</a>
+
+📖 <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.6/docs/release-notes/v2.0.0-beta.6-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.6/docs/release-notes/v2.0.0-beta.6-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.6/docs/release-notes/v2.0.0-beta.6-ja.md">日本語</a> · <a href="https://cpamp-docs.seakee.dev/next/operations/update.html">v2 更新指南</a> · <a href="https://cpamp-docs.seakee.dev/next/deployment/native.html">原生部署指南</a> · <a href="https://cpamp-docs.seakee.dev/next/">v2 文档</a>

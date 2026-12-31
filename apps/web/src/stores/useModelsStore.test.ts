@@ -1,24 +1,56 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { modelsApi } from '@/services/api/models';
-import { useModelsStore } from './useModelsStore';
 import type { ModelInfo } from '@/utils/models';
+import { useModelsStore } from './useModelsStore';
 
-vi.mock('@/services/api/models', () => ({ modelsApi: { fetchModels: vi.fn() } }));
-const deferred = () => {
-  let resolve!: (value: ModelInfo[]) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<ModelInfo[]>((yes, no) => {
-    resolve = yes;
-    reject = no;
+vi.mock('@/services/api/models', () => ({
+  modelsApi: {
+    fetchModels: vi.fn(),
+  },
+}));
+
+describe('useModelsStore', () => {
+  beforeEach(() => {
+    useModelsStore.getState().clearCache();
+    vi.mocked(modelsApi.fetchModels).mockReset();
+    vi.mocked(modelsApi.fetchModels).mockResolvedValue([{ name: 'gpt-test' }]);
   });
-  return { promise, resolve, reject };
-};
+
+  it('passes the Fresh admin credential to the embedded model bridge and scopes its cache', async () => {
+    const store = useModelsStore.getState();
+
+    await store.fetchModels('/console/api/v2/cpamp', undefined, false, 'admin-one');
+    expect(modelsApi.fetchModels).toHaveBeenCalledWith('/console/api/v2/cpamp', undefined, {
+      Authorization: 'Bearer admin-one',
+    });
+
+    await useModelsStore
+      .getState()
+      .fetchModels('/console/api/v2/cpamp', undefined, false, 'admin-one');
+    expect(modelsApi.fetchModels).toHaveBeenCalledTimes(1);
+
+    await useModelsStore
+      .getState()
+      .fetchModels('/console/api/v2/cpamp', undefined, false, 'admin-two');
+    expect(modelsApi.fetchModels).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe('model list revalidation', () => {
   beforeEach(() => {
     useModelsStore.getState().clearCache();
     vi.mocked(modelsApi.fetchModels).mockReset();
   });
+
+  const deferred = () => {
+    let resolve!: (value: ModelInfo[]) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<ModelInfo[]>((yes, no) => {
+      resolve = yes;
+      reject = no;
+    });
+    return { promise, resolve, reject };
+  };
 
   it('retains the last successful list during pending and failed refreshes', async () => {
     vi.mocked(modelsApi.fetchModels).mockResolvedValueOnce([{ name: 'old' }]);
@@ -34,8 +66,8 @@ describe('model list revalidation', () => {
   });
 
   it('clears old scope data immediately and ignores its late response', async () => {
-    const old = deferred(),
-      next = deferred();
+    const old = deferred();
+    const next = deferred();
     vi.mocked(modelsApi.fetchModels)
       .mockResolvedValueOnce([{ name: 'initial' }])
       .mockReturnValueOnce(old.promise)

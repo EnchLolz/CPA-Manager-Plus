@@ -1,5 +1,5 @@
+import axios from 'axios';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-
 const { mocks } = vi.hoisted(() => ({
   mocks: {
     request: vi.fn(),
@@ -16,7 +16,7 @@ vi.mock('./apiCall', async (importOriginal) => {
   };
 });
 
-import { modelsApi } from './models';
+import { getDiscoveryCompleteness, isGatewayPendingError, modelsApi } from './models';
 
 const successfulResult = (body: unknown) => ({
   statusCode: 200,
@@ -28,6 +28,27 @@ const successfulResult = (body: unknown) => ({
 
 beforeEach(() => {
   mocks.request.mockReset();
+});
+
+describe('gateway availability errors', () => {
+  it('recognizes the expected closed-gateway response without treating other 503s as pending', () => {
+    expect(
+      isGatewayPendingError(
+        Object.assign(new Error('gateway pending configuration'), { status: 503 })
+      )
+    ).toBe(true);
+    expect(
+      isGatewayPendingError(
+        Object.assign(new Error('Request failed with status code 503'), {
+          status: 503,
+          data: 'gateway pending configuration',
+        })
+      )
+    ).toBe(true);
+    expect(
+      isGatewayPendingError(Object.assign(new Error('upstream unavailable'), { status: 503 }))
+    ).toBe(false);
+  });
 });
 
 describe('modelsApi request-level proxy', () => {
@@ -82,6 +103,45 @@ describe('modelsApi request-level proxy', () => {
     );
     expect(mocks.request).toHaveBeenCalledWith(
       expect.objectContaining({ header: { Authorization: 'Basic custom-auth' } })
+    );
+  });
+
+  it('trims API keys in fetchModelsViaApiCall and omits Authorization for empty or whitespace-only keys', async () => {
+    mocks.request.mockResolvedValue(successfulResult({ data: [{ id: 'trimmed-model' }] }));
+
+    await modelsApi.fetchModelsViaApiCall('https://keyless.example.com/v1', '');
+    expect(mocks.request).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        url: 'https://keyless.example.com/v1/models',
+        header: undefined,
+      })
+    );
+
+    await modelsApi.fetchModelsViaApiCall(
+      'https://keyless.example.com/v1',
+      '   ',
+      {},
+      'auth-keyless',
+      undefined,
+      true
+    );
+    expect(mocks.request).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        authIndex: 'auth-keyless',
+        url: 'https://keyless.example.com/v1/models',
+        header: undefined,
+      })
+    );
+
+    await modelsApi.fetchModelsViaApiCall('https://keyed.example.com/v1', '  sk-padded-key  ');
+    expect(mocks.request).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({
+        url: 'https://keyed.example.com/v1/models',
+        header: { Authorization: 'Bearer sk-padded-key' },
+      })
     );
   });
 
@@ -187,7 +247,6 @@ describe('modelsApi request-level proxy', () => {
   );
 });
 
-
 describe('Claude model discovery authentication', () => {
   it('uses x-api-key for Anthropic first-party API keys', async () => {
     mocks.request.mockResolvedValueOnce(successfulResult({ data: [{ id: 'claude-1' }] }));
@@ -272,5 +331,215 @@ describe('Claude model discovery authentication', () => {
       })
     );
     expect(mocks.request.mock.calls[0]?.[0]?.header).not.toHaveProperty('x-api-key');
+  });
+});
+
+describe('modelsApi.refreshUpstreamModels', () => {
+  it('posts to /v8/management/models/refresh with Bearer management key for both Full Web and standalone CPA bases', async () => {
+    const postSpy = vi.spyOn(axios, 'post').mockResolvedValue({ data: { status: 'ok' } });
+    try {
+      await modelsApi.refreshUpstreamModels('/console/api/v2/cpamp', '  admin-key  ');
+      expect(postSpy).toHaveBeenNthCalledWith(
+        1,
+        '/console/api/v2/cpamp/v8/management/models/refresh',
+        undefined,
+        { headers: { Authorization: 'Bearer admin-key' } }
+      );
+
+      await modelsApi.refreshUpstreamModels('http://127.0.0.1:8317/v0/management', 'mgmt-secret');
+      expect(postSpy).toHaveBeenNthCalledWith(
+        2,
+        'http://127.0.0.1:8317/v8/management/models/refresh',
+        undefined,
+        { headers: { Authorization: 'Bearer mgmt-secret' } }
+      );
+
+      await modelsApi.refreshUpstreamModels('/console/api/v2/cpamp/v8/management/', 'admin-key');
+      expect(postSpy).toHaveBeenNthCalledWith(
+        3,
+        '/console/api/v2/cpamp/v8/management/models/refresh',
+        undefined,
+        { headers: { Authorization: 'Bearer admin-key' } }
+      );
+
+      await expect(
+        modelsApi.refreshUpstreamModels('//evil.example/v8/management', 'admin-key')
+      ).rejects.toThrow('Invalid base url');
+      expect(postSpy).toHaveBeenCalledTimes(3);
+    } finally {
+      postSpy.mockRestore();
+    }
+  });
+
+  it('attaches withCredentials only for exact same-origin requests when edge-auth opt-in is enabled', async () => {
+    vi.stubGlobal('window', { location: new URL('https://manager.example/console') });
+    vi.stubGlobal('document', {
+      querySelector: (selector: string) =>
+        selector === 'meta[name="cpamp-edge-auth-same-origin-cookies"]'
+          ? { getAttribute: (name: string) => (name === 'content' ? 'true' : null) }
+          : null,
+    });
+    const getSpy = vi.spyOn(axios, 'get').mockResolvedValue({ data: { data: [] } });
+    const postSpy = vi.spyOn(axios, 'post').mockResolvedValue({ data: { status: 'ok' } });
+    try {
+      await modelsApi.fetchModels('https://manager.example/console/api/v2/cpamp', 'admin-key');
+      expect(getSpy).toHaveBeenCalledWith(
+        'https://manager.example/console/api/v2/cpamp/v1/models',
+        {
+          headers: { Authorization: 'Bearer admin-key' },
+          withCredentials: true,
+        }
+      );
+
+      await modelsApi.fetchModels('https://other.example', 'admin-key');
+      expect(getSpy).toHaveBeenNthCalledWith(2, 'https://other.example/v1/models', {
+        headers: { Authorization: 'Bearer admin-key' },
+      });
+
+      await modelsApi.refreshUpstreamModels('/console/api/v2/cpamp', 'admin-key');
+      expect(postSpy).toHaveBeenCalledWith(
+        '/console/api/v2/cpamp/v8/management/models/refresh',
+        undefined,
+        {
+          headers: { Authorization: 'Bearer admin-key' },
+          withCredentials: true,
+        }
+      );
+
+      await modelsApi.refreshUpstreamModels('http://127.0.0.1:8317/v0/management', 'mgmt-secret');
+      expect(postSpy).toHaveBeenNthCalledWith(
+        2,
+        'http://127.0.0.1:8317/v8/management/models/refresh',
+        undefined,
+        {
+          headers: { Authorization: 'Bearer mgmt-secret' },
+        }
+      );
+    } finally {
+      getSpy.mockRestore();
+      postSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('modelsApi discovery completeness metadata', () => {
+  beforeEach(() => {
+    mocks.request.mockReset();
+  });
+
+  it('marks Claude paginated responses with has_more=true as partial and has_more=false as complete', async () => {
+    mocks.request.mockResolvedValueOnce(
+      successfulResult({ data: [{ id: 'claude-sonnet-4-5' }], has_more: true })
+    );
+    const partial = await modelsApi.fetchClaudeModelsViaApiCall(
+      'https://api.anthropic.com',
+      'sk-ant-1'
+    );
+    expect(getDiscoveryCompleteness(partial)).toBe('partial');
+
+    mocks.request.mockResolvedValueOnce(
+      successfulResult({ data: [{ id: 'claude-sonnet-4-5' }], has_more: false })
+    );
+    const complete = await modelsApi.fetchClaudeModelsViaApiCall(
+      'https://api.anthropic.com',
+      'sk-ant-2'
+    );
+    expect(getDiscoveryCompleteness(complete)).toBe('complete');
+  });
+
+  it('marks OpenAI single-page list without pagination markers as unknown and error/truncated payloads as partial', async () => {
+    mocks.request.mockResolvedValueOnce(
+      successfulResult({ object: 'list', data: [{ id: 'gpt-4.1' }] })
+    );
+    const unknown = await modelsApi.fetchModelsViaApiCall('https://api.example.com/v1', 'sk-1');
+    expect(getDiscoveryCompleteness(unknown)).toBe('unknown');
+
+    mocks.request.mockResolvedValueOnce(
+      successfulResult({ data: [{ id: 'gpt-4.1' }], has_more: true })
+    );
+    const truncated = await modelsApi.fetchModelsViaApiCall('https://api.example.com/v1', 'sk-2');
+    expect(getDiscoveryCompleteness(truncated)).toBe('partial');
+
+    mocks.request.mockResolvedValueOnce(
+      successfulResult({ error: { message: 'upstream degraded' } })
+    );
+    const malformed = await modelsApi.fetchModelsViaApiCall('https://api.example.com/v1', 'sk-3');
+    expect(getDiscoveryCompleteness(malformed)).toBe('partial');
+  });
+
+  it('marks Gemini pagination as partial on abnormal HTTP 200 second page ({error} or missing models/data)', async () => {
+    // Valid page 1 + HTTP 200 error payload on page 2
+    mocks.request
+      .mockResolvedValueOnce(
+        successfulResult({ models: [{ name: 'models/gemini-2.5-flash' }], nextPageToken: 'tok-2' })
+      )
+      .mockResolvedValueOnce(
+        successfulResult({ error: { code: 429, message: 'quota exhausted' } })
+      );
+    const withErrorPage = await modelsApi.fetchGeminiModelsViaApiCall(
+      'https://generativelanguage.googleapis.com',
+      'gk-err-page2'
+    );
+    expect(withErrorPage).toEqual([{ name: 'gemini-2.5-flash' }]);
+    expect(getDiscoveryCompleteness(withErrorPage)).toBe('partial');
+
+    // Valid page 1 + HTTP 200 empty object without models/data array on page 2
+    mocks.request
+      .mockResolvedValueOnce(
+        successfulResult({ models: [{ name: 'models/gemini-2.5-flash' }], nextPageToken: 'tok-2' })
+      )
+      .mockResolvedValueOnce(successfulResult({}));
+    const withMissingCollection = await modelsApi.fetchGeminiModelsViaApiCall(
+      'https://generativelanguage.googleapis.com',
+      'gk-empty-obj-page2'
+    );
+    expect(withMissingCollection).toEqual([{ name: 'gemini-2.5-flash' }]);
+    expect(getDiscoveryCompleteness(withMissingCollection)).toBe('partial');
+  });
+
+  it('marks Gemini pagination as partial on actual 20-page truncation, cyclic nextPageToken, and complete when exhausted', async () => {
+    // Actual 20-page truncation: all 20 pages return valid models and a distinct nextPageToken
+    for (let page = 0; page < 20; page += 1) {
+      mocks.request.mockResolvedValueOnce(
+        successfulResult({
+          models: [{ name: `models/gemini-page-${page + 1}` }],
+          nextPageToken: `tok-${page + 1}`,
+        })
+      );
+    }
+    const capped = await modelsApi.fetchGeminiModelsViaApiCall(
+      'https://generativelanguage.googleapis.com',
+      'gk-20-pages'
+    );
+    expect(mocks.request).toHaveBeenCalledTimes(20);
+    expect(capped).toHaveLength(20);
+    expect(getDiscoveryCompleteness(capped)).toBe('partial');
+
+    mocks.request.mockReset();
+
+    // Cyclic page token
+    mocks.request
+      .mockResolvedValueOnce(
+        successfulResult({ models: [{ name: 'models/gemini-2.5-flash' }], nextPageToken: 'tok-a' })
+      )
+      .mockResolvedValueOnce(
+        successfulResult({ models: [{ name: 'models/gemini-2.5-pro' }], nextPageToken: 'tok-a' })
+      );
+    const cyclic = await modelsApi.fetchGeminiModelsViaApiCall(
+      'https://generativelanguage.googleapis.com',
+      'gk-cyclic'
+    );
+    expect(getDiscoveryCompleteness(cyclic)).toBe('partial');
+
+    // Normal completion
+    mocks.request.mockResolvedValueOnce(
+      successfulResult({ models: [{ name: 'models/gemini-2.5-flash' }] })
+    );
+    const complete = await modelsApi.fetchGeminiModelsViaApiCall(
+      'https://generativelanguage.googleapis.com',
+      'gk-complete'
+    );
+    expect(getDiscoveryCompleteness(complete)).toBe('complete');
   });
 });

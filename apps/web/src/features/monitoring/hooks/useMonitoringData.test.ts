@@ -11,7 +11,6 @@ import {
   mergeMonitoringEventsPageItems,
   resolveMonitoringDisplayEventItems,
   resolveMonitoringPresentationSnapshot,
-  resetMonitoringEventsPageCursor,
   withoutMonitoringSnapshotEvents,
   type MonitoringEventRow,
   type MonitoringPresentationSnapshot,
@@ -20,7 +19,6 @@ import {
   buildAccountRowsFromAnalytics,
   buildApiKeyRowsFromAnalytics,
 } from '../model/analyticsAdapters';
-import { buildMonitoringCenterAnalyticsInclude } from '../model/monitoringAnalyticsModel';
 import { buildMonitoringAccountRowId } from '../model/accountIdentity';
 import type { MonitoringAnalyticsEventRow } from '@/services/api/usageService';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
@@ -84,17 +82,6 @@ const createPresentationSnapshot = (id: string): MonitoringPresentationSnapshot 
   const row = createMonitoringEventRow({ id });
   return {
     summary: buildMonitoringSummary([row]),
-    coverage: {
-      scope: 'time_range',
-      mode: 'mixed',
-      raw_complete: false,
-      core_aggregate_used: true,
-      raw_event_count: 1,
-      raw_deleted_event_count: id.length,
-      min_deleted_timestamp_ms: 1,
-      max_deleted_timestamp_ms: 2,
-      fidelity_limitations: [],
-    },
     timeline: [{ label: id, requests: 1, tokens: row.totalTokens, cost: row.totalCost }],
     timelineGranularity: 'hour',
     hourlyDistribution: [],
@@ -556,6 +543,81 @@ describe('buildApiKeyDisplayMap', () => {
     expect(map.get(apiKeyHash)?.label).toContain('**');
     expect(map.get(apiKeyHash)?.label).not.toContain('secret-value');
   });
+
+  it('formats v2 manager directory entries with real masked previews, origin defaults, revoked state, and zero copyValue', () => {
+    const map = buildApiKeyDisplayMap(
+      ['cpamp_sk_…ignored', 'sk-****masked'],
+      [
+        {
+          apiKeyHash: 'hash-named',
+          alias: 'Production',
+          apiKeyId: 'key_prod',
+          maskedPreview: 'cpamp_sk_…2f85',
+          origin: 'workspace',
+          lifecycle: 'active',
+        },
+        {
+          apiKeyHash: 'hash-installer',
+          alias: '',
+          apiKeyId: 'key_init',
+          maskedPreview: 'sk-…1234',
+          origin: 'installer',
+          lifecycle: 'active',
+        },
+        {
+          apiKeyHash: 'hash-adopted',
+          alias: '',
+          apiKeyId: 'key_adopt',
+          maskedPreview: '…5678',
+          origin: 'adopted',
+          lifecycle: 'active',
+        },
+        {
+          apiKeyHash: 'hash-unnamed',
+          alias: '',
+          apiKeyId: 'key_anon',
+          maskedPreview: 'cpamp_sk_…9abc',
+          origin: 'workspace',
+          lifecycle: 'active',
+        },
+        {
+          apiKeyHash: 'hash-revoked',
+          alias: 'Production',
+          apiKeyId: 'key_prod',
+          maskedPreview: 'cpamp_sk_…old1',
+          origin: 'workspace',
+          lifecycle: 'superseded',
+        },
+      ],
+      'en'
+    );
+
+    expect(map.has(sha256Hex('cpamp_sk_…ignored'))).toBe(false);
+    expect(map.has(sha256Hex('sk-****masked'))).toBe(false);
+    expect(map.get('hash-named')).toMatchObject({
+      label: 'Production',
+      masked: 'cpamp_sk_…2f85',
+      displayName: 'Production (cpamp_sk_…2f85)',
+      apiKeyId: 'key_prod',
+      maskedPreview: 'cpamp_sk_…2f85',
+    });
+    expect(map.get('hash-named')?.copyValue).toBeUndefined();
+    expect(map.get('hash-installer')?.displayName).toBe('Installer (sk-…1234)');
+    expect(map.get('hash-adopted')?.displayName).toBe('Adopted (…5678)');
+    expect(map.get('hash-unnamed')).toMatchObject({
+      label: 'cpamp_sk_…9abc',
+      masked: 'cpamp_sk_…9abc',
+      displayName: 'cpamp_sk_…9abc',
+    });
+    expect(map.get('hash-revoked')).toMatchObject({
+      label: 'Production',
+      masked: 'cpamp_sk_…old1',
+      displayName: 'Production (cpamp_sk_…old1) · Revoked',
+      isRevoked: true,
+      lifecycle: 'superseded',
+    });
+    expect(map.get('hash-revoked')?.copyValue).toBeUndefined();
+  });
 });
 
 describe('buildApiKeyRows', () => {
@@ -634,24 +696,27 @@ describe('buildApiKeyRows', () => {
 
 describe('buildRangeFilteredRows', () => {
   it('matches a raw api key search through its hash without breaking text search', () => {
+    const nowMs = Date.now();
     const rows = [
       createMonitoringEventRow({
         id: 'hash-a',
         apiKeyHash: 'hash-a',
         searchText: 'hash-a team a',
+        timestampMs: nowMs - 60_000,
       }),
       createMonitoringEventRow({
         id: 'hash-b',
         apiKeyHash: 'hash-b',
         searchText: 'hash-b team b',
+        timestampMs: nowMs - 60_000,
       }),
     ];
 
-    expect(buildRangeFilteredRows(rows, 'all', null, 'team b', '').map((row) => row.id)).toEqual([
+    expect(buildRangeFilteredRows(rows, 'this_month', null, 'team b', '').map((row) => row.id)).toEqual([
       'hash-b',
     ]);
     expect(
-      buildRangeFilteredRows(rows, 'all', null, 'unmatched raw key', 'hash-a').map((row) => row.id)
+      buildRangeFilteredRows(rows, 'this_month', null, 'unmatched raw key', 'hash-a').map((row) => row.id)
     ).toEqual(['hash-a']);
   });
 
@@ -670,10 +735,9 @@ describe('buildRangeFilteredRows', () => {
         createMonitoringEventRow({ id: 'today-start', timestampMs: todayStartMs }),
       ];
 
-      expect(buildRangeFilteredRows(rows, 'yesterday', null, '').map((row) => row.id)).toEqual([
-        'yesterday-start',
-        'yesterday-end',
-      ]);
+      expect(
+        buildRangeFilteredRows(rows, 'yesterday', null, '').map((row) => row.id)
+      ).toEqual(['yesterday-start', 'yesterday-end']);
     } finally {
       vi.useRealTimers();
     }
@@ -893,7 +957,6 @@ describe('withoutMonitoringSnapshotEvents', () => {
     const cached = withoutMonitoringSnapshotEvents(snapshot);
 
     expect(cached.summary).toBe(snapshot.summary);
-    expect(cached.coverage).toBe(snapshot.coverage);
     expect(cached.filteredRows).toEqual([]);
     expect(cached.eventsLoadedCount).toBe(0);
     expect(cached.eventsTotalCount).toBe(0);
@@ -1039,71 +1102,23 @@ describe('resolveMonitoringPresentationSnapshot', () => {
     expect(result.hasPresentationSnapshot).toBe(true);
     expect(result.usingSnapshotFallback).toBe(false);
   });
-});
 
-describe('resetMonitoringEventsPageCursor and tab pagination lifecycle', () => {
-  it('resets pagination cursor when leaving realtime tab and uses null cursor on re-entering realtime', () => {
-    // 1. In Realtime tab, pagination cursor has been advanced via load more
-    const realtimeState = {
-      scopeKey: '{"range":"1h"}',
-      beforeMs: 1_800_000_000_000,
-      beforeId: 1042,
-      items: [
-        {
-          id: 1042,
-          event_hash: 'hash-1',
-          timestamp_ms: 1_800_000_000_000,
-          created_at_ms: 1_800_000_000_000,
-          model: 'gpt-4o',
-          endpoint: '/v1/chat/completions',
-          status_code: 200,
-          failed: 0,
-        } as unknown as MonitoringAnalyticsEventRow,
-      ],
-      hasMore: true,
-      loadingMore: true,
-      lastPageKey: 'page-1',
-    };
-
-    // 2. User switches to Accounts or API Keys tab -> cursor is reset while preserving items & metadata
-    const switchedState = resetMonitoringEventsPageCursor(realtimeState);
-    expect(switchedState.beforeMs).toBeNull();
-    expect(switchedState.beforeId).toBeNull();
-    expect(switchedState.loadingMore).toBe(false);
-    expect(switchedState.items).toBe(realtimeState.items);
-    expect(switchedState.hasMore).toBe(true);
-
-    // On non-realtime tabs, buildMonitoringCenterAnalyticsInclude does NOT include events_page
-    const accountsInclude = buildMonitoringCenterAnalyticsInclude('accounts', 'hour', {
-      limit: 500,
-      before_ms: switchedState.beforeMs,
-      before_id: switchedState.beforeId,
+  it('retains event rows from lastStableSnapshot when a stripped cached scope is used during transition', () => {
+    const computed = createPresentationSnapshot('computed-transition');
+    const stable = createPresentationSnapshot('stable-all');
+    const strippedCached = withoutMonitoringSnapshotEvents(createPresentationSnapshot('cached-key'));
+    const result = resolveMonitoringPresentationSnapshot({
+      computedSnapshot: computed,
+      scopeKey: 'key-1',
+      dataStale: true,
+      cachedSnapshots: new Map([['key-1', strippedCached]]),
+      lastStableSnapshot: stable,
     });
-    expect(accountsInclude.events_page).toBeUndefined();
 
-    // 3. User re-enters Realtime tab -> initial request must use null cursor (root page)
-    const realtimeReentryInclude = buildMonitoringCenterAnalyticsInclude('realtime', 'hour', {
-      limit: 500,
-      before_ms: switchedState.beforeMs,
-      before_id: switchedState.beforeId,
-    });
-    expect(realtimeReentryInclude.events_page).toEqual({
-      limit: 500,
-      before_ms: null,
-      before_id: null,
-    });
-  });
-
-  it('preserves already-clean cursor states', () => {
-    const cleanState = {
-      scopeKey: '{"range":"1h"}',
-      beforeMs: null,
-      beforeId: null,
-      items: [],
-      hasMore: false,
-      loadingMore: false,
-      lastPageKey: '',
-    };
-    expect(resetMonitoringEventsPageCursor(cleanState)).toBe(cleanState);
+    expect(result.hasPresentationSnapshot).toBe(true);
+    expect(result.usingSnapshotFallback).toBe(true);
+    expect(result.snapshot.summary).toBe(strippedCached.summary);
+    expect(result.snapshot.filteredRows).toBe(stable.filteredRows);
+    expect(result.snapshot.eventsTotalCount).toBe(stable.eventsTotalCount);
   });
 });

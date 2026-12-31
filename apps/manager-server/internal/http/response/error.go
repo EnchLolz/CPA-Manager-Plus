@@ -37,14 +37,48 @@ func SetupErrorStatus(err error) int {
 func ManagerConfigErrorStatus(err error) int {
 	message := err.Error()
 	switch {
+	case strings.Contains(message, "external credential gate wait cancelled"):
+		return 499
 	case strings.Contains(message, "connection setup is managed by environment variables"),
+		strings.Contains(message, "retention settings are managed by environment variables"),
 		strings.Contains(message, "locked by environment variable"):
 		return http.StatusConflict
-	case strings.Contains(message, "CPA connection is already bound"):
+	case strings.Contains(message, "CPA connection is already bound"),
+		strings.Contains(message, "external cpa target moved"),
+		strings.Contains(message, "external cpa version unsupported"),
+		strings.Contains(message, "collector retention probe snapshot is stale"):
 		return http.StatusConflict
+	case strings.Contains(message, "external cpa authority unavailable"),
+		strings.Contains(message, "external cpa rejection state unavailable"):
+		return http.StatusServiceUnavailable
 	case strings.Contains(message, "cpaBaseUrl and managementKey are required"),
 		strings.Contains(message, "CPA redis-usage-queue-retention-seconds"),
 		strings.Contains(message, "pollIntervalMs must be less than or equal"),
+		strings.Contains(message, "retentionDays must be between"),
+		strings.Contains(message, "batchSize must be"),
+		strings.Contains(message, "pollIntervalMs must be"),
+		strings.Contains(message, "queryLimit must be"),
+		strings.Contains(message, "collectorMode must be"),
+		strings.Contains(message, "popSide must be"),
+		strings.Contains(message, "queue must not be empty"),
+		strings.Contains(message, "collector patch requires at least one field"),
+		strings.Contains(message, "retention patch requires at least one field"),
+		strings.Contains(message, "codexInspection patch requires at least one field"),
+		strings.Contains(message, "codexInspection schedule patch requires at least one field"),
+		strings.Contains(message, "workers must be greater than 0"),
+		strings.Contains(message, "deleteWorkers must be greater than 0"),
+		strings.Contains(message, "timeout must be greater than 0"),
+		strings.Contains(message, "retries must be 0 or greater"),
+		strings.Contains(message, "sampleSize must be 0 or greater"),
+		strings.Contains(message, "usedPercentThreshold must be"),
+		strings.Contains(message, "quotaWindowMode must be"),
+		strings.Contains(message, "autoActionMode must be"),
+		strings.Contains(message, "schedule.mode must be"),
+		strings.Contains(message, "schedule.intervalMinutes must be greater than 0"),
+		strings.Contains(message, "invalid schedule time point"),
+		strings.Contains(message, "schedule.timePoints must not be empty when schedule.mode is time_points"),
+		strings.Contains(message, "unsupported inspection target type"),
+		strings.Contains(message, "at least one inspection target type is required"),
 		strings.Contains(message, "invalid time zone"):
 		return http.StatusBadRequest
 	case strings.Contains(message, "management API validation failed"),
@@ -71,8 +105,12 @@ func UsageServiceErrorCode(err error) string {
 	switch {
 	case strings.Contains(message, "connection setup is managed by environment variables"):
 		return "connection_env_managed"
+	case strings.Contains(message, "retention settings are managed by environment variables"):
+		return "retention_env_managed"
 	case strings.Contains(message, "locked by environment variable"):
 		return "account_processing_policy_env_locked"
+	case strings.Contains(message, "collectorMode must be subscribe in embedded runtime mode"):
+		return "embedded_collector_mode_locked"
 	case strings.Contains(message, "CPA connection is already bound"):
 		return "cpa_connection_already_bound"
 	case strings.Contains(message, "cpaBaseUrl and managementKey are required when request monitoring is enabled"):
@@ -109,8 +147,23 @@ func UsageServiceErrorCode(err error) string {
 		return "api_key_alias_duplicate"
 	case strings.Contains(message, "model price structure cannot change after archived raw usage has been deleted"):
 		return "model_price_structure_locked_by_usage_archive"
+	case strings.Contains(message, "model price changed concurrently"):
+		return "model_price_association_conflict"
+	case strings.Contains(message, "selected models.dev candidate is stale or unavailable"):
+		return "model_price_candidate_stale"
 	case strings.Contains(message, "model price sync failed"):
 		return "model_price_sync_failed"
+	case strings.Contains(message, "external credential gate wait cancelled"):
+		return "external_credential_wait_cancelled"
+	case strings.Contains(message, "external cpa target moved"):
+		return "external_target_moved"
+	case strings.Contains(message, "external cpa version unsupported"):
+		return "external_cpa_version_unsupported"
+	case strings.Contains(message, "external cpa authority unavailable"),
+		strings.Contains(message, "external cpa rejection state unavailable"):
+		return "external_cpa_authority_unavailable"
+	case strings.Contains(message, "collector retention probe snapshot is stale"):
+		return "collector_probe_stale"
 	case strings.Contains(message, "method not allowed"):
 		return "method_not_allowed"
 	default:

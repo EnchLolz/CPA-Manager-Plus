@@ -1,5 +1,5 @@
 import type { TFunction } from 'i18next';
-import type { CodexQuotaState, QuotaResetAccuracy, XaiQuotaState } from '@/types';
+import type { CodexQuotaState, GenericQuotaState, QuotaResetAccuracy, XaiQuotaState } from '@/types';
 import { getSortedCodexResetCreditExpiries } from '@/components/quota/quotaConfigs';
 import type {
   AccountActionCandidate,
@@ -14,7 +14,13 @@ import type {
 import type { AuthFileCodexStatusSummary } from '@/features/authFiles/model/credentialStatus';
 import { isValidQuotaResetAtMs } from '@/utils/quota/formatters';
 import { isCodexMainQuotaWindow } from '@/utils/quota/codexQuota';
+import { resolveGenericQuotaPlanType } from '@/utils/quota/genericQuota';
 import { sumRecentRequests, type RecentRequestBucket } from '@/utils/recentRequests';
+import {
+  resolveAntigravityActionLink,
+  type AntigravityErrorActionLink,
+  type AntigravityQuotaValidation,
+} from '@/utils/antigravityErrorLinks';
 import type { AccountRow } from './accountRows';
 import {
   buildAccountListItem,
@@ -34,9 +40,14 @@ import {
 import {
   AccountQuotaBoundaryAccuracy,
   AccountQuotaCycleDefinition,
+  type AccountQuotaAccountingCycleDefinition,
+  type AccountQuotaForecastSegmentDefinition,
 } from './accountQuotaWindowDefinitions';
-import type { WindowUsageForecast } from './estimateWindowUsage';
-import { resolveAccountQuotaWindowUsageAndForecast } from './accountQuotaWindowUsagePresentation';
+import type { WindowUsageForecast, WindowUsageForecastMetrics } from './estimateWindowUsage';
+import {
+  resolveAccountQuotaWindowUsageAndForecast,
+  type AccountQuotaForecastState,
+} from './accountQuotaWindowUsagePresentation';
 import { accountOperationalItemMatchesRow } from './accountOperationalScope';
 import {
   buildAccountRecommendation,
@@ -46,15 +57,26 @@ import {
 } from './quotaRecommendations';
 import type { UsageValueRow, UsageValueSource } from './usageValueRows';
 import { getPlanPresentation, resolveAuthFilePlanType, type PlanPresentation } from '@/utils/plans';
-import { buildAccountSubscriptionPresentation } from './accountSubscriptionPresentation';
+import {
+  buildAccountSubscriptionPresentation,
+  parseValidSubscriptionUntilMs,
+} from './accountSubscriptionPresentation';
+import {
+  getSiwcBindingStatus,
+  readSiwcExpiresAtForDisplay,
+  supportsSiwcBinding,
+} from '@/entities/accounts/siwcBinding';
 import {
   classifyAccountCredentialStatusEvidence,
   getAccountRequestCredentialEvidence,
   isAccountCredentialStatusProblemCurrent,
+  isAccountCredentialStatusSupersededByPositiveEvidence,
   isAccountInspectionAuthenticationFailure,
   isAccountInspectionHealthyEvidence,
   isAccountRequestCredentialEvidenceCurrent,
+  isAccountQuotaRefreshEvidenceSuperseded,
   isAccountRequestHealthEvidenceCurrent,
+  type AccountRequestHealthEvidence,
   mergeAccountRequestEvidenceInputs,
   resolveAccountRequestHealthEvidence,
   type AccountRequestEvidenceDirection,
@@ -107,6 +129,9 @@ export interface AccountDetailQuotaWindowInput extends Omit<
   deactivatedAtMs?: number | null;
   currentCycle?: AccountQuotaCycleDefinition | null;
   previousCycle?: AccountQuotaCycleDefinition | null;
+  accountingCycle?: AccountQuotaAccountingCycleDefinition | null;
+  forecastSegment?: AccountQuotaForecastSegmentDefinition | null;
+  snapshotUnavailable?: boolean;
 }
 
 export interface AccountDetailWindowUsageSummary {
@@ -123,6 +148,7 @@ export interface AccountDetailWindowUsageSummary {
   syncStatus: string;
   scopeMatchStatus: string;
   unmatchedRequests: number;
+  coverageIncomplete?: boolean;
 }
 
 export interface AccountDetailQuotaWindow extends Omit<
@@ -136,11 +162,17 @@ export interface AccountDetailQuotaWindow extends Omit<
   previousUsage: AccountDetailWindowUsageSummary | null;
   previousPeriod: 'previous' | 'previous_equal_range' | null;
   forecast: WindowUsageForecast | null;
+  forecastState: AccountQuotaForecastState;
+  forecastRemaining?: WindowUsageForecastMetrics | null;
+  forecastObservedAtMs?: number | null;
 }
 
 export interface AccountDetailResetCreditExpiry {
   id: string;
   expiresAtMs: number;
+  grantedAtMs?: number | null;
+  title?: string | null;
+  description?: string | null;
 }
 
 export interface AccountDetailActionCandidateSummary {
@@ -234,6 +266,7 @@ export interface AccountDetailOverviewDecision {
   observedAtMs: number | null;
   basisLabelKey: string;
   targetTab: AccountDetailOverviewTargetTab;
+  actionLink?: AntigravityErrorActionLink | null;
 }
 
 export interface AccountDetailOverviewCapacity {
@@ -261,6 +294,7 @@ export interface AccountDetailOverviewRecentStatus {
   successRate: number | null;
   recentRequests: RecentRequestBucket[];
   statusMessage: string;
+  actionLink?: AntigravityErrorActionLink | null;
 }
 
 export interface AccountDetailOverviewActivity {
@@ -323,6 +357,10 @@ export interface AccountDetailViewModel {
     cooldown: QuotaCooldownInfo | null;
     resetCreditsAvailableCount: number | null;
     resetCreditExpiries: AccountDetailResetCreditExpiry[];
+    error?: string;
+    errorStatus?: number;
+    validation?: AntigravityQuotaValidation;
+    actionLink?: AntigravityErrorActionLink | null;
   };
   auth: {
     fields: AccountDetailField[];
@@ -354,6 +392,8 @@ export interface BuildAccountDetailViewModelOptions {
   valueRow?: UsageValueRow | null;
   codexQuota?: CodexQuotaState | null;
   xaiQuota?: XaiQuotaState | null;
+  genericQuota?: GenericQuotaState | null;
+  snapshotPlanType?: string | null;
   diagnosticsSummary?: MonitoringAnalyticsSummary | null;
   diagnosticsRecentFailure?: MonitoringAnalyticsRecentFailure | null;
   diagnosticsEvents?: MonitoringAnalyticsEventRow[];
@@ -615,16 +655,21 @@ const buildQuotaWindows = (
       window,
       windowUsageByKey
     );
+    const trustedCurrentUsage =
+      window.snapshotUnavailable === true ? null : usagePresentation.currentUsage;
     return {
       ...window,
       providerWindowId: usagePresentation.providerWindowId,
       resetAtMs,
       resetAccuracy: resetAtMs !== null ? (window.resetAccuracy ?? 'unknown') : 'unknown',
-      usage: usagePresentation.currentUsage,
-      currentUsage: usagePresentation.currentUsage,
+      usage: trustedCurrentUsage,
+      currentUsage: trustedCurrentUsage,
       previousUsage: usagePresentation.previousUsage,
       previousPeriod: usagePresentation.previousPeriod,
       forecast: usagePresentation.forecast,
+      forecastRemaining: usagePresentation.forecastRemaining,
+      forecastObservedAtMs: usagePresentation.forecastObservedAtMs,
+      forecastState: usagePresentation.forecastState,
     };
   });
 
@@ -646,8 +691,9 @@ const buildQuotaDiagnostics = (
   const xaiBilling = xaiQuota?.billing;
   const spendControlLimit = row.quota.spendControlIndividualLimit;
   const zeroSpendControlBudget = isZeroSpendControlBudget(row);
-  const quotaErrorGuidance =
-    row.quota.errorStatus === 404
+  const quotaErrorGuidance = row.quota.validation
+    ? null
+    : row.quota.errorStatus === 404
       ? 'common.quota_update_required'
       : row.quota.errorStatus === 403
         ? 'common.quota_check_credential'
@@ -791,16 +837,28 @@ const selectConservativeBlockingWindow = (
   );
 };
 
+const selectActiveOverviewQuotaWindows = <
+  T extends Pick<AccountDetailQuotaWindowInput, 'availability'>,
+>(
+  quotaWindows: T[]
+): T[] => {
+  const activeWindows = quotaWindows.filter(
+    (window) => window.availability !== 'pending_absent' && window.availability !== 'inactive'
+  );
+  return activeWindows.length > 0 ? activeWindows : quotaWindows;
+};
+
 const selectOverviewQuotaWindow = (
   quotaWindows: AccountDetailQuotaWindowInput[],
   healthStatus: AccountListHealthStatusKey
 ) => {
-  if (quotaWindows.length === 0) return null;
-  const windowsWithRemaining = quotaWindows.filter(
+  const effectiveWindows = selectActiveOverviewQuotaWindows(quotaWindows);
+  if (effectiveWindows.length === 0) return null;
+  const windowsWithRemaining = effectiveWindows.filter(
     (window) =>
       typeof window.remainingPercent === 'number' && Number.isFinite(window.remainingPercent)
   );
-  if (windowsWithRemaining.length === 0) return quotaWindows[0];
+  if (windowsWithRemaining.length === 0) return effectiveWindows[0];
   const healthLimitKind = getOverviewHealthLimitKind(healthStatus);
   if (healthLimitKind) {
     const matchingBlockingWindows = windowsWithRemaining.filter(
@@ -944,13 +1002,56 @@ const resolveOverviewDecisionBasis = (
   };
 };
 
+const resolveCurrentCredentialStatusPresentation = (
+  row: AccountRow,
+  requestEvidence: AccountRequestHealthEvidence | null = null
+): {
+  statusMessage: string;
+  actionLink: AntigravityErrorActionLink | null;
+} => {
+  const credentialStatusKind = classifyAccountCredentialStatusEvidence(row);
+  const superseded = isAccountCredentialStatusSupersededByPositiveEvidence(row, requestEvidence);
+  const hasProblemStatusMessage =
+    credentialStatusKind === 'quota' ||
+    (credentialStatusKind === 'credential_failure'
+      ? isAccountCredentialStatusProblemCurrent(row, requestEvidence)
+      : credentialStatusKind === 'transient_failure');
+  const statusMessage = hasProblemStatusMessage ? row.statusMessage : '';
+  const currentTosAppealUrl =
+    row.tosAppealUrl && credentialStatusKind !== 'healthy' && !superseded
+      ? row.tosAppealUrl
+      : undefined;
+  const actionLink = superseded
+    ? null
+    : resolveAntigravityActionLink({
+        tosAppealUrl: currentTosAppealUrl,
+        statusMessage,
+        provider: row.provider,
+      });
+  return { statusMessage, actionLink };
+};
+
 const buildOverviewDecision = (
   row: AccountRow,
   listItem: AccountListPresentationItem,
-  quotaCooldown: QuotaCooldownInfo | null
+  quotaCooldown: QuotaCooldownInfo | null,
+  requestEvidence: AccountRequestHealthEvidence | null = null
 ): AccountDetailOverviewDecision => {
   const basis = resolveOverviewDecisionBasis(row, listItem, quotaCooldown);
-
+  const quotaSuperseded = isAccountQuotaRefreshEvidenceSuperseded(row, requestEvidence);
+  const quotaActionLink =
+    row.quota.status === 'error' && !quotaSuperseded
+      ? resolveAntigravityActionLink({
+          validation: row.quota.validation,
+          errorText: row.quota.error,
+          provider: row.provider,
+        })
+      : null;
+  const credentialActionLink = resolveCurrentCredentialStatusPresentation(
+    row,
+    requestEvidence
+  ).actionLink;
+  const actionLink = quotaActionLink ?? credentialActionLink;
   return {
     status: listItem.health.status,
     labelKey: listItem.health.labelKey,
@@ -959,6 +1060,7 @@ const buildOverviewDecision = (
     observedAtMs: basis.observedAtMs,
     basisLabelKey: basis.labelKey,
     targetTab: 'diagnostics',
+    ...(actionLink ? { actionLink } : {}),
   };
 };
 
@@ -967,10 +1069,16 @@ const buildOverviewCapacity = (
   quotaWindows: AccountDetailQuotaWindowInput[],
   listItem: AccountListPresentationItem
 ): AccountDetailOverviewCapacity => {
-  const groupedAvailability =
-    row.provider === 'antigravity'
+  const effectiveQuotaWindows = selectActiveOverviewQuotaWindows(quotaWindows);
+  const distinctGroupLabels = new Set(
+    effectiveQuotaWindows
+      .map((window) => window.groupLabel?.trim() ?? '')
+      .filter((label) => label.length > 0)
+  );
+  const candidateGroupedAvailability =
+    row.provider === 'antigravity' || distinctGroupLabels.size > 1
       ? summarizeGroupedQuotaAvailability(
-          quotaWindows.map((window) => ({
+          effectiveQuotaWindows.map((window) => ({
             groupLabel: window.groupLabel,
             kind: window.kind,
             remainingPercent: window.remainingPercent,
@@ -979,6 +1087,11 @@ const buildOverviewCapacity = (
             resetAccuracy: window.resetAccuracy,
           }))
         )
+      : null;
+  const groupedAvailability =
+    candidateGroupedAvailability &&
+    (row.provider === 'antigravity' || candidateGroupedAvailability.totalGroupCount > 1)
+      ? candidateGroupedAvailability
       : null;
   const observedAtMs = getQuotaObservedAtMs(row);
 
@@ -997,7 +1110,7 @@ const buildOverviewCapacity = (
           : groupedAvailability.state === 'exhausted'
             ? 'accounts.quota_status_exhausted'
             : 'accounts.quota_status_ok',
-      remainingPercent: row.quota.remainingPercent,
+      remainingPercent: groupedAvailability.remainingPercent ?? row.quota.remainingPercent,
       availableGroupCount: groupedAvailability.availableGroupCount,
       totalGroupCount: groupedAvailability.totalGroupCount,
       hasData: true,
@@ -1028,7 +1141,7 @@ const buildOverviewCapacity = (
     };
   }
 
-  const quotaWindow = selectOverviewQuotaWindow(quotaWindows, listItem.health.status);
+  const quotaWindow = selectOverviewQuotaWindow(effectiveQuotaWindows, listItem.health.status);
   const resetValue = quotaWindow
     ? (quotaWindow.resetAtMs ?? presentOverviewText(quotaWindow.resetLabel))
     : (row.quota.resetAtMs ?? presentOverviewText(row.quota.resetLabel));
@@ -1040,7 +1153,8 @@ const buildOverviewCapacity = (
   return {
     kind: 'percent',
     statusLabelKey: listItem.quota.statusLabelKey,
-    remainingPercent: row.quota.remainingPercent ??
+    remainingPercent:
+      row.quota.remainingPercent ??
       (row.provider === 'xai' ? quotaWindow?.remainingPercent ?? null : null),
     availableGroupCount: null,
     totalGroupCount: null,
@@ -1080,13 +1194,20 @@ const buildOverviewCapacity = (
 const buildOverviewCredential = (
   row: AccountRow,
   codexQuota: CodexQuotaState | null | undefined,
-  t?: TFunction
+  t?: TFunction,
+  genericQuota?: GenericQuotaState | null,
+  snapshotPlanType?: string | null
 ): AccountDetailOverviewCredential => {
   const subscription = buildAccountSubscriptionPresentation({
     row,
     codexQuota,
+    genericQuota,
+    snapshotPlanType,
     t,
   });
+  const supportsSiwc = supportsSiwcBinding(row.raw);
+  const siwcExpiresAt = supportsSiwc ? readSiwcExpiresAtForDisplay(row.raw) : undefined;
+  const siwcExpiresAtMs = siwcExpiresAt ? parseValidSubscriptionUntilMs(siwcExpiresAt) : null;
 
   return {
     statusLabelKey: row.disabled
@@ -1097,9 +1218,31 @@ const buildOverviewCredential = (
       : 'accounts.detail_local_auth_file',
     fields: compactFields([
       field('provider', 'accounts.col_provider', row.provider),
-      field('planType', 'accounts.col_plan', subscription.planPresentation?.fullLabel ?? subscription.effectivePlanType),
+      field(
+        'planType',
+        'accounts.col_plan',
+        subscription.planPresentation?.fullLabel ?? subscription.effectivePlanType
+      ),
       field('updatedAtMs', 'accounts.detail_updated_at', row.updatedAtMs, 'timestamp'),
-      field('subscriptionUntilMs', subscription.subscriptionUntilLabelKey, subscription.subscriptionUntilMs, 'quota_reset'),
+      field(
+        'subscriptionUntilMs',
+        subscription.subscriptionUntilLabelKey,
+        subscription.subscriptionUntilMs,
+        'quota_reset'
+      ),
+      supportsSiwc
+        ? field(
+            'siwcStatus',
+            'siwc.detail_status_label',
+            `siwc.${getSiwcBindingStatus(row.raw)}`,
+            'i18n'
+          )
+        : null,
+      supportsSiwc && siwcExpiresAt
+        ? siwcExpiresAtMs !== null
+          ? field('siwcExpiresAt', 'siwc.detail_expires_label', siwcExpiresAtMs, 'timestamp')
+          : field('siwcExpiresAt', 'siwc.detail_expires_label', siwcExpiresAt)
+        : null,
       field('authIndex', 'accounts.detail_auth_index', presentOverviewText(row.authIndex)),
       field('priority', 'accounts.col_priority', row.priority ?? 0, 'number'),
     ]),
@@ -1162,19 +1305,18 @@ export const buildOverviewRecentStatus = (
   const recentRequests = row.usage.recentRequests;
   const totals = sumRecentRequests(recentRequests);
   const total = totals.success + totals.failure;
-  const credentialStatusKind = classifyAccountCredentialStatusEvidence(row);
-  const hasProblemStatusMessage =
-    credentialStatusKind === 'quota' ||
-    (credentialStatusKind === 'credential_failure'
-      ? isAccountCredentialStatusProblemCurrent(row, requestEvidence)
-      : credentialStatusKind === 'transient_failure');
+  const { statusMessage, actionLink } = resolveCurrentCredentialStatusPresentation(
+    row,
+    requestEvidence
+  );
 
   return {
     success: totals.success,
     failure: totals.failure,
     successRate: total > 0 ? (totals.success / total) * 100 : null,
     recentRequests,
-    statusMessage: hasProblemStatusMessage ? row.statusMessage : '',
+    statusMessage,
+    ...(actionLink ? { actionLink } : {}),
   };
 };
 
@@ -1430,6 +1572,9 @@ export const buildAccountDetailViewModel = (
       : row.provider === 'xai' && !isConfirmedPaidXaiPlan(row.planType)
         ? []
         : quotaWindows;
+  const overviewQuotaWindows = selectActiveOverviewQuotaWindows(
+    row.provider === 'xai' ? quotaWindows : accountQuotaWindows
+  );
   const listItem = buildAccountListItem(row, {
     t: options.t,
     recommendation,
@@ -1437,7 +1582,7 @@ export const buildAccountDetailViewModel = (
     codexStatus: options.codexStatus ?? null,
     // The list model filters entitlement evidence itself, but also needs the
     // observed windows to explain why availability remains unconfirmed.
-    quotaWindows: row.provider === 'xai' ? quotaWindows : accountQuotaWindows,
+    quotaWindows: overviewQuotaWindows,
     requestEvidence,
   });
   const value = buildValueSummary(row, options.valueRow);
@@ -1466,20 +1611,24 @@ export const buildAccountDetailViewModel = (
     ]),
     requestEvidence
   );
-  const overviewDecision = buildOverviewDecision(row, listItem, quotaCooldown);
+  const resolvedRequestEvidence = resolveAccountRequestHealthEvidence(requestEvidence);
+  const overviewDecision = buildOverviewDecision(
+    row,
+    listItem,
+    quotaCooldown,
+    resolvedRequestEvidence
+  );
   const overview = {
     decision: overviewDecision,
-    capacity: buildOverviewCapacity(
+    capacity: buildOverviewCapacity(row, overviewQuotaWindows, listItem),
+    credential: buildOverviewCredential(
       row,
-      row.provider === 'xai' ? quotaWindows : accountQuotaWindows,
-      listItem
+      options.codexQuota,
+      options.t,
+      options.genericQuota,
+      options.snapshotPlanType
     ),
-    credential: buildOverviewCredential(row, options.codexQuota, options.t),
-    recentStatus: buildOverviewRecentStatus(
-      row,
-      overviewDecision,
-      resolveAccountRequestHealthEvidence(requestEvidence)
-    ),
+    recentStatus: buildOverviewRecentStatus(row, overviewDecision, resolvedRequestEvidence),
     activity: buildOverviewActivity(row, value),
     attention: buildOverviewAttention(recommendation, actionCandidates),
   };
@@ -1502,10 +1651,20 @@ export const buildAccountDetailViewModel = (
       fileName: row.fileName,
       accountLabel: row.accountLabel,
       provider: row.provider,
-      planType: row.planType,
+      planType:
+        options.codexQuota?.planType ??
+        resolveGenericQuotaPlanType(options.genericQuota?.subscription) ??
+        row.planType ??
+        options.snapshotPlanType ??
+        null,
       planPresentation: getPlanPresentation({
         provider: row.provider,
-        planType: options.codexQuota?.planType ?? row.planType ?? resolveAuthFilePlanType(row.raw),
+        planType:
+          options.codexQuota?.planType ??
+          resolveGenericQuotaPlanType(options.genericQuota?.subscription) ??
+          row.planType ??
+          options.snapshotPlanType ??
+          resolveAuthFilePlanType(row.raw),
         t: options.t,
       }),
       authIndex: row.authIndex,
@@ -1534,7 +1693,31 @@ export const buildAccountDetailViewModel = (
       resetCreditsAvailableCount: options.codexQuota?.rateLimitResetCreditsAvailableCount ?? null,
       resetCreditExpiries: getSortedCodexResetCreditExpiries(
         options.codexQuota?.rateLimitResetCredits
-      ).map((item) => ({ id: item.id, expiresAtMs: item.expiresAtMs })),
+      ).map((item) => ({
+        id: item.id,
+        expiresAtMs: item.expiresAtMs,
+        grantedAtMs: item.grantedAtMs,
+        title: item.title,
+        description: item.description,
+      })),
+      ...(row.quota.status === 'error' &&
+      !isAccountQuotaRefreshEvidenceSuperseded(row, resolvedRequestEvidence)
+        ? (() => {
+            const actionLink = resolveAntigravityActionLink({
+              validation: row.quota.validation,
+              errorText: row.quota.error,
+              provider: row.provider,
+            });
+            return {
+              ...(row.quota.error ? { error: row.quota.error } : {}),
+              ...(row.quota.errorStatus !== undefined
+                ? { errorStatus: row.quota.errorStatus }
+                : {}),
+              ...(row.quota.validation ? { validation: row.quota.validation } : {}),
+              ...(actionLink ? { actionLink } : {}),
+            };
+          })()
+        : {}),
     },
     auth: {
       fields: buildAuthFields(row),

@@ -1,6 +1,12 @@
-import { describe, expect, it } from 'vitest';
-import type { PluginStoreEntry } from '@/types';
-import { isPluginStoreInstallSettled } from './pluginPolling';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { pluginsApi, pluginStoreApi } from '@/services/api';
+import type { PluginListEntry, PluginStoreEntry } from '@/types';
+import {
+  isPluginPollingAbortError,
+  isPluginStoreInstallSettled,
+  waitForPluginState,
+  waitForPluginStoreState,
+} from './pluginPolling';
 
 const createStoreEntry = (patch: Partial<PluginStoreEntry> = {}): PluginStoreEntry => ({
   storeId: 'official/demo-plugin',
@@ -62,5 +68,194 @@ describe('plugin store install polling helpers', () => {
         '0.3.0'
       )
     ).toBe(false);
+  });
+});
+
+const createPluginEntry = (patch: Partial<PluginListEntry> = {}): PluginListEntry => ({
+  id: 'demo-plugin',
+  path: 'plugins/demo-plugin.so',
+  configured: true,
+  registered: false,
+  enabled: true,
+  effectiveEnabled: false,
+  supportsOAuth: false,
+  logo: '',
+  configFields: [],
+  menus: [],
+  metadata: null,
+  ...patch,
+});
+
+describe('waitForPluginState and waitForPluginStoreState cancellation and scope', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('passes captured requestScope across polling iterations and cancels immediately when aborted', async () => {
+    vi.useFakeTimers();
+    const scope = { apiBase: 'https://cpa-a.example.test', managementKey: 'key-a' };
+
+    const listSpy = vi
+      .spyOn(pluginsApi, 'list')
+      .mockResolvedValueOnce({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        plugins: [createPluginEntry({ registered: false })],
+      })
+      .mockResolvedValueOnce({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        plugins: [createPluginEntry({ registered: true, effectiveEnabled: true })],
+      });
+
+    const promise = waitForPluginState(
+      'demo-plugin',
+      (plugin) => plugin.registered,
+      5000,
+      200,
+      { requestScope: scope }
+    );
+    await vi.advanceTimersByTimeAsync(200);
+    const result = await promise;
+
+    expect(result.timedOut).toBe(false);
+    expect(result.plugin?.registered).toBe(true);
+    expect(listSpy).toHaveBeenCalledTimes(2);
+    expect(listSpy).toHaveBeenNthCalledWith(1, scope);
+    expect(listSpy).toHaveBeenNthCalledWith(2, scope);
+
+    // Aborting during sleep rejects immediately without issuing another poll.
+    listSpy.mockReset().mockResolvedValue({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [createPluginEntry({ registered: false })],
+    });
+    const controller = new AbortController();
+    const abortingPromise = waitForPluginState(
+      'demo-plugin',
+      (plugin) => plugin.registered,
+      10_000,
+      1000,
+      { signal: controller.signal, requestScope: scope }
+    );
+    await vi.waitFor(() => {
+      expect(listSpy).toHaveBeenCalledTimes(1);
+    });
+    controller.abort();
+    await expect(abortingPromise).rejects.toSatisfy(isPluginPollingAbortError);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(listSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes captured requestScope across store polling iterations and aborts immediately on pre-aborted or in-flight signal', async () => {
+    vi.useFakeTimers();
+    const scope = { apiBase: 'https://cpa-b.example.test', managementKey: 'key-b' };
+    const storeListSpy = vi
+      .spyOn(pluginStoreApi, 'list')
+      .mockResolvedValueOnce({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        sources: [],
+        sourceErrors: [],
+        plugins: [createStoreEntry({ installed: false })],
+      })
+      .mockResolvedValueOnce({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        sources: [],
+        sourceErrors: [],
+        plugins: [createStoreEntry({ installed: true, updateAvailable: false })],
+      });
+
+    const pollPromise = waitForPluginStoreState(
+      'demo-plugin',
+      'official',
+      (plugin) => isPluginStoreInstallSettled(plugin),
+      5000,
+      200,
+      { requestScope: scope }
+    );
+    await vi.advanceTimersByTimeAsync(200);
+    const settled = await pollPromise;
+    expect(settled.timedOut).toBe(false);
+    expect(storeListSpy).toHaveBeenCalledTimes(2);
+    expect(storeListSpy).toHaveBeenNthCalledWith(1, scope);
+    expect(storeListSpy).toHaveBeenNthCalledWith(2, scope);
+
+    // Pre-aborted signal makes zero requests.
+    storeListSpy.mockReset();
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      waitForPluginStoreState(
+        'demo-plugin',
+        'official',
+        (plugin) => isPluginStoreInstallSettled(plugin),
+        5000,
+        200,
+        { signal: preAborted.signal, requestScope: scope }
+      )
+    ).rejects.toSatisfy(isPluginPollingAbortError);
+    expect(storeListSpy).not.toHaveBeenCalled();
+
+    // Aborting during sleep stops immediately without a second request.
+    storeListSpy.mockResolvedValue({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      sources: [],
+      sourceErrors: [],
+      plugins: [createStoreEntry({ installed: false })],
+    });
+    const midSleepController = new AbortController();
+    const midSleepPromise = waitForPluginStoreState(
+      'demo-plugin',
+      'official',
+      (plugin) => isPluginStoreInstallSettled(plugin),
+      10_000,
+      1000,
+      { signal: midSleepController.signal, requestScope: scope }
+    );
+    await vi.waitFor(() => {
+      expect(storeListSpy).toHaveBeenCalledTimes(1);
+    });
+    midSleepController.abort();
+    await expect(midSleepPromise).rejects.toSatisfy(isPluginPollingAbortError);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(storeListSpy).toHaveBeenCalledTimes(1);
+
+    // Aborting while a request is in flight throws AbortError upon resolution without looping.
+    let resolveInFlight!: (value: {
+      pluginsEnabled: boolean;
+      pluginsDir: string;
+      sources: [];
+      sourceErrors: [];
+      plugins: PluginStoreEntry[];
+    }) => void;
+    storeListSpy.mockReset().mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveInFlight = resolve;
+        })
+    );
+    const inFlightController = new AbortController();
+    const inFlightPromise = waitForPluginStoreState(
+      'demo-plugin',
+      'official',
+      (plugin) => isPluginStoreInstallSettled(plugin),
+      10_000,
+      1000,
+      { signal: inFlightController.signal, requestScope: scope }
+    );
+    inFlightController.abort();
+    resolveInFlight({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      sources: [],
+      sourceErrors: [],
+      plugins: [createStoreEntry({ installed: true, updateAvailable: false })],
+    });
+    await expect(inFlightPromise).rejects.toSatisfy(isPluginPollingAbortError);
+    expect(storeListSpy).toHaveBeenCalledTimes(1);
   });
 });

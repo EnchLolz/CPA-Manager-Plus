@@ -8,7 +8,7 @@ import {
   useState,
   type ChangeEvent,
 } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import {
@@ -21,9 +21,9 @@ import {
   useMonitoringData,
 } from '@/features/monitoring/hooks/useMonitoringData';
 import {
+  DEFAULT_ACCOUNT_SORT,
   ACCOUNT_OVERVIEW_CARD_PAGE_SIZE_OPTIONS,
   ACCOUNT_OVERVIEW_TABLE_PAGE_SIZE_OPTIONS,
-  DEFAULT_ACCOUNT_SORT,
   buildEmptyMonitoringStatusData,
   buildMonitoringAccountAuthStateMap,
   buildMonitoringAccountStatusDataMap,
@@ -43,6 +43,7 @@ import {
 } from '@/features/monitoring/accountOverviewState';
 import {
   buildMonitoringAccountQuotaTargetsByRowId,
+  matchesMonitoringQuotaProviderMutation,
   type MonitoringAccountQuotaTarget,
 } from '@/features/monitoring/accountOverviewQuotaTargets';
 import {
@@ -60,13 +61,25 @@ import {
 import { MonitoringDataPanel } from '@/features/monitoring/components/MonitoringDataPanel';
 import { MonitoringActionBar } from '@/features/monitoring/components/MonitoringActionBar';
 import { MonitoringDatabaseMaintenanceHint } from '@/features/monitoring/components/MonitoringDatabaseMaintenanceHint';
-import { MonitoringCustomRangeModal } from '@/features/monitoring/components/MonitoringCustomRangeModal';
 import { MonitoringFiltersPanel } from '@/features/monitoring/components/MonitoringFiltersPanel';
 import { UsageImportProgressModal } from '@/features/monitoring/components/UsageImportProgressModal';
-import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { UsageCoverageWarning } from '@/components/usage/UsageCoverageWarning';
-import { useDatabaseMaintenance } from '@/components/common/useDatabaseMaintenance';
-import { IconInbox } from '@/components/ui/icons';
+import {
+  formatDateTimeLocalInput,
+  getLocalDayStartMs,
+  parseDateTimeLocalInput,
+  type UsageTimeRangeBounds,
+  type UsageVisibleTimeRange,
+} from '@/components/usage/timeRangePresets';
+import { PageControlBar } from '@/components/common/PageControlBar';
+import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
+import { useIsRouteActive } from '@/router/routeActivity';
+import {
+  isDatabaseMaintenanceExecutionActive,
+  useDatabaseMaintenance,
+} from '@/components/common/useDatabaseMaintenance';
+import { EmptyState } from '@/components/ui/EmptyState';
+import { WorkspaceTableSkeleton } from '@/components/ui/Skeleton';
 import {
   MonitoringStatusHeader,
   MonitoringStatusSummary,
@@ -82,10 +95,10 @@ import {
   ANTIGRAVITY_CONFIG,
   CLAUDE_CONFIG,
   CODEX_CONFIG,
-  DEVIN_CONFIG,
   KIMI_CONFIG,
   XAI_CONFIG,
   refreshQuotaWithConfig,
+  refreshGenericPluginQuota,
   type QuotaConfig,
   type QuotaRefreshResult,
   type QuotaSetter,
@@ -112,12 +125,10 @@ import {
   buildSecondarySummaryCards,
   buildStatusOptions,
   formatAccountOverviewScopeText,
-  getCurrentInputValue,
-  getTodayStartInputValue,
   isUsageImportFile,
   mergeSharedAccountQuotaState,
   mergeObservedAccountQuotaState,
-  parseDateTimeLocalValue,
+  parseMonitoringDrilldownScope,
   updateMonitoringAccountQuotaStateByRowId,
   type FocusSnapshot,
   type MonitoringProviderQuotaState,
@@ -125,21 +136,25 @@ import {
   type StatusFilter,
 } from '@/features/monitoring/model/monitoringCenterPageModel';
 import { resolveMonitoringDimensionCounts } from '@/features/monitoring/model/monitoringAnalyticsModel';
-import { useUsageData } from '@/features/monitoring/hooks/useUsageData';
+import { useUsageData } from '@/entities/monitoring';
 import { useHeaderSnapshotsLoader } from '@/features/monitoring/hooks/useHeaderSnapshotsLoader';
 import {
   isUsageImportCancelledError,
   isUsageImportPausedError,
   type UsageImportProgress,
-} from '@/features/monitoring/services/usageImportSession';
+} from '@/services/usageImportSession';
 import {
+  normalizeMonitoringApiKeyHashes,
   readMonitoringCenterUiState,
   writeMonitoringCenterUiState,
+  type MonitoringCenterUiState,
   type MonitoringDataTab,
 } from '@/features/monitoring/monitoringCenterUiState';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { useInterval } from '@/hooks/useInterval';
 import { useRequestMonitoringAvailability } from '@/hooks/useRequestMonitoringAvailability';
+import { useRequestMonitoringSwitch } from '@/hooks/useRequestMonitoringSwitch';
+import { configurationText as workspaceText } from '@/i18n/configurationWorkspace';
 import { isFileLogsAvailable } from '@/features/logs/logFeatureAvailability';
 import { useAuthStore, useConfigStore, useNotificationStore, useQuotaStore } from '@/stores';
 import { useUsageHeaderSnapshotStore } from '@/stores/useUsageHeaderSnapshotStore';
@@ -179,7 +194,6 @@ type MonitoringQuotaRefreshResult = {
   error?: string;
 };
 
-const DEFAULT_ACCOUNT_PAGE_SIZE = ACCOUNT_OVERVIEW_TABLE_PAGE_SIZE_OPTIONS[0];
 const EMPTY_STATUS_BAR_DATA: StatusBarData = {
   blocks: [],
   blockDetails: [],
@@ -194,11 +208,105 @@ const shortLabel = (t: TFunction, shortKey: string, fallbackKey: string) => {
   return label === shortKey ? fallback : label;
 };
 
+type PersistedMonitoringUiField = keyof MonitoringCenterUiState;
+
+const MONITORING_DATA_TAB_SET = new Set<string>(['realtime', 'accounts', 'apiKeys']);
+
+const resolveMonitoringUrlOverrides = (search: string): Set<PersistedMonitoringUiField> => {
+  const overridden = new Set<PersistedMonitoringUiField>();
+  const params = new URLSearchParams(search);
+  const { range, isAnalyticsDrilldown } = parseMonitoringDrilldownScope(params);
+  const tab = params.get('tab')?.trim();
+  const model = params.get('model')?.trim();
+  const hasApiKeyHashesParam = params.has('api_key_hashes');
+  const apiKeyHash = (params.get('api_key_hash') ?? params.get('apiKey'))?.trim();
+  const apiKeyId = params.get('apiKeyId')?.trim();
+  const status = params.get('status')?.trim();
+  const provider = params.get('provider')?.trim();
+  const account = params.get('account')?.trim();
+  const channel = params.get('channel')?.trim();
+  const searchQuery = params.get('search')?.trim();
+  const headerTraceId = params.get('header_trace_id')?.trim();
+  const hasStructuredScopeFilter = Boolean(
+    params.get('auth_file')?.trim() ||
+    params.get('auth_index')?.trim() ||
+    params.get('client_category')?.trim() ||
+    params.get('fail_code')?.trim() ||
+    params.get('project_id')?.trim() ||
+    params.get('request_type')?.trim() ||
+    params.get('min_latency_ms')?.trim() ||
+    params.get('cache_status')?.trim() ||
+    headerTraceId
+  );
+
+  if (
+    (tab && MONITORING_DATA_TAB_SET.has(tab)) ||
+    isAnalyticsDrilldown ||
+    model ||
+    hasApiKeyHashesParam ||
+    apiKeyHash ||
+    apiKeyId ||
+    status ||
+    provider ||
+    account ||
+    channel ||
+    searchQuery ||
+    hasStructuredScopeFilter
+  ) {
+    overridden.add('activeDataTab');
+  }
+  if (range) {
+    overridden.add('timeRange');
+    overridden.add('customStartInput');
+    overridden.add('customEndInput');
+  }
+  // A drilldown clears omitted filters too. Those temporary defaults belong to
+  // the link until the user explicitly edits the corresponding field.
+  if (isAnalyticsDrilldown || account) overridden.add('selectedAccount');
+  if (isAnalyticsDrilldown || model) overridden.add('selectedModel');
+  if (isAnalyticsDrilldown || provider) overridden.add('selectedProvider');
+  if (isAnalyticsDrilldown || channel) overridden.add('selectedChannel');
+  if (isAnalyticsDrilldown || hasApiKeyHashesParam || apiKeyHash || apiKeyId) {
+    overridden.add('selectedApiKeyHash');
+    overridden.add('selectedApiKeyHashes');
+  }
+  if (isAnalyticsDrilldown || status === 'success' || status === 'failed' || status === 'all') {
+    overridden.add('selectedStatus');
+  }
+  if (isAnalyticsDrilldown || searchQuery) overridden.add('searchInput');
+  if (isAnalyticsDrilldown || headerTraceId) overridden.add('selectedHeaderTraceId');
+  return overridden;
+};
+
+const parseMonitoringDrilldownFilters = (search: string) => {
+  const params = new URLSearchParams(search);
+  const minLatencyMs = Number(params.get('min_latency_ms'));
+  return {
+    authFile: params.get('auth_file')?.trim() || '',
+    authIndex: params.get('auth_index')?.trim() || '',
+    clientCategory: params.get('client_category')?.trim() || '',
+    failCode: params.get('fail_code')?.trim() || '',
+    projectId: params.get('project_id')?.trim() || '',
+    requestType: params.get('request_type')?.trim() || '',
+    minLatencyMs: Number.isFinite(minLatencyMs) && minLatencyMs > 0 ? minLatencyMs : undefined,
+    cacheStatus: params.get('cache_status')?.trim() || '',
+  };
+};
+
 export function MonitoringCenterPage() {
   const { t, i18n } = useTranslation();
-  const { status: managerStatus } = useDatabaseMaintenance();
+  const {
+    status: managerStatus,
+    bannerCollapsed: maintenanceBannerCollapsed = false,
+    canControl: canControlMaintenance = false,
+    actionPending: maintenanceActionPending = false,
+    setBannerCollapsed: setMaintenanceBannerCollapsed,
+    runMaintenance,
+  } = useDatabaseMaintenance();
   const location = useLocation();
+  const navigate = useNavigate();
   const config = useConfigStore((state) => state.config);
+  const fetchConfig = useConfigStore((state) => state.fetchConfig);
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
@@ -206,6 +314,7 @@ export function MonitoringCenterPage() {
   const showNotification = useNotificationStore((state) => state.showNotification);
   const showConfirmation = useNotificationStore((state) => state.showConfirmation);
   const requestMonitoringAvailability = useRequestMonitoringAvailability();
+  const requestMonitoringSwitch = useRequestMonitoringSwitch();
   const connectionFingerprint = useMemo(
     () => createCodexInspectionConnectionFingerprint(apiBase, managementKey),
     [apiBase, managementKey]
@@ -222,42 +331,42 @@ export function MonitoringCenterPage() {
       }),
     [apiBase, managementKey, requestMonitoringAvailability.serviceBase]
   );
+  const isRouteActive = useIsRouteActive();
   const pageTransitionLayer = usePageTransitionLayer();
-  const isCurrentLayer = pageTransitionLayer ? pageTransitionLayer.status === 'current' : true;
+  const isCurrentLayer =
+    (pageTransitionLayer
+      ? (pageTransitionLayer.isCurrentLayer ?? pageTransitionLayer.status === 'current')
+      : true) && isRouteActive;
   const initialAccountOverviewUiState = useRef(readAccountOverviewUiState());
-  const initialMonitoringCenterUiState = useRef(
-    buildMonitoringInitialStateFromQuery(location.search, readMonitoringCenterUiState())
+  const persistedUiStateBaselineRef = useRef<MonitoringCenterUiState>(readMonitoringCenterUiState());
+  const urlOverriddenFieldsRef = useRef<Set<PersistedMonitoringUiField>>(
+    resolveMonitoringUrlOverrides(location.search)
   );
+  const hasUserMutatedMonitoringUiRef = useRef(false);
+  const initialMonitoringCenterUiState = useRef(
+    buildMonitoringInitialStateFromQuery(location.search, persistedUiStateBaselineRef.current)
+  );
+  const lastAppliedSearchRef = useRef(location.search);
   const initialMonitoringDrilldownFilters = useRef(
-    (() => {
-      const params = new URLSearchParams(location.search);
-      const minLatencyMs = Number(params.get('min_latency_ms'));
-      return {
-        authFile: params.get('auth_file')?.trim() || '',
-        authIndex: params.get('auth_index')?.trim() || '',
-        projectId: params.get('project_id')?.trim() || '',
-        requestType: params.get('request_type')?.trim() || '',
-        minLatencyMs: Number.isFinite(minLatencyMs) && minLatencyMs > 0 ? minLatencyMs : undefined,
-        cacheStatus: params.get('cache_status')?.trim() || '',
-      };
-    })()
+    parseMonitoringDrilldownFilters(location.search)
   );
   const [timeRange, setTimeRange] = useState<MonitoringTimeRange>(
     initialMonitoringCenterUiState.current.timeRange
   );
   const databaseMaintenance = managerStatus?.databaseMaintenance;
-  const monitoringMaintenanceWarning = databaseMaintenance?.performanceDegraded === true;
+  const maintenanceExecution = databaseMaintenance?.execution;
+  const maintenanceActive = isDatabaseMaintenanceExecutionActive(maintenanceExecution);
+  const monitoringMaintenanceWarning =
+    databaseMaintenance?.performanceDegraded === true &&
+    !maintenanceActive &&
+    maintenanceBannerCollapsed;
   const [customStartInput, setCustomStartInput] = useState(
-    () => initialMonitoringCenterUiState.current.customStartInput || getTodayStartInputValue()
+    () =>
+      initialMonitoringCenterUiState.current.customStartInput ||
+      formatDateTimeLocalInput(getLocalDayStartMs(Date.now()))
   );
   const [customEndInput, setCustomEndInput] = useState(
-    () => initialMonitoringCenterUiState.current.customEndInput || getCurrentInputValue()
-  );
-  const [customDraftStartInput, setCustomDraftStartInput] = useState(
-    () => initialMonitoringCenterUiState.current.customStartInput || getTodayStartInputValue()
-  );
-  const [customDraftEndInput, setCustomDraftEndInput] = useState(
-    () => initialMonitoringCenterUiState.current.customEndInput || getCurrentInputValue()
+    () => initialMonitoringCenterUiState.current.customEndInput || formatDateTimeLocalInput(Date.now())
   );
   const [searchInput, setSearchInput] = useState(
     () => initialMonitoringCenterUiState.current.searchInput
@@ -273,26 +382,26 @@ export function MonitoringCenterPage() {
   const antigravityQuota = useQuotaStore((state) => state.antigravityQuota);
   const claudeQuota = useQuotaStore((state) => state.claudeQuota);
   const codexQuota = useQuotaStore((state) => state.codexQuota);
-  const devinQuota = useQuotaStore((state) => state.devinQuota);
   const kimiQuota = useQuotaStore((state) => state.kimiQuota);
   const xaiQuota = useQuotaStore((state) => state.xaiQuota);
+  const genericQuota = useQuotaStore((state) => state.genericQuota);
   const sharedQuotaStores = useMemo<MonitoringQuotaStores>(
     () => ({
       antigravityQuota,
       claudeQuota,
       codexQuota,
-      devinQuota,
       kimiQuota,
       xaiQuota,
+      genericQuota,
     }),
-    [antigravityQuota, claudeQuota, codexQuota, devinQuota, kimiQuota, xaiQuota]
+    [antigravityQuota, claudeQuota, codexQuota, kimiQuota, xaiQuota, genericQuota]
   );
   const setAntigravityQuota = useQuotaStore((state) => state.setAntigravityQuota);
   const setClaudeQuota = useQuotaStore((state) => state.setClaudeQuota);
   const setCodexQuota = useQuotaStore((state) => state.setCodexQuota);
-  const setDevinQuota = useQuotaStore((state) => state.setDevinQuota);
   const setKimiQuota = useQuotaStore((state) => state.setKimiQuota);
   const setXaiQuota = useQuotaStore((state) => state.setXaiQuota);
+  const setGenericQuota = useQuotaStore((state) => state.setGenericQuota);
   const [selectedAccount, setSelectedAccount] = useState(
     () => initialMonitoringCenterUiState.current.selectedAccount
   );
@@ -308,6 +417,9 @@ export function MonitoringCenterPage() {
   const [selectedApiKeyHash, setSelectedApiKeyHash] = useState(
     () => initialMonitoringCenterUiState.current.selectedApiKeyHash
   );
+  const [selectedApiKeyHashes, setSelectedApiKeyHashes] = useState<string[]>(
+    () => initialMonitoringCenterUiState.current.selectedApiKeyHashes ?? []
+  );
   const [selectedHeaderTraceId, setSelectedHeaderTraceId] = useState(
     () => initialMonitoringCenterUiState.current.selectedHeaderTraceId
   );
@@ -317,7 +429,15 @@ export function MonitoringCenterPage() {
   const [drilldownAuthFile, setDrilldownAuthFile] = useState(
     () => initialMonitoringDrilldownFilters.current.authFile
   );
-  const [drilldownAuthIndex] = useState(() => initialMonitoringDrilldownFilters.current.authIndex);
+  const [drilldownAuthIndex, setDrilldownAuthIndex] = useState(
+    () => initialMonitoringDrilldownFilters.current.authIndex
+  );
+  const [drilldownClientCategory, setDrilldownClientCategory] = useState(
+    () => initialMonitoringDrilldownFilters.current.clientCategory
+  );
+  const [drilldownFailCode, setDrilldownFailCode] = useState(
+    () => initialMonitoringDrilldownFilters.current.failCode
+  );
   const [drilldownProjectId, setDrilldownProjectId] = useState(
     () => initialMonitoringDrilldownFilters.current.projectId
   );
@@ -333,7 +453,6 @@ export function MonitoringCenterPage() {
   const [expandedAccounts, setExpandedAccounts] = useState<Record<string, boolean>>({});
   const [expandedApiKeys, setExpandedApiKeys] = useState<Record<string, boolean>>({});
   const [focusedAccountId, setFocusedAccountId] = useState<string | null>(null);
-  const [isCustomRangeModalOpen, setIsCustomRangeModalOpen] = useState(false);
   const [usageExporting, setUsageExporting] = useState(false);
   const [usageImporting, setUsageImporting] = useState(false);
   const [usageImportCancelling, setUsageImportCancelling] = useState(false);
@@ -361,7 +480,7 @@ export function MonitoringCenterPage() {
     card: initialAccountOverviewUiState.current.cardPagination.page,
   }));
   const [accountPageSizeByMode, setAccountPageSizeByMode] = useState(() => ({
-    table: DEFAULT_ACCOUNT_PAGE_SIZE,
+    table: initialAccountOverviewUiState.current.tablePageSize,
     card: initialAccountOverviewUiState.current.cardPagination.pageSize,
   }));
   const [apiKeyPage, setApiKeyPage] = useState(1);
@@ -400,34 +519,16 @@ export function MonitoringCenterPage() {
   const accountPageSize =
     accountOverviewMode === 'card' ? accountPageSizeByMode.card : accountPageSizeByMode.table;
   const customStartMs = useMemo(
-    () => parseDateTimeLocalValue(customStartInput),
+    () => parseDateTimeLocalInput(customStartInput),
     [customStartInput]
   );
-  const customEndMs = useMemo(() => parseDateTimeLocalValue(customEndInput), [customEndInput]);
-  const customDraftStartMs = useMemo(
-    () => parseDateTimeLocalValue(customDraftStartInput),
-    [customDraftStartInput]
-  );
-  const customDraftEndMs = useMemo(
-    () => parseDateTimeLocalValue(customDraftEndInput),
-    [customDraftEndInput]
-  );
-  const customTimeRangeError = useMemo(() => {
-    if (timeRange !== 'custom') return '';
-    if (customStartMs === null || customEndMs === null) {
-      return t('monitoring.custom_range_required');
-    }
-    if (customStartMs > customEndMs) {
-      return t('monitoring.custom_range_invalid');
-    }
-    return '';
-  }, [customEndMs, customStartMs, t, timeRange]);
+  const customEndMs = useMemo(() => parseDateTimeLocalInput(customEndInput), [customEndInput]);
   const customTimeRange = useMemo<MonitoringCustomTimeRange | null>(() => {
     if (
       timeRange !== 'custom' ||
-      customTimeRangeError ||
       customStartMs === null ||
-      customEndMs === null
+      customEndMs === null ||
+      customStartMs >= customEndMs
     ) {
       return null;
     }
@@ -435,35 +536,228 @@ export function MonitoringCenterPage() {
       startMs: customStartMs,
       endMs: customEndMs,
     };
-  }, [customEndMs, customStartMs, customTimeRangeError, timeRange]);
-  const monitoringMaintenanceLongRange =
-    timeRange === '7d' ||
-    timeRange === '14d' ||
-    timeRange === '30d' ||
-    timeRange === 'all' ||
-    (timeRange === 'custom' &&
-      customTimeRange !== null &&
-      customTimeRange.endMs - customTimeRange.startMs >= DATABASE_MAINTENANCE_LONG_RANGE_MS);
-  const customDraftTimeRangeError = useMemo(() => {
-    if (customDraftStartMs === null || customDraftEndMs === null) {
-      return t('monitoring.custom_range_required');
-    }
-    if (customDraftStartMs > customDraftEndMs) {
-      return t('monitoring.custom_range_invalid');
-    }
-    return '';
-  }, [customDraftEndMs, customDraftStartMs, t]);
+  }, [customEndMs, customStartMs, timeRange]);
+  const monitoringMaintenanceLongRange = useMemo(() => {
+    if (timeRange === 'this_month') return true;
+    if (timeRange !== 'this_week' && timeRange !== 'custom') return false;
+    const nowMs = Date.now();
+    const bounds = getRangeBounds(timeRange, nowMs, customTimeRange);
+    return Boolean(bounds && bounds.endMs - bounds.startMs >= DATABASE_MAINTENANCE_LONG_RANGE_MS);
+  }, [customTimeRange, timeRange]);
 
   const {
     loading: usageLoading,
     error: usageError,
     modelPrices,
+    reloadModelPrices,
     apiKeyAliases,
+    apiKeyAliasesLoaded,
+    apiKeyAliasesError,
     loadApiKeyAliases,
     exportUsage,
     importUsage,
     cancelUsageImport,
   } = useUsageData({ loadUsageEvents: false });
+
+  const apiKeyIdParam = useMemo(
+    () => new URLSearchParams(location.search).get('apiKeyId')?.trim() || '',
+    [location.search]
+  );
+  const [appliedApiKeyId, setAppliedApiKeyId] = useState('');
+  const [scopedApiKeySelection, setScopedApiKeySelection] = useState<{
+    apiKeyId: string;
+    primaryHash: string;
+    hashes: string[];
+  } | null>(null);
+
+  const markPersistedMonitoringFieldsMutated = useCallback(
+    (...fields: PersistedMonitoringUiField[]) => {
+      hasUserMutatedMonitoringUiRef.current = true;
+      for (const field of fields) {
+        urlOverriddenFieldsRef.current.delete(field);
+      }
+    },
+    []
+  );
+
+  const stripQueryParams = useCallback(
+    (...keys: string[]) => {
+      const params = new URLSearchParams(location.search);
+      let changed = false;
+      for (const key of keys) {
+        if (!params.has(key)) continue;
+        params.delete(key);
+        changed = true;
+      }
+      if (!changed) return;
+      const nextQuery = params.toString();
+      const nextSearch = nextQuery ? `?${nextQuery}` : '';
+      lastAppliedSearchRef.current = nextSearch;
+      navigate({ pathname: location.pathname, search: nextSearch }, { replace: true });
+    },
+    [location.pathname, location.search, navigate]
+  );
+
+  const replaceApiKeyHashesQueryParam = useCallback(
+    (hashes: readonly string[]) => {
+      const params = new URLSearchParams(location.search);
+      const before = params.toString();
+      params.delete('apiKeyId');
+      params.delete('api_key_hash');
+      params.delete('apiKey');
+      params.delete('api_key_hashes');
+      hashes.forEach((hash) => params.append('api_key_hashes', hash));
+      const nextQuery = params.toString();
+      if (nextQuery === before) return;
+      const nextSearch = nextQuery ? `?${nextQuery}` : '';
+      lastAppliedSearchRef.current = nextSearch;
+      navigate({ pathname: location.pathname, search: nextSearch }, { replace: true });
+    },
+    [location.pathname, location.search, navigate]
+  );
+
+  const applyMonitoringUrlState = useCallback((search: string) => {
+    const nextUiState = buildMonitoringInitialStateFromQuery(
+      search,
+      persistedUiStateBaselineRef.current
+    );
+    const nextDrilldown = parseMonitoringDrilldownFilters(search);
+    urlOverriddenFieldsRef.current = resolveMonitoringUrlOverrides(search);
+    hasUserMutatedMonitoringUiRef.current = false;
+    focusSnapshotRef.current = null;
+    setFocusedAccountId(null);
+    setTimeRange(nextUiState.timeRange);
+    setCustomStartInput(
+      nextUiState.customStartInput || formatDateTimeLocalInput(getLocalDayStartMs(Date.now()))
+    );
+    setCustomEndInput(nextUiState.customEndInput || formatDateTimeLocalInput(Date.now()));
+    setSearchInput(nextUiState.searchInput);
+    setSelectedAccount(nextUiState.selectedAccount);
+    setSelectedProvider(nextUiState.selectedProvider);
+    setSelectedModel(nextUiState.selectedModel);
+    setSelectedChannel(nextUiState.selectedChannel);
+    setAppliedApiKeyId('');
+    setScopedApiKeySelection(null);
+    setSelectedApiKeyHash(nextUiState.selectedApiKeyHash);
+    setSelectedApiKeyHashes(nextUiState.selectedApiKeyHashes ?? []);
+    setSelectedHeaderTraceId(nextUiState.selectedHeaderTraceId);
+    setSelectedStatus(nextUiState.selectedStatus);
+    setActiveDataTab(nextUiState.activeDataTab);
+    setDrilldownAuthFile(nextDrilldown.authFile);
+    setDrilldownAuthIndex(nextDrilldown.authIndex);
+    setDrilldownClientCategory(nextDrilldown.clientCategory);
+    setDrilldownFailCode(nextDrilldown.failCode);
+    setDrilldownProjectId(nextDrilldown.projectId);
+    setDrilldownRequestType(nextDrilldown.requestType);
+    setDrilldownMinLatencyMs(nextDrilldown.minLatencyMs);
+    setDrilldownCacheStatus(nextDrilldown.cacheStatus);
+    setRealtimePage(1);
+  }, []);
+
+  useEffect(() => {
+    if (!isRouteActive || location.search === lastAppliedSearchRef.current) {
+      return;
+    }
+    lastAppliedSearchRef.current = location.search;
+    applyMonitoringUrlState(location.search);
+  }, [applyMonitoringUrlState, isRouteActive, location.search]);
+
+  useEffect(() => {
+    if (!apiKeyIdParam) {
+      setAppliedApiKeyId('');
+      setScopedApiKeySelection(null);
+      return;
+    }
+    if (appliedApiKeyId === apiKeyIdParam) return;
+    const aliasList = Array.isArray(apiKeyAliases) ? apiKeyAliases : [];
+    const aliasesReady = apiKeyAliasesLoaded === true || aliasList.length > 0;
+    if (!aliasesReady) return;
+
+    const matchingEntries = aliasList.filter(
+      (entry) => entry.apiKeyId?.trim() === apiKeyIdParam && Boolean(entry.apiKeyHash?.trim())
+    );
+    const matchingHashes = Array.from(
+      new Set(
+        matchingEntries
+          .map((entry) => entry.apiKeyHash?.trim().toLowerCase() || '')
+          .filter((hash) => Boolean(hash) && hash !== 'all' && hash !== '__no_matching_api_key_id__')
+      )
+    );
+    const explicitTabParam = new URLSearchParams(location.search).get('tab')?.trim() || '';
+    const hasExplicitTab = MONITORING_DATA_TAB_SET.has(explicitTabParam);
+    setAppliedApiKeyId(apiKeyIdParam);
+    if (matchingHashes.length === 0) {
+      const unmatchedHash = '__no_matching_api_key_id__';
+      urlOverriddenFieldsRef.current.add('selectedApiKeyHash');
+      if (!hasExplicitTab) {
+        urlOverriddenFieldsRef.current.add('activeDataTab');
+        setActiveDataTab('realtime');
+      }
+      setScopedApiKeySelection({
+        apiKeyId: apiKeyIdParam,
+        primaryHash: unmatchedHash,
+        hashes: [unmatchedHash],
+      });
+      setSelectedApiKeyHashes([]);
+      setSelectedApiKeyHash(unmatchedHash);
+      setRealtimePage(1);
+      return;
+    }
+
+    const lifecycleRank = (lifecycle?: string) =>
+      lifecycle === 'active'
+        ? 0
+        : lifecycle &&
+            lifecycle !== 'rotated' &&
+            lifecycle !== 'superseded' &&
+            lifecycle !== 'missing'
+          ? 1
+          : lifecycle === 'missing'
+            ? 2
+            : lifecycle === 'rotated'
+              ? 3
+              : 4;
+    const preferredEntry = [...matchingEntries].sort(
+      (left, right) =>
+        lifecycleRank(left.lifecycle) - lifecycleRank(right.lifecycle) ||
+        (right.updatedAtMs ?? 0) - (left.updatedAtMs ?? 0)
+    )[0];
+    const preferredCandidate = preferredEntry?.apiKeyHash?.trim().toLowerCase() || '';
+    const targetHash =
+      preferredCandidate &&
+      preferredCandidate !== 'all' &&
+      preferredCandidate !== '__no_matching_api_key_id__'
+        ? preferredCandidate
+        : matchingHashes[0];
+    urlOverriddenFieldsRef.current.add('selectedApiKeyHash');
+    if (!hasExplicitTab) {
+      urlOverriddenFieldsRef.current.add('activeDataTab');
+      setActiveDataTab('realtime');
+    }
+    setScopedApiKeySelection({
+      apiKeyId: apiKeyIdParam,
+      primaryHash: targetHash,
+      hashes: matchingHashes.length > 0 ? matchingHashes : [targetHash],
+    });
+    setSelectedApiKeyHashes([]);
+    setSelectedApiKeyHash(targetHash);
+    setRealtimePage(1);
+  }, [apiKeyAliases, apiKeyAliasesLoaded, apiKeyIdParam, appliedApiKeyId, location.search]);
+
+  const apiKeyIdResolutionFailed =
+    Boolean(apiKeyIdParam) &&
+    appliedApiKeyId !== apiKeyIdParam &&
+    apiKeyAliasesError === true;
+  const awaitingApiKeyIdResolution =
+    Boolean(apiKeyIdParam) &&
+    appliedApiKeyId !== apiKeyIdParam &&
+    apiKeyAliasesError !== true;
+  const activeScopedApiKeyHashes =
+    scopedApiKeySelection && selectedApiKeyHash === scopedApiKeySelection.primaryHash
+      ? scopedApiKeySelection.hashes
+      : selectedApiKeyHashes.length > 0
+        ? selectedApiKeyHashes
+        : undefined;
 
   const monitoringScopeFilters = useMemo(
     () => ({
@@ -471,6 +765,8 @@ export function MonitoringCenterPage() {
       provider: selectedProvider,
       authFile: drilldownAuthFile || undefined,
       authIndex: drilldownAuthIndex || undefined,
+      clientCategory: drilldownClientCategory || undefined,
+      failCode: drilldownFailCode || undefined,
       projectId: drilldownProjectId || undefined,
       requestType: drilldownRequestType || undefined,
       minLatencyMs: drilldownMinLatencyMs,
@@ -478,13 +774,17 @@ export function MonitoringCenterPage() {
       model: selectedModel,
       channel: selectedChannel,
       apiKeyHash: selectedApiKeyHash,
+      apiKeyHashes: activeScopedApiKeyHashes,
       headerTraceId: selectedHeaderTraceId,
       status: selectedStatus,
     }),
     [
+      activeScopedApiKeyHashes,
       drilldownAuthFile,
       drilldownAuthIndex,
       drilldownCacheStatus,
+      drilldownClientCategory,
+      drilldownFailCode,
       drilldownMinLatencyMs,
       drilldownProjectId,
       drilldownRequestType,
@@ -498,14 +798,17 @@ export function MonitoringCenterPage() {
     ]
   );
 
+  const isMonitoringActive =
+    isCurrentLayer && documentVisible && connectionStatus === 'connected';
   const {
     loading: monitoringLoading,
     error: monitoringError,
     authFiles,
     summary: monitoringSummary,
-    coverage: monitoringCoverage,
     accountRows: monitoringAccountRows,
     apiKeyRows: monitoringApiKeyRows,
+    coverage: monitoringCoverage,
+    apiKeyDisplayMap: monitoringApiKeyDisplayMap,
     filterOptions: monitoringFilterOptions,
     filteredRows,
     eventsHasMore,
@@ -515,8 +818,11 @@ export function MonitoringCenterPage() {
     eventsLoadedCount,
     lastRefreshedAt: monitoringLastRefreshedAt,
     isTransitioningScope: monitoringScopeTransitioning,
+    analyticsInvalidated: monitoringAnalyticsInvalidated,
+    analyticsError: monitoringAnalyticsError,
     hasPresentationSnapshot: hasMonitoringPresentationSnapshot,
     refreshMeta,
+    refreshInvalidatedAnalytics,
     loadMoreEvents,
   } = useMonitoringData({
     config,
@@ -529,12 +835,27 @@ export function MonitoringCenterPage() {
     searchApiKeyHash: deferredSearchApiKeyHash,
     scopeFilters: monitoringScopeFilters,
     activeDataTab,
+    language: i18n.language,
+    suspendAnalytics: awaitingApiKeyIdResolution || apiKeyIdResolutionFailed,
+    paused: !isMonitoringActive,
   });
 
   const loadHeaderSnapshots = useHeaderSnapshotsLoader({
     serviceBase: requestMonitoringAvailability.serviceBase,
     managementKey,
   });
+
+  useEffect(() => {
+    if (!isCurrentLayer || connectionStatus !== 'connected' || config !== null) {
+      return;
+    }
+    if (typeof fetchConfig !== 'function') {
+      return;
+    }
+    fetchConfig().catch(() => {
+      // ignore transient config load failure; monitoring data still renders
+    });
+  }, [config, connectionFingerprint, connectionStatus, fetchConfig, isCurrentLayer]);
 
   useLayoutEffect(() => {
     if (accountQuotaContextKeyRef.current === accountQuotaContextKey) return;
@@ -563,25 +884,39 @@ export function MonitoringCenterPage() {
     []
   );
 
-  const refreshAll = useCallback(async () => {
-    const [, metaPayload] = await Promise.all([
-      loadApiKeyAliases(),
-      refreshMeta(false),
-      loadHeaderSnapshots(),
-    ]);
-    if (!metaPayload?.authFilesLoaded) return;
-    const hasUncoveredRevision = Object.entries(
-      requestedCredentialMutationRevisionsRef.current
-    ).some(
-      ([key, revision]) => revision > (coveredCredentialMutationRevisionsRef.current[key] ?? 0)
-    );
-    if (hasUncoveredRevision && !credentialMutationRefreshPromiseRef.current) {
-      setCredentialMutationRefreshKick((current) => current + 1);
-    }
-  }, [loadApiKeyAliases, loadHeaderSnapshots, refreshMeta]);
+  const lastAutoRefreshAtRef = useRef<number | null>(null);
+  const previousCurrentLayerRef = useRef(isCurrentLayer);
+  const previousMonitoringActiveRef = useRef(isMonitoringActive);
+
+  const refreshAll = useCallback(
+    async (options?: { includeModelPrices?: boolean }) => {
+      const includeModelPrices = options?.includeModelPrices ?? true;
+      lastAutoRefreshAtRef.current = Date.now();
+      const [, metaPayload] = await Promise.all([
+        loadApiKeyAliases(),
+        refreshMeta(false),
+        loadHeaderSnapshots(),
+        ...(includeModelPrices ? [reloadModelPrices?.({ silent: true }) ?? Promise.resolve()] : []),
+      ]);
+      if (!metaPayload?.authFilesLoaded) return;
+      const hasUncoveredRevision = Object.entries(
+        requestedCredentialMutationRevisionsRef.current
+      ).some(
+        ([key, revision]) => revision > (coveredCredentialMutationRevisionsRef.current[key] ?? 0)
+      );
+      if (hasUncoveredRevision && !credentialMutationRefreshPromiseRef.current) {
+        setCredentialMutationRefreshKick((current) => current + 1);
+      }
+    },
+    [loadApiKeyAliases, loadHeaderSnapshots, refreshMeta, reloadModelPrices]
+  );
+
+  const handleManualRefreshAll = useCallback(async () => {
+    await refreshAll({ includeModelPrices: true });
+  }, [refreshAll]);
 
   useEffect(() => {
-    if (!connectionFingerprint) return;
+    if (!isCurrentLayer || !connectionFingerprint) return;
     let hasNewRevision = false;
     Object.entries(credentialMutationRevisions).forEach(([key, event]) => {
       if (event.connectionFingerprint !== connectionFingerprint) return;
@@ -714,6 +1049,7 @@ export function MonitoringCenterPage() {
     connectionFingerprint,
     credentialMutationRefreshKick,
     credentialMutationRevisions,
+    isCurrentLayer,
     refreshMeta,
   ]);
 
@@ -731,7 +1067,7 @@ export function MonitoringCenterPage() {
     setCurrentAccountPage(1);
   }, [setCurrentAccountPage]);
 
-  useHeaderRefresh(refreshAll, isCurrentLayer);
+  useHeaderRefresh(handleManualRefreshAll, isCurrentLayer);
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const updateVisibility = () => setDocumentVisible(document.visibilityState !== 'hidden');
@@ -740,7 +1076,7 @@ export function MonitoringCenterPage() {
   }, []);
   useInterval(
     () => {
-      void refreshAll().catch(() => {});
+      void refreshAll({ includeModelPrices: false }).catch(() => {});
     },
     isCurrentLayer &&
       documentVisible &&
@@ -749,6 +1085,45 @@ export function MonitoringCenterPage() {
       ? Number(autoRefreshMs)
       : null
   );
+  useEffect(() => {
+    const becameCurrentLayer = isCurrentLayer && !previousCurrentLayerRef.current;
+    const becameMonitoringActive =
+      isMonitoringActive && !previousMonitoringActiveRef.current;
+    previousCurrentLayerRef.current = isCurrentLayer;
+    previousMonitoringActiveRef.current = isMonitoringActive;
+    if (!isMonitoringActive) return;
+    const now = Date.now();
+    if (lastAutoRefreshAtRef.current === null) {
+      lastAutoRefreshAtRef.current = now;
+      return;
+    }
+    const refreshIntervalMs = Number(autoRefreshMs);
+    if (
+      becameCurrentLayer &&
+      refreshIntervalMs > 0 &&
+      now - lastAutoRefreshAtRef.current >= refreshIntervalMs
+    ) {
+      lastAutoRefreshAtRef.current = now;
+      void Promise.all([
+        refreshAll({ includeModelPrices: false }),
+        reloadModelPrices?.({ silent: true, onlyIfInvalidated: true }) ?? Promise.resolve(),
+      ]).catch(() => {});
+      return;
+    }
+    if (becameMonitoringActive) {
+      void Promise.all([
+        refreshInvalidatedAnalytics(),
+        reloadModelPrices?.({ silent: true, onlyIfInvalidated: true }) ?? Promise.resolve(),
+      ]).catch(() => {});
+    }
+  }, [
+    autoRefreshMs,
+    isCurrentLayer,
+    isMonitoringActive,
+    refreshAll,
+    refreshInvalidatedAnalytics,
+    reloadModelPrices,
+  ]);
 
   useEffect(() => {
     if (!isCurrentLayer || !requestMonitoringAvailability.serviceBase) return;
@@ -770,12 +1145,37 @@ export function MonitoringCenterPage() {
         : t('monitoring.request_monitoring_not_configured_body');
   const monitoringBlockingLoading =
     monitoringLoading && (!monitoringScopeTransitioning || !hasMonitoringPresentationSnapshot);
+  // A disabled collector is a switch, not a missing page: offer to start it
+  // here instead of sending the user to another workspace.
+  const monitoringDisabledAction =
+    requestMonitoringAvailability.reason === 'monitoring_disabled' ? (
+      <button
+        type="button"
+        className={styles.actionButtonPrimary}
+        data-testid="monitoring-enable-request-monitoring"
+        disabled={requestMonitoringSwitch.saving}
+        onClick={() => void requestMonitoringSwitch.setEnabled(true)}
+      >
+        {requestMonitoringSwitch.saving
+          ? workspaceText('requestMonitoringSaving')
+          : workspaceText('requestMonitoringEnable')}
+      </button>
+    ) : undefined;
+  useEffect(() => {
+    if (!requestMonitoringSwitch.failed) return;
+    showNotification(workspaceText('requestMonitoringFailed'), 'error');
+  }, [requestMonitoringSwitch.failed, showNotification]);
   const overallLoading =
     usageLoading || monitoringBlockingLoading || requestMonitoringAvailability.checking;
+  const apiKeyDeepLinkError = apiKeyIdResolutionFailed
+    ? t('monitoring.api_key_directory_unavailable', {
+        defaultValue: 'Failed to resolve Client API Key filter. Refresh to retry.',
+      })
+    : '';
   const combinedError = monitoringUnavailable
     ? monitoringError
-    : [usageError, monitoringError].filter(Boolean).join('；');
-  const hasPrices = Object.keys(modelPrices).length > 0;
+    : [apiKeyDeepLinkError, usageError, monitoringError].filter(Boolean).join('；');
+  const rawHasPrices = Object.keys(modelPrices).length > 0;
   const pricingUnavailable = Boolean(monitoringCoverage?.pricing_unavailable);
 
   useEffect(() => {
@@ -787,6 +1187,7 @@ export function MonitoringCenterPage() {
       mode: accountOverviewMode,
       accountDisplayMode,
       sort: accountSort,
+      tablePageSize: accountPageSizeByMode.table,
       cardPagination: {
         page: accountPageByMode.card,
         pageSize: accountPageSizeByMode.card,
@@ -797,37 +1198,73 @@ export function MonitoringCenterPage() {
     accountOverviewMode,
     accountPageByMode.card,
     accountPageSizeByMode.card,
+    accountPageSizeByMode.table,
     accountSort,
   ]);
 
   useEffect(() => {
-    writeMonitoringCenterUiState({
-      activeDataTab,
-      timeRange,
-      customStartInput,
-      customEndInput,
-      searchInput,
-      autoRefreshMs,
-      selectedAccount,
-      selectedProvider,
-      selectedModel,
-      selectedChannel,
-      selectedApiKeyHash,
-      selectedHeaderTraceId,
-      selectedStatus,
-      apiKeyPageSize,
-      realtimePageSize,
-    });
+    if (awaitingApiKeyIdResolution) return;
+    if (urlOverriddenFieldsRef.current.size > 0 && !hasUserMutatedMonitoringUiRef.current) {
+      return;
+    }
+
+    const overridden = urlOverriddenFieldsRef.current;
+    const baseline = persistedUiStateBaselineRef.current;
+    const nextSelectedApiKeyHashes = overridden.has('selectedApiKeyHashes')
+      ? baseline.selectedApiKeyHashes
+      : selectedApiKeyHashes.length > 0
+        ? selectedApiKeyHashes
+        : undefined;
+    const nextState: MonitoringCenterUiState = {
+      activeDataTab: overridden.has('activeDataTab') ? baseline.activeDataTab : activeDataTab,
+      timeRange: overridden.has('timeRange') ? baseline.timeRange : timeRange,
+      customStartInput: overridden.has('customStartInput')
+        ? baseline.customStartInput
+        : customStartInput,
+      customEndInput: overridden.has('customEndInput') ? baseline.customEndInput : customEndInput,
+      searchInput: overridden.has('searchInput') ? baseline.searchInput : searchInput,
+      autoRefreshMs: overridden.has('autoRefreshMs') ? baseline.autoRefreshMs : autoRefreshMs,
+      selectedAccount: overridden.has('selectedAccount')
+        ? baseline.selectedAccount
+        : selectedAccount,
+      selectedProvider: overridden.has('selectedProvider')
+        ? baseline.selectedProvider
+        : selectedProvider,
+      selectedModel: overridden.has('selectedModel') ? baseline.selectedModel : selectedModel,
+      selectedChannel: overridden.has('selectedChannel')
+        ? baseline.selectedChannel
+        : selectedChannel,
+      selectedApiKeyHash: overridden.has('selectedApiKeyHash')
+        ? baseline.selectedApiKeyHash
+        : selectedApiKeyHash === '__no_matching_api_key_id__'
+          ? 'all'
+          : selectedApiKeyHash,
+      ...(nextSelectedApiKeyHashes && nextSelectedApiKeyHashes.length > 0
+        ? { selectedApiKeyHashes: nextSelectedApiKeyHashes }
+        : {}),
+      selectedHeaderTraceId: overridden.has('selectedHeaderTraceId')
+        ? baseline.selectedHeaderTraceId
+        : selectedHeaderTraceId,
+      selectedStatus: overridden.has('selectedStatus') ? baseline.selectedStatus : selectedStatus,
+      apiKeyPageSize: overridden.has('apiKeyPageSize') ? baseline.apiKeyPageSize : apiKeyPageSize,
+      realtimePageSize: overridden.has('realtimePageSize')
+        ? baseline.realtimePageSize
+        : realtimePageSize,
+    };
+    persistedUiStateBaselineRef.current = nextState;
+    writeMonitoringCenterUiState(nextState);
   }, [
     activeDataTab,
     apiKeyPageSize,
     autoRefreshMs,
+    awaitingApiKeyIdResolution,
     customEndInput,
     customStartInput,
     realtimePageSize,
     searchInput,
     selectedAccount,
     selectedApiKeyHash,
+    selectedApiKeyHashes,
     selectedChannel,
     selectedHeaderTraceId,
     selectedModel,
@@ -863,8 +1300,24 @@ export function MonitoringCenterPage() {
   );
 
   const apiKeyOptions = useMemo(
-    () => buildApiKeyOptionsFromRows(monitoringFilterOptions.apiKeyRows, selectedApiKeyHash, t),
-    [monitoringFilterOptions.apiKeyRows, selectedApiKeyHash, t]
+    () =>
+      buildApiKeyOptionsFromRows(
+        monitoringFilterOptions.apiKeyRows,
+        selectedApiKeyHash,
+        t,
+        monitoringApiKeyDisplayMap,
+        scopedApiKeySelection?.apiKeyId || apiKeyIdParam,
+        activeScopedApiKeyHashes
+      ),
+    [
+      activeScopedApiKeyHashes,
+      apiKeyIdParam,
+      monitoringApiKeyDisplayMap,
+      monitoringFilterOptions.apiKeyRows,
+      scopedApiKeySelection?.apiKeyId,
+      selectedApiKeyHash,
+      t,
+    ]
   );
 
   const statusOptions = useMemo(() => buildStatusOptions(t), [t]);
@@ -875,6 +1328,7 @@ export function MonitoringCenterPage() {
       buildSourceProviderStateMap(
         buildSourceInfoMap({
           geminiApiKeys: config?.geminiApiKeys || [],
+          interactionsApiKeys: config?.interactionsApiKeys || [],
           claudeApiKeys: config?.claudeApiKeys || [],
           codexApiKeys: config?.codexApiKeys || [],
           xaiApiKeys: config?.xaiApiKeys || [],
@@ -906,6 +1360,17 @@ export function MonitoringCenterPage() {
   );
 
   const scopedSummary = monitoringSummary;
+  // Keep server-derived aggregate costs aligned with the displayed snapshot while an
+  // invalidated pre-pricing summary (totalCost === 0 on billable calls) is revalidating,
+  // without hiding client-recomputed realtime row costs or masking a failed revalidation.
+  const waitingForPricedAggregate = Boolean(
+    rawHasPrices &&
+      monitoringAnalyticsInvalidated &&
+      !monitoringAnalyticsError &&
+      scopedSummary.totalCalls > 0 &&
+      scopedSummary.totalCost === 0
+  );
+  const hasPrices = rawHasPrices && !waitingForPricedAggregate;
   const accountRows = monitoringAccountRows;
   const apiKeyRows = monitoringApiKeyRows;
   const { accountCount, apiKeyCount } = useMemo(
@@ -981,6 +1446,7 @@ export function MonitoringCenterPage() {
       deferredSearch,
       selectedAccount,
       selectedApiKeyHash,
+      selectedApiKeyHashes,
       selectedChannel,
       selectedHeaderTraceId,
       selectedModel,
@@ -994,6 +1460,7 @@ export function MonitoringCenterPage() {
       deferredSearch,
       selectedAccount,
       selectedApiKeyHash,
+      selectedApiKeyHashes,
       selectedChannel,
       selectedHeaderTraceId,
       selectedModel,
@@ -1095,9 +1562,13 @@ export function MonitoringCenterPage() {
     selectedModel !== 'all' ||
     selectedChannel !== 'all' ||
     selectedApiKeyHash !== 'all' ||
+    selectedApiKeyHashes.length > 0 ||
     selectedHeaderTraceId !== 'all' ||
     selectedStatus !== 'all' ||
     Boolean(drilldownAuthFile) ||
+    Boolean(drilldownAuthIndex) ||
+    Boolean(drilldownClientCategory) ||
+    Boolean(drilldownFailCode) ||
     Boolean(drilldownProjectId) ||
     Boolean(drilldownRequestType) ||
     Boolean(drilldownMinLatencyMs) ||
@@ -1164,6 +1635,18 @@ export function MonitoringCenterPage() {
     const realtimeBadge = realtimeHasFailure ? failureCount : formatCompactNumber(totalCalls);
     return [
       {
+        id: 'realtime',
+        label: shortLabel(t, 'monitoring.data_tab_realtime_short', 'monitoring.data_tab_realtime'),
+        fullLabel: t('monitoring.data_tab_realtime'),
+        icon: 'realtime',
+        badge: realtimeBadge,
+        badgeTone: realtimeHasFailure ? 'failure' : 'default',
+        badgeTitle: t('monitoring.data_tab_realtime_badge_title', {
+          failed: failureCount,
+          total: totalCalls,
+        }),
+      },
+      {
         id: 'accounts',
         label: shortLabel(t, 'monitoring.data_tab_accounts_short', 'monitoring.data_tab_accounts'),
         fullLabel: t('monitoring.data_tab_accounts'),
@@ -1179,29 +1662,22 @@ export function MonitoringCenterPage() {
         badge: apiKeyCount,
         badgeTitle: t('monitoring.data_tab_api_keys_badge_title', { count: apiKeyCount }),
       },
-      {
-        id: 'realtime',
-        label: shortLabel(t, 'monitoring.data_tab_realtime_short', 'monitoring.data_tab_realtime'),
-        fullLabel: t('monitoring.data_tab_realtime'),
-        icon: 'realtime',
-        badge: realtimeBadge,
-        badgeTone: realtimeHasFailure ? 'failure' : 'default',
-        badgeTitle: t('monitoring.data_tab_realtime_badge_title', {
-          failed: failureCount,
-          total: totalCalls,
-        }),
-      },
     ];
   }, [accountCount, apiKeyCount, scopedFailureCount, scopedSummary.totalCalls, t]);
 
-  const handleDataTabChange = useCallback((tab: MonitoringDataTab) => {
-    setActiveDataTab(tab);
-  }, []);
+  const handleDataTabChange = useCallback(
+    (tab: MonitoringDataTab) => {
+      markPersistedMonitoringFieldsMutated('activeDataTab');
+      setActiveDataTab(tab);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
 
   const restoreFocusSnapshot = useCallback(() => {
     const snapshot = focusSnapshotRef.current;
     focusSnapshotRef.current = null;
     setFocusedAccountId(null);
+    markPersistedMonitoringFieldsMutated('selectedAccount');
 
     if (!snapshot) {
       setSelectedAccount('all');
@@ -1214,82 +1690,173 @@ export function MonitoringCenterPage() {
     setSelectedModel(snapshot.selectedModel);
     setSelectedChannel(snapshot.selectedChannel);
     setSelectedApiKeyHash(snapshot.selectedApiKeyHash);
+    setSelectedApiKeyHashes(snapshot.selectedApiKeyHashes ?? []);
     setSelectedHeaderTraceId(snapshot.selectedHeaderTraceId);
     setSelectedStatus(snapshot.selectedStatus);
-  }, []);
+  }, [markPersistedMonitoringFieldsMutated]);
+
+  const handleApiKeyHashesChange = useCallback(
+    (values: string[]) => {
+      const nextHashes = normalizeMonitoringApiKeyHashes(values);
+      markPersistedMonitoringFieldsMutated('selectedApiKeyHash', 'selectedApiKeyHashes');
+      setScopedApiKeySelection(null);
+      setAppliedApiKeyId(apiKeyIdParam);
+      replaceApiKeyHashesQueryParam(nextHashes);
+      setSelectedApiKeyHashes(nextHashes);
+      setSelectedApiKeyHash(nextHashes[0] || 'all');
+    },
+    [apiKeyIdParam, markPersistedMonitoringFieldsMutated, replaceApiKeyHashesQueryParam]
+  );
+
+  const handleApiKeyFilterChange = useCallback(
+    (value: string) => {
+      if (value === '__no_matching_api_key_id__') {
+        if (scopedApiKeySelection?.primaryHash === '__no_matching_api_key_id__') {
+          return;
+        }
+        markPersistedMonitoringFieldsMutated('selectedApiKeyHash', 'selectedApiKeyHashes');
+        setScopedApiKeySelection(null);
+        setAppliedApiKeyId(apiKeyIdParam);
+        stripQueryParams('apiKeyId', 'api_key_hashes', 'apiKey');
+        setSelectedApiKeyHashes([]);
+        setSelectedApiKeyHash('all');
+        return;
+      }
+      markPersistedMonitoringFieldsMutated('selectedApiKeyHash', 'selectedApiKeyHashes');
+      setScopedApiKeySelection(null);
+      setAppliedApiKeyId(apiKeyIdParam);
+      stripQueryParams('apiKeyId', 'api_key_hashes', 'apiKey');
+      setSelectedApiKeyHashes([]);
+      setSelectedApiKeyHash(value);
+    },
+    [
+      apiKeyIdParam,
+      markPersistedMonitoringFieldsMutated,
+      scopedApiKeySelection?.primaryHash,
+      stripQueryParams,
+    ]
+  );
+
+  const drilldownQueryParamKeys = useMemo(
+    () => [
+      'apiKeyId',
+      'api_key_hash',
+      'api_key_hashes',
+      'apiKey',
+      'status',
+      'model',
+      'provider',
+      'account',
+      'channel',
+      'search',
+      'header_trace_id',
+      'auth_file',
+      'auth_index',
+      'client_category',
+      'fail_code',
+      'project_id',
+      'request_type',
+      'min_latency_ms',
+      'cache_status',
+      'from_ms',
+      'to_ms',
+    ],
+    []
+  );
 
   const clearFilters = useCallback(() => {
     focusSnapshotRef.current = null;
     setFocusedAccountId(null);
+    markPersistedMonitoringFieldsMutated(
+      'searchInput',
+      'selectedAccount',
+      'selectedProvider',
+      'selectedModel',
+      'selectedChannel',
+      'selectedApiKeyHash',
+      'selectedApiKeyHashes',
+      'selectedHeaderTraceId',
+      'selectedStatus'
+    );
+    setScopedApiKeySelection(null);
+    setAppliedApiKeyId(apiKeyIdParam);
+    stripQueryParams(...drilldownQueryParamKeys);
     setSearchInput('');
     setSelectedAccount('all');
     setSelectedProvider('all');
     setSelectedModel('all');
     setSelectedChannel('all');
     setSelectedApiKeyHash('all');
+    setSelectedApiKeyHashes([]);
     setSelectedHeaderTraceId('all');
     setSelectedStatus('all');
     setDrilldownAuthFile('');
+    setDrilldownAuthIndex('');
+    setDrilldownClientCategory('');
+    setDrilldownFailCode('');
     setDrilldownProjectId('');
     setDrilldownRequestType('');
     setDrilldownMinLatencyMs(undefined);
     setDrilldownCacheStatus('');
-  }, []);
+  }, [
+    apiKeyIdParam,
+    drilldownQueryParamKeys,
+    markPersistedMonitoringFieldsMutated,
+    stripQueryParams,
+  ]);
 
-  const renderMonitoringEmptyState = () => (
-    <div className={styles.emptyState}>
-      <IconInbox size={48} className={styles.emptyStateIcon} aria-hidden="true" />
-      <strong className={styles.emptyStateTitle}>
-        {hasActiveDataFilter ? t('monitoring.no_filtered_data') : t('monitoring.no_data')}
-      </strong>
-      {!hasActiveDataFilter ? (
-        <details className={styles.emptyStateDetails}>
-          <summary className={styles.emptyStateSummary}>
-            {t('monitoring.empty_diagnostics_link')}
-          </summary>
-          <span className={styles.emptyStateBody}>{t('monitoring.empty_diagnostics_body')}</span>
-        </details>
-      ) : null}
-    </div>
-  );
+  const renderMonitoringEmptyState = () => {
+    if (overallLoading && !hasMonitoringDisplayData) {
+      return (
+        <WorkspaceTableSkeleton
+          rows={17}
+          columns={6}
+          testId="monitoring-loading-skeleton"
+          label={t('common.loading')}
+        />
+      );
+    }
 
-  const openCustomRangeModal = useCallback(() => {
-    setCustomDraftStartInput(customStartInput || getTodayStartInputValue());
-    setCustomDraftEndInput(customEndInput || getCurrentInputValue());
-    setIsCustomRangeModalOpen(true);
-  }, [customEndInput, customStartInput]);
+    return (
+      <EmptyState
+        variant="canvas"
+        title={hasActiveDataFilter ? t('monitoring.no_filtered_data') : t('monitoring.no_data')}
+        footer={
+          !hasActiveDataFilter ? (
+            <details className={styles.emptyStateDetails}>
+              <summary className={styles.emptyStateSummary}>
+                {t('monitoring.empty_diagnostics_link')}
+              </summary>
+              <span className={styles.emptyStateBody}>{t('monitoring.empty_diagnostics_body')}</span>
+            </details>
+          ) : null
+        }
+      />
+    );
+  };
 
   const handleTimeRangeChange = useCallback(
-    (range: MonitoringTimeRange) => {
-      if (range === 'custom') {
-        openCustomRangeModal();
-        return;
-      }
-      setIsCustomRangeModalOpen(false);
+    (range: UsageVisibleTimeRange) => {
+      markPersistedMonitoringFieldsMutated('timeRange');
       setTimeRange(range);
     },
-    [openCustomRangeModal]
+    [markPersistedMonitoringFieldsMutated]
   );
 
-  const handleCustomDraftStartChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
-    setCustomDraftStartInput(event.target.value);
-  }, []);
-
-  const handleCustomDraftEndChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
-    setCustomDraftEndInput(event.target.value);
-  }, []);
-
-  const applyCustomTimeRange = useCallback(() => {
-    if (customDraftTimeRangeError) return;
-    setCustomStartInput(customDraftStartInput);
-    setCustomEndInput(customDraftEndInput);
-    setTimeRange('custom');
-    setIsCustomRangeModalOpen(false);
-  }, [customDraftEndInput, customDraftStartInput, customDraftTimeRangeError]);
+  const handleCustomRangeApply = useCallback(
+    (range: UsageTimeRangeBounds) => {
+      markPersistedMonitoringFieldsMutated('timeRange', 'customStartInput', 'customEndInput');
+      setCustomStartInput(formatDateTimeLocalInput(range.startMs));
+      setCustomEndInput(formatDateTimeLocalInput(range.endMs));
+      setTimeRange('custom');
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
 
   const toggleFailedOnly = useCallback(() => {
+    markPersistedMonitoringFieldsMutated('selectedStatus');
     setSelectedStatus((previous) => (previous === 'failed' ? 'all' : 'failed'));
-  }, []);
+  }, [markPersistedMonitoringFieldsMutated]);
 
   const toggleApiKeyExpanded = useCallback((apiKeyId: string) => {
     setExpandedApiKeys((previous) => ({
@@ -1368,18 +1935,39 @@ export function MonitoringCenterPage() {
             setKimiQuota,
             getCredentialScopedQuotaState(sharedQuotaStores.kimiQuota, target.file)
           );
-        case 'devin':
-          return run(
-            DEVIN_CONFIG,
-            setDevinQuota,
-            getCredentialScopedQuotaState(sharedQuotaStores.devinQuota, target.file)
-          );
         case 'xai':
           return run(
             XAI_CONFIG,
             setXaiQuota,
             getCredentialScopedQuotaState(sharedQuotaStores.xaiQuota, target.file)
           );
+        case 'generic': {
+          if (!target.pluginId) return null;
+          const result = await refreshGenericPluginQuota({
+            file: target.file,
+            pluginId: target.pluginId,
+            provider: target.quotaProvider || target.provider,
+            setQuota: setGenericQuota,
+            t,
+            isCurrent,
+            requestScope: quotaRequestScope,
+            currentState: getCredentialScopedQuotaState(
+              sharedQuotaStores.genericQuota ?? {},
+              target.file
+            ),
+          });
+          if (!result) return null;
+          return result.status === 'error'
+            ? {
+                status: 'error',
+                state: result.state,
+                error: result.error,
+              }
+            : {
+                status: 'success',
+                state: result.state,
+              };
+        }
       }
     },
     [
@@ -1388,9 +1976,9 @@ export function MonitoringCenterPage() {
       setAntigravityQuota,
       setClaudeQuota,
       setCodexQuota,
-      setDevinQuota,
       setKimiQuota,
       setXaiQuota,
+      setGenericQuota,
       t,
     ]
   );
@@ -1584,10 +2172,14 @@ export function MonitoringCenterPage() {
     const providers = new Set(pendingCredentialMutationProviders);
     const affectedRowIds = new Set<string>();
     accountQuotaTargetsByRowId.forEach((targets, rowId) => {
-      if (targets.some((target) => providers.has(target.provider))) affectedRowIds.add(rowId);
+      if (targets.some((target) => matchesMonitoringQuotaProviderMutation(target, providers))) {
+        affectedRowIds.add(rowId);
+      }
     });
     Object.entries(accountQuotaStatesByRowIdRef.current).forEach(([rowId, state]) => {
-      if (state.entries.some((entry) => providers.has(entry.provider))) affectedRowIds.add(rowId);
+      if (state.entries.some((entry) => matchesMonitoringQuotaProviderMutation(entry, providers))) {
+        affectedRowIds.add(rowId);
+      }
     });
 
     const previousStates = accountQuotaStatesByRowIdRef.current;
@@ -1639,20 +2231,24 @@ export function MonitoringCenterPage() {
           selectedModel,
           selectedChannel,
           selectedApiKeyHash,
+          ...(selectedApiKeyHashes.length > 0 ? { selectedApiKeyHashes } : {}),
           selectedHeaderTraceId,
           selectedStatus,
         };
       }
 
+      markPersistedMonitoringFieldsMutated('selectedAccount');
       setFocusedAccountId(action.rowId);
       setSelectedAccount(action.filterValue);
     },
     [
       focusedAccountId,
+      markPersistedMonitoringFieldsMutated,
       restoreFocusSnapshot,
       searchInput,
       selectedAccount,
       selectedApiKeyHash,
+      selectedApiKeyHashes,
       selectedChannel,
       selectedHeaderTraceId,
       selectedModel,
@@ -1663,6 +2259,7 @@ export function MonitoringCenterPage() {
 
   const handleAccountFilterChange = useCallback(
     (value: string) => {
+      markPersistedMonitoringFieldsMutated('selectedAccount');
       setSelectedAccount(value);
 
       if (focusedAccountId) {
@@ -1670,7 +2267,55 @@ export function MonitoringCenterPage() {
         setFocusedAccountId(null);
       }
     },
-    [focusedAccountId]
+    [focusedAccountId, markPersistedMonitoringFieldsMutated]
+  );
+
+  const handleAutoRefreshChange = useCallback(
+    (value: string) => {
+      markPersistedMonitoringFieldsMutated('autoRefreshMs');
+      setAutoRefreshMs(value);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
+
+  const handleProviderChange = useCallback(
+    (value: string) => {
+      markPersistedMonitoringFieldsMutated('selectedProvider');
+      setSelectedProvider(value);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
+
+  const handleModelChange = useCallback(
+    (value: string) => {
+      markPersistedMonitoringFieldsMutated('selectedModel');
+      setSelectedModel(value);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
+
+  const handleChannelChange = useCallback(
+    (value: string) => {
+      markPersistedMonitoringFieldsMutated('selectedChannel');
+      setSelectedChannel(value);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
+
+  const handleStatusChange = useCallback(
+    (value: string) => {
+      markPersistedMonitoringFieldsMutated('selectedStatus');
+      setSelectedStatus(value as StatusFilter);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
+
+  const handleSearchChange = useCallback(
+    (value: string) => {
+      markPersistedMonitoringFieldsMutated('searchInput');
+      setSearchInput(value);
+    },
+    [markPersistedMonitoringFieldsMutated]
   );
 
   const handleAccountPageSizeChange = useCallback(
@@ -1684,15 +2329,23 @@ export function MonitoringCenterPage() {
     [accountOverviewMode, resetCurrentAccountPage]
   );
 
-  const handleApiKeyPageSizeChange = useCallback((pageSize: number) => {
-    setApiKeyPageSize(normalizeAccountOverviewPageSize(pageSize, 'table'));
-    setApiKeyPage(1);
-  }, []);
+  const handleApiKeyPageSizeChange = useCallback(
+    (pageSize: number) => {
+      markPersistedMonitoringFieldsMutated('apiKeyPageSize');
+      setApiKeyPageSize(normalizeAccountOverviewPageSize(pageSize, 'table'));
+      setApiKeyPage(1);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
 
-  const handleRealtimePageSizeChange = useCallback((pageSize: number) => {
-    setRealtimePageSize(pageSize);
-    setRealtimePage(1);
-  }, []);
+  const handleRealtimePageSizeChange = useCallback(
+    (pageSize: number) => {
+      markPersistedMonitoringFieldsMutated('realtimePageSize');
+      setRealtimePageSize(pageSize);
+      setRealtimePage(1);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
 
   const handleAccountSortKeyChange = useCallback(
     (key: AccountSortKey) => {
@@ -1735,13 +2388,9 @@ export function MonitoringCenterPage() {
         <AccountOverviewPanelActions
           mode={accountOverviewMode}
           accountDisplayMode={accountDisplayMode}
-          searchInput={searchInput}
           accountSort={effectiveAccountSort}
           accountSortOptions={accountSortOptions}
-          overallLoading={overallLoading}
           t={t}
-          onSearchChange={setSearchInput}
-          onRefreshAll={refreshAll}
           onAccountSortKeyChange={handleAccountSortKeyChange}
           onModeChange={setAccountOverviewMode}
           onAccountDisplayModeChange={setAccountDisplayMode}
@@ -1773,11 +2422,8 @@ export function MonitoringCenterPage() {
     apiKeyRows.length,
     failedOnlyActive,
     handleAccountSortKeyChange,
-    overallLoading,
     realtimeLogRows.length,
-    refreshAll,
     scopedFailureCount,
-    searchInput,
     t,
     toggleFailedOnly,
   ]);
@@ -2063,6 +2709,7 @@ export function MonitoringCenterPage() {
           monitoringUnavailable={monitoringUnavailable}
           monitoringUnavailableTitle={monitoringUnavailableTitle}
           monitoringUnavailableBody={monitoringUnavailableBody}
+          monitoringUnavailableAction={monitoringDisabledAction}
           t={t}
         />
       </div>
@@ -2072,34 +2719,42 @@ export function MonitoringCenterPage() {
   return (
     <div className={styles.page}>
       <MonitoringStatusHeader
-        showLoadingOverlay={
-          overallLoading &&
-          !hasMonitoringDisplayData &&
-          (!monitoringScopeTransitioning || !hasMonitoringPresentationSnapshot)
-        }
+        showLoadingOverlay={false}
         monitoringUnavailable={monitoringUnavailable}
         monitoringUnavailableTitle={monitoringUnavailableTitle}
         monitoringUnavailableBody={monitoringUnavailableBody}
+        monitoringUnavailableAction={monitoringDisabledAction}
         t={t}
       />
 
       <MonitoringDatabaseMaintenanceHint
         performanceDegraded={monitoringMaintenanceWarning}
         longRange={monitoringMaintenanceLongRange}
+        bannerCollapsed={maintenanceBannerCollapsed}
+        maintenanceActive={maintenanceActive}
+        canStart={Boolean(canControlMaintenance && maintenanceExecution?.canStart)}
+        actionPending={maintenanceActionPending}
+        onStart={() => {
+          if (maintenanceExecution?.subscribeGapWarning) {
+            setMaintenanceBannerCollapsed?.(false);
+            return;
+          }
+          void runMaintenance?.().then((next) => {
+            if (!isDatabaseMaintenanceExecutionActive(next?.execution)) {
+              setMaintenanceBannerCollapsed?.(false);
+            }
+          });
+        }}
+        onShowDetails={() => setMaintenanceBannerCollapsed?.(false)}
       />
 
-      <MonitoringActionBar
-        usageTransferAvailable={usageTransferAvailable}
-        usageExporting={usageExporting}
-        usageImporting={usageImporting}
-        loggingToFile={isFileLogsAvailable(config)}
-        modelPricesAvailable={requestMonitoringAvailability.modelPricesAvailable}
-        usageImportInputRef={usageImportInputRef}
-        t={t}
-        onUsageExport={handleUsageExport}
-        onUsageImportClick={handleUsageImportClick}
-        onUsageImportChange={handleUsageImportChange}
-        statusSummary={
+      <PageControlBar
+        ariaLabel={t('common.action')}
+        topRowClassName={styles.controlBarTopRow}
+        leadingClassName={styles.controlBarLeading}
+        actionsClassName={styles.controlBarActions}
+        toolbarClassName={styles.controlBarToolbar}
+        leading={
           <MonitoringStatusSummary
             connectionTone={connectionTone}
             connectionLabel={connectionLabel}
@@ -2110,42 +2765,171 @@ export function MonitoringCenterPage() {
             t={t}
           />
         }
+        actions={
+          <MonitoringActionBar
+            usageTransferAvailable={usageTransferAvailable}
+            usageExporting={usageExporting}
+            usageImporting={usageImporting}
+            loggingToFile={isFileLogsAvailable(config)}
+            modelPricesAvailable={requestMonitoringAvailability.modelPricesAvailable}
+            usageImportInputRef={usageImportInputRef}
+            t={t}
+            onUsageExport={handleUsageExport}
+            onUsageImportClick={handleUsageImportClick}
+            onUsageImportChange={handleUsageImportChange}
+          />
+        }
+        toolbar={
+          <MonitoringFiltersPanel
+            timeRange={timeRange}
+            customRange={customTimeRange}
+            autoRefreshMs={autoRefreshMs}
+            selectedAccount={selectedAccount}
+            selectedProvider={selectedProvider}
+            selectedModel={selectedModel}
+            selectedChannel={selectedChannel}
+            selectedApiKeyHash={selectedApiKeyHash}
+            selectedApiKeyHashes={activeScopedApiKeyHashes}
+            selectedStatus={selectedStatus}
+            searchInput={searchInput}
+            accountOptions={accountOptions}
+            providerOptions={providerOptions}
+            modelOptions={modelOptions}
+            channelOptions={channelOptions}
+            apiKeyOptions={apiKeyOptions}
+            statusOptions={statusOptions}
+            combinedError={combinedError}
+            usageStatisticsEnabled={config === null ? true : Boolean(config.usageStatisticsEnabled)}
+            overallLoading={overallLoading}
+            activeDrilldownFilters={[
+              ...(drilldownAuthIndex
+                ? [
+                    {
+                      key: 'auth_index',
+                      label: t('monitoring.drilldown_chip.auth_index'),
+                      value: drilldownAuthIndex,
+                      onClear: () => {
+                        setDrilldownAuthIndex('');
+                        stripQueryParams('auth_index');
+                      },
+                    },
+                  ]
+                : []),
+              ...(drilldownAuthFile
+                ? [
+                    {
+                      key: 'auth_file',
+                      label: t('monitoring.drilldown_chip.auth_file'),
+                      value: drilldownAuthFile,
+                      onClear: () => {
+                        setDrilldownAuthFile('');
+                        stripQueryParams('auth_file');
+                      },
+                    },
+                  ]
+                : []),
+              ...(drilldownClientCategory
+                ? [
+                    {
+                      key: 'client_category',
+                      label: t('monitoring.drilldown_chip.client_category'),
+                      value: drilldownClientCategory,
+                      onClear: () => {
+                        setDrilldownClientCategory('');
+                        stripQueryParams('client_category');
+                      },
+                    },
+                  ]
+                : []),
+              ...(drilldownFailCode
+                ? [
+                    {
+                      key: 'fail_code',
+                      label: t('monitoring.drilldown_chip.fail_code'),
+                      value: drilldownFailCode,
+                      onClear: () => {
+                        setDrilldownFailCode('');
+                        stripQueryParams('fail_code');
+                      },
+                    },
+                  ]
+                : []),
+              ...(drilldownProjectId
+                ? [
+                    {
+                      key: 'project_id',
+                      label: t('monitoring.drilldown_chip.project_id'),
+                      value: drilldownProjectId,
+                      onClear: () => {
+                        setDrilldownProjectId('');
+                        stripQueryParams('project_id');
+                      },
+                    },
+                  ]
+                : []),
+              ...(drilldownRequestType
+                ? [
+                    {
+                      key: 'request_type',
+                      label: t('monitoring.drilldown_chip.request_type'),
+                      value: drilldownRequestType,
+                      onClear: () => {
+                        setDrilldownRequestType('');
+                        stripQueryParams('request_type');
+                      },
+                    },
+                  ]
+                : []),
+              ...(drilldownMinLatencyMs
+                ? [
+                    {
+                      key: 'min_latency_ms',
+                      label: t('monitoring.drilldown_chip.min_latency_ms'),
+                      value: String(drilldownMinLatencyMs),
+                      onClear: () => {
+                        setDrilldownMinLatencyMs(undefined);
+                        stripQueryParams('min_latency_ms');
+                      },
+                    },
+                  ]
+                : []),
+              ...(drilldownCacheStatus
+                ? [
+                    {
+                      key: 'cache_status',
+                      label: t('monitoring.drilldown_chip.cache_status'),
+                      value: drilldownCacheStatus,
+                      onClear: () => {
+                        setDrilldownCacheStatus('');
+                        stripQueryParams('cache_status');
+                      },
+                    },
+                  ]
+                : []),
+            ]}
+            t={t}
+            onTimeRangeChange={handleTimeRangeChange}
+            onCustomRangeApply={handleCustomRangeApply}
+            onAutoRefreshChange={handleAutoRefreshChange}
+            onRefreshAll={handleManualRefreshAll}
+            onAccountFilterChange={handleAccountFilterChange}
+            onProviderChange={handleProviderChange}
+            onModelChange={handleModelChange}
+            onChannelChange={handleChannelChange}
+            onApiKeyChange={handleApiKeyFilterChange}
+            onApiKeyHashesChange={handleApiKeyHashesChange}
+            onStatusChange={handleStatusChange}
+            onSearchChange={handleSearchChange}
+            onClearFilters={clearFilters}
+          />
+        }
       />
 
-      <MonitoringFiltersPanel
-        timeRange={timeRange}
-        autoRefreshMs={autoRefreshMs}
-        selectedAccount={selectedAccount}
-        selectedProvider={selectedProvider}
-        selectedModel={selectedModel}
-        selectedChannel={selectedChannel}
-        selectedApiKeyHash={selectedApiKeyHash}
-        selectedStatus={selectedStatus}
-        searchInput={searchInput}
-        accountOptions={accountOptions}
-        providerOptions={providerOptions}
-        modelOptions={modelOptions}
-        channelOptions={channelOptions}
-        apiKeyOptions={apiKeyOptions}
-        statusOptions={statusOptions}
-        combinedError={combinedError}
-        usageStatisticsEnabled={Boolean(config?.usageStatisticsEnabled)}
-        overallLoading={overallLoading}
+      <UsageCoverageWarning
+        coverage={monitoringCoverage}
+        storageKey="monitoring.coverage_warning_dismissed"
         t={t}
-        onTimeRangeChange={handleTimeRangeChange}
-        onAutoRefreshChange={setAutoRefreshMs}
-        onRefreshAll={refreshAll}
-        onAccountFilterChange={handleAccountFilterChange}
-        onProviderChange={setSelectedProvider}
-        onModelChange={setSelectedModel}
-        onChannelChange={setSelectedChannel}
-        onApiKeyChange={setSelectedApiKeyHash}
-        onStatusChange={(value) => setSelectedStatus(value as StatusFilter)}
-        onSearchChange={setSearchInput}
-        onClearFilters={clearFilters}
       />
-
-      <UsageCoverageWarning coverage={monitoringCoverage} t={t} />
 
       <MonitoringSummarySection
         primaryCards={primarySummaryCards}
@@ -2165,7 +2949,6 @@ export function MonitoringCenterPage() {
                 embedded
                 mode={accountOverviewMode}
                 accountDisplayMode={accountDisplayMode}
-                searchInput={searchInput}
                 columns={accountOverviewColumns}
                 rows={sortedAccountRows}
                 pagination={accountPagination}
@@ -2182,12 +2965,9 @@ export function MonitoringCenterPage() {
                 accountOverviewScopeText={accountOverviewScopeText}
                 hasPrices={hasPrices}
                 pricingUnavailable={pricingUnavailable}
-                overallLoading={overallLoading}
                 locale={i18n.language}
                 emptyState={renderMonitoringEmptyState()}
                 t={t}
-                onSearchChange={setSearchInput}
-                onRefreshAll={refreshAll}
                 onAccountSortKeyChange={handleAccountSortKeyChange}
                 onModeChange={setAccountOverviewMode}
                 onAccountDisplayModeChange={setAccountDisplayMode}
@@ -2237,7 +3017,7 @@ export function MonitoringCenterPage() {
               eventsTotalCount={eventsTotalCount}
               eventsLoadedCount={eventsLoadedCount}
               overallLoading={overallLoading}
-              hasPrices={hasPrices}
+              hasPrices={rawHasPrices}
               pricingUnavailable={pricingUnavailable}
               accountDisplayMode={accountDisplayMode}
               locale={i18n.language}
@@ -2253,20 +3033,8 @@ export function MonitoringCenterPage() {
         }}
       />
 
-      <MonitoringCustomRangeModal
-        open={isCustomRangeModalOpen}
-        onClose={() => setIsCustomRangeModalOpen(false)}
-        startInput={customDraftStartInput}
-        endInput={customDraftEndInput}
-        error={customDraftTimeRangeError}
-        t={t}
-        onApply={applyCustomTimeRange}
-        onStartChange={handleCustomDraftStartChange}
-        onEndChange={handleCustomDraftEndChange}
-      />
-
       <UsageImportProgressModal
-        open={Boolean(usageImportTask)}
+        open={Boolean(usageImportTask) && isCurrentLayer}
         progress={usageImportTask?.progress ?? null}
         busy={usageImportCancelling}
         onPause={handleUsageImportPause}

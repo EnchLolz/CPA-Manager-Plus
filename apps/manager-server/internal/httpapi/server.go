@@ -8,18 +8,21 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/router"
+	modelpricesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/modelprice"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
-//go:embed web/management.html web/favicon.ico web/apple-touch-icon.png
+//go:embed all:web
 var embeddedPanel embed.FS
 
-const serviceID = "cpa-manager-plus"
+const serviceID = "cpamp"
 
-var modelsDevModelPriceSyncURL = "https://models.dev/catalog.json"
-var modelPriceSyncURL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
-var openRouterModelPriceSyncURL = "https://openrouter.ai/api/v1/models"
+var modelsDevModelPriceSyncURL = modelpricesvc.DefaultModelsDevSyncURL
+var modelPriceSyncURL = modelpricesvc.DefaultLiteLLMSyncURL
+var openRouterModelPriceSyncURL = modelpricesvc.DefaultOpenRouterSyncURL
 
 type Server struct {
 	handler http.Handler
@@ -41,7 +44,7 @@ func New(cfg config.Config, store *store.Store, collector *collector.Manager, au
 		automationRuntimeService...,
 	)
 	return &Server{
-		handler: router.New(appCtx),
+		handler: middleware.NoIndex(requestbody.Middleware(requestbody.DefaultReadIdleTimeout, ProtectBrandResources(router.New(appCtx)))),
 		appCtx:  appCtx,
 	}
 }
@@ -52,4 +55,16 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) AppContext() *app.Context {
 	return s.appCtx
+}
+
+func (s *Server) SetUpgradeAPIKeys(fn func(w http.ResponseWriter, r *http.Request, resource string)) {
+	if s != nil && s.appCtx != nil {
+		s.appCtx.UpgradeAPIKeys = fn
+	}
+}
+
+func (s *Server) WrapHandler(wrap func(http.Handler) http.Handler) {
+	if s != nil && wrap != nil {
+		s.handler = wrap(s.handler)
+	}
 }

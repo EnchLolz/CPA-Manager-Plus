@@ -3,9 +3,7 @@ export {
   CLAUDE_CONFIG,
   CODEX_CONFIG,
   CODEX_SUMMARY_CONFIG,
-  DEVIN_CONFIG,
   KIMI_CONFIG,
-  META_CONFIG,
   XAI_CONFIG,
   buildObservedCodexQuotaState,
   buildQuotaFailureState,
@@ -14,6 +12,7 @@ export {
 } from './quotaConfigs';
 export type { QuotaConfig } from './quotaConfigs';
 export {
+  refreshGenericPluginQuota,
   refreshQuotaWithConfig,
   type QuotaRefreshResult,
   type QuotaSetter,

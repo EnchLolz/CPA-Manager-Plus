@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "contractId": "cpamp-cpa-v8-adoption-resource",
+  "manifestRevision": "fresh-network-client-api-keys-r1",
+  "manifestSha256": "0316c8b53795747cb3064754581e0dd54c5e2774fef56e299fdd5a9b909880a0",
+  "runtime": {
+    "platform": "linux/arm64",
+    "arch": "arm64"
+  },
+  "run": {
+    "id": "cpamp-fresh-adoption-resource-network-arm64-727e04f922a0",
+    "runnerCommit": "727e04f922a0aed0693f57ae37e621cf0dada646",
+    "testedTree": "be8c46b0fb243515b91e9af54e76784307ee1139"
+  },
+  "artifactObservation": {
+    "candidateRef": "CPA8-8.1.29-linux-arm64-plugin",
+    "provenance": "locally-verified",
+    "observedArchiveSha256": "2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9",
+    "observedBinarySha256": "27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f"
+  },
+  "results": [
+    {
+      "caseRef": "fresh-network-client-api-keys-read",
+      "executionState": "completed",
+      "assertionOutcome": "pass",
+      "capability": "supported",
+      "evidenceRefs": [
+        "fresh-network-client-api-keys-read"
+      ]
+    },
+    {
+      "caseRef": "fresh-network-client-api-keys-replay",
+      "executionState": "completed",
+      "assertionOutcome": "pass",
+      "capability": "supported",
+      "evidenceRefs": [
+        "fresh-network-client-api-keys-replay"
+      ]
+    },
+    {
+      "caseRef": "fresh-network-client-api-keys-verify",
+      "executionState": "completed",
+      "assertionOutcome": "pass",
+      "capability": "supported",
+      "evidenceRefs": [
+        "fresh-network-client-api-keys-verify"
+      ]
+    }
+  ],
+  "evidence": [
+    {
+      "id": "fresh-network-client-api-keys-read",
+      "kind": "sanitized-trace",
+      "sha256": "934cabd776dde2d4ec3a3a1cebfe88e80cd481cf2bced0bc198feefaed52a65b"
+    },
+    {
+      "id": "fresh-network-client-api-keys-replay",
+      "kind": "sanitized-trace",
+      "sha256": "46d22ce89b70461f037541edea2fcdd1727ea348089daea7968bbfde30993844"
+    },
+    {
+      "id": "fresh-network-client-api-keys-verify",
+      "kind": "sanitized-trace",
+      "sha256": "379b05e72de3159631915e3c1b951d180ab0cd584321f2daf5d9595b0bbfc27c"
+    }
+  ]
+}

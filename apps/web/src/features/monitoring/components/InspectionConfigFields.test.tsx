@@ -11,6 +11,7 @@ const createDraft = (
 ): SharedInspectionConfigDraft => ({
   targetTypes: 'codex+xai',
   usedPercentThreshold: '100',
+  quotaWindowMode: 'either',
   sampleSize: '0',
   workers: '4',
   deleteWorkers: '4',
@@ -136,5 +137,30 @@ describe('InspectionConfigFields', () => {
 
     expect(setAttribute).toHaveBeenCalledWith('open', '');
     act(() => renderer!.unmount());
+  });
+
+  it('renders quota window mode selector with all modes', () => {
+    const markup = renderFields(createDraft({ quotaWindowMode: 'five_hour' }));
+
+    expect(markup).toContain('id="quotaWindowMode"');
+    expect(markup).toContain('monitoring.codex_inspection_settings_quota_window_mode_label');
+    expect(markup).toContain('monitoring.codex_inspection_quota_window_mode_five_hour');
+  });
+
+  it('forwards thresholdMin to the usedPercentThreshold input', () => {
+    const markup = renderToStaticMarkup(
+      <InspectionConfigFields
+        draft={createDraft()}
+        errors={{}}
+        t={t}
+        thresholdMin={0.1}
+        onFieldChange={vi.fn()}
+        onXaiInferenceEnabledChange={vi.fn()}
+        onAutoActionModeChange={vi.fn()}
+        onAutoRecoverEnabledChange={vi.fn()}
+      />
+    );
+    expect(markup).toContain('id="usedPercentThreshold"');
+    expect(markup).toContain('min="0.1"');
   });
 });

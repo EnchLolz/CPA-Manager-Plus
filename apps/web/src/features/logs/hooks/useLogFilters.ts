@@ -1,15 +1,17 @@
-import { useEffect, useMemo } from 'react';
+import { useMemo } from 'react';
 import { useLocalStorage } from '@/hooks/useLocalStorage';
 import type { HttpMethod, ParsedLogLine, StatusGroup } from './logTypes';
-import { resolveStatusGroup } from './logTypes';
+import { HTTP_METHODS, STATUS_GROUPS, resolveStatusGroup } from './logTypes';
 
+const VALID_HTTP_METHODS = new Set<string>(HTTP_METHODS);
+const VALID_STATUS_GROUPS = new Set<string>(STATUS_GROUPS);
 const PATH_FILTER_LIMIT = 12;
 
 interface UseLogFiltersOptions {
   parsedLines: ParsedLogLine[];
 }
 
-interface UseLogFiltersReturn {
+export interface UseLogFiltersReturn {
   methodFilters: HttpMethod[];
   statusFilters: StatusGroup[];
   pathFilters: string[];
@@ -29,16 +31,45 @@ interface UseLogFiltersReturn {
 export function useLogFilters(options: UseLogFiltersOptions): UseLogFiltersReturn {
   const { parsedLines } = options;
 
-  const [methodFilters, setMethodFilters] = useLocalStorage<HttpMethod[]>(
+  const [storedMethodFilters, setMethodFilters] = useLocalStorage<HttpMethod[]>(
     'logsPage.methodFilters',
     []
   );
-  const [statusFilters, setStatusFilters] = useLocalStorage<StatusGroup[]>(
+  const methodFilters = useMemo(
+    () =>
+      Array.isArray(storedMethodFilters)
+        ? storedMethodFilters.filter(
+            (method): method is HttpMethod =>
+              typeof method === 'string' && VALID_HTTP_METHODS.has(method)
+          )
+        : [],
+    [storedMethodFilters]
+  );
+  const [storedStatusFilters, setStatusFilters] = useLocalStorage<StatusGroup[]>(
     'logsPage.statusFilters',
     []
   );
-  const [pathFilters, setPathFilters] = useLocalStorage<string[]>('logsPage.pathFilters', []);
-
+  const statusFilters = useMemo(
+    () =>
+      Array.isArray(storedStatusFilters)
+        ? storedStatusFilters.filter(
+            (group): group is StatusGroup =>
+              typeof group === 'string' && VALID_STATUS_GROUPS.has(group)
+          )
+        : [],
+    [storedStatusFilters]
+  );
+  const [storedPathFilters, setPathFilters] = useLocalStorage<string[]>(
+    'logsPage.pathFilters',
+    []
+  );
+  const pathFilters = useMemo(
+    () =>
+      Array.isArray(storedPathFilters)
+        ? storedPathFilters.filter((path): path is string => typeof path === 'string')
+        : [],
+    [storedPathFilters]
+  );
   const methodFilterSet = useMemo(() => new Set(methodFilters), [methodFilters]);
   const statusFilterSet = useMemo(() => new Set(statusFilters), [statusFilters]);
   const pathFilterSet = useMemo(() => new Set(pathFilters), [pathFilters]);
@@ -70,39 +101,53 @@ export function useLogFilters(options: UseLogFiltersOptions): UseLogFiltersRetur
       if (!line.path) return;
       counts.set(line.path, (counts.get(line.path) ?? 0) + 1);
     });
-    return Array.from(counts.entries())
+    const options = Array.from(counts.entries())
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, PATH_FILTER_LIMIT)
       .map(([path, count]) => ({ path, count }));
-  }, [parsedLines]);
-
-  useEffect(() => {
-    if (parsedLines.length === 0) return;
-
-    const validPathSet = new Set(pathOptions.map((item) => item.path));
-    setPathFilters((prev) => {
-      if (prev.length === 0) return prev;
-      const next = prev.filter((path) => validPathSet.has(path));
-      return next.length === prev.length ? prev : next;
+    // Keep active persisted filters visible (with count 0 when logs rotated) so
+    // users can still see and clear them instead of silently losing the preference.
+    const optionPaths = new Set(options.map((item) => item.path));
+    pathFilters.forEach((path) => {
+      if (optionPaths.has(path)) return;
+      optionPaths.add(path);
+      options.push({ path, count: counts.get(path) ?? 0 });
     });
-  }, [parsedLines.length, pathOptions, setPathFilters]);
+    return options;
+  }, [parsedLines, pathFilters]);
 
   const toggleMethodFilter = (method: HttpMethod) => {
-    setMethodFilters((prev) =>
-      prev.includes(method) ? prev.filter((item) => item !== method) : [...prev, method]
-    );
+    setMethodFilters((prev) => {
+      const current = Array.isArray(prev)
+        ? prev.filter(
+            (item): item is HttpMethod => typeof item === 'string' && VALID_HTTP_METHODS.has(item)
+          )
+        : [];
+      return current.includes(method)
+        ? current.filter((item) => item !== method)
+        : [...current, method];
+    });
   };
 
   const toggleStatusFilter = (group: StatusGroup) => {
-    setStatusFilters((prev) =>
-      prev.includes(group) ? prev.filter((item) => item !== group) : [...prev, group]
-    );
+    setStatusFilters((prev) => {
+      const current = Array.isArray(prev)
+        ? prev.filter(
+            (item): item is StatusGroup => typeof item === 'string' && VALID_STATUS_GROUPS.has(item)
+          )
+        : [];
+      return current.includes(group)
+        ? current.filter((item) => item !== group)
+        : [...current, group];
+    });
   };
-
   const togglePathFilter = (path: string) => {
-    setPathFilters((prev) =>
-      prev.includes(path) ? prev.filter((item) => item !== path) : [...prev, path]
-    );
+    setPathFilters((prev) => {
+      const current = Array.isArray(prev) ? prev : [];
+      return current.includes(path)
+        ? current.filter((item) => item !== path)
+        : [...current, path];
+    });
   };
 
   const clearStructuredFilters = () => {

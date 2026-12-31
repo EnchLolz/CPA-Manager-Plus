@@ -1,7 +1,7 @@
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { TFunction } from 'i18next';
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import type {
   CodexInspectionResult,
@@ -16,6 +16,10 @@ import {
   getRunStatusLabel,
   hasActiveRun,
 } from '@/features/monitoring/model/serverCodexInspectionLifecycle';
+import { InspectionConfigDrawer } from '@/features/monitoring/components/InspectionConfigDrawer';
+import { CodexInspectionLogsPanel } from '@/features/monitoring/components/CodexInspectionLogsPanel';
+import { CodexInspectionResultsPanel } from '@/features/monitoring/components/CodexInspectionResultsPanel';
+import { CODEX_INSPECTION_UI_STATE_STORAGE_KEY } from '@/features/monitoring/model/codexInspectionUiState';
 import { ServerCodexInspectionPage, toServerResultItem } from './ServerCodexInspectionPage';
 
 const mocks = vi.hoisted(() => ({
@@ -37,6 +41,8 @@ const mocks = vi.hoisted(() => ({
     reason: '',
   },
   getManagerConfig: vi.fn(),
+  saveManagerConfig: vi.fn(),
+  patchManagerCodexInspection: vi.fn(),
   listRuns: vi.fn(),
   getRun: vi.fn(),
   runInspection: vi.fn(),
@@ -100,6 +106,8 @@ vi.mock('@/services/api/usageService', async (importOriginal) => {
     usageServiceApi: {
       ...actual.usageServiceApi,
       getManagerConfig: mocks.getManagerConfig,
+      saveManagerConfig: mocks.saveManagerConfig,
+      patchManagerCodexInspection: mocks.patchManagerCodexInspection,
       listCodexInspectionRuns: mocks.listRuns,
       getCodexInspectionRun: mocks.getRun,
       runCodexInspection: mocks.runInspection,
@@ -619,13 +627,19 @@ describe('ServerCodexInspectionPage lifecycle controls', () => {
       .findAllByType('button')
       .find((button) => textContent(button) === 'monitoring.codex_inspection_config_overview_edit');
     expect(editButton).toBeDefined();
-    act(() => editButton!.props.onClick());
+    await act(async () => {
+      editButton!.props.onClick();
+      await flush();
+    });
     const intervalInput = renderer!.root.findByProps({ id: 'intervalMinutes' });
     act(() => intervalInput.props.onChange({ target: { value: '61' } }));
     const closeButton = renderer!.root.findByProps({
       'aria-label': 'common.close',
     });
-    act(() => closeButton.props.onClick());
+    await act(async () => {
+      closeButton.props.onClick();
+      await flush();
+    });
     expect(staleConfirm).not.toBeNull();
 
     mocks.featureAvailability = {
@@ -645,7 +659,10 @@ describe('ServerCodexInspectionPage lifecycle controls', () => {
     const newEditButton = renderer!.root
       .findAllByType('button')
       .find((button) => textContent(button) === 'monitoring.codex_inspection_config_overview_edit');
-    act(() => newEditButton!.props.onClick());
+    await act(async () => {
+      newEditButton!.props.onClick();
+      await flush();
+    });
     expect(renderer!.root.findByProps({ id: 'intervalMinutes' }).props.value).toBe('120');
 
     act(() => staleConfirm?.());
@@ -1309,4 +1326,314 @@ describe('ServerCodexInspectionPage lifecycle controls', () => {
 
     act(() => renderer.unmount());
   });
+
+  describe('ServerCodexInspectionPage UI preference persistence', () => {
+    let previousWindow: unknown;
+    let store: Map<string, string>;
+
+    beforeEach(() => {
+      previousWindow = (globalThis as { window?: unknown }).window;
+      store = new Map<string, string>();
+      (globalThis as { window?: unknown }).window = {
+        ...(typeof previousWindow === 'object' && previousWindow !== null
+          ? (previousWindow as Record<string, unknown>)
+          : {}),
+        localStorage: {
+          getItem: (key: string) => (store.has(key) ? (store.get(key) as string) : null),
+          setItem: (key: string, value: string) => {
+            store.set(key, value);
+          },
+          removeItem: (key: string) => {
+            store.delete(key);
+          },
+        },
+      };
+    });
+
+    afterEach(() => {
+      if (previousWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = previousWindow;
+      }
+    });
+
+    it('persists server UI preferences cleanly isolated from local mode across remounts', async () => {
+      store.set(
+        CODEX_INSPECTION_UI_STATE_STORAGE_KEY,
+        JSON.stringify({
+          local: {
+            resultPageSize: 50,
+            handlingFilter: 'pending',
+            logLevelFilter: 'info',
+            logsCollapsed: true,
+            actionFilter: 'delete',
+          },
+        })
+      );
+      mocks.getManagerConfig.mockResolvedValue({ config: managerConfig });
+      mocks.listRuns.mockResolvedValue({ items: [] });
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <ServerCodexInspectionPage />
+          </MemoryRouter>
+        );
+        await flush();
+      });
+
+      // Must NOT inherit local preferences.
+      expect(renderer.root.findByType(CodexInspectionResultsPanel).props).toMatchObject({
+        pageSize: 20,
+        handlingFilter: 'all',
+        actionFilter: 'all',
+      });
+      expect(renderer.root.findByType(CodexInspectionLogsPanel).props).toMatchObject({
+        levelFilter: 'all',
+        logsCollapsed: false,
+      });
+
+      await act(async () => {
+        renderer.root.findByType(CodexInspectionResultsPanel).props.onPageSizeChange(100);
+        renderer.root.findByType(CodexInspectionResultsPanel).props.onHandlingFilterChange('no_action');
+        renderer.root.findByType(CodexInspectionResultsPanel).props.onActionFilterChange('reauth');
+        renderer.root.findByType(CodexInspectionLogsPanel).props.onLevelFilterChange('error');
+        renderer.root.findByType(CodexInspectionLogsPanel).props.onToggleCollapsed();
+        await flush();
+      });
+
+      const stored = JSON.parse(store.get(CODEX_INSPECTION_UI_STATE_STORAGE_KEY) ?? '{}');
+      expect(stored.local).toEqual({
+        resultPageSize: 50,
+        handlingFilter: 'pending',
+        logLevelFilter: 'info',
+        logsCollapsed: true,
+        actionFilter: 'delete',
+      });
+      expect(stored.server).toEqual({
+        resultPageSize: 100,
+        handlingFilter: 'no_action',
+        logLevelFilter: 'error',
+        logsCollapsed: true,
+        actionFilter: 'reauth',
+      });
+
+      act(() => renderer.unmount());
+
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <ServerCodexInspectionPage />
+          </MemoryRouter>
+        );
+        await flush();
+      });
+
+      expect(renderer.root.findByType(CodexInspectionResultsPanel).props).toMatchObject({
+        pageSize: 100,
+        handlingFilter: 'no_action',
+        actionFilter: 'reauth',
+      });
+      expect(renderer.root.findByType(CodexInspectionLogsPanel).props).toMatchObject({
+        levelFilter: 'error',
+        logsCollapsed: true,
+      });
+
+      act(() => renderer.unmount());
+    });
+  });
+
+  it('saves and disables the schedule via patchManagerCodexInspection instead of full PUT', async () => {
+    const disabledConfig: ManagerConfig = {
+      ...managerConfig,
+      codexInspection: {
+        ...managerConfig.codexInspection!,
+        enabled: false,
+      },
+    };
+    mocks.listRuns.mockResolvedValue({ items: [] });
+    mocks.patchManagerCodexInspection.mockResolvedValueOnce({
+      config: disabledConfig,
+      source: 'db',
+    });
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <ServerCodexInspectionPage />
+        </MemoryRouter>
+      );
+      await flush();
+    });
+
+    const editButton = renderer.root
+      .findAllByType('button')
+      .find((button) => textContent(button) === 'monitoring.codex_inspection_config_overview_edit');
+    expect(editButton).toBeDefined();
+    await act(async () => {
+      editButton!.props.onClick();
+      await flush();
+    });
+
+    const scheduleToggle = renderer.root.findByProps({
+      'aria-label': 'monitoring.server_codex_inspection_enable_schedule',
+    });
+    await act(async () => {
+      scheduleToggle.props.onChange({ target: { checked: false } });
+      await flush();
+    });
+
+    const saveButton = renderer.root
+      .findAllByType('button')
+      .find((button) => textContent(button) === 'monitoring.server_codex_inspection_save_apply');
+    expect(saveButton).toBeDefined();
+    await act(async () => {
+      saveButton!.props.onClick();
+      await flush();
+    });
+
+    expect(mocks.saveManagerConfig).not.toHaveBeenCalled();
+    expect(mocks.patchManagerCodexInspection).toHaveBeenCalledTimes(1);
+    expect(mocks.patchManagerCodexInspection).toHaveBeenCalledWith(
+      'http://manager.local',
+      expect.objectContaining({
+        enabled: false,
+        schedule: expect.objectContaining({
+          mode: 'interval',
+          intervalMinutes: 60,
+        }),
+      }),
+      'management-key'
+    );
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'monitoring.server_codex_inspection_config_saved',
+      'success'
+    );
+
+    act(() => renderer.unmount());
+  });
+
+  it('keeps the drawer open with unsaved draft intact and shows an error when patchManagerCodexInspection fails', async () => {
+    mocks.listRuns.mockResolvedValue({ items: [] });
+    mocks.patchManagerCodexInspection.mockRejectedValueOnce(
+      Object.assign(new Error('invalid codexInspection patch'), { status: 400 })
+    );
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <ServerCodexInspectionPage />
+        </MemoryRouter>
+      );
+      await flush();
+    });
+
+    const editButton = renderer.root
+      .findAllByType('button')
+      .find((button) => textContent(button) === 'monitoring.codex_inspection_config_overview_edit');
+    expect(editButton).toBeDefined();
+    await act(async () => {
+      editButton!.props.onClick();
+      await flush();
+    });
+
+    const scheduleToggle = renderer.root.findByProps({
+      'aria-label': 'monitoring.server_codex_inspection_enable_schedule',
+    });
+    await act(async () => {
+      scheduleToggle.props.onChange({ target: { checked: false } });
+      await flush();
+    });
+
+    const saveButton = renderer.root
+      .findAllByType('button')
+      .find((button) => textContent(button) === 'monitoring.server_codex_inspection_save_apply');
+    expect(saveButton).toBeDefined();
+    await act(async () => {
+      saveButton!.props.onClick();
+      await flush();
+    });
+
+    expect(mocks.saveManagerConfig).not.toHaveBeenCalled();
+    expect(mocks.patchManagerCodexInspection).toHaveBeenCalledTimes(1);
+    expect(renderer.root.findByType(InspectionConfigDrawer).props.open).toBe(true);
+    expect(
+      renderer.root.findByProps({
+        'aria-label': 'monitoring.server_codex_inspection_enable_schedule',
+      }).props.checked
+    ).toBe(false);
+    const saveButtonAfter = renderer.root
+      .findAllByType('button')
+      .find((button) => textContent(button) === 'monitoring.server_codex_inspection_save_apply');
+    expect(saveButtonAfter).toBeDefined();
+    expect(saveButtonAfter!.props.disabled).toBe(false);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      expect.stringContaining('notification.save_failed'),
+      'error'
+    );
+
+    act(() => renderer.unmount());
+  });
+
+  it.each(['', '0', '0.01'])(
+    'shows an inline error and blocks patchManagerCodexInspection for usedPercentThreshold=%j',
+    async (invalidThreshold) => {
+      mocks.listRuns.mockResolvedValue({ items: [] });
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <ServerCodexInspectionPage />
+          </MemoryRouter>
+        );
+        await flush();
+      });
+
+      const editButton = renderer.root
+        .findAllByType('button')
+        .find((button) => textContent(button) === 'monitoring.codex_inspection_config_overview_edit');
+      expect(editButton).toBeDefined();
+      await act(async () => {
+        editButton!.props.onClick();
+        await flush();
+      });
+
+      const thresholdInput = renderer.root
+        .findAllByType('input')
+        .find((input) => input.props.id === 'usedPercentThreshold');
+      expect(thresholdInput).toBeDefined();
+      expect(thresholdInput!.props.min).toBe(0.1);
+      await act(async () => {
+        thresholdInput!.props.onChange({ target: { value: invalidThreshold } });
+        await flush();
+      });
+
+      const inlineError = renderer.root.findByProps({ id: 'usedPercentThreshold-error' });
+      expect(textContent(inlineError)).toBe('monitoring.codex_inspection_settings_invalid_threshold');
+      const updatedInput = renderer.root
+        .findAllByType('input')
+        .find((input) => input.props.id === 'usedPercentThreshold');
+      expect(updatedInput!.props['aria-invalid']).toBe(true);
+
+      const saveButton = renderer.root
+        .findAllByType('button')
+        .find((button) => textContent(button) === 'monitoring.server_codex_inspection_save_apply');
+      expect(saveButton).toBeDefined();
+      expect(saveButton!.props.disabled).toBe(true);
+      await act(async () => {
+        saveButton!.props.onClick();
+        await flush();
+      });
+
+      expect(mocks.patchManagerCodexInspection).not.toHaveBeenCalled();
+      expect(mocks.saveManagerConfig).not.toHaveBeenCalled();
+
+      act(() => renderer.unmount());
+    }
+  );
 });

@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "version": "v2.0.0-beta.1",
+  "source_commit": "23bd1b3536120263ad7fb4b003349f2cfed0e557",
+  "platform": "linux/amd64",
+  "cpa": {
+    "version": "8.0.55",
+    "artifact_id": "sha256:41f578e0a15f0b6136b70062e91f8c3a5005d5c16629457913e5d8f1b819b2df"
+  },
+  "fullweb": {
+    "manifest_sha256": "sha256:ca7f395bf1abaa9591d4284e84c5c4902ab572c6419db8630cb526c6252bdca8",
+    "version": "2.0.0-beta.1",
+    "commit": "23bd1b3536120263ad7fb4b003349f2cfed0e557"
+  },
+  "api_contract": {
+    "sha256": "sha256:7523f609030f5557943482242c24075190377a6633e59bc673e2a5c3f17d779d"
+  },
+  "compose": {
+    "filename": "docker-compose.v2-embedded.yml",
+    "sha256": "sha256:4b78850b35bae157ff686bda8b1fa66d090a69b017b425dc5904de99b9c73be2",
+    "size": 582
+  },
+  "images": {
+    "slim": {
+      "repository": "seakee/cpamp",
+      "tag": "2.0.0-beta.1",
+      "image_ref": "seakee/cpamp:2.0.0-beta.1@sha256:be0dee922347da5e33bf9546bb86447a7afa9973e3bc77a965908a31e43a0258",
+      "manifest_digest": "sha256:be0dee922347da5e33bf9546bb86447a7afa9973e3bc77a965908a31e43a0258",
+      "image_config_digest": "sha256:38ade7eae6d09e7c05501eae543992cdbea99e0090e6d656651ed12744706f86",
+      "binary_sha256": "sha256:e5cb3dc054b0243af6c56d687e9281647022f73797c718329f31660ddcbfcf90",
+      "release_provenance_sha256": "sha256:50a055f60c58fb0f6471703ffe5890c001ca82916646283fb557b04e07764837"
+    },
+    "full": {
+      "repository": "seakee/cpamp",
+      "tag": "2.0.0-beta.1-full",
+      "image_ref": "seakee/cpamp:2.0.0-beta.1-full@sha256:9e334bf2941c959cf9220f2da126086673eff10fbab4da621a3477c138c967d1",
+      "manifest_digest": "sha256:9e334bf2941c959cf9220f2da126086673eff10fbab4da621a3477c138c967d1",
+      "image_config_digest": "sha256:8c6a7ed65a2c4cd15c5a65b57e0e296bb519c5f8e3130f87c77e1a3647861797",
+      "binary_sha256": "sha256:e5cb3dc054b0243af6c56d687e9281647022f73797c718329f31660ddcbfcf90",
+      "release_provenance_sha256": "sha256:ec39457ec9eb5709d9699da16ecc361e51bcae8e17440ee5f38b0dc94f6d548b"
+    }
+  }
+}

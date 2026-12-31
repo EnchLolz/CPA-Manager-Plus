@@ -2,7 +2,8 @@
  * Vertex credential import API
  */
 
-import { apiClient, createScopedApiRequestConfig, type ApiClientRequestScope } from './client';
+import { createScopedApiRequestConfig, type ApiClientRequestScope } from './client';
+import { v8FirstPostForm } from './v8Fallback';
 
 export interface VertexImportResponse {
   status: 'ok';
@@ -14,16 +15,29 @@ export interface VertexImportResponse {
 }
 
 export const vertexApi = {
-  importCredential: (file: File, location?: string, requestScope?: ApiClientRequestScope) => {
+  importCredential: (
+    file: File,
+    location?: string,
+    requestScope?: ApiClientRequestScope,
+    signal?: AbortSignal
+  ) => {
     const formData = new FormData();
     formData.append('file', file);
     if (location) {
       formData.append('location', location);
     }
-    return apiClient.postForm<VertexImportResponse>(
+    const config =
+      requestScope || signal
+        ? {
+            ...(requestScope ? createScopedApiRequestConfig(requestScope) : {}),
+            ...(signal ? { signal } : {}),
+          }
+        : undefined;
+    return v8FirstPostForm<VertexImportResponse>(
+      '/oauth/import?provider=vertex',
       '/vertex/import',
       formData,
-      requestScope ? createScopedApiRequestConfig(requestScope) : undefined
+      config
     );
   },
 };

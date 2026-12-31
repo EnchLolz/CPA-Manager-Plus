@@ -3,14 +3,17 @@ package worker
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
@@ -208,5 +211,125 @@ func usageHourlyAggregateWorkerEvent(hash string, timestampMS, totalTokens int64
 		Path:        "/v1/chat/completions",
 		TotalTokens: totalTokens,
 		CreatedAtMS: timestampMS,
+	}
+}
+
+type spyUsageAggregateRepo struct {
+	usageaggregate.Repository
+	recordFailureCalls atomic.Int32
+}
+
+func (s *spyUsageAggregateRepo) RecordFailure(ctx context.Context, aggregateErr error, nowMS int64) error {
+	s.recordFailureCalls.Add(1)
+	return s.Repository.RecordFailure(ctx, aggregateErr, nowMS)
+}
+
+func TestUsageHourlyAggregateWorkerSkipsFailureWriteAndBacksOffOnSQLiteBusy(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "usage.sqlite")
+	sqlDB, err := sqliterepo.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	sqlDB.SetMaxOpenConns(1)
+	if _, err := sqlDB.Exec(`pragma busy_timeout = 25`); err != nil {
+		t.Fatalf("set busy timeout: %v", err)
+	}
+	db := store.New(sqlDB)
+	spy := &spyUsageAggregateRepo{Repository: db.UsageAggregates}
+	db.UsageAggregates = spy
+
+	ctx := context.Background()
+	if _, err := db.InsertEvents(ctx, []usage.Event{
+		usageHourlyAggregateWorkerEvent("usage-aggregate-worker-busy", 1_800_000_000_000, 15),
+	}); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+
+	blockerDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open blocker db: %v", err)
+	}
+	t.Cleanup(func() { _ = blockerDB.Close() })
+	lockConn, err := blockerDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("blocker conn: %v", err)
+	}
+	t.Cleanup(func() { _ = lockConn.Close() })
+	if _, err := lockConn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatalf("acquire external write lock: %v", err)
+	}
+
+	worker := NewUsageHourlyAggregateWorker(db)
+	for attempt := 1; attempt <= maxConsecutiveBusyContinues; attempt++ {
+		if !worker.catchUp(ctx) {
+			t.Fatalf("busy attempt %d unexpectedly backed off early (streak=%d)", attempt, worker.busyStreak)
+		}
+		if worker.busyStreak != attempt {
+			t.Fatalf("busy attempt %d streak = %d, want %d", attempt, worker.busyStreak, attempt)
+		}
+	}
+	if worker.catchUp(ctx) {
+		t.Fatalf("sustained busy attempt %d should back off until next check interval", maxConsecutiveBusyContinues+1)
+	}
+	if worker.busyStreak != maxConsecutiveBusyContinues+1 {
+		t.Fatalf("backed-off busyStreak = %d, want %d", worker.busyStreak, maxConsecutiveBusyContinues+1)
+	}
+	if got := spy.recordFailureCalls.Load(); got != 0 {
+		t.Fatalf("SQLITE_BUSY invoked RecordFailure %d times, want 0", got)
+	}
+
+	stateDuringBusy, err := db.UsageHourlyAggregateState(ctx)
+	if err != nil {
+		t.Fatalf("aggregate state during busy: %v", err)
+	}
+	if stateDuringBusy.Status == "failed" || stateDuringBusy.LastError != "" {
+		t.Fatalf("busy contention poisoned aggregate state: %#v", stateDuringBusy)
+	}
+
+	if _, err := lockConn.ExecContext(ctx, `ROLLBACK`); err != nil {
+		t.Fatalf("release external write lock: %v", err)
+	}
+
+	for range 5 {
+		if !worker.catchUp(ctx) {
+			break
+		}
+	}
+	if worker.busyStreak != 0 {
+		t.Fatalf("busyStreak after recovery = %d, want 0", worker.busyStreak)
+	}
+	if got := spy.recordFailureCalls.Load(); got != 0 {
+		t.Fatalf("RecordFailure calls after recovery = %d, want 0", got)
+	}
+	stateAfter, err := db.UsageHourlyAggregateState(ctx)
+	if err != nil {
+		t.Fatalf("aggregate state after recovery: %v", err)
+	}
+	if stateAfter.Status != "ready" || stateAfter.CoverageEventID != 1 {
+		t.Fatalf("recovered aggregate state = %#v, want ready coverage=1", stateAfter)
+	}
+
+	// Non-BUSY error must still record failure.
+	if _, err := db.InsertEvents(ctx, []usage.Event{
+		usageHourlyAggregateWorkerEvent("usage-aggregate-worker-non-busy", 1_800_000_060_000, 20),
+	}); err != nil {
+		t.Fatalf("insert second event: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `drop table usage_hourly_aggregate_v1`); err != nil {
+		t.Fatalf("drop aggregate fixture: %v", err)
+	}
+	if worker.catchUp(ctx) {
+		t.Fatal("non-BUSY failure should not request continuation")
+	}
+	if got := spy.recordFailureCalls.Load(); got != 1 {
+		t.Fatalf("non-BUSY error invoked RecordFailure %d times, want 1", got)
+	}
+	failedState, err := db.UsageHourlyAggregateState(ctx)
+	if err != nil {
+		t.Fatalf("failed aggregate state: %v", err)
+	}
+	if failedState.Status != "failed" || failedState.LastError == "" {
+		t.Fatalf("non-BUSY failed state = %#v", failedState)
 	}
 }

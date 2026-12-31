@@ -2,58 +2,348 @@ name: Recover update channels
 on:
   workflow_dispatch:
     inputs:
+      channel:
+        description: 'Update channel line to recover or rehearse (v1-stable requires refs/heads/main; v2-beta requires refs/heads/v2; v2-rc and v2-stable require refs/heads/main)'
+        type: choice
+        default: v1-stable
+        options:
+          - v1-stable
+          - v2-beta
+          - v2-rc
+          - v2-stable
+      dry_run:
+        description: 'Validate recovery policy and channel index without remote writes'
+        type: boolean
+        default: false
       withdraw_release:
-        description: 'Optional exact tag to stop recommending'
+        description: 'Optional exact canonical tag to stop recommending (v1.* for v1-stable; matching v2.* stage for v2 channels)'
         type: string
         default: ''
       restore_release:
-        description: 'Optional exact tag to restore to candidate selection'
+        description: 'Optional exact canonical tag to restore to candidate selection (v1.* for v1-stable; matching v2.* stage for v2 channels)'
         type: string
         default: ''
-      maintenance:
-        description: 'Run in v1.14.z maintenance mode (preserve existing v2 stable alias)'
-        type: boolean
-        default: false
-      dry_run:
-        description: 'Compute and print the update index without mutating tags or update-channel'
-        type: boolean
-        default: false
 permissions:
-  contents: write
-  packages: write
+  contents: read
 concurrency:
   group: release-publish
   cancel-in-progress: false
 jobs:
-  validate_source:
-    name: Validate protected recovery source ref
+  validate_recovery:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    env:
-      EVENT_REF: ${{ github.ref }}
-      MAINTENANCE_MODE: ${{ inputs.maintenance }}
+    outputs:
+      channel: ${{ steps.policy.outputs.channel }}
+      major_line: ${{ steps.policy.outputs.major_line }}
+      v2_channel: ${{ steps.policy.outputs.v2_channel }}
+      dry_run: ${{ steps.policy.outputs.dry_run }}
+      allow_v2_beta: ${{ steps.policy.outputs.allow_v2_beta }}
+      allow_v2_channel_dry_run: ${{ steps.policy.outputs.allow_v2_channel_dry_run }}
+      withdraw_release: ${{ steps.policy.outputs.withdraw_release }}
+      restore_release: ${{ steps.policy.outputs.restore_release }}
+      source_ref: ${{ steps.policy.outputs.source_ref }}
     steps:
-      - name: Enforce protected source ref boundary
-        shell: bash
+      - name: Checkout recovery source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24.22.1'
+      - name: Validate protected ref and channel policy
+        id: policy
+        env:
+          EVENT_REF: ${{ github.ref }}
+          CHANNEL: ${{ inputs.channel }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          WITHDRAW_RELEASE: ${{ inputs.withdraw_release }}
+          RESTORE_RELEASE: ${{ inputs.restore_release }}
         run: |
           set -euo pipefail
-          if [ "${MAINTENANCE_MODE}" = "true" ]; then
-            expected_ref="refs/heads/maint/1.14"
-          else
-            expected_ref="refs/heads/main"
+          channel="${CHANNEL:-v1-stable}"
+          dry_run="false"
+          if [ "${DRY_RUN}" = "true" ]; then
+            dry_run="true"
           fi
-          if [ "${EVENT_REF}" != "${expected_ref}" ]; then
-            echo "Update channel recovery with maintenance=${MAINTENANCE_MODE} must run from ${expected_ref}; received ${EVENT_REF}." >&2
+          withdraw="${WITHDRAW_RELEASE}"
+          restore="${RESTORE_RELEASE}"
+          if [ -n "${withdraw}" ] && [ -n "${restore}" ]; then
+            echo "Choose either withdraw_release or restore_release, not both." >&2
             exit 1
           fi
+          policy_json="$(node --input-type=module - "${channel}" "${EVENT_REF}" "${dry_run}" "${withdraw}" "${restore}" <<'NODE'
+          import { parseReleaseTag } from './bin/release/validate-release.mjs';
+          import { parseVersion } from './bin/release/update-contract.mjs';
+          import { assertV2ChannelRecoveryAllowed, v2ReleaseLinePolicy } from './bin/release/release-line-policy.mjs';
+
+          const [channel, eventRef, dryRunRaw, withdraw, restore] = process.argv.slice(2);
+          const dryRun = dryRunRaw === 'true';
+          if (channel === 'v1-stable') {
+            if (eventRef !== 'refs/heads/main') {
+              throw new Error(`1.x update channel recovery requires refs/heads/main; received ${eventRef || '(empty)'}`);
+            }
+            for (const tag of [withdraw, restore].filter(Boolean)) {
+              parseReleaseTag(tag);
+              const parsed = parseVersion(tag);
+              if (!tag.startsWith('v') || tag.includes('+') || parsed.core[0] !== '1' || !parsed.stage) {
+                throw new Error(`1.x update channel recovery requires a canonical v1.x tag; received ${tag}`);
+              }
+            }
+            process.stdout.write(JSON.stringify({
+              channel: 'v1-stable',
+              major_line: 'v1',
+              v2_channel: '',
+              allow_v2_beta: false,
+              allow_v2_channel_dry_run: false,
+              sourceRef: 'origin/main',
+            }));
+          } else if (channel === 'v2-beta' || channel === 'v2-rc' || channel === 'v2-stable') {
+            const v2Channel = channel.slice(3);
+            const policy = assertV2ChannelRecoveryAllowed({ channel: v2Channel, eventRef, dryRun });
+            for (const tag of [withdraw, restore].filter(Boolean)) {
+              const tagPolicy = v2ReleaseLinePolicy(tag);
+              if (tagPolicy.channel !== v2Channel) {
+                throw new Error(`v2 ${v2Channel} recovery cannot modify ${tagPolicy.channel} release ${tag}`);
+              }
+            }
+            process.stdout.write(JSON.stringify({
+              channel,
+              major_line: 'v2',
+              v2_channel: v2Channel,
+              allow_v2_beta: v2Channel === 'beta' || v2Channel === 'rc' || v2Channel === 'stable',
+              allow_v2_channel_dry_run: false,
+              sourceRef: policy.sourceRef,
+            }));
+          } else {
+            throw new Error(`Unsupported recovery channel: ${channel}`);
+          }
+          NODE
+          )"
+          major_line="$(printf '%s' "${policy_json}" | jq -r '.major_line')"
+          v2_channel="$(printf '%s' "${policy_json}" | jq -r '.v2_channel')"
+          allow_v2_beta="$(printf '%s' "${policy_json}" | jq -r 'if .allow_v2_beta == true then "true" else "false" end')"
+          allow_v2_channel_dry_run="$(printf '%s' "${policy_json}" | jq -r 'if .allow_v2_channel_dry_run == true then "true" else "false" end')"
+          source_ref="$(printf '%s' "${policy_json}" | jq -r '.sourceRef')"
+          {
+            echo "channel=${channel}"
+            echo "major_line=${major_line}"
+            echo "v2_channel=${v2_channel}"
+            echo "dry_run=${dry_run}"
+            echo "allow_v2_beta=${allow_v2_beta}"
+            echo "allow_v2_channel_dry_run=${allow_v2_channel_dry_run}"
+            echo "withdraw_release=${withdraw}"
+            echo "restore_release=${restore}"
+            echo "source_ref=${source_ref}"
+          } >> "${GITHUB_OUTPUT}"
   reconcile:
-    needs: validate_source
-    if: (inputs.maintenance == true && github.ref == 'refs/heads/maint/1.14') || (inputs.maintenance != true && github.ref == 'refs/heads/main')
+    needs: [validate_recovery]
+    permissions:
+      contents: write
+      packages: write
     uses: ./.github/workflows/update-index-publish.yml
     with:
-      withdraw_release: ${{ inputs.withdraw_release }}
-      restore_release: ${{ inputs.restore_release }}
-      maintenance: ${{ inputs.maintenance }}
-      dry_run: ${{ inputs.dry_run }}
+      dry_run: ${{ needs.validate_recovery.outputs.dry_run == 'true' }}
+      allow_v2_beta: ${{ needs.validate_recovery.outputs.allow_v2_beta == 'true' }}
+      v2_channel: ${{ needs.validate_recovery.outputs.v2_channel }}
+      allow_v2_channel_dry_run: ${{ needs.validate_recovery.outputs.allow_v2_channel_dry_run == 'true' }}
+      withdraw_release: ${{ needs.validate_recovery.outputs.withdraw_release }}
+      restore_release: ${{ needs.validate_recovery.outputs.restore_release }}
     secrets: inherit
+  reconcile_v2_beta_aliases:
+    name: Reconcile v2 Beta image aliases
+    needs: [validate_recovery, reconcile]
+    if: needs.validate_recovery.result == 'success' && needs.reconcile.result == 'success' && needs.validate_recovery.outputs.major_line == 'v2' && needs.validate_recovery.outputs.v2_channel == 'beta' && needs.validate_recovery.outputs.dry_run != 'true' && needs.reconcile.outputs.selected_beta_version != '' && needs.reconcile.outputs.selected_beta_stage == 'beta'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout recovery source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Reconcile published Beta aliases to selected update-index target
+        shell: bash
+        env:
+          SELECTED_BETA_VERSION: ${{ needs.reconcile.outputs.selected_beta_version }}
+          SELECTED_BETA_STAGE: ${{ needs.reconcile.outputs.selected_beta_stage }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${SELECTED_BETA_STAGE}" != "beta" ]; then
+            echo "STOP: Beta-only OCI alias reconciliation requires selected_beta_stage=beta, got selected_beta_stage=${SELECTED_BETA_STAGE:-missing} for selected_beta_version=${SELECTED_BETA_VERSION:-missing}; non-Beta (RC/Stable) promoted targets must not be reconciled through Beta-only alias automation." >&2
+            exit 1
+          fi
+          if ! [[ "${SELECTED_BETA_VERSION}" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.(0|[1-9][0-9]*)$ ]]; then
+            echo "STOP: selected_beta_version is not a canonical v2 Beta tag: ${SELECTED_BETA_VERSION}" >&2
+            exit 1
+          fi
+          git fetch --no-tags origin +refs/heads/v2:refs/remotes/origin/v2 "+refs/tags/${SELECTED_BETA_VERSION}:refs/tags/${SELECTED_BETA_VERSION}"
+          target_sha="$(git rev-parse --verify "refs/tags/${SELECTED_BETA_VERSION}^{commit}")"
+          if ! git merge-base --is-ancestor "${target_sha}" origin/v2; then
+            echo "STOP: selected Beta tag ${SELECTED_BETA_VERSION} (${target_sha}) is not contained in origin/v2." >&2
+            exit 1
+          fi
+          RELEASE_TAG="${SELECTED_BETA_VERSION}" \
+            VERSION_TAG="${SELECTED_BETA_VERSION#v}" \
+            GITHUB_SHA="${target_sha}" \
+            bash bin/release/publish-v2-oci-tags.sh --reconcile-beta-aliases
+  reconcile_v2_stable_aliases:
+    name: Reconcile v2 Stable image aliases
+    needs: [validate_recovery, reconcile]
+    if: needs.validate_recovery.result == 'success' && needs.reconcile.result == 'success' && needs.validate_recovery.outputs.major_line == 'v2' && needs.validate_recovery.outputs.v2_channel == 'stable' && needs.validate_recovery.outputs.dry_run != 'true' && needs.reconcile.outputs.selected_stable_version != '' && needs.reconcile.outputs.selected_stable_stage == 'stable'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout recovery source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Reconcile published Stable aliases to selected update-index target
+        shell: bash
+        env:
+          SELECTED_STABLE_VERSION: ${{ needs.reconcile.outputs.selected_stable_version }}
+          SELECTED_STABLE_STAGE: ${{ needs.reconcile.outputs.selected_stable_stage }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${SELECTED_STABLE_STAGE}" != "stable" ]; then
+            echo "STOP: Stable-only OCI alias reconciliation requires selected_stable_stage=stable, got selected_stable_stage=${SELECTED_STABLE_STAGE:-missing} for selected_stable_version=${SELECTED_STABLE_VERSION:-missing}." >&2
+            exit 1
+          fi
+          if ! [[ "${SELECTED_STABLE_VERSION}" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "STOP: selected_stable_version is not a canonical v2 Stable tag: ${SELECTED_STABLE_VERSION}" >&2
+            exit 1
+          fi
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main "+refs/tags/${SELECTED_STABLE_VERSION}:refs/tags/${SELECTED_STABLE_VERSION}"
+          target_sha="$(git rev-parse --verify "refs/tags/${SELECTED_STABLE_VERSION}^{commit}")"
+          if ! git merge-base --is-ancestor "${target_sha}" origin/main; then
+            echo "STOP: selected Stable tag ${SELECTED_STABLE_VERSION} (${target_sha}) is not contained in origin/main." >&2
+            exit 1
+          fi
+          RELEASE_TAG="${SELECTED_STABLE_VERSION}" \
+            VERSION_TAG="${SELECTED_STABLE_VERSION#v}" \
+            GITHUB_SHA="${target_sha}" \
+            bash bin/release/publish-v2-oci-tags.sh --reconcile-stable-aliases
+  promote_v2_github_latest:
+    name: Promote v2 Stable GitHub Latest
+    needs: [validate_recovery, reconcile, reconcile_v2_stable_aliases]
+    if: needs.validate_recovery.result == 'success' && needs.reconcile.result == 'success' && needs.reconcile_v2_stable_aliases.result == 'success' && needs.validate_recovery.outputs.major_line == 'v2' && needs.validate_recovery.outputs.v2_channel == 'stable' && needs.validate_recovery.outputs.dry_run != 'true' && needs.reconcile.outputs.selected_stable_version != '' && needs.reconcile.outputs.selected_stable_stage == 'stable'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout recovery source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24.22.1'
+      - name: Sync GitHub Latest to selected v2 Stable target (Phase 2)
+        shell: bash
+        env:
+          SELECTED_STABLE_VERSION: ${{ needs.reconcile.outputs.selected_stable_version }}
+          SELECTED_STABLE_STAGE: ${{ needs.reconcile.outputs.selected_stable_stage }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${SELECTED_STABLE_STAGE}" != "stable" ]; then
+            echo "STOP: v2 Stable GitHub Latest promotion requires selected_stable_stage=stable, got ${SELECTED_STABLE_STAGE:-missing}." >&2
+            exit 1
+          fi
+          if ! [[ "${SELECTED_STABLE_VERSION}" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "STOP: selected_stable_version is not a canonical v2 Stable tag: ${SELECTED_STABLE_VERSION}" >&2
+            exit 1
+          fi
+          active_stable="$(curl --fail --silent --show-error --location \
+            --header "Accept: application/vnd.github.raw+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/contents/update-index-v2.json?ref=update-channel" |
+            jq -er '.channels.stable.version | strings')"
+          if [ "${active_stable}" != "${SELECTED_STABLE_VERSION}" ]; then
+            echo "Active v2 stable in update-index-v2.json is ${active_stable}, not ${SELECTED_STABLE_VERSION}; leaving GitHub Latest unchanged."
+            exit 0
+          fi
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main "+refs/tags/${SELECTED_STABLE_VERSION}:refs/tags/${SELECTED_STABLE_VERSION}"
+          target_sha="$(git rev-parse --verify "refs/tags/${SELECTED_STABLE_VERSION}^{commit}")"
+          if ! git merge-base --is-ancestor "${target_sha}" origin/main; then
+            echo "STOP: selected Stable tag ${SELECTED_STABLE_VERSION} (${target_sha}) is not contained in origin/main." >&2
+            exit 1
+          fi
+          body_path="${RUNNER_TEMP}/${SELECTED_STABLE_VERSION}-notes.md"
+          git show "${target_sha}:docs/release-notes/${SELECTED_STABLE_VERSION}-zh.md" > "${body_path}"
+          release_json="${RUNNER_TEMP}/v2-stable-release.json"
+          http_code="$(curl --silent --show-error \
+            --output "${release_json}" \
+            --write-out "%{http_code}" \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/${SELECTED_STABLE_VERSION}")"
+          if [ "${http_code}" != "200" ]; then
+            echo "Published v2 Stable GitHub Release lookup failed with HTTP ${http_code}." >&2
+            exit 1
+          fi
+          release_id="$(jq -er '.id | select(type == "number" and . > 0)' "${release_json}")"
+          node bin/release/verify-published-release.mjs \
+            --mode metadata \
+            --dry-run false \
+            --tag "${SELECTED_STABLE_VERSION}" \
+            --body-path "${body_path}" \
+            --release-json "${release_json}" \
+            --prerelease false \
+            --allow-v2-beta true
+          promoted_json="${RUNNER_TEMP}/v2-stable-promoted.json"
+          patch_code="$(curl --silent --show-error \
+            --request PATCH \
+            --output "${promoted_json}" \
+            --write-out "%{http_code}" \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            --header "Content-Type: application/json" \
+            --data '{"make_latest":"true"}' \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/${release_id}")"
+          if [ "${patch_code}" != "200" ]; then
+            echo "Promoting v2 Stable GitHub Release ${SELECTED_STABLE_VERSION} to Latest failed with HTTP ${patch_code}." >&2
+            exit 1
+          fi
+          latest_json="${RUNNER_TEMP}/v2-github-latest.json"
+          latest_code="$(curl --silent --show-error \
+            --output "${latest_json}" \
+            --write-out "%{http_code}" \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest")"
+          if [ "${latest_code}" != "200" ]; then
+            echo "Verifying GitHub Latest after v2 Stable promotion failed with HTTP ${latest_code}." >&2
+            exit 1
+          fi
+          node bin/release/verify-published-release.mjs \
+            --mode metadata \
+            --dry-run false \
+            --tag "${SELECTED_STABLE_VERSION}" \
+            --body-path "${body_path}" \
+            --release-json "${promoted_json}" \
+            --latest-release-json "${latest_json}" \
+            --prerelease false \
+            --expected-make-latest true \
+            --allow-v2-beta true

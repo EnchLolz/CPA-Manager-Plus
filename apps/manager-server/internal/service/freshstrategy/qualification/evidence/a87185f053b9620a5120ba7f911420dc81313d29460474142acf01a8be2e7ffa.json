@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "contractId": "cpamp-cpa-v8-adoption-resource",
+  "manifestRevision": "fresh-legacy-client-api-keys-r1",
+  "manifestSha256": "a0ebc55a4336fa91bf7528f09c647f9b9000a88c7fbd775824ba3e7a97a37829",
+  "runtime": {
+    "platform": "linux/amd64",
+    "arch": "amd64"
+  },
+  "run": {
+    "id": "cpamp-fresh-adoption-resource-legacy-amd64-727e04f922a0",
+    "runnerCommit": "727e04f922a0aed0693f57ae37e621cf0dada646",
+    "testedTree": "be8c46b0fb243515b91e9af54e76784307ee1139"
+  },
+  "artifactObservation": {
+    "candidateRef": "CPA8-8.1.29-linux-amd64-plugin",
+    "provenance": "locally-verified",
+    "observedArchiveSha256": "bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77",
+    "observedBinarySha256": "1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c"
+  },
+  "results": [
+    {
+      "caseRef": "fresh-legacy-client-api-keys-read",
+      "executionState": "completed",
+      "assertionOutcome": "pass",
+      "capability": "supported",
+      "evidenceRefs": [
+        "fresh-legacy-client-api-keys-read"
+      ]
+    },
+    {
+      "caseRef": "fresh-legacy-client-api-keys-replay",
+      "executionState": "completed",
+      "assertionOutcome": "pass",
+      "capability": "supported",
+      "evidenceRefs": [
+        "fresh-legacy-client-api-keys-replay"
+      ]
+    },
+    {
+      "caseRef": "fresh-legacy-client-api-keys-verify",
+      "executionState": "completed",
+      "assertionOutcome": "pass",
+      "capability": "supported",
+      "evidenceRefs": [
+        "fresh-legacy-client-api-keys-verify"
+      ]
+    }
+  ],
+  "evidence": [
+    {
+      "id": "fresh-legacy-client-api-keys-read",
+      "kind": "sanitized-trace",
+      "sha256": "cdc9fa0bc73dbc77c049bb54d69f57d18e295fdac9d12fdc298a9ccaa7545937"
+    },
+    {
+      "id": "fresh-legacy-client-api-keys-replay",
+      "kind": "sanitized-trace",
+      "sha256": "a03179de3abd060866ccbb427136e01792daae593dd44071d66fda1fdb9be334"
+    },
+    {
+      "id": "fresh-legacy-client-api-keys-verify",
+      "kind": "sanitized-trace",
+      "sha256": "af77fe37795b5f12a989f2b72e6f455a76a69267ca163d4fb97a43112e09245c"
+    }
+  ]
+}

@@ -7,6 +7,7 @@ import {
   buildOverviewProviders,
   buildRoutingSlots,
   buildWindowColumns,
+  claudePlanOf,
   describeQuotaIssue,
   formatPlanType,
   formatResetParts,
@@ -473,6 +474,12 @@ describe('accounts at a glance', () => {
       '1784357897531',
     ]);
     expect(maskAccountName('nathan')).toBe('n•••');
+  });
+
+  it('reads the plan CPA reports for a Claude login', () => {
+    expect(claudePlanOf({ organization_type: 'claude_team' })).toBe('plan_team');
+    expect(claudePlanOf({ organization_type: 'enterprise' })).toBeNull();
+    expect(claudePlanOf({})).toBeNull();
   });
 
   it('tells two logins of one address apart even before their plans are known', () => {

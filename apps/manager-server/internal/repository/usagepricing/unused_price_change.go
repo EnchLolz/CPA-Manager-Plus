@@ -43,14 +43,14 @@ func CheckAndAdvanceUnusedPriceStructureChangeTx(
 	changedKeys []string,
 	nowMS int64,
 ) error {
-	targetKeys := sortedUniqueStrings(changedKeys)
-	if len(targetKeys) == 0 || beforeRevision == afterRevision {
-		return nil
-	}
 	beforeFullRev := usageidentity.PricingStructureRevision(beforeRevision)
 	afterFullRev := usageidentity.PricingStructureRevision(afterRevision)
-	if beforeFullRev == afterFullRev {
+	if beforeRevision == afterRevision || beforeFullRev == afterFullRev {
 		return nil
+	}
+	targetKeys := sortedUniqueStrings(changedKeys)
+	if len(targetKeys) == 0 {
+		return VerifyRetainedPricingRebuildSourceTx(ctx, tx)
 	}
 	if nowMS <= 0 {
 		nowMS = time.Now().UnixMilli()
@@ -190,6 +190,9 @@ func canBypassIncompleteRetainedHistoryTx(
 	maxDeletedRefEventID, err := maxDeletedArchiveRefEventIDTx(ctx, tx, deletedRuns)
 	if err != nil {
 		return false, "", err
+	}
+	if maxDeletedRefEventID <= 0 {
+		return false, "deleted archive reference watermark is invalid", nil
 	}
 
 	// 1. Verify hourly_core readiness, revision, migration state, and coverage.
@@ -456,7 +459,10 @@ func restampActiveRollupRevisionsInPlaceTx(
 	if err := restampPricingRollupRevisionInPlaceTx(ctx, tx, beforeFullRev, afterFullRev, nowMS); err != nil {
 		return err
 	}
-	return restampMonitoringStatsRevisionInPlaceTx(ctx, tx, beforeFullRev, afterFullRev, nowMS)
+	if err := restampMonitoringStatsRevisionInPlaceTx(ctx, tx, beforeFullRev, afterFullRev, nowMS); err != nil {
+		return err
+	}
+	return restampAnalyticsCubeRevisionInPlaceTx(ctx, tx, beforeFullRev, afterFullRev, nowMS)
 }
 
 func restampPricingRollupRevisionInPlaceTx(
@@ -544,6 +550,59 @@ func restampMonitoringStatsRevisionInPlaceTx(
 		set structure_revision = ?, updated_at_ms = ?
 		where rollup_name = ? and structure_revision = ?`,
 		afterFullRev, nowMS, statsRollupName, beforeFullRev)
+	return err
+}
+
+func restampAnalyticsCubeRevisionInPlaceTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	beforeFullRev string,
+	afterFullRev string,
+	nowMS int64,
+) error {
+	beforeCubeRev := usageidentity.AnalyticsCubeStructureRevision(beforeFullRev)
+	afterCubeRev := usageidentity.AnalyticsCubeStructureRevision(afterFullRev)
+	var tableExists bool
+	if err := tx.QueryRowContext(ctx, `select exists (
+		select 1 from sqlite_master where type = 'table' and name = 'usage_analytics_cube_state'
+	)`).Scan(&tableExists); err != nil {
+		return err
+	}
+	if !tableExists {
+		return nil
+	}
+	var schemaVersion int
+	var status, structureRevision string
+	err := tx.QueryRowContext(ctx, `select schema_version, status, structure_revision
+		from usage_analytics_cube_state
+		where rollup_name = ?`, usageidentity.AnalyticsCubeRollupName).Scan(&schemaVersion, &status, &structureRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if schemaVersion != usageidentity.AnalyticsCubeSchemaVersion ||
+		structureRevision == "" ||
+		structureRevision != beforeCubeRev ||
+		status == "clearing" {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `delete from usage_analytics_hourly_cube_v1 where structure_revision = ?`, afterCubeRev); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`update usage_analytics_hourly_cube_v1 set structure_revision = ? where structure_revision = ?`,
+		afterCubeRev,
+		beforeCubeRev,
+	); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `update usage_analytics_cube_state
+		set structure_revision = ?, updated_at_ms = ?
+		where rollup_name = ? and structure_revision = ?`,
+		afterCubeRev, nowMS, usageidentity.AnalyticsCubeRollupName, beforeCubeRev)
 	return err
 }
 

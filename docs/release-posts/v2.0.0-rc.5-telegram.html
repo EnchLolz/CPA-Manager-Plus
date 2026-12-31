@@ -1,0 +1,20 @@
+🚀 <b>12 月 26 日 · v2.0.0-rc.5（v2 第五个候选版）</b>
+
+✨ <b>更新内容</b>
+
+• 新增存量托管升级的历史用量自动关联与「账号关联」维护页面（#1548）：后台分批自动衔接升级前后断开的账号历史统计，支持页面与 CLI 复核、重扫、撤销和恢复，不改写原始记录也不影响实时余额。
+• 改进配额周期在提前补充（Refill）与 Codex 微小时间抖动下的统计准确性（#1546）：完整保留补充前的累计已用量，按最新有效分段重算剩余可用容量，并在数据不完整时给出明确提示。
+• 统一凭据配额页窗口标题与活跃/过期展示（#1549）：归并同族模型与周期标题，已过期窗口以灰态卡片展示最近观测时间与可展开的历史消耗，隐藏失效倒计时并优化窄屏排版。
+• 增强 Linux 原生更新的端口监听交接、Slot 原子恢复一致性与启动等待诊断日志（#1547），修复权限隔离下的试运行误判并更易排查外部数据库占用。
+• 优化用量归档分批清理查询路径（#1550），在保持全量校验不变的前提下显著缩短批量清理期间的 SQLite 写锁占用时长。
+
+⚠️ <b>注意事项</b>
+
+• <b>Beta 与 RC 更新通道均可收到此版本</b>；1.x 生产稳定版与 <code>seakee/cpa-manager-plus:latest</code> 完全不受影响。
+• 升级前请停写并完整备份数据目录、数据库、<code>data.key</code>、配置与认证文件；若更新意外中断请使用兼容启动器完成恢复，回退须恢复同一套完整备份，1.x 用户请按<a href="https://cpamp-docs.seakee.dev/next/">迁移指南</a>操作。
+• RC 仅发布精确镜像标签 <code>2.0.0-rc.5</code> 与 <code>2.0.0-rc.5-full</code>（不更新 <code>:beta</code> / <code>:latest</code>），内置 CPA 继续为 <code>v8.1.29</code>。
+
+💬 <b>欢迎体验与反馈</b>
+• 问题与建议：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a> · <a href="https://t.me/cpa_mp">Telegram 群</a> · <a href="https://qm.qq.com/q/p75iBd47Xc">QQ 群</a>
+
+📖 <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.5/docs/release-notes/v2.0.0-rc.5-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.5/docs/release-notes/v2.0.0-rc.5-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.5/docs/release-notes/v2.0.0-rc.5-ja.md">日本語</a> · <a href="https://cpamp-docs.seakee.dev/next/">v2 文档</a>

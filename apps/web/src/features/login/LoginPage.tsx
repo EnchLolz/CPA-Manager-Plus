@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
+import { AppFooter } from '@/components/common/AppFooter';
+import { SplashScreen } from '@/components/common/SplashScreen';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
@@ -24,9 +26,8 @@ import {
   useUsageServiceStore,
 } from '@/stores';
 import {
-  LEGACY_USAGE_SERVICE_LAST_CPA_BASE_KEY,
+  readLastUsageServiceCpaBase,
   USAGE_SERVICE_LAST_CPA_BASE_KEY,
-  getUsageServiceErrorCode,
   usageServiceApi,
 } from '@/services/api/usageService';
 import {
@@ -41,13 +42,9 @@ import {
   CPAMP_HORIZONTAL_LOGO_ON_DARK_PNG_URL,
   CPAMP_HORIZONTAL_LOGO_PNG_SRC_SET,
   CPAMP_HORIZONTAL_LOGO_PNG_URL,
-  CPAMP_VERTICAL_LOGO_ON_DARK_URL,
-  CPAMP_VERTICAL_LOGO_ON_DARK_SRC_SET,
-  CPAMP_VERTICAL_LOGO_SRC_SET,
-  CPAMP_VERTICAL_LOGO_URL,
 } from '@/assets/brand';
-import type { ApiError } from '@/types';
 import { resolveUsageServiceLoginMode } from './loginMode';
+import { formatLoginError, formatLoginFailure, toLoginError, type LoginError } from './loginError';
 import styles from './LoginPage.module.scss';
 
 type RedirectState = { from?: { pathname?: string; search?: string; hash?: string } };
@@ -64,63 +61,18 @@ function resolveRedirectPath(state: unknown): string {
   return `${pathname}${search}${hash}`;
 }
 
-function getLocalizedErrorMessage(
-  error: unknown,
-  t: (key: string, options?: Record<string, unknown>) => string
-): string {
-  const usageServiceCode = getUsageServiceErrorCode(error);
-  if (usageServiceCode) {
-    return t(`usage_service_errors.${usageServiceCode}`, {
-      defaultValue: t('usage_service_errors.request_failed'),
-    });
-  }
-
-  const apiError = error as Partial<ApiError>;
-  const status = typeof apiError.status === 'number' ? apiError.status : undefined;
-  const code = typeof apiError.code === 'string' ? apiError.code : undefined;
-  const message =
-    error instanceof Error
-      ? error.message
-      : typeof apiError.message === 'string'
-        ? apiError.message
-        : typeof error === 'string'
-          ? error
-          : '';
-
-  const withHttpStatus = (summary: string) => {
-    if (!status) return summary;
-
-    const genericAxiosMessage = `Request failed with status code ${status}`;
-    const detail = message.trim();
-    const backendDetail =
-      detail && detail !== genericAxiosMessage
-        ? ` (${t('login.error_backend_detail')}: ${detail})`
-        : '';
-
-    return `HTTP ${status}: ${summary}${backendDetail}`;
-  };
-
-  if (status === 401) return withHttpStatus(t('login.error_unauthorized'));
-  if (status === 403) return withHttpStatus(t('login.error_forbidden'));
-  if (status === 404) return withHttpStatus(t('login.error_not_found'));
-  if (status && status >= 500) return withHttpStatus(t('login.error_server'));
-  if (code === 'ECONNABORTED' || message.toLowerCase().includes('timeout')) {
-    return t('login.error_timeout');
-  }
-  if (code === 'ERR_NETWORK' || message.toLowerCase().includes('network error')) {
-    return t('login.error_network');
-  }
-  if (code === 'ERR_CERT_AUTHORITY_INVALID' || message.toLowerCase().includes('certificate')) {
-    return t('login.error_ssl');
-  }
-  if (message.toLowerCase().includes('cors') || message.toLowerCase().includes('cross-origin')) {
-    return t('login.error_cors');
-  }
-
-  return withHttpStatus(t('login.error_invalid'));
+export interface ConsoleLoginAdapter {
+  address: string;
+  error: string;
+  credentialPlaceholder?: string;
+  connectionHint?: string;
+  status?: string;
+  recoveryHelp?: { label: string; description: string };
+  restore: () => Promise<void>;
+  authenticate: (credential: string, remember: boolean) => Promise<boolean>;
 }
 
-export function LoginPage() {
+export function LoginPage({ consoleAuth }: { consoleAuth?: ConsoleLoginAdapter } = {}) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
@@ -137,6 +89,7 @@ export function LoginPage() {
   const storedRememberPassword = useAuthStore((state) => state.rememberPassword);
   const setUsageServiceConfig = useUsageServiceStore((state) => state.setUsageServiceConfig);
   const languageMenuRef = useRef<HTMLDivElement | null>(null);
+  const consoleFormRef = useRef<HTMLFormElement | null>(null);
 
   const [apiBase, setApiBase] = useState('');
   const [adminKey, setAdminKey] = useState('');
@@ -150,7 +103,7 @@ export function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [autoLoading, setAutoLoading] = useState(true);
   const [autoLoginSuccess, setAutoLoginSuccess] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<LoginError | null>(null);
   const [hostedByUsageService, setHostedByUsageService] = useState(false);
   const [usageServiceNeedsSetup, setUsageServiceNeedsSetup] = useState(false);
   const [languageMenuOpen, setLanguageMenuOpen] = useState(false);
@@ -159,15 +112,17 @@ export function LoginPage() {
   const [usageSetupStep, setUsageSetupStep] = useState<UsageSetupStep>('admin');
 
   const detectedBase = useMemo(() => detectApiBaseFromLocation(), []);
-  const isManagerServerMode = hostedByUsageService;
+  const isManagerServerMode = Boolean(consoleAuth) || hostedByUsageService;
   const loginCredential = isManagerServerMode ? adminKey : cpaManagementKey;
   const redirectAfterLogin = useMemo(() => resolveRedirectPath(location.state), [location.state]);
   const loginCredentialLabel = isManagerServerMode
     ? t('login.admin_key_label')
     : t('login.cpa_management_key_label');
-  const loginCredentialPlaceholder = isManagerServerMode
-    ? t('login.admin_key_placeholder')
-    : t('login.cpa_management_key_placeholder');
+  const loginCredentialPlaceholder =
+    consoleAuth?.credentialPlaceholder ||
+    (isManagerServerMode
+      ? t('login.admin_key_placeholder')
+      : t('login.cpa_management_key_placeholder'));
   const loginCredentialHint = isManagerServerMode
     ? t('login.admin_key_hint')
     : t('login.cpa_management_key_hint');
@@ -242,6 +197,12 @@ export function LoginPage() {
   useEffect(() => {
     const init = async () => {
       try {
+        if (consoleAuth) {
+          setApiBase(consoleAuth.address);
+          setRememberCredential(storedRememberPassword);
+          await consoleAuth.restore();
+          return;
+        }
         let detectedUsageService = false;
         let detectedUsageServiceConfigured = false;
         try {
@@ -289,10 +250,7 @@ export function LoginPage() {
           return;
         }
 
-        const lastCPAForUsageService =
-          localStorage.getItem(USAGE_SERVICE_LAST_CPA_BASE_KEY) ||
-          localStorage.getItem(LEGACY_USAGE_SERVICE_LAST_CPA_BASE_KEY) ||
-          '';
+        const lastCPAForUsageService = readLastUsageServiceCpaBase(localStorage);
         const defaultCPAConnectionBase = resolveDefaultCPAConnectionBase({
           hostedByUsageService: detectedUsageService,
           currentBase: detectedBase,
@@ -333,15 +291,15 @@ export function LoginPage() {
   const validateUsageSetupStep = useCallback(
     (step: UsageSetupStep) => {
       if (step === 'admin' && !adminKey.trim()) {
-        setError(t('login.admin_key_required'));
+        setError({ key: 'login.admin_key_required' });
         return false;
       }
       if (step === 'connection' && !apiBase.trim()) {
-        setError(t('login.cpa_address_required'));
+        setError({ key: 'login.cpa_address_required' });
         return false;
       }
       if (step === 'cpaKey' && !cpaManagementKey.trim()) {
-        setError(t('login.cpa_management_key_required'));
+        setError({ key: 'login.cpa_management_key_required' });
         return false;
       }
       if (step === 'polling') {
@@ -351,14 +309,14 @@ export function LoginPage() {
           !Number.isFinite(parsedPollIntervalMs) ||
           parsedPollIntervalMs <= 0
         ) {
-          setError(t('login.poll_interval_invalid'));
+          setError({ key: 'login.poll_interval_invalid' });
           return false;
         }
       }
-      setError('');
+      setError(null);
       return true;
     },
-    [adminKey, apiBase, cpaManagementKey, pollIntervalMs, t]
+    [adminKey, apiBase, cpaManagementKey, pollIntervalMs]
   );
 
   const handleUsageSetupNext = useCallback(() => {
@@ -369,13 +327,30 @@ export function LoginPage() {
   }, [usageSetupStep, usageSetupSteps, validateUsageSetupStep]);
 
   const handleUsageSetupBack = useCallback(() => {
-    setError('');
+    setError(null);
     const currentIndex = usageSetupSteps.indexOf(usageSetupStep);
     const previousStep = usageSetupSteps[Math.max(currentIndex - 1, 0)];
     setUsageSetupStep(previousStep);
   }, [usageSetupStep, usageSetupSteps]);
 
   const handleSubmit = useCallback(async () => {
+    if (consoleAuth) {
+      if (consoleAuth.status) return;
+      if (!adminKey.trim()) {
+        setError({ key: 'login.admin_key_required' });
+        return;
+      }
+      setLoading(true);
+      setError(null);
+      try {
+        await consoleAuth.authenticate(adminKey.trim(), rememberCredential);
+      } catch (err) {
+        setError(toLoginError(err));
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
     if (usageServiceNeedsSetup && !usageSetupIsLastStep) {
       handleUsageSetupNext();
       return;
@@ -387,24 +362,24 @@ export function LoginPage() {
 
     if (usageServiceNeedsSetup) {
       if (!trimmedAdminKey) {
-        setError(t('login.admin_key_required'));
+        setError({ key: 'login.admin_key_required' });
         return;
       }
       if (!apiBase.trim()) {
-        setError(t('login.cpa_address_required'));
+        setError({ key: 'login.cpa_address_required' });
         return;
       }
       if (!trimmedCPAKey) {
-        setError(t('login.cpa_management_key_required'));
+        setError({ key: 'login.cpa_management_key_required' });
         return;
       }
     } else if (isManagerServerMode) {
       if (!trimmedAdminKey) {
-        setError(t('login.admin_key_required'));
+        setError({ key: 'login.admin_key_required' });
         return;
       }
     } else if (!trimmedCPAKey) {
-      setError(t('login.cpa_management_key_required'));
+      setError({ key: 'login.cpa_management_key_required' });
       return;
     }
 
@@ -416,12 +391,12 @@ export function LoginPage() {
         !Number.isFinite(parsedPollIntervalMs) ||
         parsedPollIntervalMs <= 0)
     ) {
-      setError(t('login.poll_interval_invalid'));
+      setError({ key: 'login.poll_interval_invalid' });
       return;
     }
 
     setLoading(true);
-    setError('');
+    setError(null);
     try {
       if (usageServiceNeedsSetup) {
         await usageServiceApi.setup(
@@ -462,13 +437,16 @@ export function LoginPage() {
         navigate(redirectAfterLogin, { replace: true });
       }
     } catch (err: unknown) {
-      const message = getLocalizedErrorMessage(err, t);
-      setError(message);
-      showNotification(`${t('notification.login_failed')}: ${message}`, 'error');
+      const loginError = toLoginError(err);
+      setError(loginError);
+      showNotification(formatLoginFailure(loginError, t), 'error', undefined, (translate) =>
+        formatLoginFailure(loginError, translate)
+      );
     } finally {
       setLoading(false);
     }
   }, [
+    consoleAuth,
     adminKey,
     apiBase,
     cpaManagementKey,
@@ -498,11 +476,22 @@ export function LoginPage() {
     [handleSubmit, loading]
   );
 
-  if (isAuthenticated && !autoLoading && !autoLoginSuccess) {
+  const errorText = error ? formatLoginError(error, t) : '';
+  const consoleError = consoleAuth && (errorText || consoleAuth.error);
+  useEffect(() => {
+    if (consoleError && !autoLoading && !autoLoginSuccess && !loading) {
+      consoleFormRef.current?.querySelector<HTMLInputElement>('#console-admin-key')?.focus();
+    }
+  }, [consoleError, autoLoading, autoLoginSuccess, loading]);
+
+  if (!consoleAuth && isAuthenticated && !autoLoading && !autoLoginSuccess) {
     return <Navigate to={redirectAfterLogin} replace />;
   }
 
   const showSplash = autoLoading || autoLoginSuccess;
+  if (showSplash) {
+    return <SplashScreen />;
+  }
 
   const renderKeyToggle = (visible: boolean, toggle: () => void) => (
     <button
@@ -566,25 +555,6 @@ export function LoginPage() {
       </div>
 
       <div className={styles.formPanel}>
-        {showSplash ? (
-          <div className={styles.splashContent}>
-            <img
-              src={CPAMP_VERTICAL_LOGO_URL}
-              srcSet={CPAMP_VERTICAL_LOGO_SRC_SET}
-              alt="CPA Manager Plus"
-              className={[styles.splashLogo, styles.splashLogoLight].join(' ')}
-            />
-            <img
-              src={CPAMP_VERTICAL_LOGO_ON_DARK_URL}
-              srcSet={CPAMP_VERTICAL_LOGO_ON_DARK_SRC_SET}
-              alt="CPA Manager Plus"
-              className={[styles.splashLogo, styles.splashLogoDark].join(' ')}
-            />
-            <div className={styles.splashLoader}>
-              <div className={styles.splashLoaderBar} />
-            </div>
-          </div>
-        ) : (
           <div
             className={`${styles.formContent} ${
               usageServiceNeedsSetup ? styles.setupFormContent : ''
@@ -595,13 +565,13 @@ export function LoginPage() {
                 <img
                   src={CPAMP_HORIZONTAL_LOGO_PNG_URL}
                   srcSet={CPAMP_HORIZONTAL_LOGO_PNG_SRC_SET}
-                  alt="CPA Manager Plus"
+                  alt="CPAMP"
                   className={[styles.brandLogo, styles.brandLogoLight].join(' ')}
                 />
                 <img
                   src={CPAMP_HORIZONTAL_LOGO_ON_DARK_PNG_URL}
                   srcSet={CPAMP_HORIZONTAL_LOGO_ON_DARK_PNG_SRC_SET}
-                  alt="CPA Manager Plus"
+                  alt="CPAMP"
                   className={[styles.brandLogo, styles.brandLogoDark].join(' ')}
                 />
               </div>
@@ -806,7 +776,7 @@ export function LoginPage() {
                     )}
                   </div>
 
-                  {error && <div className={styles.errorBox}>{error}</div>}
+                  {errorText && <div className={styles.errorBox}>{errorText}</div>}
 
                   <div className={styles.stepActions}>
                     <Button
@@ -839,14 +809,22 @@ export function LoginPage() {
               )}
 
               {!usageServiceNeedsSetup && (
-                <div className={styles.loginForm}>
+                <form
+                  ref={consoleFormRef}
+                  className={styles.loginForm}
+                  data-testid={consoleAuth ? 'console-login' : undefined}
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (!loading) void handleSubmit();
+                  }}
+                >
                   <div className={styles.connectionBox}>
                     <div className={styles.label}>{t('login.connection_current')}</div>
                     <div className={styles.value}>{apiBase || detectedBase}</div>
                     <div className={styles.hint}>
-                      {isManagerServerMode
+                      {consoleAuth?.connectionHint || (isManagerServerMode
                         ? t('login.usage_service_configured_hint')
-                        : t('login.connection_auto_hint')}
+                        : t('login.connection_auto_hint'))}
                     </div>
                   </div>
 
@@ -876,6 +854,9 @@ export function LoginPage() {
 
                   <Input
                     autoFocus
+                    id={consoleAuth ? 'console-admin-key' : undefined}
+                    aria-invalid={Boolean(consoleError)}
+                    aria-describedby={consoleError ? 'console-login-error' : undefined}
                     label={loginCredentialLabel}
                     placeholder={loginCredentialPlaceholder}
                     type={
@@ -898,6 +879,13 @@ export function LoginPage() {
                     )}
                   />
 
+                  {consoleAuth?.recoveryHelp && (
+                    <details className="upgrade-login-recovery">
+                      <summary>{consoleAuth.recoveryHelp.label}</summary>
+                      <p>{consoleAuth.recoveryHelp.description}</p>
+                    </details>
+                  )}
+
                   <div className={styles.toggleAdvanced}>
                     <SelectionCheckbox
                       checked={rememberCredential}
@@ -908,17 +896,21 @@ export function LoginPage() {
                     />
                   </div>
 
-                  <Button fullWidth onClick={handleSubmit} loading={loading}>
+                  {consoleAuth?.status && <p role="status">{consoleAuth.status}</p>}
+
+                  <Button fullWidth type="submit" loading={loading} disabled={Boolean(consoleAuth) && (!adminKey.trim() || Boolean(consoleAuth?.status))}>
                     {loading ? t('login.submitting') : t('login.submit_button')}
                   </Button>
 
-                  {error && <div className={styles.errorBox}>{error}</div>}
-                </div>
+                  {(errorText || consoleAuth?.error) && (
+                    <div id={consoleAuth ? 'console-login-error' : undefined} className={styles.errorBox} role="alert">{errorText || consoleAuth?.error}</div>
+                  )}
+                </form>
               )}
             </div>
           </div>
-        )}
       </div>
+      <AppFooter className={styles.footer} />
     </div>
   );
 }

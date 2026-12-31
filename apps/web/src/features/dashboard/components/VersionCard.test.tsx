@@ -108,7 +108,7 @@ const findManagerRefreshButton = (renderer: ReactTestRenderer) => {
     (node) =>
       node.type === 'div' &&
       node.props.className?.includes(styles.item) &&
-      node.findAll((child) => getText(child).includes('title.abbr')).length > 0
+      node.findAll((child) => getText(child).includes('dashboard.app_version')).length > 0
   );
   return managerSection.find(
     (node) =>
@@ -253,12 +253,46 @@ describe('VersionCard release links', () => {
       expect(getText(healthItem(label))).not.toContain('dashboard.collector_unavailable');
     }
   });
+  it('shows readable queue status instead of raw queue identifier and links collector health to runtime', async () => {
+    const renderer = await renderCard({
+      health: {
+        usageEnabled: true,
+        collectorStatus: {
+          events: 120,
+          deadLetters: 2,
+          collector: {
+            collector: 'usage',
+            mode: 'poll',
+            queue: 'usage',
+          },
+        },
+      },
+    });
+    const queueNode = renderer.root.find(
+      (n) =>
+        (n.type === 'div' || n.type === 'a') &&
+        n.props.className?.split(' ').includes(styles.healthItem) &&
+        getText(n).includes('dashboard.health_queue_status')
+    );
+    expect(getText(queueNode)).toContain('dashboard.health_status_normal');
+    expect(getText(queueNode)).not.toContain('usage');
+    expect(queueNode.props.title).toContain('dashboard.collector_queue: usage');
+
+    const collectorNode = renderer.root.find(
+      (n) =>
+        n.type === 'a' &&
+        n.props.className?.split(' ').includes(styles.healthItem) &&
+        getText(n).includes('dashboard.collector_status_title')
+    );
+    expect(collectorNode.props.href).toBe('/system/runtime');
+    expect(collectorNode.props.title).toContain('120');
+  });
 
   it('keeps current Manager and Core versions linked to their installed releases', async () => {
     const renderer = await renderCard();
 
     expect(findAnchor(renderer, styles.versionLink, '1.12.6').props.href).toBe(
-      'https://github.com/seakee/CPA-Manager-Plus/releases/tag/v1.12.6'
+      'https://github.com/cpamp-hq/cpamp/releases/tag/v1.12.6'
     );
     expect(findAnchor(renderer, styles.versionLink, '7.2.143').props.href).toBe(
       'https://github.com/router-for-me/CLIProxyAPI/releases/tag/v7.2.143'
@@ -267,8 +301,21 @@ describe('VersionCard release links', () => {
     expect(mocks.checkLatest).toHaveBeenCalledTimes(1);
   });
 
-  it('links a Core update badge to the detected latest Core release', async () => {
+  it('links a Core update badge to the internal updates page in Manager mode', async () => {
     const renderer = await renderCard({ latestApi: 'v7.2.146' });
+    const badge = findBadge(renderer, 'a', 'v7.2.146');
+
+    expect(badge.props.href).toBe('/system/updates');
+    expect(badge.props.target).toBeUndefined();
+    expect(badge.props.title).toBe('manager_updates.title');
+  });
+
+  it('links a Core update badge to GitHub releases in external CPA panel mode', async () => {
+    const renderer = await renderCard({
+      latestApi: 'v7.2.146',
+      panelHostMode: 'external_panel',
+      managerServiceAvailable: false,
+    });
     const badge = findBadge(renderer, 'a', 'v7.2.146');
 
     expect(badge.props.href).toBe(
@@ -276,6 +323,49 @@ describe('VersionCard release links', () => {
     );
     expect(badge.props.target).toBe('_blank');
     expect(badge.props.rel).toBe('noopener noreferrer');
+  });
+
+  it('shows a persistent System Updates header link in Manager mode and links CPA Base to runtime status', async () => {
+    const renderer = await renderCard();
+
+    const updatesHeaderLink = findAnchor(renderer, styles.headerLink, 'manager_updates.title');
+    expect(updatesHeaderLink.props.href).toBe('/system/updates');
+    expect(updatesHeaderLink.props.target).toBeUndefined();
+
+    const cpaBaseCard = findAnchor(renderer, styles.item, 'dashboard.cpa_base');
+    expect(cpaBaseCard.props.href).toBe('/system/runtime');
+    expect(cpaBaseCard.props.target).toBeUndefined();
+    expect(cpaBaseCard.props.title).toBe('nav.runtime_status · http://cpa.local:8317');
+    expect(cpaBaseCard.props['aria-label']).toBe(
+      'dashboard.cpa_base: http://cpa.local:8317 (nav.runtime_status)'
+    );
+    expect(getText(cpaBaseCard)).toContain('http://cpa.local:8317');
+    expect(
+      cpaBaseCard.findAll(
+        (node) =>
+          node.type === 'svg' &&
+          node.props.className?.includes(styles.itemChevron) &&
+          node.props['aria-hidden'] === 'true'
+      )
+    ).toHaveLength(1);
+    expect(
+      cpaBaseCard.findAll((node) => node !== cpaBaseCard && (node.type === 'a' || node.type === 'button'))
+    ).toHaveLength(0);
+  });
+
+  it('omits the System Updates header link in external CPA panel mode while keeping CPA Base linked to runtime status', async () => {
+    const renderer = await renderCard({
+      panelHostConfirmed: true,
+      panelHostMode: 'external_panel',
+      managerServiceAvailable: false,
+    });
+
+    expect(
+      renderer.root.findAll((node) => node.type === 'a' && node.props.href === '/system/updates')
+    ).toHaveLength(0);
+
+    const cpaBaseCard = findAnchor(renderer, styles.item, 'dashboard.cpa_base');
+    expect(cpaBaseCard.props.href).toBe('/system/runtime');
   });
 
   it('opens the internal update page from a compact Manager badge and preserves the current release link', async () => {
@@ -304,7 +394,7 @@ describe('VersionCard release links', () => {
       )
     ).toHaveLength(0);
     expect(findAnchor(renderer, styles.versionLink, '1.12.6').props.href).toContain(
-      '/CPA-Manager-Plus/releases/tag/v1.12.6'
+      '/cpamp/releases/tag/v1.12.6'
     );
   });
 
@@ -322,20 +412,32 @@ describe('VersionCard release links', () => {
   });
 
   it.each([{ stale: true }, { last_error: 'offline' }])(
-    'hides an untrusted Manager update badge: %j',
+    'hides an untrusted Manager update badge while keeping the header updates entry: %j',
     async (statusOverrides) => {
       const renderer = await renderCard({ latestApp: 'v1.12.7', statusOverrides });
       expect(
-        renderer.root.findAll((node) => node.type === 'a' && node.props.href === '/system/updates')
+        renderer.root.findAll(
+          (node) =>
+            node.type === 'a' && node.props.className?.includes(styles.managerUpdateBadge)
+        )
       ).toHaveLength(0);
+      expect(findAnchor(renderer, styles.headerLink, 'manager_updates.title').props.href).toBe(
+        '/system/updates'
+      );
     }
   );
 
-  it('hides the Manager update badge after a failed request', async () => {
+  it('hides the Manager update badge after a failed request while keeping the header updates entry', async () => {
     const renderer = await renderCard({ latestApp: 'v1.12.7', error: true });
     expect(
-      renderer.root.findAll((node) => node.type === 'a' && node.props.href === '/system/updates')
+      renderer.root.findAll(
+        (node) =>
+          node.type === 'a' && node.props.className?.includes(styles.managerUpdateBadge)
+      )
     ).toHaveLength(0);
+    expect(findAnchor(renderer, styles.headerLink, 'manager_updates.title').props.href).toBe(
+      '/system/updates'
+    );
   });
 
   it('shows the running Manager version when it differs from the panel', async () => {
@@ -389,7 +491,7 @@ describe('VersionCard external panel fallback', () => {
     expect(mocks.checkManagerUpdateIndex).toHaveBeenCalledTimes(1);
     const badge = findBadge(renderer, 'a', 'v1.12.12');
     expect(badge.props.href).toBe(
-      'https://github.com/seakee/CPA-Manager-Plus/releases/tag/v1.12.12'
+      'https://github.com/cpamp-hq/cpamp/releases/tag/v1.12.12'
     );
     expect(badge.props.target).toBe('_blank');
     expect(badge.props.rel).toBe('noopener noreferrer');
@@ -678,7 +780,7 @@ describe('VersionCard external panel fallback', () => {
     const badge = findBadge(renderer, 'a', 'v1.12.13');
     expect(badge).toBeDefined();
     expect(badge.props.href).toBe(
-      'https://github.com/seakee/CPA-Manager-Plus/releases/tag/v1.12.13'
+      'https://github.com/cpamp-hq/cpamp/releases/tag/v1.12.13'
     );
     mocks.showNotification.mockClear();
 

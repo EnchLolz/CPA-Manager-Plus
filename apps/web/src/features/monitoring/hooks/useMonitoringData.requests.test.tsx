@@ -3,20 +3,21 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MonitoringAnalyticsResponse } from '@/services/api/usageService';
 import type { MonitoringDataTab } from '../monitoringCenterUiState';
-import type { UseMonitoringAnalyticsParams } from './useMonitoringAnalytics';
+import type { UseMonitoringAnalyticsParams } from '@/entities/monitoring';
 
 const { loadMonitoringMetaPayloadMock, useMonitoringAnalyticsMock } = vi.hoisted(() => ({
   loadMonitoringMetaPayloadMock: vi.fn(),
   useMonitoringAnalyticsMock: vi.fn(),
 }));
 
-vi.mock('../services/monitoringMetaService', () => ({
-  loadMonitoringMetaPayload: loadMonitoringMetaPayloadMock,
-}));
-
-vi.mock('./useMonitoringAnalytics', () => ({
-  useMonitoringAnalytics: useMonitoringAnalyticsMock,
-}));
+vi.mock('@/entities/monitoring', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/entities/monitoring')>();
+  return {
+    ...actual,
+    loadMonitoringMetaPayload: loadMonitoringMetaPayloadMock,
+    useMonitoringAnalytics: useMonitoringAnalyticsMock,
+  };
+});
 
 import { useMonitoringData, type UseMonitoringDataReturn } from './useMonitoringData';
 import type { MonitoringMetaPayload } from '../model/types';
@@ -318,6 +319,7 @@ describe('useMonitoringData analytics requests', () => {
       summary: true,
       summary_profile: 'compact',
       account_stats: true,
+      events_page: { limit: 500, before_ms: null, before_id: null },
       granularity: 'hour',
     });
     expect(JSON.parse(accounts?.dataScopeKey ?? '{}')).toMatchObject({
@@ -334,6 +336,7 @@ describe('useMonitoringData analytics requests', () => {
       summary: true,
       summary_profile: 'compact',
       api_key_stats: true,
+      events_page: { limit: 500, before_ms: null, before_id: null },
       granularity: 'hour',
     });
     expect(JSON.parse(apiKeys?.dataScopeKey ?? '{}')).toMatchObject({
@@ -377,9 +380,11 @@ describe('useMonitoringData analytics requests', () => {
     });
 
     await renderTab('accounts');
-    expect(
-      lastParams((params) => Boolean(params.include?.summary))?.include?.events_page
-    ).toBeUndefined();
+    expect(lastParams((params) => Boolean(params.include?.summary))?.include?.events_page).toEqual({
+      limit: 500,
+      before_ms: null,
+      before_id: null,
+    });
 
     await renderTab('realtime');
     expect(lastParams((params) => Boolean(params.include?.summary))?.include?.events_page).toEqual({
@@ -388,6 +393,77 @@ describe('useMonitoringData analytics requests', () => {
       before_id: null,
     });
     expect(useMonitoringAnalyticsMock.mock.calls.length).toBeLessThan(30);
+  });
+
+  it('keeps equivalent lineage pages but discards accumulated pages when the refreshed scope changes', async () => {
+    let aliases = { auth_files: ['old.json', 'new.json'], auth_indices: ['old', 'new'] };
+    let rootHash = 'root';
+    const responses = new Map<string, MonitoringAnalyticsResponse>();
+    useMonitoringAnalyticsMock.mockImplementation((params: UseMonitoringAnalyticsParams) => {
+      if (params.include?.filter_selectors) return resultFor(params);
+      const paginated = Boolean(params.include?.events_page?.before_ms);
+      const key = JSON.stringify([aliases, rootHash, paginated]);
+      if (!responses.has(key)) {
+        responses.set(key, {
+          ...realtimeResponse,
+          lineage_scope_aliases: aliases,
+          events: { ...events, items: [{ ...events.items[0], event_hash: paginated ? 'older' : rootHash }] },
+        });
+      }
+      return { ...resultFor(params), data: responses.get(key)! };
+    });
+    await renderTab('realtime');
+    await act(async () => { latestResult?.loadMoreEvents(); await Promise.resolve(); });
+    expect(latestResult?.eventsLoadedCount).toBe(2);
+
+    aliases = { auth_files: [' NEW.JSON ', 'old.json'], auth_indices: ['new', 'old'] };
+    await act(async () => { await latestResult?.refreshMeta(false); });
+    expect(latestResult?.eventsLoadedCount).toBe(2);
+
+    aliases = { auth_files: ['new.json'], auth_indices: ['new'] };
+    rootHash = 'fresh';
+    await renderTab('realtime');
+    expect(latestResult?.eventsLoadedCount).toBe(1);
+    expect(latestResult?.filteredRows).toHaveLength(1);
+    expect(lastParams((params) => Boolean(params.include?.summary))?.include?.events_page)
+      .toMatchObject({ before_ms: null, before_id: null });
+  });
+
+  it('clears pages and resets the cursor when only the lineage revision changes', async () => {
+    const aliases = { auth_files: ['one.json'], auth_indices: ['one'] };
+    const response = (revision: string, hash: string): MonitoringAnalyticsResponse => ({
+      ...realtimeResponse,
+      lineage_scope_aliases: { ...aliases, revision },
+      events: { ...events, items: [{ ...events.items[0], event_hash: hash, latency_ms: hash === 'fresh-first' ? 123 : 100 }] },
+    });
+    const first = response('revision-a', 'first');
+    const second = response('revision-a', 'second');
+    const changed = response('revision-b', 'changed-second');
+    const fresh = response('revision-b', 'fresh-first');
+    let phase: 'initial' | 'changed' | 'fresh' = 'initial';
+    useMonitoringAnalyticsMock.mockImplementation((params: UseMonitoringAnalyticsParams) => {
+      if (params.include?.filter_selectors) return resultFor(params);
+      const paginated = params.include?.events_page?.before_ms != null;
+      const data = phase === 'initial' ? (paginated ? second : first) : phase === 'changed' ? changed : fresh;
+      return { ...resultFor(params), data };
+    });
+
+    await renderTab('realtime');
+    await act(async () => { latestResult?.loadMoreEvents(); await Promise.resolve(); });
+    expect(latestResult?.eventsLoadedCount).toBe(2);
+
+    phase = 'changed';
+    await renderTab('realtime');
+    expect(lastParams((params) => Boolean(params.include?.summary))?.include?.events_page)
+      .toMatchObject({ before_ms: null, before_id: null });
+    expect(latestResult?.eventsLoadedCount).toBe(0);
+    expect(latestResult?.filteredRows).toHaveLength(0);
+    expect(latestResult?.eventsHasMore).toBe(false);
+
+    phase = 'fresh';
+    await renderTab('realtime');
+    expect(latestResult?.eventsLoadedCount).toBe(1);
+    expect(latestResult?.filteredRows.map((row) => row.latencyMs)).toEqual([123]);
   });
 
   it('uses legacy selector rows for counts without collapsing distinct filter identities', async () => {

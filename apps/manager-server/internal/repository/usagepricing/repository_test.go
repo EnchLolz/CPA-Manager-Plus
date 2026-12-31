@@ -90,8 +90,8 @@ func TestPricingRollupRebuildsFromRetainedProjectionAfterRawDeletion(t *testing.
 	price := store.ModelPrice{
 		Prompt: 1,
 		ContextTiers: []store.ModelPriceContextTier{{
-			ThresholdTokens: 100,
-			Prompt:          2,
+			ThresholdTokens:  100,
+			Prompt:           2,
 			PromptConfigured: true,
 		}},
 	}

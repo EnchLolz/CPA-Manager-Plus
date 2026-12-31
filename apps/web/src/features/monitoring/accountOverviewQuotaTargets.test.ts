@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { MonitoringAccountRow } from './hooks/useMonitoringData';
 import type { MonitoringAccountAuthState } from './accountOverviewState';
-import { buildMonitoringAccountQuotaTargetsByRowId } from './accountOverviewQuotaTargets';
+import {
+  buildMonitoringAccountQuotaTargetsByRowId,
+  matchesMonitoringQuotaProviderMutation,
+} from './accountOverviewQuotaTargets';
 
 const createAccountRow = (overrides: Partial<MonitoringAccountRow> = {}): MonitoringAccountRow => ({
   id: overrides.id ?? 'account@example.com',
@@ -274,18 +277,37 @@ describe('accountOverviewQuotaTargets', () => {
     expect(result.get('same@example.com')).toBeUndefined();
   });
 
-  it('builds Devin quota targets for Devin credentials', () => {
+  it('includes authoritative plugin quota targets and skips credentials without quotaPluginId', () => {
+    const pluginRowId = 'acme-ai::plugin@example.com';
+    const missingPluginIdRowId = 'acme-ai::missing@example.com';
     const authStateByRowId = new Map<string, MonitoringAccountAuthState>([
       [
-        'devin@example.com',
+        pluginRowId,
         createAuthState({
           files: [
             {
-              name: 'devin.json',
-              type: 'devin',
-              authIndex: 'd-1',
-              label: 'Devin Account',
-              account: 'devin@example.com',
+              name: 'acme.json',
+              type: 'acme-ai',
+              authIndex: 'acme-auth',
+              account: 'plugin@example.com',
+              supports_quota: true,
+              quota_provider: 'acme-ai',
+              quota_plugin_id: 'acme-quota',
+            },
+          ],
+          enabledState: 'enabled',
+        }),
+      ],
+      [
+        missingPluginIdRowId,
+        createAuthState({
+          files: [
+            {
+              name: 'acme-no-plugin.json',
+              type: 'acme-ai',
+              authIndex: 'acme-no-plugin-auth',
+              account: 'missing@example.com',
+              supports_quota: true,
             },
           ],
           enabledState: 'enabled',
@@ -296,17 +318,47 @@ describe('accountOverviewQuotaTargets', () => {
     const result = buildMonitoringAccountQuotaTargetsByRowId(
       [
         createAccountRow({
-          id: 'devin@example.com',
-          account: 'devin@example.com',
-          authIndices: ['d-1'],
+          id: pluginRowId,
+          account: 'plugin@example.com',
+          provider: 'acme-ai',
+          authIndices: ['acme-auth'],
+        }),
+        createAccountRow({
+          id: missingPluginIdRowId,
+          account: 'missing@example.com',
+          provider: 'acme-ai',
+          authIndices: ['acme-no-plugin-auth'],
         }),
       ],
       authStateByRowId
     );
 
-    expect(result.get('devin@example.com')).toMatchObject([
-      { provider: 'devin', authIndex: 'd-1', fileName: 'devin.json', authLabel: 'Devin Account' },
+    expect(result.get(pluginRowId)).toMatchObject([
+      {
+        provider: 'generic',
+        credentialProvider: 'acme-ai',
+        pluginId: 'acme-quota',
+        quotaProvider: 'acme-ai',
+        fileName: 'acme.json',
+      },
     ]);
+    expect(result.get(missingPluginIdRowId)).toEqual([]);
+  });
+
+  it('matches credential mutation events against generic targets using actual credential/quota providers', () => {
+    const genericTarget = {
+      provider: 'generic' as const,
+      credentialProvider: 'workbuddy',
+      quotaProvider: 'workbuddy-billing',
+    };
+    expect(matchesMonitoringQuotaProviderMutation(genericTarget, new Set(['workbuddy']))).toBe(true);
+    expect(matchesMonitoringQuotaProviderMutation(genericTarget, new Set(['WorkBuddy']))).toBe(true);
+    expect(
+      matchesMonitoringQuotaProviderMutation(genericTarget, new Set(['workbuddy_billing']))
+    ).toBe(true);
+    expect(matchesMonitoringQuotaProviderMutation(genericTarget, new Set(['codex']))).toBe(false);
+    expect(
+      matchesMonitoringQuotaProviderMutation({ provider: 'codex' }, new Set(['codex']))
+    ).toBe(true);
   });
 });
-

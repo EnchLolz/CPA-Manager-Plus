@@ -2,7 +2,7 @@ import type {
   CodexConsumableResetCredit,
   CodexRateLimitResetCredit,
   CodexRateLimitResetCreditObservation,
-  CodexResetCreditSelectionFailureReason,
+  CodexResetCreditSelectionBlockReason,
   CodexResetCreditSelectionMode,
   CodexResetCreditSelectionResult,
   CodexResetCreditsSummary,
@@ -11,124 +11,221 @@ import type {
 } from '@/types';
 import { normalizeNumberValue, normalizeStringValue } from './parsers';
 
-const CODEX_RATE_LIMITS_RESET_TYPE = 'codex_rate_limits';
-const CODEX_CREDIT_STATUS_AVAILABLE = 'available';
-const CODEX_ACCOUNT_ID_KEYS = [
-  'chatgpt_account_id',
-  'chatgptAccountId',
-  'account_id',
-  'accountId',
-] as const;
-
 const asRecord = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
 
-const readRecordAccountId = (
-  record: Record<string, unknown>
-): { accountId: string | null; conflicting: boolean } => {
-  const candidates = new Set<string>();
-  for (const key of CODEX_ACCOUNT_ID_KEYS) {
-    if (!(key in record)) continue;
-    const raw = record[key];
-    if (raw === undefined || raw === null) continue;
-    if (typeof raw === 'string' && raw.trim() === '') continue;
-    const normalized = normalizeStringValue(raw);
-    if (!normalized) {
-      return { accountId: null, conflicting: true };
-    }
-    candidates.add(normalized);
-  }
-  if (candidates.size > 1) {
-    return { accountId: null, conflicting: true };
-  }
-  return { accountId: candidates.values().next().value ?? null, conflicting: false };
-};
-
+const SIGNED_NUMERIC_PATTERN = /^[+-]?\d+(?:\.\d+)?$/;
 const ISO_DATE_ONLY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
-const ISO_DATE_TIME_PATTERN =
-  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:[Zz]|([+-])(\d{2}):?(\d{2}))$/;
+const ISO_DATETIME_WITH_TZ_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-](\d{2}):?(\d{2}))$/i;
+
+const isValidCalendarDate = (year: number, month: number, day: number): boolean => {
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day));
+  return (
+    calendarCheck.getUTCFullYear() === year &&
+    calendarCheck.getUTCMonth() === month - 1 &&
+    calendarCheck.getUTCDate() === day
+  );
+};
 
 export const parseCodexResetCreditTimestampMs = (value: unknown): number | null => {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
-  if (!trimmed) return null;
+  if (!trimmed || SIGNED_NUMERIC_PATTERN.test(trimmed)) return null;
 
   const dateOnlyMatch = ISO_DATE_ONLY_PATTERN.exec(trimmed);
   if (dateOnlyMatch) {
     const year = Number(dateOnlyMatch[1]);
     const month = Number(dateOnlyMatch[2]);
     const day = Number(dateOnlyMatch[3]);
-    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-    const utcMs = Date.UTC(year, month - 1, day);
-    const check = new Date(utcMs);
-    if (
-      !Number.isFinite(utcMs) ||
-      utcMs <= 0 ||
-      check.getUTCFullYear() !== year ||
-      check.getUTCMonth() !== month - 1 ||
-      check.getUTCDate() !== day
-    ) {
+    if (!isValidCalendarDate(year, month, day)) {
       return null;
     }
-    return utcMs;
+    const parsed = Date.UTC(year, month - 1, day);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
   }
 
-  const dateTimeMatch = ISO_DATE_TIME_PATTERN.exec(trimmed);
-  if (!dateTimeMatch) return null;
+  const match = ISO_DATETIME_WITH_TZ_PATTERN.exec(trimmed);
+  if (!match) return null;
 
-  const year = Number(dateTimeMatch[1]);
-  const month = Number(dateTimeMatch[2]);
-  const day = Number(dateTimeMatch[3]);
-  const hour = Number(dateTimeMatch[4]);
-  const minute = Number(dateTimeMatch[5]);
-  const second = Number(dateTimeMatch[6]);
-  const fractionRaw = dateTimeMatch[7] ?? '';
-  const tzSign = dateTimeMatch[8];
-  const tzHours = tzSign ? Number(dateTimeMatch[9]) : 0;
-  const tzMinutes = tzSign ? Number(dateTimeMatch[10]) : 0;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] !== undefined ? Number(match[6]) : 0;
+  const tzHour = match[9] !== undefined ? Number(match[9]) : 0;
+  const tzMinute = match[10] !== undefined ? Number(match[10]) : 0;
 
   if (
-    month < 1 ||
-    month > 12 ||
-    day < 1 ||
-    day > 31 ||
+    !isValidCalendarDate(year, month, day) ||
+    hour < 0 ||
     hour > 23 ||
+    minute < 0 ||
     minute > 59 ||
-    second > 59 ||
-    tzHours > 23 ||
-    tzMinutes > 59
+    second < 0 ||
+    second > 60 ||
+    tzHour < 0 ||
+    tzHour > 23 ||
+    tzMinute < 0 ||
+    tzMinute > 59
   ) {
     return null;
   }
 
-  const msPart = fractionRaw ? Number(fractionRaw.slice(0, 3).padEnd(3, '0')) : 0;
-  const localUtcMs = Date.UTC(year, month - 1, day, hour, minute, second, msPart);
-  const check = new Date(localUtcMs);
-  if (
-    !Number.isFinite(localUtcMs) ||
-    check.getUTCFullYear() !== year ||
-    check.getUTCMonth() !== month - 1 ||
-    check.getUTCDate() !== day ||
-    check.getUTCHours() !== hour ||
-    check.getUTCMinutes() !== minute ||
-    check.getUTCSeconds() !== second
-  ) {
-    return null;
+  // Normalize space separator, +/-HHMM offset, and sub-millisecond fractional digits for Date.parse.
+  let normalizedIso = trimmed.replace(' ', 'T').replace(/\.(\d{3})\d+/, '.$1');
+  if (/[+-]\d{4}$/.test(normalizedIso)) {
+    normalizedIso = `${normalizedIso.slice(0, -2)}:${normalizedIso.slice(-2)}`;
   }
-
-  const offsetMs = (tzHours * 60 + tzMinutes) * 60_000 * (tzSign === '+' ? 1 : -1);
-  const parsed = tzSign ? localUtcMs - offsetMs : localUtcMs;
+  const parsed = Date.parse(normalizedIso);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 };
 
-export const compareCodexResetCreditIds = (leftId: string, rightId: string): number =>
-  leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
+const normalizeObservation = (value: unknown): CodexRateLimitResetCreditObservation => {
+  const record = asRecord(value);
+  if (!record) {
+    return {
+      id: null,
+      resetType: null,
+      status: null,
+      grantedAt: null,
+      expiresAt: null,
+      redeemStartedAt: null,
+      redeemedAt: null,
+      title: null,
+      description: null,
+      accountId: null,
+    };
+  }
+
+  return {
+    id: normalizeStringValue(record.id),
+    resetType: normalizeStringValue(record.reset_type ?? record.resetType),
+    status: normalizeStringValue(record.status),
+    grantedAt: normalizeStringValue(record.granted_at ?? record.grantedAt),
+    expiresAt: normalizeStringValue(record.expires_at ?? record.expiresAt),
+    redeemStartedAt: normalizeStringValue(record.redeem_started_at ?? record.redeemStartedAt),
+    redeemedAt: normalizeStringValue(record.redeemed_at ?? record.redeemedAt),
+    title: normalizeStringValue(record.title),
+    description: normalizeStringValue(record.description),
+    accountId: normalizeStringValue(
+      record.account_id ??
+        record.accountId ??
+        record.chatgpt_account_id ??
+        record.chatgptAccountId
+    ),
+  };
+};
+
+const normalizeCredit = (value: unknown): CodexRateLimitResetCredit | null => {
+  const record = asRecord(value);
+  if (!record) return null;
+
+  const observation = normalizeObservation(record);
+  if (!observation.id) return null;
+  if (!observation.resetType || observation.resetType.toLowerCase() !== 'codex_rate_limits') {
+    return null;
+  }
+  if (!observation.status || observation.status.toLowerCase() !== 'available') {
+    return null;
+  }
+  if (!observation.expiresAt || parseCodexResetCreditTimestampMs(observation.expiresAt) === null) {
+    return null;
+  }
+  if (observation.grantedAt && parseCodexResetCreditTimestampMs(observation.grantedAt) === null) {
+    return null;
+  }
+
+  return {
+    id: observation.id,
+    resetType: 'codex_rate_limits',
+    status: 'available',
+    grantedAt: observation.grantedAt ?? '',
+    expiresAt: observation.expiresAt,
+    ...(observation.redeemStartedAt ? { redeemStartedAt: observation.redeemStartedAt } : {}),
+    ...(observation.redeemedAt ? { redeemedAt: observation.redeemedAt } : {}),
+    ...(observation.title ? { title: observation.title } : {}),
+    ...(observation.description ? { description: observation.description } : {}),
+    ...(observation.accountId ? { accountId: observation.accountId } : {}),
+  };
+};
+
+export const normalizeCodexResetCreditsPayload = (
+  payload: unknown
+): CodexResetCreditsSummary => {
+  const invalidSummary: CodexResetCreditsSummary = {
+    availableCount: null,
+    credits: [],
+    rawCredits: [],
+    payloadAccountId: null,
+    creditsObserved: false,
+    invalidPayload: true,
+  };
+
+  let parsedPayload = payload;
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    if (!trimmed) {
+      return invalidSummary;
+    }
+    try {
+      parsedPayload = JSON.parse(trimmed);
+    } catch {
+      return invalidSummary;
+    }
+  }
+
+  const record = asRecord(parsedPayload);
+  if (!record) {
+    return invalidSummary;
+  }
+
+  const parsedCount = normalizeNumberValue(record.available_count ?? record.availableCount);
+  const availableCount = parsedCount !== null && parsedCount >= 0 ? parsedCount : null;
+  const parsedTotalEarned = normalizeNumberValue(
+    record.total_earned_count ?? record.totalEarnedCount
+  );
+  const totalEarnedCount =
+    parsedTotalEarned !== null && parsedTotalEarned >= 0 ? parsedTotalEarned : null;
+  const payloadAccountId = normalizeStringValue(
+    record.account_id ??
+      record.accountId ??
+      record.chatgpt_account_id ??
+      record.chatgptAccountId
+  );
+  const rawArray = Array.isArray(record.credits) ? record.credits : null;
+  const creditsObserved = rawArray !== null;
+  const rawCredits = rawArray ? rawArray.map(normalizeObservation) : [];
+  const credits = rawArray
+    ? rawArray.map(normalizeCredit).filter((credit): credit is CodexRateLimitResetCredit =>
+        Boolean(credit)
+      )
+    : [];
+
+  const hasCountObservation = availableCount !== null;
+  const hasDetailObservation = creditsObserved;
+  const invalidPayload = !hasCountObservation && !hasDetailObservation;
+
+  return {
+    availableCount,
+    ...(totalEarnedCount !== null ? { totalEarnedCount } : {}),
+    credits,
+    rawCredits,
+    payloadAccountId,
+    creditsObserved,
+    invalidPayload,
+  };
+};
 
 export const compareConsumableCodexResetCredits = (
-  left: Pick<CodexConsumableResetCredit, 'id' | 'expiresAtMs' | 'grantedAtMs'>,
-  right: Pick<CodexConsumableResetCredit, 'id' | 'expiresAtMs' | 'grantedAtMs'>
+  left: Pick<CodexConsumableResetCredit, 'expiresAtMs' | 'grantedAtMs' | 'id'>,
+  right: Pick<CodexConsumableResetCredit, 'expiresAtMs' | 'grantedAtMs' | 'id'>
 ): number => {
   if (left.expiresAtMs !== right.expiresAtMs) {
     return left.expiresAtMs - right.expiresAtMs;
@@ -138,697 +235,766 @@ export const compareConsumableCodexResetCredits = (
   if (leftGranted !== rightGranted) {
     return leftGranted - rightGranted;
   }
-  return compareCodexResetCreditIds(left.id, right.id);
+  if (left.id < right.id) return -1;
+  if (left.id > right.id) return 1;
+  return 0;
 };
 
-export const formatCodexResetCreditShortId = (creditId: string | null | undefined): string => {
-  const trimmed = typeof creditId === 'string' ? creditId.trim() : '';
+export const formatCodexResetCreditShortId = (id: string | null | undefined): string => {
+  const trimmed = typeof id === 'string' ? id.trim() : '';
   if (!trimmed) return '-';
-  if (trimmed.length <= 16) return trimmed;
-  return `${trimmed.slice(0, 8)}…${trimmed.slice(-4)}`;
+  if (trimmed.length <= 14) return trimmed;
+  return `${trimmed.slice(0, 6)}…${trimmed.slice(-4)}`;
 };
 
-const normalizeRawCreditObservation = (value: unknown): CodexRateLimitResetCreditObservation => {
-  const record = asRecord(value);
-  if (!record) {
-    return {
-      id: null,
-      resetType: null,
-      status: null,
-      grantedAt: null,
-      expiresAt: null,
-    };
-  }
+const areConsumableCreditsIdentical = (
+  left: CodexConsumableResetCredit,
+  right: CodexConsumableResetCredit
+): boolean =>
+  left.id === right.id &&
+  left.expiresAtMs === right.expiresAtMs &&
+  left.grantedAtMs === right.grantedAtMs &&
+  left.accountId === right.accountId &&
+  left.title === right.title &&
+  left.description === right.description;
 
-  const id = normalizeStringValue(record.id);
-  const resetType = normalizeStringValue(record.reset_type ?? record.resetType);
-  const status = normalizeStringValue(record.status);
-  const rawGrantedAt = record.granted_at ?? record.grantedAt;
-  const grantedAt =
-    rawGrantedAt === undefined || rawGrantedAt === null
-      ? null
-      : typeof rawGrantedAt === 'string'
-        ? rawGrantedAt.trim() || null
-        : String(rawGrantedAt);
-  const rawExpiresAt = record.expires_at ?? record.expiresAt;
-  const expiresAt =
-    rawExpiresAt === undefined || rawExpiresAt === null
-      ? null
-      : typeof rawExpiresAt === 'string'
-        ? rawExpiresAt.trim() || null
-        : String(rawExpiresAt);
-  const redeemStartedAt = normalizeStringValue(record.redeem_started_at ?? record.redeemStartedAt);
-  const redeemedAt = normalizeStringValue(record.redeemed_at ?? record.redeemedAt);
-  const title = normalizeStringValue(record.title);
-  const description = normalizeStringValue(record.description);
-  const accountEvidence = readRecordAccountId(record);
+interface ObservationConflictSignature {
+  status: string | null;
+  resetType: string | null;
+  expiresAt: number | string | null;
+  grantedAt: number | string | null;
+  accountId: string | null;
+}
 
-  const observation: CodexRateLimitResetCreditObservation = {
-    id,
-    resetType,
-    status,
-    grantedAt,
-    expiresAt,
-  };
-  if (redeemStartedAt !== null) observation.redeemStartedAt = redeemStartedAt;
-  if (redeemedAt !== null) observation.redeemedAt = redeemedAt;
-  if (title !== null) observation.title = title;
-  if (description !== null) observation.description = description;
-  if (accountEvidence.conflicting) {
-    observation.accountId = '__conflicting__';
-  } else if (accountEvidence.accountId !== null) {
-    observation.accountId = accountEvidence.accountId;
-  }
-  return observation;
-};
-
-const normalizeCredit = (value: unknown): CodexRateLimitResetCredit | null => {
-  const record = asRecord(value);
-  if (!record) return null;
-
-  const id = normalizeStringValue(record.id);
-  if (!id) return null;
-
-  const resetType = normalizeStringValue(record.reset_type ?? record.resetType);
-  if (!resetType || resetType.toLowerCase() !== CODEX_RATE_LIMITS_RESET_TYPE) {
-    return null;
-  }
-
-  const status = normalizeStringValue(record.status);
-  if (!status || status.toLowerCase() !== CODEX_CREDIT_STATUS_AVAILABLE) {
-    return null;
-  }
-
-  const rawExpiresAt = record.expires_at ?? record.expiresAt;
-  const expiresAtMs = parseCodexResetCreditTimestampMs(rawExpiresAt);
-  if (expiresAtMs === null) return null;
-  const expiresAt = (rawExpiresAt as string).trim();
-
-  const rawGrantedAt = record.granted_at ?? record.grantedAt;
-  let grantedAt = '';
-  if (rawGrantedAt !== undefined && rawGrantedAt !== null) {
-    if (typeof rawGrantedAt !== 'string') return null;
-    const trimmedGrantedAt = rawGrantedAt.trim();
-    if (trimmedGrantedAt) {
-      if (parseCodexResetCreditTimestampMs(trimmedGrantedAt) === null) return null;
-      grantedAt = trimmedGrantedAt;
-    }
-  }
-
-  const accountEvidence = readRecordAccountId(record);
-  if (accountEvidence.conflicting) return null;
-
-  const title = normalizeStringValue(record.title);
-  const description = normalizeStringValue(record.description);
-
-  const normalized: CodexRateLimitResetCredit = {
-    id,
-    status: status.toLowerCase(),
-    grantedAt,
-    expiresAt,
-    resetType: resetType.toLowerCase(),
-  };
-  if (title !== null) normalized.title = title;
-  if (description !== null) normalized.description = description;
-  if (accountEvidence.accountId !== null) normalized.accountId = accountEvidence.accountId;
-  return normalized;
-};
-
-export const normalizeCodexResetCreditsPayload = (
-  payload: unknown
-): CodexResetCreditsSummary => {
-  const invalidSummary = (): CodexResetCreditsSummary => ({
-    availableCount: null,
-    credits: [],
-    rawCredits: [],
-    payloadAccountId: null,
-    creditsObserved: false,
-    invalidPayload: true,
-  });
-
-  let parsedPayload = payload;
-  if (typeof payload === 'string') {
-    const trimmed = payload.trim();
-    if (!trimmed) {
-      return invalidSummary();
-    }
-    try {
-      parsedPayload = JSON.parse(trimmed);
-    } catch {
-      return invalidSummary();
-    }
-  }
-
-  const record = asRecord(parsedPayload);
-  if (!record) {
-    return invalidSummary();
-  }
-
-  const payloadAccountEvidence = readRecordAccountId(record);
-  if (payloadAccountEvidence.conflicting) {
-    return invalidSummary();
-  }
-
-  const availableCount = normalizeNumberValue(record.available_count ?? record.availableCount);
-  const rawCreditsInput = Array.isArray(record.credits) ? record.credits : null;
-  const creditsObserved = rawCreditsInput !== null;
-  const rawCredits = rawCreditsInput ? rawCreditsInput.map(normalizeRawCreditObservation) : [];
-  const credits = rawCreditsInput
-    ? rawCreditsInput
-        .map(normalizeCredit)
-        .filter((credit): credit is CodexRateLimitResetCredit => Boolean(credit))
-    : [];
-
-  const hasCountObservation = availableCount !== null;
-  const hasDetailObservation = creditsObserved;
-  const invalidPayload = !hasCountObservation && !hasDetailObservation;
-
+const buildObservationConflictSignature = (
+  item: CodexRateLimitResetCreditObservation
+): ObservationConflictSignature => {
+  const normalizedExpiresAt = normalizeStringValue(item.expiresAt);
+  const normalizedGrantedAt = normalizeStringValue(item.grantedAt);
   return {
-    availableCount,
-    credits,
-    rawCredits,
-    payloadAccountId: payloadAccountEvidence.accountId,
-    creditsObserved,
-    invalidPayload,
+    status: item.status ? item.status.trim().toLowerCase() : null,
+    resetType: item.resetType ? item.resetType.trim().toLowerCase() : null,
+    expiresAt: normalizedExpiresAt
+      ? (parseCodexResetCreditTimestampMs(normalizedExpiresAt) ?? normalizedExpiresAt)
+      : null,
+    grantedAt: normalizedGrantedAt
+      ? (parseCodexResetCreditTimestampMs(normalizedGrantedAt) ?? normalizedGrantedAt)
+      : null,
+    accountId: normalizeStringValue(item.accountId),
   };
 };
 
+const areObservationSignaturesEqual = (
+  left: ObservationConflictSignature,
+  right: ObservationConflictSignature
+): boolean =>
+  left.status === right.status &&
+  left.resetType === right.resetType &&
+  left.expiresAt === right.expiresAt &&
+  left.grantedAt === right.grantedAt &&
+  left.accountId === right.accountId;
+
+const collectConflictingObservationIds = (
+  items: readonly CodexRateLimitResetCreditObservation[]
+): Set<string> => {
+  const seenById = new Map<string, ObservationConflictSignature>();
+  const conflictingIds = new Set<string>();
+  for (const item of items) {
+    const id = normalizeStringValue(item.id);
+    if (!id) continue;
+    const signature = buildObservationConflictSignature(item);
+    const existing = seenById.get(id);
+    if (!existing) {
+      seenById.set(id, signature);
+    } else if (!areObservationSignaturesEqual(existing, signature)) {
+      conflictingIds.add(id);
+    }
+  }
+  return conflictingIds;
+};
+
+const isObservationMalformed = (
+  item: CodexRateLimitResetCreditObservation,
+  expectedAccountId: string | null
+): boolean => {
+  const resetTypeLower = item.resetType ? item.resetType.trim().toLowerCase() : null;
+  const statusLower = item.status ? item.status.trim().toLowerCase() : null;
+  if (!resetTypeLower || !statusLower) {
+    return true;
+  }
+  const itemAccountId = normalizeStringValue(item.accountId);
+  if (itemAccountId && expectedAccountId && itemAccountId !== expectedAccountId) {
+    return true;
+  }
+  const expiresAt = normalizeStringValue(item.expiresAt);
+  if (expiresAt !== null && parseCodexResetCreditTimestampMs(expiresAt) === null) {
+    return true;
+  }
+  if (resetTypeLower === 'codex_rate_limits' && statusLower === 'available' && expiresAt === null) {
+    return true;
+  }
+  const grantedAt = normalizeStringValue(item.grantedAt);
+  if (grantedAt !== null && parseCodexResetCreditTimestampMs(grantedAt) === null) {
+    return true;
+  }
+  const redeemedAt = normalizeStringValue(item.redeemedAt);
+  if (redeemedAt !== null && parseCodexResetCreditTimestampMs(redeemedAt) === null) {
+    return true;
+  }
+  const redeemStartedAt = normalizeStringValue(item.redeemStartedAt);
+  if (redeemStartedAt !== null && parseCodexResetCreditTimestampMs(redeemStartedAt) === null) {
+    return true;
+  }
+  return false;
+};
+
+export const hasCodexResetCreditsAccountMismatch = (
+  data: {
+    payloadAccountId?: string | null;
+    credits?: readonly CodexRateLimitResetCredit[] | null;
+    rawCredits?: readonly CodexRateLimitResetCreditObservation[] | null;
+  },
+  expectedAccountId: string | null | undefined
+): boolean => {
+  const normalizedExpected = normalizeStringValue(expectedAccountId);
+  if (!normalizedExpected) return false;
+  const payloadAccountId = normalizeStringValue(data.payloadAccountId);
+  if (payloadAccountId && payloadAccountId !== normalizedExpected) {
+    return true;
+  }
+  const observations =
+    Array.isArray(data.rawCredits) && data.rawCredits.length > 0
+      ? data.rawCredits
+      : (data.credits ?? []);
+  return observations.some((item) => {
+    const itemAccountId = normalizeStringValue(item.accountId);
+    return Boolean(itemAccountId && itemAccountId !== normalizedExpected);
+  });
+};
 export interface SelectCodexResetCreditInput {
   isRealtime: boolean;
   creditsObserved: boolean;
   invalidPayload?: boolean;
-  availableCount?: number | null;
+  availableCount: number | null;
   credits?: readonly CodexRateLimitResetCredit[] | null;
   rawCredits?: readonly CodexRateLimitResetCreditObservation[] | null;
   payloadAccountId?: string | null;
   expectedAccountId?: string | null;
-  nowMs?: number;
-  mode?: CodexResetCreditSelectionMode;
   preferredCreditId?: string | null;
+  requiredCreditId?: string | null;
   allowIncompleteList?: boolean;
+  nowMs?: number;
 }
-
-const buildFailedSelection = (
-  mode: CodexResetCreditSelectionMode,
-  reason: CodexResetCreditSelectionFailureReason,
-  candidates: CodexConsumableResetCredit[] = [],
-  options?: { isListTruncated?: boolean; observedCount?: number | null }
-): CodexResetCreditSelectionResult => ({
-  ok: false,
-  mode,
-  selectedCredit: null,
-  candidates,
-  earliestCredit: candidates[0] ?? null,
-  selectedWasEarliest: false,
-  isListTruncated: options?.isListTruncated ?? false,
-  observedCount: options?.observedCount ?? null,
-  reason,
-});
-
-const toObservationList = (
-  rawCredits: readonly CodexRateLimitResetCreditObservation[] | null | undefined,
-  credits: readonly CodexRateLimitResetCredit[] | null | undefined
-): readonly CodexRateLimitResetCreditObservation[] => {
-  if (Array.isArray(rawCredits)) {
-    return rawCredits;
-  }
-  if (!Array.isArray(credits)) {
-    return [];
-  }
-  return credits.map((credit) => ({
-    id: normalizeStringValue(credit.id),
-    resetType: normalizeStringValue(credit.resetType),
-    status: normalizeStringValue(credit.status),
-    grantedAt: normalizeStringValue(credit.grantedAt),
-    expiresAt: normalizeStringValue(credit.expiresAt),
-    title: credit.title ?? null,
-    description: credit.description ?? null,
-    accountId: credit.accountId ?? null,
-  }));
-};
-
-const buildObservationFingerprint = (obs: CodexRateLimitResetCreditObservation): string => {
-  const resetType = normalizeStringValue(obs.resetType)?.toLowerCase() ?? '';
-  const status = normalizeStringValue(obs.status)?.toLowerCase() ?? '';
-  const expiresMs = parseCodexResetCreditTimestampMs(obs.expiresAt);
-  const grantedMs = parseCodexResetCreditTimestampMs(obs.grantedAt);
-  const expiresPart = expiresMs !== null ? String(expiresMs) : (obs.expiresAt ?? '').trim();
-  const grantedPart = grantedMs !== null ? String(grantedMs) : (obs.grantedAt ?? '').trim();
-  const accountPart = normalizeStringValue(obs.accountId) ?? '';
-  return `${resetType}|${status}|${expiresPart}|${grantedPart}|${accountPart}`;
-};
 
 export const selectCodexResetCreditForConsumption = (
   input: SelectCodexResetCreditInput
 ): CodexResetCreditSelectionResult => {
-  const mode: CodexResetCreditSelectionMode = input.mode ?? 'auto_fefo';
   const nowMs = input.nowMs ?? Date.now();
-  const expectedAccountId = normalizeStringValue(input.expectedAccountId);
-  const payloadAccountId = normalizeStringValue(input.payloadAccountId);
-  const observedCount =
-    typeof input.availableCount === 'number' && Number.isFinite(input.availableCount)
+  const availableCount =
+    typeof input.availableCount === 'number' &&
+    Number.isFinite(input.availableCount) &&
+    input.availableCount >= 0
       ? input.availableCount
       : null;
+  const expectedAccountId = normalizeStringValue(input.expectedAccountId);
+  const payloadAccountId = normalizeStringValue(input.payloadAccountId);
+  const preferredCreditId = normalizeStringValue(input.preferredCreditId);
+  const requiredCreditId = normalizeStringValue(input.requiredCreditId);
+  const allowIncompleteList = input.allowIncompleteList === true;
 
+  const buildBlocked = (
+    reason: CodexResetCreditSelectionBlockReason,
+    overrides?: Partial<CodexResetCreditSelectionResult>
+  ): CodexResetCreditSelectionResult => ({
+    ok: false,
+    reason,
+    availableCount,
+    observedCount: availableCount,
+    candidates: [],
+    selectedCredit: null,
+    selectionMode: requiredCreditId || preferredCreditId ? 'manual' : 'auto_fefo',
+    selectedWasEarliest: false,
+    requestedCreditFound: false,
+    isListTruncated: false,
+    expiredCount: 0,
+    invalidCount: 0,
+    mismatchedAccountCount: 0,
+    ...overrides,
+  });
   if (!input.isRealtime) {
-    return buildFailedSelection(mode, 'not_realtime', [], { observedCount });
+    return buildBlocked('not_realtime');
   }
   if (input.invalidPayload) {
-    return buildFailedSelection(mode, 'invalid_payload', [], { observedCount });
+    return buildBlocked('invalid_payload');
+  }
+  if (payloadAccountId && expectedAccountId && payloadAccountId !== expectedAccountId) {
+    return buildBlocked('account_mismatch', { mismatchedAccountCount: 1 });
   }
   if (!input.creditsObserved) {
-    return buildFailedSelection(mode, 'count_only_no_details', [], { observedCount });
+    if (availableCount !== null && availableCount > 0) {
+      return buildBlocked('count_only_no_details');
+    }
+    if (availableCount === 0) {
+      return buildBlocked('no_valid_credits');
+    }
+    return buildBlocked('invalid_payload');
   }
-  if (expectedAccountId && payloadAccountId && payloadAccountId !== expectedAccountId) {
-    return buildFailedSelection(mode, 'account_mismatch', [], { observedCount });
+  if (availableCount === 0) {
+    return buildBlocked('no_valid_credits');
   }
 
-  const observations = toObservationList(input.rawCredits, input.credits);
-  const seenById = new Map<string, string>();
-  const candidates: CodexConsumableResetCredit[] = [];
-  let hasMalformedCandidate = false;
-  let hasExpiredAvailableCredit = false;
-  let expiredAvailableCount = 0;
+  const useRawObservations = Array.isArray(input.rawCredits);
+  const items: CodexRateLimitResetCreditObservation[] = useRawObservations
+    ? [...(input.rawCredits ?? [])]
+    : (input.credits ?? []).map((credit) => ({
+        id: normalizeStringValue(credit.id),
+        resetType:
+          credit.resetType === undefined
+            ? 'codex_rate_limits'
+            : normalizeStringValue(credit.resetType),
+        status: normalizeStringValue(credit.status),
+        grantedAt: normalizeStringValue(credit.grantedAt),
+        expiresAt: normalizeStringValue(credit.expiresAt),
+        redeemStartedAt: normalizeStringValue(credit.redeemStartedAt),
+        redeemedAt: normalizeStringValue(credit.redeemedAt),
+        title: normalizeStringValue(credit.title),
+        description: normalizeStringValue(credit.description),
+        accountId: normalizeStringValue(credit.accountId),
+      }));
 
-  for (const obs of observations) {
-    const obsAccountId = normalizeStringValue(obs.accountId);
-    if (obsAccountId === '__conflicting__') {
-      return buildFailedSelection(mode, 'account_mismatch', [], { observedCount });
+  // First pass across ALL observations (before skipping non-available/expired/mismatched items):
+  // detect cross-row conflicting duplicate IDs and any foreign-account entries.
+  const conflictingIds = collectConflictingObservationIds(items);
+  let mismatchedAccountCount = 0;
+  for (const item of items) {
+    const itemAccountId = normalizeStringValue(item.accountId);
+    if (itemAccountId && expectedAccountId && itemAccountId !== expectedAccountId) {
+      mismatchedAccountCount += 1;
     }
-    if (expectedAccountId && obsAccountId && obsAccountId !== expectedAccountId) {
-      return buildFailedSelection(mode, 'account_mismatch', [], { observedCount });
-    }
+  }
 
-    const id = normalizeStringValue(obs.id);
-    const fingerprint = buildObservationFingerprint(obs);
-    if (id) {
-      const previousFingerprint = seenById.get(id);
-      if (previousFingerprint !== undefined) {
-        if (previousFingerprint !== fingerprint) {
-          return buildFailedSelection(mode, 'duplicate_conflicting_id', [], { observedCount });
-        }
-        continue;
-      }
-      seenById.set(id, fingerprint);
-    }
+  const byId = new Map<string, CodexConsumableResetCredit>();
+  let expiredCount = 0;
+  let invalidCount = conflictingIds.size;
 
-    const resetType = normalizeStringValue(obs.resetType)?.toLowerCase() ?? null;
-    const status = normalizeStringValue(obs.status)?.toLowerCase() ?? null;
+  for (const item of items) {
+    const resetTypeLower = item.resetType ? item.resetType.toLowerCase() : null;
+    const statusLower = item.status ? item.status.toLowerCase() : null;
 
-    if (resetType !== null && resetType !== CODEX_RATE_LIMITS_RESET_TYPE) {
+    if (resetTypeLower !== null && resetTypeLower !== 'codex_rate_limits') {
       continue;
     }
-    if (status !== null && status !== CODEX_CREDIT_STATUS_AVAILABLE) {
+    if (statusLower !== null && statusLower !== 'available') {
       continue;
     }
-    if (resetType === null || status === null) {
-      hasMalformedCandidate = true;
+    if (resetTypeLower === null || statusLower === null) {
+      invalidCount += 1;
       continue;
     }
+
+    const id = normalizeStringValue(item.id);
     if (!id) {
-      hasMalformedCandidate = true;
+      invalidCount += 1;
       continue;
     }
 
-    const expiresAtMs = parseCodexResetCreditTimestampMs(obs.expiresAt);
-    if (expiresAtMs === null) {
-      hasMalformedCandidate = true;
+    if (conflictingIds.has(id)) {
       continue;
     }
 
-    const trimmedGrantedAt = typeof obs.grantedAt === 'string' ? obs.grantedAt.trim() : '';
+    const itemAccountId = normalizeStringValue(item.accountId);
+    if (itemAccountId && expectedAccountId && itemAccountId !== expectedAccountId) {
+      continue;
+    }
+
+    const expiresAt = normalizeStringValue(item.expiresAt);
+    const expiresAtMs = expiresAt ? parseCodexResetCreditTimestampMs(expiresAt) : null;
+    if (!expiresAt || expiresAtMs === null) {
+      invalidCount += 1;
+      continue;
+    }
+
+    const grantedAt = normalizeStringValue(item.grantedAt);
     let grantedAtMs: number | null = null;
-    if (trimmedGrantedAt) {
-      grantedAtMs = parseCodexResetCreditTimestampMs(trimmedGrantedAt);
+    if (grantedAt !== null) {
+      grantedAtMs = parseCodexResetCreditTimestampMs(grantedAt);
       if (grantedAtMs === null) {
-        hasMalformedCandidate = true;
+        invalidCount += 1;
         continue;
       }
     }
 
     if (expiresAtMs <= nowMs) {
-      hasExpiredAvailableCredit = true;
-      expiredAvailableCount += 1;
+      expiredCount += 1;
       continue;
     }
 
     const candidate: CodexConsumableResetCredit = {
       id,
-      status: CODEX_CREDIT_STATUS_AVAILABLE,
-      resetType: CODEX_RATE_LIMITS_RESET_TYPE,
-      grantedAt: trimmedGrantedAt,
-      expiresAt: (obs.expiresAt as string).trim(),
-      expiresAtMs,
+      resetType: 'codex_rate_limits',
+      status: 'available',
+      grantedAt,
       grantedAtMs,
+      expiresAt,
+      expiresAtMs,
+      title: normalizeStringValue(item.title),
+      description: normalizeStringValue(item.description),
+      accountId: itemAccountId,
     };
-    if (obs.title !== undefined && obs.title !== null) candidate.title = obs.title;
-    if (obs.description !== undefined && obs.description !== null) {
-      candidate.description = obs.description;
+
+    const existing = byId.get(id);
+    if (existing) {
+      if (!areConsumableCreditsIdentical(existing, candidate)) {
+        byId.delete(id);
+        conflictingIds.add(id);
+        invalidCount += 1;
+      }
+      continue;
     }
-    if (obsAccountId !== null) candidate.accountId = obsAccountId;
-    candidates.push(candidate);
+
+    byId.set(id, candidate);
   }
 
-  candidates.sort(compareConsumableCodexResetCredits);
+  const candidates = Array.from(byId.values()).sort(compareConsumableCodexResetCredits);
+  const isListTruncated = availableCount !== null && availableCount > candidates.length;
 
-  // Fail closed whenever any available codex_rate_limits card is malformed, even if
-  // other valid cards exist: an unreadable card could expire earlier than visible cards.
-  if (hasMalformedCandidate) {
-    return buildFailedSelection(mode, 'invalid_credit_payload', [], { observedCount });
-  }
-
-  if (observedCount !== null && observedCount <= 0) {
-    return buildFailedSelection(mode, 'no_valid_credits', [], {
-      isListTruncated: false,
-      observedCount,
+  // Fail closed whenever foreign-account items or malformed/conflicting credit rows exist,
+  // even if other valid cards are present in the same payload.
+  if (mismatchedAccountCount > 0) {
+    return buildBlocked('account_mismatch', {
+      isListTruncated,
+      expiredCount,
+      invalidCount,
+      mismatchedAccountCount,
     });
   }
 
-  const isListTruncated = observedCount !== null && observedCount > candidates.length;
-  const hasRequestedCreditId =
-    input.preferredCreditId !== undefined && input.preferredCreditId !== null;
-  const allowIncompleteList = input.allowIncompleteList === true;
+  if (conflictingIds.size > 0 || invalidCount > 0) {
+    return buildBlocked('invalid_credit_payload', {
+      isListTruncated,
+      expiredCount,
+      invalidCount,
+      mismatchedAccountCount,
+    });
+  }
 
   if (candidates.length === 0) {
-    if (
-      hasExpiredAvailableCredit &&
-      (observedCount === null || observedCount <= expiredAvailableCount)
-    ) {
-      return buildFailedSelection(mode, 'all_credits_expired', [], {
-        isListTruncated: false,
-        observedCount,
-      });
-    }
-    if (isListTruncated && !hasRequestedCreditId && !allowIncompleteList) {
-      return buildFailedSelection(mode, 'incomplete_credit_details', [], {
-        isListTruncated: true,
-        observedCount,
-      });
-    }
-    if (hasExpiredAvailableCredit) {
-      return buildFailedSelection(mode, 'all_credits_expired', [], {
-        isListTruncated,
-        observedCount,
-      });
-    }
-    return buildFailedSelection(mode, 'no_valid_credits', [], {
+    const reason: CodexResetCreditSelectionBlockReason =
+      expiredCount > 0 ? 'all_credits_expired' : 'no_valid_credits';
+    return buildBlocked(reason, {
       isListTruncated,
-      observedCount,
+      expiredCount,
+      invalidCount,
+      mismatchedAccountCount,
     });
   }
 
-  const earliestCredit = candidates[0];
-  if (hasRequestedCreditId) {
-    const preferredId = (input.preferredCreditId ?? '').trim();
-    if (!preferredId) {
-      return buildFailedSelection(mode, 'selected_credit_unavailable', candidates, {
+  const earliest = candidates[0];
+
+  if (requiredCreditId) {
+    const match = candidates.find((candidate) => candidate.id === requiredCreditId) ?? null;
+    if (!match) {
+      return buildBlocked('selected_credit_unavailable', {
+        candidates,
         isListTruncated,
-        observedCount,
-      });
-    }
-    const matched = candidates.find((candidate) => candidate.id === preferredId) ?? null;
-    if (!matched) {
-      return buildFailedSelection(mode, 'selected_credit_unavailable', candidates, {
-        isListTruncated,
-        observedCount,
+        expiredCount,
+        invalidCount,
+        mismatchedAccountCount,
       });
     }
     return {
       ok: true,
-      mode,
-      selectedCredit: matched,
+      availableCount,
+      observedCount: availableCount,
       candidates,
-      earliestCredit,
-      selectedWasEarliest: !isListTruncated && matched.id === earliestCredit.id,
+      selectedCredit: match,
+      selectionMode: 'manual',
+      selectedWasEarliest: match.expiresAtMs <= earliest.expiresAtMs,
+      requestedCreditFound: true,
       isListTruncated,
-      observedCount,
+      expiredCount,
+      invalidCount,
+      mismatchedAccountCount,
+    };
+  }
+
+  if (preferredCreditId) {
+    const match = candidates.find((candidate) => candidate.id === preferredCreditId) ?? null;
+    if (match) {
+      return {
+        ok: true,
+        availableCount,
+        observedCount: availableCount,
+        candidates,
+        selectedCredit: match,
+        selectionMode: 'manual',
+        selectedWasEarliest: match.expiresAtMs <= earliest.expiresAtMs,
+        requestedCreditFound: true,
+        isListTruncated,
+        expiredCount,
+        invalidCount,
+        mismatchedAccountCount,
+      };
+    }
+    if (isListTruncated && !allowIncompleteList) {
+      return buildBlocked('incomplete_credit_details', {
+        candidates,
+        isListTruncated: true,
+        observedCount: availableCount,
+        expiredCount,
+        invalidCount,
+        mismatchedAccountCount,
+      });
+    }
+    return {
+      ok: true,
+      availableCount,
+      observedCount: availableCount,
+      candidates,
+      selectedCredit: earliest,
+      selectionMode: 'auto_fefo',
+      selectedWasEarliest: true,
+      requestedCreditFound: false,
+      isListTruncated,
+      expiredCount,
+      invalidCount,
+      mismatchedAccountCount,
     };
   }
 
   if (isListTruncated && !allowIncompleteList) {
-    return buildFailedSelection(mode, 'incomplete_credit_details', candidates, {
+    return buildBlocked('incomplete_credit_details', {
+      candidates,
       isListTruncated: true,
-      observedCount,
+      observedCount: availableCount,
+      expiredCount,
+      invalidCount,
+      mismatchedAccountCount,
     });
   }
 
-  if (mode === 'manual') {
-    return buildFailedSelection(mode, 'selected_credit_unavailable', candidates, {
-      isListTruncated,
-      observedCount,
-    });
-  }
-
+  const selectionMode: CodexResetCreditSelectionMode = 'auto_fefo';
   return {
     ok: true,
-    mode: 'auto_fefo',
-    selectedCredit: earliestCredit,
+    availableCount,
+    observedCount: availableCount,
     candidates,
-    earliestCredit,
-    selectedWasEarliest: !isListTruncated,
+    selectedCredit: earliest,
+    selectionMode,
+    selectedWasEarliest: true,
+    requestedCreditFound: true,
     isListTruncated,
-    observedCount,
+    expiredCount,
+    invalidCount,
+    mismatchedAccountCount,
   };
 };
 
-export interface ReconcileCodexResetUnknownOutcomeInput {
-  targetCreditId: string;
-  targetExpiresAtMs?: number | null;
-  verification: {
-    error?: string | null;
-    isRealtime?: boolean;
-    creditsObserved: boolean;
-    invalidPayload?: boolean;
-    availableCount?: number | null;
-    credits?: readonly CodexRateLimitResetCredit[] | null;
-    rawCredits?: readonly CodexRateLimitResetCreditObservation[] | null;
-    payloadAccountId?: string | null;
-  } | null;
-  expectedAccountId?: string | null;
-  nowMs?: number;
-}
-
-export const isTerminalCodexResetReconciliationStatus = (
+export const isCodexResetReconciliationTerminal = (
   status: CodexResetUnknownReconciliationStatus
 ): boolean =>
   status === 'target_redeemed' ||
   status === 'target_expired' ||
   status === 'target_no_longer_available';
 
+export interface ReconcileCodexResetUnknownOutcomeInput {
+  targetCreditId: string;
+  targetExpiresAtMs?: number | null;
+  expectedAccountId?: string | null;
+  liveResult: {
+    availableCount: number | null;
+    credits: CodexRateLimitResetCredit[];
+    rawCredits?: CodexRateLimitResetCreditObservation[];
+    payloadAccountId?: string | null;
+    creditsObserved: boolean;
+    isRealtime?: boolean;
+    error: string | null;
+  } | null;
+  nowMs?: number;
+}
+
 export const reconcileCodexResetUnknownOutcome = (
   input: ReconcileCodexResetUnknownOutcomeInput
 ): CodexResetUnknownReconciliationResult => {
-  const targetCreditId = input.targetCreditId.trim();
+  const targetId = normalizeStringValue(input.targetCreditId);
+  const knownTargetExpiresAtMs =
+    typeof input.targetExpiresAtMs === 'number' && Number.isFinite(input.targetExpiresAtMs)
+      ? input.targetExpiresAtMs
+      : null;
+  const live = input.liveResult;
   const nowMs = input.nowMs ?? Date.now();
-  const verification = input.verification;
+  const expectedAccountId = normalizeStringValue(input.expectedAccountId);
 
-  if (
-    !targetCreditId ||
-    !verification ||
-    verification.error ||
-    verification.invalidPayload ||
-    verification.isRealtime !== true ||
-    !verification.creditsObserved
-  ) {
+  if (!targetId || !live || live.error || live.isRealtime !== true || !live.creditsObserved) {
     return {
       status: 'unresolved_unknown',
-      targetCreditId,
-      matchedObservation: null,
-      remainingCandidates: [],
+      isTerminal: false,
+      availableCount: live?.availableCount ?? null,
+      candidates: [],
+      targetObservation: null,
+      targetStillAvailable: false,
     };
   }
 
+  if (hasCodexResetCreditsAccountMismatch(live, expectedAccountId)) {
+    return {
+      status: 'unresolved_unknown',
+      isTerminal: false,
+      availableCount: live.availableCount,
+      candidates: [],
+      targetObservation: null,
+      targetStillAvailable: false,
+    };
+  }
+
+  const items: CodexRateLimitResetCreditObservation[] = Array.isArray(live.rawCredits)
+    ? [...live.rawCredits]
+    : live.credits.map((credit) => ({
+        id: normalizeStringValue(credit.id),
+        resetType:
+          credit.resetType === undefined
+            ? 'codex_rate_limits'
+            : normalizeStringValue(credit.resetType),
+        status: normalizeStringValue(credit.status),
+        grantedAt: normalizeStringValue(credit.grantedAt),
+        expiresAt: normalizeStringValue(credit.expiresAt),
+        redeemStartedAt: normalizeStringValue(credit.redeemStartedAt),
+        redeemedAt: normalizeStringValue(credit.redeemedAt),
+        title: normalizeStringValue(credit.title),
+        description: normalizeStringValue(credit.description),
+        accountId: normalizeStringValue(credit.accountId),
+      }));
+
+  const conflictingIds = collectConflictingObservationIds(items);
   const selection = selectCodexResetCreditForConsumption({
     isRealtime: true,
-    creditsObserved: true,
-    invalidPayload: false,
-    availableCount: verification.availableCount,
-    credits: verification.credits,
-    rawCredits: verification.rawCredits,
-    payloadAccountId: verification.payloadAccountId,
-    expectedAccountId: input.expectedAccountId,
-    nowMs,
-    mode: 'auto_fefo',
+    creditsObserved: live.creditsObserved,
+    availableCount: live.availableCount,
+    credits: live.credits,
+    rawCredits: items,
+    payloadAccountId: live.payloadAccountId,
+    expectedAccountId,
     allowIncompleteList: true,
+    nowMs,
   });
 
-  if (
-    !selection.ok &&
-    (selection.reason === 'account_mismatch' ||
-      selection.reason === 'duplicate_conflicting_id' ||
-      selection.reason === 'invalid_payload' ||
-      selection.reason === 'invalid_credit_payload')
-  ) {
+  const targetObservations = items.filter((obs) => normalizeStringValue(obs.id) === targetId);
+  if (targetObservations.length > 0) {
+    // Never classify a malformed, account-mismatched, or conflicting target observation as terminal.
+    if (
+      conflictingIds.has(targetId) ||
+      targetObservations.some((obs) => isObservationMalformed(obs, expectedAccountId))
+    ) {
+      return {
+        status: 'unresolved_unknown',
+        isTerminal: false,
+        availableCount: live.availableCount,
+        candidates: selection.candidates,
+        targetObservation: targetObservations[0],
+        targetStillAvailable: false,
+      };
+    }
+
+    const targetObservation = targetObservations[0];
+    const targetResetType = targetObservation.resetType?.trim().toLowerCase() ?? '';
+    const targetStatus = targetObservation.status?.trim().toLowerCase() ?? '';
+    const obsExpiresAtMs = targetObservation.expiresAt
+      ? parseCodexResetCreditTimestampMs(targetObservation.expiresAt)
+      : null;
+    const effectiveTargetExpiresAtMs = obsExpiresAtMs ?? knownTargetExpiresAtMs;
+
+    if (targetStatus === 'redeemed') {
+      return {
+        status: 'target_redeemed',
+        isTerminal: true,
+        availableCount: live.availableCount,
+        candidates: selection.candidates,
+        targetObservation,
+        targetStillAvailable: false,
+      };
+    }
+
+    if (targetStatus === 'redeeming') {
+      return {
+        status: 'target_redeeming',
+        isTerminal: false,
+        availableCount: live.availableCount,
+        candidates: selection.candidates,
+        targetObservation,
+        targetStillAvailable: false,
+      };
+    }
+
+    if (targetStatus === 'available') {
+      if (targetObservation.redeemedAt) {
+        return {
+          status: 'unresolved_unknown',
+          isTerminal: false,
+          availableCount: live.availableCount,
+          candidates: selection.candidates,
+          targetObservation,
+          targetStillAvailable: false,
+        };
+      }
+      if (targetObservation.redeemStartedAt) {
+        return {
+          status: 'target_redeeming',
+          isTerminal: false,
+          availableCount: live.availableCount,
+          candidates: selection.candidates,
+          targetObservation,
+          targetStillAvailable: false,
+        };
+      }
+      if (
+        targetResetType === 'codex_rate_limits' &&
+        obsExpiresAtMs !== null &&
+        obsExpiresAtMs > nowMs
+      ) {
+        return {
+          status: 'still_available_unverified',
+          isTerminal: false,
+          availableCount: live.availableCount,
+          candidates: selection.candidates,
+          targetObservation,
+          targetStillAvailable: true,
+        };
+      }
+      if (effectiveTargetExpiresAtMs !== null && effectiveTargetExpiresAtMs <= nowMs) {
+        return {
+          status: 'target_expired',
+          isTerminal: true,
+          availableCount: live.availableCount,
+          candidates: selection.candidates,
+          targetObservation,
+          targetStillAvailable: false,
+        };
+      }
+      return {
+        status: 'unresolved_unknown',
+        isTerminal: false,
+        availableCount: live.availableCount,
+        candidates: selection.candidates,
+        targetObservation,
+        targetStillAvailable: false,
+      };
+    }
+
+    if (targetObservation.redeemedAt) {
+      return {
+        status: 'target_redeemed',
+        isTerminal: true,
+        availableCount: live.availableCount,
+        candidates: selection.candidates,
+        targetObservation,
+        targetStillAvailable: false,
+      };
+    }
+
+    if (targetObservation.redeemStartedAt) {
+      return {
+        status: 'target_redeeming',
+        isTerminal: false,
+        availableCount: live.availableCount,
+        candidates: selection.candidates,
+        targetObservation,
+        targetStillAvailable: false,
+      };
+    }
+
+    if (
+      targetStatus === 'expired' ||
+      (effectiveTargetExpiresAtMs !== null && effectiveTargetExpiresAtMs <= nowMs)
+    ) {
+      return {
+        status: 'target_expired',
+        isTerminal: true,
+        availableCount: live.availableCount,
+        candidates: selection.candidates,
+        targetObservation,
+        targetStillAvailable: false,
+      };
+    }
+
+    if (targetStatus === 'used' || targetStatus === 'consumed' || targetStatus === 'revoked') {
+      return {
+        status: 'target_no_longer_available',
+        isTerminal: true,
+        availableCount: live.availableCount,
+        candidates: selection.candidates,
+        targetObservation,
+        targetStillAvailable: false,
+      };
+    }
+
     return {
       status: 'unresolved_unknown',
-      targetCreditId,
-      matchedObservation: null,
-      remainingCandidates: [],
+      isTerminal: false,
+      availableCount: live.availableCount,
+      candidates: selection.candidates,
+      targetObservation,
+      targetStillAvailable: false,
     };
   }
 
-  const observations = toObservationList(verification.rawCredits, verification.credits);
-  const matchedObservation =
-    observations.find((obs) => normalizeStringValue(obs.id) === targetCreditId) ?? null;
-  const stillConsumable = selection.candidates.some(
-    (candidate) => candidate.id === targetCreditId
+  // Target is absent from live details: scan raw rows directly before treating absence as
+  // terminal, because selectCodexResetCreditForConsumption short-circuits when availableCount === 0
+  // and skips non-'available' rows (e.g. a malformed 'redeeming' row with id: null).
+  const hasMalformedRow = items.some(
+    (obs) => !normalizeStringValue(obs.id) || isObservationMalformed(obs, expectedAccountId)
   );
-
-  if (matchedObservation) {
-    const status = normalizeStringValue(matchedObservation.status)?.toLowerCase() ?? '';
-    const resetType = normalizeStringValue(matchedObservation.resetType)?.toLowerCase() ?? '';
-    const obsExpiresAtMs = parseCodexResetCreditTimestampMs(matchedObservation.expiresAt);
-    const hasRedeemedAt = Boolean(normalizeStringValue(matchedObservation.redeemedAt));
-    const hasRedeemStartedAt = Boolean(normalizeStringValue(matchedObservation.redeemStartedAt));
-
-    if (status === 'redeemed') {
-      return {
-        status: 'target_redeemed',
-        targetCreditId,
-        matchedObservation,
-        remainingCandidates: selection.candidates,
-      };
-    }
-
-    if (status === 'redeeming') {
-      return {
-        status: 'target_redeeming',
-        targetCreditId,
-        matchedObservation,
-        remainingCandidates: selection.candidates,
-      };
-    }
-
-    if (hasRedeemStartedAt && !hasRedeemedAt && status !== 'expired') {
-      return {
-        status: 'target_redeeming',
-        targetCreditId,
-        matchedObservation,
-        remainingCandidates: selection.candidates,
-      };
-    }
-
-    if (status === CODEX_CREDIT_STATUS_AVAILABLE && hasRedeemedAt) {
-      return {
-        status: 'unresolved_unknown',
-        targetCreditId,
-        matchedObservation,
-        remainingCandidates: selection.candidates,
-      };
-    }
-
-    if (status === '' && hasRedeemedAt) {
-      return {
-        status: 'target_redeemed',
-        targetCreditId,
-        matchedObservation,
-        remainingCandidates: selection.candidates,
-      };
-    }
-
-    if (status === 'expired' || (obsExpiresAtMs !== null && obsExpiresAtMs <= nowMs)) {
-      return {
-        status: 'target_expired',
-        targetCreditId,
-        matchedObservation,
-        remainingCandidates: selection.candidates,
-      };
-    }
-
-    if (stillConsumable) {
-      // A single available observation after an uncertain POST does NOT prove the
-      // previous request will not complete upstream; keep the guard active.
-      return {
-        status: 'still_available_unverified',
-        targetCreditId,
-        matchedObservation,
-        remainingCandidates: selection.candidates,
-      };
-    }
-
-    if (
-      status === CODEX_CREDIT_STATUS_AVAILABLE &&
-      resetType === CODEX_RATE_LIMITS_RESET_TYPE &&
-      obsExpiresAtMs !== null &&
-      obsExpiresAtMs > nowMs
-    ) {
-      // Contradictory state (e.g., available_count=0 while target card still reports available
-      // & unexpired): fail closed as unresolved_unknown.
-      return {
-        status: 'unresolved_unknown',
-        targetCreditId,
-        matchedObservation,
-        remainingCandidates: selection.candidates,
-      };
-    }
-
-    if (
-      typeof input.targetExpiresAtMs === 'number' &&
-      Number.isFinite(input.targetExpiresAtMs) &&
-      input.targetExpiresAtMs <= nowMs &&
-      status !== CODEX_CREDIT_STATUS_AVAILABLE &&
-      status !== 'redeeming'
-    ) {
-      return {
-        status: 'target_expired',
-        targetCreditId,
-        matchedObservation,
-        remainingCandidates: selection.candidates,
-      };
-    }
-
-    return {
-      status: 'unresolved_unknown',
-      targetCreditId,
-      matchedObservation,
-      remainingCandidates: selection.candidates,
-    };
-  }
-
-  if (observations.some((obs) => !normalizeStringValue(obs.id))) {
-    // A missing-id entry (even when availableCount === 0 or status is non-available such as
-    // redeeming) could correspond to the target credit; fail closed as unresolved_unknown.
-    return {
-      status: 'unresolved_unknown',
-      targetCreditId,
-      matchedObservation: null,
-      remainingCandidates: selection.candidates,
-    };
-  }
-
   if (
-    typeof input.targetExpiresAtMs === 'number' &&
-    Number.isFinite(input.targetExpiresAtMs) &&
-    input.targetExpiresAtMs <= nowMs
+    conflictingIds.size > 0 ||
+    hasMalformedRow ||
+    selection.invalidCount > 0 ||
+    selection.mismatchedAccountCount > 0
   ) {
+    return {
+      status: 'unresolved_unknown',
+      isTerminal: false,
+      availableCount: live.availableCount,
+      candidates: selection.candidates,
+      targetObservation: null,
+      targetStillAvailable: false,
+    };
+  }
+
+  // Compare availableCount against valid available codex_rate_limits candidates
+  // (NOT total rawList.length, which includes historical redeemed/expired rows).
+  const observedAvailableCount = selection.candidates.length;
+  if (
+    typeof live.availableCount === 'number' &&
+    Number.isFinite(live.availableCount) &&
+    live.availableCount > observedAvailableCount
+  ) {
+    return {
+      status: 'unresolved_unknown',
+      isTerminal: false,
+      availableCount: live.availableCount,
+      candidates: selection.candidates,
+      targetObservation: null,
+      targetStillAvailable: false,
+    };
+  }
+
+  if (knownTargetExpiresAtMs !== null && knownTargetExpiresAtMs <= nowMs) {
     return {
       status: 'target_expired',
-      targetCreditId,
-      matchedObservation: null,
-      remainingCandidates: selection.candidates,
-    };
-  }
-
-  if (
-    typeof verification.availableCount === 'number' &&
-    Number.isFinite(verification.availableCount) &&
-    verification.availableCount > selection.candidates.length
-  ) {
-    // Upstream reports more available credits than the valid available cards returned;
-    // treat a missing target in a truncated list as unresolved_unknown.
-    return {
-      status: 'unresolved_unknown',
-      targetCreditId,
-      matchedObservation: null,
-      remainingCandidates: selection.candidates,
+      isTerminal: true,
+      availableCount: live.availableCount,
+      candidates: selection.candidates,
+      targetObservation: null,
+      targetStillAvailable: false,
     };
   }
 
   return {
     status: 'target_no_longer_available',
-    targetCreditId,
-    matchedObservation: null,
-    remainingCandidates: selection.candidates,
+    isTerminal: true,
+    availableCount: live.availableCount,
+    candidates: selection.candidates,
+    targetObservation: null,
+    targetStillAvailable: false,
   };
 };
 
@@ -946,58 +1112,82 @@ export const mergeCodexResetCreditsEvidence = (
   const previousSource: 'summary' | 'dedicated' =
     previousState?.resetCreditsCountSource ??
     (resolveCodexResetCreditsDetailEvidenceAtMs(previousState) !== null ? 'dedicated' : 'summary');
+  const oldCountEvidence = resolveCodexResetCreditsCountEvidenceAtMs(previousState);
+  const oldDetailEvidence = resolveCodexResetCreditsDetailEvidenceAtMs(previousState);
+  const incomingSource =
+    incoming.resetCreditsCountSource ?? (isFullDetail ? 'dedicated' : 'summary');
+  const countAt =
+    incoming.resetCreditsCountEvidenceAtMs ??
+    incoming.resetCreditsEvidenceAtMs ??
+    incoming.observedAtMs ??
+    incomingDetailEvidence ??
+    Date.now();
+  // At equal time dedicated beats summary; equal-authority observations keep
+  // the existing value. Detail presence never upgrades an explicit count source.
+  const countIsCurrent =
+    oldCountEvidence === null ||
+    countAt > oldCountEvidence ||
+    (countAt === oldCountEvidence &&
+      incomingSource === 'dedicated' &&
+      previousSource === 'summary');
+  const preserved: CodexResetCreditsMergeResult = {
+    rateLimitResetCreditsAvailableCount: previousState?.rateLimitResetCreditsAvailableCount ?? null,
+    resetCreditsCountSource: previousSource,
+    rateLimitResetCredits: previousState?.rateLimitResetCredits ?? [],
+    rateLimitResetCreditsError: previousState?.rateLimitResetCreditsError ?? null,
+    resetCreditsEvidenceAtMs: previousState?.resetCreditsEvidenceAtMs ?? null,
+    resetCreditsCountEvidenceAtMs: oldCountEvidence,
+    resetCreditsDetailEvidenceAtMs: oldDetailEvidence,
+    resetCreditsDetailStale: previousState?.resetCreditsDetailStale ?? false,
+  };
 
   if (isFullDetail) {
     const observedAt = incomingDetailEvidence ?? incoming.observedAtMs ?? Date.now();
-    const previousDetailAt = resolveCodexResetCreditsDetailEvidenceAtMs(previousState);
-    if (previousDetailAt !== null && observedAt < previousDetailAt) {
-      return {
-        rateLimitResetCreditsAvailableCount:
-          previousState?.rateLimitResetCreditsAvailableCount ?? null,
-        resetCreditsCountSource: previousSource,
-        rateLimitResetCredits: previousState?.rateLimitResetCredits ?? [],
-        rateLimitResetCreditsError: previousState?.rateLimitResetCreditsError ?? null,
-        resetCreditsEvidenceAtMs: previousState?.resetCreditsEvidenceAtMs ?? previousDetailAt,
-        resetCreditsCountEvidenceAtMs: resolveCodexResetCreditsCountEvidenceAtMs(previousState),
-        resetCreditsDetailEvidenceAtMs: previousDetailAt,
-        resetCreditsDetailStale: previousState?.resetCreditsDetailStale ?? false,
-      };
+    const observedCount = resolveCodexResetCreditsObservationCount(
+      incoming.rateLimitResetCreditsAvailableCount,
+      incoming.rateLimitResetCredits
+    );
+    const result = { ...preserved };
+    if (observedCount !== null && countIsCurrent) {
+      result.rateLimitResetCreditsAvailableCount = observedCount;
+      result.resetCreditsCountSource = incomingSource;
+      result.resetCreditsCountEvidenceAtMs = countAt;
+      if (observedCount !== preserved.rateLimitResetCreditsAvailableCount) {
+        result.resetCreditsDetailStale = true;
+      }
     }
-
-    const count =
-      resolveCodexResetCreditsObservationCount(
-        incoming.rateLimitResetCreditsAvailableCount,
-        incoming.rateLimitResetCredits
-      ) ?? (previousState?.rateLimitResetCreditsAvailableCount ?? null);
-    const countEvidence =
-      incoming.resetCreditsCountEvidenceAtMs ?? incoming.resetCreditsEvidenceAtMs ?? observedAt;
-    return {
-      rateLimitResetCreditsAvailableCount: count,
-      resetCreditsCountSource: 'dedicated',
-      rateLimitResetCredits: count === 0 ? [] : (incoming.rateLimitResetCredits ?? []),
-      rateLimitResetCreditsError: null,
-      resetCreditsEvidenceAtMs: observedAt,
-      resetCreditsCountEvidenceAtMs: countEvidence,
-      resetCreditsDetailEvidenceAtMs: observedAt,
-      resetCreditsDetailStale: false,
-    };
+    if (oldDetailEvidence === null || observedAt > oldDetailEvidence) {
+      result.rateLimitResetCredits =
+        observedCount === 0
+          ? []
+          : (incoming.rateLimitResetCredits ?? []);
+      result.rateLimitResetCreditsError = null;
+      result.resetCreditsDetailEvidenceAtMs = observedAt;
+      result.resetCreditsDetailStale = observedCount !== result.rateLimitResetCreditsAvailableCount;
+      result.resetCreditsEvidenceAtMs = Math.max(
+        preserved.resetCreditsEvidenceAtMs ?? 0,
+        observedAt
+      );
+    }
+    return result;
   }
+
+  // Applies to dedicated count-only zero as well as summary observations.
+  if (incoming.rateLimitResetCreditsAvailableCount != null && !countIsCurrent) return preserved;
 
   const incomingCount = incoming.rateLimitResetCreditsAvailableCount;
   const detailError = incoming.rateLimitResetCreditsError ?? null;
   const oldCount = previousState?.rateLimitResetCreditsAvailableCount ?? null;
   const oldCredits = previousState?.rateLimitResetCredits ?? [];
-  const oldDetailEvidence = resolveCodexResetCreditsDetailEvidenceAtMs(previousState);
   const oldDetailStale = previousState?.resetCreditsDetailStale ?? false;
-  const oldCountEvidence = resolveCodexResetCreditsCountEvidenceAtMs(previousState);
 
   const hasNewCountObservation =
     incomingCount !== undefined &&
     incomingCount !== null &&
     (typeof incoming.resetCreditsCountEvidenceAtMs === 'number' ||
       typeof incoming.observedAtMs === 'number');
-  const incomingCountEvidence =
-    incoming.resetCreditsCountEvidenceAtMs ?? incoming.observedAtMs ?? Date.now();
+  const incomingCountEvidence = countAt;
+  const detailIsNewer = oldDetailEvidence !== null && oldDetailEvidence > incomingCountEvidence;
 
   if (!hasNewCountObservation && incomingCount == null) {
     return {
@@ -1018,12 +1208,12 @@ export const mergeCodexResetCreditsEvidence = (
     return {
       rateLimitResetCreditsAvailableCount: 0,
       resetCreditsCountSource: 'dedicated',
-      rateLimitResetCredits: [],
+      rateLimitResetCredits: detailIsNewer ? oldCredits : [],
       rateLimitResetCreditsError: detailError,
       resetCreditsEvidenceAtMs: incomingCountEvidence,
       resetCreditsCountEvidenceAtMs: incomingCountEvidence,
-      resetCreditsDetailEvidenceAtMs: null,
-      resetCreditsDetailStale: false,
+      resetCreditsDetailEvidenceAtMs: oldDetailEvidence,
+      resetCreditsDetailStale: detailIsNewer,
     };
   }
 
@@ -1056,7 +1246,7 @@ export const mergeCodexResetCreditsEvidence = (
       rateLimitResetCreditsError: detailError,
       resetCreditsEvidenceAtMs: incomingCountEvidence,
       resetCreditsCountEvidenceAtMs: incomingCountEvidence,
-      resetCreditsDetailEvidenceAtMs: null,
+      resetCreditsDetailEvidenceAtMs: oldDetailEvidence,
       resetCreditsDetailStale: false,
     };
   }
@@ -1064,8 +1254,7 @@ export const mergeCodexResetCreditsEvidence = (
   if (oldCount !== null && incomingCount === oldCount) {
     return {
       rateLimitResetCreditsAvailableCount: incomingCount,
-      resetCreditsCountSource:
-        incoming.resetCreditsCountSource === 'dedicated' ? 'dedicated' : previousSource,
+      resetCreditsCountSource: incomingSource,
       rateLimitResetCredits: oldCredits,
       rateLimitResetCreditsError: detailError,
       resetCreditsEvidenceAtMs:
@@ -1080,10 +1269,9 @@ export const mergeCodexResetCreditsEvidence = (
     rateLimitResetCreditsAvailableCount: incomingCount ?? null,
     resetCreditsCountSource:
       incoming.resetCreditsCountSource === 'dedicated' ? 'dedicated' : 'summary',
-    rateLimitResetCredits: [],
+    rateLimitResetCredits: detailIsNewer ? oldCredits : [],
     rateLimitResetCreditsError: detailError,
-    resetCreditsEvidenceAtMs:
-      previousState?.resetCreditsEvidenceAtMs ?? incomingCountEvidence,
+    resetCreditsEvidenceAtMs: previousState?.resetCreditsEvidenceAtMs ?? incomingCountEvidence,
     resetCreditsCountEvidenceAtMs: incomingCountEvidence,
     resetCreditsDetailEvidenceAtMs: oldDetailEvidence,
     resetCreditsDetailStale: true,
@@ -1119,4 +1307,3 @@ export const buildCodexResetCreditAutoFetchSignature = (
   const stale = quota?.resetCreditsDetailStale ? 'stale' : 'fresh';
   return `${selectionKey}:${count}:${countEvidence}:${detailEvidence}:${stale}`;
 };
-

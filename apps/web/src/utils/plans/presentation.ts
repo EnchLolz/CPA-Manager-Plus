@@ -55,8 +55,9 @@ const CANONICAL_PLAN_FILTER_LABELS: Readonly<
   go: { key: 'plans.codex.go', fallback: 'Go' },
   plus: { key: 'plans.codex.plus', fallback: 'Plus' },
   pro: { key: 'plans.antigravity.pro', fallback: 'Pro' },
-  pro_5x: { key: 'plans.codex.pro_5x', fallback: 'Pro 5x' },
-  pro_20x: { key: 'plans.codex.pro_20x', fallback: 'Pro 20x' },
+  pro_100: { key: 'plans.codex.pro_100', fallback: 'Pro 100' },
+  pro_200: { key: 'plans.codex.pro_200', fallback: 'Pro 200' },
+  pro_500: { key: 'plans.codex.pro_500', fallback: 'Pro 500' },
   team: { key: 'plans.codex.team', fallback: 'Team' },
   business: { key: 'plans.codex.business', fallback: 'Business' },
   business_premium_5x: {

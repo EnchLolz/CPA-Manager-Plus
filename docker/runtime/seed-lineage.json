@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "acceptedBootstrapIdentities": [
+    "official-cpa-v8-bootstrap:7d2f07c54bb904b6c6691d72a334dddcb6cdf7ad3bd8f346cd71281c1bd2e574",
+    "official-cpa-v8-bootstrap:1bc81ead476c6fd8cef2acb9671d2e3c4c9ab228637360a38cf46af4448a579d"
+  ],
+  "canonicalBootstrapIdentities": {
+    "official-cpa-v8-bootstrap:7d2f07c54bb904b6c6691d72a334dddcb6cdf7ad3bd8f346cd71281c1bd2e574": "official-cpa-v8-bootstrap:6a36f041d3036286e4734d9222fe4d6dc727f6de437ea161f13cc6517b5ce560",
+    "official-cpa-v8-bootstrap:1bc81ead476c6fd8cef2acb9671d2e3c4c9ab228637360a38cf46af4448a579d": "official-cpa-v8-bootstrap:55cd34fc925d78350870c24e22b2ef50bbb8b555e5e895e13de4dee8be16570b"
+  }
+}

@@ -1,43 +1,62 @@
+/**
+ * Account-scoped concurrency lock, Web Locks coordination, and write-ahead cross-tab
+ * pending intent journal for Codex reset credit consumption.
+ *
+ * Scope boundary:
+ * - Same-origin cross-tab mutual exclusion uses the Web Locks API (`navigator.locks.request`
+ *   with `{ ifAvailable: true }`) when supported, paired with a `localStorage` lease for
+ *   cross-context visibility and non-Web-Locks fallback, and degrades cleanly to in-memory
+ *   coordination if Web Storage is unavailable or throws (`SecurityError` / `QuotaExceededError`).
+ * - Write-ahead pending intents are persisted in shared `localStorage` before dispatching
+ *   `POST /consume` and are NEVER auto-cleared by TTL expiry — only explicit terminal `POST`
+ *   responses or terminal live read-only reconciliation may clear them.
+ * - Cross-browser / multi-device coordination relies on live pre-submit revalidation and
+ *   upstream `redeem_request_id` idempotency (which only deduplicates identical request IDs,
+ *   not distinct request IDs).
+ */
+
 export const CODEX_RESET_CREDIT_LOCK_TTL_MS = 60_000;
 
-const LOCK_STORAGE_PREFIX = 'cpamp:codex-reset-credit-lock:';
-const WEB_LOCK_NAME_PREFIX = 'cpamp-codex-reset:';
+const LOCK_STORAGE_PREFIX = 'cpamp:codex-reset-credit-lock:v1:';
 const PENDING_INTENT_STORAGE_PREFIX = 'cpamp:codex-reset-pending:v2:';
-const LEGACY_UNKNOWN_GUARD_STORAGE_PREFIX = 'cpamp:codex-reset-credit-unknown:';
+const WEB_LOCK_PREFIX = 'cpamp-codex-reset:';
 
 export type CodexResetLockMechanism = 'web_locks' | 'local_storage' | 'memory';
 
-export type CodexResetLockFailureReason =
-  | 'in_memory_busy'
-  | 'local_storage_busy'
-  | 'web_lock_busy'
-  | 'storage_write_failed';
-
-export interface CodexResetCreditLockRecord {
+export interface CodexResetCreditLockLease {
+  lockKey: string;
   ownerId: string;
   acquiredAtMs: number;
   expiresAtMs: number;
-  transactionId?: string;
 }
 
 export interface CodexResetCreditLockHandle {
-  acquired: boolean;
   lockKey: string;
   ownerId: string;
-  expiresAtMs: number;
-  existingOwnerId?: string;
-  reason?: CodexResetLockFailureReason;
+  lease: CodexResetCreditLockLease;
   lockMechanism: CodexResetLockMechanism;
   degradedStorage: boolean;
-  renew: (nowMs?: number) => boolean;
+  renew: (nowMs?: number, ttlMs?: number) => boolean;
   release: () => void;
 }
 
-export interface AcquireCodexResetLockOptions {
-  ownerId?: string;
-  transactionId?: string;
+export type CodexResetCreditLockAcquireResult =
+  | {
+      acquired: true;
+      handle: CodexResetCreditLockHandle;
+      lockMechanism: CodexResetLockMechanism;
+      degradedStorage: boolean;
+    }
+  | {
+      acquired: false;
+      reason: 'in_memory_busy' | 'cross_tab_busy' | 'web_lock_busy';
+      existingLease: CodexResetCreditLockLease | null;
+    };
+
+export interface CodexResetLockAcquireOptions {
   nowMs?: number;
   ttlMs?: number;
+  ownerId?: string;
 }
 
 export type CodexResetPendingIntentStatus =
@@ -69,7 +88,8 @@ export interface CodexResetPendingIntent {
   lastObservedCreditStatus: CodexResetObservedCreditStatus | null;
 }
 
-export interface RecordCodexResetPendingIntentParams {
+export interface RecordCodexResetPendingIntentInput {
+  lockKey: string;
   transactionId: string;
   ownerId: string;
   creditId: string;
@@ -77,236 +97,161 @@ export interface RecordCodexResetPendingIntentParams {
   accountId?: string | null;
   authIndex: string;
   expiresAtMs?: number | null;
-  status: CodexResetPendingIntentStatus;
-  nowMs?: number;
-  createdAtMs?: number;
-  lastCheckedAtMs?: number | null;
-  lastObservedCreditStatus?: CodexResetObservedCreditStatus | null;
-}
-
-export interface UpdateCodexResetPendingIntentPatch {
   status?: CodexResetPendingIntentStatus;
+  createdAtMs?: number;
   updatedAtMs?: number;
   lastCheckedAtMs?: number | null;
   lastObservedCreditStatus?: CodexResetObservedCreditStatus | null;
-  expiresAtMs?: number | null;
 }
 
-interface PendingIntentFallbackEntry {
+export type CodexResetPendingIntentPatch = Partial<
+  Pick<
+    CodexResetPendingIntent,
+    'expiresAtMs' | 'status' | 'updatedAtMs' | 'lastCheckedAtMs' | 'lastObservedCreditStatus'
+  >
+>;
+
+const VALID_PENDING_STATUSES: Record<CodexResetPendingIntentStatus, true> = {
+  in_flight: true,
+  outcome_unknown: true,
+  still_available_unverified: true,
+  target_redeeming: true,
+};
+
+const VALID_OBSERVED_CREDIT_STATUSES: Record<CodexResetObservedCreditStatus, true> = {
+  available: true,
+  redeeming: true,
+  redeemed: true,
+  missing: true,
+  unknown: true,
+};
+
+interface InMemoryPendingIntentEntry {
   record: CodexResetPendingIntent;
   persistedToStorage: boolean;
 }
 
-interface WebLockLike {
-  name?: string;
+interface ActiveWebLockEntry {
+  ownerId: string;
+  release: () => void;
 }
 
-interface WebLocksApiLike {
-  request: (
-    name: string,
-    options: { ifAvailable?: boolean; mode?: 'exclusive' | 'shared' },
-    callback: (lock: WebLockLike | null) => Promise<void> | void
-  ) => Promise<unknown>;
-}
-
-const VALID_PENDING_STATUSES = new Set<CodexResetPendingIntentStatus>([
-  'in_flight',
-  'outcome_unknown',
-  'still_available_unverified',
-  'target_redeeming',
-]);
-
-const VALID_OBSERVED_CREDIT_STATUSES = new Set<CodexResetObservedCreditStatus>([
-  'available',
-  'redeeming',
-  'redeemed',
-  'missing',
-  'unknown',
-]);
-
-const inMemoryLocks = new Map<string, CodexResetCreditLockRecord>();
-const inMemoryPendingIntents = new Map<string, PendingIntentFallbackEntry>();
+const inMemoryLocks = new Map<string, CodexResetCreditLockLease>();
+const pendingAcquireLeases = new Map<string, CodexResetCreditLockLease>();
 const activeWebLockReleasers = new Set<() => void>();
-const activeWebLockOwnersByKey = new Map<string, string>();
+const activeWebLocksByKey = new Map<string, ActiveWebLockEntry>();
+const pendingWebLockReleases = new Map<string, Promise<void>>();
+const inMemoryPendingIntents = new Map<string, InMemoryPendingIntentEntry>();
+let lockOwnerSequence = 0;
+let transactionSequence = 0;
 
-const hasLiveInProcessWebLock = (lockKey: string, ownerId: string): boolean =>
-  activeWebLockOwnersByKey.get(lockKey) === ownerId;
-
-let lockOwnerCounter = 0;
-let transactionCounter = 0;
-
-const createLockOwnerId = (): string => {
-  lockOwnerCounter += 1;
-  if (typeof globalThis.crypto?.randomUUID === 'function') {
-    return globalThis.crypto.randomUUID();
-  }
-  return `lock-${Date.now().toString(36)}-${lockOwnerCounter}-${Math.random().toString(36).slice(2, 10)}`;
+const createOwnerId = (): string => {
+  lockOwnerSequence += 1;
+  const randomPart =
+    typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `tab-${lockOwnerSequence}-${randomPart}`;
 };
 
 export const createCodexResetTransactionId = (): string => {
-  transactionCounter += 1;
-  if (typeof globalThis.crypto?.randomUUID === 'function') {
-    return globalThis.crypto.randomUUID();
-  }
-  return `tx-${Date.now().toString(36)}-${transactionCounter}-${Math.random().toString(36).slice(2, 10)}`;
+  transactionSequence += 1;
+  const randomPart =
+    typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `tx-${transactionSequence}-${randomPart}`;
 };
 
-const getLocalStorageSafe = (): { storage: Storage | null; error: boolean } => {
+const getSafeLocalStorage = (): Storage | null => {
   try {
-    const storage =
-      typeof globalThis !== 'undefined' && 'localStorage' in globalThis
-        ? globalThis.localStorage
-        : null;
-    return { storage: storage ?? null, error: false };
-  } catch {
-    return { storage: null, error: true };
-  }
-};
-
-const getSessionStorageSafe = (): Storage | null => {
-  try {
-    return typeof globalThis !== 'undefined' && 'sessionStorage' in globalThis
-      ? globalThis.sessionStorage
-      : null;
+    return typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null;
   } catch {
     return null;
   }
 };
 
-const getWebLocksApiSafe = (): WebLocksApiLike | null => {
+const hasWebLocksApi = (): boolean => {
   try {
-    if (typeof globalThis === 'undefined' || !('navigator' in globalThis)) {
-      return null;
-    }
-    const nav = globalThis.navigator as { locks?: unknown } | undefined;
-    const locks = nav?.locks as Partial<WebLocksApiLike> | undefined;
-    if (locks && typeof locks.request === 'function') {
-      return locks as WebLocksApiLike;
-    }
-    return null;
+    return (
+      typeof globalThis.navigator !== 'undefined' &&
+      Boolean(globalThis.navigator?.locks) &&
+      typeof globalThis.navigator.locks.request === 'function'
+    );
   } catch {
-    return null;
+    return false;
   }
 };
 
-const parseLockRecord = (raw: string | null): CodexResetCreditLockRecord | null => {
+const parseStoredLease = (raw: string | null): CodexResetCreditLockLease | null => {
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as Partial<CodexResetCreditLockRecord>;
+    const parsed = JSON.parse(raw) as Partial<CodexResetCreditLockLease>;
     if (
+      typeof parsed?.lockKey === 'string' &&
       typeof parsed?.ownerId === 'string' &&
-      parsed.ownerId.trim() !== '' &&
-      typeof parsed.acquiredAtMs === 'number' &&
+      typeof parsed?.acquiredAtMs === 'number' &&
       Number.isFinite(parsed.acquiredAtMs) &&
-      typeof parsed.expiresAtMs === 'number' &&
+      typeof parsed?.expiresAtMs === 'number' &&
       Number.isFinite(parsed.expiresAtMs)
     ) {
-      const record: CodexResetCreditLockRecord = {
+      return {
+        lockKey: parsed.lockKey,
         ownerId: parsed.ownerId,
         acquiredAtMs: parsed.acquiredAtMs,
         expiresAtMs: parsed.expiresAtMs,
       };
-      if (typeof parsed.transactionId === 'string' && parsed.transactionId.trim() !== '') {
-        record.transactionId = parsed.transactionId.trim();
-      }
-      return record;
     }
   } catch {
-    return null;
+    // Ignore malformed storage entries.
   }
   return null;
 };
 
-const readStoredLockWithStatus = (
-  lockKey: string
-): { record: CodexResetCreditLockRecord | null; available: boolean; error: boolean } => {
-  const { storage, error } = getLocalStorageSafe();
-  if (error || !storage) {
-    return { record: null, available: false, error };
-  }
+type StorageReadResult<T> =
+  | { status: 'ok'; value: T | null }
+  | { status: 'unavailable' }
+  | { status: 'error' };
+
+type StorageWriteResult = 'ok' | 'unavailable' | 'error';
+
+const readStoredLeaseSafe = (lockKey: string): StorageReadResult<CodexResetCreditLockLease> => {
+  const storage = getSafeLocalStorage();
+  if (!storage) return { status: 'unavailable' };
   try {
     return {
-      record: parseLockRecord(storage.getItem(`${LOCK_STORAGE_PREFIX}${lockKey}`)),
-      available: true,
-      error: false,
+      status: 'ok',
+      value: parseStoredLease(storage.getItem(`${LOCK_STORAGE_PREFIX}${lockKey}`)),
     };
   } catch {
-    return { record: null, available: false, error: true };
+    return { status: 'error' };
   }
 };
 
-const writeStoredLockWithStatus = (
-  lockKey: string,
-  record: CodexResetCreditLockRecord
-): {
-  ok: boolean;
-  competing: CodexResetCreditLockRecord | null;
-  storageUnavailable: boolean;
-  storageError: boolean;
-} => {
-  const { storage, error } = getLocalStorageSafe();
-  if (error) {
-    return { ok: false, competing: null, storageUnavailable: true, storageError: true };
-  }
-  if (!storage) {
-    return { ok: false, competing: null, storageUnavailable: true, storageError: false };
-  }
-  const storageKey = `${LOCK_STORAGE_PREFIX}${lockKey}`;
+const writeStoredLeaseSafe = (lease: CodexResetCreditLockLease): StorageWriteResult => {
+  const storage = getSafeLocalStorage();
+  if (!storage) return 'unavailable';
   try {
-    storage.setItem(storageKey, JSON.stringify(record));
-    const verified = parseLockRecord(storage.getItem(storageKey));
-    if (
-      verified !== null &&
-      verified.ownerId === record.ownerId &&
-      verified.expiresAtMs === record.expiresAtMs
-    ) {
-      return { ok: true, competing: null, storageUnavailable: false, storageError: false };
-    }
-    return {
-      ok: false,
-      competing: verified && verified.ownerId !== record.ownerId ? verified : null,
-      storageUnavailable: false,
-      storageError: verified === null,
-    };
+    storage.setItem(`${LOCK_STORAGE_PREFIX}${lease.lockKey}`, JSON.stringify(lease));
+    return 'ok';
   } catch {
-    return { ok: false, competing: null, storageUnavailable: false, storageError: true };
+    return 'error';
   }
 };
 
-const removeStoredLockIfOwned = (lockKey: string, ownerId: string): void => {
-  const { storage, error } = getLocalStorageSafe();
-  if (error || !storage) return;
-  const storageKey = `${LOCK_STORAGE_PREFIX}${lockKey}`;
+const removeStoredLeaseIfOwned = (lockKey: string, ownerId: string): void => {
+  const storage = getSafeLocalStorage();
+  if (!storage) return;
   try {
-    const existing = parseLockRecord(storage.getItem(storageKey));
-    if (!existing || existing.ownerId === ownerId) {
+    const storageKey = `${LOCK_STORAGE_PREFIX}${lockKey}`;
+    const existing = parseStoredLease(storage.getItem(storageKey));
+    if (existing && existing.ownerId === ownerId) {
       storage.removeItem(storageKey);
     }
   } catch {
-    // Ignore storage removal failures in restricted environments.
+    // Ignore storage cleanup errors.
   }
 };
-
-const createFailedHandle = (params: {
-  lockKey: string;
-  ownerId: string;
-  expiresAtMs: number;
-  existingOwnerId?: string;
-  reason: CodexResetLockFailureReason;
-  lockMechanism: CodexResetLockMechanism;
-  degradedStorage: boolean;
-}): CodexResetCreditLockHandle => ({
-  acquired: false,
-  lockKey: params.lockKey,
-  ownerId: params.ownerId,
-  expiresAtMs: params.expiresAtMs,
-  existingOwnerId: params.existingOwnerId,
-  reason: params.reason,
-  lockMechanism: params.lockMechanism,
-  degradedStorage: params.degradedStorage,
-  renew: () => false,
-  release: () => undefined,
-});
 
 export const buildCodexResetCreditLockKey = (params: {
   connectionFingerprint?: string | null;
@@ -315,512 +260,525 @@ export const buildCodexResetCreditLockKey = (params: {
 }): string => {
   const scope = (params.connectionFingerprint ?? '').trim() || 'default';
   const accountId = (params.accountId ?? '').trim();
-  const storeKey = params.storeKey.trim();
-  return accountId
-    ? `${scope}::codex-account::${accountId}`
-    : `${scope}::codex-cred::${storeKey}`;
+  if (accountId) {
+    return `${scope}::codex-account::${accountId}`;
+  }
+  return `${scope}::codex-cred::${params.storeKey.trim()}`;
 };
 
-// Keep the account key primary for persisted intents/audit. The credential key
-// also coordinates callers whose inventory is missing or has changed account ID.
-export const buildCodexResetCreditLockKeys = (
-  params: Parameters<typeof buildCodexResetCreditLockKey>[0]
-): string[] => [...new Set([
-  buildCodexResetCreditLockKey(params),
-  buildCodexResetCreditLockKey({ ...params, accountId: null }),
-])];
+/**
+ * Returns both the account-scoped lock key (when an accountId exists) and the
+ * credential-scoped lock key so concurrent operations targeting either the same
+ * workspace or the same credential locator cannot overlap.
+ */
+export const buildCodexResetCreditLockKeys = (params: {
+  connectionFingerprint?: string | null;
+  accountId?: string | null;
+  storeKey: string;
+}): string[] => {
+  const primary = buildCodexResetCreditLockKey(params);
+  const credentialKey = buildCodexResetCreditLockKey({
+    connectionFingerprint: params.connectionFingerprint,
+    accountId: null,
+    storeKey: params.storeKey,
+  });
+  return credentialKey !== primary ? [primary, credentialKey] : [primary];
+};
 
-export const isCodexResetCreditLocked = (lockKey: string, nowMs = Date.now()): boolean => {
-  const mem = inMemoryLocks.get(lockKey);
-  if (mem) {
-    if (mem.expiresAtMs > nowMs || hasLiveInProcessWebLock(lockKey, mem.ownerId)) return true;
-    inMemoryLocks.delete(lockKey);
-  }
-  const stored = readStoredLockWithStatus(lockKey);
-  if (stored.available && stored.record && stored.record.expiresAtMs > nowMs) {
+export const isCodexResetCreditLockActive = (lockKey: string, nowMs = Date.now()): boolean => {
+  const pending = pendingAcquireLeases.get(lockKey);
+  if (pending && pending.expiresAtMs > nowMs) {
     return true;
   }
-  return false;
-};
-
-export const renewCodexResetCreditLock = (
-  lockKey: string,
-  ownerId: string,
-  options?: { nowMs?: number; ttlMs?: number; allowDegradedStorage?: boolean }
-): boolean => {
-  const nowMs = options?.nowMs ?? Date.now();
-  const ttlMs = options?.ttlMs ?? CODEX_RESET_CREDIT_LOCK_TTL_MS;
-  const allowDegradedStorage = options?.allowDegradedStorage === true;
-  const mem = inMemoryLocks.get(lockKey);
-  if (!mem || mem.ownerId !== ownerId) {
-    return false;
-  }
-  const stored = readStoredLockWithStatus(lockKey);
-  if (
-    stored.available &&
-    stored.record &&
-    stored.record.ownerId !== ownerId &&
-    stored.record.expiresAtMs > nowMs
-  ) {
-    inMemoryLocks.delete(lockKey);
-    return false;
-  }
-  const updated: CodexResetCreditLockRecord = {
-    ownerId,
-    acquiredAtMs: mem.acquiredAtMs,
-    expiresAtMs: nowMs + ttlMs,
-    ...(mem.transactionId ? { transactionId: mem.transactionId } : {}),
-  };
-  const writeResult = writeStoredLockWithStatus(lockKey, updated);
-  if (!writeResult.ok) {
-    if (writeResult.competing && writeResult.competing.expiresAtMs > nowMs) {
-      inMemoryLocks.delete(lockKey);
-      return false;
-    }
-    if (allowDegradedStorage && (writeResult.storageError || writeResult.storageUnavailable)) {
-      inMemoryLocks.set(lockKey, updated);
+  const inMemory = inMemoryLocks.get(lockKey);
+  if (inMemory) {
+    if (inMemory.expiresAtMs > nowMs) {
       return true;
     }
-    const competing = readStoredLockWithStatus(lockKey).record;
-    if (
-      mem.expiresAtMs <= nowMs ||
-      (competing && competing.ownerId !== ownerId && competing.expiresAtMs > nowMs)
-    ) {
-      inMemoryLocks.delete(lockKey);
+    inMemoryLocks.delete(lockKey);
+    const expiredWebLock = activeWebLocksByKey.get(lockKey);
+    if (expiredWebLock && expiredWebLock.ownerId === inMemory.ownerId) {
+      expiredWebLock.release();
     }
-    return false;
   }
-  inMemoryLocks.set(lockKey, updated);
-  return true;
+  const stored = readStoredLeaseSafe(lockKey);
+  return Boolean(stored.status === 'ok' && stored.value && stored.value.expiresAtMs > nowMs);
 };
 
-export const releaseCodexResetCreditLock = (lockKey: string, ownerId: string): void => {
-  const mem = inMemoryLocks.get(lockKey);
-  if (mem && mem.ownerId === ownerId) {
-    inMemoryLocks.delete(lockKey);
+interface InternalLockFinalizationParams {
+  lockKey: string;
+  ownerId: string;
+  nowMs: number;
+  ttlMs: number;
+  webLockAcquired: boolean;
+  releaseWebLock: (() => void) | null;
+  isWebLockReleased: () => boolean;
+}
+
+const finalizeCodexResetLockAcquisition = ({
+  lockKey,
+  ownerId,
+  nowMs,
+  ttlMs,
+  webLockAcquired,
+  releaseWebLock,
+  isWebLockReleased,
+}: InternalLockFinalizationParams): CodexResetCreditLockAcquireResult => {
+  const releaseWebLockSafely = () => {
+    if (releaseWebLock) {
+      releaseWebLock();
+    }
+  };
+
+  const existingStored = readStoredLeaseSafe(lockKey);
+  if (
+    existingStored.status === 'ok' &&
+    existingStored.value &&
+    existingStored.value.expiresAtMs > nowMs &&
+    existingStored.value.ownerId !== ownerId
+  ) {
+    releaseWebLockSafely();
+    return {
+      acquired: false,
+      reason: 'cross_tab_busy',
+      existingLease: existingStored.value,
+    };
   }
-  removeStoredLockIfOwned(lockKey, ownerId);
+
+  let currentLease: CodexResetCreditLockLease = {
+    lockKey,
+    ownerId,
+    acquiredAtMs: nowMs,
+    expiresAtMs: nowMs + ttlMs,
+  };
+  inMemoryLocks.set(lockKey, currentLease);
+
+  let degradedStorage = existingStored.status !== 'ok';
+  if (!degradedStorage) {
+    const writeResult = writeStoredLeaseSafe(currentLease);
+    if (writeResult !== 'ok') {
+      degradedStorage = true;
+    } else {
+      // Best-effort verification that another tab did not overwrite our lease synchronously.
+      const verifiedStored = readStoredLeaseSafe(lockKey);
+      if (verifiedStored.status !== 'ok') {
+        degradedStorage = true;
+      } else if (
+        verifiedStored.value &&
+        verifiedStored.value.ownerId !== ownerId &&
+        verifiedStored.value.expiresAtMs > nowMs
+      ) {
+        if (inMemoryLocks.get(lockKey)?.ownerId === ownerId) {
+          inMemoryLocks.delete(lockKey);
+        }
+        releaseWebLockSafely();
+        return {
+          acquired: false,
+          reason: 'cross_tab_busy',
+          existingLease: verifiedStored.value,
+        };
+      }
+    }
+  }
+
+  const lockMechanism: CodexResetLockMechanism = webLockAcquired
+    ? 'web_locks'
+    : degradedStorage
+      ? 'memory'
+      : 'local_storage';
+
+  let released = false;
+
+  const renew = (renewNowMs = Date.now(), renewTtlMs = ttlMs): boolean => {
+    if (released) return false;
+    if (webLockAcquired && isWebLockReleased()) {
+      if (inMemoryLocks.get(lockKey)?.ownerId === ownerId) {
+        inMemoryLocks.delete(lockKey);
+      }
+      removeStoredLeaseIfOwned(lockKey, ownerId);
+      return false;
+    }
+    const activeMemory = inMemoryLocks.get(lockKey);
+    if (!activeMemory || activeMemory.ownerId !== ownerId) {
+      releaseWebLockSafely();
+      removeStoredLeaseIfOwned(lockKey, ownerId);
+      return false;
+    }
+    const effectiveTtl =
+      typeof renewTtlMs === 'number' && Number.isFinite(renewTtlMs) && renewTtlMs > 0
+        ? renewTtlMs
+        : ttlMs;
+    const nextLease: CodexResetCreditLockLease = {
+      ...currentLease,
+      expiresAtMs: renewNowMs + effectiveTtl,
+    };
+
+    if (!degradedStorage) {
+      const stored = readStoredLeaseSafe(lockKey);
+      if (stored.status === 'ok') {
+        if (!stored.value || stored.value.ownerId !== ownerId) {
+          if (inMemoryLocks.get(lockKey)?.ownerId === ownerId) {
+            inMemoryLocks.delete(lockKey);
+          }
+          releaseWebLockSafely();
+          return false;
+        }
+      } else if (!webLockAcquired) {
+        return false;
+      }
+
+      const writeResult = writeStoredLeaseSafe(nextLease);
+      if (writeResult !== 'ok') {
+        if (!webLockAcquired) {
+          return false;
+        }
+        degradedStorage = true;
+      } else {
+        const verifiedAfterWrite = readStoredLeaseSafe(lockKey);
+        if (
+          verifiedAfterWrite.status === 'ok' &&
+          (!verifiedAfterWrite.value || verifiedAfterWrite.value.ownerId !== ownerId)
+        ) {
+          if (inMemoryLocks.get(lockKey)?.ownerId === ownerId) {
+            inMemoryLocks.delete(lockKey);
+          }
+          releaseWebLockSafely();
+          return false;
+        }
+      }
+    }
+
+    currentLease = nextLease;
+    inMemoryLocks.set(lockKey, currentLease);
+    return true;
+  };
+
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    releaseWebLockSafely();
+    const activeMemory = inMemoryLocks.get(lockKey);
+    if (activeMemory && activeMemory.ownerId === ownerId) {
+      inMemoryLocks.delete(lockKey);
+    }
+    removeStoredLeaseIfOwned(lockKey, ownerId);
+  };
+
+  const handle: CodexResetCreditLockHandle = {
+    lockKey,
+    ownerId,
+    get lease() {
+      return currentLease;
+    },
+    lockMechanism,
+    get degradedStorage() {
+      return degradedStorage;
+    },
+    renew,
+    release,
+  };
+
+  return {
+    acquired: true,
+    handle,
+    lockMechanism,
+    degradedStorage,
+  };
 };
 
 export const acquireCodexResetCreditLock = (
   lockKey: string,
-  options?: AcquireCodexResetLockOptions
-): CodexResetCreditLockHandle => {
+  options?: CodexResetLockAcquireOptions
+): CodexResetCreditLockAcquireResult => {
   const nowMs = options?.nowMs ?? Date.now();
-  const ttlMs = options?.ttlMs ?? CODEX_RESET_CREDIT_LOCK_TTL_MS;
-  const ownerId = options?.ownerId?.trim() || createLockOwnerId();
-  const transactionId = options?.transactionId?.trim() || undefined;
+  const ttlMs =
+    typeof options?.ttlMs === 'number' && Number.isFinite(options.ttlMs) && options.ttlMs > 0
+      ? options.ttlMs
+      : CODEX_RESET_CREDIT_LOCK_TTL_MS;
 
-  const mem = inMemoryLocks.get(lockKey);
-  if (mem) {
-    const liveWebLock = hasLiveInProcessWebLock(lockKey, mem.ownerId);
-    if (mem.expiresAtMs > nowMs || liveWebLock) {
-      return createFailedHandle({
-        lockKey,
-        ownerId,
-        expiresAtMs: mem.expiresAtMs,
-        existingOwnerId: mem.ownerId,
-        reason: liveWebLock ? 'web_lock_busy' : 'in_memory_busy',
-        lockMechanism: liveWebLock ? 'web_locks' : 'memory',
-        degradedStorage: false,
-      });
+  const existingMemory = inMemoryLocks.get(lockKey);
+  if (existingMemory) {
+    if (existingMemory.expiresAtMs > nowMs) {
+      return {
+        acquired: false,
+        reason: 'in_memory_busy',
+        existingLease: existingMemory,
+      };
     }
     inMemoryLocks.delete(lockKey);
-  }
-
-  const readResult = readStoredLockWithStatus(lockKey);
-  if (
-    readResult.available &&
-    readResult.record &&
-    readResult.record.expiresAtMs > nowMs &&
-    readResult.record.ownerId !== ownerId
-  ) {
-    return createFailedHandle({
-      lockKey,
-      ownerId,
-      expiresAtMs: readResult.record.expiresAtMs,
-      existingOwnerId: readResult.record.ownerId,
-      reason: 'local_storage_busy',
-      lockMechanism: 'local_storage',
-      degradedStorage: false,
-    });
-  }
-
-  const record: CodexResetCreditLockRecord = {
-    ownerId,
-    acquiredAtMs: nowMs,
-    expiresAtMs: nowMs + ttlMs,
-    ...(transactionId ? { transactionId } : {}),
-  };
-
-  let lockMechanism: CodexResetLockMechanism = 'local_storage';
-  let degradedStorage = readResult.error || !readResult.available;
-
-  if (!degradedStorage) {
-    const writeResult = writeStoredLockWithStatus(lockKey, record);
-    if (!writeResult.ok) {
-      if (writeResult.competing) {
-        return createFailedHandle({
-          lockKey,
-          ownerId,
-          expiresAtMs: writeResult.competing.expiresAtMs,
-          existingOwnerId: writeResult.competing.ownerId,
-          reason: 'local_storage_busy',
-          lockMechanism: 'local_storage',
-          degradedStorage: false,
-        });
-      }
-      // localStorage threw SecurityError / QuotaExceededError or became unavailable:
-      // degrade gracefully to in-memory lock without throwing.
-      degradedStorage = true;
-      lockMechanism = 'memory';
+    const expiredWebLock = activeWebLocksByKey.get(lockKey);
+    if (expiredWebLock && expiredWebLock.ownerId === existingMemory.ownerId) {
+      expiredWebLock.release();
     }
-  } else {
-    lockMechanism = 'memory';
+  }
+  const existingPending = pendingAcquireLeases.get(lockKey);
+  if (existingPending && existingPending.expiresAtMs > nowMs) {
+    return {
+      acquired: false,
+      reason: 'in_memory_busy',
+      existingLease: existingPending,
+    };
   }
 
-  inMemoryLocks.set(lockKey, record);
-
-  let released = false;
-  const handle: CodexResetCreditLockHandle = {
-    acquired: true,
+  const ownerId = options?.ownerId?.trim() || createOwnerId();
+  return finalizeCodexResetLockAcquisition({
     lockKey,
     ownerId,
-    expiresAtMs: record.expiresAtMs,
-    lockMechanism,
-    degradedStorage,
-    renew: (renewNowMs = Date.now()) => {
-      if (released) return false;
-      const renewed = renewCodexResetCreditLock(lockKey, ownerId, {
-        nowMs: renewNowMs,
-        ttlMs,
-        allowDegradedStorage: lockMechanism === 'memory',
-      });
-      if (renewed) {
-        handle.expiresAtMs = renewNowMs + ttlMs;
-      }
-      return renewed;
-    },
-    release: () => {
-      if (released) return;
-      released = true;
-      releaseCodexResetCreditLock(lockKey, ownerId);
-    },
-  };
-  return handle;
-};
-
-const requestWebLock = (
-  webLockName: string
-): Promise<{
-  supported: boolean;
-  acquired: boolean;
-  releaseWebLock: () => void;
-  isWebLockHeld: () => boolean;
-}> => {
-  const locksApi = getWebLocksApiSafe();
-  if (!locksApi) {
-    return Promise.resolve({
-      supported: false,
-      acquired: false,
-      releaseWebLock: () => undefined,
-      isWebLockHeld: () => false,
-    });
-  }
-
-  return new Promise((resolveOuter) => {
-    let settledOuter = false;
-    let webLockHeld = false;
-    let releaseDeferred: (() => void) | null = null;
-    const releaseWebLock = () => {
-      if (!webLockHeld) return;
-      webLockHeld = false;
-      activeWebLockReleasers.delete(releaseWebLock);
-      const fn = releaseDeferred;
-      releaseDeferred = null;
-      fn?.();
-    };
-
-    try {
-      const requestPromise = locksApi.request(
-        webLockName,
-        { ifAvailable: true, mode: 'exclusive' },
-        (lock) => {
-          if (!lock) {
-            if (!settledOuter) {
-              settledOuter = true;
-              resolveOuter({
-                supported: true,
-                acquired: false,
-                releaseWebLock: () => undefined,
-                isWebLockHeld: () => false,
-              });
-            }
-            return Promise.resolve();
-          }
-          webLockHeld = true;
-          activeWebLockReleasers.add(releaseWebLock);
-          const holdPromise = new Promise<void>((resolveHold) => {
-            releaseDeferred = resolveHold;
-          });
-          if (!settledOuter) {
-            settledOuter = true;
-            resolveOuter({
-              supported: true,
-              acquired: true,
-              releaseWebLock,
-              isWebLockHeld: () => webLockHeld,
-            });
-          }
-          return holdPromise;
-        }
-      );
-
-      Promise.resolve(requestPromise).catch(() => {
-        webLockHeld = false;
-        activeWebLockReleasers.delete(releaseWebLock);
-        releaseDeferred = null;
-        if (!settledOuter) {
-          settledOuter = true;
-          resolveOuter({
-            supported: false,
-            acquired: false,
-            releaseWebLock: () => undefined,
-            isWebLockHeld: () => false,
-          });
-        }
-      });
-    } catch {
-      webLockHeld = false;
-      activeWebLockReleasers.delete(releaseWebLock);
-      releaseDeferred = null;
-      if (!settledOuter) {
-        settledOuter = true;
-        resolveOuter({
-          supported: false,
-          acquired: false,
-          releaseWebLock: () => undefined,
-          isWebLockHeld: () => false,
-        });
-      }
-    }
+    nowMs,
+    ttlMs,
+    webLockAcquired: false,
+    releaseWebLock: null,
+    isWebLockReleased: () => false,
   });
 };
 
 export const acquireCodexResetLockWithWebLock = async (
   lockKey: string,
-  options?: AcquireCodexResetLockOptions,
+  options?: CodexResetLockAcquireOptions,
   ttlMsOverride?: number
-): Promise<CodexResetCreditLockHandle> => {
-  const ttlMs = ttlMsOverride ?? options?.ttlMs ?? CODEX_RESET_CREDIT_LOCK_TTL_MS;
+): Promise<CodexResetCreditLockAcquireResult> => {
   const nowMs = options?.nowMs ?? Date.now();
-  const ownerId = options?.ownerId?.trim() || createLockOwnerId();
-  const transactionId = options?.transactionId?.trim() || undefined;
+  const candidateTtl = ttlMsOverride ?? options?.ttlMs;
+  const ttlMs =
+    typeof candidateTtl === 'number' && Number.isFinite(candidateTtl) && candidateTtl > 0
+      ? candidateTtl
+      : CODEX_RESET_CREDIT_LOCK_TTL_MS;
 
-  const existingMem = inMemoryLocks.get(lockKey);
-  if (existingMem) {
-    const liveWebLock = hasLiveInProcessWebLock(lockKey, existingMem.ownerId);
-    if (existingMem.expiresAtMs > nowMs || liveWebLock) {
-      return createFailedHandle({
-        lockKey,
-        ownerId,
-        expiresAtMs: existingMem.expiresAtMs,
-        existingOwnerId: existingMem.ownerId,
-        reason: liveWebLock ? 'web_lock_busy' : 'in_memory_busy',
-        lockMechanism: liveWebLock ? 'web_locks' : 'memory',
-        degradedStorage: false,
-      });
+  const existingMemory = inMemoryLocks.get(lockKey);
+  if (existingMemory) {
+    if (existingMemory.expiresAtMs > nowMs) {
+      return {
+        acquired: false,
+        reason: 'in_memory_busy',
+        existingLease: existingMemory,
+      };
     }
     inMemoryLocks.delete(lockKey);
+    const expiredWebLock = activeWebLocksByKey.get(lockKey);
+    if (expiredWebLock && expiredWebLock.ownerId === existingMemory.ownerId) {
+      expiredWebLock.release();
+    }
   }
-
-  if (!getWebLocksApiSafe()) {
-    return acquireCodexResetCreditLock(lockKey, {
-      ownerId,
-      transactionId,
-      nowMs,
-      ttlMs,
-    });
-  }
-
-  const webLock = await requestWebLock(`${WEB_LOCK_NAME_PREFIX}${lockKey}`);
-  if (!webLock.supported) {
-    return acquireCodexResetCreditLock(lockKey, {
-      ownerId,
-      transactionId,
-      nowMs: options?.nowMs ?? Date.now(),
-      ttlMs,
-    });
-  }
-
-  if (!webLock.acquired) {
-    const readExisting = readStoredLockWithStatus(lockKey);
-    const memAfter = inMemoryLocks.get(lockKey);
-    return createFailedHandle({
-      lockKey,
-      ownerId,
-      expiresAtMs: readExisting.record?.expiresAtMs ?? memAfter?.expiresAtMs ?? nowMs,
-      existingOwnerId: readExisting.record?.ownerId ?? memAfter?.ownerId,
-      reason: 'web_lock_busy',
-      lockMechanism: 'web_locks',
-      degradedStorage: readExisting.error || !readExisting.available,
-    });
-  }
-
-  const acquiredNowMs = options?.nowMs ?? Date.now();
-  const memAfterAwait = inMemoryLocks.get(lockKey);
-  if (memAfterAwait && memAfterAwait.expiresAtMs > acquiredNowMs) {
-    webLock.releaseWebLock();
-    return createFailedHandle({
-      lockKey,
-      ownerId,
-      expiresAtMs: memAfterAwait.expiresAtMs,
-      existingOwnerId: memAfterAwait.ownerId,
+  const existingPending = pendingAcquireLeases.get(lockKey);
+  if (existingPending && existingPending.expiresAtMs > nowMs) {
+    return {
+      acquired: false,
       reason: 'in_memory_busy',
-      lockMechanism: 'web_locks',
-      degradedStorage: false,
-    });
+      existingLease: existingPending,
+    };
   }
 
-  const readResult = readStoredLockWithStatus(lockKey);
-  if (
-    readResult.available &&
-    readResult.record &&
-    readResult.record.expiresAtMs > acquiredNowMs &&
-    readResult.record.ownerId !== ownerId
-  ) {
-    webLock.releaseWebLock();
-    return createFailedHandle({
-      lockKey,
-      ownerId,
-      expiresAtMs: readResult.record.expiresAtMs,
-      existingOwnerId: readResult.record.ownerId,
-      reason: 'local_storage_busy',
-      lockMechanism: 'web_locks',
-      degradedStorage: false,
-    });
-  }
-
-  const record: CodexResetCreditLockRecord = {
-    ownerId,
-    acquiredAtMs: acquiredNowMs,
-    expiresAtMs: acquiredNowMs + ttlMs,
-    ...(transactionId ? { transactionId } : {}),
-  };
-
-  let degradedStorage = readResult.error || !readResult.available;
-  if (!degradedStorage) {
-    const writeResult = writeStoredLockWithStatus(lockKey, record);
-    if (!writeResult.ok) {
-      if (writeResult.competing) {
-        webLock.releaseWebLock();
-        return createFailedHandle({
-          lockKey,
-          ownerId,
-          expiresAtMs: writeResult.competing.expiresAtMs,
-          existingOwnerId: writeResult.competing.ownerId,
-          reason: 'local_storage_busy',
-          lockMechanism: 'web_locks',
-          degradedStorage: false,
-        });
-      }
-      degradedStorage = true;
-    }
-  }
-
-  inMemoryLocks.set(lockKey, record);
-  activeWebLockOwnersByKey.set(lockKey, ownerId);
-
-  let released = false;
-  const releaseAll = () => {
-    if (released) return;
-    released = true;
-    if (activeWebLockOwnersByKey.get(lockKey) === ownerId) {
-      activeWebLockOwnersByKey.delete(lockKey);
-    }
-    webLock.releaseWebLock();
-    releaseCodexResetCreditLock(lockKey, ownerId);
-  };
-
-  const handle: CodexResetCreditLockHandle = {
-    acquired: true,
+  const ownerId = options?.ownerId?.trim() || createOwnerId();
+  const tentativeLease: CodexResetCreditLockLease = {
     lockKey,
     ownerId,
-    expiresAtMs: record.expiresAtMs,
-    lockMechanism: 'web_locks',
-    degradedStorage,
-    renew: (renewNowMs = Date.now()) => {
-      if (released || !webLock.isWebLockHeld()) {
-        releaseAll();
-        return false;
-      }
-      const mem = inMemoryLocks.get(lockKey);
-      if (!mem || mem.ownerId !== ownerId) {
-        releaseAll();
-        return false;
-      }
-      const stored = readStoredLockWithStatus(lockKey);
-      if (
-        stored.available &&
-        stored.record &&
-        stored.record.ownerId !== ownerId &&
-        stored.record.expiresAtMs > renewNowMs
-      ) {
-        releaseAll();
-        return false;
-      }
-      const updated: CodexResetCreditLockRecord = {
-        ownerId,
-        acquiredAtMs: mem.acquiredAtMs,
-        expiresAtMs: renewNowMs + ttlMs,
-        ...(mem.transactionId ? { transactionId: mem.transactionId } : {}),
-      };
-      const writeResult = writeStoredLockWithStatus(lockKey, updated);
-      if (!writeResult.ok) {
-        if (writeResult.competing && writeResult.competing.expiresAtMs > renewNowMs) {
-          releaseAll();
-          return false;
-        }
-        // Web Lock remains exclusively held even when localStorage is unavailable or full.
-        handle.degradedStorage = true;
-      } else {
-        handle.degradedStorage = false;
-      }
-      inMemoryLocks.set(lockKey, updated);
-      handle.expiresAtMs = updated.expiresAtMs;
-      return true;
-    },
-    release: releaseAll,
+    acquiredAtMs: nowMs,
+    expiresAtMs: nowMs + ttlMs,
   };
+  pendingAcquireLeases.set(lockKey, tentativeLease);
 
-  return handle;
+  let webLockAcquired = false;
+  let webLockReleased = false;
+  let releaseWebLock: (() => void) | null = null;
+
+  try {
+    if (hasWebLocksApi()) {
+      const pendingRelease = pendingWebLockReleases.get(lockKey);
+      if (pendingRelease) {
+        await pendingRelease;
+      }
+      const webLockName = `${WEB_LOCK_PREFIX}${lockKey}`;
+      const webLockResult = await new Promise<'acquired' | 'busy' | 'unsupported'>((resolve) => {
+        let settled = false;
+        const settle = (value: 'acquired' | 'busy' | 'unsupported') => {
+          if (!settled) {
+            settled = true;
+            resolve(value);
+          }
+        };
+        let resolveReleaseSettled: () => void = () => undefined;
+        const releaseSettledPromise = new Promise<void>((res) => {
+          resolveReleaseSettled = res;
+        });
+
+        try {
+          const requestPromise = globalThis.navigator.locks.request(
+            webLockName,
+            { ifAvailable: true },
+            (lock) => {
+              if (!lock) {
+                settle('busy');
+                return undefined;
+              }
+              return new Promise<void>((resolveHold) => {
+                const releaseFn = () => {
+                  if (!webLockReleased) {
+                    webLockReleased = true;
+                    activeWebLockReleasers.delete(releaseFn);
+                    const tracked = activeWebLocksByKey.get(lockKey);
+                    if (tracked && tracked.ownerId === ownerId && tracked.release === releaseFn) {
+                      activeWebLocksByKey.delete(lockKey);
+                    }
+                    pendingWebLockReleases.set(lockKey, releaseSettledPromise);
+                    void releaseSettledPromise.finally(() => {
+                      if (pendingWebLockReleases.get(lockKey) === releaseSettledPromise) {
+                        pendingWebLockReleases.delete(lockKey);
+                      }
+                    });
+                    resolveHold();
+                  }
+                };
+                releaseWebLock = releaseFn;
+                activeWebLockReleasers.add(releaseFn);
+                activeWebLocksByKey.set(lockKey, { ownerId, release: releaseFn });
+                settle('acquired');
+              });
+            }
+          );
+          Promise.resolve(requestPromise).then(
+            () => {
+              resolveReleaseSettled();
+            },
+            () => {
+              resolveReleaseSettled();
+              settle('unsupported');
+            }
+          );
+        } catch {
+          resolveReleaseSettled();
+          settle('unsupported');
+        }
+      });
+      if (webLockResult === 'busy') {
+        const stored = readStoredLeaseSafe(lockKey);
+        return {
+          acquired: false,
+          reason: 'web_lock_busy',
+          existingLease: stored.status === 'ok' ? stored.value : null,
+        };
+      }
+      if (webLockResult === 'acquired') {
+        webLockAcquired = true;
+      }
+    }
+
+    return finalizeCodexResetLockAcquisition({
+      lockKey,
+      ownerId,
+      nowMs,
+      ttlMs,
+      webLockAcquired,
+      releaseWebLock,
+      isWebLockReleased: () => webLockReleased,
+    });
+  } finally {
+    if (pendingAcquireLeases.get(lockKey) === tentativeLease) {
+      pendingAcquireLeases.delete(lockKey);
+    }
+  }
 };
 
-const parsePendingIntent = (raw: string | null): CodexResetPendingIntent | null => {
+/**
+ * Acquires one or more Codex reset credit locks in deterministic order,
+ * rolling back earlier locks if a later acquisition fails.
+ */
+export const acquireCodexResetCreditLocks = async (
+  lockKeys: readonly string[],
+  options: CodexResetLockAcquireOptions = {}
+): Promise<CodexResetCreditLockAcquireResult> => {
+  const uniqueKeys = Array.from(new Set(lockKeys.filter((key) => key.trim().length > 0)));
+  if (uniqueKeys.length === 0) {
+    return {
+      acquired: false,
+      reason: 'in_memory_busy',
+      existingLease: null,
+    };
+  }
+  const acquiredHandles: CodexResetCreditLockHandle[] = [];
+  let lockMechanism: CodexResetLockMechanism = 'memory';
+  let degradedStorage = false;
+  for (const key of uniqueKeys) {
+    const result = await acquireCodexResetLockWithWebLock(key, options);
+    if (!result.acquired) {
+      for (let i = acquiredHandles.length - 1; i >= 0; i -= 1) {
+        acquiredHandles[i].release();
+      }
+      return result;
+    }
+    if (acquiredHandles.length === 0) {
+      lockMechanism = result.lockMechanism;
+    }
+    degradedStorage = degradedStorage || result.degradedStorage;
+    acquiredHandles.push(result.handle);
+  }
+  if (acquiredHandles.length === 1) {
+    return {
+      acquired: true,
+      handle: acquiredHandles[0],
+      lockMechanism,
+      degradedStorage,
+    };
+  }
+  const primary = acquiredHandles[0];
+  const compositeHandle: CodexResetCreditLockHandle = {
+    lockKey: primary.lockKey,
+    ownerId: primary.ownerId,
+    get lease() {
+      return primary.lease;
+    },
+    lockMechanism,
+    get degradedStorage() {
+      return acquiredHandles.some((handle) => handle.degradedStorage);
+    },
+    renew: (nowMs?: number, ttlMs?: number) => {
+      let allRenewed = true;
+      for (const handle of acquiredHandles) {
+        if (!handle.renew(nowMs, ttlMs)) {
+          allRenewed = false;
+        }
+      }
+      return allRenewed;
+    },
+    release: () => {
+      for (let i = acquiredHandles.length - 1; i >= 0; i -= 1) {
+        acquiredHandles[i].release();
+      }
+    },
+  };
+  return {
+    acquired: true,
+    handle: compositeHandle,
+    lockMechanism,
+    degradedStorage,
+  };
+};
+
+const parseStoredPendingIntent = (raw: string | null): CodexResetPendingIntent | null => {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<CodexResetPendingIntent>;
     if (
       typeof parsed?.lockKey === 'string' &&
-      parsed.lockKey.trim() !== '' &&
-      typeof parsed.transactionId === 'string' &&
-      parsed.transactionId.trim() !== '' &&
-      typeof parsed.ownerId === 'string' &&
-      parsed.ownerId.trim() !== '' &&
-      typeof parsed.creditId === 'string' &&
-      parsed.creditId.trim() !== '' &&
-      typeof parsed.redeemRequestId === 'string' &&
-      parsed.redeemRequestId.trim() !== '' &&
-      typeof parsed.authIndex === 'string' &&
-      typeof parsed.status === 'string' &&
-      VALID_PENDING_STATUSES.has(parsed.status as CodexResetPendingIntentStatus) &&
-      typeof parsed.createdAtMs === 'number' &&
+      parsed.lockKey.length > 0 &&
+      typeof parsed?.transactionId === 'string' &&
+      parsed.transactionId.length > 0 &&
+      typeof parsed?.ownerId === 'string' &&
+      parsed.ownerId.length > 0 &&
+      typeof parsed?.creditId === 'string' &&
+      parsed.creditId.length > 0 &&
+      typeof parsed?.redeemRequestId === 'string' &&
+      parsed.redeemRequestId.length > 0 &&
+      typeof parsed?.authIndex === 'string' &&
+      parsed.authIndex.length > 0 &&
+      typeof parsed?.status === 'string' &&
+      Object.prototype.hasOwnProperty.call(VALID_PENDING_STATUSES, parsed.status) &&
+      typeof parsed?.createdAtMs === 'number' &&
       Number.isFinite(parsed.createdAtMs) &&
-      typeof parsed.updatedAtMs === 'number' &&
+      typeof parsed?.updatedAtMs === 'number' &&
       Number.isFinite(parsed.updatedAtMs)
     ) {
       const accountId =
-        typeof parsed.accountId === 'string' && parsed.accountId.trim() !== ''
+        typeof parsed.accountId === 'string' && parsed.accountId.trim()
           ? parsed.accountId.trim()
           : null;
       const expiresAtMs =
@@ -833,8 +791,9 @@ const parsePendingIntent = (raw: string | null): CodexResetPendingIntent | null 
           : null;
       const lastObservedCreditStatus =
         typeof parsed.lastObservedCreditStatus === 'string' &&
-        VALID_OBSERVED_CREDIT_STATUSES.has(
-          parsed.lastObservedCreditStatus as CodexResetObservedCreditStatus
+        Object.prototype.hasOwnProperty.call(
+          VALID_OBSERVED_CREDIT_STATUSES,
+          parsed.lastObservedCreditStatus
         )
           ? (parsed.lastObservedCreditStatus as CodexResetObservedCreditStatus)
           : null;
@@ -856,76 +815,78 @@ const parsePendingIntent = (raw: string | null): CodexResetPendingIntent | null 
       };
     }
   } catch {
-    return null;
+    // Ignore malformed pending intent entries.
   }
   return null;
 };
 
-const persistPendingIntent = (
-  lockKey: string,
-  record: CodexResetPendingIntent
-): CodexResetPendingIntent => {
-  const { storage, error } = getLocalStorageSafe();
-  let persistedToStorage = false;
-  if (!error && storage) {
-    try {
-      storage.setItem(`${PENDING_INTENT_STORAGE_PREFIX}${lockKey}`, JSON.stringify(record));
-      persistedToStorage = true;
-    } catch {
-      persistedToStorage = false;
-    }
+const writePendingIntent = (entry: CodexResetPendingIntent): void => {
+  const storage = getSafeLocalStorage();
+  if (!storage) {
+    inMemoryPendingIntents.set(entry.lockKey, { record: entry, persistedToStorage: false });
+    return;
   }
-  inMemoryPendingIntents.set(lockKey, { record, persistedToStorage });
-  return { ...record };
+  try {
+    storage.setItem(`${PENDING_INTENT_STORAGE_PREFIX}${entry.lockKey}`, JSON.stringify(entry));
+    inMemoryPendingIntents.set(entry.lockKey, { record: entry, persistedToStorage: true });
+  } catch {
+    inMemoryPendingIntents.set(entry.lockKey, { record: entry, persistedToStorage: false });
+  }
 };
-
 export const recordCodexResetPendingIntent = (
-  lockKey: string,
-  params: RecordCodexResetPendingIntentParams
+  input: RecordCodexResetPendingIntentInput
 ): CodexResetPendingIntent => {
-  const nowMs = params.nowMs ?? Date.now();
-  const createdAtMs = params.createdAtMs ?? nowMs;
-  const record: CodexResetPendingIntent = {
-    lockKey,
-    transactionId: params.transactionId.trim(),
-    ownerId: params.ownerId.trim(),
-    creditId: params.creditId.trim(),
-    redeemRequestId: params.redeemRequestId.trim(),
+  const nowMs = Date.now();
+  const createdAtMs =
+    typeof input.createdAtMs === 'number' && Number.isFinite(input.createdAtMs)
+      ? input.createdAtMs
+      : nowMs;
+  const updatedAtMs =
+    typeof input.updatedAtMs === 'number' && Number.isFinite(input.updatedAtMs)
+      ? input.updatedAtMs
+      : createdAtMs;
+  const entry: CodexResetPendingIntent = {
+    lockKey: input.lockKey,
+    transactionId: input.transactionId,
+    ownerId: input.ownerId,
+    creditId: input.creditId,
+    redeemRequestId: input.redeemRequestId,
     accountId:
-      typeof params.accountId === 'string' && params.accountId.trim() !== ''
-        ? params.accountId.trim()
+      typeof input.accountId === 'string' && input.accountId.trim()
+        ? input.accountId.trim()
         : null,
-    authIndex: params.authIndex.trim(),
+    authIndex: input.authIndex,
     expiresAtMs:
-      typeof params.expiresAtMs === 'number' && Number.isFinite(params.expiresAtMs)
-        ? params.expiresAtMs
+      typeof input.expiresAtMs === 'number' && Number.isFinite(input.expiresAtMs)
+        ? input.expiresAtMs
         : null,
-    status: params.status,
+    status: input.status ?? 'in_flight',
     createdAtMs,
-    updatedAtMs: nowMs,
+    updatedAtMs,
     lastCheckedAtMs:
-      typeof params.lastCheckedAtMs === 'number' && Number.isFinite(params.lastCheckedAtMs)
-        ? params.lastCheckedAtMs
+      typeof input.lastCheckedAtMs === 'number' && Number.isFinite(input.lastCheckedAtMs)
+        ? input.lastCheckedAtMs
         : null,
-    lastObservedCreditStatus: params.lastObservedCreditStatus ?? null,
+    lastObservedCreditStatus: input.lastObservedCreditStatus ?? null,
   };
-  return persistPendingIntent(lockKey, record);
+
+  writePendingIntent(entry);
+  return { ...entry };
 };
 
 /**
- * Reads the persisted pending reset intent live from shared `localStorage` (with in-memory
- * fallback when storage is unavailable or write-degraded). Never auto-clears by TTL.
+ * Reads the persisted pending intent live from shared `localStorage` (falling back to in-memory
+ * storage only when `localStorage` is unavailable or threw). Never auto-clears by TTL expiry.
  */
 export const getCodexResetPendingIntent = (lockKey: string): CodexResetPendingIntent | null => {
-  const { storage, error } = getLocalStorageSafe();
-  if (!error && storage) {
-    const storageKey = `${PENDING_INTENT_STORAGE_PREFIX}${lockKey}`;
+  const fallback = inMemoryPendingIntents.get(lockKey);
+  const storage = getSafeLocalStorage();
+  if (storage) {
     try {
-      const raw = storage.getItem(storageKey);
+      const raw = storage.getItem(`${PENDING_INTENT_STORAGE_PREFIX}${lockKey}`);
       if (raw !== null) {
-        const parsed = parsePendingIntent(raw);
+        const parsed = parseStoredPendingIntent(raw);
         if (parsed) {
-          const fallback = inMemoryPendingIntents.get(lockKey);
           if (
             fallback &&
             !fallback.persistedToStorage &&
@@ -938,200 +899,159 @@ export const getCodexResetPendingIntent = (lockKey: string): CodexResetPendingIn
         }
         return null;
       }
-      const fallback = inMemoryPendingIntents.get(lockKey);
-      if (fallback) {
-        if (!fallback.persistedToStorage) {
-          return { ...fallback.record };
-        }
-        // Previously persisted to storage and now absent: cleared by another tab/context.
-        inMemoryPendingIntents.delete(lockKey);
+      if (fallback && !fallback.persistedToStorage) {
+        return { ...fallback.record };
       }
+      inMemoryPendingIntents.delete(lockKey);
       return null;
     } catch {
-      const fallback = inMemoryPendingIntents.get(lockKey);
       return fallback ? { ...fallback.record } : null;
     }
   }
-  const fallback = inMemoryPendingIntents.get(lockKey);
+
   return fallback ? { ...fallback.record } : null;
 };
 
-// On credential replacement an unresolved intent can still live under the
-// previous account key. Do not reinterpret it as belonging to the new account.
-export const hasCodexResetPendingIntentForCredential = (
-  connectionFingerprint: string,
-  authIndex: string,
-  lockKeys: readonly string[]
-): boolean => {
-  if (lockKeys.some((key) => getCodexResetPendingIntent(key))) return true;
-  const scopePrefix = `${connectionFingerprint.trim() || 'default'}::codex-`;
-  const keys = new Set(inMemoryPendingIntents.keys());
-  const { storage } = getLocalStorageSafe();
-  try {
-    for (let index = 0; storage && index < storage.length; index += 1) {
-      const key = storage.key(index);
-      if (key?.startsWith(`${PENDING_INTENT_STORAGE_PREFIX}${scopePrefix}`)) {
-        keys.add(key.slice(PENDING_INTENT_STORAGE_PREFIX.length));
-      }
-    }
-  } catch {
-    // The lock's degraded-storage handling also applies to persisted intents.
-  }
-  return [...keys].some((key) =>
-    key.startsWith(scopePrefix) && getCodexResetPendingIntent(key)?.authIndex === authIndex
-  );
-};
-
-export const acquireCodexResetCreditLocks = async (
-  keys: readonly string[],
-  options?: AcquireCodexResetLockOptions
-): Promise<CodexResetCreditLockHandle> => {
-  const primary = await acquireCodexResetLockWithWebLock(keys[0], options);
-  if (!primary.acquired || keys.length === 1) return primary;
-  const credential = await acquireCodexResetLockWithWebLock(keys[1], options);
-  if (!credential.acquired) {
-    primary.release();
-    return credential;
-  }
-  return {
-    ...primary,
-    degradedStorage: primary.degradedStorage || credential.degradedStorage,
-    renew: (nowMs) => primary.renew(nowMs) && credential.renew(nowMs),
-    release: () => {
-      credential.release();
-      primary.release();
-    },
-  };
-};
-
 /**
- * Updates an existing pending intent only when `stored.transactionId === transactionId`.
- * When `fallbackCreate` is provided and no intent is currently stored (e.g., storage was
- * cleared externally while a request was in flight), creates the owned record cleanly.
+ * Checks whether any pending reset-credit intent exists for the given
+ * connection scope and credential authIndex (either in-memory or in storage).
+ */
+export const hasCodexResetPendingIntentForCredential = (
+  connectionFingerprint: string | null | undefined,
+  authIndex: string | null | undefined
+): boolean => {
+  const normalizedAuthIndex = (authIndex ?? '').trim();
+  if (!normalizedAuthIndex) return false;
+  const scopePrefix = `${(connectionFingerprint ?? '').trim() || 'default'}::`;
+  const storage = getSafeLocalStorage();
+  if (storage) {
+    try {
+      for (let i = 0; i < storage.length; i += 1) {
+        const key = storage.key(i);
+        if (!key || !key.startsWith(`${PENDING_INTENT_STORAGE_PREFIX}${scopePrefix}`)) continue;
+        const parsed = parseStoredPendingIntent(storage.getItem(key));
+        if (parsed && parsed.authIndex === normalizedAuthIndex) {
+          return true;
+        }
+      }
+    } catch {
+      // Fall back to in-memory pending intents when storage is unavailable.
+    }
+  }
+  for (const [lockKey, entry] of inMemoryPendingIntents.entries()) {
+    if (!lockKey.startsWith(scopePrefix)) continue;
+    if (entry.record.authIndex === normalizedAuthIndex) {
+      return true;
+    }
+  }
+  return false;
+};
+/**
+ * Ownership-checked pending intent update: applies `patch` ONLY if the currently stored
+ * intent for `lockKey` matches `transactionId`.
  */
 export const updateCodexResetPendingIntent = (
   lockKey: string,
   transactionId: string,
-  patch: UpdateCodexResetPendingIntentPatch,
-  fallbackCreate?: Omit<RecordCodexResetPendingIntentParams, 'transactionId' | 'status'> & {
-    status?: CodexResetPendingIntentStatus;
-  }
+  patch: CodexResetPendingIntentPatch
 ): CodexResetPendingIntent | null => {
-  const normalizedTxId = transactionId.trim();
-  if (!normalizedTxId) return null;
-
   const current = getCodexResetPendingIntent(lockKey);
-  const nowMs = patch.updatedAtMs ?? Date.now();
-
-  if (current) {
-    if (current.transactionId !== normalizedTxId) {
-      return null;
-    }
-    const updated: CodexResetPendingIntent = {
-      ...current,
-      status: patch.status ?? current.status,
-      updatedAtMs: nowMs,
-      lastCheckedAtMs:
-        patch.lastCheckedAtMs !== undefined ? patch.lastCheckedAtMs : current.lastCheckedAtMs,
-      lastObservedCreditStatus:
-        patch.lastObservedCreditStatus !== undefined
-          ? patch.lastObservedCreditStatus
-          : current.lastObservedCreditStatus,
-      expiresAtMs: patch.expiresAtMs !== undefined ? patch.expiresAtMs : current.expiresAtMs,
-    };
-    return persistPendingIntent(lockKey, updated);
-  }
-
-  if (!fallbackCreate) {
+  if (!current || current.transactionId !== transactionId) {
     return null;
   }
-
-  return recordCodexResetPendingIntent(lockKey, {
-    ...fallbackCreate,
-    transactionId: normalizedTxId,
-    status: patch.status ?? fallbackCreate.status ?? 'outcome_unknown',
-    nowMs,
-    lastCheckedAtMs:
-      patch.lastCheckedAtMs !== undefined
-        ? patch.lastCheckedAtMs
-        : (fallbackCreate.lastCheckedAtMs ?? null),
-    lastObservedCreditStatus:
-      patch.lastObservedCreditStatus !== undefined
-        ? patch.lastObservedCreditStatus
-        : (fallbackCreate.lastObservedCreditStatus ?? null),
-    expiresAtMs:
-      patch.expiresAtMs !== undefined ? patch.expiresAtMs : (fallbackCreate.expiresAtMs ?? null),
-  });
+  const next: CodexResetPendingIntent = {
+    ...current,
+    ...(patch.expiresAtMs !== undefined ? { expiresAtMs: patch.expiresAtMs } : {}),
+    ...(patch.status !== undefined ? { status: patch.status } : {}),
+    ...(patch.lastCheckedAtMs !== undefined ? { lastCheckedAtMs: patch.lastCheckedAtMs } : {}),
+    ...(patch.lastObservedCreditStatus !== undefined
+      ? { lastObservedCreditStatus: patch.lastObservedCreditStatus }
+      : {}),
+    updatedAtMs:
+      typeof patch.updatedAtMs === 'number' && Number.isFinite(patch.updatedAtMs)
+        ? patch.updatedAtMs
+        : Date.now(),
+  };
+  writePendingIntent(next);
+  return { ...next };
 };
 
 /**
- * Clears the persisted pending intent for `lockKey`. When `expectedTransactionId` is
- * provided, clears only if the stored intent's `transactionId` matches.
+ * Clears the persisted pending intent. When `expectedTransactionId` is provided, clears ONLY
+ * if the stored record matches `expectedTransactionId`.
  */
 export const clearCodexResetPendingIntent = (
   lockKey: string,
   expectedTransactionId?: string
 ): boolean => {
-  const normalizedExpected = expectedTransactionId?.trim();
-  const current = getCodexResetPendingIntent(lockKey);
-  if (!current) {
-    if (!normalizedExpected) {
-      inMemoryPendingIntents.delete(lockKey);
-      const { storage, error } = getLocalStorageSafe();
-      if (!error && storage) {
-        try {
-          storage.removeItem(`${PENDING_INTENT_STORAGE_PREFIX}${lockKey}`);
-        } catch {
-          // Ignore storage removal errors.
+  if (expectedTransactionId !== undefined) {
+    const current = getCodexResetPendingIntent(lockKey);
+    if (!current || current.transactionId !== expectedTransactionId) {
+      return false;
+    }
+  }
+
+  const fallbackBeforeClear = inMemoryPendingIntents.get(lockKey);
+  const storage = getSafeLocalStorage();
+  if (storage) {
+    try {
+      const storageKey = `${PENDING_INTENT_STORAGE_PREFIX}${lockKey}`;
+      if (expectedTransactionId !== undefined) {
+        const stored = parseStoredPendingIntent(storage.getItem(storageKey));
+        const canEvictStaleStoredFallback = Boolean(
+          fallbackBeforeClear &&
+            !fallbackBeforeClear.persistedToStorage &&
+            stored &&
+            fallbackBeforeClear.record.updatedAtMs >= stored.updatedAtMs
+        );
+        if (
+          stored &&
+          stored.transactionId !== expectedTransactionId &&
+          !canEvictStaleStoredFallback
+        ) {
+          return false;
         }
       }
+      inMemoryPendingIntents.delete(lockKey);
+      storage.removeItem(storageKey);
+      return true;
+    } catch {
+      inMemoryPendingIntents.delete(lockKey);
+      return true;
     }
-    return false;
-  }
-  if (normalizedExpected && current.transactionId !== normalizedExpected) {
-    return false;
   }
 
   inMemoryPendingIntents.delete(lockKey);
-  const { storage, error } = getLocalStorageSafe();
-  if (!error && storage) {
-    try {
-      storage.removeItem(`${PENDING_INTENT_STORAGE_PREFIX}${lockKey}`);
-    } catch {
-      // Ignore storage removal errors.
-    }
-  }
   return true;
 };
 
-const clearPrefixedStorageKeys = (storage: Storage | null, prefix: string): void => {
-  if (!storage) return;
-  try {
-    const keysToRemove: string[] = [];
-    for (let index = 0; index < storage.length; index += 1) {
-      const key = storage.key(index);
-      if (key && key.startsWith(prefix)) {
-        keysToRemove.push(key);
-      }
-    }
-    for (const key of keysToRemove) {
-      storage.removeItem(key);
-    }
-  } catch {
-    // Ignore storage cleanup errors.
-  }
-};
-
 export const resetCodexResetCreditLocksForTests = (): void => {
-  for (const release of Array.from(activeWebLockReleasers)) {
-    release();
+  for (const releaseFn of Array.from(activeWebLockReleasers)) {
+    releaseFn();
   }
   activeWebLockReleasers.clear();
-  activeWebLockOwnersByKey.clear();
+  activeWebLocksByKey.clear();
+  pendingWebLockReleases.clear();
   inMemoryLocks.clear();
+  pendingAcquireLeases.clear();
   inMemoryPendingIntents.clear();
-  const { storage: local } = getLocalStorageSafe();
-  clearPrefixedStorageKeys(local, LOCK_STORAGE_PREFIX);
-  clearPrefixedStorageKeys(local, PENDING_INTENT_STORAGE_PREFIX);
-  clearPrefixedStorageKeys(getSessionStorageSafe(), LEGACY_UNKNOWN_GUARD_STORAGE_PREFIX);
+
+  const localStorage = getSafeLocalStorage();
+  if (localStorage) {
+    try {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i);
+        if (
+          key &&
+          (key.startsWith(LOCK_STORAGE_PREFIX) || key.startsWith(PENDING_INTENT_STORAGE_PREFIX))
+        ) {
+          keysToRemove.push(key);
+        }
+      }
+      keysToRemove.forEach((key) => localStorage.removeItem(key));
+    } catch {
+      // Ignore storage cleanup errors in tests.
+    }
+  }
 };

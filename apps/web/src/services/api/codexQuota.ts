@@ -6,7 +6,6 @@ import {
   CODEX_USAGE_URL,
 } from '@/utils/quota/constants';
 import { buildCodexUsageRequestHeaders } from '@/utils/quota/codexRequestHeaders';
-import { getStatusFromError } from '@/utils/quota/formatters';
 import {
   normalizeAuthIndex,
   normalizeNumberValue,
@@ -22,17 +21,26 @@ import { createScopedApiRequestConfig, type ApiClientRequestScope } from './clie
 
 export const CODEX_RESET_CREDITS_CONSUME_TIMEOUT_MS = 15_000;
 
-/**
- * Parameters for consuming a specific Codex rate-limit reset credit.
- *
- * Both `creditId` and `redeemRequestId` must be non-empty strings (matching the
- * upstream `openai/codex` non-empty string idempotency contract). UI flows
- * generate RFC 4122 UUID v4 values via `createCodexRedeemRequestId()`.
- */
-export interface ConsumeCodexResetCreditParams {
+export type CodexUsageRequestParams = {
+  authIndex: string;
+  accountId?: string | null;
+  userAgent?: string;
+  requestConfig?: AxiosRequestConfig;
+};
+
+export type CodexUsageRawResult = {
+  result: ApiCallResult;
+  payload: CodexUsagePayload | null;
+};
+
+export type ConsumeCodexResetCreditParams = {
+  file: AuthFileItem;
   creditId: string;
   redeemRequestId: string;
-}
+  t?: TFunction;
+  requestScope?: ApiClientRequestScope;
+  timeoutMs?: number;
+};
 
 export interface ConsumeCodexResetCreditResult {
   statusCode: number | null;
@@ -47,18 +55,6 @@ export interface ConsumeCodexResetCreditResult {
   rawBody?: unknown;
   result?: ApiCallResult;
 }
-
-export type CodexUsageRequestParams = {
-  authIndex: string;
-  accountId?: string | null;
-  userAgent?: string;
-  requestConfig?: AxiosRequestConfig;
-};
-
-export type CodexUsageRawResult = {
-  result: ApiCallResult;
-  payload: CodexUsagePayload | null;
-};
 
 export { buildCodexUsageRequestHeaders };
 
@@ -98,9 +94,18 @@ export const requestCodexUsagePayload = async (
   return payload;
 };
 
+const formatUuidV4Bytes = (bytes: Uint8Array): string => {
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+};
+
 /**
- * Generates an RFC 4122 UUID v4 idempotency key for Codex reset-credit consumption.
- * Uses `crypto.randomUUID()` when available, falling back to `crypto.getRandomValues()`.
+ * Generates an RFC 4122 UUID v4 redeem_request_id for UI-initiated Codex reset credit consumption.
+ * Upstream `openai/codex` accepts any non-empty string `redeem_request_id`, while the UI always
+ * mints a unique UUID v4 per consume intent (falling back to `crypto.getRandomValues` when
+ * `crypto.randomUUID` is unavailable).
  */
 export const createCodexRedeemRequestId = (): string => {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
@@ -109,118 +114,122 @@ export const createCodexRedeemRequestId = (): string => {
   const bytes = new Uint8Array(16);
   if (typeof globalThis.crypto?.getRandomValues === 'function') {
     globalThis.crypto.getRandomValues(bytes);
-  } else {
-    for (let index = 0; index < bytes.length; index += 1) {
-      bytes[index] = Math.floor(Math.random() * 256);
-    }
+    return formatUuidV4Bytes(bytes);
   }
-  // RFC 4122 UUID v4 version (0100) and variant (10xx) bits.
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return formatUuidV4Bytes(bytes);
 };
 
-const asObjectRecord = (value: unknown): Record<string, unknown> | null =>
+const asRecord = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
 
-const parseConsumeJsonBody = (result: ApiCallResult): Record<string, unknown> | null => {
-  const directRecord = asObjectRecord(result.body);
-  if (directRecord) return directRecord;
-  if (typeof result.bodyText === 'string' && result.bodyText.trim()) {
+const parseConsumeResponseBody = (
+  result: ApiCallResult
+): { parsed: Record<string, unknown> | null; rawBody: unknown } => {
+  const bodyRecord = asRecord(result.body);
+  if (bodyRecord) {
+    return { parsed: bodyRecord, rawBody: result.body };
+  }
+  const bodyText = typeof result.bodyText === 'string' ? result.bodyText.trim() : '';
+  if (bodyText) {
     try {
-      return asObjectRecord(JSON.parse(result.bodyText.trim()));
+      const parsedJson = JSON.parse(bodyText);
+      return { parsed: asRecord(parsedJson), rawBody: parsedJson };
     } catch {
-      return null;
+      return { parsed: null, rawBody: result.bodyText };
     }
   }
-  return null;
+  return { parsed: null, rawBody: result.body ?? null };
 };
 
-const extractThrownErrorResponseBody = (
-  err: unknown
-): { bodyRecord: Record<string, unknown> | null; bodyText: string } => {
-  const errRecord = asObjectRecord(err);
-  const responseRecord = asObjectRecord(errRecord?.response);
-  const rawData = responseRecord?.data ?? errRecord?.data;
-  const directRecord = asObjectRecord(rawData);
-  if (directRecord) {
-    let bodyText = '';
-    try {
-      bodyText = JSON.stringify(directRecord);
-    } catch {
-      bodyText = '';
-    }
-    return { bodyRecord: directRecord, bodyText };
-  }
-  if (typeof rawData === 'string') {
-    const trimmed = rawData.trim();
-    if (!trimmed) return { bodyRecord: null, bodyText: '' };
-    try {
-      return { bodyRecord: asObjectRecord(JSON.parse(trimmed)), bodyText: trimmed };
-    } catch {
-      return { bodyRecord: null, bodyText: trimmed };
-    }
-  }
-  return { bodyRecord: null, bodyText: '' };
-};
-
-const UNSUPPORTED_CREDIT_ID_SCHEMA_PATTERN =
-  /(unknown|unrecognized|unexpected|unsupported|extra|additional|not permitted|not allowed|forbidden|disallowed|extra_forbidden|unrecognized_keys|invalid\s+(?:field|param|parameter|property|key|input))/i;
+const UNSUPPORTED_CREDIT_ID_REASON_PATTERN =
+  /\b(?:extra[_\s-]*inputs?|extra[_\s-]*forbid|unknown[_\s-]*(?:field|parameter|property|key)|unrecognized[_\s-]*(?:field|parameter|property|key)|unsupported[_\s-]*(?:field|parameter|property|key)?|unexpected[_\s-]*(?:field|keyword|parameter|property|argument)|not\s+(?:permitted|allowed|supported|recognized)|additional\s+properties|invalid[_\s-]*(?:field|parameter|property)|forbidden[_\s-]*field)\b/i;
 
 const isUnsupportedCreditIdResponse = (
-  statusCode: number,
-  bodyRecord: Record<string, unknown> | null,
+  parsedBody: Record<string, unknown> | null,
   bodyText: string,
   errorMessage: string
 ): boolean => {
-  if (statusCode !== 400 && statusCode !== 422) return false;
-  const parts: string[] = [];
-  if (errorMessage) parts.push(errorMessage);
-  if (bodyText) parts.push(bodyText);
-  if (bodyRecord) {
+  const fragments: string[] = [];
+  if (errorMessage) fragments.push(errorMessage);
+  if (bodyText) fragments.push(bodyText);
+  if (parsedBody) {
     try {
-      parts.push(JSON.stringify(bodyRecord));
+      fragments.push(JSON.stringify(parsedBody));
     } catch {
-      // Ignore non-serializable body.
+      // Ignore non-serializable values.
     }
   }
-  const haystack = parts.join(' ').toLowerCase();
-  if (!haystack.includes('credit_id') && !haystack.includes('creditid')) {
+  const combined = fragments.join(' ');
+  if (!/credit_id|creditid/i.test(combined)) {
     return false;
   }
-  return UNSUPPORTED_CREDIT_ID_SCHEMA_PATTERN.test(haystack);
+  return UNSUPPORTED_CREDIT_ID_REASON_PATTERN.test(combined);
+};
+
+const extractErrorStatusCode = (err: unknown): number | null => {
+  if (!err || typeof err !== 'object') return null;
+  const record = err as {
+    status?: unknown;
+    statusCode?: unknown;
+    response?: { status?: unknown };
+  };
+  const candidate = record.response?.status ?? record.status ?? record.statusCode;
+  return typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0
+    ? candidate
+    : null;
+};
+
+const extractErrorBody = (
+  err: unknown
+): { parsed: Record<string, unknown> | null; bodyText: string; rawBody: unknown } => {
+  if (!err || typeof err !== 'object') {
+    return { parsed: null, bodyText: '', rawBody: undefined };
+  }
+  const record = err as {
+    data?: unknown;
+    details?: unknown;
+    response?: { data?: unknown };
+  };
+  const candidate = record.response?.data ?? record.data ?? record.details;
+  const asObj = asRecord(candidate);
+  if (asObj) {
+    return { parsed: asObj, bodyText: '', rawBody: candidate };
+  }
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (trimmed) {
+      try {
+        const parsedJson = JSON.parse(trimmed);
+        return { parsed: asRecord(parsedJson), bodyText: candidate, rawBody: parsedJson };
+      } catch {
+        return { parsed: null, bodyText: candidate, rawBody: candidate };
+      }
+    }
+  }
+  return { parsed: null, bodyText: '', rawBody: candidate };
 };
 
 /**
- * Consumes an explicit Codex rate-limit reset credit via `/wham/rate-limit-reset-credits/consume`.
+ * Calls upstream `POST /backend-api/wham/rate-limit-reset-credits/consume` with explicit
+ * `credit_id` and `redeem_request_id`.
  *
- * Validates that `creditId` and `redeemRequestId` are non-empty strings (matching
- * upstream's non-empty string contract; UI callers generate RFC 4122 UUID v4 values
- * via `createCodexRedeemRequestId()`), always submits explicit `credit_id`, and
- * never falls back to omitting `credit_id`.
+ * Contract: validates non-empty trimmed `redeemRequestId` (matching upstream `openai/codex`,
+ * which requires a non-empty string rather than restricting callers to UUID syntax) and non-empty
+ * trimmed `creditId`. Never falls back to omitting `credit_id`.
  */
-export const consumeCodexRateLimitResetCredit = async (
-  file: AuthFileItem,
-  params: ConsumeCodexResetCreditParams,
-  t?: TFunction,
-  requestScope?: ApiClientRequestScope
-): Promise<ConsumeCodexResetCreditResult> => {
-  const creditId = typeof params?.creditId === 'string' ? params.creditId.trim() : '';
-  if (!creditId) {
-    throw new Error(t?.('codex_quota.reset_missing_credit_id') ?? 'Missing target Codex reset credit ID');
-  }
-
-  const redeemRequestId =
-    typeof params?.redeemRequestId === 'string' ? params.redeemRequestId.trim() : '';
-  if (!redeemRequestId) {
-    throw new Error(
-      t?.('codex_quota.reset_missing_redeem_request_id') ?? 'Missing Codex reset redeem request ID'
-    );
-  }
-
+export const consumeCodexRateLimitResetCredit = async ({
+  file,
+  creditId,
+  redeemRequestId,
+  t,
+  requestScope,
+  timeoutMs,
+}: ConsumeCodexResetCreditParams): Promise<ConsumeCodexResetCreditResult> => {
   const rawAuthIndex = file['auth_index'] ?? file.authIndex;
   const authIndex = normalizeAuthIndex(rawAuthIndex);
   if (!authIndex) {
@@ -230,15 +239,34 @@ export const consumeCodexRateLimitResetCredit = async (
   if (isCodexChatgptAccountIdInvalid(file)) {
     throw new Error(
       t?.('codex_quota.invalid_account_id') ??
-        'Codex credential has an invalid or conflicting ChatGPT account ID'
+        'Codex credential has a conflicting or invalid ChatGPT account ID'
+    );
+  }
+
+  const requestedCreditId = typeof creditId === 'string' ? creditId.trim() : '';
+  if (!requestedCreditId) {
+    throw new Error(
+      t?.('codex_quota.reset_missing_credit_id') ?? 'Missing required Codex reset credit_id'
+    );
+  }
+
+  const normalizedRedeemRequestId =
+    typeof redeemRequestId === 'string' ? redeemRequestId.trim() : '';
+  if (!normalizedRedeemRequestId) {
+    throw new Error(
+      t?.('codex_quota.reset_missing_redeem_request_id') ?? 'Missing required redeem_request_id'
     );
   }
 
   const accountId = resolveCodexChatgptAccountId(file);
   const scopedConfig = requestScope ? createScopedApiRequestConfig(requestScope) : undefined;
+  const effectiveTimeoutMs =
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : CODEX_RESET_CREDITS_CONSUME_TIMEOUT_MS;
   const requestConfig: AxiosRequestConfig = scopedConfig
-    ? { ...scopedConfig, timeout: CODEX_RESET_CREDITS_CONSUME_TIMEOUT_MS }
-    : { timeout: CODEX_RESET_CREDITS_CONSUME_TIMEOUT_MS };
+    ? { ...scopedConfig, timeout: effectiveTimeoutMs }
+    : { timeout: effectiveTimeoutMs };
 
   let result: ApiCallResult;
   try {
@@ -252,280 +280,155 @@ export const consumeCodexRateLimitResetCredit = async (
           'Content-Type': 'application/json',
         },
         data: JSON.stringify({
-          redeem_request_id: redeemRequestId,
-          credit_id: creditId,
+          redeem_request_id: normalizedRedeemRequestId,
+          credit_id: requestedCreditId,
         }),
       },
       requestConfig
     );
   } catch (err: unknown) {
-    const errRecord = asObjectRecord(err);
-    const errStatus = getStatusFromError(err) ?? getStatusFromError(errRecord?.response);
-    const errorMessage = err instanceof Error ? err.message : String(err ?? 'Request failed');
-    const { bodyRecord, bodyText } = extractThrownErrorResponseBody(err);
-    const errorRecord = asObjectRecord(bodyRecord?.error);
-    const rawCode = normalizeStringValue(bodyRecord?.code ?? errorRecord?.code);
-    const normalizedCode = rawCode ? rawCode.toLowerCase() : undefined;
-    const creditRecord = asObjectRecord(bodyRecord?.credit);
-    const consumedCreditId =
-      normalizeStringValue(
-        creditRecord?.id ?? creditRecord?.credit_id ?? bodyRecord?.credit_id ?? bodyRecord?.creditId
-      ) ?? null;
-    const windowsReset = normalizeNumberValue(
-      bodyRecord?.windows_reset ?? bodyRecord?.windowsReset
-    );
-    const rawBody = bodyRecord ?? (bodyText || undefined);
-
-    if (errStatus && errStatus >= 400 && errStatus < 500) {
-      if (normalizedCode === 'already_redeemed') {
-        return {
-          statusCode: errStatus,
-          outcome: 'already_redeemed',
-          code: 'already_redeemed',
-          redeemRequestId,
-          requestedCreditId: creditId,
-          consumedCreditId,
-          consumedCreditMismatch: Boolean(consumedCreditId && consumedCreditId !== creditId),
-          windowsReset,
-          errorMessage,
-          rawBody,
-        };
-      }
-      if (normalizedCode === 'no_credit' || normalizedCode === 'nothing_to_reset') {
-        return {
-          statusCode: errStatus,
-          outcome: normalizedCode,
-          code: normalizedCode,
-          redeemRequestId,
-          requestedCreditId: creditId,
-          consumedCreditId,
-          consumedCreditMismatch: false,
-          windowsReset,
-          errorMessage,
-          rawBody,
-        };
-      }
-      if (errStatus === 408 || errStatus === 409) {
-        return {
-          statusCode: errStatus,
-          outcome: 'outcome_unknown',
-          code: normalizedCode,
-          redeemRequestId,
-          requestedCreditId: creditId,
-          consumedCreditId,
-          consumedCreditMismatch: false,
-          windowsReset,
-          errorMessage,
-          rawBody,
-        };
-      }
-      if (isUnsupportedCreditIdResponse(errStatus, bodyRecord, bodyText, errorMessage)) {
-        return {
-          statusCode: errStatus,
-          outcome: 'unsupported_credit_id',
-          code: normalizedCode,
-          redeemRequestId,
-          requestedCreditId: creditId,
-          consumedCreditId: null,
-          consumedCreditMismatch: false,
-          windowsReset,
-          errorMessage,
-          rawBody,
-        };
-      }
-      return {
-        statusCode: errStatus,
-        outcome: 'rejected',
-        code: normalizedCode,
-        redeemRequestId,
-        requestedCreditId: creditId,
-        consumedCreditId,
-        consumedCreditMismatch: false,
-        windowsReset,
-        errorMessage,
-        rawBody,
-      };
+    const errorStatus = extractErrorStatusCode(err);
+    const errorMessage = err instanceof Error ? err.message : 'Consume request failed';
+    const {
+      parsed: errorParsed,
+      bodyText: errorBodyText,
+      rawBody: errorRawBody,
+    } = extractErrorBody(err);
+    let outcome: CodexResetConsumeOutcome = 'outcome_unknown';
+    if (
+      (errorStatus === 400 || errorStatus === 422) &&
+      isUnsupportedCreditIdResponse(errorParsed, errorBodyText, errorMessage)
+    ) {
+      outcome = 'unsupported_credit_id';
+    } else if (errorStatus === 401 || errorStatus === 403) {
+      outcome = 'rejected';
     }
-
     return {
-      statusCode: errStatus ?? null,
-      outcome: 'outcome_unknown',
-      code: normalizedCode,
-      redeemRequestId,
-      requestedCreditId: creditId,
-      consumedCreditId,
-      consumedCreditMismatch: false,
-      windowsReset,
-      errorMessage,
-      rawBody,
-    };
-  }
-
-  const hasValidStatusCode =
-    result.hasStatusCode !== false &&
-    typeof result.statusCode === 'number' &&
-    Number.isFinite(result.statusCode) &&
-    result.statusCode > 0;
-  const rawBody = result.body ?? result.bodyText;
-
-  if (!hasValidStatusCode) {
-    return {
-      statusCode: null,
-      outcome: 'outcome_unknown',
-      redeemRequestId,
-      requestedCreditId: creditId,
+      statusCode: errorStatus,
+      outcome,
+      redeemRequestId: normalizedRedeemRequestId,
+      requestedCreditId,
       consumedCreditId: null,
       consumedCreditMismatch: false,
       windowsReset: null,
-      errorMessage: getApiCallErrorMessage(result),
-      rawBody,
-      result,
+      errorMessage,
+      ...(errorRawBody !== undefined ? { rawBody: errorRawBody } : {}),
     };
   }
 
-  const statusCode = result.statusCode;
-  const bodyRecord = parseConsumeJsonBody(result);
-  const errorRecord = asObjectRecord(bodyRecord?.error);
-  const rawCode = normalizeStringValue(bodyRecord?.code ?? errorRecord?.code);
-  const normalizedCode = rawCode ? rawCode.toLowerCase() : undefined;
-  const creditRecord = asObjectRecord(bodyRecord?.credit);
-  const consumedCreditId =
-    normalizeStringValue(
-      creditRecord?.id ?? creditRecord?.credit_id ?? bodyRecord?.credit_id ?? bodyRecord?.creditId
-    ) ?? null;
-  const windowsReset = normalizeNumberValue(bodyRecord?.windows_reset ?? bodyRecord?.windowsReset);
+  const statusCode =
+    result.hasStatusCode === false ||
+    typeof result.statusCode !== 'number' ||
+    !Number.isFinite(result.statusCode) ||
+    result.statusCode <= 0
+      ? null
+      : result.statusCode;
+
+  const { parsed, rawBody } = parseConsumeResponseBody(result);
+  const rawCode = typeof parsed?.code === 'string' ? parsed.code.trim().toLowerCase() : undefined;
+  const creditRecord = asRecord(parsed?.credit);
+  const consumedCreditId = normalizeStringValue(
+    creditRecord?.id ?? parsed?.credit_id ?? parsed?.creditId
+  );
+  const consumedCreditMismatch = Boolean(
+    consumedCreditId && consumedCreditId !== requestedCreditId
+  );
+  const windowsReset = normalizeNumberValue(parsed?.windows_reset ?? parsed?.windowsReset);
+  const errorMessage = getApiCallErrorMessage(result);
+
+  const baseResult = {
+    statusCode,
+    code: rawCode,
+    redeemRequestId: normalizedRedeemRequestId,
+    requestedCreditId,
+    consumedCreditId,
+    consumedCreditMismatch,
+    windowsReset,
+    rawBody,
+    result,
+  };
+
+  if (statusCode === null) {
+    return {
+      ...baseResult,
+      outcome: 'outcome_unknown',
+      errorMessage,
+    };
+  }
 
   if (statusCode >= 200 && statusCode < 300) {
-    if (normalizedCode === 'reset' || normalizedCode === 'already_redeemed') {
+    if (
+      rawCode === 'reset' ||
+      rawCode === 'already_redeemed' ||
+      rawCode === 'nothing_to_reset' ||
+      rawCode === 'no_credit'
+    ) {
       return {
-        statusCode,
-        outcome: normalizedCode,
-        code: normalizedCode,
-        redeemRequestId,
-        requestedCreditId: creditId,
-        consumedCreditId,
-        consumedCreditMismatch: Boolean(consumedCreditId && consumedCreditId !== creditId),
-        windowsReset,
-        rawBody,
-        result,
-      };
-    }
-    if (normalizedCode === 'nothing_to_reset' || normalizedCode === 'no_credit') {
-      return {
-        statusCode,
-        outcome: normalizedCode,
-        code: normalizedCode,
-        redeemRequestId,
-        requestedCreditId: creditId,
-        consumedCreditId,
-        consumedCreditMismatch: false,
-        windowsReset,
-        rawBody,
-        result,
+        ...baseResult,
+        outcome: rawCode,
       };
     }
     return {
-      statusCode,
+      ...baseResult,
       outcome: 'outcome_unknown',
-      code: normalizedCode,
-      redeemRequestId,
-      requestedCreditId: creditId,
-      consumedCreditId,
-      consumedCreditMismatch: false,
-      windowsReset,
-      errorMessage: normalizedCode || getApiCallErrorMessage(result),
-      rawBody,
-      result,
+      errorMessage:
+        rawCode ||
+        t?.('codex_quota.reset_invalid_outcome') ||
+        'Upstream response is missing a valid reset status',
+    };
+  }
+
+  if (statusCode === 408 || statusCode >= 500) {
+    return {
+      ...baseResult,
+      outcome: 'outcome_unknown',
+      errorMessage,
+    };
+  }
+
+  if (statusCode === 409) {
+    if (rawCode === 'already_redeemed' || rawCode === 'no_credit' || rawCode === 'nothing_to_reset') {
+      return {
+        ...baseResult,
+        outcome: rawCode,
+        errorMessage,
+      };
+    }
+    return {
+      ...baseResult,
+      outcome: 'outcome_unknown',
+      errorMessage,
     };
   }
 
   if (statusCode >= 400 && statusCode < 500) {
-    if (normalizedCode === 'already_redeemed') {
+    if (rawCode === 'already_redeemed' || rawCode === 'no_credit' || rawCode === 'nothing_to_reset') {
       return {
-        statusCode,
-        outcome: 'already_redeemed',
-        code: 'already_redeemed',
-        redeemRequestId,
-        requestedCreditId: creditId,
-        consumedCreditId,
-        consumedCreditMismatch: Boolean(consumedCreditId && consumedCreditId !== creditId),
-        windowsReset,
-        rawBody,
-        result,
-      };
-    }
-    if (normalizedCode === 'no_credit' || normalizedCode === 'nothing_to_reset') {
-      return {
-        statusCode,
-        outcome: normalizedCode,
-        code: normalizedCode,
-        redeemRequestId,
-        requestedCreditId: creditId,
-        consumedCreditId,
-        consumedCreditMismatch: false,
-        windowsReset,
-        errorMessage: getApiCallErrorMessage(result),
-        rawBody,
-        result,
-      };
-    }
-    if (statusCode === 408 || statusCode === 409) {
-      return {
-        statusCode,
-        outcome: 'outcome_unknown',
-        code: normalizedCode,
-        redeemRequestId,
-        requestedCreditId: creditId,
-        consumedCreditId,
-        consumedCreditMismatch: false,
-        windowsReset,
-        errorMessage: getApiCallErrorMessage(result),
-        rawBody,
-        result,
-      };
-    }
-    const errorMessage = getApiCallErrorMessage(result);
-    if (isUnsupportedCreditIdResponse(statusCode, bodyRecord, result.bodyText, errorMessage)) {
-      return {
-        statusCode,
-        outcome: 'unsupported_credit_id',
-        code: normalizedCode,
-        redeemRequestId,
-        requestedCreditId: creditId,
-        consumedCreditId: null,
-        consumedCreditMismatch: false,
-        windowsReset,
+        ...baseResult,
+        outcome: rawCode,
         errorMessage,
-        rawBody,
-        result,
+      };
+    }
+    if (
+      (statusCode === 400 || statusCode === 422) &&
+      isUnsupportedCreditIdResponse(parsed, result.bodyText ?? '', errorMessage)
+    ) {
+      return {
+        ...baseResult,
+        outcome: 'unsupported_credit_id',
+        errorMessage,
       };
     }
     return {
-      statusCode,
+      ...baseResult,
       outcome: 'rejected',
-      code: normalizedCode,
-      redeemRequestId,
-      requestedCreditId: creditId,
-      consumedCreditId,
-      consumedCreditMismatch: false,
-      windowsReset,
       errorMessage,
-      rawBody,
-      result,
     };
   }
 
   return {
-    statusCode,
+    ...baseResult,
     outcome: 'outcome_unknown',
-    code: normalizedCode,
-    redeemRequestId,
-    requestedCreditId: creditId,
-    consumedCreditId,
-    consumedCreditMismatch: false,
-    windowsReset,
-    errorMessage: getApiCallErrorMessage(result),
-    rawBody,
-    result,
+    errorMessage,
   };
 };

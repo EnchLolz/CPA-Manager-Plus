@@ -50,10 +50,26 @@ describe('Plan Presentation', () => {
     ['free', 'free', 'Free', 'Free'],
     ['go', 'go', 'Go', 'Go'],
     ['plus', 'plus', 'Plus', 'Plus'],
-    ['prolite', 'pro_5x', 'Pro 5x', 'Pro 5x'],
-    ['pro-lite', 'pro_5x', 'Pro 5x', 'Pro 5x'],
-    ['pro_lite', 'pro_5x', 'Pro 5x', 'Pro 5x'],
-    ['pro', 'pro_20x', 'Pro 20x', 'Pro 20x'],
+    ['prolite', 'pro_100', 'Pro 100', 'Pro 100'],
+    ['pro-lite', 'pro_100', 'Pro 100', 'Pro 100'],
+    ['pro_lite', 'pro_100', 'Pro 100', 'Pro 100'],
+    ['pro_5x', 'pro_100', 'Pro 100', 'Pro 100'],
+    ['pro-5x', 'pro_100', 'Pro 100', 'Pro 100'],
+    ['pro100', 'pro_100', 'Pro 100', 'Pro 100'],
+    ['pro-100', 'pro_100', 'Pro 100', 'Pro 100'],
+    ['pro_100', 'pro_100', 'Pro 100', 'Pro 100'],
+    ['pro', 'pro_200', 'Pro 200', 'Pro 200'],
+    ['pro_20x', 'pro_200', 'Pro 200', 'Pro 200'],
+    ['pro-20x', 'pro_200', 'Pro 200', 'Pro 200'],
+    ['pro200', 'pro_200', 'Pro 200', 'Pro 200'],
+    ['pro-200', 'pro_200', 'Pro 200', 'Pro 200'],
+    ['pro_200', 'pro_200', 'Pro 200', 'Pro 200'],
+    ['promax', 'pro_500', 'Pro 500', 'Pro 500'],
+    ['pro-max', 'pro_500', 'Pro 500', 'Pro 500'],
+    ['pro_max', 'pro_500', 'Pro 500', 'Pro 500'],
+    ['pro500', 'pro_500', 'Pro 500', 'Pro 500'],
+    ['pro-500', 'pro_500', 'Pro 500', 'Pro 500'],
+    ['pro_500', 'pro_500', 'Pro 500', 'Pro 500'],
     ['self_serve_business_prolite', 'business_premium_5x', 'Business 5x', 'Business Premium 5x'],
     [
       'self_serve_business_usage_based',
@@ -135,7 +151,8 @@ describe('Plan Presentation', () => {
   });
 
   it('uses canonical values for filtering and display mode selection', () => {
-    expect(getCanonicalPlanType('codex', 'pro-lite')).toBe('pro_5x');
+    expect(getCanonicalPlanType('codex', 'pro-lite')).toBe('pro_100');
+    expect(getCanonicalPlanType('codex', 'promax')).toBe('pro_500');
     const presentation = getPlanPresentation({
       provider: 'codex',
       planType: 'self_serve_business_prolite',
@@ -183,9 +200,9 @@ describe('Plan Presentation', () => {
       })
     ).toMatchObject({
       rawPlanType: 'PRO',
-      canonicalPlanType: 'pro_20x',
-      shortLabel: 'Pro 20x',
-      fullLabel: 'Pro 20x',
+      canonicalPlanType: 'pro_200',
+      shortLabel: 'Pro 200',
+      fullLabel: 'Pro 200',
       known: true,
     });
   });
@@ -305,5 +322,11 @@ describe('Plan Presentation', () => {
     expect(getPlanPresentation({ provider: 'claude', planType: 'pro', t: zhT })?.shortLabel).toBe('Pro');
     expect(getPlanPresentation({ provider: 'claude', planType: 'team', t: zhT })?.shortLabel).toBe('Team');
     expect(getPlanPresentation({ provider: 'codex', planType: 'free', t: zhT })?.shortLabel).toBe('Free');
+    expect(getPlanPresentation({ provider: 'codex', planType: 'prolite', t: zhT })?.shortLabel).toBe('Pro 100');
+    expect(getPlanPresentation({ provider: 'codex', planType: 'pro', t: zhT })?.shortLabel).toBe('Pro 200');
+    expect(getPlanPresentation({ provider: 'codex', planType: 'promax', t: zhT })?.shortLabel).toBe('Pro 500');
+    expect(getCanonicalPlanType('codex', 'pro')).toBe('pro_200');
+    expect(getCanonicalPlanType('claude', 'pro')).toBe('pro');
+    expect(getCanonicalPlanType('antigravity', 'pro')).toBe('pro');
   });
 });

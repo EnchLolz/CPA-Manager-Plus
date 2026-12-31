@@ -1,0 +1,27 @@
+🚀 <b>12 月 26 日 · v2.0.0-rc.4（v2 第四个候选版）</b>
+
+✨ <b>更新内容</b>
+
+• 新增 Claude OAuth 响应头被动配额采集与 429 共享窗口冷却恢复：列表与详情页可随请求实时更新 5 小时和周额度进度，触发限流自动冷却并在窗口重置后恢复。
+• 打通凭据血缘证据与跨代历史追踪：账号重新授权、替换认证文件或从 1.x 升级后，历史用量、配额周期与运行时状态自动衔接不断层，并提供运维 CLI 核查。
+• 上线可控的在线衍生索引维护控制，同时降低归档清理写锁争用、复用启动校验快照并新增 Codex 标记部分索引（#1514），显著改善大库写入与查询体验。
+• 修复 Codex 空闲 0% 巡检提前锁定 5 小时和周额度重置时间（#1537），隐藏未确认滑动周期的误导性倒计时；对齐 Antigravity 重置预测边界。
+• 持久化并展示通用插件额度说明（如积分余额），刷新页面后进度条左下角不再丢失，并补齐账号列表页自动同步 Codex 与通用插件快照（#1541）。
+• 修复 1.x 含已归档删除记录升级 v2 后历史统计投影持续报错（#1509）并统一总用量与推理 Token 口径；精修用量分析桑基图视觉，增强自更新试运行探针诊断。
+
+⚠️ <b>注意事项</b>
+
+• <b>Beta 与 RC 更新通道均可收到此版本</b>；1.x 生产稳定版与 <code>seakee/cpa-manager-plus:latest</code> 完全不受影响。
+• 升级前请停写并完整备份数据目录、数据库、<code>data.key</code>、配置与认证文件；回退须恢复同一套备份，1.x 用户请按<a href="https://cpamp-docs.seakee.dev/next/">迁移指南</a>操作。
+• RC 仅发布精确镜像标签 <code>2.0.0-rc.4</code> 与 <code>2.0.0-rc.4-full</code>（不更新 <code>:beta</code> / <code>:latest</code>），内置 CPA 继续为 <code>v8.1.29</code>。
+
+🤝 <b>致谢</b>
+
+• <a href="https://github.com/exioz">@exioz</a> - 贡献 Codex 标记读取部分索引优化（#1514）
+• <a href="https://github.com/EwwwzhI">@EwwwzhI</a> - 反馈并协助复现 Codex 空闲 0% 巡检提前锁定重置时间（#1537）
+• <a href="https://github.com/raven-van">@raven-van</a> - 反馈通用插件额度快照刷新后具体额度说明丢失（#1541）
+
+💬 <b>欢迎体验与反馈</b>
+• 问题与建议：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a> · <a href="https://t.me/cpa_mp">Telegram 群</a> · <a href="https://qm.qq.com/q/p75iBd47Xc">QQ 群</a>
+
+📖 <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.4/docs/release-notes/v2.0.0-rc.4-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.4/docs/release-notes/v2.0.0-rc.4-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.4/docs/release-notes/v2.0.0-rc.4-ja.md">日本語</a> · <a href="https://cpamp-docs.seakee.dev/next/">v2 文档</a>

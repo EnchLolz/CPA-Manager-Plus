@@ -8,12 +8,19 @@ import type {
   MonitoringAccountHistoryItem,
   MonitoringAccountWindowUsageItem,
 } from '@/services/api';
+import type { AccountQuotaSnapshotWindow } from '@/services/api/usageService';
 import type { AccountRow } from './accountRows';
 import {
   buildAccountDetailViewModel,
   type AccountDetailQuotaWindowInput,
 } from './accountDetailViewModel';
-import { accountWindowUsageRequestKey } from './accountWindowUsageRows';
+import {
+  accountWindowUsageRequestKey,
+  buildAccountWindowUsageByKey,
+  buildAccountWindowUsageTargetEntries,
+  filterAccountWindowUsageByTargetRanges,
+} from './accountWindowUsageRows';
+import { mergeAccountQuotaSnapshotWindows } from './accountQuotaSnapshots';
 import type { UsageValueRow } from './usageValueRows';
 
 const CODEX_MAIN_SCOPE = { kind: 'family', key: 'codex_main', complete: true } as const;
@@ -131,6 +138,35 @@ const makeForecastWindow = (
   cycleStartMs: 1_000,
   cycleEndMs: 10_000,
   modelScope: { kind: 'all', complete: true },
+  availability: 'active',
+  currentCycle: {
+    id: 2,
+    activationId: 1,
+    state: 'active',
+    scheduledStartMs: 1_000,
+    scheduledEndMs: 10_000,
+    actualStartMs: 1_000,
+    actualEndMs: null,
+    durationSeconds: 9,
+    boundaryAccuracy: 'exact',
+    endReason: '',
+    parentCycleId: null,
+    forecastEligible: true,
+  },
+  previousCycle: {
+    id: 1,
+    activationId: 1,
+    state: 'closed',
+    scheduledStartMs: 0,
+    scheduledEndMs: 1_000,
+    actualStartMs: 0,
+    actualEndMs: 1_000,
+    durationSeconds: 1,
+    boundaryAccuracy: 'exact',
+    endReason: 'scheduled',
+    parentCycleId: null,
+    forecastEligible: true,
+  },
   ...overrides,
 });
 
@@ -244,19 +280,6 @@ const makeMonitoringValue = (
 });
 
 describe('accountDetailViewModel', () => {
-  it('preserves unavailable historical cost without dropping core history', () => {
-    const viewModel = buildAccountDetailViewModel(makeRow(), {
-      history: makeHistory({ total_cost: null }),
-    });
-
-    expect(viewModel.history).toMatchObject({
-      matched: true,
-      totalRequests: 12,
-      totalTokens: 2400,
-      totalCost: null,
-    });
-  });
-
   it('uses the full unified plan label for credential details', () => {
     const viewModel = buildAccountDetailViewModel(
       makeRow({
@@ -479,6 +502,7 @@ describe('accountDetailViewModel', () => {
           total_requests: 2,
           total_tokens: 6_400,
           total_cost: 0.02,
+          last_seen_ms: nowMs,
         }),
       ],
       [
@@ -513,6 +537,21 @@ describe('accountDetailViewModel', () => {
           cycleStartMs: nowMs - 60 * 60 * 1000,
           cycleEndMs: nowMs + 23 * 60 * 60 * 1000,
           modelScope,
+          availability: 'active',
+          currentCycle: {
+            id: 2,
+            activationId: 1,
+            state: 'active',
+            scheduledStartMs: nowMs - 60 * 60 * 1000,
+            scheduledEndMs: nowMs + 23 * 60 * 60 * 1000,
+            actualStartMs: nowMs - 60 * 60 * 1000,
+            actualEndMs: null,
+            durationSeconds: 24 * 60 * 60,
+            boundaryAccuracy: 'exact',
+            endReason: '',
+            parentCycleId: null,
+            forecastEligible: true,
+          },
         },
       ],
       windowUsageByKey,
@@ -1806,7 +1845,7 @@ describe('accountDetailViewModel', () => {
         inspection: {
           source: 'local',
           action: 'reauth',
-          actionReason: 'monitoring.codex_inspection_reason_reauth',
+          actionReason: 'monitoring.xai_inspection_reason_auth_invalid',
           actionStatus: 'pending',
           statusCode: 401,
           usedPercent: null,
@@ -1829,7 +1868,7 @@ describe('accountDetailViewModel', () => {
         {
           key: 'reason',
           labelKey: 'accounts.detail_reason',
-          value: 'monitoring.codex_inspection_reason_reauth',
+          value: 'monitoring.xai_inspection_reason_auth_invalid',
           valueKind: 'i18n',
         },
       ])
@@ -1895,58 +1934,6 @@ describe('accountDetailViewModel', () => {
     });
   });
 
-  it('exposes informational weekly and product windows for unconfirmed xAI plan without degrading health (issue #744)', () => {
-    const row = makeRow({
-      provider: 'xai',
-      fileName: 'xai-issue-744.json',
-      planType: null,
-      quota: {
-        status: 'unknown',
-        remainingPercent: null,
-        usedPercent: null,
-      },
-    });
-    const quotaWindows = [
-      {
-        key: 'credits-period',
-        label: 'Weekly credits',
-        kind: 'weekly' as const,
-        remainingPercent: 98,
-        usedPercent: 2,
-        resetLabel: '2026-09-18T00:00:00Z',
-        resetAtMs: Date.parse('2026-09-18T00:00:00Z'),
-        resetAccuracy: 'exact' as const,
-      },
-      {
-        key: 'product-0-grokbuild',
-        label: 'GrokBuild',
-        kind: 'product' as const,
-        remainingPercent: 98,
-        usedPercent: 2,
-        resetLabel: '2026-09-18T00:00:00Z',
-        resetAtMs: Date.parse('2026-09-18T00:00:00Z'),
-        resetAccuracy: 'exact' as const,
-      },
-    ];
-
-    const viewModel = buildAccountDetailViewModel(row, { quotaWindows });
-
-    expect(viewModel.quota.windows).toHaveLength(2);
-    expect(viewModel.quota.windows[0]).toMatchObject({
-      key: 'credits-period',
-      remainingPercent: 98,
-      usedPercent: 2,
-    });
-    expect(viewModel.quota.windows[1]).toMatchObject({
-      key: 'product-0-grokbuild',
-      remainingPercent: 98,
-      usedPercent: 2,
-    });
-    expect(viewModel.health.status).not.toBe('weekly_exhausted');
-    expect(viewModel.health.status).not.toBe('limited');
-    expect(viewModel.strategy.recommendation).toBeNull();
-  });
-
   it('keeps raw secrets and candidate evidence out of the drawer contract', () => {
     const row = makeRow({
       key: 'secret.codex.json',
@@ -1997,6 +1984,19 @@ describe('accountDetailViewModel', () => {
     expect(serialized).not.toContain('id-token-secret');
     expect(serialized).not.toContain('evidence-secret');
     expect(serialized).not.toContain('failure-body-secret');
+  });
+
+  it('preserves unavailable historical cost without losing matched request or token counts', () => {
+    const viewModel = buildAccountDetailViewModel(makeRow(), {
+      history: makeHistory({ total_cost: null }),
+    });
+
+    expect(viewModel.history).toMatchObject({
+      matched: true,
+      totalRequests: 12,
+      totalTokens: 2400,
+      totalCost: null,
+    });
   });
 
   it('keeps overview activity scoped to matched seven-day monitoring data', () => {
@@ -2055,7 +2055,7 @@ describe('accountDetailViewModel', () => {
         inspection: {
           source: 'server',
           action: 'reauth',
-          actionReason: 'monitoring.codex_inspection_reason_reauth',
+          actionReason: 'monitoring.xai_inspection_reason_auth_invalid',
           actionStatus: 'none',
           statusCode: 401,
           usedPercent: null,
@@ -2092,7 +2092,7 @@ describe('accountDetailViewModel', () => {
         inspection: {
           source: 'server',
           action: 'disable',
-          actionReason: 'monitoring.codex_inspection_reason_disable',
+          actionReason: 'monitoring.xai_inspection_reason_spending_limit_disable',
           actionStatus: 'none',
           statusCode: 429,
           usedPercent: null,
@@ -2753,146 +2753,9 @@ describe('accountDetailViewModel', () => {
       targetTab: 'quota',
     });
   });
+});
 
-  it('keeps Devin plan metadata on identity presentation without attaching devinPlan to quota', () => {
-    const row = makeRow({
-      provider: 'devin',
-      planType: 'Pro',
-      raw: { name: 'devin.json', type: 'devin', authIndex: '0', plan_type: 'Pro' },
-    });
-    const viewModel = buildAccountDetailViewModel(row);
-
-    expect(viewModel.identity.planType).toBe('Pro');
-    expect(viewModel.identity.planPresentation).toMatchObject({
-      rawPlanType: 'Pro',
-      fullLabel: 'Pro',
-    });
-    expect('devinPlan' in viewModel.quota).toBe(false);
-  });
-
-  it('populates current and previous usage and generates forecast for Devin fixed daily quota', () => {
-    const row = makeRow({
-      selectionKey: 'devin.json\x00d-1',
-      provider: 'devin',
-      authIndex: 'd-1',
-    });
-    const nowMs = 1_780_050_000_000;
-    const currentStartMs = 1_780_000_000_000;
-    const currentEndMs = currentStartMs + 86400 * 1000;
-    const previousStartMs = currentStartMs - 86400 * 1000;
-    const previousEndMs = currentStartMs;
-    const modelScope = { kind: 'all' as const, complete: true };
-
-    const currentKey = accountWindowUsageRequestKey(
-      row.selectionKey,
-      'devin:daily',
-      'current',
-      modelScope
-    );
-    const previousKey = accountWindowUsageRequestKey(
-      row.selectionKey,
-      'devin:daily',
-      'previous',
-      modelScope
-    );
-
-    const currentUsage = makeWindowUsage({
-      row_key: row.selectionKey,
-      window_key: 'devin:daily',
-      from_ms: currentStartMs,
-      to_ms: nowMs,
-      matched: true,
-      total_requests: 50,
-      total_tokens: 500_000,
-      total_cost: 5.0,
-      last_seen_ms: nowMs - 1000,
-      sync_status: 'ready',
-      scope_match_status: 'complete',
-    });
-    const previousUsage = makeWindowUsage({
-      row_key: row.selectionKey,
-      window_key: 'devin:daily',
-      from_ms: previousStartMs,
-      to_ms: previousEndMs,
-      matched: true,
-      total_requests: 120,
-      total_tokens: 1_200_000,
-      total_cost: 12.0,
-      last_seen_ms: previousEndMs - 1000,
-      sync_status: 'ready',
-      scope_match_status: 'complete',
-    });
-
-    const windowUsageByKey = new Map<string, MonitoringAccountWindowUsageItem>([
-      [currentKey, currentUsage],
-      [previousKey, previousUsage],
-    ]);
-
-    const viewModel = buildAccountDetailViewModel(row, {
-      quotaWindows: [
-        {
-          key: 'devin:daily',
-          providerWindowId: 'devin:daily',
-          label: 'Daily limit',
-          kind: 'daily',
-          remainingPercent: 80,
-          usedPercent: 20,
-          resetLabel: 'tomorrow',
-          resetAtMs: currentEndMs,
-          resetAccuracy: 'exact',
-          observedAtMs: nowMs,
-          quotaProgressObservedAtMs: nowMs,
-          limitWindowSeconds: 86400,
-          windowMode: 'fixed',
-          cycleStartMs: currentStartMs,
-          cycleEndMs: currentEndMs,
-          modelScope,
-          currentCycle: {
-            id: 2,
-            activationId: 1,
-            state: 'active',
-            scheduledStartMs: currentStartMs,
-            scheduledEndMs: currentEndMs,
-            actualStartMs: currentStartMs,
-            actualEndMs: null,
-            durationSeconds: 86400,
-            boundaryAccuracy: 'exact',
-            endReason: '',
-            parentCycleId: null,
-            forecastEligible: true,
-          },
-          previousCycle: {
-            id: 1,
-            activationId: 1,
-            state: 'closed',
-            scheduledStartMs: previousStartMs,
-            scheduledEndMs: previousEndMs,
-            actualStartMs: previousStartMs,
-            actualEndMs: previousEndMs,
-            durationSeconds: 86400,
-            boundaryAccuracy: 'exact',
-            endReason: 'scheduled',
-            parentCycleId: null,
-            forecastEligible: true,
-          },
-        },
-      ],
-      windowUsageByKey,
-    });
-
-    const window = viewModel.quota.windows[0];
-    expect(window.currentUsage?.matched).toBe(true);
-    expect(window.previousUsage?.matched).toBe(true);
-    expect(window.previousPeriod).toBe('previous');
-    expect(window.forecast).not.toBeNull();
-    expect(window.forecast?.basis).toBe('quota');
-    expect(window.forecast).toMatchObject({
-      basis: 'quota',
-      requests: 250,
-      tokens: 2_500_000,
-      cost: 25.0,
-    });
-  });
+describe('published spend-control diagnostics', () => {
 
   it('shows structured spend-control details without presenting a zero budget as 100% used', () => {
     const resetAtMs = 1_793_491_200_000;
@@ -3000,3 +2863,928 @@ describe('accountDetailViewModel', () => {
   });
 });
 
+describe('SIWC overview credential metadata', () => {
+  it('includes active, invalid, bound, and unbound SIWC states while omitting stale unbound expiry', () => {
+    const expiresIso = '2035-01-01T00:00:00Z';
+    const expiredIso = '2020-01-01T00:00:00Z';
+
+    const activeViewModel = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'codex',
+        raw: {
+          name: 'codex.json',
+          type: 'codex',
+          provider: 'codex',
+          authIndex: '0',
+          siwc_bind_supported: true,
+          siwc_bound: true,
+          use_siwc: true,
+          siwc_status: 'valid',
+          siwc_expires_at: expiresIso,
+        },
+      })
+    );
+
+    expect(activeViewModel.overview.credential.fields).toEqual(
+      expect.arrayContaining([
+        {
+          key: 'siwcStatus',
+          labelKey: 'siwc.detail_status_label',
+          value: 'siwc.active',
+          valueKind: 'i18n',
+        },
+        {
+          key: 'siwcExpiresAt',
+          labelKey: 'siwc.detail_expires_label',
+          value: Date.parse(expiresIso),
+          valueKind: 'timestamp',
+        },
+      ])
+    );
+
+    const invalidViewModel = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'codex',
+        raw: {
+          name: 'codex-invalid.json',
+          type: 'codex',
+          provider: 'codex',
+          authIndex: '0',
+          siwc_bind_supported: true,
+          siwc_bound: true,
+          use_siwc: true,
+          siwc_status: 'invalid',
+          siwc_expires_at: expiredIso,
+        },
+      })
+    );
+
+    expect(invalidViewModel.overview.credential.fields).toEqual(
+      expect.arrayContaining([
+        {
+          key: 'siwcStatus',
+          labelKey: 'siwc.detail_status_label',
+          value: 'siwc.invalid',
+          valueKind: 'i18n',
+        },
+        {
+          key: 'siwcExpiresAt',
+          labelKey: 'siwc.detail_expires_label',
+          value: Date.parse(expiredIso),
+          valueKind: 'timestamp',
+        },
+      ])
+    );
+
+    const boundViewModel = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'codex',
+        raw: {
+          name: 'codex-bound.json',
+          type: 'codex',
+          provider: 'codex',
+          authIndex: '0',
+          siwc_bind_supported: true,
+          siwc_bound: true,
+          use_siwc: false,
+          siwc_expires_at: expiresIso,
+        },
+      })
+    );
+
+    expect(boundViewModel.overview.credential.fields).toEqual(
+      expect.arrayContaining([
+        {
+          key: 'siwcStatus',
+          labelKey: 'siwc.detail_status_label',
+          value: 'siwc.bound',
+          valueKind: 'i18n',
+        },
+        {
+          key: 'siwcExpiresAt',
+          labelKey: 'siwc.detail_expires_label',
+          value: Date.parse(expiresIso),
+          valueKind: 'timestamp',
+        },
+      ])
+    );
+
+    const unboundViewModel = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'codex',
+        raw: {
+          name: 'codex-unbound.json',
+          type: 'codex',
+          provider: 'codex',
+          authIndex: '0',
+          siwcBindSupported: true,
+          siwcBound: false,
+          useSiwc: false,
+          siwcExpiresAt: expiresIso,
+        },
+      })
+    );
+
+    expect(unboundViewModel.overview.credential.fields).toContainEqual({
+      key: 'siwcStatus',
+      labelKey: 'siwc.detail_status_label',
+      value: 'siwc.unbound',
+      valueKind: 'i18n',
+    });
+    expect(
+      unboundViewModel.overview.credential.fields.find((field) => field.key === 'siwcExpiresAt')
+    ).toBeUndefined();
+  });
+
+  it('omits SIWC metadata when siwc_bind_supported is not enabled', () => {
+    const unsupportedCodex = buildAccountDetailViewModel(makeRow({ provider: 'codex' }));
+    const claude = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'claude',
+        raw: {
+          name: 'claude.json',
+          type: 'claude',
+          provider: 'claude',
+          authIndex: '0',
+        },
+      })
+    );
+
+    expect(unsupportedCodex.overview.credential.fields.map((field) => field.key)).not.toContain(
+      'siwcStatus'
+    );
+    expect(claude.overview.credential.fields.map((field) => field.key)).not.toContain(
+      'siwcStatus'
+    );
+  });
+});
+
+describe('pending_absent folding and generalized multi-group overview capacity', () => {
+  it('excludes pending_absent and inactive windows from overview selection and summary when active windows exist, falling back only when zero active exist', () => {
+    const activeFirst = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'wb',
+        quota: {
+          status: 'ok',
+          remainingPercent: 75,
+          usedPercent: 25,
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'daily-active',
+            label: 'Daily Active',
+            kind: 'daily',
+            remainingPercent: 75,
+            usedPercent: 25,
+            resetLabel: '4h',
+            resetAccuracy: 'exact',
+            availability: 'active',
+          },
+          {
+            key: 'stale-pending',
+            label: 'Legacy Bucket',
+            kind: 'weekly',
+            remainingPercent: 0,
+            usedPercent: 100,
+            resetLabel: '2d',
+            resetAccuracy: 'exact',
+            availability: 'pending_absent',
+          },
+          {
+            key: 'stale-inactive',
+            label: 'Retired Bucket',
+            kind: 'monthly',
+            remainingPercent: 0,
+            usedPercent: 100,
+            resetLabel: '10d',
+            resetAccuracy: 'exact',
+            availability: 'inactive',
+          },
+        ],
+      }
+    );
+
+    expect(activeFirst.overview.capacity.kind).toBe('percent');
+    expect(activeFirst.overview.capacity.remainingPercent).toBe(75);
+    expect(activeFirst.overview.capacity.statusLabelKey).toBe('accounts.quota_status_ok');
+    expect(activeFirst.overview.decision.status).toBe('available');
+    // Raw windows stay untouched for AccountQuotaTab
+    expect(activeFirst.quota.windows.map((w) => w.availability)).toEqual([
+      'active',
+      'pending_absent',
+      'inactive',
+    ]);
+
+    const onlyUnavailable = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'wb',
+        quota: {
+          status: 'exhausted',
+          remainingPercent: 0,
+          usedPercent: 100,
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'stale-only',
+            label: 'Legacy Only',
+            kind: 'daily',
+            remainingPercent: 0,
+            usedPercent: 100,
+            resetLabel: '2d',
+            resetAccuracy: 'exact',
+            availability: 'pending_absent',
+          },
+        ],
+      }
+    );
+
+    expect(onlyUnavailable.overview.capacity.remainingPercent).toBe(0);
+    expect(onlyUnavailable.overview.capacity.statusLabelKey).toBe('accounts.quota_status_exhausted');
+  });
+
+  it('generalizes group_availability aggregation to any multi-group provider with distinct groups while keeping single-group providers in percent mode', () => {
+    const multiGroupPlugin = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'wb',
+        quota: {
+          status: 'ok',
+          remainingPercent: null,
+          usedPercent: null,
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'chat-daily',
+            label: 'Chat',
+            groupLabel: 'Chat Tier',
+            kind: 'daily',
+            remainingPercent: 80,
+            usedPercent: 20,
+            resetLabel: '3h',
+            resetAccuracy: 'exact',
+            availability: 'active',
+          },
+          {
+            key: 'agent-weekly',
+            label: 'Agent',
+            groupLabel: 'Agent Tier',
+            kind: 'weekly',
+            remainingPercent: 0,
+            usedPercent: 100,
+            resetLabel: '2d',
+            resetAccuracy: 'exact',
+            availability: 'active',
+          },
+          {
+            key: 'retired-group',
+            label: 'Retired',
+            groupLabel: 'Retired Tier',
+            kind: 'monthly',
+            remainingPercent: 0,
+            usedPercent: 100,
+            resetLabel: '9d',
+            resetAccuracy: 'exact',
+            availability: 'pending_absent',
+          },
+        ],
+      }
+    );
+
+    expect(multiGroupPlugin.overview.capacity).toMatchObject({
+      kind: 'group_availability',
+      statusLabelKey: 'accounts.health_partial',
+      availableGroupCount: 1,
+      totalGroupCount: 2,
+    });
+
+    const singleGroupPlugin = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'wb',
+        quota: {
+          status: 'ok',
+          remainingPercent: 60,
+          usedPercent: 40,
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'w1',
+            label: '5h',
+            groupLabel: 'Main',
+            kind: 'five_hour',
+            remainingPercent: 60,
+            usedPercent: 40,
+            resetLabel: '1h',
+            resetAccuracy: 'exact',
+          },
+          {
+            key: 'w2',
+            label: 'Weekly',
+            groupLabel: 'Main',
+            kind: 'weekly',
+            remainingPercent: 85,
+            usedPercent: 15,
+            resetLabel: '4d',
+            resetAccuracy: 'exact',
+          },
+        ],
+      }
+    );
+
+    expect(singleGroupPlugin.overview.capacity.kind).toBe('percent');
+    expect(singleGroupPlugin.overview.capacity.remainingPercent).toBe(60);
+  });
+
+  it('derives overview remainingPercent from active merged groups rather than stale row.quota.remainingPercent', () => {
+    const viewModel = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'wb',
+        quota: {
+          status: 'exhausted',
+          remainingPercent: 0,
+          usedPercent: 100,
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'chat-daily',
+            label: 'Chat',
+            groupLabel: 'Chat Tier',
+            kind: 'daily',
+            remainingPercent: 65,
+            usedPercent: 35,
+            resetLabel: '3h',
+            resetAccuracy: 'exact',
+            availability: 'active',
+          },
+          {
+            key: 'agent-weekly',
+            label: 'Agent',
+            groupLabel: 'Agent Tier',
+            kind: 'weekly',
+            remainingPercent: 80,
+            usedPercent: 20,
+            resetLabel: '2d',
+            resetAccuracy: 'exact',
+            availability: 'active',
+          },
+        ],
+      }
+    );
+
+    expect(viewModel.overview.capacity).toMatchObject({
+      kind: 'group_availability',
+      statusLabelKey: 'accounts.quota_status_ok',
+      remainingPercent: 80,
+      availableGroupCount: 2,
+      totalGroupCount: 2,
+    });
+  });
+
+  it('exposes Antigravity validation and appeal action links without overriding validation errors with generic 403 guidance', () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=abc123';
+    const appealUrl = 'https://forms.gle/exampleAppeal123';
+
+    const viewModel = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'antigravity',
+        tosAppealUrl: appealUrl,
+        quota: {
+          status: 'error',
+          error: 'Verify your account to continue.',
+          errorStatus: 403,
+          validation: { url: verifyUrl, kind: 'validation' },
+        },
+      })
+    );
+
+    expect(viewModel.quota.actionLink).toEqual({ url: verifyUrl, kind: 'validation' });
+    expect(viewModel.overview.decision.actionLink).toEqual({ url: verifyUrl, kind: 'validation' });
+    expect(viewModel.overview.recentStatus.actionLink).toEqual({ url: appealUrl, kind: 'appeal' });
+    expect(viewModel.quota.diagnostics.find((field) => field.key === 'errorGuidance')).toBeUndefined();
+  });
+
+  it('surfaces a 403 VALIDATION_REQUIRED link from statusMessage alone and suppresses stale tosAppealUrl after newer positive evidence', () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=status123';
+    const appealUrl = 'https://forms.gle/exampleAppeal123';
+
+    const statusOnlyView = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'antigravity',
+        statusMessage: `HTTP 403 VALIDATION_REQUIRED: Verify your account to continue (${verifyUrl})`,
+        updatedAtMs: 1_700_000_000_000,
+      })
+    );
+    expect(statusOnlyView.overview.recentStatus.statusMessage).toContain('VALIDATION_REQUIRED');
+    expect(statusOnlyView.overview.recentStatus.actionLink).toEqual({
+      url: verifyUrl,
+      kind: 'validation',
+    });
+    expect(statusOnlyView.overview.decision.actionLink).toEqual({
+      url: verifyUrl,
+      kind: 'validation',
+    });
+
+    const recoveredView = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'antigravity',
+        statusMessage: 'HTTP 403 TOS_VIOLATION',
+        tosAppealUrl: appealUrl,
+        updatedAtMs: 1_700_000_000_000,
+        quota: {
+          status: 'ok',
+          remainingPercent: 80,
+          usedPercent: 20,
+          fetchedAtMs: 1_700_000_060_000,
+        },
+      })
+    );
+    expect(recoveredView.overview.recentStatus.statusMessage).toBe('');
+    expect(recoveredView.overview.recentStatus.actionLink).toBeUndefined();
+    expect(recoveredView.overview.decision.actionLink).toBeUndefined();
+  });
+
+  it('classifies localized 403 validation errors, gates recovered quota/transient action links, and scopes patterns to Antigravity', () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=localized123';
+
+    const localizedQuotaValidation = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'antigravity',
+        quota: {
+          status: 'error',
+          error: '请验证账号以继续。',
+          errorStatus: 403,
+          failedAtMs: 1_700_000_000_000,
+          validation: { url: verifyUrl, kind: 'validation' },
+        },
+      })
+    );
+    expect(localizedQuotaValidation.overview.decision.status).toBe('reauth');
+    expect(localizedQuotaValidation.overview.decision.actionLink).toEqual({
+      url: verifyUrl,
+      kind: 'validation',
+    });
+
+    const recoveredAfterQuotaValidation = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'antigravity',
+        quota: {
+          status: 'error',
+          error: 'Verify your account to continue.',
+          errorStatus: 403,
+          failedAtMs: 1_700_000_000_000,
+          validation: { url: verifyUrl, kind: 'validation' },
+        },
+      }),
+      {
+        history: {
+          row_key: 'antigravity-row',
+          account_key: 'antigravity-row',
+          matched: true,
+          sync_status: 'ready',
+          total_requests: 1,
+          success_calls: 1,
+          failure_calls: 0,
+          success_rate: 100,
+          total_tokens: 100,
+          total_cost: 0,
+          first_seen_ms: 1_700_000_120_000,
+          last_seen_ms: 1_700_000_120_000,
+          latest_request: {
+            timestamp_ms: 1_700_000_120_000,
+            failed: false,
+          },
+        },
+      }
+    );
+    expect(recoveredAfterQuotaValidation.overview.decision.status).toBe('available');
+    expect(recoveredAfterQuotaValidation.overview.decision.actionLink).toBeUndefined();
+    expect(recoveredAfterQuotaValidation.quota.actionLink).toBeUndefined();
+    expect(recoveredAfterQuotaValidation.quota.error).toBeUndefined();
+    expect(recoveredAfterQuotaValidation.quota.validation).toBeUndefined();
+
+    const recoveredTransientStatus = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'antigravity',
+        statusMessage: `HTTP 503 upstream: {"validation_url":"${verifyUrl}"}`,
+        updatedAtMs: 1_700_000_000_000,
+      }),
+      {
+        history: {
+          row_key: 'antigravity-row',
+          account_key: 'antigravity-row',
+          matched: true,
+          sync_status: 'ready',
+          total_requests: 1,
+          success_calls: 1,
+          failure_calls: 0,
+          success_rate: 100,
+          total_tokens: 100,
+          total_cost: 0,
+          first_seen_ms: 1_700_000_120_000,
+          last_seen_ms: 1_700_000_120_000,
+          latest_request: {
+            timestamp_ms: 1_700_000_120_000,
+            failed: false,
+          },
+        },
+      }
+    );
+    expect(recoveredTransientStatus.overview.recentStatus.statusMessage).toContain('HTTP 503');
+    expect(recoveredTransientStatus.overview.recentStatus.actionLink).toBeUndefined();
+
+    const nonAntigravity400 = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'codex',
+        statusMessage: 'HTTP 400 VALIDATION_REQUIRED: invalid input field',
+      })
+    );
+    expect(nonAntigravity400.overview.decision.status).not.toBe('reauth');
+  });
+
+  it('exposes accountingCycle, forecastSegment, forecastRemaining, forecastObservedAtMs, and coverageIncomplete on AccountDetailQuotaWindow', () => {
+    const row = makeRow({ provider: 'claude' });
+    const startMs = Date.parse('2026-12-20T00:00:00Z');
+    const refillAtMs = Date.parse('2026-12-22T00:00:00Z');
+    const obsMs = Date.parse('2026-12-22T01:00:00Z');
+    const nowMs = Date.parse('2026-12-22T02:00:00Z');
+    const endMs = Date.parse('2026-12-27T00:00:00Z');
+    const accountingCycle = {
+      startMs,
+      endMs,
+      refillCount: 1,
+      complete: true,
+      lastRefillAtMs: refillAtMs,
+    };
+    const forecastSegment = {
+      startMs: refillAtMs,
+      baselineObservedAtMs: refillAtMs,
+      baselineUsedPercent: 5,
+      observedAtMs: obsMs,
+      usedPercent: 25,
+      transitionKind: 'quota_refill' as const,
+      eligible: true,
+    };
+    const windowUsageByKey = new Map<string, MonitoringAccountWindowUsageItem>([
+      [
+        accountWindowUsageRequestKey(row.selectionKey, 'seven-day', 'current'),
+        makeWindowUsage({
+          row_key: row.selectionKey,
+          window_key: 'seven-day',
+          from_ms: startMs,
+          to_ms: nowMs,
+          total_requests: 100,
+          total_tokens: 1_000_000,
+          total_cost: 10,
+          last_seen_ms: obsMs,
+        }),
+      ],
+      [
+        accountWindowUsageRequestKey(row.selectionKey, 'seven-day', 'current', undefined, 'observed'),
+        makeWindowUsage({
+          row_key: row.selectionKey,
+          window_key: 'seven-day',
+          from_ms: startMs,
+          to_ms: obsMs + 1,
+          total_requests: 100,
+          total_tokens: 1_000_000,
+          total_cost: 10,
+          last_seen_ms: obsMs,
+        }),
+      ],
+      [
+        accountWindowUsageRequestKey(row.selectionKey, 'seven-day', 'current', undefined, 'segment'),
+        makeWindowUsage({
+          row_key: row.selectionKey,
+          window_key: 'seven-day',
+          from_ms: refillAtMs + 1,
+          to_ms: obsMs + 1,
+          total_requests: 20,
+          total_tokens: 200_000,
+          total_cost: 2,
+          last_seen_ms: obsMs,
+        }),
+      ],
+    ]);
+
+    const viewModel = buildAccountDetailViewModel(row, {
+      quotaWindows: [
+        makeForecastWindow({
+          key: 'seven-day',
+          providerWindowId: 'seven-day',
+          usedPercent: 25,
+          remainingPercent: 75,
+          observedAtMs: obsMs,
+          quotaProgressObservedAtMs: obsMs,
+          cycleStartMs: refillAtMs,
+          cycleEndMs: endMs,
+          resetAtMs: endMs,
+          currentCycle: {
+            id: 2,
+            activationId: 1,
+            state: 'active',
+            scheduledStartMs: startMs,
+            scheduledEndMs: endMs,
+            actualStartMs: refillAtMs,
+            actualEndMs: null,
+            durationSeconds: 7 * 24 * 3600,
+            boundaryAccuracy: 'exact',
+            endReason: '',
+            parentCycleId: 1,
+            forecastEligible: true,
+          },
+          accountingCycle,
+          forecastSegment,
+        }),
+      ],
+      windowUsageByKey,
+    });
+
+    const detailWindow = viewModel.quota.windows[0];
+    expect(detailWindow.accountingCycle).toEqual(accountingCycle);
+    expect(detailWindow.forecastSegment).toEqual(forecastSegment);
+    expect(detailWindow.forecastState).toBe('ready');
+    expect(detailWindow.forecastObservedAtMs).toBe(obsMs);
+    expect(detailWindow.forecast).toEqual({
+      requests: 175,
+      tokens: 1_750_000,
+      cost: 17.5,
+      basis: 'segment_delta',
+    });
+    expect(detailWindow.forecastRemaining).toEqual({
+      requests: 75,
+      tokens: 750_000,
+      cost: 7.5,
+    });
+
+    // coverage_incomplete propagates to currentUsage and suppresses forecast.
+    const incompleteMap = new Map(windowUsageByKey);
+    const currentKey = accountWindowUsageRequestKey(row.selectionKey, 'seven-day', 'current');
+    incompleteMap.set(currentKey, {
+      ...incompleteMap.get(currentKey)!,
+      coverage_incomplete: true,
+    });
+    const incompleteWindow = buildAccountDetailViewModel(row, {
+      quotaWindows: [
+        makeForecastWindow({
+          key: 'seven-day',
+          providerWindowId: 'seven-day',
+          usedPercent: 25,
+          remainingPercent: 75,
+          observedAtMs: obsMs,
+          quotaProgressObservedAtMs: obsMs,
+          cycleStartMs: refillAtMs,
+          cycleEndMs: endMs,
+          resetAtMs: endMs,
+          currentCycle: {
+            id: 2,
+            activationId: 1,
+            state: 'active',
+            scheduledStartMs: startMs,
+            scheduledEndMs: endMs,
+            actualStartMs: refillAtMs,
+            actualEndMs: null,
+            durationSeconds: 7 * 24 * 3600,
+            boundaryAccuracy: 'exact',
+            endReason: '',
+            parentCycleId: 1,
+            forecastEligible: true,
+          },
+          accountingCycle,
+          forecastSegment,
+        }),
+      ],
+      windowUsageByKey: incompleteMap,
+    }).quota.windows[0];
+    expect(incompleteWindow.currentUsage?.coverageIncomplete).toBe(true);
+    expect(incompleteWindow.forecast).toBeNull();
+    expect(incompleteWindow.forecastRemaining).toBeNull();
+    expect(incompleteWindow.forecastObservedAtMs).toBeNull();
+  });
+
+  it('surfaces history_only previous usage through the snapshot->target->detail consumer pipeline, blocks forecast fallback, and drops it after revocation', () => {
+    const row = makeRow({
+      fileName: 'claude-linked.json',
+      provider: 'claude',
+      accountLabel: 'linked@example.com',
+    });
+    const startMs = Date.parse('2026-12-20T00:00:00Z');
+    const endMs = Date.parse('2026-12-27T00:00:00Z');
+    const histStartMs = Date.parse('2026-12-13T00:00:00Z');
+    const histEndMs = Date.parse('2026-12-20T00:00:00Z');
+    const obsMs = Date.parse('2026-12-20T02:00:00Z');
+    const nowMs = Date.parse('2026-12-20T03:00:00Z');
+
+    const baseSnapshot: AccountQuotaSnapshotWindow = {
+      provider_window_id: 'seven-day',
+      window_kind: 'weekly',
+      window_mode: 'fixed',
+      model_scope_kind: 'all',
+      source: 'api_query',
+      observed_at_ms: obsMs,
+      boundary_accuracy: 'exact',
+      cycle_start_ms: startMs,
+      cycle_end_ms: endMs,
+      duration_seconds: 7 * 24 * 3600,
+      used_percent: 0,
+      remaining_percent: 100,
+      stale: false,
+      availability: 'active',
+      current_cycle: {
+        id: 2,
+        activation_id: 1,
+        state: 'active',
+        scheduled_start_ms: startMs,
+        scheduled_end_ms: endMs,
+        actual_start_ms: startMs,
+        duration_seconds: 7 * 24 * 3600,
+        boundary_accuracy: 'exact',
+        forecast_eligible: true,
+      },
+      accounting_cycle: {
+        start_ms: startMs,
+        end_ms: endMs,
+        refill_count: 0,
+        complete: true,
+      },
+      forecast_segment: {
+        start_ms: startMs,
+        baseline_observed_at_ms: startMs,
+        baseline_used_percent: 0,
+        observed_at_ms: obsMs,
+        used_percent: 0,
+        transition_kind: 'scheduled',
+        eligible: true,
+      },
+    };
+    const linkedSnapshot: AccountQuotaSnapshotWindow = {
+      ...baseSnapshot,
+      previous_cycle: {
+        id: 1,
+        activation_id: 9,
+        state: 'closed',
+        scheduled_start_ms: histStartMs,
+        scheduled_end_ms: histEndMs,
+        actual_start_ms: histStartMs,
+        actual_end_ms: histEndMs,
+        duration_seconds: 7 * 24 * 3600,
+        boundary_accuracy: 'exact',
+        end_reason: 'early_reset',
+        forecast_eligible: false,
+        history_only: true,
+      },
+    };
+
+    const [linkedDef] = mergeAccountQuotaSnapshotWindows([], [linkedSnapshot], {
+      provider: 'claude',
+    });
+    const linkedTargets = buildAccountWindowUsageTargetEntries(
+      [row],
+      new Map([[row.selectionKey, [linkedDef]]]),
+      nowMs
+    );
+    const linkedPrevTarget = linkedTargets.find((entry) => entry.period === 'previous');
+    expect(linkedPrevTarget?.target.from_ms).toBe(histStartMs);
+    expect(linkedPrevTarget?.target.to_ms).toBe(histEndMs);
+
+    const linkedUsageItems: MonitoringAccountWindowUsageItem[] = linkedTargets.map((entry) =>
+      makeWindowUsage({
+        request_key: entry.requestKey,
+        row_key: row.selectionKey,
+        window_key: entry.windowKey,
+        provider_window_id: entry.providerWindowId,
+        period: entry.period,
+        from_ms: entry.target.from_ms,
+        to_ms: entry.target.to_ms,
+        total_requests: entry.period === 'previous' ? 240 : 0,
+        total_tokens: entry.period === 'previous' ? 2_400_000 : 0,
+        total_cost: entry.period === 'previous' ? 24 : 0,
+        last_seen_ms: entry.period === 'previous' ? histEndMs - 1_000 : null,
+      })
+    );
+    const linkedUsageByKey = filterAccountWindowUsageByTargetRanges(
+      linkedTargets,
+      buildAccountWindowUsageByKey(linkedTargets, linkedUsageItems)
+    );
+    const toDetailWindowInput = (
+      def: typeof linkedDef
+    ): AccountDetailQuotaWindowInput => ({
+      ...def.display,
+      key: def.key,
+      providerWindowId: def.providerWindowId,
+      fromMs: def.cycleStartMs,
+      toMs: def.cycleEndMs,
+      observationSource: def.observationSource,
+      observedAtMs: def.observedAtMs,
+      quotaProgressObservedAtMs: def.quotaProgressObservedAtMs,
+      windowMode: def.windowMode,
+      cycleStartMs: def.cycleStartMs,
+      cycleEndMs: def.cycleEndMs,
+      limitWindowSeconds: def.durationSeconds,
+      modelScope: def.modelScope,
+      boundaryAccuracy: def.boundaryAccuracy,
+      stale: def.stale,
+      availability: def.availability,
+      currentCycle: def.currentCycle,
+      previousCycle: def.previousCycle,
+      accountingCycle: def.accountingCycle,
+      forecastSegment: def.forecastSegment,
+    });
+
+    const linkedDetailWindow = buildAccountDetailViewModel(row, {
+      quotaWindows: [toDetailWindowInput(linkedDef)],
+      windowUsageByKey: linkedUsageByKey,
+    }).quota.windows[0];
+    expect(linkedDetailWindow.previousUsage).toMatchObject({
+      fromMs: histStartMs,
+      toMs: histEndMs,
+      totalRequests: 240,
+      totalTokens: 2_400_000,
+      totalCost: 24,
+    });
+    expect(linkedDetailWindow.forecast).toBeNull();
+    expect(linkedDetailWindow.forecastState).toBe('insufficient_evidence');
+
+    // Revoke link: snapshot omits previous_cycle even at the same observed_at_ms.
+    const [revokedDef] = mergeAccountQuotaSnapshotWindows([linkedDef], [baseSnapshot], {
+      provider: 'claude',
+    });
+    expect(revokedDef.previousCycle).toBeNull();
+    const revokedTargets = buildAccountWindowUsageTargetEntries(
+      [row],
+      new Map([[row.selectionKey, [revokedDef]]]),
+      nowMs
+    );
+    expect(revokedTargets.some((entry) => entry.period === 'previous')).toBe(false);
+
+    const revokedFilteredUsage = filterAccountWindowUsageByTargetRanges(
+      revokedTargets,
+      linkedUsageByKey
+    );
+    const revokedDetailWindow = buildAccountDetailViewModel(row, {
+      quotaWindows: [toDetailWindowInput(revokedDef)],
+      windowUsageByKey: revokedFilteredUsage,
+    }).quota.windows[0];
+    expect(revokedDetailWindow.previousUsage).toBeNull();
+    expect(revokedDetailWindow.forecast).toBeNull();
+
+    // Even with an unfiltered stale cache map, revoked previous usage must stay hidden.
+    const revokedStaleCacheDetailWindow = buildAccountDetailViewModel(row, {
+      quotaWindows: [toDetailWindowInput(revokedDef)],
+      windowUsageByKey: linkedUsageByKey,
+    }).quota.windows[0];
+    expect(revokedStaleCacheDetailWindow.previousUsage).toBeNull();
+    expect(revokedStaleCacheDetailWindow.forecast).toBeNull();
+  });
+
+  it('hides dated quota-refresh auth errors superseded by authenticationAtMs in the detail quota tab while keeping undated 401 and quota 429 errors visible', () => {
+    const stale401Detail = buildAccountDetailViewModel(
+      makeRow({
+        authenticationAtMs: 5_000,
+        quota: {
+          status: 'error',
+          error: 'HTTP 401 token_revoked',
+          errorStatus: 401,
+          failedAtMs: 4_000,
+        },
+      })
+    );
+    expect(stale401Detail.quota.error).toBeUndefined();
+    expect(stale401Detail.quota.errorStatus).toBeUndefined();
+
+    const undated401Detail = buildAccountDetailViewModel(
+      makeRow({
+        authenticationAtMs: 5_000,
+        quota: {
+          status: 'error',
+          error: 'HTTP 401 unauthorized',
+          errorStatus: 401,
+          failedAtMs: undefined,
+        },
+      })
+    );
+    expect(undated401Detail.quota.error).toBe('HTTP 401 unauthorized');
+    expect(undated401Detail.quota.errorStatus).toBe(401);
+
+    const quota429Detail = buildAccountDetailViewModel(
+      makeRow({
+        authenticationAtMs: 5_000,
+        quota: {
+          status: 'error',
+          error: 'HTTP 429 quota_exceeded',
+          errorStatus: 429,
+          failedAtMs: 4_000,
+        },
+      })
+    );
+    expect(quota429Detail.quota.error).toBe('HTTP 429 quota_exceeded');
+    expect(quota429Detail.quota.errorStatus).toBe(429);
+  });
+});

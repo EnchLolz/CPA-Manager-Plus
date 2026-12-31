@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
@@ -646,6 +647,95 @@ func TestStoreAPIKeyAliasesActiveHashesMigration(t *testing.T) {
 		{APIKeyHash: newHash, Alias: "team-b"},
 	}, []string{newHash, activeHash}, true); err == nil || err.Error() != "api key alias already exists" {
 		t.Fatalf("active conflict should be rejected, got err = %v", err)
+	}
+}
+
+func TestStoreDerivedMaintenanceGuardsNilCanceledAndStoppedState(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	// Nil and already-canceled contexts must not spawn or register maintenance waiters.
+	var nilCtx context.Context
+	st.StartDerivedMaintenance(nilCtx)
+	canceledCtx, cancelImmediately := context.WithCancel(context.Background())
+	cancelImmediately()
+	st.StartDerivedMaintenance(canceledCtx)
+
+	st.derivedMaintenanceMu.Lock()
+	initialWaiters := len(st.derivedMaintenanceWGs)
+	st.derivedMaintenanceMu.Unlock()
+	if initialWaiters != 0 {
+		t.Fatalf("waiters after nil/canceled StartDerivedMaintenance = %d, want 0", initialWaiters)
+	}
+
+	liveCtx, cancelLive := context.WithCancel(context.Background())
+	st.StartDerivedMaintenance(liveCtx)
+	st.derivedMaintenanceMu.Lock()
+	activeWaiters := len(st.derivedMaintenanceWGs)
+	st.derivedMaintenanceMu.Unlock()
+	if activeWaiters != 1 {
+		t.Fatalf("waiters after live StartDerivedMaintenance = %d, want 1", activeWaiters)
+	}
+
+	cancelLive()
+	st.WaitDerivedMaintenance()
+
+	// Post-stop StartDerivedMaintenance with a fresh live context must be a no-op.
+	postStopCtx, cancelPostStop := context.WithCancel(context.Background())
+	defer cancelPostStop()
+	st.StartDerivedMaintenance(postStopCtx)
+	st.derivedMaintenanceMu.Lock()
+	stopped := st.derivedMaintenanceStopped
+	postStopWaiters := len(st.derivedMaintenanceWGs)
+	st.derivedMaintenanceMu.Unlock()
+	if !stopped || postStopWaiters != 0 {
+		t.Fatalf("post-stop state = (stopped=%v, waiters=%d), want (true, 0)", stopped, postStopWaiters)
+	}
+	st.WaitDerivedMaintenance()
+}
+
+func TestStoreSetDerivedMaintenanceInitialDelay(t *testing.T) {
+	var nilStore *Store
+	nilStore.SetDerivedMaintenanceInitialDelay(time.Second)
+
+	st, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	st.SetDerivedMaintenanceInitialDelay(-5 * time.Second)
+	st.derivedMaintenanceMu.Lock()
+	clamped := st.derivedMaintenanceInitialDelay
+	st.derivedMaintenanceMu.Unlock()
+	if clamped != 0 {
+		t.Fatalf("clamped derivedMaintenanceInitialDelay = %v, want 0", clamped)
+	}
+
+	st.SetDerivedMaintenanceInitialDelay(time.Hour)
+	st.derivedMaintenanceMu.Lock()
+	stored := st.derivedMaintenanceInitialDelay
+	st.derivedMaintenanceMu.Unlock()
+	if stored != time.Hour {
+		t.Fatalf("stored derivedMaintenanceInitialDelay = %v, want 1h", stored)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	st.StartDerivedMaintenance(ctx)
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		st.WaitDerivedMaintenance()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitDerivedMaintenance hung waiting for canceled initialDelay")
 	}
 }
 

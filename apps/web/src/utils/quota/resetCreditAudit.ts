@@ -1,26 +1,23 @@
 import type {
   CodexResetConsumeOutcome,
+  CodexResetCreditSelectionBlockReason,
   CodexResetCreditSelectionMode,
   CodexResetUnknownReconciliationStatus,
 } from '@/types';
 
-export const CODEX_RESET_CREDIT_AUDIT_MAX_ENTRIES = 50;
-const AUDIT_STORAGE_KEY = 'cpamp:codex-reset-credit-audit';
-const MAX_AUDIT_TEXT_LENGTH = 240;
+const AUDIT_STORAGE_KEY = 'cpamp:codex-reset-credit-audit:v1';
+const MAX_AUDIT_ENTRIES = 50;
+const MAX_DETAIL_LENGTH = 240;
+
+export type CodexResetAuditGatewayStatus = 'not_attempted' | 'succeeded' | 'failed' | 'skipped';
+export type CodexResetAuditCooldownStatus = 'not_attempted' | 'succeeded' | 'failed' | 'skipped';
 
 export type CodexResetCreditAuditOutcome =
   | CodexResetConsumeOutcome
-  | 'aborted'
-  | 'verification_failed'
-  | 'revalidation_failed'
-  | 'locked';
-
-export type CodexResetCreditAuditReconciliationStatus =
-  | CodexResetUnknownReconciliationStatus
-  | 'not_needed'
-  | 'failed';
-
-export type CodexResetCreditAuditSideEffectStatus = 'skipped' | 'success' | 'failed';
+  | CodexResetCreditSelectionBlockReason
+  | 'cancelled'
+  | 'lock_busy'
+  | 'verify_failed';
 
 export interface CodexResetCreditAuditEntry {
   timestampIso: string;
@@ -30,167 +27,161 @@ export interface CodexResetCreditAuditEntry {
   creditId: string | null;
   consumedCreditId: string | null;
   redeemRequestId: string | null;
-  selectionMode: CodexResetCreditSelectionMode;
+  selectionMode: CodexResetCreditSelectionMode | null;
   selectedWasEarliest: boolean | null;
   outcome: CodexResetCreditAuditOutcome;
-  reconciliationStatus: CodexResetCreditAuditReconciliationStatus;
-  gatewayResetStatus: CodexResetCreditAuditSideEffectStatus;
-  managerCooldownStatus: CodexResetCreditAuditSideEffectStatus;
-  reason?: string | null;
+  reconciliationStatus: CodexResetUnknownReconciliationStatus | null;
+  gatewayResetStatus: CodexResetAuditGatewayStatus;
+  managerCooldownStatus: CodexResetAuditCooldownStatus;
+  detail: string | null;
 }
 
-const inMemoryAuditEntries: CodexResetCreditAuditEntry[] = [];
+export interface CodexResetCreditAuditInput {
+  timestampIso?: string;
+  accountLabel: string;
+  accountId?: string | null;
+  authIndex?: string | null;
+  creditId?: string | null;
+  consumedCreditId?: string | null;
+  redeemRequestId?: string | null;
+  selectionMode?: CodexResetCreditSelectionMode | null;
+  selectedWasEarliest?: boolean | null;
+  outcome: CodexResetCreditAuditOutcome;
+  reconciliationStatus?: CodexResetUnknownReconciliationStatus | null;
+  gatewayResetStatus?: CodexResetAuditGatewayStatus;
+  managerCooldownStatus?: CodexResetAuditCooldownStatus;
+  detail?: string | null;
+}
 
-const getSessionStorageSafe = (): Storage | null => {
+const auditBuffer: CodexResetCreditAuditEntry[] = [];
+
+const getSafeSessionStorage = (): Storage | null => {
   try {
-    return typeof globalThis !== 'undefined' && 'sessionStorage' in globalThis
-      ? globalThis.sessionStorage
-      : null;
+    return typeof globalThis.sessionStorage !== 'undefined' ? globalThis.sessionStorage : null;
   } catch {
     return null;
   }
 };
 
-export const sanitizeCodexResetAuditText = (value: string | null | undefined): string => {
+const stripControlChars = (value: string): string =>
+  Array.from(value)
+    .map((char) => {
+      const code = char.charCodeAt(0);
+      if (code <= 0x1f || code === 0x7f) {
+        return ' ';
+      }
+      return char;
+    })
+    .join('')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+export const redactCodexResetAuditText = (
+  value: string | null | undefined,
+  maxLength = MAX_DETAIL_LENGTH
+): string => {
   if (typeof value !== 'string') return '';
-  let sanitized = value.trim();
+  let sanitized = stripControlChars(value);
   if (!sanitized) return '';
-  // Redact explicit Authorization header values cleanly without double-redacting the scheme.
-  sanitized = sanitized.replace(
-    /\b(authorization\s*[:=]\s*["']?)(Bearer|Basic)\s+(?!\[REDACTED\])[^\s,"';}&]+(["']?)/gi,
-    '$1$2 [REDACTED]$3'
-  );
 
-  // Redact standalone Bearer tokens and Base64-like Basic credentials without clobbering benign prose (e.g. "Basic auth failed").
+  // Redact JWTs (three base64url segments starting with eyJ).
   sanitized = sanitized.replace(
-    /\bBearer\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{6,}(?=$|[\s"'`,;})])/gi,
-    'Bearer [REDACTED]'
-  );
-  sanitized = sanitized.replace(
-    /\b(?:Basic|basic)\s+(?!\[REDACTED\])(?=[A-Za-z0-9+/=-]*(?:[\d+/=]|[a-z][A-Z]))[A-Za-z0-9+/]{8,}={0,2}(?=$|[\s"'`,;})])/g,
-    'Basic [REDACTED]'
-  );
-  sanitized = sanitized.replace(
-    /\bBasic\s+(?!\[REDACTED\])[A-Za-z0-9+/]{20,}={0,2}(?=$|[\s"'`,;})])/gi,
-    'Basic [REDACTED]'
-  );
-
-  // Redact JWTs (three base64url segments).
-  sanitized = sanitized.replace(
-    /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g,
-    '[REDACTED_JWT]'
-  );
-  sanitized = sanitized.replace(
-    /\b[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b/g,
+    /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
     '[REDACTED_JWT]'
   );
 
-  // Redact well-known key/token prefixes.
+  // Redact Bearer / Basic authorization headers or token phrases (including trailing base64 '=' padding).
+  sanitized = sanitized.replace(/\b(Bearer|Basic)\s+[^\s,;}"']+/gi, '$1 [REDACTED]');
+
+  // Redact common API / session / management / OAuth secret prefixes.
   sanitized = sanitized.replace(
-    /\b(sk-[A-Za-z0-9_-]{8,}|cmp_admin_[A-Za-z0-9_-]{4,}|sess-[A-Za-z0-9_-]{8,}|rt_[A-Za-z0-9_-]{8,})\b/g,
+    /\b(?:sk|sess|cmp_admin|ghp|gho|ghu|ghs|pat|rt|at)_[A-Za-z0-9_-]{8,}\b/gi,
     '[REDACTED_SECRET]'
   );
+  sanitized = sanitized.replace(/\bsk-[A-Za-z0-9_-]{12,}\b/gi, '[REDACTED_SECRET]');
 
-  // Redact key=value or "key":"value" secret patterns (preserving already-redacted Authorization scheme).
+  // Redact structured key/value secret pairs in JSON (including quoted keys) or query/header strings.
   sanitized = sanitized.replace(
-    /("?(?:access_token|refresh_token|id_token|authorization|api_key|apikey|x-api-key|x-management-key|openai_api_key|client_secret|secret|password|management_key|set-cookie|cookie|session_token|session_id|chatgpt_token|token)"?\s*[:=]\s*["']?)(?!(?:Bearer|Basic)\s+\[REDACTED\])(?!\[REDACTED(?:_JWT|_SECRET)?\])([^\s,"';}&]+)(["']?)/gi,
-    '$1[REDACTED]$3'
+    /(["']?(?:access_token|refresh_token|id_token|authorization|api_key|management_key|cookie|set-cookie|client_secret|password|secret|token)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}"']+)/gi,
+    '$1[REDACTED]'
   );
-  if (sanitized.length > MAX_AUDIT_TEXT_LENGTH) {
-    sanitized = `${sanitized.slice(0, MAX_AUDIT_TEXT_LENGTH - 1)}…`;
+
+  if (sanitized.length > maxLength) {
+    return `${sanitized.slice(0, Math.max(1, maxLength - 1))}…`;
   }
   return sanitized;
 };
 
-const sanitizeOptionalAuditField = (value: string | null | undefined): string | null => {
-  const sanitized = sanitizeCodexResetAuditText(value);
-  return sanitized || null;
+const sanitizeOptionalField = (
+  value: string | null | undefined,
+  maxLength = 128
+): string | null => {
+  if (typeof value !== 'string') return null;
+  const cleaned = redactCodexResetAuditText(value, maxLength);
+  return cleaned || null;
 };
 
-const sanitizeAuditEntry = (entry: CodexResetCreditAuditEntry): CodexResetCreditAuditEntry => {
-  const sanitized: CodexResetCreditAuditEntry = {
-    timestampIso: sanitizeCodexResetAuditText(entry.timestampIso) || new Date().toISOString(),
-    accountLabel: sanitizeCodexResetAuditText(entry.accountLabel) || '-',
-    accountId: sanitizeOptionalAuditField(entry.accountId),
-    authIndex: sanitizeOptionalAuditField(entry.authIndex),
-    creditId: sanitizeOptionalAuditField(entry.creditId),
-    consumedCreditId: sanitizeOptionalAuditField(entry.consumedCreditId),
-    redeemRequestId: sanitizeOptionalAuditField(entry.redeemRequestId),
-    selectionMode: entry.selectionMode,
-    selectedWasEarliest: entry.selectedWasEarliest,
-    outcome: entry.outcome,
-    reconciliationStatus: entry.reconciliationStatus,
-    gatewayResetStatus: entry.gatewayResetStatus,
-    managerCooldownStatus: entry.managerCooldownStatus,
-  };
-  if (entry.reason !== undefined) {
-    sanitized.reason = sanitizeOptionalAuditField(entry.reason);
-  }
-  return sanitized;
-};
-
-const readStoredEntries = (): CodexResetCreditAuditEntry[] | null => {
-  const storage = getSessionStorageSafe();
-  if (!storage) return null;
-  try {
-    const raw = storage.getItem(AUDIT_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as CodexResetCreditAuditEntry[]) : null;
-  } catch {
-    return null;
-  }
-};
-
-const writeStoredEntries = (entries: readonly CodexResetCreditAuditEntry[]): void => {
-  const storage = getSessionStorageSafe();
+const persistAuditBuffer = (): void => {
+  const storage = getSafeSessionStorage();
   if (!storage) return;
   try {
-    storage.setItem(AUDIT_STORAGE_KEY, JSON.stringify(entries));
+    storage.setItem(AUDIT_STORAGE_KEY, JSON.stringify(auditBuffer));
   } catch {
-    // Ignore storage write errors.
+    // Ignore storage write failures.
   }
 };
 
 export const recordCodexResetCreditAudit = (
-  entry: CodexResetCreditAuditEntry
+  input: CodexResetCreditAuditInput
 ): CodexResetCreditAuditEntry => {
-  const sanitized = sanitizeAuditEntry(entry);
+  const entry: CodexResetCreditAuditEntry = {
+    timestampIso: input.timestampIso ?? new Date().toISOString(),
+    accountLabel: redactCodexResetAuditText(input.accountLabel, 128) || 'unknown',
+    accountId: sanitizeOptionalField(input.accountId, 128),
+    authIndex: sanitizeOptionalField(input.authIndex, 128),
+    creditId: sanitizeOptionalField(input.creditId, 128),
+    consumedCreditId: sanitizeOptionalField(input.consumedCreditId, 128),
+    redeemRequestId: sanitizeOptionalField(input.redeemRequestId, 128),
+    selectionMode: input.selectionMode ?? null,
+    selectedWasEarliest:
+      typeof input.selectedWasEarliest === 'boolean' ? input.selectedWasEarliest : null,
+    outcome: input.outcome,
+    reconciliationStatus: input.reconciliationStatus ?? null,
+    gatewayResetStatus: input.gatewayResetStatus ?? 'not_attempted',
+    managerCooldownStatus: input.managerCooldownStatus ?? 'not_attempted',
+    detail: sanitizeOptionalField(input.detail, MAX_DETAIL_LENGTH),
+  };
 
-  if (inMemoryAuditEntries.length === 0) {
-    const stored = readStoredEntries();
-    if (stored && stored.length > 0) {
-      inMemoryAuditEntries.push(...stored.slice(-CODEX_RESET_CREDIT_AUDIT_MAX_ENTRIES));
-    }
+  auditBuffer.push(entry);
+  if (auditBuffer.length > MAX_AUDIT_ENTRIES) {
+    auditBuffer.splice(0, auditBuffer.length - MAX_AUDIT_ENTRIES);
   }
+  persistAuditBuffer();
 
-  inMemoryAuditEntries.push(sanitized);
-  if (inMemoryAuditEntries.length > CODEX_RESET_CREDIT_AUDIT_MAX_ENTRIES) {
-    inMemoryAuditEntries.splice(
-      0,
-      inMemoryAuditEntries.length - CODEX_RESET_CREDIT_AUDIT_MAX_ENTRIES
-    );
-  }
-
-  writeStoredEntries(inMemoryAuditEntries);
-  console.info('[CodexResetCreditAudit]', sanitized);
-  return sanitized;
+  console.info('[CodexResetCreditAudit]', entry);
+  return entry;
 };
 
-export const getCodexResetCreditAuditEntries = (): CodexResetCreditAuditEntry[] => {
-  if (inMemoryAuditEntries.length > 0) {
-    return inMemoryAuditEntries.map((entry) => ({ ...entry }));
+export const getCodexResetCreditAuditLog = (): CodexResetCreditAuditEntry[] => {
+  if (auditBuffer.length > 0) {
+    return auditBuffer.map((entry) => ({ ...entry }));
   }
-  const stored = readStoredEntries();
-  if (stored && stored.length > 0) {
-    return stored.slice(-CODEX_RESET_CREDIT_AUDIT_MAX_ENTRIES).map((entry) => ({ ...entry }));
+  const storage = getSafeSessionStorage();
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(AUDIT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed as CodexResetCreditAuditEntry[];
+  } catch {
+    return [];
   }
-  return [];
 };
 
-export const clearCodexResetCreditAuditEntriesForTests = (): void => {
-  inMemoryAuditEntries.length = 0;
-  const storage = getSessionStorageSafe();
+export const clearCodexResetCreditAuditLogForTests = (): void => {
+  auditBuffer.length = 0;
+  const storage = getSafeSessionStorage();
   if (!storage) return;
   try {
     storage.removeItem(AUDIT_STORAGE_KEY);

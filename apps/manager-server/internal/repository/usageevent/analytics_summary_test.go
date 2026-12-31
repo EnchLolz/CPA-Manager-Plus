@@ -113,9 +113,8 @@ func TestActiveDaysSQLMatchesIANATransitions(t *testing.T) {
 		{"Africa/Monrovia", "1972-01-06T00:00:00Z", "1972-01-09T00:00:00Z", "sql"},
 		{"Pacific/Apia", "2011-12-28T00:00:00Z", "2012-01-02T00:00:00Z", "sql"},
 		{"America/New_York", "1950-01-01T00:00:00Z", "2050-01-01T00:00:00Z", "fallback"},
-		// Go issue #81583: older ZoneBounds implementations can return a
-		// non-advancing interval at the end of a leap year. Corrected Go/tzdata
-		// can safely use SQL instead; both must produce identical day counts.
+		// Future POSIX TZ extension bounds can vary with Go/tzdata versions.
+		// Both the guarded fallback and a valid SQL path must count the same days.
 		{"America/New_York", "2040-12-30T00:00:00Z", "2041-01-02T00:00:00Z", "either"},
 	}
 	for _, tc := range cases {
@@ -155,7 +154,7 @@ func TestActiveDaysSQLMatchesIANATransitions(t *testing.T) {
 			seedDayTimestamps(t, db, stamps)
 			filter := AnalyticsFilter{FromMS: from.UnixMilli(), ToMS: to.UnixMilli(), IncludeFailed: true}
 			if tc.path == "either" {
-				assertActiveDaysCountParity(t, db, filter, location)
+				assertActiveDaysParity(t, db, filter, location)
 			} else {
 				assertActiveDaysParity(t, db, filter, location, tc.path == "sql")
 			}
@@ -182,18 +181,7 @@ func seedDayTimestamps(t *testing.T, db *sql.DB, stamps []int64) {
 	}
 }
 
-func assertActiveDaysParity(t *testing.T, db *sql.DB, filter AnalyticsFilter, location *time.Location, sqlPath bool) {
-	t.Helper()
-	assertActiveDaysCountParity(t, db, filter, location)
-	if location == nil {
-		location = time.UTC
-	}
-	if _, _, ok := activeDaysSQL(filter, location); ok != sqlPath {
-		t.Fatalf("location=%v SQL path=%v want=%v", location, ok, sqlPath)
-	}
-}
-
-func assertActiveDaysCountParity(t *testing.T, db *sql.DB, filter AnalyticsFilter, location *time.Location) {
+func assertActiveDaysParity(t *testing.T, db *sql.DB, filter AnalyticsFilter, location *time.Location, sqlPath ...bool) {
 	t.Helper()
 	want, err := oldActiveDays(context.Background(), db, filter, location)
 	if err != nil {
@@ -202,6 +190,14 @@ func assertActiveDaysCountParity(t *testing.T, db *sql.DB, filter AnalyticsFilte
 	got, err := New(db).ActiveDaysWithFilter(context.Background(), filter, location)
 	if err != nil || got != want {
 		t.Fatalf("location=%v filter=%+v days=%d err=%v want=%d", location, filter, got, err, want)
+	}
+	if location == nil {
+		location = time.UTC
+	}
+	if len(sqlPath) > 0 {
+		if _, _, ok := activeDaysSQL(filter, location); ok != sqlPath[0] {
+			t.Fatalf("location=%v SQL path=%v want=%v", location, ok, sqlPath[0])
+		}
 	}
 }
 

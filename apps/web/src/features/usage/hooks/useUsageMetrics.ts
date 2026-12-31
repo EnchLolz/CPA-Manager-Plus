@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { isDemoMode } from '@/features/demo/demoMode';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
+import { useIsRouteActive } from '@/router/routeActivity';
 import { useAuthStore } from '@/stores';
 import { activityRefreshFrom, heatmapStart, mergeHours } from '../model/healthModel';
 import { buildUsageRequest, type UsageRange } from '../model/usageModel';
@@ -62,7 +62,7 @@ export function useUsageMetrics(range: UsageRange): UsageMetricsState {
   const managementKey = useAuthStore((state) => state.managementKey);
   const availability = usePanelFeatureAvailability();
   const base = availability.managerServiceAvailable ? availability.managerServiceBase : '';
-  const ready = Boolean(base) || (__DEMO_SITE__ && isDemoMode());
+  const ready = Boolean(base);
   const [data, setData] = useState<UsageData | null>(null);
   const [live, setLive] = useState<LiveUsage | null>(null);
   const [activity, setActivity] = useState<ActivityData | null>(null);
@@ -71,6 +71,12 @@ export function useUsageMetrics(range: UsageRange): UsageMetricsState {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const inFlight = useRef<AbortController | null>(null);
+  // The page stays mounted while another one is open; it must not poll then.
+  const isActive = useIsRouteActive();
+  const active = useRef(isActive);
+  useEffect(() => {
+    active.current = isActive;
+  }, [isActive]);
   const activityLoaded = useRef<{ base: string; hours: ActivityHour[] } | null>(null);
 
   const load = useCallback(async () => {
@@ -130,7 +136,7 @@ export function useUsageMetrics(range: UsageRange): UsageMetricsState {
   useEffect(() => {
     void Promise.resolve().then(loadActivity);
     const timer = window.setInterval(() => {
-      if (!document.hidden) void loadActivity();
+      if (!document.hidden && active.current) void loadActivity();
     }, ACTIVITY_REFRESH_MS);
     return () => window.clearInterval(timer);
   }, [loadActivity]);
@@ -138,7 +144,7 @@ export function useUsageMetrics(range: UsageRange): UsageMetricsState {
   useEffect(() => {
     void Promise.resolve().then(load);
     const timer = window.setInterval(() => {
-      if (!document.hidden) void load();
+      if (!document.hidden && active.current) void load();
     }, REFRESH_MS[range]);
     return () => {
       window.clearInterval(timer);
@@ -149,7 +155,7 @@ export function useUsageMetrics(range: UsageRange): UsageMetricsState {
   useEffect(() => {
     void Promise.resolve().then(loadLive);
     const timer = window.setInterval(() => {
-      if (!document.hidden) void loadLive();
+      if (!document.hidden && active.current) void loadLive();
     }, LIVE_REFRESH_MS);
     return () => window.clearInterval(timer);
   }, [loadLive]);

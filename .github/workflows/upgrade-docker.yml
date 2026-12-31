@@ -1,0 +1,163 @@
+name: Upgrade Docker Acceptance
+
+# The real-Docker Upgrade chain (U1-8). It builds the 1.x fixture image from the
+# release tag, seeds a real 1.x data volume through the 1.x API, runs the v2
+# upgrade chain, injects the five faults and proves the rollback on the volume
+# the verdict fingerprints. On pull requests it runs when upgrade-relevant
+# paths change; pushes to main/dev/v2 and manual dispatches always run the full
+# chain unless SKIP_UPGRADE_DOCKER=1 is set. The harness unit tests below need
+# no Docker, so they are not skipped with SKIP_UPGRADE_DOCKER=1.
+
+on:
+  pull_request:
+    branches:
+      - main
+      - dev
+      - v2
+    paths:
+      - '.github/workflows/upgrade-docker.yml'
+      - 'Dockerfile'
+      - 'docker-compose.yml'
+      - 'docker-compose.bind.yml'
+      - 'docker-compose.manager.yml'
+      - 'docker/**'
+      - 'bin/upgrade-cpamp-v2.sh'
+      - 'bin/cpamp-docker-storage.sh'
+      - 'bin/upgrade/**'
+      - 'bin/ci/upgrade-docker*'
+      - 'bin/ci/upgrade-cross-uid-docker*'
+      - 'apps/manager-server/go.mod'
+      - 'apps/manager-server/go.sum'
+      - 'apps/manager-server/cmd/cpa-manager-plus/**'
+      - 'apps/manager-server/internal/store/**'
+      - 'apps/manager-server/internal/repository/sqlite/**'
+      - 'apps/manager-server/internal/repository/setting/**'
+      - 'apps/manager-server/internal/adapters/sqlite/**'
+      - 'apps/manager-server/internal/service/bootstrap/**'
+      - 'apps/manager-server/internal/service/legacypreflight/**'
+      - 'apps/manager-server/internal/service/adminauth/**'
+      - 'apps/manager-server/internal/service/maintenancebundle/**'
+      - 'apps/manager-server/internal/command/legacypreflight/**'
+      - 'apps/manager-server/internal/domain/bootstrap/**'
+      - 'apps/manager-server/internal/processlock/**'
+      - 'apps/manager-server/internal/config/**'
+      - 'apps/runtime-supervisor/**'
+  push:
+    branches:
+      - main
+      - dev
+      - v2
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  upgrade-docker:
+    name: Real-Docker Upgrade chain
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      SKIP_UPGRADE_DOCKER: ${{ vars.SKIP_UPGRADE_DOCKER }}
+      GO_VERSION: '1.26.12'
+      NODE_VERSION: '24.22.1'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # The harness unit tests drive the cleanup registry, the signal path, the
+      # port allocator, the redactor and the evidence hash through their own
+      # contracts, without Docker, without a container and without the product.
+      # They therefore run on every event, before and independently of the skip
+      # gate, and a failure fails this job.
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Test the Upgrade harness without Docker
+        shell: bash
+        run: node --test bin/ci/upgrade-docker.test.mjs
+
+      - name: Classify the skip variable
+        id: skip
+        shell: bash
+        run: |
+          if [ "${SKIP_UPGRADE_DOCKER}" = "1" ]; then
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skipped=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: State that the run was skipped
+        if: steps.skip.outputs.skipped == 'true'
+        shell: bash
+        run: echo "::warning::SKIP_UPGRADE_DOCKER=1 was set; the real-Docker Upgrade acceptance did not run"
+
+      - name: Set up Go
+        if: steps.skip.outputs.skipped != 'true'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: apps/manager-server/go.sum
+
+      - name: Show the Docker versions
+        if: steps.skip.outputs.skipped != 'true'
+        shell: bash
+        run: |
+          docker version
+          docker compose version
+          cat /proc/sys/fs/protected_regular
+
+      - name: Configure fs.protected_regular=2 on the runner
+        if: steps.skip.outputs.skipped != 'true'
+        shell: bash
+        run: |
+          sudo sysctl -w fs.protected_regular=2
+          actual="$(tr -d '[:space:]' < /proc/sys/fs/protected_regular)"
+          if [ "${actual}" != "2" ]; then
+            echo "::error::Expected /proc/sys/fs/protected_regular=2, got ${actual}"
+            exit 1
+          fi
+
+      - name: Run cross-UID fs.protected_regular=2 & Bind Mount Docker acceptance
+        if: steps.skip.outputs.skipped != 'true'
+        shell: bash
+        run: npm run test:upgrade-cross-uid-docker
+      # the upload below can name that file instead of a directory glob that also
+      # matches the committed historical records.
+      - name: Run the real-Docker Upgrade acceptance
+        id: run
+        if: steps.skip.outputs.skipped != 'true'
+        shell: bash
+        run: npm run test:upgrade-docker
+
+      # A document is only an artifact of this run when it passes its own
+      # canonical hash and names the commit this workflow checked out.
+      - name: Verify this run's evidence
+        if: always() && steps.skip.outputs.skipped != 'true'
+        shell: bash
+        env:
+          EVIDENCE_PATH: ${{ steps.run.outputs.evidence_path }}
+        run: |
+          if [ -z "${EVIDENCE_PATH}" ]; then
+            echo "::error::The harness did not publish an evidence file for this run"
+            exit 1
+          fi
+          node bin/ci/upgrade-docker.mjs --verify-evidence "${EVIDENCE_PATH}" --expect-head "${GITHUB_SHA}"
+
+      - name: Upload this run's evidence
+        if: always() && steps.skip.outputs.skipped != 'true' && steps.run.outputs.evidence_path != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: upgrade-docker-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.run.outputs.evidence_path }}
+          if-no-files-found: error

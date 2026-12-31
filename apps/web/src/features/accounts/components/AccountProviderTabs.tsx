@@ -4,6 +4,12 @@ import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedT
 import { IconFilterAll, IconKey } from '@/components/ui/icons';
 import { getAuthFileIcon, type ResolvedTheme } from '@/features/authFiles/constants';
 import { getProviderLabel } from '@/features/accounts/model/accountsPagePresentation';
+import { useAuthStore, usePluginCatalogStore } from '@/stores';
+import {
+  resolvePluginProviderBrand,
+  type PluginCatalogSelectorState,
+} from '@/stores/usePluginCatalogStore';
+import { isReservedBuiltInProvider } from '@/utils/providerKeys';
 import styles from './AccountProviderTabs.module.scss';
 
 type AccountProviderTabRow = {
@@ -15,6 +21,8 @@ interface AccountProviderTabsProps {
   value: string;
   onChange: (provider: string) => void;
   resolvedTheme: ResolvedTheme;
+  pluginCatalog?: PluginCatalogSelectorState;
+  apiBase?: string;
 }
 
 const ALL_PROVIDERS = 'all';
@@ -24,9 +32,25 @@ export function AccountProviderTabs({
   value,
   onChange,
   resolvedTheme,
+  pluginCatalog,
+  apiBase,
 }: AccountProviderTabsProps) {
-  const { t } = useTranslation();
-
+  const { t, i18n } = useTranslation();
+  const storeApiBase = useAuthStore((state) => state.apiBase);
+  const storePluginsEnabled = usePluginCatalogStore((state) => state.pluginsEnabled);
+  const storePlugins = usePluginCatalogStore((state) => state.plugins);
+  const storeManifests = usePluginCatalogStore((state) => state.manifestsByPluginId);
+  const effectiveApiBase = apiBase ?? storeApiBase;
+  const effectiveCatalog = useMemo<PluginCatalogSelectorState>(
+    () =>
+      pluginCatalog ?? {
+        pluginsEnabled: storePluginsEnabled,
+        plugins: storePlugins,
+        manifestsByPluginId: storeManifests,
+      },
+    [pluginCatalog, storeManifests, storePlugins, storePluginsEnabled]
+  );
+  const locale = i18n?.resolvedLanguage || i18n?.language || 'en';
   const tabs = useMemo<ReadonlyArray<SegmentedTabItem<string>>>(() => {
     const counts = new Map<string, number>();
     rows.forEach((row) => {
@@ -38,10 +62,33 @@ export function AccountProviderTabs({
       providers.unshift(value);
     }
 
-    const renderTabLabel = (provider: string, count: number) => {
+    const resolveTabMeta = (provider: string) => {
       const isAll = provider === ALL_PROVIDERS;
-      const label = isAll ? t('accounts.filter_all') : getProviderLabel(provider, t);
-      const icon = isAll ? null : getAuthFileIcon(provider, resolvedTheme);
+      if (isAll) {
+        return {
+          isAll: true,
+          label: t('accounts.filter_all'),
+          icon: null as string | null,
+        };
+      }
+      const pluginBrand = isReservedBuiltInProvider(provider)
+        ? null
+        : resolvePluginProviderBrand(
+            effectiveCatalog,
+            provider,
+            resolvedTheme,
+            locale,
+            effectiveApiBase
+          );
+      return {
+        isAll: false,
+        label: getProviderLabel(provider, t, { pluginBrand }),
+        icon: getAuthFileIcon(provider, resolvedTheme) ?? (pluginBrand?.logoUrl || null),
+      };
+    };
+
+    const renderTabLabel = (provider: string, count: number) => {
+      const { isAll, label, icon } = resolveTabMeta(provider);
 
       return (
         <span className={styles.tabContent}>
@@ -69,10 +116,10 @@ export function AccountProviderTabs({
       ...providers.map((provider) => ({
         id: provider,
         label: renderTabLabel(provider, counts.get(provider) ?? 0),
-        title: getProviderLabel(provider, t),
+        title: resolveTabMeta(provider).label,
       })),
     ];
-  }, [resolvedTheme, rows, t, value]);
+  }, [effectiveApiBase, effectiveCatalog, locale, resolvedTheme, rows, t, value]);
 
   return (
     <div className={styles.root}>
@@ -82,6 +129,7 @@ export function AccountProviderTabs({
         onChange={onChange}
         ariaLabel={t('accounts.provider_filter')}
         idBase="accounts-provider-filter"
+        variant="joined"
         className={styles.tabs}
       />
     </div>

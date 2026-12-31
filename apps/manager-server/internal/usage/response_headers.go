@@ -11,15 +11,16 @@ import (
 )
 
 type ResponseHeaderMetadata struct {
-	Quota         *HeaderQuotaMetadata      `json:"quota,omitempty"`
-	Errors        *HeaderErrorMetadata      `json:"errors,omitempty"`
-	Trace         *HeaderTraceMetadata      `json:"trace,omitempty"`
-	Routing       *HeaderRoutingMetadata    `json:"routing,omitempty"`
-	Response      *HeaderResponseMetadata   `json:"response,omitempty"`
-	Providers     *HeaderProviderMetadata   `json:"providers,omitempty"`
-	RateLimit     *HeaderRateLimitMetadata  `json:"rate_limit,omitempty"`
-	DataPolicy    *HeaderDataPolicyMetadata `json:"data_policy,omitempty"`
-	ProviderUsage *ProviderUsageMetadata    `json:"provider_usage,omitempty"`
+	Quota         *HeaderQuotaMetadata       `json:"quota,omitempty"`
+	ClaudeQuota   *ClaudeHeaderQuotaMetadata `json:"claude_quota,omitempty"`
+	Errors        *HeaderErrorMetadata       `json:"errors,omitempty"`
+	Trace         *HeaderTraceMetadata       `json:"trace,omitempty"`
+	Routing       *HeaderRoutingMetadata     `json:"routing,omitempty"`
+	Response      *HeaderResponseMetadata    `json:"response,omitempty"`
+	Providers     *HeaderProviderMetadata    `json:"providers,omitempty"`
+	RateLimit     *HeaderRateLimitMetadata   `json:"rate_limit,omitempty"`
+	DataPolicy    *HeaderDataPolicyMetadata  `json:"data_policy,omitempty"`
+	ProviderUsage *ProviderUsageMetadata     `json:"provider_usage,omitempty"`
 }
 
 type HeaderQuotaMetadata struct {
@@ -63,6 +64,7 @@ type HeaderTraceMetadata struct {
 	PrimaryTraceID          string `json:"primary_trace_id,omitempty"`
 	OpenAIRequestID         string `json:"openai_request_id,omitempty"`
 	RequestID               string `json:"request_id,omitempty"`
+	AnthropicRequestID      string `json:"anthropic_request_id,omitempty"`
 	OneAPIRequestID         string `json:"oneapi_request_id,omitempty"`
 	CFRay                   string `json:"cf_ray,omitempty"`
 	EagleID                 string `json:"eagle_id,omitempty"`
@@ -136,14 +138,15 @@ func ParseResponseHeaderMetadata(raw any, base time.Time) *ResponseHeaderMetadat
 	}
 
 	metadata := &ResponseHeaderMetadata{
-		Quota:      parseQuotaHeaders(headers, base),
-		Errors:     parseErrorHeaders(headers, base),
-		Trace:      parseTraceHeaders(headers),
-		Routing:    parseRoutingHeaders(headers),
-		Response:   parseResponseShapeHeaders(headers),
-		Providers:  parseProviderHeaders(headers),
-		RateLimit:  parseRateLimitHeaders(headers),
-		DataPolicy: parseDataPolicyHeaders(headers),
+		Quota:       parseQuotaHeaders(headers, base),
+		ClaudeQuota: parseClaudeQuotaHeaders(headers),
+		Errors:      parseErrorHeaders(headers, base),
+		Trace:       parseTraceHeaders(headers),
+		Routing:     parseRoutingHeaders(headers),
+		Response:    parseResponseShapeHeaders(headers),
+		Providers:   parseProviderHeaders(headers),
+		RateLimit:   parseRateLimitHeaders(headers),
+		DataPolicy:  parseDataPolicyHeaders(headers),
 	}
 	if metadata.isEmpty() {
 		return nil
@@ -160,6 +163,7 @@ func ParseResponseHeaderMetadataFromRawJSON(rawJSON string, base time.Time) *Res
 	if err := json.Unmarshal([]byte(trimmed), &record); err != nil {
 		return nil
 	}
+	clearConflictingClaudeRawHeaders([]byte(trimmed), record)
 	metadata := ParseResponseHeaderMetadata(first(record, "response_headers", "responseHeaders", "headers"), base)
 	return attachProviderUsageMetadata(metadata, ProviderUsageMetadataFromRecord(record, base))
 }
@@ -245,12 +249,15 @@ func MergeResponseHeaderMetadata(existing *ResponseHeaderMetadata, overlay *Resp
 		return cloneResponseHeaderMetadata(existing)
 	}
 	providerUsage := MergeProviderUsageMetadata(existing.ProviderUsage, overlay.ProviderUsage)
+	left, right := headerMetadataWithValidatedClaude(existing), headerMetadataWithValidatedClaude(overlay)
+	claudeQuota := mergeClaudeQuota(left.ClaudeQuota, right.ClaudeQuota)
+	left.ClaudeQuota, right.ClaudeQuota = nil, nil
 
-	existingRaw, err := json.Marshal(existing)
+	existingRaw, err := json.Marshal(left)
 	if err != nil {
 		return cloneResponseHeaderMetadata(existing)
 	}
-	overlayRaw, err := json.Marshal(overlay)
+	overlayRaw, err := json.Marshal(right)
 	if err != nil {
 		return cloneResponseHeaderMetadata(existing)
 	}
@@ -269,6 +276,10 @@ func MergeResponseHeaderMetadata(existing *ResponseHeaderMetadata, overlay *Resp
 		return cloneResponseHeaderMetadata(existing)
 	}
 	merged.ProviderUsage = providerUsage
+	merged.ClaudeQuota = claudeQuota
+	if left.Trace != nil && right.Trace != nil && merged.Trace != nil {
+		merged.Trace.AnthropicRequestID = mergeClaudeField(left.Trace.AnthropicRequestID, right.Trace.AnthropicRequestID)
+	}
 	sanitizeResponseHeaderMetadata(&merged)
 	if merged.isEmpty() {
 		return nil
@@ -280,7 +291,7 @@ func cloneResponseHeaderMetadata(metadata *ResponseHeaderMetadata) *ResponseHead
 	if metadata == nil {
 		return nil
 	}
-	raw, err := json.Marshal(metadata)
+	raw, err := json.Marshal(headerMetadataWithValidatedClaude(metadata))
 	if err != nil {
 		return nil
 	}
@@ -355,6 +366,7 @@ func sanitizeResponseHeaderMetadata(metadata *ResponseHeaderMetadata) {
 	if metadata == nil {
 		return
 	}
+	metadata.ClaudeQuota = validatedClaudeQuota(metadata.ClaudeQuota)
 	if metadata.Quota != nil {
 		metadata.Quota.PlanType = normalizeHeaderValue(metadata.Quota.PlanType)
 		metadata.Quota.ActiveLimit = normalizeHeaderValue(metadata.Quota.ActiveLimit)
@@ -384,6 +396,7 @@ func sanitizeResponseHeaderMetadata(metadata *ResponseHeaderMetadata) {
 		metadata.Trace.PrimaryTraceID = normalizeHeaderValue(metadata.Trace.PrimaryTraceID)
 		metadata.Trace.OpenAIRequestID = normalizeHeaderValue(metadata.Trace.OpenAIRequestID)
 		metadata.Trace.RequestID = normalizeHeaderValue(metadata.Trace.RequestID)
+		metadata.Trace.AnthropicRequestID = safeClaudeHeaderText(metadata.Trace.AnthropicRequestID)
 		metadata.Trace.OneAPIRequestID = normalizeHeaderValue(metadata.Trace.OneAPIRequestID)
 		metadata.Trace.CFRay = normalizeHeaderValue(metadata.Trace.CFRay)
 		metadata.Trace.EagleID = normalizeHeaderValue(metadata.Trace.EagleID)
@@ -464,6 +477,7 @@ func sanitizeResponseHeaderMetadata(metadata *ResponseHeaderMetadata) {
 func (m *ResponseHeaderMetadata) isEmpty() bool {
 	return m == nil ||
 		(m.Quota == nil &&
+			m.ClaudeQuota == nil &&
 			m.Errors == nil &&
 			m.Trace == nil &&
 			m.Routing == nil &&
@@ -501,6 +515,10 @@ func normalizeResponseHeaders(raw any) map[string][]string {
 		value := record[key]
 		normalizedKey := strings.ToLower(strings.TrimSpace(key))
 		if normalizedKey == "" || !isResponseHeaderAllowed(normalizedKey) {
+			continue
+		}
+		if isClaudeHeader(normalizedKey) {
+			headers[normalizedKey] = append(headers[normalizedKey], strictHeaderValues(value)...)
 			continue
 		}
 		values := headerValues(value)
@@ -585,7 +603,7 @@ func isResponseHeaderAllowed(key string) bool {
 		"x-zero-retention":
 		return true
 	default:
-		return false
+		return isClaudeHeader(key)
 	}
 }
 
@@ -747,6 +765,7 @@ func parseTraceHeaders(headers map[string][]string) *HeaderTraceMetadata {
 	trace := &HeaderTraceMetadata{
 		OpenAIRequestID:         normalizeHeaderValue(headerFirst(headers, "x-oai-request-id")),
 		RequestID:               normalizeHeaderValue(headerFirst(headers, "x-request-id")),
+		AnthropicRequestID:      safeClaudeHeaderText(unambiguousHeader(headers, "request-id")),
 		OneAPIRequestID:         normalizeHeaderValue(headerFirst(headers, "x-oneapi-request-id")),
 		CFRay:                   normalizeHeaderValue(headerFirst(headers, "cf-ray")),
 		EagleID:                 normalizeHeaderValue(headerFirst(headers, "eagleid")),
@@ -1269,6 +1288,7 @@ func (t *HeaderTraceMetadata) isEmpty() bool {
 		(t.PrimaryTraceID == "" &&
 			t.OpenAIRequestID == "" &&
 			t.RequestID == "" &&
+			t.AnthropicRequestID == "" &&
 			t.OneAPIRequestID == "" &&
 			t.CFRay == "" &&
 			t.EagleID == "" &&

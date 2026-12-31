@@ -8,12 +8,14 @@ import { Input } from '@/components/ui/Input';
 import { HeaderInputList } from '@/components/ui/HeaderInputList';
 import { ModelInputList } from '@/components/ui/ModelInputList';
 import { Modal } from '@/components/ui/Modal';
+import { hasOpenDrawer, hasOpenModal } from '@/components/ui/overlayEscapeStack';
 import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { CoolingPolicySelect } from '@/components/providers/CoolingPolicySelect';
 import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
+import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { modelsApi, providersApi, apiCallApi, getApiCallErrorMessage } from '@/services/api';
 import { useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
 import {
@@ -46,7 +48,7 @@ import {
   getCredentialWeightError,
   normalizeCredentialWeight,
 } from '@/utils/credentialWeight';
-import { modelDisplayLabel, type ModelInfo } from '@/utils/models';
+import type { ModelInfo } from '@/utils/models';
 import { parseProviderIndexParam } from '@/features/aiProviders/model/routeParams';
 import layoutStyles from './AiProvidersEditLayout.module.scss';
 import styles from './AiProvidersPage.module.scss';
@@ -56,7 +58,14 @@ type TestStatus = 'idle' | 'loading' | 'success' | 'error';
 
 const CODEX_TEST_TIMEOUT_MS = 20_000;
 
+// The discovery reset runs on every Base URL keystroke (discoveryScope contains
+// the field). Reusing one empty array keeps a reset that changes nothing from
+// becoming a state change: each one keeps React's commit chain alive, and after
+// ~50 the next update is aborted with "Maximum update depth exceeded".
+const EMPTY_DISCOVERED_MODELS: ModelInfo[] = [];
+
 const buildEmptyForm = (): ProviderFormState => ({
+  name: '',
   apiKey: '',
   priority: undefined,
   weight: undefined,
@@ -91,6 +100,7 @@ const normalizeModelEntries = (entries: ProviderFormState['modelEntries']) =>
   }, []);
 
 type CodexFormBaseline = {
+  name: string;
   apiKey: string;
   authIndex: string;
   priority: number | null;
@@ -106,6 +116,7 @@ type CodexFormBaseline = {
 };
 
 const buildCodexBaseline = (form: ProviderFormState): CodexFormBaseline => ({
+  name: String(form.name ?? '').trim(),
   apiKey: String(form.apiKey ?? '').trim(),
   authIndex: normalizeAuthIndex(form.authIndex) ?? '',
   priority:
@@ -133,11 +144,14 @@ export function AiProvidersCodexEditPage() {
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const disableControls = connectionStatus !== 'connected';
 
+  const config = useConfigStore((state) => state.config);
   const fetchConfig = useConfigStore((state) => state.fetchConfig);
   const updateConfigValue = useConfigStore((state) => state.updateConfigValue);
   const clearCache = useConfigStore((state) => state.clearCache);
+  const tRef = useRef(t);
+  tRef.current = t;
 
-  const [configs, setConfigs] = useState<ProviderKeyConfig[]>([]);
+  const [configs, setConfigs] = useState<ProviderKeyConfig[]>(() => config?.codexApiKeys ?? []);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -184,24 +198,34 @@ export function AiProvidersCodexEditPage() {
     navigate('/ai-providers', { replace: true });
   }, [location.state, navigate]);
 
+  const pageTransitionLayer = usePageTransitionLayer();
+  const isCurrentLayer = pageTransitionLayer ? pageTransitionLayer.isCurrentLayer : true;
   const swipeRef = useEdgeSwipeBack({ onBack: handleBack });
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        handleBack();
+      if (
+        !isCurrentLayer ||
+        event.key !== 'Escape' ||
+        event.defaultPrevented ||
+        hasOpenModal() ||
+        hasOpenDrawer()
+      ) {
+        return;
       }
+      event.preventDefault();
+      handleBack();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleBack]);
+  }, [handleBack, isCurrentLayer]);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError('');
 
-    fetchConfig('codex-api-key')
+    fetchConfig('codex-api-key', true)
       .then((value) => {
         if (cancelled) return;
         setConfigs(Array.isArray(value) ? (value as ProviderKeyConfig[]) : []);
@@ -209,7 +233,7 @@ export function AiProvidersCodexEditPage() {
       .catch((err: unknown) => {
         if (cancelled) return;
         const message = err instanceof Error ? err.message : '';
-        setError(message || t('notification.refresh_failed'));
+        setError(message || tRef.current('notification.refresh_failed'));
       })
       .finally(() => {
         if (cancelled) return;
@@ -219,14 +243,14 @@ export function AiProvidersCodexEditPage() {
     return () => {
       cancelled = true;
     };
-  }, [fetchConfig, t]);
-
+  }, [fetchConfig]);
   useEffect(() => {
     if (loading) return;
 
     if (initialData) {
       const nextForm: ProviderFormState = {
         ...initialData,
+        name: initialData.name ?? '',
         disableCooling: coolingPolicyFromOverride(initialData.disableCooling),
         websockets: Boolean(initialData.websockets),
         headers: headersToEntries(initialData.headers),
@@ -288,6 +312,7 @@ export function AiProvidersCodexEditPage() {
     [baseline.excludedModels, normalizedExcludedModels]
   );
   const isDirty =
+    baseline.name !== String(form.name ?? '').trim() ||
     baseline.apiKey !== form.apiKey.trim() ||
     baseline.authIndex !== (normalizeAuthIndex(form.authIndex) ?? '') ||
     baseline.priority !== normalizedPriority ||
@@ -302,8 +327,10 @@ export function AiProvidersCodexEditPage() {
     isExcludedModelsDirty;
   const canGuard = !loading && !saving && !invalidIndexParam && !invalidIndex;
 
-  const { allowNextNavigation } = useUnsavedChangesGuard({
-    enabled: canGuard,
+  const { allowNextNavigation, blocker: unsavedChangesBlocker } = useUnsavedChangesGuard({
+    // Registering a blocker at all makes react-router warn on manual
+    // address-bar edits, so a clean editor registers none.
+    enabled: canGuard && isDirty,
     shouldBlock: ({ currentLocation, nextLocation }) =>
       isDirty && currentLocation.pathname !== nextLocation.pathname,
     dialog: {
@@ -329,9 +356,9 @@ export function AiProvidersCodexEditPage() {
     if (!filter) return discoveredModels;
     return discoveredModels.filter((model) => {
       const name = (model.name || '').toLowerCase();
-      const label = modelDisplayLabel(model).toLowerCase();
+      const alias = (model.alias || '').toLowerCase();
       const description = (model.description || '').toLowerCase();
-      return name.includes(filter) || label.includes(filter) || description.includes(filter);
+      return name.includes(filter) || alias.includes(filter) || description.includes(filter);
     });
   }, [discoveredModels, modelDiscoverySearch]);
   const configuredModelNames = useMemo(
@@ -523,7 +550,7 @@ export function AiProvidersCodexEditPage() {
   activeDiscoveryScopeRef.current = discoveryScope;
   useLayoutEffect(() => {
     modelDiscoveryRequestIdRef.current += 1;
-    setDiscoveredModels([]);
+    setDiscoveredModels((prev) => (prev.length === 0 ? prev : EMPTY_DISCOVERED_MODELS));
     setModelsLoaded(false);
     setModelDiscoveryError('');
     setModelDiscoveryFetching(false);
@@ -613,6 +640,9 @@ export function AiProvidersCodexEditPage() {
   ]);
 
   useEffect(() => {
+    // This effect reruns whenever discovery results are replaced, so it must
+    // return the previous selection when nothing changed: writing back
+    // unconditionally would add a state change to every reset.
     const availableNames = new Set(discoveredModels.map((model) => model.name));
     setModelDiscoverySelected((prev) => {
       let changed = false;
@@ -676,7 +706,11 @@ export function AiProvidersCodexEditPage() {
     setSaving(true);
     setError('');
     try {
+      const existingConfig = editIndex !== null ? configs[editIndex] : undefined;
+      const v8Source = existingConfig?.v8Source ?? form.v8Source;
       const payload: ProviderKeyConfig = {
+        ...(v8Source ? { v8Source } : {}),
+        name: form.name?.trim() || undefined,
         apiKey: form.apiKey.trim(),
         priority: form.priority !== undefined ? Math.trunc(form.priority) : undefined,
         weight: normalizeCredentialWeight(form.weight),
@@ -743,7 +777,9 @@ export function AiProvidersCodexEditPage() {
     !disableControls && !saving && !modelDiscoveryFetching && modelDiscoverySelected.size > 0;
 
   return (
-    <SecondaryScreenShell
+    <>
+      {unsavedChangesBlocker}
+      <SecondaryScreenShell
       ref={swipeRef}
       contentClassName={layoutStyles.content}
       title={title}
@@ -782,6 +818,15 @@ export function AiProvidersCodexEditPage() {
           <div className="hint">{t('common.invalid_provider_index')}</div>
         ) : (
           <>
+            <Input
+              label={t('ai_providers.name_label', { defaultValue: '名称 / 别名' })}
+              placeholder={t('ai_providers.name_placeholder_optional', {
+                defaultValue: '可选，如主力池（留空自动生成）',
+              })}
+              value={form.name ?? ''}
+              onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
+              disabled={disableControls || saving}
+            />
             <Input
               label={t('ai_providers.codex_add_modal_key_label')}
               value={form.apiKey}
@@ -1069,7 +1114,6 @@ export function AiProvidersCodexEditPage() {
                   <div className={styles.modelDiscoveryList}>
                     {discoveredModelsFiltered.map((model) => {
                       const checked = modelDiscoverySelected.has(model.name);
-                      const discoveryLabel = modelDisplayLabel(model);
                       const alreadyConfigured = configuredModelNames.has(
                         model.name.trim().toLowerCase()
                       );
@@ -1091,9 +1135,9 @@ export function AiProvidersCodexEditPage() {
                               <div className={styles.modelDiscoveryName}>
                                 <div className={styles.modelDiscoveryNameText}>
                                   {model.name}
-                                  {discoveryLabel && (
+                                  {model.alias && (
                                     <span className={styles.modelDiscoveryAlias}>
-                                      {discoveryLabel}
+                                      {model.alias}
                                     </span>
                                   )}
                                 </div>
@@ -1118,6 +1162,7 @@ export function AiProvidersCodexEditPage() {
           </>
         )}
       </Card>
-    </SecondaryScreenShell>
+      </SecondaryScreenShell>
+    </>
   );
 }

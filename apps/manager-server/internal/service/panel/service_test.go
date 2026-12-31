@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -14,6 +15,10 @@ import (
 const embeddedPanelFile = "web/management.html"
 
 const embeddedPanelBody = "<html><body>embedded panel</body></html>"
+
+// panelWithScripts is the shape the real panel has: inline scripts that a nonce
+// policy must admit.
+const panelWithScripts = "<html><body><script>a()</script><script type=\"module\">b()</script></body></html>"
 
 func newEmbeddedService(t *testing.T, body string) *Service {
 	t.Helper()
@@ -35,20 +40,7 @@ func serve(t *testing.T, s *Service, method, target string, header http.Header) 
 	return rr
 }
 
-func assertNoIndexRobotsHeader(t *testing.T, rr *httptest.ResponseRecorder) {
-	t.Helper()
-	const want = "noindex, nofollow, noarchive, nosnippet"
-	res := rr.Result()
-	t.Cleanup(func() {
-		_ = res.Body.Close()
-	})
-	got := res.Header.Values("X-Robots-Tag")
-	if len(got) != 1 || got[0] != want {
-		t.Fatalf("X-Robots-Tag = %q, want [%q]", got, want)
-	}
-}
-
-func TestEmbeddedPanelServesValidators(t *testing.T) {
+func TestEmbeddedPanelIsServedNoStoreWithoutValidators(t *testing.T) {
 	s := newEmbeddedService(t, embeddedPanelBody)
 
 	rr := serve(t, s, http.MethodGet, "/management.html", nil)
@@ -64,58 +56,78 @@ func TestEmbeddedPanelServesValidators(t *testing.T) {
 	if !strings.Contains(rr.Header().Get("Content-Type"), "text/html") {
 		t.Fatalf("content type = %q", rr.Header().Get("Content-Type"))
 	}
-	if got := rr.Header().Get("Cache-Control"); got != "no-cache" {
-		t.Fatalf("cache control = %q, want %q", got, "no-cache")
+	// no-store, not no-cache: the body is only valid with the nonce its own
+	// response carried, so it must not be reused from any cache.
+	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("cache control = %q, want no-store", got)
 	}
-	etag := rr.Header().Get("ETag")
-	if !strings.HasPrefix(etag, `"`) || !strings.HasSuffix(etag, `"`) || len(etag) < 3 {
-		t.Fatalf("etag = %q, want a quoted content hash", etag)
+	if got := rr.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("referrer policy = %q, want same-origin", got)
+	}
+	// No validator may exist, because a 304 would pair a fresh nonce header with
+	// the stored body's old nonce.
+	if got := rr.Header().Get("ETag"); got != "" {
+		t.Fatalf("etag = %q, want none", got)
 	}
 	if got := rr.Header().Get("Last-Modified"); got != "" {
-		t.Fatalf("last modified = %q, want empty for embedded content", got)
-	}
-	assertNoIndexRobotsHeader(t, rr)
-}
-
-func TestEmbeddedPanelETagIsContentAddressed(t *testing.T) {
-	first := serve(t, newEmbeddedService(t, embeddedPanelBody), http.MethodGet, "/management.html", nil).Header().Get("ETag")
-	restarted := serve(t, newEmbeddedService(t, embeddedPanelBody), http.MethodGet, "/management.html", nil).Header().Get("ETag")
-	if first != restarted {
-		t.Fatalf("etag changed across service instances: %q vs %q", first, restarted)
-	}
-	changed := serve(t, newEmbeddedService(t, embeddedPanelBody+"<!-- rebuilt -->"), http.MethodGet, "/management.html", nil).Header().Get("ETag")
-	if changed == first {
-		t.Fatalf("etag %q did not change after content changed", changed)
+		t.Fatalf("last modified = %q, want none", got)
 	}
 }
 
-func TestEmbeddedPanelReturnsNotModifiedForMatchingETag(t *testing.T) {
-	s := newEmbeddedService(t, embeddedPanelBody)
-	etag := serve(t, s, http.MethodGet, "/management.html", nil).Header().Get("ETag")
+// A conditional request must be answered with a full response whose nonce
+// matches its own body. Answering 304 would leave the browser's stored body
+// carrying the previous nonce while the policy named the new one, and every
+// script element in the admin page would be blocked.
+func TestEmbeddedPanelAnswersConditionalRequestWithMatchingNonce(t *testing.T) {
+	// A document with scripts, so the response carries a nonce policy at all.
+	s := newEmbeddedService(t, panelWithScripts)
+	first := serve(t, s, http.MethodGet, "/management.html", nil)
+	firstPolicy := first.Header().Get("Content-Security-Policy")
+	if !strings.HasPrefix(firstPolicy, "script-src 'nonce-") {
+		t.Fatalf("policy = %q, want a nonce policy for a document with scripts", firstPolicy)
+	}
 
-	rr := serve(t, s, http.MethodGet, "/management.html", http.Header{"If-None-Match": {etag}})
-	if rr.Code != http.StatusNotModified {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusNotModified)
+	for _, header := range []http.Header{
+		{"If-None-Match": {`"anything"`}},
+		{"If-None-Match": {"*"}},
+		{"If-Modified-Since": {"Wed, 21 Oct 2026 07:28:00 GMT"}},
+	} {
+		rr := serve(t, s, http.MethodGet, "/management.html", header)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%v status = %d, want 200", header, rr.Code)
+		}
+		if rr.Body.Len() == 0 {
+			t.Fatalf("%v returned an empty body", header)
+		}
+		assertNonceMatchesBody(t, rr)
 	}
-	if rr.Body.Len() != 0 {
-		t.Fatalf("body length = %d, want 0", rr.Body.Len())
-	}
-	if got := rr.Header().Get("ETag"); got != etag {
-		t.Fatalf("etag = %q, want %q", got, etag)
-	}
-	assertNoIndexRobotsHeader(t, rr)
-
-	stale := serve(t, s, http.MethodGet, "/management.html", http.Header{"If-None-Match": {`"stale"`}})
-	if stale.Code != http.StatusOK {
-		t.Fatalf("stale status = %d, want %d", stale.Code, http.StatusOK)
-	}
-	if stale.Body.String() != embeddedPanelBody {
-		t.Fatalf("stale body = %q", stale.Body.String())
-	}
-	assertNoIndexRobotsHeader(t, stale)
 }
 
-func TestEmbeddedPanelSupportsHeadAndRange(t *testing.T) {
+// assertNonceMatchesBody requires the nonce the policy names to be the nonce the
+// body carries on every script element.
+func assertNonceMatchesBody(t *testing.T, rr *httptest.ResponseRecorder) {
+	t.Helper()
+	policy := rr.Header().Get("Content-Security-Policy")
+	if !strings.HasPrefix(policy, "script-src 'nonce-") {
+		t.Fatalf("policy = %q", policy)
+	}
+	rest := strings.TrimPrefix(policy, "script-src 'nonce-")
+	nonce := rest[:strings.Index(rest, "'")]
+	body := rr.Body.String()
+	if !strings.Contains(body, `nonce="`+nonce+`"`) {
+		t.Fatalf("body does not carry the policy's nonce %q: %s", nonce, body)
+	}
+	for _, other := range strings.Split(body, `nonce="`)[1:] {
+		if !strings.HasPrefix(other, nonce) {
+			t.Fatalf("body carries a second nonce: %s", other[:20])
+		}
+	}
+}
+
+// A range request would hand the client a slice of a body whose nonce may not be
+// the one it has, and there is no validator to make a partial response safe, so
+// the document is always served whole.
+func TestEmbeddedPanelServesWholeDocument(t *testing.T) {
 	s := newEmbeddedService(t, embeddedPanelBody)
 
 	head := serve(t, s, http.MethodHead, "/management.html", nil)
@@ -128,22 +140,17 @@ func TestEmbeddedPanelSupportsHeadAndRange(t *testing.T) {
 	if head.Body.Len() != 0 {
 		t.Fatalf("head body length = %d, want 0", head.Body.Len())
 	}
-	assertNoIndexRobotsHeader(t, head)
 
 	ranged := serve(t, s, http.MethodGet, "/management.html", http.Header{"Range": {"bytes=0-5"}})
-	if ranged.Code != http.StatusPartialContent {
-		t.Fatalf("range status = %d, want %d", ranged.Code, http.StatusPartialContent)
+	if ranged.Code != http.StatusOK {
+		t.Fatalf("range status = %d, want 200 (always the whole document)", ranged.Code)
 	}
-	if got, want := ranged.Body.String(), embeddedPanelBody[:6]; got != want {
-		t.Fatalf("range body = %q, want %q", got, want)
+	if ranged.Body.String() != embeddedPanelBody {
+		t.Fatalf("range body = %q, want the whole document", ranged.Body.String())
 	}
-	if got, want := ranged.Header().Get("Content-Range"), "bytes 0-5/"+strconv.Itoa(len(embeddedPanelBody)); got != want {
-		t.Fatalf("content range = %q, want %q", got, want)
+	if got := ranged.Header().Get("Accept-Ranges"); got != "" {
+		t.Fatalf("accept ranges = %q, want none", got)
 	}
-	if got := ranged.Header().Get("Accept-Ranges"); got != "bytes" {
-		t.Fatalf("accept ranges = %q, want %q", got, "bytes")
-	}
-	assertNoIndexRobotsHeader(t, ranged)
 }
 
 func TestEmbeddedPanelReportsMissingContent(t *testing.T) {
@@ -172,10 +179,20 @@ func TestPanelPathStillServesExternalFile(t *testing.T) {
 	if got, want := rr.Header().Get("Content-Length"), strconv.Itoa(len(external)); got != want {
 		t.Fatalf("content length = %q, want %q", got, want)
 	}
-	if rr.Header().Get("Last-Modified") == "" {
-		t.Fatalf("external panel lost its Last-Modified validator")
+	// The document always carries the nonce its own response named, so it is
+	// never revalidated: no validator, no reusable cache entry.
+	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("external panel cache control = %q, want no-store", got)
 	}
-	assertNoIndexRobotsHeader(t, rr)
+	if got := rr.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("external panel referrer policy = %q, want same-origin", got)
+	}
+	if got := rr.Header().Get("Last-Modified"); got != "" {
+		t.Fatalf("external panel last modified = %q, want none", got)
+	}
+	if got := rr.Header().Get("ETag"); got != "" {
+		t.Fatalf("external panel etag = %q, want none", got)
+	}
 }
 
 func TestPanelPathFallsBackToEmbeddedWhenMissing(t *testing.T) {
@@ -188,201 +205,60 @@ func TestPanelPathFallsBackToEmbeddedWhenMissing(t *testing.T) {
 	if rr.Body.String() != embeddedPanelBody {
 		t.Fatalf("body = %q, want %q", rr.Body.String(), embeddedPanelBody)
 	}
-	if rr.Header().Get("ETag") == "" {
-		t.Fatalf("fallback response is missing its ETag validator")
+	if got := rr.Header().Get("ETag"); got != "" {
+		t.Fatalf("fallback response etag = %q, want none", got)
 	}
-	assertNoIndexRobotsHeader(t, rr)
-}
-
-func TestEmbeddedPanelAssetsOnlyAllowGetAndHead(t *testing.T) {
-	s := New("", fstest.MapFS{
-		embeddedPanelFile:          &fstest.MapFile{Data: []byte(embeddedPanelBody)},
-		"web/favicon.ico":          &fstest.MapFile{Data: []byte("favicon")},
-		"web/apple-touch-icon.png": &fstest.MapFile{Data: []byte("apple-touch-icon")},
-	})
-
-	assets := []struct {
-		name        string
-		path        string
-		contentType string
-		marker      string
-		serve       func(http.ResponseWriter, *http.Request, func(http.ResponseWriter, int, error))
-	}{
-		{
-			name:        "favicon",
-			path:        "/favicon.ico",
-			contentType: "image/x-icon",
-			marker:      "favicon",
-			serve:       s.ServeFavicon,
-		},
-		{
-			name:        "apple touch icon",
-			path:        "/apple-touch-icon.png",
-			contentType: "image/png",
-			marker:      "apple-touch-icon",
-			serve:       s.ServeAppleTouchIcon,
-		},
-	}
-
-	for _, asset := range assets {
-		asset := asset
-		t.Run(asset.name, func(t *testing.T) {
-			for _, method := range []string{http.MethodGet, http.MethodHead} {
-				method := method
-				t.Run(method, func(t *testing.T) {
-					r := httptest.NewRequest(method, asset.path, nil)
-					rr := httptest.NewRecorder()
-					asset.serve(rr, r, func(w http.ResponseWriter, status int, err error) {
-						http.Error(w, err.Error(), status)
-					})
-					if rr.Code != http.StatusOK {
-						t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
-					}
-					if got := rr.Header().Get("Content-Type"); got != asset.contentType {
-						t.Fatalf("content type = %q, want %q", got, asset.contentType)
-					}
-					if got := rr.Header().Get("X-CPAMP-Asset"); got != asset.marker {
-						t.Fatalf("X-CPAMP-Asset = %q, want %q", got, asset.marker)
-					}
-					if got := rr.Header().Get("Allow"); got != "" {
-						t.Fatalf("allow = %q, want empty", got)
-					}
-					if method == http.MethodHead && rr.Body.Len() != 0 {
-						t.Fatalf("HEAD body length = %d, want 0", rr.Body.Len())
-					}
-					assertNoIndexRobotsHeader(t, rr)
-				})
-			}
-
-			for _, method := range []string{
-				http.MethodPost,
-				http.MethodPut,
-				http.MethodPatch,
-				http.MethodDelete,
-				http.MethodOptions,
-				http.MethodTrace,
-			} {
-				method := method
-				t.Run(method, func(t *testing.T) {
-					r := httptest.NewRequest(method, asset.path, nil)
-					rr := httptest.NewRecorder()
-					asset.serve(rr, r, func(w http.ResponseWriter, status int, err error) {
-						http.Error(w, err.Error(), status)
-					})
-					if rr.Code != http.StatusMethodNotAllowed {
-						t.Fatalf("status = %d, want %d", rr.Code, http.StatusMethodNotAllowed)
-					}
-					if got := rr.Header().Get("Allow"); got != "GET, HEAD" {
-						t.Fatalf("allow = %q, want %q", got, "GET, HEAD")
-					}
-					assertNoIndexRobotsHeader(t, rr)
-				})
-			}
-		})
+	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("fallback cache control = %q, want no-store", got)
 	}
 }
 
-func TestEmbeddedPanelAssetsRemainAvailableWithPanelPath(t *testing.T) {
-	panelPath := filepath.Join(t.TempDir(), "management.html")
-	if err := os.WriteFile(panelPath, []byte("<html><body>release panel</body></html>"), 0o600); err != nil {
-		t.Fatalf("write panel: %v", err)
+func TestPanelEdgeAuthSameOriginCookiesMetaOptInPreservesCSPNonce(t *testing.T) {
+	const panelWithHead = `<html><head><title>Panel</title></head><body><script>a()</script></body></html>`
+	defaultSvc := New("", fstest.MapFS{embeddedPanelFile: &fstest.MapFile{Data: []byte(panelWithHead)}})
+	defaultRR := serve(t, defaultSvc, http.MethodGet, "/management.html", nil)
+	if defaultRR.Code != http.StatusOK {
+		t.Fatalf("default status = %d, want 200", defaultRR.Code)
 	}
-	s := New(panelPath, fstest.MapFS{
-		embeddedPanelFile:          &fstest.MapFile{Data: []byte(embeddedPanelBody)},
-		"web/favicon.ico":          &fstest.MapFile{Data: []byte("favicon")},
-		"web/apple-touch-icon.png": &fstest.MapFile{Data: []byte("apple-touch-icon")},
-	})
+	if strings.Contains(defaultRR.Body.String(), "cpamp-edge-auth-same-origin-cookies") {
+		t.Fatalf("default panel unexpectedly contained edge-auth meta: %s", defaultRR.Body.String())
+	}
+	assertNonceMatchesBody(t, defaultRR)
 
-	for _, asset := range []struct {
-		name   string
-		path   string
-		marker string
-		serve  func(http.ResponseWriter, *http.Request, func(http.ResponseWriter, int, error))
-	}{
-		{name: "favicon", path: "/favicon.ico", marker: "favicon", serve: s.ServeFavicon},
-		{name: "apple touch icon", path: "/apple-touch-icon.png", marker: "apple-touch-icon", serve: s.ServeAppleTouchIcon},
-	} {
-		asset := asset
-		t.Run(asset.name, func(t *testing.T) {
-			r := httptest.NewRequest(http.MethodGet, asset.path, nil)
-			rr := httptest.NewRecorder()
-			asset.serve(rr, r, func(w http.ResponseWriter, status int, err error) {
-				http.Error(w, err.Error(), status)
-			})
-			if rr.Code != http.StatusOK {
-				t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
-			}
-			if got := rr.Header().Get("X-CPAMP-Asset"); got != asset.marker {
-				t.Fatalf("X-CPAMP-Asset = %q, want %q", got, asset.marker)
-			}
-			assertNoIndexRobotsHeader(t, rr)
-		})
+	optInSvc := NewWithEdgeAuth("", fstest.MapFS{embeddedPanelFile: &fstest.MapFile{Data: []byte(panelWithHead)}}, true)
+	optInRR := serve(t, optInSvc, http.MethodGet, "/management.html", nil)
+	if optInRR.Code != http.StatusOK {
+		t.Fatalf("opt-in status = %d, want 200", optInRR.Code)
+	}
+	if !strings.Contains(optInRR.Body.String(), `<meta name="cpamp-edge-auth-same-origin-cookies" content="true"></head>`) {
+		t.Fatalf("opt-in panel missing edge-auth meta in head: %s", optInRR.Body.String())
+	}
+	assertNonceMatchesBody(t, optInRR)
+}
+
+func TestPanelHTMLDocumentCarriesSameOriginReferrerPolicyOnGetAndHead(t *testing.T) {
+	s := newEmbeddedService(t, embeddedPanelBody)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		rr := serve(t, s, method, "/management.html", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", method, rr.Code)
+		}
+		if got := rr.Header().Get("Referrer-Policy"); got != "same-origin" {
+			t.Fatalf("%s Referrer-Policy = %q, want same-origin", method, got)
+		}
 	}
 }
 
-func TestPanelNoIndexHeaderOnConditionalAndHeadRequests(t *testing.T) {
-	panelPath := filepath.Join(t.TempDir(), "management.html")
-	external := "<html><body>external panel</body></html>"
-	if err := os.WriteFile(panelPath, []byte(external), 0o600); err != nil {
-		t.Fatalf("write panel: %v", err)
-	}
-	s := New(panelPath, fstest.MapFS{
-		embeddedPanelFile:          &fstest.MapFile{Data: []byte(embeddedPanelBody)},
-		"web/favicon.ico":          &fstest.MapFile{Data: []byte("favicon")},
-		"web/apple-touch-icon.png": &fstest.MapFile{Data: []byte("apple-touch-icon")},
-	})
-
-	t.Run("external PANEL_PATH HEAD", func(t *testing.T) {
-		head := serve(t, s, http.MethodHead, "/management.html", nil)
-		if head.Code != http.StatusOK {
-			t.Fatalf("head status = %d, want %d", head.Code, http.StatusOK)
+func TestPanelHTMLDocumentCarriesSingleNoIndexRobotsTagOnGetAndHead(t *testing.T) {
+	s := newEmbeddedService(t, embeddedPanelBody)
+	want := []string{noIndexRobotsTag}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		rr := serve(t, s, method, "/management.html", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", method, rr.Code)
 		}
-		assertNoIndexRobotsHeader(t, head)
-	})
-
-	t.Run("external PANEL_PATH 304 Not Modified", func(t *testing.T) {
-		initial := serve(t, s, http.MethodGet, "/management.html", nil)
-		lastModified := initial.Header().Get("Last-Modified")
-		if lastModified == "" {
-			t.Fatal("expected Last-Modified on external panel response")
+		if got := rr.Header().Values("X-Robots-Tag"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s X-Robots-Tag = %v, want %v", method, got, want)
 		}
-		notModified := serve(t, s, http.MethodGet, "/management.html", http.Header{"If-Modified-Since": {lastModified}})
-		if notModified.Code != http.StatusNotModified {
-			t.Fatalf("status = %d, want %d", notModified.Code, http.StatusNotModified)
-		}
-		assertNoIndexRobotsHeader(t, notModified)
-	})
-
-	for _, asset := range []struct {
-		name  string
-		path  string
-		serve func(http.ResponseWriter, *http.Request, func(http.ResponseWriter, int, error))
-	}{
-		{name: "favicon 304", path: "/favicon.ico", serve: s.ServeFavicon},
-		{name: "apple touch icon 304", path: "/apple-touch-icon.png", serve: s.ServeAppleTouchIcon},
-	} {
-		asset := asset
-		t.Run(asset.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, asset.path, nil)
-			initial := httptest.NewRecorder()
-			asset.serve(initial, req, func(w http.ResponseWriter, status int, err error) {
-				http.Error(w, err.Error(), status)
-			})
-			etag := initial.Header().Get("ETag")
-			if etag == "" {
-				t.Fatal("expected ETag on brand asset response")
-			}
-
-			condReq := httptest.NewRequest(http.MethodGet, asset.path, nil)
-			condReq.Header.Set("If-None-Match", etag)
-			notModified := httptest.NewRecorder()
-			asset.serve(notModified, condReq, func(w http.ResponseWriter, status int, err error) {
-				http.Error(w, err.Error(), status)
-			})
-			if notModified.Code != http.StatusNotModified {
-				t.Fatalf("status = %d, want %d", notModified.Code, http.StatusNotModified)
-			}
-			assertNoIndexRobotsHeader(t, notModified)
-		})
 	}
 }

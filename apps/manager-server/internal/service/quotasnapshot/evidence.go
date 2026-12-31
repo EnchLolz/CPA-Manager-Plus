@@ -119,6 +119,7 @@ func (s *Service) WriteCodexInspectionResult(ctx context.Context, result model.C
 			CycleStartMS:          cycleStartMS,
 			CycleEndMS:            cycleEndMS,
 			DurationSeconds:       duration,
+			ResetAfterSeconds:     roundedPositiveInt64(window.ResetAfterSeconds),
 			UsedPercent:           usedPercent,
 			RemainingPercent:      remainingPercent(usedPercent),
 			PlanType:              result.PlanType,
@@ -230,6 +231,52 @@ func quotaSnapshotEntryFromUsageEvent(event usage.Event) (WriteEntry, bool) {
 				ObservedAtMS: event.TimestampMS, InventoryScopeKey: "codex:rate-limits",
 				InventoryMode: "partial",
 			},
+			Windows: windows,
+		}, true
+	case "claude":
+		if event.ResponseMetadata == nil || event.ResponseMetadata.ClaudeQuota == nil || event.TimestampMS <= 0 ||
+			strings.TrimSpace(event.AuthIndex) == "" || strings.TrimSpace(event.AuthFileSnapshot) == "" || strings.TrimSpace(event.AccountSnapshot) == "" ||
+			!usage.IsNativeClaudeOAuthEvent(event) {
+			return WriteEntry{}, false
+		}
+		// Do not use the display-like Source fallback as a credential locator.
+		account.Source = ""
+		quota := event.ResponseMetadata.ClaudeQuota
+		windows := make([]WindowInput, 0, 2)
+		for _, item := range []struct {
+			id, kind string
+			duration int64
+			window   *usage.ClaudeHeaderQuotaWindow
+		}{
+			{"five-hour", "five_hour", usage.ClaudeFiveHourSeconds, quota.FiveHour},
+			{"seven-day", "weekly", usage.ClaudeSevenDaySeconds, quota.SevenDay},
+		} {
+			if item.window == nil {
+				continue
+			}
+			used := validPercent(item.window.UsedPercent)
+			window := WindowInput{
+				ProviderWindowID: item.id, WindowKind: item.kind, WindowMode: "unknown", ModelScopeKind: "all",
+				BoundaryAccuracy: "unknown",
+				Source:           "response_header", SourceObservationID: observationID, ObservedAtMS: event.TimestampMS,
+				DurationSeconds: int64Pointer(item.duration), UsedPercent: used, RemainingPercent: remainingPercent(used),
+			}
+			reset := item.window.ResetAtMS
+			if reset > item.duration*1000 && usage.PlausibleClaudeQuotaReset(reset, event.TimestampMS, item.duration) {
+				window.WindowMode, window.BoundaryAccuracy = "fixed", "derived"
+				window.CycleEndMS, window.CycleStartMS = int64Pointer(reset), int64Pointer(reset-item.duration*1000)
+			} else if used == nil {
+				continue
+			}
+			windows = append(windows, window)
+		}
+		if len(windows) == 0 {
+			return WriteEntry{}, false
+		}
+		return WriteEntry{
+			Provider: provider, Account: account,
+			Observation: &ObservationInput{Source: "response_header", SourceObservationID: observationID,
+				ObservedAtMS: event.TimestampMS, InventoryScopeKey: "claude:quota-windows", InventoryMode: "partial"},
 			Windows: windows,
 		}, true
 	case "xai":

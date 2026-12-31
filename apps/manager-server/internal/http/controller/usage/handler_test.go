@@ -10,7 +10,10 @@ import (
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
 	usagesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 )
@@ -384,7 +387,15 @@ func TestWriteHourlyIdentityRepairErrorSanitizesAndMapsStatuses(t *testing.T) {
 		err        error
 		wantStatus int
 		wantCode   string
+		wantHold   bool
 	}{
+		{
+			name:       "trial hold active",
+			err:        usagesvc.ErrHourlyIdentityRepairTrialHoldActive,
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   middleware.TrialHoldErrorCode,
+			wantHold:   true,
+		},
 		{
 			name:       "invalid request",
 			err:        fmt.Errorf("%w: secret internal detail", usagesvc.ErrHourlyIdentityRepairInvalidRequest),
@@ -428,6 +439,11 @@ func TestWriteHourlyIdentityRepairErrorSanitizesAndMapsStatuses(t *testing.T) {
 			if rec.Code != tc.wantStatus {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tc.wantStatus, rec.Body.String())
 			}
+			if tc.wantHold {
+				if rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("Retry-After") != "5" {
+					t.Fatalf("trial hold headers = Cache-Control:%q Retry-After:%q", rec.Header().Get("Cache-Control"), rec.Header().Get("Retry-After"))
+				}
+			}
 			body := rec.Body.String()
 			if !strings.Contains(body, `"code":"`+tc.wantCode+`"`) {
 				t.Fatalf("body = %s, want code %s", body, tc.wantCode)
@@ -451,5 +467,50 @@ func TestHandleRepairHourlyIdentityRejectsNonPostMethods(t *testing.T) {
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("%s status = %d, want 405", method, rec.Code)
 		}
+	}
+}
+
+func TestCreateArchiveReturnsConflictWhenHistoricalBackfillPending(t *testing.T) {
+	cfg := testutil.NewConfig(t)
+	st := testutil.NewStore(t, cfg)
+
+	tx, err := st.SQLDB().BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	if err := upgradebackfill.InitTx(context.Background(), tx, model.UpgradeHistoricalBackfill{
+		Status:               model.UpgradeBackfillStatusPending,
+		SourcePath:           "/legacy/host/usage.sqlite",
+		SourceDBSHA256:       strings.Repeat("a", 64),
+		SourceFingerprint:    "fp-archive-block",
+		HotWindowMS:          86_400_000,
+		HotCutoffTimestampMS: 1_770_000_000_000,
+		SourceMinEventID:     1,
+		SourceMaxEventID:     10,
+		CursorSourceEventID:  0,
+		TotalSourceEvents:    10,
+		UpdatedAtMS:          1_770_000_000_000,
+	}); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("init historical backfill: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit historical backfill: %v", err)
+	}
+
+	handler := &Handler{App: &app.Context{UsageService: usagesvc.New(st, usagesvc.WithArchive(usagesvc.ArchiveConfig{Directory: cfg.UsageArchiveDir}))}}
+	req := httptest.NewRequest(http.MethodPost, usageArchivesPath, strings.NewReader(`{"cutoff_timestamp_ms":1770000000000}`))
+	rec := httptest.NewRecorder()
+	handler.handleArchive(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409 Conflict (body=%s)", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `"code":"historical_backfill_pending"`) {
+		t.Fatalf("body = %s, want code historical_backfill_pending", body)
+	}
+	if !strings.Contains(body, `"error":"Usage archive actions are unavailable until the deferred upgrade historical backfill completes."`) {
+		t.Fatalf("body = %s, want descriptive historical backfill pending message", body)
 	}
 }

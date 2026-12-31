@@ -1,29 +1,44 @@
 import { act } from 'react';
 import { create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { SVGRenderer } from 'echarts/renderers';
-import { echarts } from '@/components/charts/echartsCore';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EChartsView } from '@/components/charts/EChartsView';
-import { Button } from '@/components/ui/Button';
 import { Select } from '@/components/ui/Select';
+import { MultiSelect } from '@/components/ui/MultiSelect';
+import { UsageCoverageWarning } from '@/components/usage/UsageCoverageWarning';
+import { buildSourceInfoMap } from '@/utils/sourceResolver';
+import type { UseUsageAnalyticsReturn } from './hooks/useUsageAnalytics';
+import { buildUsageAnalyticsCsvExport } from './model/csvExport';
+import type {
+  CubeEntityRow,
+  CubeHeadlineMetrics,
+  CubeTokenAnatomy,
+  CubeTrendResult,
+  KeyModelCompositionResult,
+  SankeyFlowResult,
+} from './model/cubePivot';
 import {
   USAGE_ANALYTICS_DEFAULT_FILTERS,
-  adaptUsageAnalyticsData,
-  type UsageDrilldownEvent,
-  type UsageRankRow,
-  type UsageTimelinePoint,
+  buildUsageHeatmapRangeContext,
+  type UsageHeatmapCellDetail,
+  type UsageHeatmapPoint,
 } from './usageAnalyticsModel';
-import { buildAnalyticsFilters } from '@/features/monitoring/model/analyticsAdapters';
-import { getDefaultMonitoringCenterUiState } from '@/features/monitoring/monitoringCenterUiState';
-import { buildMonitoringInitialStateFromQuery } from '@/features/monitoring/model/monitoringCenterPageModel';
 import { UsageAnalyticsPage } from './UsageAnalyticsPage';
 
 const { mocks } = vi.hoisted(() => ({
   mocks: {
     navigate: vi.fn(),
     copyToClipboard: vi.fn(async () => true),
+    downloadBlob: vi.fn(),
     translationCalls: [] as Array<[string, Record<string, unknown> | undefined]>,
     usageState: null as unknown,
+    monitoringSwitch: {
+      enabled: false,
+      loaded: true,
+      saving: false,
+      failed: false,
+      writable: true,
+      setEnabled: vi.fn(async () => {}),
+    },
   },
 }));
 
@@ -46,13 +61,42 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
-vi.mock('./useUsageAnalytics', () => ({
+vi.mock('./hooks/useUsageAnalytics', () => ({
   useUsageAnalytics: () => mocks.usageState,
+}));
+
+vi.mock('@/utils/download', () => ({
+  downloadBlob: (options: unknown) => mocks.downloadBlob(options),
+}));
+
+vi.mock('@/hooks/useRequestMonitoringSwitch', () => ({
+  useRequestMonitoringSwitch: () => mocks.monitoringSwitch,
 }));
 
 vi.mock('@/utils/clipboard', () => ({
   copyToClipboard: mocks.copyToClipboard,
 }));
+vi.mock('@/components/ui/Drawer', () => ({
+  Drawer: ({
+    open,
+    title,
+    footer,
+    children,
+  }: {
+    open: boolean;
+    title?: unknown;
+    footer?: unknown;
+    children?: unknown;
+  }) =>
+    open ? (
+      <div data-testid="entity-detail-drawer">
+        <div>{title as never}</div>
+        <div>{children as never}</div>
+        <div>{footer as never}</div>
+      </div>
+    ) : null,
+}));
+
 
 const getText = (node: ReactTestInstance): string =>
   node.children
@@ -77,186 +121,538 @@ const findHostButtonByText = (renderer: ReactTestRenderer, text: string) => {
 };
 
 const clickHostButton = (button: ReactTestInstance) => {
-  const onClick = button.props.onClick as (() => void) | undefined;
+  const onClick = button.props.onClick as
+    | ((event?: { preventDefault: () => void; stopPropagation?: () => void }) => void)
+    | undefined;
   if (!onClick) throw new Error('Button onClick not found');
   act(() => {
-    onClick();
+    onClick({ preventDefault: () => {}, stopPropagation: () => {} });
   });
 };
 
-const createTimelinePoint = (overrides: Partial<UsageTimelinePoint> = {}): UsageTimelinePoint => ({
-  bucketMs: 1_780_000_000_000,
-  bucketEndMs: 1_780_003_600_000,
-  label: '06/04 12:00',
-  requestCount: 12,
-  totalTokens: 1200,
-  inputTokens: 700,
-  outputTokens: 400,
-  cachedTokens: 100,
-  cacheReadTokens: 80,
-  cacheCreationTokens: 20,
-  reasoningTokens: 0,
-  estimatedCost: 1.25,
-  successCount: 11,
-  failureCount: 1,
-  successRate: 11 / 12,
-  failureRate: 1 / 12,
-  averageLatencyMs: 250,
-  p95LatencyMs: 420,
-  p95TtftMs: 180,
-  cacheHitRate: 0.1,
-  averageTokensPerRequest: 100,
-  ...overrides,
+const BASE_MS = Date.UTC(2026, 5, 8, 9, 0, 0);
+const HOUR_MS = 60 * 60 * 1000;
+
+const createAnatomy = (): CubeTokenAnatomy => ({
+  uncachedInput: 500,
+  cacheRead: 300,
+  cacheWrite: 100,
+  regularOutput: 250,
+  reasoningOutput: 50,
+  totalWithCache: 1200,
+  netTokens: 900,
+  cacheHitRate: 300 / 900,
+  reasoningShare: 50 / 300,
+  segments: [
+    { key: 'cacheRead', tokens: 300, shareAll: 0.25, shareNet: 0 },
+    { key: 'cacheWrite', tokens: 100, shareAll: 100 / 1200, shareNet: 100 / 900 },
+    { key: 'uncachedInput', tokens: 500, shareAll: 500 / 1200, shareNet: 500 / 900 },
+    { key: 'regularOutput', tokens: 250, shareAll: 250 / 1200, shareNet: 250 / 900 },
+    { key: 'reasoningOutput', tokens: 50, shareAll: 50 / 1200, shareNet: 50 / 900 },
+  ],
 });
 
-const createRankRow = (overrides: Partial<UsageRankRow> = {}): UsageRankRow => ({
+const createCubeEntity = (overrides: Partial<CubeEntityRow> = {}): CubeEntityRow => ({
+  dimension: 'model',
   id: 'gpt-4o',
+  rawKey: 'gpt-4o',
+  filterValue: 'gpt-4o',
   label: 'gpt-4o',
-  model: 'gpt-4o',
-  requestCount: 12,
-  successCount: 11,
-  failureCount: 1,
+  canDrill: true,
+  calls: 12,
+  successCalls: 11,
+  failedCalls: 1,
   successRate: 11 / 12,
   totalTokens: 1200,
-  inputTokens: 700,
-  outputTokens: 400,
-  cachedTokens: 100,
-  cacheReadTokens: 80,
-  cacheCreationTokens: 20,
-  estimatedCost: 1.25,
-  averageLatencyMs: null,
+  inputTokens: 900,
+  outputTokens: 300,
+  reasoningTokens: 50,
+  uncachedInputTokens: 500,
+  cacheReadTokens: 300,
+  cacheCreationTokens: 100,
+  regularOutputTokens: 250,
+  cacheHitRate: 300 / 900,
+  reasoningShare: 50 / 300,
+  costUsdRaw: 1.25,
+  costUsd: 1.25,
+  pricedCalls: 12,
+  costPerCall: 1.25 / 12,
+  avgLatencyMs: 250,
+  latencySamples: 12,
+  avgTtftMs: 90,
+  ttftSamples: 12,
+  avgStreamTps: 42,
+  streamCalls: 12,
   share: 1,
+  requestShare: 1,
+  tokenShare: 1,
+  costShare: 1,
+  sparkline: [5, 7],
+  anatomy: createAnatomy(),
+  relatedBreakdown: [
+    {
+      id: 'codex',
+      label: 'codex',
+      calls: 12,
+      failedCalls: 1,
+      successRate: 11 / 12,
+      totalTokens: 1200,
+      costUsd: 1.25,
+      avgLatencyMs: 250,
+      share: 1,
+    },
+  ],
   ...overrides,
 });
 
-const createApiKeyRows = (count: number): UsageRankRow[] =>
-  Array.from({ length: count }, (_, index) =>
-    createRankRow({
-      id: `api-key-${index + 1}`,
-      label: `client-key-${index + 1}`,
-      apiKeyHash: `api-key-${index + 1}`,
-      apiKeyCopyValue: undefined,
-      model: undefined,
-      provider: 'codex',
-      requestCount: count - index,
-      contexts: [],
-      models: [],
-    })
-  );
-
-const createDrilldownEvent = (
-  overrides: Partial<UsageDrilldownEvent> = {}
-): UsageDrilldownEvent => ({
-  requestId: 'request-1',
-  eventHash: 'event-1',
-  timestampMs: 1_780_000_000_000,
-  model: 'gpt-4o',
-  apiKeyHash: 'abcdef1234567890',
-  apiKeyLabel: 'sk-****7890',
-  source: 'codex',
-  authIndex: 'auth-1',
-  provider: 'codex',
-  endpoint: 'POST /v1/chat/completions',
-  totalTokens: 100,
-  estimatedCost: 0,
-  latencyMs: 250,
-  ttftMs: 80,
-  failed: false,
-  failStatusCode: null,
-  failSummary: '',
-  headerErrorKind: '',
-  headerErrorCode: '',
-  headerTraceId: '',
-  headerQuotaPlanType: 'pro',
-  headerQuotaUsedPercent: 25,
-  headerQuotaRecoverAtMs: null,
+const createHeadlineMetrics = (
+  overrides: Partial<CubeHeadlineMetrics> = {}
+): CubeHeadlineMetrics => ({
+  calls: 12,
+  successCalls: 11,
+  failedCalls: 1,
+  successRate: 11 / 12,
+  totalTokens: 1200,
+  inputTokens: 900,
+  outputTokens: 300,
+  reasoningTokens: 50,
+  costUsdRaw: 1.25,
+  costUsd: 1.25,
+  pricedCalls: 12,
+  pricedRatio: 1,
+  isPartialPricing: false,
+  pricingUnavailable: false,
+  historicalBandingPartial: false,
+  avgLatencyMs: 250,
+  latencySamples: 12,
+  avgTtftMs: 90,
+  ttftSamples: 12,
+  avgStreamTps: 42,
+  streamCalls: 12,
+  comparisonAvailable: true,
+  baselineMode: 'robust',
+  comparisons: {
+    costUsd: { current: 1.25, previous: 1, baseline: 1, delta: 0.25, delta_pct: 25, kind: 'normal' },
+    totalTokens: { current: 1200, previous: 1000, baseline: 1000, delta: 200, delta_pct: 20, kind: 'normal' },
+    calls: { current: 12, previous: 10, baseline: 10, delta: 2, delta_pct: 20, kind: 'normal' },
+    avgLatencyMs: { current: 250, previous: 260, baseline: 260, delta: -10, delta_pct: -3.8, kind: 'normal' },
+  },
   ...overrides,
 });
 
-const createUsageState = (overrides: Record<string, unknown> = {}) => {
-  const point = createTimelinePoint();
-  const modelRow = createRankRow();
-  const apiKeyRow = createRankRow({
+const createTrendSeries = (metric: 'cost' | 'tokens' | 'calls' | 'latency' = 'cost'): CubeTrendResult => ({
+  metric,
+  groupBy: 'total',
+  granularity: 'hour',
+  buckets: [BASE_MS, BASE_MS + HOUR_MS],
+  bucketLabels: ['06/08 09:00', '06/08 10:00'],
+  series: [
+    {
+      id: 'total',
+      label: 'Total',
+      filterValue: 'total',
+      isOther: false,
+      values: metric === 'latency' ? [240, 260] : [0.5, 0.75],
+      callsByBucket: [5, 7],
+      tokensByBucket: [500, 700],
+      costByBucket: [0.5, 0.75],
+      pricedCallsByBucket: [5, 7],
+      totalValue: metric === 'latency' ? 250 : 1.25,
+    },
+  ],
+  comparisonValues: [0.4, 0.6],
+});
+
+const createUsageState = (
+  overrides: Partial<UseUsageAnalyticsReturn> = {}
+): UseUsageAnalyticsReturn => {
+  const modelEntity = createCubeEntity();
+  const providerEntity = createCubeEntity({
+    dimension: 'provider',
+    id: 'codex',
+    rawKey: 'Codex',
+    filterValue: 'codex',
+    label: 'Codex',
+  });
+  const apiKeyEntity = createCubeEntity({
+    dimension: 'apiKey',
     id: 'abcdef1234567890',
-    label: 'sk-****7890',
-    apiKeyHash: 'abcdef1234567890',
+    rawKey: 'abcdef1234567890',
+    filterValue: 'abcdef1234567890',
+    label: 'sha256:abcdef12',
     apiKeyCopyValue: 'sk-client-key-original',
-    model: undefined,
+  });
+  const credentialEntity = createCubeEntity({
+    dimension: 'credential',
+    id: 'auth-idx-1',
+    rawKey: 'auth-idx-1',
+    filterValue: 'auth-idx-1',
+    label: 'Codex Primary',
     provider: 'codex',
-    account: 'team-alpha',
-    authIndex: 'auth-1',
-    source: 'source-a',
-    sourceHash: 'source-hash-a',
-    averageLatencyMs: 250,
-    lastSeenMs: point.bucketMs,
-    contexts: [
+    account: 'ops@example.com',
+    authIndex: 'auth-idx-1',
+    authFile: 'codex.json',
+  });
+
+  const bounds = {
+    fromMs: BASE_MS - HOUR_MS,
+    toMs: BASE_MS + 2 * HOUR_MS,
+  };
+  const heatmapPoint: UsageHeatmapPoint = {
+    weekday: 1,
+    hour: 9,
+    requestCount: 12,
+    successCount: 11,
+    failureCount: 1,
+    totalTokens: 1200,
+    estimatedCost: 1.25,
+    failureRate: 1 / 12,
+    modelContributors: [
       {
-        id: 'context-a',
-        provider: 'codex',
-        account: 'team-alpha',
-        authIndex: 'auth-1',
-        source: 'source-a',
-        sourceHash: 'source-hash-a',
+        key: 'gpt-4o',
+        label: 'gpt-4o',
         requestCount: 12,
         successCount: 11,
         failureCount: 1,
-        successRate: 11 / 12,
-        failureRate: 1 / 12,
         totalTokens: 1200,
         estimatedCost: 1.25,
-        averageLatencyMs: 250,
-        lastSeenMs: point.bucketMs,
+        failureRate: 1 / 12,
+        share: 1,
       },
     ],
-    models: [
-      createRankRow({
-        id: 'gpt-4o',
-        label: 'gpt-4o',
-        model: 'gpt-4o',
+    apiKeyContributors: [
+      {
+        key: 'abcdef1234567890',
+        label: 'abcdef1234567890',
+        requestCount: 12,
+        successCount: 11,
+        failureCount: 1,
+        totalTokens: 1200,
+        estimatedCost: 1.25,
+        failureRate: 1 / 12,
         share: 1,
-      }),
+      },
     ],
-  });
-  const credentialRow = createRankRow({
-    id: 'credential-prod',
-    label: 'prod-auth',
-    model: undefined,
-    provider: 'openai',
-    authFile: 'auth.json',
-    projectId: 'project-a',
-    models: [
-      createRankRow({
-        id: 'gpt-4o',
-        label: 'gpt-4o',
-        model: 'gpt-4o',
+    providerContributors: [
+      {
+        key: 'codex',
+        label: 'codex',
+        requestCount: 12,
+        successCount: 11,
+        failureCount: 1,
+        totalTokens: 1200,
+        estimatedCost: 1.25,
+        failureRate: 1 / 12,
         share: 1,
-      }),
+      },
     ],
-  });
+  };
+
+  const heatmapDetail: UsageHeatmapCellDetail = {
+    point: heatmapPoint,
+    metricValue: 12,
+    overallBaseline: 12,
+    weekdayBaseline: 12,
+    hourBaseline: 12,
+    overallDelta: 0,
+    weekdayDelta: 0,
+    hourDelta: 0,
+    rank: 1,
+    totalCells: 1,
+  };
+
+  const composition: KeyModelCompositionResult = {
+    keys: [
+      {
+        keyId: apiKeyEntity.id,
+        label: apiKeyEntity.label,
+        rawKey: apiKeyEntity.rawKey,
+        filterValue: apiKeyEntity.filterValue,
+        totalCalls: apiKeyEntity.calls,
+        totalTokens: apiKeyEntity.totalTokens,
+        totalCostUsd: apiKeyEntity.costUsd,
+        totalCostUsdRaw: apiKeyEntity.costUsdRaw,
+        pricedCalls: apiKeyEntity.pricedCalls,
+        isOther: false,
+      },
+    ],
+    models: [{ modelId: 'gpt-4o', label: 'gpt-4o', filterValue: 'gpt-4o', isOther: false }],
+    cells: {
+      abcdef1234567890: {
+        'gpt-4o': {
+          calls: 12,
+          failedCalls: 1,
+          successRate: 11 / 12,
+          totalTokens: 1200,
+          costUsd: 1.25,
+          costUsdRaw: 1.25,
+          pricedCalls: 12,
+          avgLatencyMs: 250,
+          shareOfKey: 1,
+        },
+      },
+    },
+    series: [
+      {
+        modelId: 'gpt-4o',
+        label: 'gpt-4o',
+        isOther: false,
+        values: [1.25],
+      },
+    ],
+  };
+
+  const sankeyFlow: SankeyFlowResult = {
+    flowMetric: 'cost',
+    totalValue: 1.25,
+    nodes: [
+      {
+        id: 'key:abcdef1234567890',
+        column: 0,
+        dimension: 'apiKey',
+        label: 'sha256:abcdef12',
+        rawKey: 'abcdef1234567890',
+        filterValue: 'abcdef1234567890',
+        isOther: false,
+        value: 1.25,
+        calls: 12,
+        failedCalls: 1,
+        totalTokens: 1200,
+        costUsd: 1.25,
+        share: 1,
+      },
+      {
+        id: 'model:gpt-4o',
+        column: 1,
+        dimension: 'model',
+        label: 'gpt-4o',
+        rawKey: 'gpt-4o',
+        filterValue: 'gpt-4o',
+        isOther: false,
+        value: 1.25,
+        calls: 12,
+        failedCalls: 1,
+        totalTokens: 1200,
+        costUsd: 1.25,
+        share: 1,
+      },
+      {
+        id: 'provider:codex',
+        column: 2,
+        dimension: 'provider',
+        label: 'Codex',
+        rawKey: 'Codex',
+        filterValue: 'codex',
+        isOther: false,
+        value: 1.25,
+        calls: 12,
+        failedCalls: 1,
+        totalTokens: 1200,
+        costUsd: 1.25,
+        share: 1,
+      },
+    ],
+    links: [
+      {
+        id: 'key:abcdef1234567890->model:gpt-4o',
+        sourceId: 'key:abcdef1234567890',
+        targetId: 'model:gpt-4o',
+        sourceLabel: 'sha256:abcdef12',
+        targetLabel: 'gpt-4o',
+        value: 1.25,
+        calls: 12,
+        totalTokens: 1200,
+        costUsd: 1.25,
+        share: 1,
+      },
+      {
+        id: 'model:gpt-4o->provider:codex',
+        sourceId: 'model:gpt-4o',
+        targetId: 'provider:codex',
+        sourceLabel: 'gpt-4o',
+        targetLabel: 'Codex',
+        value: 1.25,
+        calls: 12,
+        totalTokens: 1200,
+        costUsd: 1.25,
+        share: 1,
+      },
+    ],
+  };
 
   return {
+    activeTab: 'insights',
+    setActiveTab: vi.fn(),
+    focusHint: null,
+    clearFocusHint: vi.fn(),
     filters: USAGE_ANALYTICS_DEFAULT_FILTERS,
     setFilters: vi.fn(),
     resetFilters: vi.fn(),
     clearFilter: vi.fn(),
-    activeTab: 'overview',
-    setActiveTab: vi.fn(),
-    bounds: { fromMs: point.bucketMs, toMs: point.bucketEndMs },
+    toggleFilterDimension: vi.fn(),
+    metric: 'cost',
+    effectiveMetric: 'cost',
+    setMetric: vi.fn(),
+    groupBy: 'total',
+    setGroupBy: vi.fn(),
+    compare: false,
+    setCompare: vi.fn(),
+    anatomyScope: 'all',
+    setAnatomyScope: vi.fn(),
+    keyComparisonView: 'table',
+    setKeyComparisonView: vi.fn(),
+    heatmapMetric: 'requestCount',
+    setHeatmapMetric: vi.fn(),
+    heatmapScaleMode: 'absolute',
+    setHeatmapScaleMode: vi.fn(),
+    advancedOpen: false,
+    setAdvancedOpen: vi.fn(),
+    tpsMode: 'exclude_ttft',
+    setTpsMode: vi.fn(),
+    perfDimension: 'model',
+    setPerfDimension: vi.fn(),
+    perfView: 'tps',
+    setPerfView: vi.fn(),
+    bounds,
     resolvedGranularity: 'hour',
+    browserTimeZone: 'UTC',
     loading: false,
+    isTransitioning: false,
+    clientsLoading: false,
+    telemetryLoading: false,
+    apiKeyResolutionFailed: false,
     error: '',
+    clientsError: '',
+    telemetryError: '',
+    cubeDataStale: false,
+    telemetryDataStale: false,
+    heatmapDataStale: false,
+    activeDataStale: false,
+    analyticsSecurityScopeKey: 'scope:default',
     enabled: true,
     unavailableReason: '',
     lastRefreshedAt: null,
     refresh: vi.fn(),
+    apiKeyDisplayMap: new Map(),
+    credentialDisplayContext: {
+      authMetaMap: new Map(),
+      authFileMap: new Map(),
+      sourceInfoMap: buildSourceInfoMap({}),
+      channelByAuthIndex: new Map(),
+    },
+    authFiles: ['codex.json'],
+    coverage: null,
+    cubeCompareMode: 'previous_span',
+    pricingUnavailable: false,
+    comparisonPricingUnavailable: false,
+    isCubeFiltered: false,
+    isCubeDimensionFiltered: false,
+    cube: null,
+    cubeSource: 'cube',
+    cubeCoarsened: false,
+    cubeResolvedGranularity: 'hour',
+    cubeFirstStoredMs: BASE_MS - 12 * HOUR_MS,
+    filteredCubeRows: [],
+    headlineMetrics: createHeadlineMetrics(),
+    tokenAnatomy: createAnatomy(),
+    trendSeries: createTrendSeries('cost'),
+    latencyTrendSeries: createTrendSeries('latency'),
+    rankings: {
+      hasPricedCalls: true,
+      models: [modelEntity],
+      providers: [providerEntity],
+      apiKeys: [apiKeyEntity],
+      credentials: [credentialEntity],
+    },
+    keyModelComposition: composition,
+    sankeyFlow,
+    facetOptions: {
+      models: [{ value: 'gpt-4o', label: 'gpt-4o' }],
+      providers: [{ value: 'codex', label: 'Codex' }],
+      apiKeys: [{ value: 'abcdef1234567890', label: 'sha256:abcdef12' }],
+      credentials: [{ value: 'auth-idx-1', label: 'Codex Primary' }],
+    },
+    clientsData: {
+      generated_at_ms: BASE_MS,
+      coverage: {
+        fact_requests: 12,
+        retained_requests: 12,
+        retention_start_ms: BASE_MS - 24 * HOUR_MS,
+        is_truncated_by_retention: false,
+      },
+      categories: [
+        {
+          category: 'ide',
+          calls: 10,
+          failed_calls: 0,
+          success_rate: 98.5,
+          total_tokens: 1000,
+          avg_latency_ms: 210,
+          share_pct: 83.3,
+          raw_prefixes: ['Cursor/1.2'],
+        },
+      ],
+    },
+    telemetryData: {
+      generated_at_ms: BASE_MS,
+      tps_mode: 'exclude_ttft',
+      dimension: 'model',
+      window: {
+        from_ms: BASE_MS,
+        to_ms: BASE_MS + HOUR_MS,
+        timezone: 'UTC',
+        requested_granularity: 'hour',
+        granularity: 'hour',
+        coarsened: false,
+      },
+      coverage: {
+        fact_requests: 12,
+        retained_requests: 12,
+        retention_start_ms: BASE_MS - 24 * HOUR_MS,
+        is_truncated_by_retention: false,
+        missing_response_model_calls: 0,
+      },
+      summary: {
+        total_calls: 12,
+        failed_calls: 1,
+        success_rate: 91.7,
+        latency: { samples: 12, sampled: false, avg: 250, p50: 240, p95: 420 },
+        ttft: { samples: 10, sampled: false, avg: 110, p50: 105, p95: 180 },
+        tps: { samples: 10, sampled: false, avg: 44, p50: 42.0, p95: 68.0 },
+      },
+      buckets: [
+        {
+          bucket_ms: BASE_MS,
+          calls: 12,
+          failed_calls: 1,
+          latency_p50_ms: 240,
+          latency_p95_ms: 420,
+          ttft_p50_ms: 105,
+          ttft_p95_ms: 180,
+          tps_p50: 42.0,
+          tps_p95: 68.0,
+          rate_limit_429: 1,
+          upstream_5xx: 0,
+          stream_truncated: 0,
+          force_cooldown: 0,
+          other_failed: 0,
+        },
+      ],
+      by_dimension: [],
+      model_provider_matrix: [],
+      scatter: [],
+      movers: { risers: [], fallers: [], baseline_mode: 'unavailable' },
+      failure_groups: [],
+      substitution_pairs: [],
+    },
     summary: {
       requestCount: 12,
       totalTokens: 1200,
-      inputTokens: 700,
-      outputTokens: 400,
-      cachedTokens: 100,
-      cacheReadTokens: 80,
-      cacheCreationTokens: 20,
+      inputTokens: 900,
+      outputTokens: 300,
+      cachedTokens: 400,
+      cacheReadTokens: 300,
+      cacheCreationTokens: 100,
       estimatedCost: 1.25,
       averageCostPerCall: 1.25 / 12,
       successRate: 11 / 12,
@@ -267,48 +663,9 @@ const createUsageState = (overrides: Record<string, unknown> = {}) => {
       rpm30m: 0,
       tpm30m: 0,
     },
-    summaryDelta: { hasComparison: false, requestCount: 0, totalTokens: 0, estimatedCost: 0 },
-    timeline: [point],
-    modelRows: [modelRow],
-    apiKeyRows: [apiKeyRow],
-    credentialRows: [credentialRow],
-    allCredentialRows: [credentialRow],
-    providerRows: [
-      {
-        id: 'openai',
-        label: 'openai',
-        filterProvider: 'openai',
-        requestCount: 12,
-        successCount: 11,
-        failureCount: 1,
-        successRate: 11 / 12,
-        cacheRate: 0.1,
-        totalTokens: 1200,
-        estimatedCost: 1.25,
-        averageLatencyMs: 250,
-        requestShare: 1,
-        costShare: 1,
-        tokenShare: 1,
-        share: 1,
-        models: [modelRow],
-      },
-    ],
-    heatmap: [
-      {
-        weekday: 1,
-        hour: 9,
-        requestCount: 12,
-        successCount: 11,
-        failureCount: 1,
-        totalTokens: 1200,
-        estimatedCost: 1.25,
-        failureRate: 1 / 12,
-      },
-    ],
-    heatmapMetric: 'requestCount',
-    setHeatmapMetric: vi.fn(),
-    heatmapScaleMode: 'absolute',
-    setHeatmapScaleMode: vi.fn(),
+    heatmap: [heatmapPoint],
+    heatmapFirstStoredMs: BASE_MS - 12 * HOUR_MS,
+    heatmapRangeContext: buildUsageHeatmapRangeContext(bounds, 'en', 'UTC'),
     heatmapDateOptions: [
       {
         key: '2026-06-08',
@@ -321,224 +678,25 @@ const createUsageState = (overrides: Record<string, unknown> = {}) => {
     selectedHeatmapDateKey: 'all',
     selectHeatmapDate: vi.fn(),
     heatmapDateLoading: false,
+    heatmapLoaded: true,
+    heatmapDateLoaded: true,
     heatmapDateError: '',
+    heatmapDateCoverage: null,
+    heatmapDetailPricingUnavailable: false,
     selectedHeatmapCell: null,
     selectHeatmapCell: vi.fn(),
-    heatmapDetail: null,
+    heatmapDetail,
     heatmapHighlights: {
       requestPeaks: [
-        {
-          id: 'requestCount-1-9',
-          metric: 'requestCount',
-          value: 12,
-          point: {
-            weekday: 1,
-            hour: 9,
-            requestCount: 12,
-            successCount: 11,
-            failureCount: 1,
-            totalTokens: 1200,
-            estimatedCost: 1.25,
-            failureRate: 1 / 12,
-          },
-        },
+        { id: 'requestCount-1-9', metric: 'requestCount', value: 12, point: heatmapPoint },
       ],
       costPeaks: [
-        {
-          id: 'estimatedCost-1-9',
-          metric: 'estimatedCost',
-          value: 1.25,
-          point: {
-            weekday: 1,
-            hour: 9,
-            requestCount: 12,
-            successCount: 11,
-            failureCount: 1,
-            totalTokens: 1200,
-            estimatedCost: 1.25,
-            failureRate: 1 / 12,
-          },
-        },
+        { id: 'estimatedCost-1-9', metric: 'estimatedCost', value: 1.25, point: heatmapPoint },
       ],
       failureRisks: [
-        {
-          id: 'failureRate-1-9',
-          metric: 'failureRate',
-          value: 1 / 12,
-          point: {
-            weekday: 1,
-            hour: 9,
-            requestCount: 12,
-            successCount: 11,
-            failureCount: 1,
-            totalTokens: 1200,
-            estimatedCost: 1.25,
-            failureRate: 1 / 12,
-          },
-        },
+        { id: 'failureRate-1-9', metric: 'failureRate', value: 1 / 12, point: heatmapPoint },
       ],
     },
-    browserTimeZone: 'UTC',
-    matrix: {
-      dimension: 'apiKeyModel',
-      metric: 'requestCount',
-      rowLabels: ['sk-****7890'],
-      columnLabels: ['gpt-4o'],
-      cells: [
-        {
-          rowId: 'sk-****7890',
-          rowLabel: 'sk-****7890',
-          columnId: 'gpt-4o',
-          columnLabel: 'gpt-4o',
-          requestCount: 12,
-          successCount: 11,
-          failureCount: 1,
-          totalTokens: 1200,
-          estimatedCost: 1.25,
-          failureRate: 1 / 12,
-          value: 12,
-          share: 1,
-        },
-      ],
-      maxValue: 12,
-      totalValue: 12,
-    },
-    matrixDimension: 'apiKeyModel',
-    setMatrixDimension: vi.fn(),
-    matrixMetric: 'requestCount',
-    setMatrixMetric: vi.fn(),
-    trendMetric: 'requestCount',
-    setTrendMetric: vi.fn(),
-    modelTrendSeries: [
-      {
-        id: 'gpt-4o',
-        label: 'gpt-4o',
-        color: '#2563eb',
-        points: [{ bucketMs: point.bucketMs, label: point.label, value: 12 }],
-      },
-    ],
-    apiKeyTrendSeries: [
-      {
-        id: 'abcdef1234567890',
-        label: 'sk-****7890',
-        color: '#2563eb',
-        points: [{ bucketMs: point.bucketMs, label: point.label, value: 12 }],
-      },
-    ],
-    selectedApiKeyTrendSeries: [
-      {
-        id: 'abcdef1234567890',
-        label: 'sk-****7890',
-        color: '#2563eb',
-        points: [{ bucketMs: point.bucketMs, label: point.label, value: 12 }],
-      },
-    ],
-    credentialTrendSeries: [
-      {
-        id: 'credential-prod',
-        label: 'prod-auth',
-        color: '#2563eb',
-        points: [{ bucketMs: point.bucketMs, label: point.label, value: 8 }],
-      },
-    ],
-    credentialTrendLoading: false,
-    credentialTrendError: '',
-    keyAnomalies: [
-      {
-        id: 'abcdef1234567890',
-        label: 'sk-****7890',
-        severity: 'medium',
-        reasonKey: 'usage_analytics.anomaly_reason_error_rate',
-        triggeredAtMs: point.bucketMs,
-        row: apiKeyRow,
-      },
-    ],
-    credentialAnomalies: [
-      {
-        id: 'credential-prod',
-        label: 'prod-auth',
-        severity: 'low',
-        reasonKey: 'usage_analytics.anomaly_reason_usage_skew',
-        triggeredAtMs: point.bucketMs,
-        row: credentialRow,
-      },
-    ],
-    credentialQuotaRows: [
-      {
-        id: 'credential-prod',
-        label: 'prod-auth',
-        plan: 'Pay as You Go',
-        used: 1.25,
-        limit: 50,
-        remaining: 48.75,
-        usedRate: 0.025,
-        resetAtMs: point.bucketEndMs,
-        status: 'normal',
-        refreshedAtMs: point.bucketMs,
-      },
-    ],
-    insights: [
-      {
-        id: 'cache-room',
-        tone: 'info',
-        titleKey: 'usage_analytics.insight_cache_room',
-        bodyKey: 'usage_analytics.insight_cache_room_body',
-        actionTab: 'trends',
-      },
-    ],
-    anomalyPoints: [
-      {
-        bucketMs: point.bucketMs,
-        bucketEndMs: point.bucketEndMs,
-        label: point.label,
-        severity: 'medium',
-        metricKeys: ['request_spike'],
-        requestCount: 12,
-        totalTokens: 1200,
-        estimatedCost: 1.25,
-        failureRate: 1 / 12,
-        requestChange: 0,
-        costChange: 0,
-        tokensPerRequestChange: 0,
-        cacheHitRateChange: 0,
-        failureRateChange: 0,
-        latencyP95Change: 0,
-      },
-    ],
-    drilldownPreview: [],
-    filterOptions: {
-      models: ['gpt-4o'],
-      api_key_hashes: ['abcdef1234567890'],
-      providers: ['openai'],
-      auth_files: ['auth.json'],
-    },
-    selectedBucket: point,
-    selectBucket: vi.fn(),
-    anomalyAnalysis: {
-      point,
-      previousPoint: null,
-      anomalies: [],
-      changes: {
-        requestCount: 0,
-        totalTokens: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        cachedTokens: 0,
-        cacheCreationTokens: 0,
-        estimatedCost: 0,
-        cacheHitRate: 0,
-        averageTokensPerRequest: 0,
-        failureRate: 0,
-        averageLatencyMs: 0,
-      },
-      causeKeys: ['usage_analytics.cause_no_clear_anomaly'],
-    },
-    selectedModel: modelRow,
-    setSelectedModelId: vi.fn(),
-    selectedApiKey: apiKeyRow,
-    setSelectedApiKeyHash: vi.fn(),
-    selectedCredential: credentialRow,
-    setSelectedCredentialId: vi.fn(),
     ...overrides,
   };
 };
@@ -547,1530 +705,975 @@ beforeEach(() => {
   mocks.navigate.mockReset();
   mocks.copyToClipboard.mockReset();
   mocks.copyToClipboard.mockResolvedValue(true);
+  mocks.downloadBlob.mockReset();
   mocks.translationCalls.length = 0;
   mocks.usageState = createUsageState();
 });
 
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 describe('UsageAnalyticsPage', () => {
-  it('renders overview as the default tab with risk, trend, and contribution panels', () => {
+  it('renders insights as the default canonical tab with tiles, trend, token anatomy, rankings, key comparison, and sankey flow', () => {
     const renderer = renderPage();
     const text = getText(renderer.root);
 
-    expect(text).toContain('usage_analytics.tab_overview');
-    expect(text).toContain('usage_analytics.anomaly_points_title');
-    expect(text).toContain('usage_analytics.overview_trend_title');
-    expect(text).toContain('usage_analytics.model_overview_title');
-    expect(text).toContain('usage_analytics.api_key_overview_title');
-    expect(text).toContain('usage_analytics.provider_overview_title');
-    expect(text).toContain('usage_analytics.provider_request_share');
-    expect(text).toContain('usage_analytics.provider_cost_share');
-    expect(text).toContain('usage_analytics.provider_top_model');
-    expect(text).not.toContain('usage_analytics.insights_title');
-    expect(text).not.toContain('usage_analytics.health_timeline_title');
-    expect(text).not.toContain('usage_analytics.provider_usage_share_title');
-    expect(text).not.toContain('usage_analytics.provider_health_title');
-    expect(text).not.toContain('usage_analytics.quota_status_title');
-    expect(text).not.toContain('usage_analytics.analysis_entry_trends');
-    expect(text).not.toContain('usage_analytics.favorite_views_title');
-    expect(text).not.toContain('usage_analytics.recent_views_title');
-    expect(text).not.toContain('usage_analytics.model_rank_title');
+    expect(text).toContain('usage_analytics.tab_insights');
+    expect(text).toContain('usage_analytics.tab_performance');
+    expect(text).toContain('usage_analytics.tab_rhythm');
+    expect(text).toContain('usage_analytics.token_anatomy_title');
+    expect(text).toContain('usage_analytics.ranking_models_title');
+    expect(text).toContain('usage_analytics.ranking_providers_title');
+    expect(text).toContain('usage_analytics.ranking_credentials_title');
+    expect(text).toContain('usage_analytics.client_attribution_title');
+    expect(text).toContain('usage_analytics.key_comparison_title');
+    expect(text).toContain('usage_analytics.sankey_title');
   });
 
-  it('keeps cost axis labels separate from token labels while preserving exact tooltip costs', () => {
-    const renderer = renderPage();
-    const chart = renderer.root.findAllByType(EChartsView).find((node) =>
-      Array.isArray(node.props.option.yAxis) && node.props.option.yAxis.length === 3
-    );
-    expect(chart).toBeDefined();
-    const option = chart!.props.option;
-    expect(option.yAxis[2].axisLabel.formatter(1000)).toBe('$1.00K');
-    expect(option.yAxis[1].offset).toBeGreaterThanOrEqual(64);
-    expect(option.grid.outerBoundsMode).toBe('same');
-    expect(option.grid.right).toBe(10);
-    const costSeries = option.series.find((series: { yAxisIndex: number }) => series.yAxisIndex === 2);
-    expect(option.tooltip.formatter([{ dataIndex: 0, data: 1234.5, seriesName: costSeries.name }])).toContain('$1,234.50');
-    act(() => renderer.unmount());
-  });
-
-  it.each([324, 702, 1148])('keeps the multi-axis plot readable in a %i px chart', (width) => {
-    const first = createTimelinePoint({ label: '07/01', requestCount: 0, totalTokens: 0, estimatedCost: 0 });
-    const last = createTimelinePoint({ label: '08/05', requestCount: 8000, totalTokens: 1_200_000_000, estimatedCost: 1000 });
-    mocks.usageState = createUsageState({ timeline: [first, last] });
-    const renderer = renderPage();
-    const chart = renderer.root.findAllByType(EChartsView).find((node) =>
-      Array.isArray(node.props.option.yAxis) && node.props.option.yAxis.length === 3
-    );
-    echarts.use([SVGRenderer]);
-    const instance = echarts.init(null, undefined, { renderer: 'svg', ssr: true, width, height: 350 });
-    try {
-      instance.setOption({ ...chart!.props.option, animation: false });
-      const start = instance.convertToPixel({ xAxisIndex: 0 }, first.label) as number;
-      const end = instance.convertToPixel({ xAxisIndex: 0 }, last.label) as number;
-      expect(end - start).toBeGreaterThan(Math.max(130, width * 0.45));
-    } finally {
-      instance.dispose();
-      act(() => renderer.unmount());
-    }
-  });
-
-  it('uses the unified full plan label in drilldown diagnostics', () => {
-    mocks.usageState = createUsageState({
-      drilldownPreview: [createDrilldownEvent()],
-    });
-    const renderer = renderPage();
-    const text = getText(renderer.root);
-
-    expect(text).toContain('Pro 20x');
-    expect(text).not.toContain('self_serve_business_prolite');
-  });
-
-  it('renders trends as a focused time-series workspace', () => {
-    mocks.usageState = createUsageState({
-      activeTab: 'trends',
-      anomalyAnalysis: null,
-      selectedBucket: null,
-    });
-    const renderer = renderPage();
-    const text = getText(renderer.root);
-
-    expect(text).toContain('usage_analytics.trend_peak_request_bucket');
-    expect(text).toContain('usage_analytics.trend_average_bucket_requests');
-    expect(text).toContain('usage_analytics.trend_metric_requestCount');
-    expect(text).toContain('usage_analytics.trend_entity_compare_title');
-    expect(text).toContain('usage_analytics.model_compare_title');
-    expect(text).toContain('usage_analytics.api_key_compare_title');
-    expect(text).toContain('usage_analytics.health_trend_title');
-    expect(text).toContain('usage_analytics.token_structure_title');
-    expect(text).toContain('usage_analytics.anomaly_points_title');
-    expect(text).not.toContain('usage_analytics.api_key_warning_title');
-    expect(text).not.toContain('usage_analytics.model_overview_title');
-    expect(text).not.toContain('usage_analytics.api_key_overview_title');
-    expect(text).not.toContain('usage_analytics.drilldown_preview_title');
-  });
-
-  it('renders fine-grained cache buckets in token charts', () => {
-    const point = createTimelinePoint({
-      cachedTokens: 0,
-      cacheReadTokens: 80,
-      cacheCreationTokens: 20,
-    });
-    mocks.usageState = createUsageState({
-      activeTab: 'trends',
-      timeline: [point],
-      anomalyAnalysis: null,
-      selectedBucket: null,
-    });
-
-    const renderer = renderPage();
-    const cacheSeries = renderer.root
-      .findAllByType(EChartsView)
-      .flatMap(
-        (node) => (node.props.option?.series ?? []) as Array<{ data?: number[]; name?: string }>
-      )
-      .find((series) => series.name === 'usage_analytics.metric_cached_tokens');
-
-    expect(cacheSeries?.data).toEqual([100]);
-  });
-
-  it('keeps zero-request health buckets unavailable in charts and tooltips', () => {
-    const firstPoint = createTimelinePoint({
-      successRate: 0.9,
-      failureRate: 0.1,
-      averageLatencyMs: 500,
-    });
-    const emptyPoint = createTimelinePoint({
-      bucketMs: firstPoint.bucketMs + 60 * 60 * 1000,
-      bucketEndMs: firstPoint.bucketEndMs + 60 * 60 * 1000,
-      label: '06/04 13:00',
-      requestCount: 0,
-      totalTokens: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      cachedTokens: 0,
-      cacheReadTokens: 0,
-      cacheCreationTokens: 0,
-      successCount: 0,
-      failureCount: 0,
-      successRate: 0,
-      failureRate: 0,
-      averageLatencyMs: null,
-      p95LatencyMs: null,
-      p95TtftMs: null,
-      cacheHitRate: 0,
-      averageTokensPerRequest: 0,
-    });
-    const lastPoint = createTimelinePoint({
-      bucketMs: firstPoint.bucketMs + 2 * 60 * 60 * 1000,
-      bucketEndMs: firstPoint.bucketEndMs + 2 * 60 * 60 * 1000,
-      label: '06/04 14:00',
-      successCount: 10,
-      failureCount: 0,
-      successRate: 1,
-      failureRate: 0,
-      averageLatencyMs: 400,
-    });
-    mocks.usageState = createUsageState({
-      activeTab: 'trends',
-      timeline: [firstPoint, emptyPoint, lastPoint],
-      selectedBucket: null,
-      anomalyAnalysis: null,
-    });
-
-    const renderer = renderPage();
-    const healthChart = renderer.root.findAllByType(EChartsView).find((node) => {
-      const series = (node.props.option?.series ?? []) as Array<{ name?: string }>;
-      return series.some((item) => item.name === 'usage_analytics.success_rate');
-    });
-    const healthOption = healthChart?.props.option as
-      | {
-          series?: Array<{ name?: string; data?: Array<number | null> }>;
-          tooltip?: { formatter?: (params: unknown) => string };
-        }
-      | undefined;
-
-    expect(healthOption).toBeDefined();
-    const findSeriesData = (name: string) =>
-      healthOption?.series?.find((series) => series.name === name)?.data;
-    expect(findSeriesData('usage_analytics.success_rate')).toEqual([0.9, null, 1]);
-    expect(findSeriesData('usage_analytics.failure_rate')).toEqual([0.1, null, 0]);
-    expect(findSeriesData('usage_analytics.metric_average_latency')).toEqual([500, null, 400]);
-
-    const formatter = healthOption?.tooltip?.formatter;
-    if (!formatter) throw new Error('Health chart tooltip formatter not found');
-    const tooltip = formatter([
-      {
-        dataIndex: 1,
-        seriesName: 'usage_analytics.success_rate',
-        data: null,
-        marker: '',
-      },
-      {
-        dataIndex: 1,
-        seriesName: 'usage_analytics.failure_rate',
-        data: null,
-        marker: '',
-      },
-      {
-        dataIndex: 1,
-        seriesName: 'usage_analytics.metric_average_latency',
-        data: null,
-        marker: '',
-      },
-    ]);
-    expect(tooltip.match(/>-<\/strong>/g)).toHaveLength(3);
-    expect(tooltip).not.toContain('0.00%');
-    expect(tooltip).not.toContain('0ms');
-  });
-
-  it('renders fine-grained cache buckets in rank tables', () => {
-    const modelRow = createRankRow({
-      cachedTokens: 0,
-      cacheReadTokens: 80,
-      cacheCreationTokens: 20,
-    });
-    mocks.usageState = createUsageState({
-      activeTab: 'models',
-      modelRows: [modelRow],
-      selectedModel: modelRow,
-    });
-
-    const renderer = renderPage();
-    const cells = renderer.root
-      .findAllByType('tr')
-      .map((row) => row.findAllByType('td'))
-      .find((rowCells) => rowCells.length >= 10 && getText(rowCells[1]).includes('gpt-4o'));
-
-    expect(cells).toBeDefined();
-    expect(getText(cells![6])).toBe('100');
-  });
-
-  it('shows empty and error states from the analytics hook', () => {
-    mocks.usageState = createUsageState({
-      summary: {
-        requestCount: 0,
-        totalTokens: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        cachedTokens: 0,
-        cacheReadTokens: 0,
-        cacheCreationTokens: 0,
-        estimatedCost: 0,
-        averageCostPerCall: 0,
-        successRate: 0,
-        failureCount: 0,
-        averageLatencyMs: null,
-        p95LatencyMs: null,
-        p95TtftMs: null,
-        rpm30m: 0,
-        tpm30m: 0,
-      },
-      timeline: [],
-      selectedBucket: null,
-      anomalyAnalysis: null,
-    });
+  it('switches metrics on clickable HeadlineMetricTiles and disables cost tile when pricing is unavailable', () => {
+    const setMetric = vi.fn();
+    mocks.usageState = createUsageState({ setMetric });
     let renderer = renderPage();
-    expect(getText(renderer.root)).toContain('usage_analytics.empty_title');
+
+    const tokensTile = renderer.root.findByProps({ 'data-testid': 'headline-tile-tokens' });
+    clickHostButton(tokensTile);
+    expect(setMetric).toHaveBeenCalledWith('tokens');
     renderer.unmount();
 
     mocks.usageState = createUsageState({
-      error: 'analytics failed',
+      pricingUnavailable: true,
+      effectiveMetric: 'tokens',
+      headlineMetrics: createHeadlineMetrics({
+        pricingUnavailable: true,
+        costUsd: null,
+        pricedCalls: 0,
+        pricedRatio: 0,
+      }),
     });
     renderer = renderPage();
-    expect(getText(renderer.root)).toContain('usage_analytics.error_title');
-    expect(getText(renderer.root)).toContain('analytics failed');
+    const costTile = renderer.root.findByProps({ 'data-testid': 'headline-tile-cost' });
+    expect(costTile.props.disabled).toBe(true);
+    expect(getText(costTile)).toContain('—');
+    expect(getText(costTile)).toContain('usage_analytics.pricing_unavailable_short');
+    expect(getText(costTile)).not.toContain('$0.00');
   });
 
-  it('shows current and comparison archive coverage separately', () => {
+  it('shows partial pricing badge on cost tile using truncated percent formatting (never 100%)', () => {
     mocks.usageState = createUsageState({
-      coverage: {
-        scope: 'time_range',
-        mode: 'mixed',
-        raw_complete: false,
-        core_aggregate_used: true,
-        raw_event_count: 4,
-        raw_deleted_event_count: 2,
-        min_deleted_timestamp_ms: 1,
-        max_deleted_timestamp_ms: 2,
-        comparison_raw_event_count: 0,
-        comparison_raw_deleted_event_count: 3,
-        comparison_min_deleted_timestamp_ms: 3,
-        comparison_max_deleted_timestamp_ms: 4,
-        fidelity_limitations: ['event_details_require_raw_events'],
+      headlineMetrics: createHeadlineMetrics({
+        isPartialPricing: true,
+        calls: 10000,
+        pricedCalls: 9997,
+        pricedRatio: 0.9997,
+      }),
+    });
+    const renderer = renderPage();
+    const badge = renderer.root.findByProps({ 'data-testid': 'partial-pricing-badge' });
+    expect(getText(badge)).toContain('usage_analytics.partial_pricing_badge');
+    // Badge and price-attention accessory share one non-overlapping corner row.
+    const corner = badge.parent;
+    expect(corner).not.toBeNull();
+    expect(getText(corner!)).toContain('usage_analytics.partial_pricing_badge');
+    expect(mocks.translationCalls).toContainEqual([
+      'usage_analytics.partial_pricing_badge',
+      { percent: '99.9' },
+    ]);
+  });
+
+  it('hides compare toggle and granularity badge on rhythm tab, and renders transition indicator', () => {
+    mocks.usageState = createUsageState({
+      activeTab: 'rhythm',
+      bounds: { fromMs: BASE_MS, toMs: BASE_MS + 2 * 24 * HOUR_MS },
+    });
+    let renderer = renderPage();
+    expect(
+      renderer.root
+        .findAllByType('button')
+        .filter((b) => b.props['data-testid'] === 'usage-analytics-compare-toggle')
+    ).toHaveLength(0);
+    expect(getText(renderer.root)).not.toContain('usage_analytics.resolved_granularity');
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'heatmap-sparse-range-notice' })
+    ).toBeDefined();
+    const switchBtn = renderer.root.findByProps({ 'data-testid': 'heatmap-switch-month-btn' });
+    clickHostButton(switchBtn);
+    expect((mocks.usageState as UseUsageAnalyticsReturn).setFilters).toHaveBeenCalledWith({
+      timeRange: 'this_month',
+    });
+    renderer.unmount();
+
+    mocks.usageState = createUsageState({
+      activeTab: 'performance',
+    });
+    renderer = renderPage();
+    expect(
+      renderer.root
+        .findAllByType('button')
+        .filter((b) => b.props['data-testid'] === 'usage-analytics-compare-toggle')
+    ).toHaveLength(0);
+    renderer.unmount();
+
+    mocks.usageState = createUsageState({
+      activeTab: 'insights',
+      isTransitioning: true,
+      cubeCompareMode: 'same_time_previous_day',
+    });
+    renderer = renderPage();
+    expect(
+      renderer.root
+        .findAllByType('button')
+        .filter((b) => b.props['data-testid'] === 'usage-analytics-compare-toggle')
+    ).toHaveLength(1);
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'usage-analytics-transitioning-indicator' })
+    ).toBeDefined();
+    expect(getText(renderer.root)).toContain('usage_analytics.vs_same_time_yesterday');
+  });
+
+  it('hides empty drawer identity section for model entities and shows compact KPI grid', () => {
+    const modelWithoutIdentity = createCubeEntity({
+      dimension: 'model',
+      provider: undefined,
+      account: undefined,
+      authFile: undefined,
+    });
+    mocks.usageState = createUsageState({
+      rankings: {
+        hasPricedCalls: true,
+        models: [modelWithoutIdentity],
+        providers: [],
+        apiKeys: [],
+        credentials: [],
+      },
+    });
+    const renderer = renderPage();
+    clickHostButton(renderer.root.findByProps({ 'data-testid': 'inspect-model-gpt-4o' }));
+    expect(renderer.root.findByProps({ 'data-testid': 'drawer-kpi-grid' })).toBeDefined();
+    expect(getText(renderer.root)).not.toContain('usage_analytics.drawer_identity_section');
+    expect(renderer.root.findByProps({ 'data-testid': 'drawer-related-list' })).toBeDefined();
+  });
+
+  it('toggles TokenAnatomyStrip between all and net views', () => {
+    const setAnatomyScope = vi.fn();
+    mocks.usageState = createUsageState({ setAnatomyScope });
+    const renderer = renderPage();
+
+    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.anatomy_scope_net'));
+    expect(setAnatomyScope).toHaveBeenCalledWith('net');
+  });
+
+  it('renders ClientAttributionCard retention caption, inline redacted raw_prefixes (top 3), and opens EntityDetailDrawer with 0..100 success rate', () => {
+    const toggleFilterDimension = vi.fn();
+    mocks.usageState = createUsageState({
+      toggleFilterDimension,
+      clientsData: {
+        generated_at_ms: BASE_MS,
+        coverage: {
+          fact_requests: 20,
+          retained_requests: 10,
+          retention_start_ms: BASE_MS - 48 * HOUR_MS,
+          is_truncated_by_retention: true,
+        },
+        categories: [
+          {
+            category: 'ide',
+            calls: 10,
+            failed_calls: 0,
+            success_rate: 98.5,
+            total_tokens: 1000,
+            avg_latency_ms: 210,
+            share_pct: 100,
+            raw_prefixes: ['Cursor/1.2.3', 'omp/19.0.0', 'codex-tui/0.166.0', 'hidden/4.0.0'],
+          },
+        ],
       },
     });
 
     const renderer = renderPage();
-    const text = getText(renderer.root);
+    const card = renderer.root.findByProps({ 'data-testid': 'client-attribution-card' });
+    const cardText = getText(card);
+    expect(cardText).toContain('usage_analytics.client_retention_truncated');
+    expect(cardText).toContain('98.5%');
+    expect(cardText).not.toContain('9850.0%');
+    expect(cardText).toContain('Cursor/1.2.3');
+    expect(cardText).toContain('omp/19.0.0');
+    expect(cardText).toContain('codex-tui/0.166.0');
+    expect(cardText).not.toContain('hidden/4.0.0');
 
-    expect(text).toContain('monitoring.coverage_warning_title');
-    expect(text).toContain('monitoring.coverage_warning_current');
-    expect(text).toContain('monitoring.coverage_warning_comparison');
-    expect(text).toContain('monitoring.coverage_warning_limited');
+    const rowBtn = renderer.root.findByProps({ 'data-testid': 'client-category-row-ide' });
+    expect(rowBtn.props.title).toContain('Cursor/1.2.3');
+    expect(rowBtn.props.title).toContain('hidden/4.0.0');
+    clickHostButton(rowBtn);
+    expect(toggleFilterDimension).toHaveBeenCalledWith('clientCategory', 'ide');
+    const inspectBtn = card.findByProps({
+      'aria-label': 'usage_analytics.inspect_entity_aria',
+    });
+    clickHostButton(inspectBtn);
+
+    const drawerText = getText(renderer.root);
+    expect(drawerText).toContain('98.5% usage_analytics.success_short');
+    expect(drawerText).not.toContain('9850.0%');
   });
 
-  it('navigates to request monitoring details for a selected anomaly bucket', () => {
+  it('copies API key safely, hides copy without apiKeyCopyValue, switches views, and renders drawer drilldown', async () => {
+    const usageState = createUsageState();
+    mocks.usageState = usageState;
+    let renderer = renderPage();
+
+    const copyBtn = renderer.root
+      .findAllByType('button')
+      .find((node) => node.props['aria-label'] === 'usage_analytics.copy_api_key');
+    if (!copyBtn) throw new Error('Copy button not found');
+    clickHostButton(copyBtn);
+    await act(async () => Promise.resolve());
+    expect(mocks.copyToClipboard).toHaveBeenCalledWith('sk-client-key-original');
+    expect(usageState.toggleFilterDimension).not.toHaveBeenCalled();
+
+    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.key_view_matrix'));
+    expect(usageState.setKeyComparisonView).toHaveBeenCalledWith('matrix');
+
+    clickHostButton(renderer.root.findByProps({ 'data-testid': 'inspect-model-gpt-4o' }));
+    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.drawer_narrow_filter'));
+    expect(usageState.toggleFilterDimension).toHaveBeenCalledWith('model', 'gpt-4o');
+
+    clickHostButton(renderer.root.findByProps({ 'data-testid': 'inspect-model-gpt-4o' }));
+    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.view_monitoring_details'));
+    expect(mocks.navigate).toHaveBeenCalledWith(expect.stringContaining('/monitoring?'));
+    expect(mocks.navigate).toHaveBeenCalledWith(expect.stringContaining('model=gpt-4o'));
+    renderer.unmount();
+
+    const noCopyKey = createCubeEntity({
+      dimension: 'apiKey',
+      id: 'hash-2',
+      rawKey: 'hash-2',
+      filterValue: 'hash-2',
+      label: 'Prod (cpamp_sk_…2f85)',
+      apiKeyCopyValue: undefined,
+    });
     mocks.usageState = createUsageState({
+      rankings: {
+        hasPricedCalls: true,
+        models: [],
+        providers: [],
+        apiKeys: [noCopyKey],
+        credentials: [],
+      },
+    });
+    renderer = renderPage();
+    expect(
+      renderer.root.findAllByType('button').some((node) => node.props['aria-label'] === 'usage_analytics.copy_api_key')
+    ).toBe(false);
+  });
+
+  it('renders interactive filter chip bar with narrowed count when filters are active', () => {
+    const clearFilter = vi.fn();
+    mocks.usageState = createUsageState({
+      clearFilter,
+      isCubeDimensionFiltered: true,
       filters: {
         ...USAGE_ANALYTICS_DEFAULT_FILTERS,
         model: 'gpt-4o',
-        apiKeyHash: 'ABCDEF1234567890',
-        provider: 'OpenAI',
-        authFile: 'auth.json',
-        status: 'failed',
-        searchQuery: 'req-42',
-        minLatencyMs: '10000',
-        cacheStatus: 'hit',
+        credential: 'auth-idx-1',
       },
     });
-    const renderer = renderPage();
-    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.view_monitoring_details'));
 
-    expect(mocks.navigate).toHaveBeenCalledWith(
-      '/monitoring?from_ms=1780000000000&to_ms=1780003600000&model=gpt-4o&api_key_hash=abcdef1234567890&provider=openai&auth_file=auth.json&status=failed&search=req-42&min_latency_ms=10000&cache_status=hit'
-    );
+    const renderer = renderPage();
+    const chipBar = renderer.root.findByProps({ 'data-testid': 'active-filter-chip-bar' });
+    expect(getText(chipBar)).toContain('usage_analytics.narrowed_filter_count');
+    clickHostButton(chipBar.findAllByType('button')[0]);
+    expect(clearFilter).toHaveBeenCalled();
   });
 
-  it('renders available advanced filters without unavailable placeholders', () => {
-    const renderer = renderPage();
-
-    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.show_advanced_filters'));
-
-    const selects = renderer.root.findAllByType(Select);
-    const selectLabels = selects.map((node) => node.props.ariaLabel);
-    const cacheStatusSelect = selects.find(
-      (node) => node.props.ariaLabel === 'usage_analytics.filter_cache_status'
-    );
-    const text = getText(renderer.root);
-    expect(selectLabels).toEqual(
-      expect.arrayContaining([
-        'usage_analytics.filter_auth_file',
-        'usage_analytics.filter_latency',
-        'usage_analytics.filter_cache_status',
-      ])
-    );
-    expect(
-      cacheStatusSelect?.props.options.map((option: { value: string }) => option.value)
-    ).toEqual(['all', 'hit', 'miss']);
-    expect(text).not.toContain('usage_analytics.filter_auth_file');
-    expect(text).not.toContain('usage_analytics.filter_latency');
-    expect(text).not.toContain('usage_analytics.filter_cache_status');
-    expect(text).not.toContain('usage_analytics.filter_exclude_zero_token');
-    expect(text).not.toContain('usage_analytics.filter_request_type');
-    expect(text).not.toContain('usage_analytics.filter_project_team');
-    expect(text).not.toContain('usage_analytics.common_views_title');
-  });
-
-  it('excludes fallback API key IDs from API key filter options', () => {
-    mocks.usageState = createUsageState({
-      filterOptions: {
-        models: ['gpt-4o'],
-        api_key_hashes: [' real-filter-hash ', 'unknown-client-api-key:filter-option'],
-        api_key_stats: [
-          {
-            id: 'unknown-client-api-key:stats-row',
-            api_key_hash: '',
-          },
-        ],
-        providers: ['openai'],
-        auth_files: ['auth.json'],
-      },
-      apiKeyRows: [
-        createRankRow({
-          id: 'real-row-hash',
-          label: 'Real API key',
-          apiKeyHash: 'real-row-hash',
-        }),
-        createRankRow({
-          id: 'unknown-client-api-key:rank-row',
-          label: 'Unknown client API key',
-          apiKeyHash: 'unknown-client-api-key:rank-row',
-        }),
-      ],
-    });
-    const renderer = renderPage();
-    const apiKeySelect = renderer.root
-      .findAllByType(Select)
-      .find((node) => node.props.ariaLabel === 'usage_analytics.filter_api_key');
-
-    const values = apiKeySelect?.props.options.map((option: { value: string }) => option.value);
-    expect(values).toEqual(expect.arrayContaining(['all', 'real-filter-hash', 'real-row-hash']));
-    expect(values).toHaveLength(3);
-  });
-
-  it('does not render selected filter chips for active filters', () => {
-    mocks.usageState = createUsageState({
-      filters: {
-        ...USAGE_ANALYTICS_DEFAULT_FILTERS,
-        searchQuery: 'req-42',
-        cacheStatus: 'hit',
-        minLatencyMs: '10000',
-      },
-    });
-    const renderer = renderPage();
-
-    const text = getText(renderer.root);
-    expect(text).not.toContain('usage_analytics.selected_filters');
-    expect(text).not.toContain('usage_analytics.filter_search: req-42');
-    expect(text).not.toContain(
-      'usage_analytics.filter_cache_status: usage_analytics.cache_status_hit'
-    );
-    expect(text).not.toContain(
-      'usage_analytics.filter_latency: usage_analytics.latency_over_10000'
-    );
-  });
-
-  it('keeps API key values masked in the API Key tab', () => {
-    mocks.usageState = createUsageState({ activeTab: 'apiKeys' });
+  it('renders PerformanceTab phase-3 telemetry KPIs, ECharts charts, and stability/substitution workspaces', () => {
+    mocks.usageState = createUsageState({ activeTab: 'performance' });
     const renderer = renderPage();
     const text = getText(renderer.root);
 
-    expect(text).toContain('sk-****7890');
-    expect(text).not.toContain('abcdef1234567890');
-    expect(text).not.toContain('usage_analytics.trend_pending_data');
+    expect(text).toContain('usage_analytics.telemetry_kpi_tps_p50');
+    expect(text).toContain('usage_analytics.telemetry_kpi_ttft_p50');
+    expect(text).toContain('usage_analytics.telemetry_kpi_latency_p50');
+    expect(text).toContain('42.0 tok/s');
+    expect(text).toContain('91.7%');
+    expect(renderer.root.findAllByType(EChartsView).length).toBeGreaterThanOrEqual(2);
+    expect(renderer.root.findByProps({ 'data-testid': 'telemetry-movers-panel' })).toBeDefined();
+    expect(renderer.root.findByProps({ 'data-testid': 'stability-lanes-panel' })).toBeDefined();
+    expect(renderer.root.findByProps({ 'data-testid': 'substitution-pairs-panel' })).toBeDefined();
   });
 
-  it('copies the original API key without selecting the row', async () => {
-    const usageState = createUsageState({ activeTab: 'apiKeys' });
-    mocks.usageState = usageState;
-    const renderer = renderPage();
-    const copyButton = renderer.root
-      .findAllByType('button')
-      .find((node) => node.props['aria-label'] === 'common.copy');
-    if (!copyButton) throw new Error('API key copy button not found');
-    const event = { stopPropagation: vi.fn() };
-
-    act(() => {
-      copyButton.props.onClick(event);
-    });
-    await act(async () => Promise.resolve());
-
-    expect(event.stopPropagation).toHaveBeenCalledTimes(1);
-    expect(mocks.copyToClipboard).toHaveBeenCalledWith('sk-client-key-original');
-    expect(usageState.setSelectedApiKeyHash).not.toHaveBeenCalled();
-  });
-
-  it('keeps fallback API key rows visible without filter or drilldown actions', () => {
-    const fallbackRow = createRankRow({
-      id: 'unknown-client-api-key:rank-row',
-      label: 'Unknown client API key',
-      apiKeyHash: 'unknown-client-api-key:rank-row',
-      model: undefined,
-      contexts: [],
-      models: [],
-    });
-    const usageState = createUsageState({
-      activeTab: 'apiKeys',
-      apiKeyRows: [fallbackRow],
-      selectedApiKey: fallbackRow,
-      keyAnomalies: [
-        {
-          id: fallbackRow.id,
-          label: fallbackRow.label,
-          severity: 'medium',
-          reasonKey: 'usage_analytics.anomaly_reason_error_rate',
-          triggeredAtMs: 1_780_000_000_000,
-          row: fallbackRow,
-        },
-      ],
-    });
-    mocks.usageState = usageState;
-    const renderer = renderPage();
-    const rankRow = renderer.root
-      .findAllByType('tr')
-      .find((node) => getText(node).includes('Unknown client API key'));
-    if (!rankRow) throw new Error('Fallback API key rank row not found');
-
-    act(() => {
-      rankRow.props.onClick();
-    });
-
-    expect(getText(renderer.root)).toContain('Unknown client API key');
-    expect(usageState.setSelectedApiKeyHash).not.toHaveBeenCalled();
-    expect(
-      renderer.root
-        .findAllByType('button')
-        .filter((node) => getText(node).includes('usage_analytics.view_request_details'))
-    ).toHaveLength(0);
-    expect(mocks.navigate).not.toHaveBeenCalled();
-  });
-
-  it('renders the API Key tab with key-dimension cards, unit-economics columns, and anomaly drilldown', () => {
-    const usageState = createUsageState({ activeTab: 'apiKeys' });
-    mocks.usageState = usageState;
-    const renderer = renderPage();
-    const text = getText(renderer.root);
-
-    // Key-dimension summary cards replace the global totals.
-    expect(text).toContain('usage_analytics.active_api_keys');
-    expect(text).toContain('usage_analytics.api_key_top_cost_share');
-    expect(text).toContain('usage_analytics.api_key_lowest_success');
-    expect(text).toContain('usage_analytics.metric_average_cost_per_call');
-    expect(text).toContain('usage_analytics.anomaly_keys');
-
-    // Rank table gains the model-tab unit-economics columns.
-    expect(text).toContain('usage_analytics.cache_read_rate');
-    expect(text).toContain('usage_analytics.metric_failure_count');
-    expect(text).toContain('usage_analytics.api_key_compare_title');
-    expect(text).not.toContain('usage_analytics.entity_trend_title');
-
-    // Detail panel keeps execution contexts and does not repeat the client key hash card.
-    expect(text).toContain('usage_analytics.api_key_detail_title');
-    expect(text).not.toContain('usage_analytics.client_key_hash');
-    expect(text).toContain('usage_analytics.api_key_context_title');
-    expect(text).not.toContain('usage_analytics.api_key_identity_masked_key');
-    expect(text).not.toContain('usage_analytics.api_key_identity_provider');
-    expect(text).not.toContain('usage_analytics.api_key_identity_account');
-    expect(text).not.toContain('usage_analytics.api_key_identity_auth_index');
-    expect(text).not.toContain('usage_analytics.api_key_identity_source');
-    expect(text).not.toContain('usage_analytics.api_key_identity_source_hash');
-    expect(text).toContain('codex');
-    expect(text).toContain('team-alpha');
-    expect(text).toContain('auth-1');
-    expect(text).toContain('source-a');
-    expect(text).toContain('source-hash-a');
-    expect(text).not.toContain('usage_analytics.average_tokens_per_request');
-    expect(text).not.toContain('usage_analytics.api_key_last_seen');
-    expect(text).toContain('usage_analytics.related_model_distribution');
-
-    // Anomaly rows drill down into monitoring scoped to the key.
-    const drilldownButtons = renderer.root
-      .findAllByType('button')
-      .filter((node) => getText(node) === 'usage_analytics.view_request_details');
-    expect(drilldownButtons.length).toBeGreaterThan(0);
-    clickHostButton(drilldownButtons[0]);
-    expect(mocks.navigate).toHaveBeenCalledWith(
-      '/monitoring?from_ms=1780000000000&to_ms=1780003600000&api_key_hash=abcdef1234567890'
-    );
-
-    clickHostButton(drilldownButtons[drilldownButtons.length - 1]);
-    expect(mocks.navigate).toHaveBeenCalledWith(
-      '/monitoring?from_ms=1780000000000&to_ms=1780003600000&api_key_hash=abcdef1234567890&status=failed'
-    );
-
-    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.view_exception_combinations'));
-    expect(usageState.setFilters).toHaveBeenCalledWith({
-      apiKeyHash: 'abcdef1234567890',
-    });
-    expect(usageState.setActiveTab).toHaveBeenCalledWith('heatmap');
-  });
-
-  it('caps API key ranking at the shared limit and exposes the filtered total', () => {
-    const apiKeyRows = createApiKeyRows(23);
-    mocks.usageState = createUsageState({
-      activeTab: 'apiKeys',
-      apiKeyRows,
-      keyAnomalies: [],
-      selectedApiKey: apiKeyRows[0],
-      selectedApiKeyTrendSeries: [],
-    });
-    const renderer = renderPage();
-    const rankSection = renderer.root
-      .findAllByType('section')
-      .find((section) =>
-        section
-          .findAllByType('h2')
-          .some((heading) => getText(heading) === 'usage_analytics.api_key_rank_title')
-      );
-    if (!rankSection) throw new Error('API key rank section not found');
-    const rankBody = rankSection.findAllByType('tbody')[0];
-    if (!rankBody) throw new Error('API key rank body not found');
-
-    const rankRows = rankBody.findAllByType('tr');
-    const text = getText(renderer.root);
-    expect(rankRows).toHaveLength(8);
-    expect(getText(rankRows[7])).toContain('client-key-8');
-    expect(getText(rankRows[7])).not.toContain('client-key-9');
-    expect(text).toContain('usage_analytics.api_key_rank_context_top');
-    expect(mocks.translationCalls).toContainEqual([
-      'usage_analytics.api_key_rank_context_top',
-      { limit: 8, total: 23 },
-    ]);
-    expect(text).not.toContain('usage_analytics.rank_show_all');
-    expect(text).not.toContain('usage_analytics.rank_collapse');
-  });
-
-  it.each([5, 8])('shows all %s API keys without a misleading Top-8 label', (total) => {
-    const apiKeyRows = createApiKeyRows(total);
-    mocks.usageState = createUsageState({
-      activeTab: 'apiKeys',
-      filters: {
-        ...USAGE_ANALYTICS_DEFAULT_FILTERS,
-        apiKeyKeyword: 'client-key',
-      },
-      apiKeyRows,
-      filterOptions: {
-        models: ['gpt-4o'],
-        api_key_hashes: createApiKeyRows(23).map((row) => row.apiKeyHash || row.id),
-        providers: ['codex'],
-        auth_files: ['auth.json'],
-      },
-      keyAnomalies: [],
-      selectedApiKey: apiKeyRows[0],
-      selectedApiKeyTrendSeries: [],
-    });
-    const renderer = renderPage();
-    const rankSection = renderer.root
-      .findAllByType('section')
-      .find((section) =>
-        section
-          .findAllByType('h2')
-          .some((heading) => getText(heading) === 'usage_analytics.api_key_rank_title')
-      );
-    if (!rankSection) throw new Error('API key rank section not found');
-    const rankBody = rankSection.findAllByType('tbody')[0];
-    if (!rankBody) throw new Error('API key rank body not found');
-
-    const text = getText(renderer.root);
-    expect(rankBody.findAllByType('tr')).toHaveLength(total);
-    expect(text).toContain('usage_analytics.api_key_rank_context_total');
-    expect(text).not.toContain('usage_analytics.api_key_rank_context_top');
-    expect(mocks.translationCalls).toContainEqual([
-      'usage_analytics.api_key_rank_context_total',
-      { total },
-    ]);
-    expect(text).not.toContain('usage_analytics.rank_show_all');
-  });
-
-  it('renders the models tab with unit-economics columns and no insights panel', () => {
-    const usageState = createUsageState({
-      activeTab: 'models',
-      filters: {
-        ...USAGE_ANALYTICS_DEFAULT_FILTERS,
-        provider: 'OpenAI',
-        authFile: 'auth.json',
-        status: 'success',
-        searchQuery: 'req-42',
-        minLatencyMs: '10000',
-        cacheStatus: 'hit',
-      },
-      insights: [
-        {
-          id: 'model-cost-share',
-          tone: 'warning',
-          titleKey: 'usage_analytics.insight_model_cost_high',
-          bodyKey: 'usage_analytics.insight_model_cost_high_body',
-          actionTab: 'models',
-        },
-        {
-          id: 'credential-health',
-          tone: 'danger',
-          titleKey: 'usage_analytics.insight_credential_success_drop',
-          bodyKey: 'usage_analytics.insight_credential_success_drop_body',
-          actionTab: 'credentials',
-        },
-      ],
-    });
-    mocks.usageState = usageState;
-    const renderer = renderPage();
-    const text = getText(renderer.root);
-
-    expect(text).toContain('usage_analytics.model_rank_title');
-    expect(text).toContain('usage_analytics.cache_read_rate');
-    expect(text).toContain('usage_analytics.metric_average_cost_per_call');
-    expect(text).toContain('usage_analytics.metric_failure_count');
-    expect(text).toContain('usage_analytics.cost_share');
-    expect(text).toContain('usage_analytics.model_top_cost_share');
-    expect(text).toContain('usage_analytics.model_caller_distribution');
-    expect(text).toContain('usage_analytics.view_request_details');
-    expect(text).not.toContain('usage_analytics.insights_title');
-    expect(text).not.toContain('usage_analytics.insight_model_cost_high');
-    expect(text).not.toContain('usage_analytics.insight_credential_success_drop');
-    expect(
-      findHostButtonByText(renderer, 'usage_analytics.trend_metric_requestCount').props[
-        'aria-pressed'
-      ]
-    ).toBe(true);
-    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.trend_metric_totalTokens'));
-    expect(usageState.setTrendMetric).toHaveBeenCalledWith('totalTokens');
-    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.view_request_details'));
-    expect(mocks.navigate).toHaveBeenCalledWith(
-      '/monitoring?from_ms=1780000000000&to_ms=1780003600000&model=gpt-4o&provider=openai&auth_file=auth.json&status=success&search=req-42&min_latency_ms=10000&cache_status=hit'
-    );
-    // Only one model row, so the show-all toggle stays hidden.
-    expect(text).not.toContain('usage_analytics.rank_show_all');
-  });
-
-  it('renders the credentials tab as a capped ranking with selected credential trend only', () => {
-    const credentialRows = Array.from({ length: 11 }, (_, index) =>
-      createRankRow({
-        id: `credential-${index + 1}`,
-        label: `credential-${index + 1}`,
-        model: undefined,
-        provider: 'openai',
-        authFile: 'auth.json',
-        projectId: `project-${index + 1}`,
-        sourceHash: `source-${index + 1}`,
-      })
-    );
-
-    mocks.usageState = createUsageState({
-      activeTab: 'credentials',
-      filters: {
-        ...USAGE_ANALYTICS_DEFAULT_FILTERS,
-        searchQuery: 'req-42',
-        minLatencyMs: '10000',
-        cacheStatus: 'miss',
-      },
-      credentialRows,
-      allCredentialRows: credentialRows,
-      selectedCredential: credentialRows[0],
-      insights: [
-        {
-          id: 'credential-health',
-          tone: 'danger',
-          titleKey: 'usage_analytics.insight_credential_success_drop',
-          bodyKey: 'usage_analytics.insight_credential_success_drop_body',
-          actionTab: 'credentials',
-        },
-      ],
-    });
-    const renderer = renderPage();
-    const text = getText(renderer.root);
-    const credentialRankRows = renderer.root.findAllByType('tbody')[0].findAllByType('tr');
-
-    expect(text).toContain('usage_analytics.credential_rank_title');
-    expect(credentialRankRows).toHaveLength(10);
-    expect(getText(credentialRankRows[9])).toContain('credential-10');
-    expect(text).toContain('usage_analytics.selected_credential_trend_title');
-    expect(text).not.toContain('usage_analytics.entity_trend_title');
-    expect(text).not.toContain('usage_analytics.insights_title');
-    expect(text).not.toContain('usage_analytics.insight_credential_success_drop');
-    expect(text).not.toContain('usage_analytics.rank_show_all');
-    expect(text).not.toContain('usage_analytics.active_only');
-    expect(text).toContain('usage_analytics.credential_identity_project_id');
-    expect(text).toContain('project-1');
-    expect(text).toContain('usage_analytics.credential_last_seen');
-    expect(text).not.toContain('usage_analytics.credential_identity_source_hash');
-    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.view_request_details'));
-    expect(mocks.navigate).toHaveBeenCalledWith(
-      '/monitoring?from_ms=1780000000000&to_ms=1780003600000&auth_file=auth.json&project_id=project-1&search=req-42&min_latency_ms=10000&cache_status=miss'
-    );
-  });
-
-  it('renders selected credential timeline loading and error states', () => {
-    mocks.usageState = createUsageState({
-      activeTab: 'credentials',
-      credentialTrendLoading: true,
-      credentialTrendSeries: [],
-    });
-    let renderer = renderPage();
-    expect(getText(renderer.root)).toContain('common.loading');
-
-    mocks.usageState = createUsageState({
-      activeTab: 'credentials',
-      credentialTrendError: 'timeline failed',
-      credentialTrendSeries: [],
-    });
-    renderer = renderPage();
-    const text = getText(renderer.root);
-    expect(text).toContain('usage_analytics.error_title');
-    expect(text).toContain('timeline failed');
-  });
-
-  it.each(['credentials', 'heatmap'] as const)(
-    'retains a successful empty %s snapshot during refresh, failure, and recovery',
-    (tab) => {
-      const state = createUsageState({
-        activeTab: tab,
-        credentialTrendLoaded: true,
-        credentialTrendSeries: [],
-        heatmapDateLoaded: true,
-        heatmapDetail: null,
-        selectedHeatmapCell: { weekday: 1, hour: 9 },
-        selectedHeatmapDateKey: '2026-06-08',
-      });
-      mocks.usageState = state;
-      const renderer = renderPage();
-      const panel = () => renderer.root.find(n => typeof n.type === 'function' && n.type.name === (tab === 'credentials' ? 'EntityTrendChart' : 'HeatmapDetailPanel'));
-      const emptyLabel = tab === 'credentials' ? 'usage_analytics.empty_title' : 'usage_analytics.heatmap_date_empty';
-      for (const phase of ['pending', 'failure', 'recovery']) {
-        Object.assign(state, {
-          credentialTrendLoading: phase === 'pending',
-          heatmapDateLoading: phase === 'pending',
-          credentialTrendError: phase === 'failure' ? 'empty refresh offline' : '',
-          heatmapDateError: phase === 'failure' ? 'empty refresh offline' : '',
-        });
-        act(() => renderer.update(<UsageAnalyticsPage />));
-        expect(getText(panel())).toContain(emptyLabel);
-        expect(getText(panel())).not.toContain('common.loading');
-        expect(panel().findAllByProps({ role: 'alert' }).length).toBe(phase === 'failure' ? 1 : 0);
-      }
-    }
-  );
-
-  it.each([true, false])(
-    'keeps the credential trend visible during pending/failure revalidation (loading=%s)',
-    (loading) => {
-      mocks.usageState = createUsageState({
-        activeTab: 'credentials',
-        credentialTrendLoading: loading,
-        credentialTrendError: loading ? '' : 'refresh offline',
-      });
-      const renderer = renderPage();
-      expect(
-        renderer.root
-          .findAllByType(EChartsView)
-          .some((node) => node.props.ariaLabel === 'usage_analytics.entity_trend_title')
-      ).toBe(true);
-      if (!loading) expect(getText(renderer.root)).toContain('refresh offline');
-    }
-  );
-
-  it('renders the heatmap tab as a focused time-window workspace', () => {
-    const usageState = createUsageState({ activeTab: 'heatmap' });
-    mocks.usageState = usageState;
-    const renderer = renderPage();
-    const text = getText(renderer.root);
-
-    expect(text).toContain('usage_analytics.heatmap_title');
-    expect(text).toContain('usage_analytics.heatmap_metric_requestCount');
-    expect(text).toContain('usage_analytics.heatmap_scale_absolute');
-    expect(text).not.toContain('usage_analytics.heatmap_date_all');
-    expect(text).not.toContain('06/08');
-    expect(text).not.toContain('usage_analytics.heatmap_range_label');
-    expect(text).toContain('usage_analytics.heatmap_focus_title');
-    expect(text).toContain('usage_analytics.heatmap_peak_requests');
-    expect(text).toContain('#1');
-    expect(text).not.toContain('usage_analytics.insights_title');
-    expect(text).not.toContain('usage_analytics.insight_heatmap_failure_window');
-    expect(text).not.toContain('usage_analytics.heatmap_matrix_title');
-    expect(text).not.toContain('usage_analytics.hot_combinations_title');
-
-    expect(
-      findHostButtonByText(renderer, 'usage_analytics.heatmap_metric_requestCount').props[
-        'aria-pressed'
-      ]
-    ).toBe(true);
-    expect(
-      findHostButtonByText(renderer, 'usage_analytics.heatmap_metric_totalTokens').props[
-        'aria-pressed'
-      ]
-    ).toBe(false);
-
-    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.heatmap_metric_totalTokens'));
-    expect(usageState.setHeatmapMetric).toHaveBeenCalledWith('totalTokens');
-
-    clickHostButton(findHostButtonByText(renderer, '#1'));
-    expect(usageState.selectHeatmapCell).toHaveBeenCalledWith({ weekday: 1, hour: 9 });
-  });
-
-  it('renders selected heatmap contributors with masked API keys', () => {
-    const point = {
-      weekday: 1,
-      hour: 9,
-      requestCount: 12,
-      successCount: 11,
-      failureCount: 1,
-      totalTokens: 1200,
-      estimatedCost: 1.25,
-      failureRate: 1 / 12,
-      modelContributors: [
-        {
-          key: 'gpt-4o',
-          label: 'gpt-4o',
-          requestCount: 8,
-          successCount: 8,
-          failureCount: 0,
-          totalTokens: 900,
-          estimatedCost: 1,
-          failureRate: 0,
-          share: 8 / 12,
-        },
-      ],
-      apiKeyContributors: [
-        {
-          key: 'abcdef1234567890',
-          label: 'abcdef1234567890',
-          requestCount: 8,
-          successCount: 8,
-          failureCount: 0,
-          totalTokens: 900,
-          estimatedCost: 1,
-          failureRate: 0,
-          share: 8 / 12,
-        },
-      ],
-      providerContributors: [
-        {
-          key: 'openai',
-          label: 'openai',
-          requestCount: 8,
-          successCount: 8,
-          failureCount: 0,
-          totalTokens: 900,
-          estimatedCost: 1,
-          failureRate: 0,
-          share: 8 / 12,
-        },
-      ],
-    };
-    const usageState = createUsageState({
-      activeTab: 'heatmap',
-      bounds: {
-        fromMs: Date.UTC(2026, 5, 8, 0, 0, 0),
-        toMs: Date.UTC(2026, 5, 16, 0, 0, 0),
-      },
-      browserTimeZone: 'UTC',
-      heatmap: [point],
-      selectedHeatmapCell: { weekday: 1, hour: 9 },
-      heatmapDetail: {
-        point,
-        metricValue: 12,
-        overallBaseline: 12,
-        weekdayBaseline: 12,
-        hourBaseline: 12,
-        overallDelta: 0,
-        weekdayDelta: 0,
-        hourDelta: 0,
-        rank: 1,
-        totalCells: 1,
-      },
-    });
-    mocks.usageState = usageState;
-    const renderer = renderPage();
-    const text = getText(renderer.root);
-
-    expect(text).toContain('usage_analytics.heatmap_date_all');
-    expect(text).toContain('06/08');
-    expect(text).not.toContain('usage_analytics.heatmap_date_window_count');
-    expect(text).toContain('usage_analytics.heatmap_detail_summary_meta');
-    expect(text).toContain('usage_analytics.heatmap_rank');
-    expect(text).toContain('usage_analytics.heatmap_compare_average_value');
-    expect(text).toContain('usage_analytics.heatmap_compare_even');
-    expect(text).toContain('usage_analytics.heatmap_contributors_title');
-    expect(text).toContain('gpt-4o');
-    expect(text).toContain('sk-****7890');
-    expect(text).toContain('openai');
-    expect(text).not.toContain('abcdef1234567890');
-
-    clickHostButton(findHostButtonByText(renderer, '06/08'));
-    expect(usageState.selectHeatmapDate).toHaveBeenCalledWith('2026-06-08');
-  });
-
-  it('keeps date-specific empty heatmap details inside the selected window panel', () => {
-    mocks.usageState = createUsageState({
-      activeTab: 'heatmap',
-      heatmapDetail: null,
-      selectedHeatmapCell: { weekday: 1, hour: 9 },
-      selectedHeatmapDateKey: '2026-06-08',
-    });
-    const renderer = renderPage();
-    const text = getText(renderer.root);
-
-    expect(text).toContain('usage_analytics.heatmap_detail_title');
-    expect(text).toContain('usage_analytics.heatmap_date_all');
-    expect(text).toContain('usage_analytics.heatmap_date_empty');
-    expect(text).not.toContain('usage_analytics.heatmap_focus_title');
-  });
-
-  it.each([true, false])(
-    'keeps heatmap detail content mounted during pending/failure (loading=%s)',
-    (loading) => {
-      const point = {
-        weekday: 1,
-        hour: 9,
-        requestCount: 12,
-        successCount: 11,
-        failureCount: 1,
-        totalTokens: 1200,
-        estimatedCost: 1.25,
-        failureRate: 1 / 12,
-      };
-      mocks.usageState = createUsageState({
-        activeTab: 'heatmap',
-        heatmapDateLoading: loading,
-        heatmapDateError: loading ? '' : 'date refresh offline',
-        heatmapDetail: {
-          point,
-          metricValue: 12,
-          overallBaseline: 12,
-          weekdayBaseline: 12,
-          hourBaseline: 12,
-          overallDelta: 0,
-          weekdayDelta: 0,
-          hourDelta: 0,
-          rank: 1,
-          totalCells: 1,
-        },
-        selectedHeatmapCell: { weekday: 1, hour: 9 },
-        selectedHeatmapDateKey: '2026-06-08',
-      });
-      const renderer = renderPage();
-      const text = getText(renderer.root);
-
-      expect(text).toContain(loading ? 'common.loading' : 'date refresh offline');
-      expect(text).toContain('usage_analytics.metric_request_count');
-      expect(text).toContain('usage_analytics.metric_total_tokens');
-      expect(text).not.toContain('usage_analytics.heatmap_date_empty');
-    }
-  );
-
-  it('offers time range and status controls that update usage filters', () => {
-    const usageState = createUsageState();
-    mocks.usageState = usageState;
-    const renderer = renderPage();
-
-    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.range_24h'));
-
-    expect(usageState.setFilters).toHaveBeenCalledWith({ timeRange: '24h' });
-  });
-
-  it('keeps the removed page header and export action out of the page shell', () => {
-    const renderer = renderPage();
-    const text = getText(renderer.root);
-
-    expect(text).not.toContain('usage_analytics.title');
-    expect(text).not.toContain('usage_analytics.subtitle');
-    expect(text).not.toContain('usage_analytics.export');
-    expect(
-      renderer.root
-        .findAllByType(Button)
-        .some((button) => getText(button).includes('common.refresh'))
-    ).toBe(true);
-  });
-
-  it('drills down provider rows with canonical filterProvider and disables blank provider details', () => {
-    const adapted = adaptUsageAnalyticsData(
-      {
-        generated_at_ms: 1_780_000_000_000,
-        granularity: 'hour',
-        provider_stats: [
-          {
-            provider: 'Codex',
-            calls: 2,
-            success_calls: 2,
-            failure_calls: 0,
-            success_rate: 1,
-            input_tokens: 200,
-            output_tokens: 50,
-            cached_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_tokens: 250,
-            cost: 5,
-            average_latency_ms: 100,
-            latency_samples: 2,
-          },
-          {
-            provider: 'codex',
-            calls: 1,
-            success_calls: 1,
-            failure_calls: 0,
-            success_rate: 1,
-            input_tokens: 100,
-            output_tokens: 20,
-            cached_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_tokens: 120,
-            cost: 4,
-            average_latency_ms: 200,
-            latency_samples: 1,
-          },
-          {
-            provider: 'Unknown',
-            calls: 1,
-            success_calls: 1,
-            failure_calls: 0,
-            success_rate: 1,
-            input_tokens: 80,
-            output_tokens: 20,
-            cached_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_tokens: 100,
-            cost: 2,
-            average_latency_ms: 150,
-            latency_samples: 1,
-          },
-          {
-            provider: '',
-            calls: 1,
-            success_calls: 1,
-            failure_calls: 0,
-            success_rate: 1,
-            input_tokens: 50,
-            output_tokens: 10,
-            cached_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_tokens: 60,
-            cost: 1,
-            average_latency_ms: 120,
-            latency_samples: 1,
-          },
-        ],
-      },
-      'hour'
-    );
-
-    mocks.usageState = createUsageState({
-      activeTab: 'overview',
-      providerRows: adapted.providerRows,
-    });
-
-    const renderer = renderPage();
-    const providerRows = renderer.root
-      .findAllByType('tr')
-      .filter((row) =>
-        row
-          .findAllByType('button')
-          .some((button) => getText(button).includes('usage_analytics.view_request_details'))
-      );
-
-    expect(providerRows).toHaveLength(3);
-
-    const findDetailButtonForRow = (costText: string) => {
-      const tr = providerRows.find((row) => getText(row).includes(costText));
-      if (!tr) throw new Error(`Provider row not found for cost text: ${costText}`);
-      const btn = tr
-        .findAllByType('button')
-        .find((button) => getText(button).includes('usage_analytics.view_request_details'));
-      if (!btn) throw new Error(`Detail button not found for cost text: ${costText}`);
-      return btn;
-    };
-
-    const codexButton = findDetailButtonForRow('$9.00');
-    const literalUnknownButton = findDetailButtonForRow('$2.00');
-    const blankProviderButton = findDetailButtonForRow('$1.00');
-
-    expect(codexButton.props.disabled).toBe(false);
-    expect(literalUnknownButton.props.disabled).toBe(false);
-    expect(blankProviderButton.props.disabled).toBe(true);
-
-    // Blank provider detail button must remain guarded even if clicked programmatically.
-    clickHostButton(blankProviderButton);
-    expect(mocks.navigate).not.toHaveBeenCalled();
-
-    // Merged Codex+codex navigates to canonical lowercase provider=codex and bypasses shared auth_index expansion.
-    clickHostButton(codexButton);
-    expect(mocks.navigate).toHaveBeenCalledTimes(1);
-    const codexUrl = String(mocks.navigate.mock.calls[0][0]);
-    const codexQuery = codexUrl.includes('?') ? codexUrl.slice(codexUrl.indexOf('?')) : '';
-    const codexParsed = buildMonitoringInitialStateFromQuery(
-      codexQuery,
-      getDefaultMonitoringCenterUiState()
-    );
-    expect(codexParsed.selectedProvider).toBe('codex');
-
-    const sharedAuthMetaMap = new Map([
+  it('preserves active credential and searchQuery when drilling down from EntityDetailDrawer and HeatmapDetailPanel', () => {
+    const rangeStart = Date.UTC(2026, 5, 8, 9, 0, 0);
+    const bounds = { fromMs: rangeStart, toMs: rangeStart + HOUR_MS };
+    const rangeContext = buildUsageHeatmapRangeContext(bounds, 'en', 'UTC');
+    const authMetaMap = new Map([
       [
-        'shared-auth',
+        'auth-idx-1',
         {
-          authIndex: 'shared-auth',
-          label: 'Shared Auth',
-          account: 'shared@example.com',
+          authIndex: 'auth-idx-1',
+          label: 'Codex Primary',
           provider: 'codex',
+          account: 'acct-1',
           status: 'active',
           disabled: false,
           unavailable: false,
           runtimeOnly: false,
           planType: 'pro',
-          updatedAt: '',
+          updatedAt: '2026-07-01T00:00:00Z',
         },
       ],
     ]);
-    expect(
-      buildAnalyticsFilters(
-        { provider: codexParsed.selectedProvider },
-        sharedAuthMetaMap,
-        []
-      )
-    ).toEqual({
-      providers: ['codex'],
+    const authFileMap = new Map([['auth-idx-1', { name: 'codex-primary.json', type: 'codex' }]]);
+    mocks.usageState = createUsageState({
+      bounds,
+      filters: {
+        ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+        credential: 'prod-backup',
+        searchQuery: 'prod',
+      },
     });
+    let renderer = renderPage();
+    clickHostButton(renderer.root.findByProps({ 'data-testid': 'inspect-model-gpt-4o' }));
+    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.view_monitoring_details'));
+    const drawerUrl = mocks.navigate.mock.calls[mocks.navigate.mock.calls.length - 1]?.[0] as string;
+    const drawerParams = new URLSearchParams(drawerUrl.split('?')[1]);
+    expect(drawerParams.get('model')).toBe('gpt-4o');
+    expect(drawerParams.get('search')).toBe('prod prod-backup');
+    renderer.unmount();
 
-    // Literal "Unknown" provider navigates to provider=unknown (not dropped or merged with blank "").
-    clickHostButton(literalUnknownButton);
-    expect(mocks.navigate).toHaveBeenCalledTimes(2);
-    const unknownUrl = String(mocks.navigate.mock.calls[1][0]);
-    const unknownQuery = unknownUrl.includes('?') ? unknownUrl.slice(unknownUrl.indexOf('?')) : '';
-    const unknownParsed = buildMonitoringInitialStateFromQuery(
-      unknownQuery,
-      getDefaultMonitoringCenterUiState()
-    );
-    expect(unknownParsed.selectedProvider).toBe('unknown');
+    mocks.usageState = createUsageState({
+      activeTab: 'rhythm',
+      bounds,
+      heatmapRangeContext: rangeContext,
+      selectedHeatmapCell: { weekday: 1, hour: 9 },
+      filters: {
+        ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+        credential: 'auth-idx-1',
+        searchQuery: 'prod',
+      },
+      credentialDisplayContext: {
+        authMetaMap,
+        authFileMap,
+        sourceInfoMap: buildSourceInfoMap({}),
+        channelByAuthIndex: new Map(),
+      },
+    });
+    renderer = renderPage();
+    clickHostButton(renderer.root.findByProps({ 'data-testid': 'heatmap-view-monitoring-btn' }));
+    const heatmapUrl = mocks.navigate.mock.calls[mocks.navigate.mock.calls.length - 1]?.[0] as string;
+    const heatmapParams = new URLSearchParams(heatmapUrl.split('?')[1]);
+    expect(heatmapParams.get('auth_index')).toBe('auth-idx-1');
+    expect(heatmapParams.get('auth_file')).toBe('codex-primary.json');
+    expect(heatmapParams.get('search')).toBe('prod');
   });
 
-  it('renders degraded pricing banner, keeps traffic/model/provider panels visible, and hides $0.00 cost', () => {
-    const baseState = createUsageState();
+  it('hides CubeTrendChart comparison overlay and legend toggle when cost pricing is unavailable', () => {
     mocks.usageState = createUsageState({
+      compare: true,
+      metric: 'cost',
       pricingUnavailable: true,
-      summary: {
-        ...baseState.summary,
-        estimatedCost: 0,
-        averageCostPerCall: 0,
+      trendSeries: {
+        ...createTrendSeries('cost'),
+        comparisonValues: [1.1, 1.3],
       },
-      modelRows: baseState.modelRows.map((row) => ({ ...row, estimatedCost: 0 })),
-      providerRows: baseState.providerRows.map((row) => ({
-        ...row,
-        estimatedCost: 0,
-        costShare: 0,
-        models: row.models.map((model) => ({ ...model, estimatedCost: 0 })),
-      })),
-      coverage: {
-        scope: 'time_range',
-        mode: 'mixed',
-        raw_complete: true,
-        core_aggregate_used: true,
-        raw_event_count: 10,
-        raw_deleted_event_count: 0,
-        min_deleted_timestamp_ms: 0,
-        max_deleted_timestamp_ms: 0,
-        fidelity_limitations: ['pricing_metrics_unavailable'],
-        pricing_unavailable: true,
-        pricing_degraded_reason: 'model_identity_mismatch',
-        pricing_degraded_detail: 'core_models=[gpt-5.6-sol-tw] pricing_models=[gpt-5.6-sol]',
-        pricing_affected_from_ms: 1_780_000_000_000,
-        pricing_affected_to_ms: 1_780_003_600_000,
-        pricing_affected_models: ['gpt-5.6-sol', 'gpt-5.6-sol-tw'],
-      },
+    });
+    const renderer = renderPage();
+    const trendChart = renderer.root.findAllByType(EChartsView)[0];
+    expect(trendChart.props.option.series).toHaveLength(1);
+    expect(
+      renderer.root
+        .findAllByType('button')
+        .some((b) => getText(b).includes('usage_analytics.show_legend'))
+    ).toBe(false);
+  });
+
+  it('distinguishes pre-storage heatmap cells from zero traffic and drills down to monitoring with exact bounds', () => {
+    const beforeStorageCell = { weekday: 1, hour: 9 };
+    const rangeStart = Date.UTC(2026, 5, 8, 9, 0, 0);
+    const bounds = { fromMs: rangeStart, toMs: rangeStart + HOUR_MS };
+    const rangeContext = buildUsageHeatmapRangeContext(bounds, 'en', 'UTC');
+
+    mocks.usageState = createUsageState({
+      activeTab: 'rhythm',
+      bounds,
+      heatmapRangeContext: rangeContext,
+      heatmapFirstStoredMs: rangeStart + 2 * HOUR_MS,
+      selectedHeatmapCell: beforeStorageCell,
+      heatmap: [],
+      heatmapDetail: null,
+    });
+
+    let renderer = renderPage();
+    expect(getText(renderer.root)).toContain('usage_analytics.heatmap_before_first_stored_detail');
+    const drillBtn = renderer.root.findByProps({ 'data-testid': 'heatmap-view-monitoring-btn' });
+    clickHostButton(drillBtn);
+    expect(mocks.navigate).toHaveBeenCalledWith(
+      `/monitoring?from_ms=${rangeStart}&to_ms=${rangeStart + HOUR_MS}`
+    );
+    renderer.unmount();
+
+    mocks.usageState = createUsageState({
+      activeTab: 'rhythm',
+      bounds,
+      heatmapRangeContext: rangeContext,
+      heatmapFirstStoredMs: rangeStart - HOUR_MS,
+      selectedHeatmapCell: beforeStorageCell,
+      heatmap: [],
+      heatmapDetail: null,
+    });
+    renderer = renderPage();
+    expect(getText(renderer.root)).toContain('usage_analytics.heatmap_zero_traffic_detail');
+  });
+
+  it('renders MonitoringPausedNotice, coarsened/partial-banding banners, error/empty states, and CSV export', async () => {
+    mocks.usageState = createUsageState({
+      unavailableReason: 'monitoring_disabled',
+      cubeCoarsened: true,
+      cubeResolvedGranularity: 'day',
+      headlineMetrics: createHeadlineMetrics({
+        calls: 0,
+        totalTokens: 0,
+        historicalBandingPartial: true,
+      }),
     });
 
     const renderer = renderPage();
     const text = getText(renderer.root);
+    expect(text).toContain('usage_analytics.monitoring_paused_title');
+    expect(text).toContain('usage_analytics.empty_title');
+    expect(renderer.root.findByProps({ 'data-testid': 'cube-coarsened-banner' })).toBeDefined();
+    expect(renderer.root.findByProps({ 'data-testid': 'cube-partial-banding-banner' })).toBeDefined();
 
-    expect(text).toContain('monitoring.pricing_degraded_title');
-    expect(text).toContain('monitoring.pricing_degraded_body');
-    expect(text).toContain('monitoring.pricing_degraded_diagnostic');
-    expect(text).toContain('gpt-4o');
-    expect(text).toContain('openai');
-    expect(text).toContain('usage_analytics.pricing_unavailable_short');
-    expect(text).toContain('—');
-    expect(text).not.toContain('$0.00');
+    clickHostButton(
+      renderer.root.findByProps({ 'data-testid': 'usage-analytics-enable-request-monitoring' })
+    );
+    expect(mocks.monitoringSwitch.setEnabled).toHaveBeenCalledWith(true);
+
+    const exportBtn = renderer.root.findByProps({ 'data-testid': 'usage-analytics-export-csv' });
+    clickHostButton(exportBtn);
+    expect(mocks.downloadBlob).toHaveBeenCalledTimes(1);
+    const call = mocks.downloadBlob.mock.calls[0]?.[0] as { filename: string; blob: Blob };
+    expect(call.filename).toBe('usage-analytics-insights-today.csv');
+    const expected = buildUsageAnalyticsCsvExport({
+      activeTab: 'insights',
+      timeline: [],
+      modelRows: [],
+      apiKeyRows: [],
+      credentialRows: [],
+      providerRows: [],
+      heatmap: [],
+      cubeApiKeyRows: (mocks.usageState as UseUsageAnalyticsReturn).rankings.apiKeys,
+      cubeModelRows: (mocks.usageState as UseUsageAnalyticsReturn).rankings.models,
+      cubeProviderRows: (mocks.usageState as UseUsageAnalyticsReturn).rankings.providers,
+      cubeCredentialRows: (mocks.usageState as UseUsageAnalyticsReturn).rankings.credentials,
+      pricingUnavailable: false,
+      timeRange: 'today',
+    });
+    expect(expected?.content.startsWith('\uFEFF')).toBe(true);
+
+    mocks.usageState = createUsageState({
+      error: 'cube fetch failed',
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(getText(renderer.root)).toContain('cube fetch failed');
+  });
+
+  it('uses dedicated storage keys for page and selected-date coverage warnings and retains empty heatmap snapshot', () => {
+    const coverage = {
+      scope: 'time_range' as const,
+      mode: 'raw' as const,
+      raw_complete: false,
+      core_aggregate_used: false,
+      raw_event_count: 2,
+      raw_deleted_event_count: 1,
+      min_deleted_timestamp_ms: 1,
+      max_deleted_timestamp_ms: 2,
+      fidelity_limitations: [],
+    };
+    const state = createUsageState({
+      activeTab: 'rhythm',
+      coverage,
+      selectedHeatmapCell: { weekday: 1, hour: 9 },
+      selectedHeatmapDateKey: '2026-06-08',
+      heatmapDateLoaded: true,
+      heatmapDetail: null,
+      heatmapDateCoverage: { ...coverage, pricing_unavailable: true },
+      heatmapDetailPricingUnavailable: true,
+    });
+    mocks.usageState = state;
+    const renderer = renderPage();
+    const warnings = renderer.root.findAllByType(UsageCoverageWarning);
+    expect(warnings.map((w) => w.props.storageKey)).toEqual([
+      'usageAnalytics.coverage_warning_dismissed',
+      'usageAnalytics.heatmap_coverage_warning_dismissed',
+    ]);
+
+    state.heatmapDateLoading = true;
+    act(() => renderer.update(<UsageAnalyticsPage />));
+    expect(getText(renderer.root)).toContain('usage_analytics.heatmap_zero_traffic_detail');
+
+    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.show_advanced_filters'));
+    expect(state.setAdvancedOpen).toHaveBeenCalledWith(true);
+
+    mocks.usageState = createUsageState({ advancedOpen: true });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
     expect(
-      mocks.translationCalls.some(
-        ([key, options]) =>
-          key === 'monitoring.pricing_degraded_diagnostic' &&
-          typeof options?.summary === 'string' &&
-          options.summary.includes('gpt-5.6-sol, gpt-5.6-sol-tw')
-      )
+      renderer.root
+        .findAllByType(Select)
+        .some((s) => s.props.ariaLabel === 'usage_analytics.filter_cache_status')
     ).toBe(true);
   });
 
-  it('renders healthy primary metrics and comparison-degraded banner when only comparison pricing fails', () => {
-    mocks.usageState = createUsageState({
-      comparisonPricingUnavailable: true,
-      summaryDelta: {
-        hasComparison: false,
-        requestCount: 0,
-        totalTokens: 0,
-        estimatedCost: 0,
-      },
-      coverage: {
-        scope: 'time_range',
-        mode: 'mixed',
-        raw_complete: true,
-        core_aggregate_used: true,
-        raw_event_count: 10,
-        raw_deleted_event_count: 0,
-        min_deleted_timestamp_ms: 0,
-        max_deleted_timestamp_ms: 0,
-        comparison_raw_event_count: 10,
-        comparison_raw_deleted_event_count: 0,
-        fidelity_limitations: ['comparison_pricing_unavailable'],
-        comparison_pricing_unavailable: true,
-        comparison_degraded_reason: 'model_identity_mismatch',
-        comparison_degraded_detail: 'core_models=[gpt-5.6-sol-tw] pricing_models=[gpt-5.6-sol]',
-      },
+  it('retains selected key options and sends the complete selection from the toolbar', () => {
+    const state = createUsageState({
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, apiKeyHash: 'hash-a', apiKeyHashes: ['hash-a', 'hash-stale'] },
     });
-
+    mocks.usageState = state;
     const renderer = renderPage();
-    const text = getText(renderer.root);
-
-    expect(text).toContain('monitoring.comparison_degraded_title');
-    expect(text).toContain('monitoring.comparison_degraded_body');
-    expect(text).toContain('$1.25');
-    expect(text).not.toContain('monitoring.pricing_degraded_title');
+    const select = renderer.root.findAllByType(MultiSelect)
+      .find((item) => item.props.ariaLabel === 'usage_analytics.filter_api_key');
+    expect(select).toBeDefined();
+    expect(select!.props.size).toBe('sm');
+    expect(select!.props.values).toEqual(['hash-a', 'hash-stale']);
+    expect(select!.props.options.map((option: { value: string }) => option.value)).toContain('hash-stale');
+    act(() => select!.props.onChange(['hash-a', 'hash-b']));
+    expect(state.setFilters).toHaveBeenCalledWith({ apiKeyHash: 'hash-a', apiKeyHashes: ['hash-a', 'hash-b'] });
+    act(() => select!.props.onChange([]));
+    expect(state.setFilters).toHaveBeenLastCalledWith({ apiKeyHash: 'all', apiKeyHashes: [] });
   });
 
-  it('disables estimatedCost trend chip and shows pricing_unavailable_short when selected alone', () => {
+  it('shows height-matched skeletons on insights cold load and keeps real content when cube data is present', () => {
     mocks.usageState = createUsageState({
-      activeTab: 'trends',
-      pricingUnavailable: true,
+      loading: true,
+      cube: null,
+      error: '',
+      isTransitioning: false,
     });
-
     const renderer = renderPage();
-    const costChip = findHostButtonByText(renderer, 'usage_analytics.metric_estimated_cost');
-    expect(costChip.props.disabled).toBe(true);
-    expect(String(costChip.props.className ?? '')).not.toContain('metricChipActive');
+    expect(renderer.root.findByProps({ 'data-testid': 'insights-kpi-skeleton' })).toBeDefined();
+    expect(renderer.root.findByProps({ 'data-testid': 'insights-trend-skeleton' })).toBeDefined();
+    const rankingSkeleton = renderer.root.findByProps({
+      'data-testid': 'insights-ranking-skeleton',
+    });
+    expect(rankingSkeleton.findAllByProps({ 'data-skeleton-variant': 'list' })).toHaveLength(4);
+    expect(renderer.root.findByProps({ 'data-testid': 'insights-table-skeleton' })).toBeDefined();
+    expect(renderer.root.findAllByProps({ 'data-testid': 'headline-metric-tiles' })).toHaveLength(0);
 
-    const callsChip = findHostButtonByText(renderer, 'usage_analytics.metric_request_count');
-    const tokensChip = findHostButtonByText(renderer, 'usage_analytics.metric_total_tokens');
-    clickHostButton(callsChip);
-    clickHostButton(tokensChip);
+    const warmCube = {} as NonNullable<UseUsageAnalyticsReturn['cube']>;
+    mocks.usageState = createUsageState({
+      loading: true,
+      cube: warmCube,
+      error: '',
+      isTransitioning: false,
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'insights-kpi-skeleton' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ 'data-testid': 'headline-metric-tiles' })).toBeDefined();
 
-    const text = getText(renderer.root);
-    expect(text).toContain('usage_analytics.pricing_unavailable_short');
-    expect(text).not.toContain('usage_analytics.empty_title');
+    mocks.usageState = createUsageState({
+      loading: true,
+      cube: warmCube,
+      error: '',
+      isTransitioning: true,
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'insights-kpi-skeleton' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ 'data-testid': 'headline-metric-tiles' })).toBeDefined();
   });
 
-  it('hides zero-cost peak windows in HeatmapHighlightsPanel when pricing is unavailable', () => {
-    const zeroCostPoint = {
-      weekday: 1,
-      hour: 9,
-      requestCount: 12,
-      successCount: 11,
-      failureCount: 1,
-      totalTokens: 1200,
-      estimatedCost: 0,
-      failureRate: 1 / 12,
+  it('shows height-matched skeletons on heatmap cold load and renders real heatmap once data exists', () => {
+    const emptySummary = {
+      ...createUsageState().summary,
+      requestCount: 0,
+      totalTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      failureCount: 0,
     };
     mocks.usageState = createUsageState({
-      activeTab: 'heatmap',
-      pricingUnavailable: true,
-      selectedHeatmapCell: null,
-      heatmap: [zeroCostPoint],
-      heatmapHighlights: {
-        requestPeaks: [],
-        costPeaks: [
-          {
-            id: 'estimatedCost-1-9',
-            metric: 'estimatedCost',
-            value: 0,
-            point: zeroCostPoint,
-          },
-          {
-            id: 'estimatedCost-2-10',
-            metric: 'estimatedCost',
-            value: 0,
-            point: { ...zeroCostPoint, weekday: 2, hour: 10 },
-          },
-        ],
-        failureRisks: [],
-      },
+      activeTab: 'rhythm',
+      loading: true,
+      heatmapLoaded: false,
+      heatmap: [],
+      summary: emptySummary,
+      error: '',
     });
-
     const renderer = renderPage();
-    const text = getText(renderer.root);
-    const costSegmentButton = findHostButtonByText(
-      renderer,
-      'usage_analytics.heatmap_metric_estimatedCost'
-    );
-    expect(costSegmentButton.props.disabled).toBe(true);
-    expect(text).toContain('usage_analytics.heatmap_peak_cost');
-    expect(text).toContain('usage_analytics.pricing_unavailable_short');
-    expect(text).not.toContain('#1');
-    expect(text).not.toContain('$0.00');
+    expect(renderer.root.findByProps({ 'data-testid': 'heatmap-kpi-skeleton' })).toBeDefined();
+    expect(renderer.root.findByProps({ 'data-testid': 'heatmap-chart-skeleton' })).toBeDefined();
+
+    // Even when an empty range has 0 requests, once heatmapLoaded is true warm revalidation must NOT flash skeletons.
+    mocks.usageState = createUsageState({
+      activeTab: 'rhythm',
+      loading: true,
+      heatmapLoaded: true,
+      heatmap: [],
+      summary: emptySummary,
+      error: '',
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'heatmap-kpi-skeleton' })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-testid': 'heatmap-chart-skeleton' })).toHaveLength(0);
+    expect(getText(renderer.root)).toContain('usage_analytics.heatmap_title');
   });
 
-  it('hides bogus heatmap deltas and rank badges in HeatmapDetailPanel when pricing is unavailable', () => {
-    const zeroCostPoint = {
-      weekday: 1,
-      hour: 9,
-      requestCount: 12,
-      successCount: 11,
-      failureCount: 1,
-      totalTokens: 1200,
-      estimatedCost: 0,
-      failureRate: 1 / 12,
-    };
+  it('stacks page error and distinct telemetryError in one alertStack and deduplicates identical errors', () => {
     mocks.usageState = createUsageState({
-      activeTab: 'heatmap',
-      pricingUnavailable: true,
+      activeTab: 'performance',
+      error: 'monitoring meta failed',
+      telemetryError: 'telemetry failed',
+    });
+    const renderer = renderPage();
+    const alerts = renderer.root.findAllByProps({ role: 'alert' });
+    expect(alerts).toHaveLength(2);
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'telemetry-error-banner' })
+    ).toHaveLength(1);
+    expect(getText(renderer.root)).toContain('monitoring meta failed');
+    expect(getText(renderer.root)).toContain('telemetry failed');
+
+    mocks.usageState = createUsageState({
+      activeTab: 'performance',
+      error: 'shared failure',
+      telemetryError: 'shared failure',
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(1);
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'telemetry-error-banner' })
+    ).toHaveLength(0);
+  });
+
+  it('closes EntityDetailDrawer on security scope change, tab switch, or cube revocation', () => {
+    const warmCube = {} as NonNullable<UseUsageAnalyticsReturn['cube']>;
+    mocks.usageState = createUsageState({
+      cube: warmCube,
+      analyticsSecurityScopeKey: 'scope:a',
+    });
+    const renderer = renderPage();
+
+    clickHostButton(renderer.root.findByProps({ 'data-testid': 'inspect-model-gpt-4o' }));
+    expect(renderer.root.findByProps({ 'data-testid': 'entity-detail-drawer' })).toBeDefined();
+
+    mocks.usageState = createUsageState({
+      cube: warmCube,
+      analyticsSecurityScopeKey: 'scope:b',
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'entity-detail-drawer' })).toHaveLength(0);
+
+    clickHostButton(renderer.root.findByProps({ 'data-testid': 'inspect-model-gpt-4o' }));
+    expect(renderer.root.findByProps({ 'data-testid': 'entity-detail-drawer' })).toBeDefined();
+
+    mocks.usageState = createUsageState({
+      cube: warmCube,
+      analyticsSecurityScopeKey: 'scope:b',
+      activeTab: 'performance',
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'entity-detail-drawer' })).toHaveLength(0);
+
+    mocks.usageState = createUsageState({
+      cube: warmCube,
+      analyticsSecurityScopeKey: 'scope:b',
+      activeTab: 'insights',
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    clickHostButton(renderer.root.findByProps({ 'data-testid': 'inspect-model-gpt-4o' }));
+    expect(renderer.root.findByProps({ 'data-testid': 'entity-detail-drawer' })).toBeDefined();
+
+    mocks.usageState = createUsageState({
+      cube: null,
+      analyticsSecurityScopeKey: 'scope:b',
+      activeTab: 'insights',
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'entity-detail-drawer' })).toHaveLength(0);
+  });
+
+  it('disables CSV export and blocks download when activeDataStale or isTransitioning', () => {
+    mocks.usageState = createUsageState({ activeDataStale: true });
+    const renderer = renderPage();
+    const exportBtn = renderer.root.findByProps({ 'data-testid': 'usage-analytics-export-csv' });
+    expect(exportBtn.props.disabled).toBe(true);
+    clickHostButton(exportBtn);
+    expect(mocks.downloadBlob).not.toHaveBeenCalled();
+
+    mocks.usageState = createUsageState({ isTransitioning: true });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    const transitioningBtn = renderer.root.findByProps({
+      'data-testid': 'usage-analytics-export-csv',
+    });
+    expect(transitioningBtn.props.disabled).toBe(true);
+    clickHostButton(transitioningBtn);
+    expect(mocks.downloadBlob).not.toHaveBeenCalled();
+  });
+
+  it('aligns skeleton heights and skips heatmap cold skeleton during transitions', () => {
+    mocks.usageState = createUsageState({
+      loading: true,
+      cube: null,
+      error: '',
+      isTransitioning: false,
+    });
+    const renderer = renderPage();
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'insights-trend-skeleton' }).props.style[
+        '--skeleton-chart-height'
+      ]
+    ).toBe('320px');
+
+    mocks.usageState = createUsageState({
+      activeTab: 'rhythm',
+      loading: true,
+      heatmapLoaded: false,
+      error: '',
+      isTransitioning: false,
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'heatmap-chart-skeleton' }).props.style[
+        '--skeleton-chart-height'
+      ]
+    ).toBe('380px');
+
+    mocks.usageState = createUsageState({
+      activeTab: 'rhythm',
+      loading: true,
+      heatmapLoaded: false,
+      error: '',
+      isTransitioning: true,
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'heatmap-chart-skeleton' })).toHaveLength(0);
+  });
+
+  it('renders heatmap sub-cent tooltip costs, unpriced em-dash, zero-traffic cells, beforeStorage dashes, and keyboard selector', () => {
+    const selectHeatmapCell = vi.fn();
+    const rangeStart = Date.UTC(2026, 5, 8, 9, 0, 0);
+    const bounds = { fromMs: rangeStart, toMs: rangeStart + 4 * HOUR_MS };
+    const rangeContext = buildUsageHeatmapRangeContext(bounds, 'en', 'UTC');
+    mocks.usageState = createUsageState({
+      activeTab: 'rhythm',
+      bounds,
       heatmapMetric: 'estimatedCost',
-      heatmap: [zeroCostPoint],
-      selectedHeatmapCell: { weekday: 1, hour: 9 },
-      heatmapDetail: {
-        point: zeroCostPoint,
-        metricValue: 0,
-        overallBaseline: 0,
-        weekdayBaseline: 0,
-        hourBaseline: 0,
-        overallDelta: 0,
-        weekdayDelta: 0,
-        hourDelta: 0,
-        rank: 1,
-        totalCells: 168,
-      },
-    });
-
-    const renderer = renderPage();
-    const text = getText(renderer.root);
-    const costSegmentButton = findHostButtonByText(
-      renderer,
-      'usage_analytics.heatmap_metric_estimatedCost'
-    );
-    expect(costSegmentButton.props.disabled).toBe(true);
-    expect(text).toContain('usage_analytics.pricing_unavailable_short');
-    expect(text).toContain('—');
-    expect(text).not.toContain('usage_analytics.heatmap_compare_even');
-    expect(text).not.toContain('0.0%');
-    expect(text).not.toContain('1/168');
-    expect(text).not.toContain('$0.00');
-  });
-
-  it('sorts provider overview rows by requestCount instead of estimatedCost when pricing is unavailable', () => {
-    const baseState = createUsageState();
-    mocks.usageState = createUsageState({
-      activeTab: 'overview',
-      pricingUnavailable: true,
-      providerRows: [
+      heatmapRangeContext: rangeContext,
+      selectHeatmapCell,
+      heatmap: [
         {
-          ...baseState.providerRows[0],
-          id: 'low-traffic-stale-cost',
-          label: 'low-traffic-provider',
-          requestCount: 5,
-          estimatedCost: 99,
-        },
+          weekday: 1,
+          hour: 9,
+          requestCount: 4,
+          successCount: 4,
+          failureCount: 0,
+          totalTokens: 200,
+          estimatedCost: 0.002,
+          failureRate: 0,
+          pricedCalls: 4,
+        } as UsageHeatmapPoint,
         {
-          ...baseState.providerRows[0],
-          id: 'high-traffic-zero-cost',
-          label: 'high-traffic-provider',
-          requestCount: 50,
+          weekday: 1,
+          hour: 10,
+          requestCount: 2,
+          successCount: 2,
+          failureCount: 0,
+          totalTokens: 100,
           estimatedCost: 0,
-        },
+          failureRate: 0,
+          pricedCalls: 0,
+        } as UsageHeatmapPoint,
+        {
+          weekday: 1,
+          hour: 11,
+          requestCount: 0,
+          successCount: 0,
+          failureCount: 0,
+          totalTokens: 0,
+          estimatedCost: 0,
+          failureRate: 0,
+          beforeStorage: true,
+        } as UsageHeatmapPoint,
       ],
     });
 
     const renderer = renderPage();
-    const text = getText(renderer.root);
-    expect(text.indexOf('high-traffic-provider')).toBeLessThan(
-      text.indexOf('low-traffic-provider')
+    const chart = renderer.root.findByType(EChartsView);
+    const formatter = chart.props.option.tooltip.formatter as (params: unknown) => string;
+    const seriesData = chart.props.option.series[0].data as Array<
+      number[] | { value: number[]; itemStyle?: { borderType?: string } }
+    >;
+    const subCentDatum = seriesData.find((d) => (Array.isArray(d) ? d[0] : d.value[0]) === 9)!;
+    const unpricedDatum = seriesData.find((d) => (Array.isArray(d) ? d[0] : d.value[0]) === 10)!;
+    const beforeDatum = seriesData.find((d) => (Array.isArray(d) ? d[0] : d.value[0]) === 11)!;
+    const zeroTrafficDatum = seriesData.find((d) => (Array.isArray(d) ? d[0] : d.value[0]) === 12)!;
+    expect(formatter({ value: Array.isArray(subCentDatum) ? subCentDatum : subCentDatum.value })).toContain(
+      '&lt;$0.01'
     );
-  });
-
-  it('disables estimatedCost in all trendMetricOptions segmented controls when pricing is unavailable', () => {
-    for (const activeTab of ['trends', 'models', 'apiKeys', 'credentials'] as const) {
-      const setTrendMetric = vi.fn();
-      mocks.usageState = createUsageState({
-        activeTab,
-        pricingUnavailable: true,
-        trendMetric: 'estimatedCost',
-        setTrendMetric,
-      });
-
-      const renderer = renderPage();
-      const costButton = findHostButtonByText(
-        renderer,
-        'usage_analytics.trend_metric_estimatedCost'
-      );
-      expect(costButton.props.disabled).toBe(true);
-      expect(costButton.props.title).toBe('usage_analytics.pricing_unavailable_short');
-      expect(costButton.props['aria-pressed']).toBe(false);
-      expect(String(costButton.props.className ?? '')).not.toContain('segmentButtonActive');
-
-      clickHostButton(costButton);
-      expect(setTrendMetric).not.toHaveBeenCalled();
-
-      const requestsButton = findHostButtonByText(
-        renderer,
-        'usage_analytics.trend_metric_requestCount'
-      );
-      expect(requestsButton.props.disabled).toBe(false);
-      clickHostButton(requestsButton);
-      expect(setTrendMetric).toHaveBeenCalledWith('requestCount');
+    expect(formatter({ value: Array.isArray(unpricedDatum) ? unpricedDatum : unpricedDatum.value })).toContain(
+      '—'
+    );
+    expect(formatter({ value: Array.isArray(zeroTrafficDatum) ? zeroTrafficDatum : zeroTrafficDatum.value })).toContain(
+      'usage_analytics.heatmap_zero_traffic'
+    );
+    if (Array.isArray(beforeDatum)) {
+      throw new Error('Expected styled object datum for beforeStorage cell');
     }
+    expect(beforeDatum.itemStyle?.borderType).toBe('dashed');
+    expect(formatter({ value: beforeDatum.value })).toContain(
+      'usage_analytics.heatmap_before_first_stored'
+    );
+    const keyboardBar = renderer.root.findByProps({ 'data-testid': 'heatmap-keyboard-controls' });
+    const slotSelect = keyboardBar.findByType(Select);
+    act(() => {
+      slotSelect.props.onChange('1-9');
+    });
+    expect(selectHeatmapCell).toHaveBeenCalledWith({ weekday: 1, hour: 9 });
   });
 
-  it('masks selected-date heatmap detail costs and shows scoped warning when only selected date degrades', () => {
+  it('renders CubeTrendChart for all-zero free traffic and keeps latency null gaps disconnected', () => {
     mocks.usageState = createUsageState({
-      activeTab: 'heatmap',
-      pricingUnavailable: false,
-      heatmapMetric: 'estimatedCost',
-      selectedHeatmapDateKey: '2026-04-12',
-      selectedHeatmapCell: { weekday: 1, hour: 9 },
-      heatmapDateCoverage: {
-        scope: 'time_range',
-        mode: 'mixed',
-        raw_complete: false,
-        core_aggregate_used: true,
-        raw_event_count: 10,
-        raw_deleted_event_count: 2,
-        min_deleted_timestamp_ms: 1,
-        max_deleted_timestamp_ms: 2,
-        fidelity_limitations: ['pricing_metrics_unavailable'],
-        pricing_unavailable: true,
-        pricing_degraded_reason: 'pricing_rollup_incomplete',
-      },
-      heatmapDetailPricingUnavailable: true,
-      heatmapDetail: {
-        point: {
-          weekday: 1,
-          hour: 9,
-          requestCount: 10,
-          totalTokens: 1000,
-          estimatedCost: 0,
-          failureCount: 0,
-          failureRate: 0,
-          modelContributors: [
-            {
-              id: 'gpt-5',
-              label: 'gpt-5',
-              requestCount: 10,
-              totalTokens: 1000,
-              estimatedCost: 0,
-              failureCount: 0,
-              failureRate: 0,
-              share: 1,
-            },
-          ],
-          apiKeyContributors: [],
-          providerContributors: [],
-        },
-        metricValue: 0,
-        rank: 1,
-        totalCells: 24,
-        overallBaseline: 0,
-        overallDelta: 0,
-        weekdayBaseline: 0,
-        weekdayDelta: 0,
-        hourBaseline: 0,
-        hourDelta: 0,
+      metric: 'cost',
+      trendSeries: {
+        metric: 'cost',
+        groupBy: 'total',
+        granularity: 'hour',
+        buckets: [BASE_MS, BASE_MS + HOUR_MS],
+        bucketLabels: ['09:00', '10:00'],
+        series: [
+          {
+            id: 'total',
+            label: 'Total',
+            filterValue: 'total',
+            isOther: false,
+            values: [0, 0],
+            callsByBucket: [3, 5],
+            tokensByBucket: [300, 500],
+            costByBucket: [0, 0],
+            pricedCallsByBucket: [3, 5],
+            totalValue: 0,
+          },
+        ],
+        comparisonValues: null,
       },
     });
-
     const renderer = renderPage();
-    const fullText = getText(renderer.root);
-    const detailStart = fullText.indexOf('usage_analytics.heatmap_detail_title');
-    expect(detailStart).toBeGreaterThan(-1);
-    const detailText = fullText.slice(detailStart);
-    expect(detailText).toContain('monitoring.pricing_degraded_title');
-    expect(detailText).not.toContain('monitoring.coverage_warning_title');
-    expect(detailText).toContain('gpt-5');
-    expect(detailText).toContain('—');
-    expect(detailText).not.toContain('$0.00');
-    expect(detailText).not.toContain('1/24');
-    expect(detailText).not.toContain('usage_analytics.heatmap_compare_even');
+    expect(renderer.root.findAllByType(EChartsView).length).toBeGreaterThanOrEqual(1);
+
+    mocks.usageState = createUsageState({
+      metric: 'latency',
+      compare: true,
+      trendSeries: {
+        metric: 'latency',
+        groupBy: 'total',
+        granularity: 'hour',
+        buckets: [BASE_MS, BASE_MS + HOUR_MS, BASE_MS + 2 * HOUR_MS],
+        bucketLabels: ['09:00', '10:00', '11:00'],
+        series: [
+          {
+            id: 'total',
+            label: 'Total',
+            filterValue: 'total',
+            isOther: false,
+            values: [120, null, 200],
+            callsByBucket: [1, 0, 2],
+            tokensByBucket: [10, 0, 20],
+            costByBucket: [0.1, null, 0.2],
+            pricedCallsByBucket: [1, 0, 2],
+            totalValue: 160,
+          },
+        ],
+        comparisonValues: [100, null, 180],
+      },
+    });
+    act(() => {
+      renderer.update(<UsageAnalyticsPage />);
+    });
+    const latencyChart = renderer.root.findAllByType(EChartsView)[0];
+    expect(latencyChart.props.option.series[0].connectNulls).toBe(false);
+    expect(latencyChart.props.option.series[1].connectNulls).toBe(false);
+  });
+
+  it('switches ranking card sort order via SegmentedTabs group buttons', () => {
+    const baseState = createUsageState();
+    mocks.usageState = createUsageState({
+      rankings: {
+        ...baseState.rankings,
+        models: [
+          createCubeEntity({
+            id: 'high-cost-model',
+            rawKey: 'high-cost-model',
+            filterValue: 'high-cost-model',
+            label: 'high-cost-model',
+            calls: 2,
+            successCalls: 2,
+            failedCalls: 0,
+            successRate: 1,
+            costUsd: 5,
+            costUsdRaw: 5,
+            costShare: 0.8,
+            share: 0.8,
+          }),
+          createCubeEntity({
+            id: 'high-calls-low-sr-model',
+            rawKey: 'high-calls-low-sr-model',
+            filterValue: 'high-calls-low-sr-model',
+            label: 'high-calls-low-sr-model',
+            calls: 20,
+            successCalls: 10,
+            failedCalls: 10,
+            successRate: 0.5,
+            costUsd: 1,
+            costUsdRaw: 1,
+            costShare: 0.2,
+            share: 0.2,
+          }),
+        ],
+      },
+    });
+    const renderer = renderPage();
+    const modelCard = renderer.root.findByProps({ 'data-testid': 'ranking-card-model' });
+    const sortGroup = modelCard.findByProps({ role: 'group' });
+    const buttons = sortGroup.findAllByType('button');
+    expect(buttons.map((btn) => btn.props['aria-pressed'])).toEqual([true, false, false]);
+
+    act(() => {
+      buttons[1].props.onClick();
+    });
+    expect(sortGroup.findAllByType('button').map((btn) => btn.props['aria-pressed'])).toEqual([
+      false,
+      true,
+      false,
+    ]);
+    const cardDump = JSON.stringify(renderer.toJSON());
+    expect(cardDump.indexOf('high-calls-low-sr-model')).toBeGreaterThan(-1);
+    expect(cardDump.indexOf('high-cost-model')).toBeGreaterThan(-1);
+    expect(cardDump.indexOf('high-calls-low-sr-model')).toBeLessThan(
+      cardDump.indexOf('high-cost-model')
+    );
   });
 });

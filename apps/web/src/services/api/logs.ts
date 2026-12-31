@@ -2,8 +2,8 @@
  * 日志相关 API
  */
 
-import { apiClient } from './client';
 import { LOGS_TIMEOUT_MS } from '@/utils/constants';
+import { v8FirstDelete, v8FirstGet, v8FirstGetRaw } from './v8Fallback';
 
 export interface LogsQuery {
   after?: number;
@@ -76,24 +76,37 @@ export const normalizeLogsResponse = (value: unknown): LogsResponse => {
 
 export const logsApi = {
   async fetchLogs(params: LogsQuery = {}): Promise<LogsResponse> {
-    const data = await apiClient.get('/logs', { params, timeout: LOGS_TIMEOUT_MS });
+    const data = await v8FirstGet('/observability/logs', '/logs', {
+      params,
+      timeout: LOGS_TIMEOUT_MS,
+    });
     return normalizeLogsResponse(data);
   },
 
-  clearLogs: () => apiClient.delete('/logs'),
+  clearLogs: () => v8FirstDelete('/observability/logs', '/logs'),
 
   fetchErrorLogs: (): Promise<ErrorLogsResponse> =>
-    apiClient.get('/request-error-logs', { timeout: LOGS_TIMEOUT_MS }),
-
-  downloadErrorLog: (filename: string) =>
-    apiClient.getRaw(`/request-error-logs/${encodeURIComponent(filename)}`, {
-      responseType: 'blob',
-      timeout: LOGS_TIMEOUT_MS
+    v8FirstGet('/observability/logs/errors', '/request-error-logs', {
+      timeout: LOGS_TIMEOUT_MS,
     }),
 
-  downloadRequestLogById: (id: string) =>
-    apiClient.getRaw(`/request-log-by-id/${encodeURIComponent(id)}`, {
+  downloadErrorLog: (filename: string) => {
+    const encoded = encodeURIComponent(filename);
+    return v8FirstGetRaw(`/observability/logs/errors/${encoded}`, `/request-error-logs/${encoded}`, {
       responseType: 'blob',
-      timeout: LOGS_TIMEOUT_MS
-    }),
+      timeout: LOGS_TIMEOUT_MS,
+    });
+  },
+
+  downloadRequestLogById: (id: string) => {
+    const encoded = encodeURIComponent(id);
+    return v8FirstGetRaw(
+      `/observability/logs/requests/${encoded}`,
+      `/request-log-by-id/${encoded}`,
+      {
+        responseType: 'blob',
+        timeout: LOGS_TIMEOUT_MS,
+      }
+    );
+  },
 };

@@ -18,8 +18,8 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
-	monitoringrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
+	monitoringrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
 	usageservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usagehourly"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -70,7 +70,7 @@ func TestBuildEventsIncludesRequestMetadata(t *testing.T) {
 		EventHash:         "request-metadata",
 		ClientIP:          "192.0.2.10",
 		XForwardedFor:     "203.0.113.5, 198.51.100.8",
-		UserAgent:         "test-client/1.0",
+		UserAgent:         "codex-cli/1.0 (private device metadata)",
 		ResponseModel:     "gpt-4o-mini",
 		SessionID:         "sess-12345",
 		ParentSessionID:   "parent-sess-67890",
@@ -82,8 +82,12 @@ func TestBuildEventsIncludesRequestMetadata(t *testing.T) {
 		t.Fatalf("events response = %#v", response)
 	}
 	item := response.Items[0]
-	if item.ClientIP != "192.0.2.10" || item.XForwardedFor != "203.0.113.5, 198.51.100.8" || item.UserAgent != "test-client/1.0" {
+	if item.ClientIP != "192.0.2.10" || item.XForwardedFor != "203.0.113.5, 198.51.100.8" || item.UserAgent != "codex-cli/1.0" {
 		t.Fatalf("request metadata = client:%q forwarded:%q agent:%q", item.ClientIP, item.XForwardedFor, item.UserAgent)
+	}
+	unknown := buildEvents(store.EventsPage{Items: []store.EventPageItem{{UserAgent: "test-client/1.0 internal-fragment"}}}, 1)
+	if got := unknown.Items[0].UserAgent; got != "other" {
+		t.Fatalf("unknown user agent = %q, want canonical category", got)
 	}
 	if item.ResponseModel != "gpt-4o-mini" ||
 		item.SessionID != "sess-12345" ||
@@ -2274,7 +2278,7 @@ func TestAnalyticsChannelShareAndProviderStatsRawProjectionAndStoredParity(t *te
 	if len(storedAgResp.ProviderStats) != 0 {
 		t.Fatalf("stored filtered antigravity provider_stats = %#v, want empty", storedAgResp.ProviderStats)
 	}
- }
+}
 
 func TestAnalyticsWhitespaceProviderSnapshotFallsBackToProviderAcrossRawProjectionAndStored(t *testing.T) {
 	db, sqlDB := openMonitoringTestStoreWithSQL(t)
@@ -3450,6 +3454,167 @@ func TestAccountHistoryIncludesLatestCredentialRequestWithoutExposingRawFailureD
 	}
 	if !strings.Contains(encodedText, "[redacted]") {
 		t.Fatalf("history response did not retain sanitized diagnostics: %s", encodedText)
+	}
+}
+
+func TestAccountHistorySupportsAPIKeyAuthIndexTotalsAndRecentRequests(t *testing.T) {
+	db := newMonitoringTestStore(t)
+	ctx := context.Background()
+	baseMS := int64(1_700_600_000_000)
+	ev1 := monitoringEvent("apikey-ok", baseMS+1_000, "claude-sonnet-4-5", "a26021ea73d8d103", "Claude Official", false, 100, 50, 0, 0, 150, nil)
+	ev1.AuthType = "api-key"
+	ev1.Provider = "claude"
+	ev1.AuthProviderSnapshot = "claude"
+	ev2 := monitoringEvent("apikey-fail", baseMS+2_000, "claude-sonnet-4-5", "a26021ea73d8d103", "Claude Official", true, 20, 0, 0, 0, 20, nil)
+	ev2.AuthType = "api-key"
+	ev2.Provider = "claude"
+	ev2.AuthProviderSnapshot = "claude"
+	ev2.FailStatusCode = 502
+	ev2.HeaderErrorKind = "upstream_error"
+	if _, err := db.InsertEvents(ctx, []usage.Event{ev1, ev2}); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+
+	resp, err := New(db).AccountHistory(ctx, AccountHistoryRequest{
+		CatchUp: true,
+		Accounts: []AccountHistoryTarget{{
+			RowKey:               "claude:a26021ea73d8d103",
+			AuthIndex:            "a26021ea73d8d103",
+			AuthProviderSnapshot: "claude",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("AccountHistory failed: %v", err)
+	}
+	if len(resp.Items) != 1 || !resp.Items[0].Matched || resp.Items[0].TotalRequests != 2 ||
+		resp.Items[0].SuccessCalls != 1 || resp.Items[0].FailureCalls != 1 || resp.Items[0].TotalTokens != 170 {
+		t.Fatalf("unexpected item = %#v", resp.Items)
+	}
+	if len(resp.Items[0].RecentRequests) != 2 || resp.Items[0].LatestRequest == nil || !resp.Items[0].LatestRequest.Failed {
+		t.Fatalf("unexpected recent requests = %#v", resp.Items[0].RecentRequests)
+	}
+}
+
+func TestAccountHistoryResolvesMaskedSourceAPIKeyAndOpenAICompatibleBuckets(t *testing.T) {
+	db := newMonitoringTestStore(t)
+	ctx := context.Background()
+	nowMS := time.Now().UnixMilli()
+	currentBucketStart := (nowMS / (10 * 60 * 1000)) * (10 * 60 * 1000)
+	prevBucketStart := currentBucketStart - 10*60*1000
+
+	mkOpenAICompat := func(id string, ts int64, failed bool) usage.Event {
+		ev := monitoringEvent(id, ts, "MiniMax-M3.1-Flash", "b375c6488dddc736", "m:sk-c...Zz9o", failed, 1000, 200, 0, 0, 1200, nil)
+		ev.AuthType = "apikey"
+		ev.Provider = "openai-compatible-minimax"
+		ev.AuthProviderSnapshot = ""
+		ev.AuthFileSnapshot = ""
+		ev.Source = "m:sk-c...Zz9o"
+		ev.AccountSnapshot = ""
+		ev.AuthLabelSnapshot = ""
+		ev.AuthAccountIDSnapshot = ""
+		return ev
+	}
+
+	evOld := mkOpenAICompat("mm-old", nowMS-4*60*60*1000, false)
+	evPrev := mkOpenAICompat("mm-prev", prevBucketStart+60_000, false)
+	evCur1 := mkOpenAICompat("mm-cur-1", currentBucketStart+5_000, false)
+	evCur2 := mkOpenAICompat("mm-cur-2", currentBucketStart+25_000, false)
+
+	evInteractions := monitoringEvent("gi-1", currentBucketStart+10_000, "gemini-2.5-flash", "aa11bb22cc33dd44", "m:AIza...9999", false, 500, 100, 0, 0, 600, nil)
+	evInteractions.AuthType = "apikey"
+	evInteractions.Provider = "gemini-interactions"
+	evInteractions.AuthProviderSnapshot = ""
+	evInteractions.Source = "m:AIza...9999"
+	evInteractions.AuthFileSnapshot = ""
+	evInteractions.AccountSnapshot = ""
+	evInteractions.AuthLabelSnapshot = ""
+
+	if _, err := db.InsertEvents(ctx, []usage.Event{evOld, evPrev, evCur1, evCur2, evInteractions}); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+
+	resp, err := New(db).AccountHistory(ctx, AccountHistoryRequest{
+		CatchUp: true,
+		Accounts: []AccountHistoryTarget{
+			{
+				RowKey:               "openai:minimax",
+				AuthIndex:            "b375c6488dddc736",
+				AuthProviderSnapshot: "openai-compatibility",
+			},
+			{
+				RowKey:               "interactions:gi",
+				AuthIndex:            "aa11bb22cc33dd44",
+				AuthProviderSnapshot: "gemini-interactions",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AccountHistory failed: %v", err)
+	}
+	if len(resp.Items) != 2 {
+		t.Fatalf("expected 2 items, got %#v", resp.Items)
+	}
+	mm := resp.Items[0]
+	if !mm.Matched || mm.TotalRequests != 4 || mm.SuccessCalls != 4 || mm.FailureCalls != 0 || mm.TotalTokens != 4800 {
+		t.Fatalf("unexpected minimax history item = %#v", mm)
+	}
+	if len(mm.RecentRequests) != 4 {
+		t.Fatalf("expected 4 recent requests for minimax, got %#v", mm.RecentRequests)
+	}
+	if len(mm.RecentBuckets) != 20 {
+		t.Fatalf("expected 20 recent buckets, got %d", len(mm.RecentBuckets))
+	}
+	var bucketSuccessTotal int64
+	for _, b := range mm.RecentBuckets {
+		bucketSuccessTotal += b.Success
+	}
+	if bucketSuccessTotal != 3 {
+		t.Fatalf("expected 3 requests inside 200-minute buckets (excluding 4h-old event), got %d: %#v", bucketSuccessTotal, mm.RecentBuckets)
+	}
+
+	gi := resp.Items[1]
+	if !gi.Matched || gi.TotalRequests != 1 || gi.SuccessCalls != 1 || len(gi.RecentRequests) != 1 {
+		t.Fatalf("unexpected interactions history item = %#v", gi)
+	}
+	if len(gi.RecentBuckets) != 20 {
+		t.Fatalf("expected 20 recent buckets for matched interactions target, got %d", len(gi.RecentBuckets))
+	}
+
+	// Matched provider with only >200-minute old history must still emit 20 zero-filled recent_buckets.
+	evOldOnly := monitoringEvent("old-only-1", nowMS-5*60*60*1000, "claude-sonnet-4", "oldonly00112233", "m:sk-ant...1111", false, 500, 100, 0, 0, 600, nil)
+	evOldOnly.AuthType = "apikey"
+	evOldOnly.Provider = "claude"
+	evOldOnly.AuthProviderSnapshot = ""
+	evOldOnly.Source = "m:sk-ant...1111"
+	evOldOnly.AuthFileSnapshot = ""
+	evOldOnly.AccountSnapshot = ""
+	evOldOnly.AuthLabelSnapshot = ""
+	if _, err := db.InsertEvents(ctx, []usage.Event{evOldOnly}); err != nil {
+		t.Fatalf("insert old-only event: %v", err)
+	}
+	oldResp, err := New(db).AccountHistory(ctx, AccountHistoryRequest{
+		CatchUp: true,
+		Accounts: []AccountHistoryTarget{
+			{
+				RowKey:               "claude:old",
+				AuthIndex:            "oldonly00112233",
+				AuthProviderSnapshot: "claude",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AccountHistory old-only failed: %v", err)
+	}
+	if len(oldResp.Items) != 1 || !oldResp.Items[0].Matched || oldResp.Items[0].TotalRequests != 1 {
+		t.Fatalf("unexpected old-only item: %#v", oldResp.Items)
+	}
+	if len(oldResp.Items[0].RecentBuckets) != 20 {
+		t.Fatalf("expected 20 zero-filled recent_buckets for matched old-only account, got %d", len(oldResp.Items[0].RecentBuckets))
+	}
+	for _, b := range oldResp.Items[0].RecentBuckets {
+		if b.Success != 0 || b.Failed != 0 {
+			t.Fatalf("expected zero counts in recent_buckets for >200m-old account, got %#v", b)
+		}
 	}
 }
 
@@ -4738,6 +4903,100 @@ func TestAnalyticsReportsComparisonCoverageSeparately(t *testing.T) {
 	}
 }
 
+// TestAnalyticsCarriesIncompleteMarksIntoComparisonAndAuxiliaryRanges reads the
+// response as JSON, so it fails on the pre-fix builder, which copied the marks of
+// the requested range only and presented a marked day as complete everywhere
+// else.
+func TestAnalyticsCarriesIncompleteMarksIntoComparisonAndAuxiliaryRanges(t *testing.T) {
+	sqlDB, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open coverage store: %v", err)
+	}
+	db := store.New(sqlDB)
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+	ctx := context.Background()
+	baseMS := time.Date(2026, time.August, 10, 0, 0, 0, 0, time.UTC).UnixMilli()
+	currentFromMS := baseMS + time.Hour.Milliseconds()
+	currentToMS := currentFromMS + time.Hour.Milliseconds()
+	if _, err := db.InsertEvents(ctx, []usage.Event{
+		monitoringEvent("marked-archived", baseMS+1_000, "gpt-a", "auth-1", "source-a", false, 10, 2, 0, 0, 12, nil),
+		monitoringEvent("marked-current", currentFromMS+1_000, "gpt-b", "auth-2", "source-b", false, 20, 3, 0, 0, 23, nil),
+	}); err != nil {
+		t.Fatalf("insert marked events: %v", err)
+	}
+	catchUpMonitoringArchiveDeleteReadiness(t, ctx, db)
+	archiveMonitoringEventsThrough(t, ctx, db, currentFromMS)
+	if _, err := sqlDB.ExecContext(ctx, `insert into usage_coverage_incomplete_days
+		(day, reason, source, recorded_at_ms) values ('2026-08-10', 'reconcile_mismatch', 'upgrade_reconcile', 1)`); err != nil {
+		t.Fatalf("mark the day: %v", err)
+	}
+
+	response, err := New(db, true).Analytics(ctx, Request{
+		FromMS: currentFromMS,
+		ToMS:   currentToMS,
+		Include: Include{
+			Summary:           true,
+			SummaryProfile:    "compact",
+			SummaryComparison: true,
+			Granularity:       "hour",
+			DrilldownPreview: &DrilldownPreview{
+				FromMS: baseMS,
+				ToMS:   currentFromMS,
+				Limit:  10,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marked coverage analytics: %v", err)
+	}
+	if response.Coverage == nil || !response.Coverage.Incomplete ||
+		len(response.Coverage.IncompleteDays) != 1 || response.Coverage.IncompleteDays[0].Day != "2026-08-10" {
+		t.Fatalf("requested coverage = %#v, want the marked day", response.Coverage)
+	}
+
+	payload, err := json.Marshal(response.Coverage)
+	if err != nil {
+		t.Fatalf("encode coverage: %v", err)
+	}
+	type coverageDay struct {
+		Day    string `json:"day"`
+		Reason string `json:"reason"`
+	}
+	var decoded struct {
+		ComparisonIncomplete     bool          `json:"comparison_incomplete"`
+		ComparisonIncompleteDays []coverageDay `json:"comparison_incomplete_days"`
+		AuxiliaryRanges          []struct {
+			Scope          string        `json:"scope"`
+			Incomplete     bool          `json:"incomplete"`
+			IncompleteDays []coverageDay `json:"incomplete_days"`
+		} `json:"auxiliary_ranges"`
+	}
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatalf("decode coverage: %v", err)
+	}
+	if !decoded.ComparisonIncomplete || len(decoded.ComparisonIncompleteDays) != 1 ||
+		decoded.ComparisonIncompleteDays[0].Day != "2026-08-10" ||
+		decoded.ComparisonIncompleteDays[0].Reason != "reconcile_mismatch" {
+		t.Fatalf("comparison coverage = %s, want the marked day beside the current range", payload)
+	}
+	drilldownMarked := false
+	for _, item := range decoded.AuxiliaryRanges {
+		if item.Scope != "drilldown_preview" {
+			continue
+		}
+		if !item.Incomplete || len(item.IncompleteDays) != 1 ||
+			item.IncompleteDays[0].Day != "2026-08-10" {
+			t.Fatalf("drilldown range = %+v, want the marked day", item)
+		}
+		drilldownMarked = true
+	}
+	if !drilldownMarked {
+		t.Fatalf("coverage = %s, want a drilldown_preview range", payload)
+	}
+}
+
 func TestAnalyticsReportsIndependentRollingAndDrilldownCoverage(t *testing.T) {
 	sqlDB, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
 	if err != nil {
@@ -5339,6 +5598,18 @@ func archiveMonitoringEventsThrough(t *testing.T, ctx context.Context, db *store
 
 func catchUpMonitoringArchiveDeleteReadiness(t *testing.T, ctx context.Context, db *store.Store) {
 	t.Helper()
+	for attempt := 0; attempt < 100; attempt++ {
+		result, err := db.IdentityProjections.CatchUp(ctx, 100, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatalf("catch up canonical identity: %v", err)
+		}
+		if !result.Pending {
+			break
+		}
+		if attempt == 99 {
+			t.Fatal("canonical identity catch-up remained pending")
+		}
+	}
 	catchUpMonitoringHourlyRollup(t, ctx, db)
 	for _, catchUp := range []struct {
 		name string
@@ -5374,6 +5645,15 @@ func catchUpMonitoringArchiveDeleteReadiness(t *testing.T, ctx context.Context, 
 			if !result.Pending {
 				break
 			}
+		}
+	}
+	for {
+		result, err := db.CatchUpUsageAnalyticsCube(ctx, 100, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatalf("catch up analytics cube: %v", err)
+		}
+		if !result.Pending {
+			break
 		}
 	}
 }
@@ -5477,4 +5757,191 @@ func testCanonicalHash(hash string) string {
 	}
 	sum := sha256.Sum256([]byte(hash))
 	return hex.EncodeToString(sum[:])
+}
+
+func TestAnalyticsClientCategoryAndFailCodeFiltersAndEventDTO(t *testing.T) {
+	ctx := context.Background()
+	db := newMonitoringTestStore(t)
+	baseMS := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC).UnixMilli()
+
+	ev1 := monitoringEvent("cc-fail-1", baseMS+1000, "gpt-4o", "a1", "s1", true, 100, 20, 0, 0, 120, nil)
+	ev1.ClientCategory = "claude-code"
+	ev1.FailCode = "rate_limit_exceeded"
+	ev1.ResponseModel = "gpt-4o-2024-08-06"
+
+	ev2 := monitoringEvent("cc-ok-2", baseMS+2000, "gpt-4o", "a1", "s1", false, 200, 40, 0, 0, 240, nil)
+	ev2.ClientCategory = "claude-code"
+	ev2.ResponseModel = "gpt-4o-2024-08-06"
+
+	ev3 := monitoringEvent("codex-fail-3", baseMS+3000, "gpt-4o", "a1", "s1", true, 300, 60, 0, 0, 360, nil)
+	ev3.ClientCategory = "codex-cli"
+	ev3.FailCode = "insufficient_quota_exceeded_tier"
+	ev3.ResponseModel = "gpt-4o-2024-11-20"
+
+	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{ev1, ev2, ev3}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	// Catch up hourly aggregate and monitoring rollups/projection so any bypass of
+	// client_category or fail_code filters would immediately surface.
+	catchUpMonitoringHourlyRollup(t, ctx, db)
+	for {
+		res, err := db.CatchUpUsageMonitoringStats(ctx, 100, baseMS+10_000)
+		if err != nil {
+			t.Fatalf("CatchUpUsageMonitoringStats: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+	for {
+		res, err := db.CatchUpUsageMonitoringProjection(ctx, 100, baseMS+10_000)
+		if err != nil {
+			t.Fatalf("CatchUpUsageMonitoringProjection: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+
+	svc := New(db, true)
+	includeFailed := true
+
+	// Filter by singular client_category (case-insensitive).
+	byClient, err := svc.Analytics(ctx, Request{
+		FromMS: baseMS,
+		ToMS:   baseMS + 2*60*60*1000,
+		Filters: Filters{
+			IncludeFailed:  &includeFailed,
+			ClientCategory: "Claude-Code",
+		},
+		Include: Include{
+			Summary:    true,
+			EventsPage: &EventsPage{Limit: 10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Analytics(client_category): %v", err)
+	}
+	if byClient.Summary == nil || byClient.Summary.TotalCalls != 2 || byClient.Summary.FailureCalls != 1 {
+		t.Fatalf("byClient summary = %#v, want TotalCalls=2 FailureCalls=1", byClient.Summary)
+	}
+	if byClient.Events == nil || len(byClient.Events.Items) != 2 || byClient.Events.TotalCount != 2 {
+		t.Fatalf("byClient events = %#v, want 2 items", byClient.Events)
+	}
+	for _, item := range byClient.Events.Items {
+		if item.ClientCategory != "claude-code" || item.ResponseModel != "gpt-4o-2024-08-06" {
+			t.Fatalf("unexpected byClient event row = %#v", item)
+		}
+	}
+
+	// Filter by singular fail_code + verify DTO fields.
+	byFailCode, err := svc.Analytics(ctx, Request{
+		FromMS: baseMS,
+		ToMS:   baseMS + 2*60*60*1000,
+		Filters: Filters{
+			IncludeFailed: &includeFailed,
+			FailCode:      "INSUFFICIENT_QUOTA_EXCEEDED_TIER",
+		},
+		Include: Include{
+			Summary:    true,
+			EventsPage: &EventsPage{Limit: 10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Analytics(fail_code): %v", err)
+	}
+	if byFailCode.Summary == nil || byFailCode.Summary.TotalCalls != 1 || byFailCode.Summary.FailureCalls != 1 {
+		t.Fatalf("byFailCode summary = %#v, want TotalCalls=1 FailureCalls=1", byFailCode.Summary)
+	}
+	if byFailCode.Events == nil || len(byFailCode.Events.Items) != 1 || byFailCode.Events.TotalCount != 1 {
+		t.Fatalf("byFailCode events = %#v, want 1 item", byFailCode.Events)
+	}
+	row := byFailCode.Events.Items[0]
+	if row.ClientCategory != "codex-cli" || row.FailCode != "insufficient_quota_exceeded_tier" || row.ResponseModel != "gpt-4o-2024-11-20" {
+		t.Fatalf("byFailCode event row = (%q, %q, %q), want (codex-cli, insufficient_quota_exceeded_tier, gpt-4o-2024-11-20)",
+			row.ClientCategory, row.FailCode, row.ResponseModel)
+	}
+}
+
+func TestAnalyticsClientCategoryAndFailCodeFiltersUnprojectedFallback(t *testing.T) {
+	ctx := context.Background()
+	db := newMonitoringTestStore(t)
+	baseMS := time.Date(2026, 12, 21, 8, 0, 0, 0, time.UTC).UnixMilli()
+
+	ev1 := monitoringEvent("unproj-cc-fail-1", baseMS+1000, "gpt-4o", "a1", "s1", true, 100, 20, 0, 0, 120, nil)
+	ev1.ClientCategory = "claude-code"
+	ev1.FailCode = "rate_limit_exceeded"
+	ev1.ResponseModel = "gpt-4o-2024-08-06"
+
+	ev2 := monitoringEvent("unproj-cc-ok-2", baseMS+2000, "gpt-4o", "a1", "s1", false, 200, 40, 0, 0, 240, nil)
+	ev2.ClientCategory = "claude-code"
+	ev2.ResponseModel = "gpt-4o-2024-08-06"
+
+	ev3 := monitoringEvent("unproj-codex-fail-3", baseMS+3000, "gpt-4o", "a1", "s1", true, 300, 60, 0, 0, 360, nil)
+	ev3.ClientCategory = "codex-cli"
+	ev3.FailCode = "insufficient_quota_exceeded_tier"
+	ev3.ResponseModel = "gpt-4o-2024-11-20"
+
+	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{ev1, ev2, ev3}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	// Intentionally skip CatchUpUsageMonitoringProjection so Analytics exercises
+	// the unprojected usage_events fallback path.
+	svc := New(db, false)
+	includeFailed := true
+
+	byClient, err := svc.Analytics(ctx, Request{
+		FromMS: baseMS,
+		ToMS:   baseMS + 2*60*60*1000,
+		Filters: Filters{
+			IncludeFailed:  &includeFailed,
+			ClientCategory: "claude-code",
+		},
+		Include: Include{
+			Summary:    true,
+			Heatmap:    true,
+			EventsPage: &EventsPage{Limit: 10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Analytics(unprojected client_category): %v", err)
+	}
+	if byClient.Summary == nil || byClient.Summary.TotalCalls != 2 || byClient.Summary.FailureCalls != 1 {
+		t.Fatalf("unprojected byClient summary = %#v, want TotalCalls=2 FailureCalls=1", byClient.Summary)
+	}
+	if byClient.Events == nil || len(byClient.Events.Items) != 2 || byClient.Events.TotalCount != 2 {
+		t.Fatalf("unprojected byClient events = %#v, want 2 items", byClient.Events)
+	}
+	if byClient.FirstStoredMS == nil || *byClient.FirstStoredMS != baseMS+1000 {
+		t.Fatalf("first_stored_ms with heatmap = %v, want %d", byClient.FirstStoredMS, baseMS+1000)
+	}
+
+	// Also verify wildcard search_query containing '_' forces the unprojected usage_events
+	// path even when combined with fail_code and client_category filters.
+	byFailCode, err := svc.Analytics(ctx, Request{
+		FromMS:      baseMS,
+		ToMS:        baseMS + 2*60*60*1000,
+		SearchQuery: "gpt_4o",
+		Filters: Filters{
+			IncludeFailed:  &includeFailed,
+			ClientCategory: "codex-cli",
+			FailCode:       "insufficient_quota_exceeded_tier",
+		},
+		Include: Include{
+			Summary:    true,
+			EventsPage: &EventsPage{Limit: 10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Analytics(unprojected fail_code): %v", err)
+	}
+	if byFailCode.Summary == nil || byFailCode.Summary.TotalCalls != 1 || byFailCode.Summary.FailureCalls != 1 {
+		t.Fatalf("unprojected byFailCode summary = %#v, want TotalCalls=1 FailureCalls=1", byFailCode.Summary)
+	}
+	if byFailCode.Events == nil || len(byFailCode.Events.Items) != 1 || byFailCode.Events.TotalCount != 1 {
+		t.Fatalf("unprojected byFailCode events = %#v, want 1 item", byFailCode.Events)
+	}
+	if byFailCode.FirstStoredMS != nil {
+		t.Fatalf("first_stored_ms without heatmap = %v, want nil", byFailCode.FirstStoredMS)
+	}
 }

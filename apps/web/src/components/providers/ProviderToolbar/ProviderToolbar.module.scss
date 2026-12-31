@@ -1,34 +1,104 @@
 @use '@/styles/variables.scss' as *;
 @use '@/styles/mixins.scss' as *;
 
-$toolbar-control-height: 36px;
+$filter-row-height: var(--control-height-sm);
+$action-row-height: var(--control-height-sm);
 
-.toolbar {
-  position: sticky;
-  top: 0;
-  z-index: 30;
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-md;
-  padding: $spacing-sm $spacing-md;
-  margin: 0 0 $spacing-md;
-  background: var(--bg-primary);
-  border: 1px solid var(--border-color);
-  border-radius: $radius-lg;
+.topRow {
+  flex-wrap: nowrap;
+  align-items: center;
+
+  @media (max-width: 1360px) {
+    flex-wrap: wrap;
+  }
 }
 
-.kindTabs {
-  display: inline-flex;
+.leading {
+  flex: 1 1 560px;
+  min-width: 0;
+  overflow: hidden;
+
+  @media (max-width: 1360px) {
+    flex-basis: 100%;
+  }
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
   flex-wrap: nowrap;
-  align-self: flex-start;
-  max-width: 100%;
-  padding: 0;
-  border: 1px solid color-mix(in srgb, var(--border-color) 86%, transparent);
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--bg-primary) 82%, var(--surface-subtle));
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  gap: 8px;
+
+  @include mobile {
+    width: 100%;
+    margin-left: 0;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+}
+
+.toolbar {
+  min-width: 0;
+}
+
+.filterSummaryNote {
+  color: var(--text-tertiary);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.actionButton.actionButton {
+  height: $action-row-height;
+  padding: 0 12px;
+  border-radius: var(--app-radius-sm);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+// 双类名提升优先级，覆盖 DropdownMenu 默认触发器样式
+.addButton.addButton {
+  height: $action-row-height;
+  padding: 0 14px;
+  border-radius: var(--app-radius-sm);
+  border-color: var(--primary-solid);
+  background: var(--primary-solid);
+  color: var(--primary-contrast);
+  font-size: 13px;
+  font-weight: 600;
+
+  &:hover:not(:disabled) {
+    border-color: var(--primary-solid-hover);
+    background: var(--primary-solid-hover);
+    color: var(--primary-contrast);
+  }
+
+  &:active:not(:disabled) {
+    border-color: var(--primary-solid-active);
+    background: var(--primary-solid-active);
+    color: var(--primary-contrast);
+  }
+
+  &:focus-visible:not(:disabled) {
+    border-color: var(--primary-solid);
+    background: var(--primary-solid);
+    color: var(--primary-contrast);
+    box-shadow: none;
+  }
+}
+
+.addMenuProviderIcon {
+  display: block;
+  width: 15px;
+  height: 15px;
+  object-fit: contain;
+}
+
+.kindTabsStrip {
+  width: 100%;
+  min-width: 0;
   overflow-x: auto;
-  overflow-y: hidden;
   scrollbar-width: none;
 
   &::-webkit-scrollbar {
@@ -36,73 +106,43 @@ $toolbar-control-height: 36px;
   }
 }
 
-.kindTabButton {
-  @include button-reset;
-  position: relative;
+.kindTabs {
+  max-width: 100%;
+  gap: 2px;
+
+  :global([role='tab']) {
+    min-width: 0;
+    padding: 0 8px;
+    font-size: 12.5px;
+  }
+
+  :global([role='tab'][aria-selected='true']) .kindTabBadge {
+    background: color-mix(in srgb, var(--primary-color) 18%, var(--bg-primary));
+    color: var(--primary-text);
+  }
+}
+
+.kindTabContent {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  min-height: 42px;
-  padding: 0 16px;
-  border: 0;
-  border-left: 1px solid color-mix(in srgb, var(--border-color) 72%, transparent);
-  background: transparent;
-  color: color-mix(in srgb, var(--text-secondary) 84%, var(--text-primary));
-  font-size: 13px;
-  font-weight: 700;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color $transition-fast,
-    color $transition-fast;
-
-  &:first-child {
-    border-left: 0;
-  }
-
-  &:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--primary-color) 5%, var(--bg-primary));
-    color: var(--text-primary);
-  }
-
-  &:focus-visible {
-    outline: 0;
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary-color) 26%, transparent);
-  }
-
-  &:disabled {
-    cursor: not-allowed;
-    opacity: 0.6;
-  }
-}
-
-.kindTabButtonActive,
-.kindTabButtonActive:hover:not(:disabled) {
-  border-left-color: transparent;
-  background: color-mix(in srgb, var(--primary-color) 12%, var(--bg-primary));
-  color: var(--primary-active);
-  font-weight: 800;
-}
-
-.kindTabButtonActive + .kindTabButton {
-  border-left-color: transparent;
+  gap: 5px;
+  min-width: 0;
 }
 
 .kindTabIcon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   flex: 0 0 auto;
 }
 
 .kindTabProviderIcon {
   display: block;
-  width: 17px;
-  height: 17px;
+  width: 15px;
+  height: 15px;
   object-fit: contain;
 }
 
@@ -124,49 +164,56 @@ $toolbar-control-height: 36px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 22px;
-  height: 20px;
-  padding: 0 8px;
-  border-radius: $radius-full;
-  background: color-mix(in srgb, var(--text-tertiary) 18%, var(--surface-subtle));
-  color: var(--text-primary);
-  font-size: 11px;
+  min-width: 16px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: var(--app-radius-pill);
+  background: color-mix(in srgb, var(--text-tertiary) 15%, var(--surface-subtle));
+  color: var(--text-secondary);
+  font-size: 10.5px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   line-height: 1;
+  white-space: nowrap;
 }
 
-.kindTabButtonActive .kindTabBadge {
-  background: color-mix(in srgb, var(--primary-color) 22%, var(--bg-primary));
-  color: var(--primary-active);
-}
-
-.controls {
+.filterRow {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
 }
 
-// 关键字搜索
-.searchBox {
-  position: relative;
-  display: flex;
-  align-items: center;
-  flex: 1 1 200px;
-  min-width: 160px;
-  max-width: 320px;
-  height: $toolbar-control-height;
-  border: 1px solid var(--border-subtle);
-  border-radius: 12px;
-  background: var(--surface-subtle);
-  transition:
-    background-color $transition-fast,
-    border-color $transition-fast;
+.searchWrap {
+  flex: 2 1 240px;
+  min-width: 200px;
+  max-width: 460px;
+  :global(.form-group) {
+    margin-bottom: 0;
+  }
 
-  &:hover,
-  &:focus-within {
-    border-color: var(--primary-color);
-    background: var(--surface-subtle-hover);
+  :global(.input-right-element) {
+    right: 6px;
+  }
+
+  @include mobile {
+    max-width: none;
+    min-width: 0;
+  }
+}
+
+.searchInput:global(.input) {
+  box-sizing: border-box;
+  height: $filter-row-height;
+  min-height: $filter-row-height;
+  padding: 0 32px 0 12px;
+  font-size: 13px;
+  line-height: 1.25;
+
+  &::-webkit-search-cancel-button {
+    display: none;
   }
 }
 
@@ -174,78 +221,93 @@ $toolbar-control-height: 36px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 0 0 0 10px;
-  color: var(--text-secondary);
-  flex-shrink: 0;
-}
-
-.searchInput {
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  padding: 0 8px;
-  border: 0;
-  background: transparent;
-  color: var(--text-primary);
-  font-size: 13px;
-  outline: none;
-
-  &::placeholder {
-    color: var(--text-tertiary);
-  }
-
-  &::-webkit-search-cancel-button {
-    display: none;
-  }
+  width: 24px;
+  height: 24px;
+  color: var(--text-tertiary);
+  pointer-events: none;
 }
 
 .searchClear {
   @include button-reset;
   @include flex-center;
-  width: 30px;
-  height: 100%;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--app-radius-xs);
   color: var(--text-secondary);
-  flex-shrink: 0;
+  transition:
+    background-color $transition-fast,
+    color $transition-fast;
 
-  &:hover {
+  &:hover:not(:disabled) {
+    background: var(--surface-subtle-hover);
     color: var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--app-input-border-focus);
+    outline-offset: 1px;
   }
 }
 
-.filterGroup {
+.desktopControls {
   display: flex;
   align-items: center;
-  gap: $spacing-xs;
-  padding-left: 2px;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 3 1 500px;
+  min-width: 0;
+
+  @include mobile {
+    display: none;
+  }
+}
+
+.filterSelect {
+  width: auto;
+  min-width: 124px;
+  max-width: 220px;
+  flex: 1 1 132px;
+
+  :global(button) {
+    box-sizing: border-box;
+    height: $filter-row-height;
+    min-height: $filter-row-height;
+    padding: 0 10px;
+    font-size: 13px;
+  }
 }
 
 // 模型多选筛选
 .modelMultiSelectWrapper {
   position: relative;
+  flex: 1.15 1 150px;
+  min-width: 136px;
+  max-width: 260px;
 }
-
 .modelFilterControl {
   display: flex;
   align-items: center;
-  width: 96px;
-  height: $toolbar-control-height;
-  border: 1px solid var(--border-subtle);
-  border-radius: 11px;
-  background: var(--surface-subtle);
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 96px;
+  height: $filter-row-height;
+  min-height: $filter-row-height;
+  border: 1px solid var(--app-input-border);
+  border-radius: var(--app-radius-sm);
+  background: var(--app-input-bg);
   overflow: hidden;
   transition:
     background-color $transition-fast,
     border-color $transition-fast;
-
   &:hover {
-    border-color: var(--primary-color);
-    background: var(--surface-subtle-hover);
+    border-color: var(--border-hover);
+    background: var(--app-input-bg-focus);
   }
 }
 
 .modelFilterControlActive {
-  border-color: color-mix(in srgb, var(--primary-color) 46%, var(--border-subtle));
-  background: color-mix(in srgb, var(--primary-color) 8%, var(--surface-subtle));
+  border-color: color-mix(in srgb, var(--primary-color) 46%, var(--app-input-border));
+  background: color-mix(in srgb, var(--primary-color) 7%, var(--app-input-bg));
 }
 
 .modelFilterControlDisabled {
@@ -253,9 +315,13 @@ $toolbar-control-height: 36px;
   cursor: not-allowed;
 
   &:hover {
-    border-color: var(--border-subtle);
-    background: var(--surface-subtle);
+    border-color: var(--app-input-border);
+    background: var(--app-input-bg);
   }
+}
+
+.modelFilterControl:has(> :focus-visible) {
+  border-color: var(--app-input-border);
 }
 
 .modelFilterTrigger {
@@ -271,6 +337,16 @@ $toolbar-control-height: 36px;
   color: var(--text-primary);
   cursor: pointer;
   text-align: left;
+
+  &:focus-visible {
+    outline: 2px solid var(--app-input-border-focus);
+    outline-offset: -2px;
+    border-radius: var(--app-radius-sm) 0 0 var(--app-radius-sm);
+  }
+
+  &:only-child:focus-visible {
+    border-radius: var(--app-radius-sm);
+  }
 
   &:disabled {
     cursor: not-allowed;
@@ -292,12 +368,14 @@ $toolbar-control-height: 36px;
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
-  border-radius: $radius-full;
-  background: var(--primary-color);
-  color: var(--primary-contrast, #fff);
+  border-radius: var(--app-radius-pill);
+  background: var(--primary-solid);
+  color: var(--primary-contrast);
   font-size: 11px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   line-height: 1;
+  white-space: nowrap;
   flex-shrink: 0;
 }
 
@@ -323,6 +401,12 @@ $toolbar-control-height: 36px;
   cursor: pointer;
   flex-shrink: 0;
 
+  &:focus-visible {
+    outline: 2px solid var(--app-input-border-focus);
+    outline-offset: -2px;
+    border-radius: 0 var(--app-radius-sm) var(--app-radius-sm) 0;
+  }
+
   &:hover {
     background: var(--surface-subtle-hover);
     color: var(--text-primary);
@@ -343,9 +427,10 @@ $toolbar-control-height: 36px;
   max-height: 300px;
   overflow: hidden;
   background: var(--bg-primary);
-  border: 1px solid var(--border-primary);
-  border-radius: $radius-md;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 22%, var(--border-primary));
+  border-radius: var(--app-radius-md);
+  /* floating layer: elevation allowed */
+  box-shadow: var(--floating-shadow-lg);
   display: flex;
   flex-direction: column;
   z-index: $z-dropdown;
@@ -373,7 +458,7 @@ $toolbar-control-height: 36px;
   gap: $spacing-sm;
   width: 100%;
   padding: 8px;
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   cursor: pointer;
   transition: background $transition-fast;
 
@@ -401,186 +486,94 @@ $toolbar-control-height: 36px;
   font-size: 13px;
 }
 
-// 排序控件
-.sortControls {
-  position: relative;
-  display: flex;
-  align-items: center;
-  height: $toolbar-control-height;
-  border: 1px solid var(--border-subtle);
-  border-radius: 11px;
-  background: var(--surface-subtle);
-  overflow: visible;
-  transition:
-    border-color $transition-fast,
-    background-color $transition-fast;
-
-  &:hover,
-  &:focus-within {
-    border-color: var(--primary-color);
-    background: var(--surface-subtle-hover);
-  }
-}
-
-.sortTrigger {
-  @include button-reset;
-  display: inline-flex;
-  align-items: center;
-  min-width: 86px;
-  height: $toolbar-control-height;
-  padding: 0 4px 0 12px;
-  background: transparent;
-  color: var(--text-primary);
-  cursor: pointer;
-
-  &:focus-visible {
-    outline: 0;
-  }
-
-  &:disabled {
-    cursor: not-allowed;
-  }
-}
-
-.sortLabel {
-  flex: 1;
-  min-width: 0;
+.resetButton.resetButton {
+  box-sizing: border-box;
+  height: $filter-row-height;
+  min-height: $filter-row-height;
+  padding: 0 10px;
   font-size: 13px;
   font-weight: 600;
-  line-height: 1;
-  @include text-ellipsis;
 }
 
-.sortDirectionButton {
-  @include button-reset;
+.sortGroup {
+  margin-left: auto;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: $toolbar-control-height;
-  height: $toolbar-control-height;
-  border: 0;
-  border-radius: 0 10px 10px 0;
-  background: transparent;
-  color: var(--text-secondary);
-  cursor: pointer;
-  transition:
-    background-color $transition-fast,
-    color $transition-fast;
-
-  &:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--primary-color) 8%, transparent);
-    color: var(--primary-color);
-  }
-
-  &:focus-visible {
-    outline: 0;
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary-color) 26%, transparent);
-  }
-
-  &:disabled {
-    cursor: not-allowed;
-  }
-}
-
-.sortDropdownList {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  z-index: $z-dropdown;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 100%;
-  padding: 4px;
-  border: 1px solid var(--border-primary);
-  border-radius: $radius-md;
-  background: var(--bg-primary);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-}
-
-.sortDropdownItem {
-  @include button-reset;
-  display: flex;
-  align-items: center;
-  width: 100%;
-  min-height: 30px;
-  padding: 0 10px;
-  border-radius: 7px;
-  color: var(--text-secondary);
-  font-size: 13px;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  text-align: left;
-
-  &:hover,
-  &:focus-visible {
-    outline: 0;
-    background: var(--surface-subtle-hover);
-    color: var(--text-primary);
-  }
-}
-
-.sortDropdownItemSelected {
-  color: var(--primary-color);
-  font-weight: 700;
-}
-
-.sortDropdownItemHighlighted {
-  background: var(--surface-subtle-hover);
-  color: var(--text-primary);
-}
-
-.sortDropdownItemSelected.sortDropdownItemHighlighted {
-  color: var(--primary-color);
-}
-
-.sortControls:focus-within {
-  .sortTrigger,
-  .sortDirectionButton {
-    background: transparent;
-  }
-}
-
-.sortDirectionIcon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
+  gap: 10px;
   flex-shrink: 0;
 }
 
-.healthCheckButton.healthCheckButton {
-  margin-left: auto;
-  height: $toolbar-control-height;
-  padding: 0 12px;
-  border-radius: 12px;
-  font-size: 13px;
-  font-weight: 600;
+.sortControl.sortControl {
+  box-sizing: border-box;
+  height: $filter-row-height;
+  min-height: $filter-row-height;
+}
+
+.mobileFilterWrap {
+  display: none;
+  flex-shrink: 0;
 
   @include mobile {
-    margin-left: 0;
+    display: flex;
+    align-items: center;
   }
 }
 
-// 双类名提升优先级，覆盖 DropdownMenu 默认触发器样式
-.addButton.addButton {
-  height: $toolbar-control-height;
-  padding: 0 14px;
-  border-radius: 12px;
-  border-color: transparent;
-  background: var(--primary-color);
-  color: var(--primary-contrast, #fff);
+.mobileFilterButton.mobileFilterButton {
+  box-sizing: border-box;
+  height: $filter-row-height;
+  min-height: $filter-row-height;
+  padding: 0 12px;
   font-size: 13px;
   font-weight: 600;
+}
 
-  &:hover {
-    border-color: transparent;
-    background: color-mix(in srgb, var(--primary-color) 86%, #000);
-  }
+.mobileFilterCount {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--app-radius-pill);
+  background: var(--primary-solid);
+  color: var(--primary-contrast);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
 
-  @include mobile {
-    margin-left: 0;
-  }
+.mobileSheetField {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mobileSheetFieldHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mobileSheetFieldLabel {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.mobileSheetModelActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mobileSheetModelList {
+  max-height: 180px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--app-radius-sm);
+  background: var(--surface-subtle);
 }

@@ -709,7 +709,7 @@ func disableOwnershipMatchesAnyTarget(item model.CodexInspectionDisableOwnership
 }
 
 func disableOwnershipMatchesTarget(item model.CodexInspectionDisableOwnership, target model.CodexInspectionDisableOwnershipTarget) bool {
-	if !strings.EqualFold(strings.TrimSpace(item.FileName), strings.TrimSpace(target.FileName)) {
+	if !strings.EqualFold(item.FileName, strings.TrimSpace(target.FileName)) {
 		return false
 	}
 	if target.Provider != nil {

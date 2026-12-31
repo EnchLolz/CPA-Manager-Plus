@@ -85,15 +85,15 @@ func TestRepairHourlyIdentityRepairsStaleModelDriftIdempotentlyAndPreservesCatch
 
 	if err := prices.ReplaceAll(ctx, map[string]model.ModelPrice{
 		"gpt-5.6-sol": {
-			Prompt:              2.5,
-			Completion:          10.0,
-			PromptConfigured:    true,
+			Prompt:               2.5,
+			Completion:           10.0,
+			PromptConfigured:     true,
 			CompletionConfigured: true,
 		},
 		"gemini-3.7-flash": {
-			Prompt:              0.5,
-			Completion:          2.0,
-			PromptConfigured:    true,
+			Prompt:               0.5,
+			Completion:           2.0,
+			PromptConfigured:     true,
 			CompletionConfigured: true,
 		},
 	}); err != nil {
@@ -925,5 +925,146 @@ func TestRepairHourlyIdentityPreservesAllSixteenConservedMetrics(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotRows, wantRows) {
 		t.Fatalf("repaired rows mismatch:\ngot:  %#v\nwant: %#v", gotRows, wantRows)
+	}
+}
+
+func TestRepairHourlyIdentityNonHourAlignedBoundsRebuildsWholeSelectedBuckets(t *testing.T) {
+	ctx := context.Background()
+	db := openRepairTestDB(t)
+	events := usageevent.New(db)
+	repo := New(db)
+
+	hour1 := time.Date(2026, 9, 8, 10, 0, 0, 0, time.UTC).UnixMilli()
+	hour2 := hour1 + hourMS
+	halfHourMS := hourMS / 2
+
+	if _, err := events.InsertBatch(ctx, []usage.Event{
+		repairTestEvent("aligned-h1-1", hour1+5*60*1000, "gpt-5.6-sol", 100, 50, false),
+		repairTestEvent("aligned-h2-early", hour2+5*60*1000, "gpt-5.6-sol", 200, 100, false),
+		repairTestEvent("aligned-h2-mid", hour2+25*60*1000, "gpt-5.6-sol", 300, 150, false),
+		// Timestamp falls past to_ms (11:30), so whole-bucket reconstruction must still include it.
+		repairTestEvent("aligned-h2-late", hour2+45*60*1000, "gpt-5.6-sol", 400, 200, false),
+	}); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+	catchUpCoreAndPricing(t, ctx, db, hour2+hourMS)
+
+	if _, err := db.ExecContext(ctx, `update usage_hourly_aggregate_v1
+		set model = 'gpt-5.6-sol-tw'
+		where bucket_ms in (?, ?)`, hour1, hour2); err != nil {
+		t.Fatalf("seed stale rows: %v", err)
+	}
+
+	// Non-hour-aligned range [10:30, 11:30) selects only bucket_ms = 11:00 and rebuilds the full 11:00-12:00 hour.
+	res, err := repo.RepairHourlyIdentity(ctx, HourlyIdentityRepairOptions{
+		DryRun: false,
+		FromMS: hour1 + halfHourMS,
+		ToMS:   hour2 + halfHourMS,
+		NowMS:  hour2 + 2*hourMS,
+	})
+	if err != nil {
+		t.Fatalf("non-hour-aligned repair: %v", err)
+	}
+	if res.InspectedBuckets != 1 || res.DriftedBuckets != 1 || res.RepairedBuckets != 1 || res.UnrepairableBuckets != 0 || len(res.Buckets) != 1 {
+		t.Fatalf("non-hour-aligned result = %+v", res)
+	}
+	b := res.Buckets[0]
+	if b.BucketMS != hour2 || b.Status != RepairBucketStatusRepaired ||
+		b.CallsBefore != 3 || b.CallsAfter != 3 ||
+		b.TokensBefore != 1350 || b.TokensAfter != 1350 {
+		t.Fatalf("selected bucket = %+v, want full hour2 (3 calls, 1350 tokens)", b)
+	}
+
+	// Confirm hour1 (bucket_ms = 10:00 < 10:30) remained untouched, while hour2 is completely repaired.
+	var h1Model, h2Model string
+	var h2Calls, h2Tokens int64
+	if err := db.QueryRowContext(ctx, `select model from usage_hourly_aggregate_v1 where bucket_ms = ?`, hour1).Scan(&h1Model); err != nil {
+		t.Fatalf("read hour1: %v", err)
+	}
+	if h1Model != "gpt-5.6-sol-tw" {
+		t.Fatalf("hour1 model = %q, want untouched gpt-5.6-sol-tw", h1Model)
+	}
+	if err := db.QueryRowContext(ctx, `select model, calls, total_tokens from usage_hourly_aggregate_v1 where bucket_ms = ?`, hour2).Scan(&h2Model, &h2Calls, &h2Tokens); err != nil {
+		t.Fatalf("read hour2: %v", err)
+	}
+	if h2Model != "gpt-5.6-sol" || h2Calls != 3 || h2Tokens != 1350 {
+		t.Fatalf("hour2 after repair = model:%q calls:%d tokens:%d, want gpt-5.6-sol 3 1350", h2Model, h2Calls, h2Tokens)
+	}
+}
+
+func TestRepairHourlyIdentityHandlesCoreAheadCoverageSkew(t *testing.T) {
+	ctx := context.Background()
+	db := openRepairTestDB(t)
+	events := usageevent.New(db)
+	repo := New(db)
+
+	hourBase := time.Date(2026, 9, 8, 14, 0, 0, 0, time.UTC).UnixMilli()
+	hourFrontier := hourBase + hourMS
+
+	if _, err := events.InsertBatch(ctx, []usage.Event{
+		repairTestEvent("ca-base-1", hourBase+1000, "gpt-5.6-sol", 100, 50, false),
+		repairTestEvent("ca-base-2", hourBase+2000, "gpt-5.6-sol", 100, 50, false),
+		repairTestEvent("ca-front-1", hourFrontier+1000, "gpt-5.6-sol", 200, 100, false),
+	}); err != nil {
+		t.Fatalf("insert initial events: %v", err)
+	}
+	catchUpCoreAndPricing(t, ctx, db, hourFrontier+hourMS)
+
+	// Insert a newer event in hourFrontier and advance ONLY core aggregate so core.CoverageEventID > pricing.CoverageEventID.
+	if _, err := events.InsertBatch(ctx, []usage.Event{
+		repairTestEvent("ca-front-2", hourFrontier+2000, "gpt-5.6-sol", 300, 150, false),
+	}); err != nil {
+		t.Fatalf("insert core-ahead event: %v", err)
+	}
+	for {
+		cRes, err := repo.CatchUp(ctx, 100, hourFrontier+2*hourMS)
+		if err != nil {
+			t.Fatalf("advance core hourly aggregate: %v", err)
+		}
+		if !cRes.Pending {
+			break
+		}
+	}
+
+	// Introduce stale -tw model in unaffected historical hourBase.
+	if _, err := db.ExecContext(ctx, `update usage_hourly_aggregate_v1
+		set model = 'gpt-5.6-sol-tw'
+		where bucket_ms = ? and model = 'gpt-5.6-sol'`, hourBase); err != nil {
+		t.Fatalf("seed stale historical row: %v", err)
+	}
+
+	res, err := repo.RepairHourlyIdentity(ctx, HourlyIdentityRepairOptions{
+		DryRun: false,
+		NowMS:  hourFrontier + 3*hourMS,
+	})
+	if err != nil {
+		t.Fatalf("repair under core-ahead coverage skew: %v", err)
+	}
+	if res.DriftedBuckets != 2 || res.RepairedBuckets != 1 || res.UnrepairableBuckets != 1 || len(res.Buckets) != 2 {
+		t.Fatalf("core-ahead skew result = %+v", res)
+	}
+	if res.Buckets[0].BucketMS != hourBase || res.Buckets[0].Status != RepairBucketStatusRepaired {
+		t.Fatalf("historical bucket = %+v, want repaired", res.Buckets[0])
+	}
+	if res.Buckets[1].BucketMS != hourFrontier ||
+		res.Buckets[1].Status != RepairBucketStatusUnrepairable ||
+		res.Buckets[1].Reason != RepairReasonFrontierCoverageMismatch {
+		t.Fatalf("core-ahead frontier bucket = %+v, want unrepairable frontier_coverage_mismatch", res.Buckets[1])
+	}
+
+	// Confirm hourFrontier core row stayed at 2 calls (untouched) while hourBase was repaired.
+	var baseModel string
+	var frontCalls int64
+	if err := db.QueryRowContext(ctx, `select model from usage_hourly_aggregate_v1 where bucket_ms = ?`, hourBase).Scan(&baseModel); err != nil {
+		t.Fatalf("read hourBase: %v", err)
+	}
+	if baseModel != "gpt-5.6-sol" {
+		t.Fatalf("hourBase model = %q, want gpt-5.6-sol", baseModel)
+	}
+	if err := db.QueryRowContext(ctx, `select calls from usage_hourly_aggregate_v1 where bucket_ms = ? and model = 'gpt-5.6-sol'`, hourFrontier).Scan(&frontCalls); err != nil {
+		t.Fatalf("read hourFrontier: %v", err)
+	}
+	if frontCalls != 2 {
+		t.Fatalf("hourFrontier calls = %d, want untouched 2", frontCalls)
 	}
 }

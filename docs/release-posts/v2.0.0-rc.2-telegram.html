@@ -1,0 +1,29 @@
+🚀 <b>12 月 22 日 · v2.0.0-rc.2（v2 第二个候选版）</b>
+
+✨ <b>更新内容</b>
+
+• 接入官方 <a href="https://github.com/cpamp-hq/plugins-store">CPAMP Plugins Store</a>，提供分类货架与插件适配标识；受管部署默认开启且支持开关，外部部署支持状态查看与配置同步。
+• Full Web 模式上线原版第三方插件已声明 <code>/v0/management/*</code> 路由的自动转发，未改造插件也能直接读写配置与数据。
+• 系统自更新改为异步激活交接（<code>202 Accepted</code>），大数据库在 Nginx / 1Panel 短超时反向代理下自更新不再误报 504，同时加快已初始化 v2 实例的日常重启速度。
+• 修复历史原始归档清理后接管外部 CPA 密钥导致新请求归因停滞的问题，统一全链路 Token 汇总与推理 Token 独立计费，并修正重启后历史缺口状态回退与 Claude 配额周期预测偏差。
+• Linux <code>cpampctl</code> 升级与回滚完整保留 <code>systemd</code> 自启与自定义配置，修复 Windows 原生首次 <code>cpampctl.ps1 start</code> 启动报错及 Unix 停止脚本残留提示。
+• 网关配置表单与 YAML 源码模式均支持在 <code>requests.proxy-url</code> 中填写 <code>user:pass@</code> 代理认证信息，并同步刷新三语 README 与界面演示截图。
+
+⚠️ <b>注意事项</b>
+
+• <b>Beta 与 RC 更新通道均可收到此版本</b>；1.x 生产稳定版与 <code>seakee/cpa-manager-plus:latest</code> 完全不受影响。
+• 升级前请停写并完整备份数据目录、数据库、<code>data.key</code>、配置与认证文件；回退须恢复同一套备份，1.x 用户请按<a href="https://cpamp-docs.seakee.dev/next/">迁移指南</a>操作。
+• 异步激活自 <code>v2.0.0-rc.2</code> 起生效；若从 <code>rc.1</code> 及更早版本经短超时反代升级大库，建议本次临时调大反代超时或直接拉取新镜像，后续升级自动生效。
+• RC 仅发布精确镜像标签 <code>2.0.0-rc.2</code> 与 <code>2.0.0-rc.2-full</code>（不更新 <code>:beta</code> / <code>:latest</code>），内置 CPA 继续为六平台基线 <code>v8.1.29</code>。
+
+🤝 <b>致谢</b>
+
+• <a href="https://github.com/beimou888">@beimou888</a> - Claude 配额周期预测对齐与已初始化 v2 存储快速启动
+• <a href="https://github.com/kitdine">@kitdine</a> - 反馈并协助定位旧归档清理后外部密钥接管的用量归因停滞（#1452）
+• <a href="https://github.com/lysopen">@lysopen</a> - 复测并定位未改造插件在 Full Web 下的声明路由兼容缺口（#1334）
+• <a href="https://github.com/qaz6750">@qaz6750</a> - 反馈并协助定位短超时反代下大库在线自更新超时问题（#1459）
+
+💬 <b>欢迎体验与反馈</b>
+• 问题与建议：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a> · <a href="https://t.me/cpa_mp">Telegram 群</a> · <a href="https://qm.qq.com/q/p75iBd47Xc">QQ 群</a>
+
+📖 <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.2/docs/release-notes/v2.0.0-rc.2-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.2/docs/release-notes/v2.0.0-rc.2-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.2/docs/release-notes/v2.0.0-rc.2-ja.md">日本語</a> · <a href="https://cpamp-docs.seakee.dev/next/">v2 文档</a>

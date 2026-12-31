@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -9,8 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	quotasnapshotrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotasnapshot"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageprojection"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/updatecheck"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
@@ -65,9 +69,29 @@ const (
 	usageMonitoringProjectionLegacy           = "usage_monitoring_event_projection_v1_legacy_recovery"
 	usageDashboardHourlySourceLegacy          = "usage_dashboard_hourly_rollups_legacy_source_recovery"
 	usagePricingHourlySourceLegacy            = "usage_pricing_hourly_rollups_v1_legacy_source_recovery"
+	usageAnalyticsCubeTable                   = "usage_analytics_hourly_cube_v1"
+	usageAnalyticsCubeState                   = "usage_analytics_cube_state"
+	usageAnalyticsCubeSourceLegacy            = "usage_analytics_hourly_cube_v1_legacy_source_recovery"
 	usageCacheChangesSourceLegacy             = "usage_cache_accounting_v2_changes_legacy_source_recovery"
 	usageAccountModelSourceLegacy             = "usage_account_model_rollups_legacy_source_recovery"
 	usagePricingAccountSourceLegacy           = "usage_pricing_account_rollups_v1_legacy_source_recovery"
+
+	GatewayAPIKeyIdentitiesTable              = "gateway_api_key_identities"
+	GatewayAPIKeyMutationIntentsTable         = "gateway_api_key_mutation_intents"
+	GatewayCredentialIdentitiesTable          = "gateway_credential_identities"
+	GatewayAPIKeySourceBindingsTable          = "gateway_api_key_source_bindings"
+	GatewayCredentialSourceBindingsTable      = "gateway_credential_source_bindings"
+	GatewayCredentialDeleteIntentsTable       = "gateway_credential_delete_intents"
+	GatewayCredentialDeleteIntentItemsTable   = "gateway_credential_delete_intent_items"
+	GatewayUsageIdentityProjectionTable       = "gateway_usage_identity_projection_v1"
+	GatewayUsageIdentityProjectionStateTable  = "gateway_usage_identity_projection_state"
+	GatewayUsageIdentityLegacyArchiveGapTable = "gateway_usage_identity_legacy_archive_gap"
+	GatewayQuotaPoliciesTable                 = "gateway_quota_policies"
+	GatewayQuotaPolicyRulesTable              = "gateway_quota_policy_rules"
+	GatewayAPIKeyPolicyBindingsTable          = "gateway_api_key_policy_bindings"
+	GatewayQuotaDecisionEventsTable           = "gateway_quota_decision_events_v1"
+	FreshClientAPIKeyRotationsTable           = "fresh_client_api_key_rotations"
+	FreshClientAPIKeySecretHistoryTable       = "fresh_client_api_key_secret_history"
 
 	createUsageAccountModelRollupsTable = `create table if not exists usage_account_model_rollups (
 		account_key text not null,
@@ -197,9 +221,393 @@ const (
 		target_event_id integer not null default 0,
 		updated_at_ms integer not null default 0
 	)`
+
+	createUpgradeOperationsTable = `create table if not exists upgrade_operations (
+			id integer primary key check(id = 1),
+			stage text not null default '',
+			last_forward_stage text not null default '',
+			revision integer not null default 0,
+			domains_done text not null default '[]',
+			source_kind text,
+			source_version text,
+			source_root text,
+			source_fingerprint_before text,
+			source_fingerprint_after text,
+			backup_manifest_sha256 text,
+			reconciliation text not null default '{}',
+			pending_reconcile_days text not null default '[]',
+			verification text not null default '{}',
+			manual_items text not null default '[]',
+			error_code text,
+			error_detail text,
+			rollback_image text,
+			rollback_image_source text,
+			rollback_image_form text,
+			rollback_status_url text,
+			rollback_source_fingerprint text,
+			rollback_observed_at_ms integer,
+			control_base_path text not null default '',
+			inference_base_path text not null default '',
+			shared_entry integer not null default 0,
+			routing_committed integer not null default 0,
+			inference_committed integer not null default 0,
+			suggested_control_base_path text not null default '',
+			suggested_inference_base_path text not null default '',
+			legacy_archive_gap_state text not null default '' check(legacy_archive_gap_state in ('', 'none', 'sealed')),
+			created_at_ms integer not null,
+			updated_at_ms integer not null
+		)`
+
+	createUpgradeExternalConnectTable = `create table if not exists upgrade_external_connect (
+			id integer primary key check(id = 1),
+			base_url text not null,
+			identity text not null,
+			generation text not null,
+			server_fingerprint text not null default '',
+			cpa_version text not null default '',
+			support text not null default '',
+			client_keys integer not null default 0,
+			management_key text not null default '',
+			observed_at_ms integer not null
+		)`
+
+	createUpgradeHistoricalBackfillTable = `create table if not exists upgrade_historical_backfill (
+			id integer primary key check(id = 1),
+			status text not null check(status in ('pending', 'running', 'paused', 'verifying', 'completed', 'failed')),
+			source_path text not null,
+			source_db_sha256 text not null,
+			source_fingerprint text not null,
+			hot_window_ms integer not null default 0,
+			hot_cutoff_timestamp_ms integer not null default 0,
+			source_min_event_id integer not null default 0,
+			source_max_event_id integer not null default 0,
+			cursor_source_event_id integer not null default 0,
+			total_source_events integer not null default 0,
+			hot_copied_events integer not null default 0,
+			backfilled_events integer not null default 0,
+			skipped_duplicate_events integer not null default 0,
+			failed_attempts integer not null default 0,
+			last_error text not null default '',
+			started_at_ms integer,
+			updated_at_ms integer not null default 0,
+			completed_at_ms integer,
+			verified_at_ms integer
+		)`
+
+	// Store capture-level metadata even when there are no observations.
+	createUpgradeSourceCredentialCapturesTable = `create table if not exists upgrade_source_credential_captures (
+			id integer primary key autoincrement,
+			capture_id text not null unique,
+			upgrade_operation_id integer not null,
+			source_base_url text not null,
+			captured_at_ms integer not null
+		)`
+
+	createUpgradeSourceCredentialCapturesLatestIndex = `create index if not exists idx_upgrade_source_cred_captures_latest
+			on upgrade_source_credential_captures(upgrade_operation_id, captured_at_ms desc, id desc)`
+
+	createUpgradeSourceCredentialInventoryTable = `create table if not exists upgrade_source_credential_inventory (
+			id integer primary key autoincrement,
+			capture_id text not null,
+			upgrade_operation_id integer not null default 1,
+			source_base_url text not null default '',
+			source_auth_id text not null,
+			auth_index text not null,
+			provider text not null,
+			physical_name text not null,
+			account_snapshot text not null default '',
+			account_id_snapshot text not null default '',
+			project_id_snapshot text not null default '',
+			member_discriminator text not null default '',
+			credential_kind text not null check (credential_kind in ('oauth_file', 'plugin_virtual')),
+			runtime_only integer not null default 0 check (runtime_only in (0, 1)),
+			captured_at_ms integer not null,
+			file_backed_proven integer not null default 0 check (file_backed_proven in (0, 1)),
+			file_mod_time_ms integer not null default 0,
+			file_size_bytes integer not null default 0,
+			backing_source_name text not null default '',
+			unique(capture_id, provider, auth_index, source_auth_id, physical_name, member_discriminator)
+		)`
+
+	createUpgradeSourceCredentialInventoryCaptureIndex = `create index if not exists idx_upgrade_source_cred_inv_capture
+			on upgrade_source_credential_inventory(capture_id, captured_at_ms desc)`
+
+	createUpgradeSourceCredentialInventoryLookupIndex = `create index if not exists idx_upgrade_source_cred_inv_lookup
+			on upgrade_source_credential_inventory(provider, physical_name, auth_index)`
+
+	createUpgradeSourceCredentialInventoryLatestIndex = `create index if not exists idx_upgrade_source_cred_inv_latest
+			on upgrade_source_credential_inventory(upgrade_operation_id, captured_at_ms desc, id desc)`
+
+	createUpgradeCredentialLineageLinksTable = `create table if not exists upgrade_credential_lineage_links (
+			id integer primary key autoincrement,
+			lineage_key text not null unique,
+			provider text not null,
+			credential_kind text not null check (credential_kind in ('oauth_file', 'plugin_virtual')),
+			old_auth_index text not null,
+			old_file_name text not null,
+			old_source_auth_id text not null default '',
+			new_auth_index text not null,
+			new_file_name text not null,
+			new_source_auth_id text not null default '',
+			member_discriminator text not null default '',
+			account_snapshot text not null default '',
+			account_id_snapshot text not null default '',
+			project_id_snapshot text not null default '',
+			provenance_kind text not null check (provenance_kind in ('upgrade_verified', 'operator_confirmed')),
+			upgrade_operation_id integer not null default 0,
+			upgrade_attempt text not null default '',
+			destination_runtime_generation text not null default '',
+			source_capture_id text not null default '',
+			source_digest text not null default '',
+			valid_from_ms integer not null default 0,
+			valid_until_ms integer not null default 0,
+			evidence_summary text not null default '',
+			status text not null default 'active' check (status in ('active', 'revoked')),
+			created_at_ms integer not null,
+			updated_at_ms integer not null,
+			revoked_at_ms integer,
+			revoke_reason text not null default ''
+		)`
+
+	createUpgradeCredentialLineageLinksActiveOldIndex = `create unique index if not exists idx_upgrade_cred_lineage_active_old
+			on upgrade_credential_lineage_links(provider, old_auth_index, old_file_name, member_discriminator)
+			where status = 'active'`
+
+	createUpgradeCredentialLineageLinksActiveNewIndex = `create index if not exists idx_upgrade_cred_lineage_active_new
+			on upgrade_credential_lineage_links(provider, new_auth_index, new_file_name, member_discriminator)
+			where status = 'active'`
+
+	createUpgradeCredentialLineageLinksStatusIndex = `create index if not exists idx_upgrade_cred_lineage_status
+			on upgrade_credential_lineage_links(status, provenance_kind, updated_at_ms desc)`
+
+	createUpgradeCredentialRuntimeRebindsTable = `create table if not exists upgrade_credential_runtime_rebinds (
+			lineage_key text not null,
+			provenance_kind text not null,
+			target_table text not null,
+			old_auth_index text not null,
+			new_auth_index text not null,
+			provider text not null,
+			destination_runtime_generation text not null default '',
+			upgrade_operation_id integer not null default 0,
+			upgrade_attempt text not null default '',
+			outcome text not null,
+			affected_rows integer not null default 0,
+			reason text not null default '',
+			created_at_ms integer not null
+		)`
+
+	createUpgradeCredentialRuntimeRebindsLineageIndex = `create index if not exists idx_upgrade_cred_runtime_rebinds_lineage
+			on upgrade_credential_runtime_rebinds(lineage_key, target_table, created_at_ms desc)`
+
+	createUpgradeCredentialRuntimeRebindsOperationIndex = `create index if not exists idx_upgrade_cred_runtime_rebinds_op
+			on upgrade_credential_runtime_rebinds(upgrade_operation_id, upgrade_attempt, destination_runtime_generation, created_at_ms desc)`
+
+	createUpgradeCredentialRuntimeRebindRunsTable = `create table if not exists upgrade_credential_runtime_rebind_runs (
+			upgrade_operation_id integer not null,
+			upgrade_attempt text not null default '',
+			destination_runtime_generation text not null default '',
+			status text not null,
+			rebound_count integer not null default 0,
+			merged_count integer not null default 0,
+			skipped_count integer not null default 0,
+			skipped_pending_delete_count integer not null default 0,
+			skipped_conflict_count integer not null default 0,
+			skipped_legacy_index_count integer not null default 0,
+			skipped_identity_mismatch_count integer not null default 0,
+			updated_at_ms integer not null,
+			completed_lineage_versions_json text not null default '',
+			primary key (upgrade_operation_id, upgrade_attempt, destination_runtime_generation)
+		)`
+
+	createUsageCoverageIncompleteDaysTable = `create table if not exists usage_coverage_incomplete_days (
+			day text primary key,
+			reason text not null,
+			source text not null,
+			recorded_at_ms integer not null
+		)`
 )
 
+// CurrentSchemaGeneration is the newest persisted schema this binary can open.
+const CurrentSchemaGeneration = 1
+
+const minimumCompatibleAppVersion = "v2.0.0-beta.1"
+
+var (
+	ErrIncompatibleNewerSchema   = errors.New("database requires a newer CPAMP")
+	ErrIncompatibleSchemaVersion = ErrIncompatibleNewerSchema
+)
+
+// testOverrideCurrentSchemaGeneration allows package tests to simulate a
+// future schema generation upgrade through Migrate without changing the
+// exported CurrentSchemaGeneration constant.
+var testOverrideCurrentSchemaGeneration int64
+
+func effectiveCurrentSchemaGeneration() int64 {
+	if testOverrideCurrentSchemaGeneration > 0 {
+		return testOverrideCurrentSchemaGeneration
+	}
+	return CurrentSchemaGeneration
+}
+
+type schemaCompatibilityQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// CheckSchemaCompatibility verifies that db does not belong to a newer or
+// corrupt schema generation before any write or migration proceeds.
+func CheckSchemaCompatibility(db *sql.DB) error {
+	_, err := checkSchemaCompatibility(db)
+	return err
+}
+
+// checkSchemaCompatibility is read-only, including on databases predating the fence.
+// The table uses the v2-only upgrade_* namespace so 1.x source preflight never
+// misclassifies a v2 database as an unverified 1.14 store.
+func checkSchemaCompatibility(db *sql.DB) (string, error) {
+	minimum, _, err := checkSchemaCompatibilityOn(context.Background(), db)
+	return minimum, err
+}
+
+func checkSchemaCompatibilityOn(ctx context.Context, q schemaCompatibilityQueryer) (string, int64, error) {
+	var userVersion int64
+	if err := q.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVersion); err != nil {
+		return "", 0, fmt.Errorf("read sqlite user_version: %w", err)
+	}
+	targetGen := effectiveCurrentSchemaGeneration()
+	if userVersion < 0 || userVersion > targetGen {
+		return "", 0, fmt.Errorf("%w: user_version=%d outside supported generation 0..%d (current version %q); use a compatible version or restore a pre-upgrade backup before downgrading", ErrIncompatibleNewerSchema, userVersion, targetGen, buildinfo.Version)
+	}
+	var tableMarker int
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'upgrade_schema_meta'`).Scan(&tableMarker)
+	if errors.Is(err, sql.ErrNoRows) {
+		if userVersion != 0 {
+			return "", 0, fmt.Errorf("%w: user_version=%d is missing upgrade_schema_meta (current version %q); use a compatible version or restore a pre-upgrade backup before downgrading", ErrIncompatibleNewerSchema, userVersion, buildinfo.Version)
+		}
+		return minimumCompatibleAppVersion, userVersion, nil
+	}
+	if err != nil {
+		return "", 0, fmt.Errorf("inspect schema compatibility table: %w", err)
+	}
+	var rowCount int64
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM upgrade_schema_meta`).Scan(&rowCount); err != nil {
+		return "", 0, fmt.Errorf("count schema compatibility metadata: %w", err)
+	}
+	var generation int64
+	var minimum string
+	err = q.QueryRowContext(ctx, `SELECT schema_generation, min_compatible_app_version FROM upgrade_schema_meta WHERE id = 1`).Scan(&generation, &minimum)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, fmt.Errorf("%w: upgrade_schema_meta is missing canonical row id=1 (rows=%d, current version %q); use a compatible version or restore a pre-upgrade backup before downgrading", ErrIncompatibleNewerSchema, rowCount, buildinfo.Version)
+	}
+	if err != nil {
+		return "", 0, fmt.Errorf("read schema compatibility metadata: %w", err)
+	}
+	if rowCount != 1 {
+		return "", 0, fmt.Errorf("%w: upgrade_schema_meta has %d rows, want 1 (current version %q); use a compatible version or restore a pre-upgrade backup before downgrading", ErrIncompatibleNewerSchema, rowCount, buildinfo.Version)
+	}
+	required, requiredErr := parseCompatibleReleaseTag(minimum)
+	floor, _ := updatecheck.ParseVersion(minimumCompatibleAppVersion)
+	current, currentErr := updatecheck.ParseVersion(buildinfo.Version)
+	if generation < 1 || generation > targetGen || userVersion != generation || requiredErr != nil ||
+		updatecheck.Compare(required, floor) < 0 ||
+		(currentErr == nil && updatecheck.Compare(current, required) < 0) {
+		return "", 0, fmt.Errorf("%w: user_version=%d, schema_generation=%d, min_compatible_app_version=%q (current version %q); use a compatible version or restore a pre-upgrade backup before downgrading", ErrIncompatibleNewerSchema, userVersion, generation, minimum, buildinfo.Version)
+	}
+	if updatecheck.Compare(required, floor) > 0 {
+		// A development build may open this generation, but must not lower a
+		// minimum that a later release has already recorded.
+		return minimum, userVersion, nil
+	}
+	return minimumCompatibleAppVersion, userVersion, nil
+}
+
+func parseCompatibleReleaseTag(tag string) (updatecheck.Version, error) {
+	if tag == "" || strings.TrimSpace(tag) != tag || !strings.HasPrefix(tag, "v") || strings.Contains(tag, "+") {
+		return updatecheck.Version{}, errors.New("invalid release tag")
+	}
+	return updatecheck.ParseVersion(tag)
+}
+
+func writeSchemaCompatibility(db *sql.DB, _ string) error {
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire schema compatibility connection: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("begin immediate schema compatibility metadata: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		}
+	}()
+
+	effectiveMin, userVersion, err := checkSchemaCompatibilityOn(ctx, conn)
+	if err != nil {
+		return err
+	}
+	targetGen := effectiveCurrentSchemaGeneration()
+	if userVersion < targetGen {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, targetGen)); err != nil {
+			return fmt.Errorf("write sqlite user_version: %w", err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS upgrade_schema_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        schema_generation INTEGER NOT NULL,
+        min_compatible_app_version TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )`); err != nil {
+		return fmt.Errorf("create schema compatibility metadata: %w", err)
+	}
+	res, err := conn.ExecContext(ctx, `INSERT INTO upgrade_schema_meta (id, schema_generation, min_compatible_app_version, updated_at)
+        VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+        schema_generation = excluded.schema_generation,
+        min_compatible_app_version = excluded.min_compatible_app_version,
+        updated_at = excluded.updated_at
+        WHERE upgrade_schema_meta.schema_generation <= excluded.schema_generation`,
+		targetGen, effectiveMin, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return fmt.Errorf("write schema compatibility metadata: %w", err)
+	}
+	if affected, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("verify schema compatibility metadata write: %w", err)
+	} else if affected != 1 {
+		return fmt.Errorf("%w: schema compatibility metadata write affected %d rows", ErrIncompatibleNewerSchema, affected)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("commit schema compatibility metadata: %w", err)
+	}
+	committed = true
+	return nil
+}
+
 func Migrate(db *sql.DB) error {
+	ctx := context.Background()
+	minimum, recordedGeneration, err := checkSchemaCompatibilityOn(ctx, db)
+	if err != nil {
+		return err
+	}
+	if middleware.IsProcessStartupWriteFreezeActive() && recordedGeneration > 0 {
+		for _, pragma := range []string{
+			`pragma busy_timeout = 5000`,
+			`pragma foreign_keys = ON`,
+		} {
+			if _, err := db.Exec(pragma); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	targetGen := effectiveCurrentSchemaGeneration()
+	if recordedGeneration > 0 && recordedGeneration < targetGen {
+		if err := ensurePreMigrateFallbackSnapshot(ctx, db, recordedGeneration, targetGen); err != nil {
+			return err
+		}
+	}
 	monitoringSnapshot, err := inspectUsageMonitoringMigrationSnapshot(db)
 	if err != nil {
 		return err
@@ -211,16 +619,39 @@ func Migrate(db *sql.DB) error {
 	if err := validateUsageDerivedSchemaVersions(db, usageHourlyAggregateSnapshot); err != nil {
 		return err
 	}
+	preMigrationLegacyGapEligible, err := inspectPreMigrationLegacyArchiveGapEligibility(db)
+	if err != nil {
+		return err
+	}
+	for _, pragma := range []string{
+		`pragma journal_mode = WAL`,
+		`pragma synchronous = FULL`,
+		`pragma busy_timeout = 5000`,
+		`pragma foreign_keys = ON`,
+	} {
+		if _, err := db.Exec(pragma); err != nil {
+			return err
+		}
+	}
 	if err := ensureDerivedCleanupJobSchema(db); err != nil {
 		return err
 	}
 	if err := ensureUsageDataMigrationColumns(db); err != nil {
 		return err
 	}
+	if err := ensureUsageAnalyticsCubeStateColumns(db); err != nil {
+		return err
+	}
+	if err := ensureUsageAnalyticsCubeColumns(db); err != nil {
+		return err
+	}
 	if err := resetDamagedUsageMonitoringDerivations(db, monitoringSnapshot); err != nil {
 		return err
 	}
 	if err := resetUsageDerivedDataWithoutSource(db, monitoringSnapshot); err != nil {
+		return err
+	}
+	if err := ensureUpgradeOperationColumns(db); err != nil {
 		return err
 	}
 
@@ -240,10 +671,6 @@ func Migrate(db *sql.DB) error {
             in_flight integer not null default 0,
             blocked integer not null default 0
         )`,
-		`pragma journal_mode = WAL`,
-		`pragma synchronous = FULL`,
-		`pragma busy_timeout = 5000`,
-		`pragma foreign_keys = ON`,
 		`create table if not exists usage_events (
 			id integer primary key autoincrement,
 			request_id text,
@@ -295,6 +722,8 @@ func Migrate(db *sql.DB) error {
 			failed integer not null default 0,
 			fail_status_code integer,
 			fail_summary text,
+			fail_code text,
+			client_category text,
 			response_metadata_json text,
 			header_quota_recover_at_ms integer,
 			header_quota_used_percent real,
@@ -393,6 +822,72 @@ func Migrate(db *sql.DB) error {
 			backfill_last_event_id, coverage_event_id, target_event_id,
 			processed_events, updated_at_ms
 		) values ('pricing_v1', 1, '', 'pending', 0, 0, 0, 0, 0)`,
+		`create table if not exists usage_analytics_hourly_cube_v1 (
+			structure_revision text not null,
+			bucket_ms integer not null,
+			analytics_model text not null,
+			billing_model text not null,
+			pricing_model text not null,
+			context_threshold_tokens integer not null,
+			service_tier text not null,
+			provider text not null,
+			api_key_hash text not null,
+			auth_file_snapshot text not null,
+			failed integer not null,
+			calls integer not null default 0,
+			input_tokens integer not null default 0,
+			output_tokens integer not null default 0,
+			reasoning_tokens integer not null default 0,
+			cached_tokens integer not null default 0,
+			cache_read_tokens integer not null default 0,
+			cache_creation_tokens integer not null default 0,
+			normalized_uncached_input_tokens integer not null default 0,
+			normalized_total_input_tokens integer not null default 0,
+			normalized_cache_read_tokens integer not null default 0,
+			normalized_cache_creation_tokens integer not null default 0,
+			long_input_tokens integer not null default 0,
+			long_output_tokens integer not null default 0,
+			long_cached_tokens integer not null default 0,
+			long_cache_read_tokens integer not null default 0,
+			long_cache_creation_tokens integer not null default 0,
+			total_tokens integer not null default 0,
+			latency_sum_ms integer not null default 0,
+			latency_samples integer not null default 0,
+			ttft_sum_ms integer not null default 0,
+			ttft_samples integer not null default 0,
+			stream_calls integer not null default 0,
+			stream_output_tokens integer not null default 0,
+			stream_reasoning_tokens integer not null default 0,
+			stream_decode_ms_sum integer not null default 0,
+			updated_at_ms integer not null,
+			primary key (
+				structure_revision, bucket_ms, analytics_model, billing_model, pricing_model,
+				context_threshold_tokens, service_tier, provider, api_key_hash, auth_file_snapshot, failed
+			)
+		)`,
+		`create table if not exists usage_analytics_cube_state (
+			rollup_name text primary key,
+			schema_version integer not null,
+			structure_revision text not null default '',
+			status text not null,
+			backfill_last_event_id integer not null default 0,
+			coverage_event_id integer not null default 0,
+			target_event_id integer not null default 0,
+			processed_events integer not null default 0,
+			min_bucket_ms integer,
+			max_bucket_ms integer,
+			last_run_started_at_ms integer,
+			updated_at_ms integer not null default 0,
+			finished_at_ms integer,
+			last_error text,
+			baseline_floor_event_id integer not null default 0,
+			historical_banding_partial integer not null default 0
+		)`,
+		`insert or ignore into usage_analytics_cube_state (
+			rollup_name, schema_version, structure_revision, status,
+			backfill_last_event_id, coverage_event_id, target_event_id,
+			processed_events, updated_at_ms
+		) values ('cube_v1', 1, '', 'pending', 0, 0, 0, 0, 0)`,
 		`create table if not exists usage_monitoring_account_daily_rollups_v1 (
 			structure_revision text not null,
 			bucket_ms integer not null,
@@ -513,6 +1008,7 @@ func Migrate(db *sql.DB) error {
 			requested_model text not null default '',
 			analytics_model text not null,
 			resolved_model text not null,
+			response_model text not null default '',
 			auth_index text not null,
 			source text not null,
 			source_hash text not null,
@@ -526,6 +1022,8 @@ func Migrate(db *sql.DB) error {
 			reasoning_effort text not null,
 			service_tier text not null,
 			failed integer not null,
+			fail_code text not null default '',
+			client_category text not null default '',
 			latency_ms integer,
 			input_tokens integer not null,
 			output_tokens integer not null,
@@ -750,6 +1248,7 @@ func Migrate(db *sql.DB) error {
 			cache_creation_configured integer not null default 0,
 			source text,
 			source_model_id text,
+			association_mode text not null default '',
 			raw_json text,
 			updated_at_ms integer not null,
 			synced_at_ms integer
@@ -1030,15 +1529,299 @@ func Migrate(db *sql.DB) error {
 			reset_credits_available integer,
 			reset_credits_json text,
 			plan_type text,
+			window_label text,
+			description text,
 			created_at_ms integer not null
 		)`,
+		`create table if not exists gateway_api_key_identities (
+			id text primary key,
+			revision integer not null,
+			lifecycle text not null,
+			created_at_ms integer not null,
+			updated_at_ms integer not null
+		)`,
+		`create table if not exists fresh_client_api_keys (
+			request_id text primary key,
+			api_key_id text not null unique references gateway_api_key_identities(id),
+			secret_ciphertext text not null,
+			secret_hash text not null unique,
+			masked_preview text not null,
+			origin text not null default 'workspace' check(origin in ('workspace','installer','adopted'))
+		)`,
+		`create table if not exists fresh_client_api_key_rotations (
+			request_id text primary key,
+			api_key_id text not null unique references gateway_api_key_identities(id),
+			old_secret_hash text not null,
+			new_secret_ciphertext text not null,
+			new_secret_hash text not null unique,
+			new_masked_preview text not null,
+			created_at_ms integer not null
+		)`,
+		`create table if not exists fresh_client_api_key_secret_history (
+			secret_hash text primary key,
+			api_key_id text not null references gateway_api_key_identities(id),
+			secret_ciphertext text not null,
+			masked_preview text not null,
+			origin text not null,
+			retired_at_ms integer not null,
+			retired_by_request_id text not null default '',
+			next_secret_hash text not null default ''
+		)`,
+		`create index if not exists idx_fresh_client_api_key_secret_history_key_retired
+			on fresh_client_api_key_secret_history(api_key_id, retired_at_ms desc)`,
+		`create table if not exists gateway_quota_policies (
+			id text not null primary key check(length(id) = 32 and id not glob '*[^0-9a-f]*'),
+			revision integer not null check(typeof(revision) = 'integer' and revision >= 1),
+			state text not null check(state in ('active', 'disabled')),
+			enforcement text not null check(enforcement = 'observed'),
+			action text not null check(action = 'notify'),
+			created_at_ms integer not null check(typeof(created_at_ms) = 'integer' and created_at_ms > 0),
+			updated_at_ms integer not null check(typeof(updated_at_ms) = 'integer' and updated_at_ms >= created_at_ms)
+		)`,
+		`create table if not exists gateway_quota_policy_rules (
+			policy_id text not null,
+			metric text not null check(metric in ('request', 'token', 'cost')),
+			limit_value integer not null check(typeof(limit_value) = 'integer' and limit_value > 0),
+			window_kind text not null check(window_kind in ('rolling', 'fixed')),
+			duration_ms integer check(duration_ms is null or typeof(duration_ms) = 'integer'),
+			calendar_months integer check(calendar_months is null or typeof(calendar_months) = 'integer'),
+			anchor_at_ms integer check(anchor_at_ms is null or typeof(anchor_at_ms) = 'integer'),
+			timezone text not null default '',
+			primary key(policy_id, metric),
+			foreign key(policy_id) references gateway_quota_policies(id) on delete restrict,
+			check(
+				(window_kind = 'rolling' and coalesce(duration_ms, 0) > 0 and calendar_months is null and anchor_at_ms is null and timezone = '')
+				or (window_kind = 'fixed' and coalesce(duration_ms, 0) > 0 and calendar_months is null and coalesce(anchor_at_ms, 0) > 0 and timezone = '')
+				or (window_kind = 'fixed' and duration_ms is null and coalesce(calendar_months, 0) > 0 and coalesce(anchor_at_ms, 0) > 0 and length(timezone) > 0)
+			)
+		)`,
+		`create table if not exists gateway_api_key_policy_bindings (
+			api_key_id text not null primary key check(length(api_key_id) = 32 and api_key_id not glob '*[^0-9a-f]*'),
+			policy_id text not null,
+			revision integer not null check(typeof(revision) = 'integer' and revision >= 1),
+			enabled integer not null check(enabled in (0, 1)),
+			created_at_ms integer not null check(typeof(created_at_ms) = 'integer' and created_at_ms > 0),
+			updated_at_ms integer not null check(typeof(updated_at_ms) = 'integer' and updated_at_ms >= created_at_ms),
+			foreign key(api_key_id) references gateway_api_key_identities(id) on delete restrict,
+			foreign key(policy_id) references gateway_quota_policies(id) on delete restrict
+		)`,
+		`create index if not exists idx_gateway_api_key_policy_bindings_policy
+			on gateway_api_key_policy_bindings(policy_id)`,
+		`create table if not exists gateway_quota_decision_events_v1 (
+			decision_id text not null primary key check(typeof(decision_id) = 'text' and length(decision_id) = 32 and decision_id not glob '*[^0-9a-f]*'),
+			schema_version integer not null check(typeof(schema_version) = 'integer' and schema_version = 1),
+			dedupe_key text not null unique check(typeof(dedupe_key) = 'text' and length(dedupe_key) = 64 and dedupe_key not glob '*[^0-9a-f]*'),
+			api_key_id text not null check(typeof(api_key_id) = 'text' and length(api_key_id) = 32 and api_key_id not glob '*[^0-9a-f]*'),
+			policy_id text not null check(typeof(policy_id) = 'text' and length(policy_id) = 32 and policy_id not glob '*[^0-9a-f]*'),
+			policy_revision integer not null check(typeof(policy_revision) = 'integer' and policy_revision >= 1),
+			binding_revision integer not null check(typeof(binding_revision) = 'integer' and binding_revision >= 1),
+			metric text not null check(typeof(metric) = 'text' and metric in ('request', 'token', 'cost')),
+			enforcement text not null check(typeof(enforcement) = 'text' and enforcement = 'observed'),
+			action text not null check(typeof(action) = 'text' and action = 'notify'),
+			outcome text not null check(typeof(outcome) = 'text' and outcome in ('within_limit', 'notify_required', 'indeterminate')),
+			reason_code text not null check(typeof(reason_code) = 'text' and length(reason_code) between 1 and 64 and reason_code not glob '*[^a-z0-9_]*'),
+			limit_value integer not null check(typeof(limit_value) = 'integer' and limit_value > 0),
+			observed_value integer check(observed_value is null or (typeof(observed_value) = 'integer' and observed_value >= 0)),
+			window_start_ms integer,
+			window_end_ms integer,
+			source_usage_event_id integer not null check(typeof(source_usage_event_id) = 'integer' and source_usage_event_id > 0),
+			source_event_fingerprint text not null check(typeof(source_event_fingerprint) = 'text' and length(source_event_fingerprint) = 64 and source_event_fingerprint not glob '*[^0-9a-f]*'),
+			evidence_timestamp_ms integer not null check(typeof(evidence_timestamp_ms) = 'integer' and evidence_timestamp_ms > 0),
+			evaluated_at_ms integer not null check(typeof(evaluated_at_ms) = 'integer' and evaluated_at_ms > 0),
+			check((window_start_ms is null and window_end_ms is null)
+				or (typeof(window_start_ms) = 'integer' and typeof(window_end_ms) = 'integer'
+					and window_start_ms > 0 and window_end_ms > window_start_ms)),
+			check(outcome not in ('within_limit', 'notify_required')
+				or (observed_value is not null and window_start_ms is not null and window_end_ms is not null)),
+			check(outcome <> 'within_limit' or observed_value < limit_value),
+			check(outcome <> 'notify_required' or observed_value >= limit_value),
+			foreign key(api_key_id) references gateway_api_key_identities(id) on delete restrict,
+			foreign key(policy_id) references gateway_quota_policies(id) on delete restrict
+		)`,
+		`create table if not exists gateway_credential_identities (
+			id text primary key,
+			revision integer not null,
+			lifecycle text not null,
+			created_at_ms integer not null,
+			updated_at_ms integer not null
+		)`,
+		`create table if not exists gateway_api_key_source_bindings (
+			binding_id integer primary key autoincrement,
+			api_key_id text not null,
+			runtime_identity text not null,
+			api_key_hash text not null,
+			observed_runtime_generation text,
+			first_seen_at_ms integer not null,
+			last_seen_at_ms integer not null,
+			retired_at_ms integer,
+			foreign key(api_key_id) references gateway_api_key_identities(id) on delete restrict
+		)`,
+		`create table if not exists gateway_api_key_mutation_intents (
+			id text primary key,
+			kind text not null check(kind in ('rotate', 'delete')),
+			runtime_identity text not null unique check(length(runtime_identity) > 0 and trim(runtime_identity) = runtime_identity),
+			observed_runtime_generation text not null
+				check(length(observed_runtime_generation) > 0 and observed_runtime_generation not glob '*[^0-9]*'
+				and observed_runtime_generation not glob '0*'),
+			api_key_id text not null,
+			expected_revision integer not null check(expected_revision > 0),
+			old_api_key_hash text not null
+				check(length(old_api_key_hash) = 64 and old_api_key_hash not glob '*[^0-9a-f]*'),
+			new_api_key_hash text
+				check(new_api_key_hash is null or
+					(length(new_api_key_hash) = 64 and new_api_key_hash not glob '*[^0-9a-f]*')),
+			created_at_ms integer not null check(created_at_ms > 0),
+			owner_instance text not null check(length(owner_instance) > 0),
+			forward_completed_at_ms integer
+				check(forward_completed_at_ms is null or forward_completed_at_ms >= created_at_ms),
+			check((kind = 'rotate' and new_api_key_hash is not null and old_api_key_hash <> new_api_key_hash)
+				or (kind = 'delete' and new_api_key_hash is null)),
+			foreign key(api_key_id) references gateway_api_key_identities(id) on delete restrict
+		)`,
+		`create table if not exists gateway_credential_source_bindings (
+			binding_id integer primary key autoincrement,
+			credential_id text not null,
+			runtime_identity text not null,
+			source_auth_id text not null,
+			auth_index text not null default '',
+			provider text not null default '',
+			physical_name text not null default '',
+			account_snapshot text not null default '',
+			account_id_snapshot text not null default '',
+			observed_runtime_generation text,
+			first_seen_at_ms integer not null,
+			last_seen_at_ms integer not null,
+			retired_at_ms integer,
+			foreign key(credential_id) references gateway_credential_identities(id) on delete restrict
+		)`,
+		`create table if not exists gateway_credential_delete_intents (
+			id text primary key,
+			runtime_identity text not null check(length(runtime_identity) > 0 and trim(runtime_identity) = runtime_identity),
+			observed_runtime_generation text not null check(length(observed_runtime_generation) > 0),
+			physical_name text not null check(length(physical_name) > 0 and trim(physical_name) = physical_name),
+			owner_instance text not null check(length(owner_instance) > 0),
+			created_at_ms integer not null check(created_at_ms > 0),
+			forward_completed_at_ms integer check(forward_completed_at_ms is null or forward_completed_at_ms >= created_at_ms),
+			revoked_ownership_json text not null default '[]',
+			unique(runtime_identity, physical_name)
+		)`,
+		`create table if not exists gateway_credential_delete_intent_items (
+			intent_id text not null,
+			credential_id text not null unique,
+			source_auth_id text not null check(length(source_auth_id) > 0 and trim(source_auth_id) = source_auth_id),
+			expected_revision integer not null check(expected_revision > 0),
+			primary key(intent_id, source_auth_id),
+			foreign key(intent_id) references gateway_credential_delete_intents(id) on delete cascade,
+			foreign key(credential_id) references gateway_credential_identities(id) on delete restrict
+		)`,
+		`create unique index if not exists idx_gateway_api_key_source_active
+			on gateway_api_key_source_bindings(runtime_identity, api_key_hash)
+			where retired_at_ms is null`,
+		`create unique index if not exists idx_gateway_api_key_entity_active
+			on gateway_api_key_source_bindings(api_key_id, runtime_identity)
+			where retired_at_ms is null`,
+		`create unique index if not exists idx_gateway_cred_source_active
+			on gateway_credential_source_bindings(runtime_identity, source_auth_id)
+			where retired_at_ms is null`,
+		`create unique index if not exists idx_gateway_cred_entity_active
+			on gateway_credential_source_bindings(credential_id, runtime_identity)
+			where retired_at_ms is null`,
+		`create table if not exists gateway_usage_identity_projection_v1 (
+			usage_event_id integer primary key,
+			event_hash text not null unique,
+			request_id text not null default '',
+			evidence_timestamp_ms integer not null,
+			api_key_state text not null check(api_key_state in ('mapped', 'unknown', 'ambiguous', 'stale')),
+			api_key_id text check(
+				(api_key_state = 'mapped' and api_key_id is not null and length(trim(api_key_id)) > 0)
+				or (api_key_state <> 'mapped' and api_key_id is null)
+			),
+			api_key_source_hash text not null default '',
+			credential_state text not null check(credential_state in ('mapped', 'unknown', 'ambiguous', 'stale')),
+			credential_id text check(
+				(credential_state = 'mapped' and credential_id is not null and length(trim(credential_id)) > 0)
+				or (credential_state <> 'mapped' and credential_id is null)
+			),
+			credential_source_auth_id text not null default '',
+			schema_version integer not null,
+			projected_at_ms integer not null
+		)`,
+		`create table if not exists gateway_usage_identity_projection_state (
+			state_name text primary key,
+			schema_version integer not null,
+			status text not null,
+			last_processed_event_id integer not null default 0,
+			target_event_id integer not null default 0,
+			processed_events integer not null default 0,
+			binding_revision integer not null default -1,
+			last_run_started_at_ms integer,
+			updated_at_ms integer not null default 0,
+			finished_at_ms integer,
+			last_error text
+		)`,
+		`insert or ignore into gateway_usage_identity_projection_state (
+			state_name, schema_version, status, last_processed_event_id, target_event_id, processed_events, updated_at_ms
+		) values ('canonical_identity_v1', 1, 'pending', 0, 0, 0, 0)`,
+		createLegacyIdentityArchiveGapTable,
+		`create table if not exists gateway_source_binding_revision (
+			id integer primary key check(id = 1),
+			revision integer not null default 0
+		)`,
+		`insert or ignore into gateway_source_binding_revision (id, revision) values (1, 0)`,
+		// The v2 Upgrade operation is a single durable row of progress and
+		// observations. It lives in the Manager database, never in the legacy
+		// source root, so a read-only preflight never has to write its result.
+		createUpgradeOperationsTable,
+		// The External connect step's durable target binding. It lives beside the
+		// operation row and is written in the same transaction as the stage and
+		// the domains it proves, so a row can never claim external_connect
+		// without naming the CPA it connected. The evidence file under the data
+		// root is a projection of this row, never the record a rerun decides on.
+		createUpgradeExternalConnectTable,
+		// Singleton deferred historical backfill checkpoint created when a v1->v2
+		// upgrade runs with --history-mode=deferred. Lives in the upgrade_*
+		// namespace so legacy preflight always classifies it as v2-only.
+		createUpgradeHistoricalBackfillTable,
+		// Non-secret pre-stop source credential inventory captures and server-authoritative
+		// credential lineage evidence links across auth-dir migrations use the
+		// upgrade_* namespace.
+		createUpgradeSourceCredentialCapturesTable,
+		createUpgradeSourceCredentialCapturesLatestIndex,
+		createUpgradeSourceCredentialInventoryTable,
+		createUpgradeSourceCredentialInventoryCaptureIndex,
+		createUpgradeSourceCredentialInventoryLookupIndex,
+		createUpgradeSourceCredentialInventoryLatestIndex,
+		createUpgradeCredentialLineageLinksTable,
+		createUpgradeCredentialLineageLinksActiveOldIndex,
+		createUpgradeCredentialLineageLinksActiveNewIndex,
+		createUpgradeCredentialLineageLinksStatusIndex,
+		createHistoryRuns,
+		createHistoryCandidates,
+		createHistoryCandidateScopeIndex,
+		createHistoryLinks,
+		createHistoryActiveLinksIndex,
+		// A UTC day the v2 Upgrade reconciliation permanently marked incomplete:
+		// the source can never be read again for it, so its covered numbers stay
+		// a lower bound for the life of this store. The row is evidence, not a
+		// derived table: no revision change or cleanup job may drop or rebuild it.
+		createUsageCoverageIncompleteDaysTable,
 	}
-	for _, statement := range statements {
-		if _, err := db.Exec(statement); err != nil {
-			return err
-		}
+	if !preMigrationLegacyGapEligible {
+		statements = append(statements,
+			`update upgrade_operations set legacy_archive_gap_state = '`+LegacyArchiveGapStateNone+`' where id = 1 and legacy_archive_gap_state = ''`,
+		)
+	}
+	if err := execStatementsInImmediateTx(ctx, db, statements); err != nil {
+		return err
+	}
+	if err := ensureUpgradeSourceCredentialVersionColumns(db); err != nil {
+		return err
+	}
+	if err := ensureGatewaySourceBindingRevision(db); err != nil {
+		return err
 	}
 	if err := ensureUsageArchiveDeletedCoverageDaily(db); err != nil {
+
 		return err
 	}
 	if err := ensureUsageAccountModelRollupPrimaryKeys(db); err != nil {
@@ -1056,6 +1839,18 @@ func Migrate(db *sql.DB) error {
 	if err := ensureUsageArchiveRunColumns(db); err != nil {
 		return err
 	}
+	if err := ensureUpgradeOperationRollbackColumns(db); err != nil {
+		return err
+	}
+	if err := ensureUpgradeOperationRoutingColumns(db); err != nil {
+		return err
+	}
+	if err := ensureUpgradeOperationPendingReconcileColumns(db); err != nil {
+		return err
+	}
+	if err := ensureUpgradeExternalConnectColumns(db); err != nil {
+		return err
+	}
 	if err := ensureUsageEventSnapshotColumns(db); err != nil {
 		return err
 	}
@@ -1066,6 +1861,9 @@ func Migrate(db *sql.DB) error {
 		return err
 	}
 	if err := ensureCodexInspectionOwnershipColumns(db); err != nil {
+		return err
+	}
+	if err := ensureCredentialDeleteOwnershipColumn(db); err != nil {
 		return err
 	}
 	if err := ensureAccountActionCandidateColumns(db); err != nil {
@@ -1086,6 +1884,12 @@ func Migrate(db *sql.DB) error {
 	if err := ensureUsageHourlyAggregateRevisionColumns(db); err != nil {
 		return err
 	}
+	if err := ensureUsageAnalyticsCubeStateColumns(db); err != nil {
+		return err
+	}
+	if err := ensureUsageAnalyticsCubeColumns(db); err != nil {
+		return err
+	}
 	if err := ensureUsageHourlyAggregateSchemaVersion(db, usageHourlyAggregateSnapshot, monitoringSnapshot.sourceTableMissing()); err != nil {
 		return err
 	}
@@ -1095,7 +1899,451 @@ func Migrate(db *sql.DB) error {
 	if err := ensureDashboardHourlyRollupFormatVersion(db); err != nil {
 		return err
 	}
-	return ensureModelPriceColumns(db)
+	if err := ensureFreshKeyColumns(db); err != nil {
+		return err
+	}
+	if err := ensureFreshKeyOrigins(db); err != nil {
+		return err
+	}
+	if err := ensureGatewayUsageIdentityLegacyArchiveGap(ctx, db, preMigrationLegacyGapEligible); err != nil {
+		return err
+	}
+	if err := ensureModelPriceColumns(db); err != nil {
+		return err
+	}
+	return writeSchemaCompatibility(db, minimum)
+}
+
+// MigrateUpgradeOperations ensures only the upgrade operation state tables and
+// columns exist without inspecting or modifying usage monitoring or pricing
+// tables.
+func MigrateUpgradeOperations(db *sql.DB) error {
+	if _, err := checkSchemaCompatibility(db); err != nil {
+		return err
+	}
+	for _, pragma := range []string{
+		`pragma journal_mode = WAL`,
+		`pragma synchronous = FULL`,
+		`pragma busy_timeout = 5000`,
+		`pragma foreign_keys = ON`,
+	} {
+		if _, err := db.Exec(pragma); err != nil {
+			return err
+		}
+	}
+	statements := []string{
+		createUpgradeOperationsTable,
+		createUpgradeExternalConnectTable,
+		createUpgradeHistoricalBackfillTable,
+		createUpgradeSourceCredentialCapturesTable,
+		createUpgradeSourceCredentialCapturesLatestIndex,
+		createUpgradeSourceCredentialInventoryTable,
+		createUpgradeSourceCredentialInventoryCaptureIndex,
+		createUpgradeSourceCredentialInventoryLookupIndex,
+		createUpgradeSourceCredentialInventoryLatestIndex,
+		createUpgradeCredentialLineageLinksTable,
+		createUpgradeCredentialLineageLinksActiveOldIndex,
+		createUpgradeCredentialLineageLinksActiveNewIndex,
+		createUpgradeCredentialLineageLinksStatusIndex,
+		createHistoryCandidates,
+		createHistoryCandidateScopeIndex,
+		createHistoryLinks,
+		createHistoryActiveLinksIndex,
+		createUsageCoverageIncompleteDaysTable,
+	}
+	if err := execStatementsInImmediateTx(context.Background(), db, statements); err != nil {
+		return err
+	}
+	if err := ensureUpgradeOperationRollbackColumns(db); err != nil {
+		return err
+	}
+	if err := ensureUpgradeOperationRoutingColumns(db); err != nil {
+		return err
+	}
+	if err := ensureUpgradeOperationPendingReconcileColumns(db); err != nil {
+		return err
+	}
+	if err := ensureUpgradeExternalConnectColumns(db); err != nil {
+		return err
+	}
+	if err := ensureUpgradeSourceCredentialVersionColumns(db); err != nil {
+		return err
+	}
+	return ensureUpgradeOperationColumns(db)
+}
+
+// Older captures have no proof for the newly recorded fields.
+func ensureUpgradeSourceCredentialVersionColumns(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, column := range []struct{ name, ddl string }{
+		{"file_size_bytes", "file_size_bytes integer not null default 0"},
+		{"backing_source_name", "backing_source_name text not null default ''"},
+	} {
+		found, err := tableHasColumn(tx, "upgrade_source_credential_inventory", column.name)
+		if err != nil {
+			return err
+		}
+		if !found {
+			if _, err := tx.Exec("alter table upgrade_source_credential_inventory add column " + column.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func ensureUpgradeCredentialRuntimeRebindTables(ctx context.Context, conn *sql.Conn) error {
+	var draftSchema bool
+	if err := conn.QueryRowContext(ctx, `select exists(
+		select 1 from pragma_table_info('upgrade_credential_runtime_rebinds')
+		where name in ('old_file_name', 'new_file_name', 'member_discriminator')
+	)`).Scan(&draftSchema); err != nil {
+		return err
+	}
+	// The draft detail table had no authoritative run records and accepted
+	// identity text. Do not carry its rows into the opaque audit schema.
+	if draftSchema {
+		if _, err := conn.ExecContext(ctx, `drop table upgrade_credential_runtime_rebinds`); err != nil {
+			return err
+		}
+	}
+	for _, ddl := range []string{
+		createUpgradeCredentialRuntimeRebindsTable,
+		createUpgradeCredentialRuntimeRebindsLineageIndex,
+		createUpgradeCredentialRuntimeRebindsOperationIndex,
+		createUpgradeCredentialRuntimeRebindRunsTable,
+	} {
+		if _, err := conn.ExecContext(ctx, ddl); err != nil {
+			return err
+		}
+	}
+	var hasCompletedVersions bool
+	if err := conn.QueryRowContext(ctx, `select exists(
+		select 1 from pragma_table_info('upgrade_credential_runtime_rebind_runs')
+		where name = 'completed_lineage_versions_json'
+	)`).Scan(&hasCompletedVersions); err != nil {
+		return err
+	}
+	if !hasCompletedVersions {
+		// Existing rows have no evidence-version checkpoint. Leave them distinct from '{}'.
+		_, err := conn.ExecContext(ctx, `alter table upgrade_credential_runtime_rebind_runs
+			add column completed_lineage_versions_json text not null default ''`)
+		return err
+	}
+	return nil
+}
+
+func execStatementsInImmediateTx(ctx context.Context, db *sql.DB, statements []string) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+	for _, statement := range statements {
+		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	if err := ensureUpgradeCredentialRuntimeRebindTables(ctx, conn); err != nil {
+		return fmt.Errorf("ensure credential runtime rebind audit: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// ensureUpgradeOperationColumns adds the compare-and-set revision and the
+// forward high-water mark to an upgrade_operations table created before those
+// columns existed, and derives the high-water mark from the stored stage.
+//
+// revision defaults to 0, so every migrated row is writable exactly once by the
+// caller that read revision 0 and conflicts afterwards. A row that was already
+// failed has no knowable forward position: its high-water mark stays empty,
+// which makes every resume fail closed instead of inventing progress (the
+// domains already recorded are preserved as they are).
+func ensureUpgradeOperationColumns(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var tableCount int
+	if err := tx.QueryRow(`select count(*) from sqlite_master where type = 'table' and name = 'upgrade_operations'`).Scan(&tableCount); err != nil {
+		return err
+	}
+	if tableCount == 0 {
+		return nil
+	}
+	for _, column := range []struct{ name, ddl string }{
+		{"revision", "revision integer not null default 0"},
+		{"last_forward_stage", "last_forward_stage text not null default ''"},
+		// The verification the completion gate records beside the stage it
+		// authorizes. A row that predates the gate keeps an empty object: no
+		// build may present a `complete` row as verified without it, and the
+		// gate is the only writer that fills it.
+		{"verification", "verification text not null default '{}'"},
+		{"legacy_archive_gap_state", "legacy_archive_gap_state text not null default '' check(legacy_archive_gap_state in ('', 'none', 'sealed'))"},
+	} {
+		found, err := tableHasColumn(tx, "upgrade_operations", column.name)
+		if err != nil {
+			return err
+		}
+		if !found {
+			if _, err := tx.Exec("alter table upgrade_operations add column " + column.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(`update upgrade_operations set last_forward_stage = stage
+		where last_forward_stage = '' and stage <> '' and stage <> 'failed'`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func ensureFreshKeyColumns(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, column := range []struct{ name, ddl string }{
+		{"name", "name text not null default ''"},
+		{"name_revision", "name_revision integer not null default 1 check(typeof(name_revision) = 'integer' and name_revision >= 1)"},
+		{"origin", "origin text not null default 'workspace' check(origin in ('workspace','installer','adopted'))"},
+	} {
+		found, err := tableHasColumn(tx, "fresh_client_api_keys", column.name)
+		if err != nil {
+			return err
+		}
+		if !found {
+			if _, err := tx.Exec("alter table fresh_client_api_keys add column " + column.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	for _, column := range []struct{ name, ddl string }{
+		{"retired_by_request_id", "retired_by_request_id text not null default ''"},
+		{"next_secret_hash", "next_secret_hash text not null default ''"},
+	} {
+		found, err := tableHasColumn(tx, "fresh_client_api_key_secret_history", column.name)
+		if err != nil {
+			return err
+		}
+		if !found {
+			if _, err := tx.Exec("alter table fresh_client_api_key_secret_history add column " + column.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(`create index if not exists idx_fresh_client_api_key_secret_history_req
+		on fresh_client_api_key_secret_history(retired_by_request_id)`); err != nil {
+		return err
+	}
+	// The installation mints at most one install-origin Client Key. The partial
+	// index is the durable fence a concurrent or replayed install cannot pass.
+	if _, err := tx.Exec(`create unique index if not exists idx_fresh_client_api_keys_installer
+		on fresh_client_api_keys(origin) where origin = 'installer'`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ensureFreshKeyOrigins widens the stored Client Key origin vocabulary to the
+// keys an adopted destination already carried.
+//
+// SQLite cannot alter a CHECK constraint, so the table is rebuilt in place: every
+// row is copied verbatim, the widened definition replaces the old one, and the
+// installation-origin fence index a concurrent install depends on is recreated
+// in the same transaction. A table that already accepts the wider vocabulary —
+// including one created by this build — is left untouched, so the rebuild runs at
+// most once per database.
+func ensureFreshKeyOrigins(db *sql.DB) error {
+	needsRebuild, err := freshKeyOriginsNeedWidening(db)
+	if err != nil || !needsRebuild {
+		return err
+	}
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, `begin immediate`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, `rollback`)
+		}
+	}()
+	// Re-check inside the write transaction: a concurrent opener may have read
+	// the old table definition before acquiring the write lock and finished
+	// widening the table first.
+	needsRebuild, err = freshKeyOriginsNeedWidening(conn)
+	if err != nil || !needsRebuild {
+		return err
+	}
+	for _, statement := range []string{
+		`drop table if exists fresh_client_api_keys_adopted`,
+		`create table fresh_client_api_keys_adopted (
+			request_id text primary key,
+			api_key_id text not null unique references gateway_api_key_identities(id),
+			secret_ciphertext text not null,
+			secret_hash text not null unique,
+			masked_preview text not null,
+			name text not null default '',
+			name_revision integer not null default 1 check(typeof(name_revision) = 'integer' and name_revision >= 1),
+			origin text not null default 'workspace' check(origin in ('workspace','installer','adopted'))
+		)`,
+		`insert into fresh_client_api_keys_adopted(request_id,api_key_id,secret_ciphertext,secret_hash,masked_preview,name,name_revision,origin)
+			select request_id,api_key_id,secret_ciphertext,secret_hash,masked_preview,name,name_revision,origin
+			from fresh_client_api_keys`,
+		`drop table fresh_client_api_keys`,
+		`alter table fresh_client_api_keys_adopted rename to fresh_client_api_keys`,
+		`create unique index if not exists idx_fresh_client_api_keys_installer
+			on fresh_client_api_keys(origin) where origin = 'installer'`,
+	} {
+		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("widen fresh client key origins: %w", err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `commit`); err != nil {
+		return fmt.Errorf("widen fresh client key origins: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+func freshKeyOriginsNeedWidening(q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (bool, error) {
+	var definition string
+	err := q.QueryRowContext(context.Background(), `select sql from sqlite_master where type='table' and name='fresh_client_api_keys'`).Scan(&definition)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return !strings.Contains(definition, "'adopted'"), nil
+}
+
+// Binding revision changes only when fields used by temporal identity mapping change.
+// A retained projection checkpoint from before this column was added starts at -1,
+// so its first catch-up reprojects history in bounded batches.
+func ensureGatewaySourceBindingRevision(db *sql.DB) error {
+	rows, err := db.Query(`pragma table_info(gateway_usage_identity_projection_state)`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, typ string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return err
+		}
+		found = found || name == "binding_revision"
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	if !found {
+		if _, err := db.Exec(`alter table gateway_usage_identity_projection_state add column binding_revision integer not null default -1`); err != nil {
+			return fmt.Errorf("add projection binding revision: %w", err)
+		}
+	}
+
+	for _, statement := range []string{
+		`create trigger if not exists gateway_api_key_binding_revision_insert
+			after insert on gateway_api_key_source_bindings begin
+			update gateway_source_binding_revision set revision = revision + 1 where id = 1;
+		end`,
+		`create trigger if not exists gateway_api_key_binding_revision_update
+			after update on gateway_api_key_source_bindings
+			when old.api_key_id is not new.api_key_id
+				or old.runtime_identity is not new.runtime_identity
+				or old.api_key_hash is not new.api_key_hash
+				or old.first_seen_at_ms is not new.first_seen_at_ms
+				or old.retired_at_ms is not new.retired_at_ms
+			begin
+				update gateway_source_binding_revision set revision = revision + 1 where id = 1;
+			end`,
+		`create trigger if not exists gateway_api_key_binding_revision_delete
+			after delete on gateway_api_key_source_bindings begin
+			update gateway_source_binding_revision set revision = revision + 1 where id = 1;
+		end`,
+		`create trigger if not exists gateway_credential_binding_revision_insert
+			after insert on gateway_credential_source_bindings begin
+			update gateway_source_binding_revision set revision = revision + 1 where id = 1;
+		end`,
+		`create trigger if not exists gateway_credential_binding_revision_update
+			after update on gateway_credential_source_bindings
+			when old.credential_id is not new.credential_id
+				or old.runtime_identity is not new.runtime_identity
+				or old.source_auth_id is not new.source_auth_id
+				or old.first_seen_at_ms is not new.first_seen_at_ms
+				or old.retired_at_ms is not new.retired_at_ms
+			begin
+				update gateway_source_binding_revision set revision = revision + 1 where id = 1;
+			end`,
+		`create trigger if not exists gateway_credential_binding_revision_delete
+			after delete on gateway_credential_source_bindings begin
+			update gateway_source_binding_revision set revision = revision + 1 where id = 1;
+		end`,
+	} {
+		if _, err := db.Exec(statement); err != nil {
+			return fmt.Errorf("install source binding revision trigger: %w", err)
+		}
+	}
+	// All G1 binding triggers update this row in their own transaction. Invalidate
+	// ready projections there too, so readers cannot observe a stale ready state
+	// while waiting for the projection worker's next run.
+	if _, err := db.Exec(`create trigger if not exists gateway_source_binding_revision_invalidate_projection
+		after update of revision on gateway_source_binding_revision
+		when old.revision is not new.revision
+		begin
+			update gateway_usage_identity_projection_state set
+				status = 'pending',
+				finished_at_ms = null,
+				updated_at_ms = cast(strftime('%s', 'now') as integer) * 1000
+			where state_name = 'canonical_identity_v1' and status = 'ready';
+		end`); err != nil {
+		return fmt.Errorf("install source binding projection invalidation trigger: %w", err)
+	}
+	// A database upgraded from the prior revision may already have a stale ready
+	// checkpoint before the new trigger exists.
+	if _, err := db.Exec(`update gateway_usage_identity_projection_state set
+		status = 'pending',
+		finished_at_ms = null,
+		updated_at_ms = cast(strftime('%s', 'now') as integer) * 1000
+	where state_name = 'canonical_identity_v1' and status = 'ready'
+		and binding_revision <> (select revision from gateway_source_binding_revision where id = 1)`); err != nil {
+		return fmt.Errorf("invalidate stale projection checkpoint: %w", err)
+	}
+	return nil
 }
 
 // Create and backfill the deleted-raw summary atomically. Existing databases
@@ -1130,6 +2378,7 @@ func ensureUsageArchiveDeletedCoverageDaily(db *sql.DB) error {
 		}
 	}
 	return tx.Commit()
+
 }
 
 func ensureLegacyQuotaSnapshotMigrationState(db *sql.DB) error {
@@ -1580,6 +2829,8 @@ func resetUsageDerivedDataWithoutSource(db *sql.DB, snapshot usageMonitoringMigr
 		"usage_rollup_checkpoints",
 		"usage_rollup_rebuild_state",
 		"usage_pricing_rollup_state",
+		usageAnalyticsCubeTable,
+		usageAnalyticsCubeState,
 		"usage_data_migrations",
 		derivedDeferredIndexesTable,
 	}
@@ -1614,6 +2865,13 @@ func resetUsageDerivedDataWithoutSource(db *sql.DB, snapshot usageMonitoringMigr
 		return fmt.Errorf("begin usage source recovery: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	var sourceExists int
+	if err := tx.QueryRow(`select count(*) from sqlite_master where type = 'table' and name = 'usage_events'`).Scan(&sourceExists); err != nil {
+		return fmt.Errorf("recheck usage source table before recovery: %w", err)
+	}
+	if sourceExists > 0 {
+		return nil
+	}
 	if err := ensureCompleteRawSourceForDerivedRebuild(tx, "usage derived data without source"); err != nil {
 		return err
 	}
@@ -1623,6 +2881,7 @@ func resetUsageDerivedDataWithoutSource(db *sql.DB, snapshot usageMonitoringMigr
 		"usage_pricing_hourly_rollups_v1":   usagePricingHourlySourceLegacy,
 		usagePricingAccountRollupsTable:     usagePricingAccountSourceLegacy,
 		"usage_cache_accounting_v2_changes": usageCacheChangesSourceLegacy,
+		usageAnalyticsCubeTable:             usageAnalyticsCubeSourceLegacy,
 	} {
 		if present[tableName] {
 			if err := parkDerivedTable(tx, tableName, legacyName); err != nil {
@@ -1633,7 +2892,7 @@ func resetUsageDerivedDataWithoutSource(db *sql.DB, snapshot usageMonitoringMigr
 	statements := make([]string, 0, len(existingTables))
 	if present["usage_rollup_checkpoints"] {
 		statements = append(statements, `delete from usage_rollup_checkpoints
-			where name in ('account_history', 'dashboard_hourly')`)
+			where name in ('account_history', 'dashboard_hourly', 'event_classification_v1')`)
 	}
 	if present["usage_rollup_rebuild_state"] {
 		statements = append(statements, `delete from usage_rollup_rebuild_state
@@ -1647,6 +2906,17 @@ func resetUsageDerivedDataWithoutSource(db *sql.DB, snapshot usageMonitoringMigr
 			last_run_started_at_ms = null, updated_at_ms = 0,
 			finished_at_ms = null, last_error = null
 			where rollup_name = 'pricing_v1'`)
+	}
+	if present[usageAnalyticsCubeState] {
+		statements = append(statements, `update usage_analytics_cube_state set
+			structure_revision = '',
+			status = 'ready', backfill_last_event_id = 0, coverage_event_id = 0,
+			target_event_id = 0, processed_events = 0,
+			baseline_floor_event_id = 0, historical_banding_partial = 0,
+			min_bucket_ms = null, max_bucket_ms = null,
+			last_run_started_at_ms = null, updated_at_ms = 0,
+			finished_at_ms = null, last_error = null
+			where rollup_name = 'cube_v1'`)
 	}
 	if present["usage_data_migrations"] {
 		statements = append(statements, `update usage_data_migrations set
@@ -1707,6 +2977,9 @@ func ensureUsageMonitoringProjectionIdentity(db *sql.DB) error {
 	hasRequestedModel := false
 	hasAnalyticsModel := false
 	hasAuthAccountID := false
+	hasResponseModel := false
+	hasFailCode := false
+	hasClientCategory := false
 	for rows.Next() {
 		var cid int
 		var name, columnType string
@@ -1727,6 +3000,15 @@ func ensureUsageMonitoringProjectionIdentity(db *sql.DB) error {
 		}
 		if name == "auth_account_id_snapshot" {
 			hasAuthAccountID = true
+		}
+		if name == "response_model" {
+			hasResponseModel = true
+		}
+		if name == "fail_code" {
+			hasFailCode = true
+		}
+		if name == "client_category" {
+			hasClientCategory = true
 		}
 	}
 	if err := rows.Close(); err != nil {
@@ -1779,6 +3061,21 @@ func ensureUsageMonitoringProjectionIdentity(db *sql.DB) error {
 	if !hasAnalyticsModel {
 		if _, err := tx.Exec(`alter table ` + usageprojection.EventTable + ` add column analytics_model text not null default ''`); err != nil {
 			return fmt.Errorf("add usage monitoring projection analytics model: %w", err)
+		}
+	}
+	if !hasResponseModel {
+		if _, err := tx.Exec(`alter table ` + usageprojection.EventTable + ` add column response_model text not null default ''`); err != nil {
+			return fmt.Errorf("add usage monitoring projection response model: %w", err)
+		}
+	}
+	if !hasFailCode {
+		if _, err := tx.Exec(`alter table ` + usageprojection.EventTable + ` add column fail_code text not null default ''`); err != nil {
+			return fmt.Errorf("add usage monitoring projection fail code: %w", err)
+		}
+	}
+	if !hasClientCategory {
+		if _, err := tx.Exec(`alter table ` + usageprojection.EventTable + ` add column client_category text not null default ''`); err != nil {
+			return fmt.Errorf("add usage monitoring projection client category: %w", err)
 		}
 	}
 	if !hasAuthAccountID {
@@ -2540,6 +3837,123 @@ func ensureUsageDataMigrationColumns(db *sql.DB) error {
 	return nil
 }
 
+func ensureUsageAnalyticsCubeStateColumns(db *sql.DB) error {
+	rows, err := db.Query(`pragma table_info(usage_analytics_cube_state)`)
+	if err != nil {
+		return err
+	}
+	existing := map[string]struct{}{}
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull int
+		var defaultValue any
+		var pk int
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	for _, column := range []string{
+		"baseline_floor_event_id integer not null default 0",
+		"historical_banding_partial integer not null default 0",
+	} {
+		name := strings.Fields(column)[0]
+		if _, ok := existing[name]; ok {
+			continue
+		}
+		if _, err := db.Exec(`alter table usage_analytics_cube_state add column ` + column); err != nil {
+			return fmt.Errorf("add %s.%s: %w", usageAnalyticsCubeState, name, err)
+		}
+	}
+	return nil
+}
+
+func ensureUsageAnalyticsCubeColumns(db *sql.DB) error {
+	rows, err := db.Query(`pragma table_info(usage_analytics_hourly_cube_v1)`)
+	if err != nil {
+		return err
+	}
+	existing := map[string]struct{}{}
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull int
+		var defaultValue any
+		var pk int
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	for _, column := range []string{
+		"long_input_tokens integer not null default 0",
+		"long_output_tokens integer not null default 0",
+		"long_cached_tokens integer not null default 0",
+		"long_cache_read_tokens integer not null default 0",
+		"long_cache_creation_tokens integer not null default 0",
+		"stream_reasoning_tokens integer not null default 0",
+	} {
+		name := strings.Fields(column)[0]
+		if _, ok := existing[name]; ok {
+			continue
+		}
+		if _, err := db.Exec(`alter table usage_analytics_hourly_cube_v1 add column ` + column); err != nil {
+			return fmt.Errorf("add %s.%s: %w", usageAnalyticsCubeTable, name, err)
+		}
+	}
+	return nil
+}
+
+func ensureCredentialDeleteOwnershipColumn(db *sql.DB) error {
+	rows, err := db.Query(`pragma table_info(gateway_credential_delete_intents)`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, typ string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "revoked_ownership_json" {
+			found = true
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil || found {
+		return err
+	}
+	_, err = db.Exec(`alter table gateway_credential_delete_intents add column revoked_ownership_json text not null default '[]'`)
+	return err
+}
+
 func ensureUsageArchiveRunColumns(db *sql.DB) error {
 	rows, err := db.Query(`pragma table_info(usage_archive_runs)`)
 	if err != nil {
@@ -2584,6 +3998,148 @@ func ensureUsageArchiveRunColumns(db *sql.DB) error {
 		}
 	}
 	return nil
+
+}
+
+// ensureUpgradeOperationRollbackColumns adds the observation columns a rollback
+// records. A table created before a rollback could be recorded keeps its row:
+// the new columns are nullable, so an existing operation simply carries no
+// rollback evidence until one is recorded.
+func ensureUpgradeOperationRollbackColumns(db *sql.DB) error {
+	rows, err := db.Query(`pragma table_info(upgrade_operations)`)
+	if err != nil {
+		return err
+	}
+	existing := map[string]struct{}{}
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull int
+		var defaultValue any
+		var pk int
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, column := range []string{
+		"source_root text",
+		"rollback_image text",
+		"rollback_image_source text",
+		"rollback_image_form text",
+		"rollback_status_url text",
+		"rollback_source_fingerprint text",
+		"rollback_observed_at_ms integer",
+	} {
+		if _, ok := existing[strings.Fields(column)[0]]; ok {
+			continue
+		}
+		if _, err := db.Exec(`alter table upgrade_operations add column ` + column); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureUpgradeOperationRoutingColumns(db *sql.DB) error {
+	rows, err := db.Query(`pragma table_info(upgrade_operations)`)
+	if err != nil {
+		return err
+	}
+	existing := map[string]struct{}{}
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull int
+		var defaultValue any
+		var pk int
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing[name] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	_, hadInferenceCommitted := existing["inference_committed"]
+	for _, column := range []string{
+		"control_base_path text not null default ''",
+		"inference_base_path text not null default ''",
+		"shared_entry integer not null default 0",
+		"routing_committed integer not null default 0",
+		"inference_committed integer not null default 0",
+		"suggested_control_base_path text not null default ''",
+		"suggested_inference_base_path text not null default ''",
+	} {
+		if _, ok := existing[strings.Fields(column)[0]]; ok {
+			continue
+		}
+		if _, err := db.Exec(`alter table upgrade_operations add column ` + column); err != nil {
+			return err
+		}
+	}
+	if !hadInferenceCommitted {
+		if _, err := db.Exec(`update upgrade_operations
+			set inference_committed = 1
+			where stage = 'complete' and routing_committed = 1 and inference_base_path <> ''`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureUpgradeOperationPendingReconcileColumns(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	found, err := tableHasColumn(tx, "upgrade_operations", "pending_reconcile_days")
+	if err != nil {
+		return err
+	}
+	if !found {
+		if _, err := tx.Exec(`alter table upgrade_operations add column pending_reconcile_days text not null default '[]'`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ensureUpgradeExternalConnectColumns adds the encrypted management secret the
+// External connect step proved to a binding table written before the column
+// existed. The column stays empty for such a row, which is the fact the
+// completion gate refuses: nothing in the record says which credential the step
+// proved, so the Manager's own stored key is not known to be the one that worked.
+func ensureUpgradeExternalConnectColumns(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	found, err := tableHasColumn(tx, "upgrade_external_connect", "management_key")
+	if err != nil {
+		return err
+	}
+	if !found {
+		if _, err := tx.Exec(`alter table upgrade_external_connect add column management_key text not null default ''`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func ensureCodexInspectionOwnershipColumns(db *sql.DB) error {
@@ -2927,6 +4483,8 @@ func ensureQuotaSnapshotLifecycleColumns(db *sql.DB) error {
 		{name: "cycle_id", definition: "integer"},
 		{name: "scope_fingerprint", definition: "text not null default ''"},
 		{name: "content_hash", definition: "text not null default ''"},
+		{name: "window_label", definition: "text"},
+		{name: "description", definition: "text"},
 	}
 	for _, column := range columns {
 		if _, ok := existing[column.name]; ok {
@@ -3119,6 +4677,8 @@ func ensureUsageEventSnapshotColumns(db *sql.DB) error {
 		{name: "access_token_sha256", definition: "text"},
 		{name: "generate", definition: "integer"},
 		{name: "stream", definition: "integer"},
+		{name: "fail_code", definition: "text"},
+		{name: "client_category", definition: "text"},
 	}
 	for _, column := range columns {
 		if _, ok := existing[column.name]; ok {
@@ -3181,6 +4741,7 @@ func ensureModelPriceColumns(db *sql.DB) error {
 		{name: "completion_configured", definition: "integer not null default 0"},
 		{name: "cache_read_configured", definition: "integer not null default 0"},
 		{name: "cache_creation_configured", definition: "integer not null default 0"},
+		{name: "association_mode", definition: "text not null default ''"},
 	}
 	added := map[string]bool{}
 	for _, column := range columns {

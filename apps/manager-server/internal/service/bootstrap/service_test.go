@@ -12,7 +12,10 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/cpaconnection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/updatecheck"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 
 	_ "modernc.org/sqlite"
@@ -91,6 +94,107 @@ func TestRunMigratesLegacySetupAndEncryptsSecrets(t *testing.T) {
 		if strings.Contains(raw, "management-key") || !strings.Contains(raw, "enc:v1:") {
 			t.Fatalf("%s setting was not encrypted: %s", key, raw)
 		}
+	}
+}
+
+func TestInitializeEmbeddedRuntimeDesiredStateFreshAndPreserved(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "manager.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	cfg := config.Config{RuntimeURL: "http://cpamp-runtime:9081", RuntimeTokenFile: "/run/cpamp/runtime-secret/token"}
+
+	created, err := initializeEmbeddedRuntimeDesiredState(t.Context(), cfg, st)
+	if err != nil || !created {
+		t.Fatalf("initialize desired state created=%v err=%v", created, err)
+	}
+	initial, found, err := st.LoadEmbeddedRuntimeDesiredState(t.Context())
+	if err != nil || !found || initial.DesiredLifecycle != model.EmbeddedRuntimeDesiredRunning || initial.Revision != 1 {
+		t.Fatalf("initial desired state = %#v found=%v err=%v", initial, found, err)
+	}
+	stopped, err := st.SetEmbeddedRuntimeDesiredLifecycle(t.Context(), model.EmbeddedRuntimeDesiredStopped)
+	if err != nil {
+		t.Fatalf("set stopped desired state: %v", err)
+	}
+	created, err = initializeEmbeddedRuntimeDesiredState(t.Context(), cfg, st)
+	if err != nil || created {
+		t.Fatalf("reinitialize desired state created=%v err=%v", created, err)
+	}
+	preserved, found, err := st.LoadEmbeddedRuntimeDesiredState(t.Context())
+	if err != nil || !found || preserved != stopped {
+		t.Fatalf("preserved desired state = %#v found=%v err=%v want %#v", preserved, found, err, stopped)
+	}
+}
+
+func TestInitializeEmbeddedRuntimeDesiredStateDoesNotTakeOverExternalAuthority(t *testing.T) {
+	tests := []struct {
+		name  string
+		cfg   config.Config
+		setup func(*testing.T, *store.Store)
+	}{
+		{
+			name: "manager-only deployment",
+			cfg:  config.Config{},
+		},
+		{
+			name: "complete environment connection",
+			cfg: config.Config{
+				RuntimeURL:       "http://cpamp-runtime:9081",
+				RuntimeTokenFile: "/run/cpamp/runtime-secret/token",
+				CPAUpstreamURL:   "http://external-cpa:8317",
+				ManagementKey:    "external-key",
+			},
+		},
+		{
+			name: "complete manager authority",
+			cfg: config.Config{
+				RuntimeURL:       "http://cpamp-runtime:9081",
+				RuntimeTokenFile: "/run/cpamp/runtime-secret/token",
+			},
+			setup: func(t *testing.T, st *store.Store) {
+				t.Helper()
+				if err := st.SaveManagerConfig(t.Context(), store.ManagerConfig{CPAConnection: store.ManagerCPAConnectionConfig{
+					CPABaseURL: "http://external-cpa:8317", ManagementKey: "external-key",
+				}}); err != nil {
+					t.Fatalf("save manager authority: %v", err)
+				}
+			},
+		},
+		{
+			name: "complete legacy setup authority",
+			cfg: config.Config{
+				RuntimeURL:       "http://cpamp-runtime:9081",
+				RuntimeTokenFile: "/run/cpamp/runtime-secret/token",
+			},
+			setup: func(t *testing.T, st *store.Store) {
+				t.Helper()
+				if err := st.SaveSetup(t.Context(), store.Setup{
+					CPAUpstreamURL: "http://external-cpa:8317", ManagementKey: "external-key",
+				}); err != nil {
+					t.Fatalf("save legacy setup authority: %v", err)
+				}
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			st, err := store.Open(filepath.Join(t.TempDir(), "manager.sqlite"))
+			if err != nil {
+				t.Fatalf("open store: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if test.setup != nil {
+				test.setup(t, st)
+			}
+			created, err := initializeEmbeddedRuntimeDesiredState(t.Context(), test.cfg, st)
+			if err != nil || created {
+				t.Fatalf("initialize desired state created=%v err=%v", created, err)
+			}
+			if state, found, err := st.LoadEmbeddedRuntimeDesiredState(t.Context()); err != nil || found {
+				t.Fatalf("unexpected desired state = %#v found=%v err=%v", state, found, err)
+			}
+		})
 	}
 }
 
@@ -941,5 +1045,141 @@ func TestRunReEncryptsLegacyPlaintextPrefixedWithEnvelopePrefix(t *testing.T) {
 	managerCfg2, ok, err := st.LoadManagerConfig(context.Background())
 	if err != nil || !ok || managerCfg2.CPAConnection.ManagementKey != legacyPlaintextKey {
 		t.Fatalf("second bootstrap manager config = %#v ok=%v err=%v", managerCfg2, ok, err)
+	}
+}
+
+func TestRunSkipsWritesUnderPreEngagedActivationStartupFreeze(t *testing.T) {
+	t.Setenv("CPAMP_TRIAL_HOLD", "")
+	t.Cleanup(func() {
+		middleware.ReleaseProcessTrialHold()
+		middleware.SetProcessTrialHoldGate(nil)
+	})
+
+	dbPath := filepath.Join(t.TempDir(), "usage.sqlite")
+	protector, err := security.NewProtector([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("create protector: %v", err)
+	}
+	st, err := store.Open(dbPath, protector)
+	if err != nil {
+		t.Fatalf("initial store.Open: %v", err)
+	}
+	if err := st.SaveSetup(context.Background(), store.Setup{
+		CPAUpstreamURL: "http://cpa.local:8317",
+		ManagementKey:  "management-key",
+		Queue:          "usage",
+		PopSide:        "right",
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("SaveSetup: %v", err)
+	}
+	cfg := config.Config{Queue: "usage", PopSide: "right", AdminKey: "test-admin-key-123456"}
+	if _, err := Run(context.Background(), cfg, st, false); err != nil {
+		_ = st.Close()
+		t.Fatalf("initial bootstrap.Run: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close initial store: %v", err)
+	}
+
+	// Stamp deterministic sentinels on upgrade_schema_meta and all settings rows
+	// so any subsequent SQLite write from sqlite.Migrate or bootstrap.Run is
+	// immediately detectable.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite for sentinels: %v", err)
+	}
+	if _, err := rawDB.Exec(`UPDATE upgrade_schema_meta SET updated_at = 'sentinel-ts' WHERE id = 1`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("stamp upgrade_schema_meta sentinel: %v", err)
+	}
+	if _, err := rawDB.Exec(`UPDATE settings SET updated_at_ms = 12345`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("stamp settings sentinel: %v", err)
+	}
+	if _, err := rawDB.Exec(`DROP INDEX IF EXISTS idx_usage_event_identity_ledger_bucket`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("drop derived index sentinel: %v", err)
+	}
+	if _, err := rawDB.Exec(`DELETE FROM usage_derived_deferred_indexes`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("clear deferred derived indexes sentinel: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw sqlite: %v", err)
+	}
+
+	// Persist an unresolved post-intent activation state file on disk.
+	statePath := updatecheck.ActivationStatePathForDB(dbPath)
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+		t.Fatalf("mkdir state dir: %v", err)
+	}
+	rawState := `{"schema_version":1,"active":{"attempt_id":"attempt-1111222233334444","target_version":"v2.0.0-rc.2","phase":"activating","revision":5,"started_at":"2026-12-20T00:00:00Z","phase_started_at":"2026-12-20T00:00:01Z","updated_at":"2026-12-20T00:00:01Z","handoff_confirmed":true,"write_hold_active":true}}`
+	if err := os.WriteFile(statePath, []byte(rawState), 0o600); err != nil {
+		t.Fatalf("write activation state: %v", err)
+	}
+
+	if !updatecheck.PreEngageActivationWriteHoldIfPending(dbPath) {
+		t.Fatal("expected PreEngageActivationWriteHoldIfPending to engage write hold")
+	}
+	if !middleware.IsProcessTrialHoldActive() || !middleware.IsProcessStartupWriteFreezeActive() {
+		t.Fatal("expected both trial hold and startup write freeze active")
+	}
+
+	// Reopen via store.Open and run bootstrap.Run under pre-engaged startup freeze.
+	st2, err := store.Open(dbPath, protector)
+	if err != nil {
+		t.Fatalf("store.Open under startup freeze: %v", err)
+	}
+	res, err := Run(context.Background(), cfg, st2, false)
+	if err != nil {
+		_ = st2.Close()
+		t.Fatalf("bootstrap.Run under startup freeze: %v", err)
+	}
+	if err := st2.RunDerivedStartupMaintenance(context.Background()); err != nil {
+		_ = st2.Close()
+		t.Fatalf("RunDerivedStartupMaintenance under startup freeze: %v", err)
+	}
+	if err := st2.Close(); err != nil {
+		t.Fatalf("close frozen store: %v", err)
+	}
+	if !res.State.AdminReady {
+		t.Fatalf("expected read-only bootstrap state preserved, got %+v", res.State)
+	}
+
+	// Verify neither sqlite.Migrate nor bootstrap.Run wrote to upgrade_schema_meta
+	// or any settings row.
+	verifyDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite for verification: %v", err)
+	}
+	defer func() { _ = verifyDB.Close() }()
+	var schemaUpdatedAt string
+	if err := verifyDB.QueryRow(`SELECT updated_at FROM upgrade_schema_meta WHERE id = 1`).Scan(&schemaUpdatedAt); err != nil {
+		t.Fatalf("query upgrade_schema_meta.updated_at: %v", err)
+	}
+	if schemaUpdatedAt != "sentinel-ts" {
+		t.Fatalf("upgrade_schema_meta.updated_at = %q, want sentinel-ts (sqlite.Migrate wrote during startup freeze)", schemaUpdatedAt)
+	}
+	var modifiedSettings int
+	if err := verifyDB.QueryRow(`SELECT COUNT(*) FROM settings WHERE updated_at_ms != 12345`).Scan(&modifiedSettings); err != nil {
+		t.Fatalf("query modified settings count: %v", err)
+	}
+	if modifiedSettings != 0 {
+		t.Fatalf("modified settings rows = %d, want 0 (bootstrap.Run wrote during startup freeze)", modifiedSettings)
+	}
+	var recreatedIndex int
+	if err := verifyDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_usage_event_identity_ledger_bucket'`).Scan(&recreatedIndex); err != nil {
+		t.Fatalf("query dropped derived index: %v", err)
+	}
+	if recreatedIndex != 0 {
+		t.Fatalf("recreated derived index count = %d, want 0 (RunDerivedStartupMaintenance created index during startup freeze)", recreatedIndex)
+	}
+	var deferredRows int
+	if err := verifyDB.QueryRow(`SELECT COUNT(*) FROM usage_derived_deferred_indexes`).Scan(&deferredRows); err != nil {
+		t.Fatalf("query deferred derived indexes: %v", err)
+	}
+	if deferredRows != 0 {
+		t.Fatalf("deferred derived index rows = %d, want 0 (RunDerivedStartupMaintenance wrote metadata during startup freeze)", deferredRows)
 	}
 }

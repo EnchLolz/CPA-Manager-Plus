@@ -1,27 +1,48 @@
 package setting
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 )
 
 const managerConfigKey = "manager_config_v1"
+const embeddedRuntimeDesiredKey = "runtime_desired_v1"
 const automationSettingsKey = "automation_settings_v1"
 const adminCredentialKey = "admin_credential_v1"
 const bootstrapStateKey = "bootstrap_state_v1"
+const cpampPluginSourceKey = "cpamp_plugin_source_v1"
 
 type Repository interface {
 	SaveManagerConfig(ctx context.Context, cfg model.ManagerConfig) error
 	SaveManagerConfigAndSetup(ctx context.Context, cfg model.ManagerConfig, setup model.Setup) error
 	NormalizeLegacyConnectionStorage(ctx context.Context, cfg model.ManagerConfig, managerPresent bool, setup model.Setup, setupPresent bool) error
 	LoadManagerConfig(ctx context.Context) (model.ManagerConfig, bool, error)
+	// PatchManagerCollectorEnabled rewrites only the request-monitoring switch of
+	// the stored configuration document, initializing a minimal document when
+	// absent. Every other field, including keys this build does not know, is left
+	// untouched.
+	PatchManagerCollectorEnabled(ctx context.Context, enabled bool) (bool, error)
+	PatchManagerCollectorConfig(ctx context.Context, patch model.ManagerCollectorPatch) (bool, error)
+	PatchManagerRetentionConfig(ctx context.Context, patch model.ManagerRetentionPatch) (bool, error)
+	PatchManagerCodexInspectionConfig(ctx context.Context, patch model.ManagerCodexInspectionPatch) (bool, error)
+	// LoadPersistedCPAConnectionRevision reports only the persisted DB-owned
+	// revision; effective env ownership and CPA instance identity remain separate.
+	LoadPersistedCPAConnectionRevision(ctx context.Context) (string, bool, error)
+	SetEmbeddedRuntimeDesiredLifecycle(ctx context.Context, desired model.EmbeddedRuntimeDesiredLifecycle) (model.EmbeddedRuntimeDesiredState, error)
+	SeedEmbeddedRuntimeDesiredLifecycleIfAbsent(ctx context.Context, desired model.EmbeddedRuntimeDesiredLifecycle) (bool, error)
+	LoadEmbeddedRuntimeDesiredState(ctx context.Context) (model.EmbeddedRuntimeDesiredState, bool, error)
 	SaveAutomationSettings(ctx context.Context, settings model.AutomationSettings) (model.AutomationSettings, error)
 	LoadAutomationSettings(ctx context.Context) (model.AutomationSettings, bool, error)
 	SaveSetup(ctx context.Context, setup model.Setup) error
@@ -30,6 +51,8 @@ type Repository interface {
 	LoadAdminCredential(ctx context.Context) (model.AdminCredential, bool, error)
 	SaveBootstrapState(ctx context.Context, state model.BootstrapState) error
 	LoadBootstrapState(ctx context.Context) (model.BootstrapState, bool, error)
+	SaveCPAMPPluginSourceEnabled(ctx context.Context, enabled bool) error
+	LoadCPAMPPluginSourceEnabled(ctx context.Context) (bool, bool, error)
 	HasHistoricalData(ctx context.Context) (bool, error)
 }
 
@@ -51,15 +74,9 @@ func (r *repository) SaveSetup(ctx context.Context, setup model.Setup) error {
 	if err != nil {
 		return err
 	}
-	_, err = r.db.ExecContext(
-		ctx,
-		`insert into settings(key, value, updated_at_ms)
-		 values('setup', ?, ?)
-		 on conflict(key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
-		string(data),
-		time.Now().UnixMilli(),
-	)
-	return err
+	return r.saveWithConnectionRevision(ctx, false, func(tx *sql.Tx) error {
+		return upsertSetting(ctx, tx, "setup", data, time.Now().UnixMilli())
+	})
 }
 
 func (r *repository) SaveManagerConfigAndSetup(ctx context.Context, cfg model.ManagerConfig, setup model.Setup) error {
@@ -73,23 +90,17 @@ func (r *repository) SaveManagerConfigAndSetup(ctx context.Context, cfg model.Ma
 		return err
 	}
 
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	updatedAtMS := cfg.UpdatedAtMS
-	if updatedAtMS == 0 {
-		updatedAtMS = time.Now().UnixMilli()
-	}
-	if err := upsertSetting(ctx, tx, managerConfigKey, cfgData, updatedAtMS); err != nil {
-		return err
-	}
-	if err := upsertSetting(ctx, tx, "setup", setupData, time.Now().UnixMilli()); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return r.saveWithConnectionRevision(ctx, true, func(tx *sql.Tx) error {
+		if err := upsertSetting(ctx, tx, managerConfigKey, cfgData, cfg.UpdatedAtMS); err != nil {
+			return err
+		}
+		if cfg.Collector.Enabled != nil && !*cfg.Collector.Enabled {
+			if err := recordMonitoringDisabledInTx(ctx, tx, cfg.UpdatedAtMS); err != nil {
+				return err
+			}
+		}
+		return upsertSetting(ctx, tx, "setup", setupData, time.Now().UnixMilli())
+	})
 }
 
 // NormalizeLegacyConnectionStorage is migration-only persistence. Unlike the
@@ -133,22 +144,18 @@ func (r *repository) NormalizeLegacyConnectionStorage(
 		}
 	}
 
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if managerPresent {
-		if err := upsertSetting(ctx, tx, managerConfigKey, managerData, managerUpdatedAtMS); err != nil {
-			return err
+	// Legacy normalization must not mint a fresh trusted revision for history.
+	return r.saveWithConnectionRevision(ctx, false, func(tx *sql.Tx) error {
+		if managerPresent {
+			if err := upsertSetting(ctx, tx, managerConfigKey, managerData, managerUpdatedAtMS); err != nil {
+				return err
+			}
 		}
-	}
-	if setupPresent {
-		if err := upsertSetting(ctx, tx, "setup", setupData, time.Now().UnixMilli()); err != nil {
-			return err
+		if setupPresent {
+			return upsertSetting(ctx, tx, "setup", setupData, time.Now().UnixMilli())
 		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
 func (r *repository) LoadSetup(ctx context.Context) (model.Setup, bool, error) {
@@ -177,7 +184,455 @@ func (r *repository) SaveManagerConfig(ctx context.Context, cfg model.ManagerCon
 	if err != nil {
 		return err
 	}
-	return upsertSetting(ctx, r.db, managerConfigKey, data, cfg.UpdatedAtMS)
+	return r.saveWithConnectionRevision(ctx, true, func(tx *sql.Tx) error {
+		if err := upsertSetting(ctx, tx, managerConfigKey, data, cfg.UpdatedAtMS); err != nil {
+			return err
+		}
+		if cfg.Collector.Enabled != nil && !*cfg.Collector.Enabled {
+			return recordMonitoringDisabledInTx(ctx, tx, cfg.UpdatedAtMS)
+		}
+		return nil
+	})
+}
+
+// PatchManagerCollectorEnabled writes the request-monitoring switch as one
+// field of the stored document. A whole-document save would re-encode every
+// field through this build's model and silently drop whatever it does not
+// model, so the switch gets a narrow write instead: the document is patched as
+// JSON, the stored credential envelope is carried through untouched because it
+// is never decrypted here, and the connection revision is left alone because
+// the connection itself did not change.
+func (r *repository) PatchManagerCollectorEnabled(ctx context.Context, enabled bool) (bool, error) {
+	updatedAtMS := time.Now().UnixMilli()
+	patched := false
+	err := r.saveWithConnectionRevision(ctx, false, func(tx *sql.Tx) error {
+		var raw string
+		switch err := tx.QueryRowContext(ctx, `select value from settings where key = ?`, managerConfigKey).Scan(&raw); {
+		case errors.Is(err, sql.ErrNoRows):
+			raw = "{}"
+		case err != nil:
+			return err
+		}
+		data, err := patchCollectorEnabled([]byte(raw), enabled, updatedAtMS)
+		if err != nil {
+			return err
+		}
+		patched = true
+		if err := upsertSetting(ctx, tx, managerConfigKey, data, updatedAtMS); err != nil {
+			return err
+		}
+		if !enabled {
+			return recordMonitoringDisabledInTx(ctx, tx, updatedAtMS)
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return patched, nil
+}
+
+func recordMonitoringDisabledInTx(ctx context.Context, tx *sql.Tx, nowMS int64) error {
+	if err := upsertSetting(ctx, tx, sqliterepo.FreshUsageMonitoringDisabledGapKey, []byte("1"), nowMS); err != nil {
+		return err
+	}
+	var rawSeq string
+	var seq int64
+	switch err := tx.QueryRowContext(ctx, `select value from settings where key = ?`, sqliterepo.FreshUsageMonitoringDisableSeqKey).Scan(&rawSeq); {
+	case errors.Is(err, sql.ErrNoRows):
+		seq = 0
+	case err != nil:
+		return err
+	default:
+		parsed, parseErr := strconv.ParseInt(strings.TrimSpace(rawSeq), 10, 64)
+		if parseErr != nil || parsed < 0 || parsed == math.MaxInt64 {
+			return fmt.Errorf("invalid %s setting value", sqliterepo.FreshUsageMonitoringDisableSeqKey)
+		}
+		seq = parsed
+	}
+	seq++
+	return upsertSetting(ctx, tx, sqliterepo.FreshUsageMonitoringDisableSeqKey, []byte(strconv.FormatInt(seq, 10)), nowMS)
+}
+
+// patchCollectorEnabled replaces the `collector.enabled` leaf of a stored
+// configuration document and nothing else. Values are kept as raw JSON so a
+// field written by another build survives the write byte for byte.
+func patchCollectorEnabled(raw []byte, enabled bool, updatedAtMS int64) ([]byte, error) {
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &document); err != nil {
+		return nil, err
+	}
+	if document == nil {
+		return nil, errors.New("manager_config_v1 must be a JSON object")
+	}
+	var collector map[string]json.RawMessage
+	if existing, ok := document["collector"]; ok && len(existing) > 0 && !bytes.Equal(bytes.TrimSpace(existing), []byte("null")) {
+		if err := json.Unmarshal(existing, &collector); err != nil {
+			return nil, err
+		}
+	}
+	if collector == nil {
+		collector = map[string]json.RawMessage{}
+	}
+	collector["enabled"] = json.RawMessage(strconv.FormatBool(enabled))
+	encoded, err := json.Marshal(collector)
+	if err != nil {
+		return nil, err
+	}
+	document["collector"] = encoded
+	document["updatedAtMs"] = json.RawMessage(strconv.FormatInt(updatedAtMS, 10))
+	return json.Marshal(document)
+}
+
+func (r *repository) PatchManagerCollectorConfig(ctx context.Context, patch model.ManagerCollectorPatch) (bool, error) {
+	updatedAtMS := time.Now().UnixMilli()
+	patched := false
+	err := r.saveWithConnectionRevision(ctx, false, func(tx *sql.Tx) error {
+		var raw string
+		switch err := tx.QueryRowContext(ctx, `select value from settings where key = ?`, managerConfigKey).Scan(&raw); {
+		case errors.Is(err, sql.ErrNoRows):
+			raw = "{}"
+		case err != nil:
+			return err
+		}
+		data, err := patchCollectorDocument([]byte(raw), patch, updatedAtMS)
+		if err != nil {
+			return err
+		}
+		patched = true
+		return upsertSetting(ctx, tx, managerConfigKey, data, updatedAtMS)
+	})
+	if err != nil {
+		return false, err
+	}
+	return patched, nil
+}
+
+func (r *repository) PatchManagerRetentionConfig(ctx context.Context, patch model.ManagerRetentionPatch) (bool, error) {
+	updatedAtMS := time.Now().UnixMilli()
+	patched := false
+	err := r.saveWithConnectionRevision(ctx, false, func(tx *sql.Tx) error {
+		var raw string
+		switch err := tx.QueryRowContext(ctx, `select value from settings where key = ?`, managerConfigKey).Scan(&raw); {
+		case errors.Is(err, sql.ErrNoRows):
+			raw = "{}"
+		case err != nil:
+			return err
+		}
+		data, err := patchRetentionDocument([]byte(raw), patch, updatedAtMS)
+		if err != nil {
+			return err
+		}
+		patched = true
+		return upsertSetting(ctx, tx, managerConfigKey, data, updatedAtMS)
+	})
+	if err != nil {
+		return false, err
+	}
+	return patched, nil
+}
+
+func (r *repository) PatchManagerCodexInspectionConfig(ctx context.Context, patch model.ManagerCodexInspectionPatch) (bool, error) {
+	updatedAtMS := time.Now().UnixMilli()
+	patched := false
+	err := r.saveWithConnectionRevision(ctx, false, func(tx *sql.Tx) error {
+		var raw string
+		switch err := tx.QueryRowContext(ctx, `select value from settings where key = ?`, managerConfigKey).Scan(&raw); {
+		case errors.Is(err, sql.ErrNoRows):
+			raw = "{}"
+		case err != nil:
+			return err
+		}
+		data, err := patchCodexInspectionDocument([]byte(raw), patch, updatedAtMS)
+		if err != nil {
+			return err
+		}
+		patched = true
+		return upsertSetting(ctx, tx, managerConfigKey, data, updatedAtMS)
+	})
+	if err != nil {
+		return false, err
+	}
+	return patched, nil
+}
+
+func patchCollectorDocument(raw []byte, patch model.ManagerCollectorPatch, updatedAtMS int64) ([]byte, error) {
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &document); err != nil {
+		return nil, err
+	}
+	if document == nil {
+		return nil, errors.New("manager_config_v1 must be a JSON object")
+	}
+	var collector map[string]json.RawMessage
+	if existing, ok := document["collector"]; ok && len(existing) > 0 && !bytes.Equal(bytes.TrimSpace(existing), []byte("null")) {
+		if err := json.Unmarshal(existing, &collector); err != nil {
+			return nil, err
+		}
+	}
+	if collector == nil {
+		collector = map[string]json.RawMessage{}
+	}
+	if patch.CollectorMode != nil {
+		encoded, err := json.Marshal(*patch.CollectorMode)
+		if err != nil {
+			return nil, err
+		}
+		collector["collectorMode"] = encoded
+	}
+	if patch.Queue != nil {
+		encoded, err := json.Marshal(*patch.Queue)
+		if err != nil {
+			return nil, err
+		}
+		collector["queue"] = encoded
+	}
+	if patch.PopSide != nil {
+		encoded, err := json.Marshal(*patch.PopSide)
+		if err != nil {
+			return nil, err
+		}
+		collector["popSide"] = encoded
+	}
+	if patch.BatchSize != nil {
+		collector["batchSize"] = json.RawMessage(strconv.Itoa(*patch.BatchSize))
+	}
+	if patch.PollIntervalMS != nil {
+		collector["pollIntervalMs"] = json.RawMessage(strconv.Itoa(*patch.PollIntervalMS))
+	}
+	if patch.QueryLimit != nil {
+		collector["queryLimit"] = json.RawMessage(strconv.Itoa(*patch.QueryLimit))
+	}
+	if patch.TLSSkipVerify != nil {
+		collector["tlsSkipVerify"] = json.RawMessage(strconv.FormatBool(*patch.TLSSkipVerify))
+	}
+	encoded, err := json.Marshal(collector)
+	if err != nil {
+		return nil, err
+	}
+	document["collector"] = encoded
+	document["updatedAtMs"] = json.RawMessage(strconv.FormatInt(updatedAtMS, 10))
+	return json.Marshal(document)
+}
+
+func patchRetentionDocument(raw []byte, patch model.ManagerRetentionPatch, updatedAtMS int64) ([]byte, error) {
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &document); err != nil {
+		return nil, err
+	}
+	if document == nil {
+		return nil, errors.New("manager_config_v1 must be a JSON object")
+	}
+	var retention map[string]json.RawMessage
+	if existing, ok := document["retention"]; ok && len(existing) > 0 && !bytes.Equal(bytes.TrimSpace(existing), []byte("null")) {
+		if err := json.Unmarshal(existing, &retention); err != nil {
+			return nil, err
+		}
+	}
+	if retention == nil {
+		retention = map[string]json.RawMessage{}
+	}
+	if patch.Enabled != nil {
+		retention["enabled"] = json.RawMessage(strconv.FormatBool(*patch.Enabled))
+	}
+	if patch.RetentionDays != nil {
+		retention["retentionDays"] = json.RawMessage(strconv.Itoa(*patch.RetentionDays))
+	}
+	delete(retention, "envLocked")
+	delete(retention, "enabledEnvLocked")
+	delete(retention, "retentionDaysEnvLocked")
+	encoded, err := json.Marshal(retention)
+	if err != nil {
+		return nil, err
+	}
+	document["retention"] = encoded
+	document["updatedAtMs"] = json.RawMessage(strconv.FormatInt(updatedAtMS, 10))
+	return json.Marshal(document)
+}
+
+func patchCodexInspectionDocument(raw []byte, patch model.ManagerCodexInspectionPatch, updatedAtMS int64) ([]byte, error) {
+	if patch.IsEmpty() {
+		return nil, errors.New("codexInspection patch requires at least one field")
+	}
+	if patch.Schedule != nil && patch.Schedule.IsEmpty() {
+		return nil, errors.New("codexInspection schedule patch requires at least one field")
+	}
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &document); err != nil {
+		return nil, err
+	}
+	if document == nil {
+		return nil, errors.New("manager_config_v1 must be a JSON object")
+	}
+	var codexInspection map[string]json.RawMessage
+	if existing, ok := document["codexInspection"]; ok && len(existing) > 0 && !bytes.Equal(bytes.TrimSpace(existing), []byte("null")) {
+		if err := json.Unmarshal(existing, &codexInspection); err != nil {
+			return nil, err
+		}
+	}
+	if codexInspection == nil {
+		codexInspection = map[string]json.RawMessage{}
+	}
+	if patch.Enabled != nil {
+		codexInspection["enabled"] = json.RawMessage(strconv.FormatBool(*patch.Enabled))
+	}
+	if patch.Schedule != nil {
+		var schedule map[string]json.RawMessage
+		if existing, ok := codexInspection["schedule"]; ok && len(existing) > 0 && !bytes.Equal(bytes.TrimSpace(existing), []byte("null")) {
+			if err := json.Unmarshal(existing, &schedule); err != nil {
+				return nil, err
+			}
+		}
+		if schedule == nil {
+			schedule = map[string]json.RawMessage{}
+		}
+		if patch.Schedule.Mode != nil {
+			encoded, err := json.Marshal(*patch.Schedule.Mode)
+			if err != nil {
+				return nil, err
+			}
+			schedule["mode"] = encoded
+		}
+		if patch.Schedule.TimePoints != nil {
+			points := *patch.Schedule.TimePoints
+			if points == nil {
+				points = []string{}
+			}
+			encoded, err := json.Marshal(points)
+			if err != nil {
+				return nil, err
+			}
+			schedule["timePoints"] = encoded
+		}
+		if patch.Schedule.IntervalMinutes != nil {
+			schedule["intervalMinutes"] = json.RawMessage(strconv.Itoa(*patch.Schedule.IntervalMinutes))
+		}
+		if patch.Schedule.TimeZone != nil {
+			encoded, err := json.Marshal(*patch.Schedule.TimeZone)
+			if err != nil {
+				return nil, err
+			}
+			schedule["timeZone"] = encoded
+		}
+		if patch.Schedule.Mode != nil || patch.Schedule.TimePoints != nil {
+			effectiveMode := ""
+			if rawMode, ok := schedule["mode"]; ok && len(bytes.TrimSpace(rawMode)) > 0 && !bytes.Equal(bytes.TrimSpace(rawMode), []byte("null")) {
+				if err := json.Unmarshal(rawMode, &effectiveMode); err != nil {
+					return nil, err
+				}
+				effectiveMode = strings.ToLower(strings.TrimSpace(effectiveMode))
+			}
+			var effectiveTimePoints []string
+			if rawPoints, ok := schedule["timePoints"]; ok && len(bytes.TrimSpace(rawPoints)) > 0 && !bytes.Equal(bytes.TrimSpace(rawPoints), []byte("null")) {
+				if err := json.Unmarshal(rawPoints, &effectiveTimePoints); err != nil {
+					return nil, err
+				}
+			}
+			if effectiveMode == model.CodexInspectionScheduleModeTimePoints && len(effectiveTimePoints) == 0 {
+				return nil, errors.New("schedule.timePoints must not be empty when schedule.mode is time_points")
+			}
+		}
+		encodedSchedule, err := json.Marshal(schedule)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["schedule"] = encodedSchedule
+	}
+	if patch.TargetTypes != nil {
+		targets := *patch.TargetTypes
+		if targets == nil {
+			targets = []string{}
+		}
+		encoded, err := json.Marshal(targets)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["targetTypes"] = encoded
+	}
+	if patch.TargetType != nil {
+		encoded, err := json.Marshal(*patch.TargetType)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["targetType"] = encoded
+	}
+	if patch.Workers != nil {
+		codexInspection["workers"] = json.RawMessage(strconv.Itoa(*patch.Workers))
+	}
+	if patch.DeleteWorkers != nil {
+		codexInspection["deleteWorkers"] = json.RawMessage(strconv.Itoa(*patch.DeleteWorkers))
+	}
+	if patch.Timeout != nil {
+		codexInspection["timeout"] = json.RawMessage(strconv.Itoa(*patch.Timeout))
+	}
+	if patch.Retries != nil {
+		codexInspection["retries"] = json.RawMessage(strconv.Itoa(*patch.Retries))
+	}
+	if patch.UserAgent != nil {
+		encoded, err := json.Marshal(*patch.UserAgent)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["userAgent"] = encoded
+	}
+	if patch.XAIInferenceUserAgent != nil {
+		encoded, err := json.Marshal(*patch.XAIInferenceUserAgent)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["xaiInferenceUserAgent"] = encoded
+	}
+	if patch.XAIInferenceEnabled != nil {
+		codexInspection["xaiInferenceEnabled"] = json.RawMessage(strconv.FormatBool(*patch.XAIInferenceEnabled))
+	}
+	if patch.XAIInferenceModel != nil {
+		encoded, err := json.Marshal(*patch.XAIInferenceModel)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["xaiInferenceModel"] = encoded
+	}
+	if patch.XAIInferencePrompt != nil {
+		encoded, err := json.Marshal(*patch.XAIInferencePrompt)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["xaiInferencePrompt"] = encoded
+	}
+	if patch.UsedPercentThreshold != nil {
+		encoded, err := json.Marshal(*patch.UsedPercentThreshold)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["usedPercentThreshold"] = encoded
+	}
+	if patch.QuotaWindowMode != nil {
+		encoded, err := json.Marshal(*patch.QuotaWindowMode)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["quotaWindowMode"] = encoded
+	}
+	if patch.SampleSize != nil {
+		codexInspection["sampleSize"] = json.RawMessage(strconv.Itoa(*patch.SampleSize))
+	}
+	if patch.AutoActionMode != nil {
+		encoded, err := json.Marshal(*patch.AutoActionMode)
+		if err != nil {
+			return nil, err
+		}
+		codexInspection["autoActionMode"] = encoded
+	}
+	if patch.AutoRecoverEnabled != nil {
+		codexInspection["autoRecoverEnabled"] = json.RawMessage(strconv.FormatBool(*patch.AutoRecoverEnabled))
+	}
+	encoded, err := json.Marshal(codexInspection)
+	if err != nil {
+		return nil, err
+	}
+	document["codexInspection"] = encoded
+	document["updatedAtMs"] = json.RawMessage(strconv.FormatInt(updatedAtMS, 10))
+	return json.Marshal(document)
 }
 
 type settingWriter interface {
@@ -217,6 +672,9 @@ func (r *repository) marshalLegacySetup(setup model.Setup) ([]byte, error) {
 }
 
 func (r *repository) marshalManagerConfig(cfg model.ManagerConfig) ([]byte, error) {
+	cfg.Retention.EnvLocked = false
+	cfg.Retention.EnabledEnvLocked = false
+	cfg.Retention.RetentionDaysEnvLocked = false
 	protected, err := r.protectManagerConfig(cfg)
 	if err != nil {
 		return nil, err
@@ -241,7 +699,134 @@ func (r *repository) LoadManagerConfig(ctx context.Context) (model.ManagerConfig
 	if err != nil {
 		return model.ManagerConfig{}, false, err
 	}
+	cfg.Retention.EnvLocked = false
+	cfg.Retention.EnabledEnvLocked = false
+	cfg.Retention.RetentionDaysEnvLocked = false
 	return cfg, true, nil
+}
+
+func (r *repository) SetEmbeddedRuntimeDesiredLifecycle(
+	ctx context.Context,
+	desired model.EmbeddedRuntimeDesiredLifecycle,
+) (model.EmbeddedRuntimeDesiredState, error) {
+	if !desired.IsValid() {
+		return model.EmbeddedRuntimeDesiredState{}, fmt.Errorf("invalid embedded Runtime desired lifecycle %q", desired)
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.EmbeddedRuntimeDesiredState{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	current, found, err := loadEmbeddedRuntimeDesiredState(ctx, tx)
+	if err != nil {
+		return model.EmbeddedRuntimeDesiredState{}, err
+	}
+	if found && current.DesiredLifecycle == desired {
+		if err := tx.Commit(); err != nil {
+			return model.EmbeddedRuntimeDesiredState{}, err
+		}
+		return current, nil
+	}
+
+	revision := uint64(1)
+	updatedAtMS := time.Now().UnixMilli()
+	if found {
+		if current.Revision == math.MaxUint64 {
+			return model.EmbeddedRuntimeDesiredState{}, errors.New("embedded Runtime desired revision overflow")
+		}
+		revision = current.Revision + 1
+		if updatedAtMS <= current.UpdatedAtMS {
+			if current.UpdatedAtMS == math.MaxInt64 {
+				return model.EmbeddedRuntimeDesiredState{}, errors.New("embedded Runtime desired timestamp overflow")
+			}
+			updatedAtMS = current.UpdatedAtMS + 1
+		}
+	}
+	next := model.EmbeddedRuntimeDesiredState{
+		DesiredLifecycle: desired,
+		Revision:         revision,
+		UpdatedAtMS:      updatedAtMS,
+	}
+	data, err := json.Marshal(next)
+	if err != nil {
+		return model.EmbeddedRuntimeDesiredState{}, err
+	}
+	if err := upsertSetting(ctx, tx, embeddedRuntimeDesiredKey, data, next.UpdatedAtMS); err != nil {
+		return model.EmbeddedRuntimeDesiredState{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.EmbeddedRuntimeDesiredState{}, err
+	}
+	return next, nil
+}
+
+// SeedEmbeddedRuntimeDesiredLifecycleIfAbsent atomically inserts an initial
+// revision-1 desired lifecycle row only when runtime_desired_v1 does not yet
+// exist, never overwriting an existing operator Stop or unreadable row.
+func (r *repository) SeedEmbeddedRuntimeDesiredLifecycleIfAbsent(
+	ctx context.Context,
+	desired model.EmbeddedRuntimeDesiredLifecycle,
+) (bool, error) {
+	if !desired.IsValid() {
+		return false, fmt.Errorf("invalid embedded Runtime desired lifecycle %q", desired)
+	}
+	initial := model.EmbeddedRuntimeDesiredState{
+		DesiredLifecycle: desired,
+		Revision:         1,
+		UpdatedAtMS:      time.Now().UnixMilli(),
+	}
+	data, err := json.Marshal(initial)
+	if err != nil {
+		return false, err
+	}
+	result, err := r.db.ExecContext(
+		ctx,
+		`insert into settings(key, value, updated_at_ms)
+		 values(?, ?, ?)
+		 on conflict(key) do nothing`,
+		embeddedRuntimeDesiredKey,
+		string(data),
+		initial.UpdatedAtMS,
+	)
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return rows == 1, nil
+}
+
+func (r *repository) LoadEmbeddedRuntimeDesiredState(ctx context.Context) (model.EmbeddedRuntimeDesiredState, bool, error) {
+	return loadEmbeddedRuntimeDesiredState(ctx, r.db)
+}
+
+type settingQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func loadEmbeddedRuntimeDesiredState(
+	ctx context.Context,
+	queryer settingQueryer,
+) (model.EmbeddedRuntimeDesiredState, bool, error) {
+	var raw string
+	err := queryer.QueryRowContext(ctx, `select value from settings where key = ?`, embeddedRuntimeDesiredKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.EmbeddedRuntimeDesiredState{}, false, nil
+	}
+	if err != nil {
+		return model.EmbeddedRuntimeDesiredState{}, false, err
+	}
+	var state model.EmbeddedRuntimeDesiredState
+	if err := json.Unmarshal([]byte(raw), &state); err != nil {
+		return model.EmbeddedRuntimeDesiredState{}, false, err
+	}
+	if err := state.Validate(); err != nil {
+		return model.EmbeddedRuntimeDesiredState{}, false, err
+	}
+	return state, true, nil
 }
 
 func (r *repository) SaveAutomationSettings(ctx context.Context, settings model.AutomationSettings) (model.AutomationSettings, error) {
@@ -349,6 +934,41 @@ func (r *repository) LoadBootstrapState(ctx context.Context) (model.BootstrapSta
 		return model.BootstrapState{}, false, err
 	}
 	return state, true, nil
+}
+
+type cpampPluginSourceRecord struct {
+	Enabled     bool  `json:"enabled"`
+	UpdatedAtMS int64 `json:"updatedAtMs"`
+}
+
+func (r *repository) SaveCPAMPPluginSourceEnabled(ctx context.Context, enabled bool) error {
+	now := time.Now().UnixMilli()
+	data, err := json.Marshal(cpampPluginSourceRecord{
+		Enabled:     enabled,
+		UpdatedAtMS: now,
+	})
+	if err != nil {
+		return err
+	}
+	return r.saveWithConnectionRevision(ctx, false, func(tx *sql.Tx) error {
+		return upsertSetting(ctx, tx, cpampPluginSourceKey, data, now)
+	})
+}
+
+func (r *repository) LoadCPAMPPluginSourceEnabled(ctx context.Context) (bool, bool, error) {
+	var raw string
+	err := r.db.QueryRowContext(ctx, `select value from settings where key = ?`, cpampPluginSourceKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	var record cpampPluginSourceRecord
+	if err := json.Unmarshal([]byte(raw), &record); err != nil {
+		return false, false, err
+	}
+	return record.Enabled, true, nil
 }
 
 func (r *repository) HasHistoricalData(ctx context.Context) (bool, error) {

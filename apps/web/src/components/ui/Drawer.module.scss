@@ -7,7 +7,7 @@
   z-index: $z-modal;
   display: flex;
   justify-content: flex-end;
-  background: rgba(15, 23, 42, 0.52);
+  background: var(--overlay-scrim-drawer);
 
   @include mobile {
     align-items: flex-end;
@@ -20,6 +20,7 @@
 }
 
 .overlayClosing {
+  pointer-events: none;
   animation: drawer-overlay-out 0.28s ease forwards;
 }
 
@@ -30,14 +31,15 @@
   max-width: 100%;
   background: var(--app-surface-strong, var(--bg-primary));
   border-left: 1px solid var(--border-color);
-  box-shadow: -24px 0 48px rgba(15, 23, 42, 0.18);
+  /* floating layer: elevation allowed */
+  box-shadow: var(--floating-shadow-drawer);
   outline: none;
 
   @include mobile {
     width: 100% !important;
     height: auto;
     max-height: calc(100dvh - 48px);
-    border-radius: $radius-lg $radius-lg 0 0;
+    border-radius: var(--app-radius-md) var(--app-radius-md) 0 0;
   }
 }
 
@@ -81,14 +83,19 @@
   @include button-reset;
   @include flex-center;
   width: 32px;
-  height: 32px;
-  border-radius: $radius-md;
+  height: var(--control-height-sm);
+  border-radius: var(--app-radius-sm);
   color: var(--text-secondary);
   flex-shrink: 0;
 
-  &:hover {
+  &:hover:not(:disabled) {
     background: var(--surface-subtle-hover);
     color: var(--text-primary);
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
   }
 }
 

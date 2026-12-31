@@ -32,10 +32,6 @@ custom features below. Kiwi tests and deploys the result automatically.
   usage ledger, so the Fable bar is current even on accounts that serve other
   models. The allowance has an opaque id, learned from Fable responses. A plan
   without it, such as Pro, shows no Fable bar.
-- **Claude plans** (`internal/worker/claude_plan.go`): once a day per account, the
-  worker reads the plan from Claude's profile endpoint through CPA, stores it in
-  `$USAGE_DATA_DIR/claude-plans.json`, and reports it with the routing order, so
-  every browser can tell two logins of one address apart.
 - **Usage page** at `/usage` (`apps/web/src/features/usage`): a 90-day heat map
   (requests, requests at once, cache hits or failures), then for the chosen range
   requests at once, latency, cache hit rate with savings, failure rate with reasons,

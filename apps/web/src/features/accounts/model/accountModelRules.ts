@@ -11,9 +11,7 @@ export type AccountModelExclusionPriority = 'merge' | 'override' | 'unknown';
 // through v8.0.32; v8.0.33+ gives nonempty credential exclusions priority over global
 // exclusions, and an empty credential list inherits them. Custom builds stay unknown.
 const CPA_RELEASE_VERSION_PATTERN = /^v?(\d+)\.(\d+)\.(\d+)$/i;
-const CPA_GIT_DESCRIBE_VERSION_PATTERN = /^v?(\d+)\.(\d+)\.(\d+)-(\d+)-g([0-9a-f]+)(?:-dirty)?$/i;
-// The CPAMP demo reports `<release>-demo` and emulates that release.
-const CPAMP_DEMO_VERSION_PATTERN = /^v?(\d+)\.(\d+)\.(\d+)-demo$/i;
+const CPA_GIT_DESCRIBE_VERSION_PATTERN = /^v?(\d+)\.(\d+)\.(\d+)-(\d+)-g([0-9a-f]+)(-dirty)?$/i;
 const FIRST_VERIFIED_MERGE_VERSION = [6, 10, 8] as const;
 const LAST_MERGE_VERSION = [8, 0, 32] as const;
 
@@ -30,18 +28,20 @@ export const getAccountModelExclusionPriority = (
 ): AccountModelExclusionPriority => {
   const normalizedVersion = serverVersion?.trim() ?? '';
   const describeMatch = normalizedVersion.match(CPA_GIT_DESCRIBE_VERSION_PATTERN);
-  const match =
-    describeMatch ??
-    normalizedVersion.match(CPA_RELEASE_VERSION_PATTERN) ??
-    normalizedVersion.match(CPAMP_DEMO_VERSION_PATTERN);
+  const match = describeMatch ?? normalizedVersion.match(CPA_RELEASE_VERSION_PATTERN);
   if (!match) return 'unknown';
   const version = match.slice(1, 4).map((segment) => Number.parseInt(segment, 10));
   if (compareVersion(version, FIRST_VERIFIED_MERGE_VERSION) < 0) return 'unknown';
   const comparison = compareVersion(version, LAST_MERGE_VERSION);
   if (comparison > 0) return 'override';
   if (comparison < 0) return 'merge';
-  // Commits after the v8.0.32 tag may or may not include the precedence change.
-  return describeMatch ? 'unknown' : 'merge';
+  // A describe at distance 0 is exactly the v8.0.32 tag; later commits may or may
+  // not include the precedence change, and a dirty worktree cannot prove the build
+  // matches the tag bytes at all.
+  if (!describeMatch) return 'merge';
+  if (Number.parseInt(describeMatch[4], 10) !== 0) return 'unknown';
+  // A dirty worktree cannot prove the build matches the v8.0.32 tag bytes.
+  return normalizedVersion.toLowerCase().endsWith('-dirty') ? 'unknown' : 'merge';
 };
 
 export type AccountModelRuleScope =
@@ -364,9 +364,7 @@ export const buildAccountModelRuleProjection = ({
   });
 
   const knownRuleModelIds = new Set(
-    rows
-      .filter((row) => row.ruleModelIdResolved)
-      .map((row) => normalizeModelId(row.ruleModelId))
+    rows.filter((row) => row.ruleModelIdResolved).map((row) => normalizeModelId(row.ruleModelId))
   );
   const isAdvancedRule = (rule: string) =>
     rule.includes('*') || !knownRuleModelIds.has(normalizeModelId(rule));

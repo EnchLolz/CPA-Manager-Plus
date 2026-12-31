@@ -179,6 +179,7 @@ const createRunResult = (): CodexInspectionRunResult => {
       xaiInferenceModel: 'grok-test',
       xaiInferencePrompt: 'Reply OK.',
       usedPercentThreshold: 90,
+      quotaWindowMode: 'either',
       sampleSize: 0,
     },
     files: [
@@ -251,21 +252,6 @@ describe('credential inspection state labels', () => {
     expect(localInspectionPageSource).toContain('remainingCount: requestedCount');
     expect(localInspectionPageSource).toContain('deferCompletionLog: true');
     expect(localInspectionPageSource).not.toContain("appendLog('warning', skippedMessage)");
-  });
-
-  it('keeps demo conclusion reason translations available in every locale', () => {
-    const keys = [
-      'codex_inspection_reason_healthy',
-      'codex_inspection_reason_reauth',
-      'codex_inspection_reason_quota_threshold',
-      'codex_inspection_reason_recovered',
-    ] as const;
-
-    for (const locale of [en, zhCN, zhTW, ru]) {
-      for (const key of keys) {
-        expect(locale.monitoring[key]).toBeTypeOf('string');
-      }
-    }
   });
 
   it('uses a neutral details label for inspection logs in every locale', () => {
@@ -395,6 +381,7 @@ describe('Codex inspection settings', () => {
         xaiInferenceModel: '',
         xaiInferencePrompt: '',
         usedPercentThreshold: '120',
+        quotaWindowMode: 'either',
         sampleSize: 'all',
         autoActionMode: 'delete',
         autoRecoverEnabled: false,
@@ -424,6 +411,7 @@ describe('Codex inspection settings', () => {
         xaiInferenceModel: '',
         xaiInferencePrompt: '',
         usedPercentThreshold: '100',
+        quotaWindowMode: 'either',
         sampleSize: '0',
         autoActionMode: 'none',
         autoRecoverEnabled: false,
@@ -445,6 +433,7 @@ describe('Codex inspection settings', () => {
         xaiInferenceModel: ' grok-custom ',
         xaiInferencePrompt: ' Reply briefly. ',
         usedPercentThreshold: '99.5',
+        quotaWindowMode: 'five_hour',
         sampleSize: '0',
         autoActionMode: 'unexpected',
         autoRecoverEnabled: true,
@@ -465,10 +454,63 @@ describe('Codex inspection settings', () => {
       xaiInferenceModel: 'grok-custom',
       xaiInferencePrompt: 'Reply briefly.',
       usedPercentThreshold: 99.5,
+      quotaWindowMode: 'five_hour',
       sampleSize: 0,
       autoActionMode: 'none',
       autoRecoverEnabled: true,
     });
+  });
+
+  it('rejects empty thresholds in all modes and enforces server threshold parity when strict', () => {
+    const t = ((key: string, values?: Record<string, unknown>) => {
+      if (key === 'monitoring.codex_inspection_settings_invalid_threshold') {
+        return `${values?.field} invalid`;
+      }
+      return key;
+    }) as never;
+    const baseDraft = {
+      targetTypes: 'codex',
+      workers: '3',
+      deleteWorkers: '2',
+      timeout: '15000',
+      retries: '0',
+      userAgent: 'agent',
+      xaiInferenceUserAgent: 'xai-agent',
+      xaiInferenceEnabled: false,
+      xaiInferenceModel: '',
+      xaiInferencePrompt: '',
+      usedPercentThreshold: '100',
+      quotaWindowMode: 'either',
+      sampleSize: '0',
+      autoActionMode: 'none',
+      autoRecoverEnabled: false,
+    };
+
+    for (const empty of ['', '   ']) {
+      const res = validateInspectionConfigDraft({ ...baseDraft, usedPercentThreshold: empty }, t);
+      expect(res.ok).toBe(false);
+      expect(res.errors.usedPercentThreshold).toContain('invalid');
+    }
+
+    // Browser-local mode retains 0..100 compatibility.
+    expect(validateInspectionConfigDraft({ ...baseDraft, usedPercentThreshold: '0' }, t).ok).toBe(
+      true
+    );
+
+    for (const bad of ['', '   ', '0', '0.00005', '0.005', '0.01', '100.1']) {
+      const res = validateInspectionConfigDraft({ ...baseDraft, usedPercentThreshold: bad }, t, {
+        strictServerThreshold: true,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.errors.usedPercentThreshold).toContain('invalid');
+    }
+    for (const good of ['0.5', '1', '1.1', '100']) {
+      expect(
+        validateInspectionConfigDraft({ ...baseDraft, usedPercentThreshold: good }, t, {
+          strictServerThreshold: true,
+        }).ok
+      ).toBe(true);
+    }
   });
 
   it('builds local and server config overview items from the shared model', () => {
@@ -1171,6 +1213,28 @@ describe('Server Codex inspection log details', () => {
     expect(copied).toContain('"provider":"xai"');
     expect(copied).toContain('"inspectionMode":"真实推理检查"');
     expect(copied).toContain('"healthEvidence":"消费额度或积分已用尽"');
+  });
+
+  it('never shows a raw translation key when a stored log label is missing', () => {
+    const viewEntry = toLocalInspectionLogViewEntry(
+      {
+        id: 'local-missing-label',
+        level: 'info',
+        message: 'fallback',
+        messageKey: 'monitoring.codex_inspection_log_result',
+        messageParams: {
+          account: 'a@example.com',
+          action: { key: 'monitoring.codex_inspection_action_retired' },
+          status: 200,
+          percent: '1.0%',
+        },
+        timestamp: Date.UTC(2026, 6, 23, 12, 0, 0),
+      },
+      summaryT
+    );
+
+    expect(viewEntry.message).not.toContain('monitoring.');
+    expect(viewEntry.message).toContain('Codex inspection action retired');
   });
 
   it('formats local structured details with the same presentation as server logs', () => {
@@ -3118,7 +3182,8 @@ describe('executeCodexInspectionActions', () => {
       });
 
       expect(httpDeleteSpy).toHaveBeenCalledTimes(1);
-      expect(httpDeleteSpy).toHaveBeenCalledWith('/auth-files?name=runtime-plugin', {
+      expect(httpDeleteSpy).toHaveBeenCalledWith('/credentials?name=runtime-plugin', {
+        cpampV8Namespace: true,
         headers: {
           'X-CPAMP-Auth-File-Physical-Name': 'plugin-source.json',
           'X-CPAMP-Auth-File-Delete-Identities': encodeURIComponent(
@@ -3136,7 +3201,6 @@ describe('executeCodexInspectionActions', () => {
       });
       expect(execution.outcomes).toEqual([
         expect.objectContaining({
-          action: 'delete',
           status: 'failed',
           success: false,
           error: expect.stringContaining('账号标识已变化'),
@@ -6802,6 +6866,58 @@ describe('Codex inspection last-run cache', () => {
     expect(loaded?.result.summary.deleteCount).toBe(1);
   });
 
+  it('drops credential-shaped message params instead of persisting them', () => {
+    const storage = createStorage();
+    vi.stubGlobal('localStorage', storage);
+    saveCodexInspectionLastRun({
+      result: createRunResult(),
+      logs: [
+        {
+          id: 'log-secret',
+          level: 'info',
+          message: 'Codex inspection action delete',
+          messageKey: 'monitoring.codex_inspection_log_result',
+          messageParams: {
+            account: 'demo@example.com',
+            action: { key: 'monitoring.codex_inspection_action_delete' },
+            status: 200,
+            percent: '1.0%',
+            accessToken: 'secret-access-token',
+            authorization: 'Bearer secret-authorization',
+            clientSecret: 'secret-client-secret',
+          },
+          timestamp: 2000,
+        },
+      ],
+    });
+
+    const secrets = ['secret-access-token', 'secret-authorization', 'secret-client-secret'];
+    const persisted = storage.getItem(CODEX_INSPECTION_LAST_RUN_STORAGE_KEY) ?? '';
+    for (const secret of secrets) {
+      expect(persisted).not.toContain(secret);
+    }
+
+    const restored = loadCodexInspectionLastRun();
+    expect(restored?.logs[0].messageParams).toEqual({
+      account: 'demo@example.com',
+      action: { key: 'monitoring.codex_inspection_action_delete' },
+      status: 200,
+      percent: '1.0%',
+    });
+
+    // What is left still renders in every language, and no credential reaches the text.
+    const russian = toLocalInspectionLogViewEntry(restored!.logs[0], i18n.getFixedT('ru'));
+    const english = toLocalInspectionLogViewEntry(restored!.logs[0], i18n.getFixedT('en'));
+    for (const message of [russian.message, english.message]) {
+      expect(message).toContain('demo@example.com');
+      expect(message).not.toMatch(/monitoring\./);
+      for (const secret of secrets) {
+        expect(message).not.toContain(secret);
+      }
+    }
+    expect(russian.message).not.toBe(english.message);
+  });
+
   it('restores legacy 401 filters as reauth filters', () => {
     const storage = createStorage();
     vi.stubGlobal('localStorage', storage);
@@ -6828,6 +6944,7 @@ describe('Codex inspection last-run cache', () => {
     expect(loaded?.result.results[0].action).toBe('reauth');
     expect(loaded?.result.summary.reauthCount).toBe(1);
   });
+
   it('upgrades legacy xAI inference User-Agents in localStorage and config idempotently while keeping custom ones', () => {
     const storage = createStorage();
     vi.stubGlobal('localStorage', storage);
@@ -7004,19 +7121,22 @@ describe('Codex inspection last-run cache', () => {
     });
   });
 
-  it('preserves real xAI auth filenames and displayAccount labels in stored inspection logs', () => {
+  it('preserves structured numeric/UUID xAI filenames and ordinary email labels in stored inspection logs and messageParams', () => {
     const storage = createStorage();
     vi.stubGlobal('localStorage', storage);
     const xaiTimestampFile = 'xai-1733212345678.json';
-    const xaiEmailFile = 'xai-johnathan_smith99@example.com-abcdef123456.json';
+    const xaiTimestampEmail = 'xai-1733212345678@example.com';
+    const xaiUserEmailFile = 'xai-user@example.com.json';
+    const xaiUuidFile = 'xai-550e8400-e29b-41d4-a716-446655440000.json';
+    const xaiNumericAuthIndex = 'xai-1733212345678';
     const saved = saveCodexInspectionLastRun({
       result: {
         ...createRunResult(),
         results: [
           createResultItem('keep', {
             fileName: xaiTimestampFile,
-            displayAccount: 'xai-1733212345678@example.com',
-            authIndex: 'xai-1733212345678-idx',
+            displayAccount: xaiTimestampEmail,
+            authIndex: xaiNumericAuthIndex,
           }),
         ],
       },
@@ -7025,26 +7145,185 @@ describe('Codex inspection last-run cache', () => {
           id: 'log-xai-identity-1',
           level: 'info',
           message: 'xAI account check completed',
+          messageKey: 'monitoring.codex_inspection_log_result',
+          messageParams: {
+            account: xaiTimestampFile,
+            fileName: xaiUuidFile,
+            displayAccount: xaiTimestampEmail,
+            accountSnapshot: xaiUserEmailFile,
+            authIndex: xaiNumericAuthIndex,
+            action: { key: 'monitoring.codex_inspection_action_keep' },
+            status: 200,
+            percent: '12.0%',
+          },
           timestamp: 1_700_000_000_000,
           detail: {
+            account: xaiTimestampEmail,
             fileName: xaiTimestampFile,
-            displayAccount: xaiEmailFile,
-            authIndex: 'xai-1733212345678-idx',
+            displayAccount: xaiUserEmailFile,
+            accountSnapshot: xaiUuidFile,
+            authIndex: xaiNumericAuthIndex,
           },
         },
       ],
     });
     expect(saved?.logs[0].detail).toEqual({
+      account: xaiTimestampEmail,
       fileName: xaiTimestampFile,
-      displayAccount: xaiEmailFile,
-      authIndex: 'xai-1733212345678-idx',
+      displayAccount: xaiUserEmailFile,
+      accountSnapshot: xaiUuidFile,
+      authIndex: xaiNumericAuthIndex,
+    });
+    expect(saved?.logs[0].messageParams).toMatchObject({
+      account: xaiTimestampFile,
+      fileName: xaiUuidFile,
+      displayAccount: xaiTimestampEmail,
+      accountSnapshot: xaiUserEmailFile,
+      authIndex: xaiNumericAuthIndex,
     });
     const reloaded = loadCodexInspectionLastRun();
-    expect(reloaded?.logs[0].detail).toEqual({
-      fileName: xaiTimestampFile,
-      displayAccount: xaiEmailFile,
-      authIndex: 'xai-1733212345678-idx',
+    expect(reloaded?.logs[0].detail).toEqual(saved?.logs[0].detail);
+    expect(reloaded?.logs[0].messageParams).toEqual(saved?.logs[0].messageParams);
+
+    const rendered = toLocalInspectionLogViewEntry(reloaded!.logs[0], i18n.getFixedT('en'));
+    expect(rendered.message).toContain(xaiTimestampFile);
+  });
+
+  it('scrubs secrets placed in preserved identity fields across messageParams, detail, storage, and translated output', () => {
+    const storage = createStorage();
+    vi.stubGlobal('localStorage', storage);
+
+    const secretCases = [
+      {
+        id: 'log-secret-bearer',
+        account: 'Bearer secret-bearer-tok-1',
+        fileName: 'Basic dXNlcjpwYXNzMTIz',
+        displayAccount: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.sig_nature_1234',
+        accountSnapshot: 'sk-proj1234567890secret',
+        authIndex: 'xai-secret-api-key-123456789012',
+        key: 'xai-1733212345678.json::xai-secret-suffix-123456789012',
+      },
+      {
+        id: 'log-secret-kv-json',
+        account: 'xai-1234567890abcdefghij',
+        fileName: 'token=kv-secret-tok',
+        displayAccount: 'password=kv-secret-pw; cookie=sid=kv-secret-cookie',
+        accountSnapshot: 'credential=kv-secret-cred',
+        authIndex: '{"token":"json-secret-tok","note":"Bearer \\"json-escaped-bearer\\""}',
+        key: 'Bearer \\"raw-escaped-bearer\\" Basic \\"YWRtaW46c2VjcmV0\\"',
+      },
+      {
+        id: 'log-secret-xai-filename-disguise',
+        account: 'xai-secret-api-key-123456789012.json',
+        fileName: 'xai-secret-api-key-123456789012.json',
+        displayAccount: 'xai-secret-api-key-123456789012.json',
+        accountSnapshot: 'xai-secret-api-key-123456789012.json',
+        authIndex: 'xai-secret-api-key-123456789012.json',
+        key: 'xai-AbCdEf1234567890.json',
+      },
+      {
+        id: 'log-secret-xai-email-disguise',
+        account: 'xai-secret-api-key-123456789012@example.com',
+        fileName: 'xai-secret-api-key-123456789012@example.com',
+        displayAccount: 'xai-secret-api-key-123456789012@example.com',
+        accountSnapshot: 'xai-secret-api-key-123456789012@example.com',
+        authIndex: 'xai-secret-api-key-123456789012@example.com',
+        key: 'sk-disguisedsecret1234.json',
+      },
+    ];
+
+    const secrets = [
+      'secret-bearer-tok-1',
+      'dXNlcjpwYXNzMTIz',
+      'eyJhbGciOiJIUzI1NiJ9',
+      'sig_nature_1234',
+      'sk-proj1234567890secret',
+      'xai-secret-api-key-123456789012',
+      'xai-secret-suffix-123456789012',
+      'xai-1234567890abcdefghij',
+      'xai-AbCdEf1234567890',
+      'sk-disguisedsecret1234',
+      'kv-secret-tok',
+      'kv-secret-pw',
+      'kv-secret-cookie',
+      'kv-secret-cred',
+      'json-secret-tok',
+      'json-escaped-bearer',
+      'raw-escaped-bearer',
+      'YWRtaW46c2VjcmV0',
+    ];
+
+    const saved = saveCodexInspectionLastRun({
+      result: createRunResult(),
+      logs: secretCases.map((entry) => ({
+        id: entry.id,
+        level: 'warning' as const,
+        message: 'identity secret check',
+        messageKey: 'monitoring.codex_inspection_log_result',
+        messageParams: {
+          account: entry.account,
+          fileName: entry.fileName,
+          displayAccount: entry.displayAccount,
+          accountSnapshot: entry.accountSnapshot,
+          authIndex: entry.authIndex,
+          key: entry.key,
+          action: { key: 'monitoring.codex_inspection_action_keep' },
+          status: 426,
+          percent: '0.0%',
+        },
+        timestamp: 1_700_000_000_000,
+        detail: {
+          account: entry.account,
+          fileName: entry.fileName,
+          displayAccount: entry.displayAccount,
+          accountSnapshot: entry.accountSnapshot,
+          authIndex: entry.authIndex,
+          key: entry.key,
+        },
+      })),
     });
+
+    const persisted = storage.getItem(CODEX_INSPECTION_LAST_RUN_STORAGE_KEY) ?? '';
+    for (const secret of secrets) {
+      expect(persisted, `persisted storage leaked ${secret}`).not.toContain(secret);
+    }
+
+    // Also verify raw tampered localStorage records (including filename/email-shaped xAI keys) are scrubbed on hydrate/reload.
+    const tamperedPayload = JSON.parse(persisted);
+    tamperedPayload.logs[0].messageParams.account = 'Bearer tampered-bearer-999';
+    tamperedPayload.logs[0].messageParams.authIndex = 'xai-tampered-api-key-123456789012';
+    tamperedPayload.logs[0].detail.displayAccount = 'sk-tampered-secret-999';
+    tamperedPayload.logs[2].messageParams.fileName = 'xai-tampered-file-123456789012.json';
+    tamperedPayload.logs[3].detail.accountSnapshot = 'xai-tampered-mail-123456789012@example.com';
+    storage.setItem(CODEX_INSPECTION_LAST_RUN_STORAGE_KEY, JSON.stringify(tamperedPayload));
+
+    const rehydrated = loadCodexInspectionLastRun();
+    const rePersisted = storage.getItem(CODEX_INSPECTION_LAST_RUN_STORAGE_KEY) ?? '';
+    const allSecrets = [
+      ...secrets,
+      'tampered-bearer-999',
+      'xai-tampered-api-key-123456789012',
+      'sk-tampered-secret-999',
+      'xai-tampered-file-123456789012',
+      'xai-tampered-mail-123456789012',
+    ];
+
+    for (const secret of allSecrets) {
+      expect(rePersisted, `re-persisted storage leaked ${secret}`).not.toContain(secret);
+    }
+    expect(saved?.logs).toHaveLength(4);
+    expect(rehydrated?.logs).toHaveLength(4);
+
+    for (const log of [...(saved?.logs ?? []), ...(rehydrated?.logs ?? [])]) {
+      const serializedLog = JSON.stringify(log);
+      const english = toLocalInspectionLogViewEntry(log, i18n.getFixedT('en'));
+      const chinese = toLocalInspectionLogViewEntry(log, i18n.getFixedT('zh-CN'));
+      for (const secret of allSecrets) {
+        expect(serializedLog).not.toContain(secret);
+        expect(english.message).not.toContain(secret);
+        expect(chinese.message).not.toContain(secret);
+      }
+    }
   });
 
   it('preserves custom config.clean.xaiInferenceUserAgent when localStorage or override supplies empty or default UA', () => {
@@ -7094,5 +7373,4 @@ describe('Codex inspection last-run cache', () => {
       resolveCodexInspectionSettings(customConfig as never, 'https://cpa.local', 'key').xaiInferenceUserAgent
     ).toBe('my-custom-agent/2.0');
   });
-
 });

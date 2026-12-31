@@ -11,14 +11,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 )
 
 const (
-	WALCheckpointModePending  = "pending"
-	WALCheckpointModePassive  = "passive"
-	WALCheckpointModeTruncate = "truncate"
-
-	WALJournalSizeLimitBytes = int64(256 << 20)
+	WALCheckpointModePending    = "pending"
+	WALCheckpointModePassive    = "passive"
+	WALCheckpointModeTruncate   = "truncate"
+	WALCheckpointModeUnobserved = "unobserved"
+	WALJournalSizeLimitBytes    = int64(256 << 20)
 
 	defaultWALMaintenanceInterval = 30 * time.Second
 	// PASSIVE checkpoints do not wait for readers or writers, but draining an
@@ -89,6 +91,24 @@ type WALMaintenance struct {
 
 func NewWALMaintenance(path string) (*WALMaintenance, error) {
 	return newWALMaintenance(path, walMaintenanceOptions{})
+}
+
+// InspectDatabaseFiles returns a point-in-time file-size snapshot for path
+// without opening an additional SQLite connection.
+func InspectDatabaseFiles(path string) WALMaintenanceSnapshot {
+	files, fileErr := readDatabaseFileStats(path)
+	checkpoint := WALCheckpointSnapshot{Mode: WALCheckpointModeUnobserved}
+	if fileErr != nil {
+		checkpoint.Error = fileErr.Error()
+	}
+	return WALMaintenanceSnapshot{
+		DatabaseBytes:         files.DatabaseBytes,
+		WALBytes:              files.WALBytes,
+		SHMBytes:              files.SHMBytes,
+		TotalBytes:            files.TotalBytes,
+		JournalSizeLimitBytes: WALJournalSizeLimitBytes,
+		Checkpoint:            checkpoint,
+	}
 }
 
 func newWALMaintenance(path string, options walMaintenanceOptions) (*WALMaintenance, error) {
@@ -228,9 +248,17 @@ func (m *WALMaintenance) runWithTimeout(parent context.Context) {
 }
 
 func (m *WALMaintenance) runOnce(ctx context.Context) {
+	if middleware.IsProcessStartupWriteFreezeActive() {
+		return
+	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return
+	}
+	defer done()
+
 	m.runMu.Lock()
 	defer m.runMu.Unlock()
-
 	startedAt := time.Now()
 	executedAt := m.options.now()
 	checkpoint := WALCheckpointSnapshot{

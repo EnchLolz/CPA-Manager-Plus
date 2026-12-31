@@ -7,22 +7,35 @@ import (
 	"sync"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	codexinspectionservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/codexinspection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
 type CodexInspectionWorker struct {
-	store   *store.Store
-	service *codexinspectionservice.Service
-	mu      sync.Mutex
-	cancel  context.CancelFunc
-	done    chan struct{}
-	started bool
+	store        *store.Store
+	service      *codexinspectionservice.Service
+	mu           sync.Mutex
+	cancel       context.CancelFunc
+	done         chan struct{}
+	started      bool
+	initialDelay time.Duration
 }
 
 func NewCodexInspectionWorker(store *store.Store, service *codexinspectionservice.Service) *CodexInspectionWorker {
 	return &CodexInspectionWorker{store: store, service: service}
+}
+func (w *CodexInspectionWorker) SetInitialDelay(d time.Duration) {
+	if w == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	w.mu.Lock()
+	w.initialDelay = d
+	w.mu.Unlock()
 }
 
 func (w *CodexInspectionWorker) Start(ctx context.Context) {
@@ -84,6 +97,30 @@ func (w *CodexInspectionWorker) StopAndWait(ctx context.Context) error {
 }
 
 func (w *CodexInspectionWorker) run(ctx context.Context) {
+	w.mu.Lock()
+	initialDelay := w.initialDelay
+	w.mu.Unlock()
+	if initialDelay > 0 {
+		if ctx.Err() != nil {
+			return
+		}
+		delayTimer := time.NewTimer(initialDelay)
+		select {
+		case <-ctx.Done():
+			if !delayTimer.Stop() {
+				select {
+				case <-delayTimer.C:
+				default:
+				}
+			}
+			return
+		case <-delayTimer.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+	}
+
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
@@ -99,10 +136,23 @@ func (w *CodexInspectionWorker) run(ctx context.Context) {
 }
 
 func (w *CodexInspectionWorker) tick(ctx context.Context) {
+	w.processNext(ctx)
+}
+
+func (w *CodexInspectionWorker) processNext(ctx context.Context) {
+	if w == nil || w.service == nil {
+		return
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if middleware.IsProcessTrialHoldActive() {
+		return
+	}
 	if err := w.service.Recover(ctx); err != nil {
+		if errors.Is(err, codexinspectionservice.ErrTrialHoldActive) {
+			return
+		}
 		if ctx.Err() == nil {
 			log.Printf("recover stale codex inspection runs: %v", err)
 		}
@@ -136,13 +186,15 @@ func (w *CodexInspectionWorker) tick(ctx context.Context) {
 	if err := ctx.Err(); err != nil {
 		return
 	}
-	// Start already owns the long-running execution goroutine. Keeping lease
-	// acquisition in the worker loop means StopAndWait can account for every
-	// scheduler start attempt before SQLite is closed.
-	if _, err := w.service.Start(ctx, codexinspectionservice.RunRequest{
+	// Start acquires and transfers its own BeginBackgroundMutation lease inside
+	// startRun -> runTask through the final SQLite write, fencing both manual
+	// HTTP runs and scheduled worker runs uniformly without double-counting.
+	_, err = w.service.Start(ctx, codexinspectionservice.RunRequest{
 		TriggerType: model.CodexInspectionTriggerScheduled,
 		TriggerKey:  triggerKey,
-	}); err != nil &&
+	})
+	if err != nil &&
+		!errors.Is(err, codexinspectionservice.ErrTrialHoldActive) &&
 		!errors.Is(err, codexinspectionservice.ErrRunAlreadyActive) &&
 		!errors.Is(err, codexinspectionservice.ErrTriggerAlreadyExists) &&
 		!errors.Is(err, codexinspectionservice.ErrScheduledRunDisabled) &&

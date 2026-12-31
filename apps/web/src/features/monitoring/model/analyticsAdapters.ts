@@ -26,16 +26,18 @@ import {
   type UsageDetailWithEndpoint,
 } from '@/utils/usage';
 import {
+  buildMonitoringSourceDisplay,
   formatApiKeyHashLabel,
   joinUnique,
   maskAuthIndex,
   maskEmailLike,
   readString,
-} from './base';
-import { sanitizeApiKeyDisplayText, type ApiKeyDisplayInfo } from './apiKeys';
+  resolveApiKeyDisplayName,
+  sanitizeApiKeyDisplayText,
+  type ApiKeyDisplayInfo,
+} from '@/entities/monitoring';
 import { buildMonitoringAccountRowId, normalizeMonitoringProvider } from './accountIdentity';
 import { buildDayLabel, buildHourLabel, buildLocalDayKey, padNumber } from './range';
-import { buildMonitoringSourceDisplay } from './sourceDisplay';
 import type {
   MonitoringAccountModelSpendRow,
   MonitoringAccountRow,
@@ -101,6 +103,17 @@ const buildSourceKeysFromAnalyticsIdentity = (
 
 const normalizeFilterText = (value: string | null | undefined) =>
   readString(value).trim().toLowerCase();
+
+export const normalizeScopeProvider = (value: string | null | undefined) => {
+  const normalized = normalizeFilterText(value).replace(/_/g, '-');
+  if (normalized === 'x-ai' || normalized === 'grok') return 'xai';
+  if (normalized === 'gemini-interactions') return 'interactions';
+  if (normalized === 'vertex-compat') return 'vertex';
+  if (normalized === 'openai' || normalized === 'openai-compatibility' || normalized.startsWith('openai-compatible-')) {
+    return 'openai-compatibility';
+  }
+  return normalized;
+};
 
 const ACCOUNT_FILTER_PREFIXES = {
   auth: 'auth:',
@@ -315,16 +328,12 @@ const addFilterValueConstraint = (
   return constrained.length > 0 ? constrained : [NO_MATCH_FILTER_VALUE];
 };
 
-const addProviderFilterConstraint = (
-  current: string[] | undefined,
-  value: string
-): string[] => {
+const addProviderFilterConstraint = (current: string[] | undefined, value: string): string[] => {
   const trimmed = value.trim();
-  if (!current || current.length === 0) {
-    return trimmed ? [trimmed] : [];
-  }
-  const normalizedValue = normalizeFilterText(trimmed);
-  const constrained = current.filter((item) => normalizeFilterText(item) === normalizedValue);
+  if (!trimmed) return current ?? [];
+  const normalized = normalizeScopeProvider(trimmed);
+  if (!current || current.length === 0) return [trimmed];
+  const constrained = current.filter((item) => normalizeScopeProvider(item) === normalized);
   return constrained.length > 0 ? constrained : [NO_MATCH_FILTER_VALUE];
 };
 
@@ -339,7 +348,18 @@ export const buildAnalyticsFilters = (
   if (isActiveFilterValue(scopeFilters.model)) {
     filters.models = [scopeFilters.model!.trim()];
   }
-  if (isActiveFilterValue(scopeFilters.apiKeyHash)) {
+  const normalizedApiKeyHashes = Array.isArray(scopeFilters.apiKeyHashes)
+    ? Array.from(
+        new Set(
+          scopeFilters.apiKeyHashes
+            .map((value) => (typeof value === 'string' ? value.trim().toLowerCase() : ''))
+            .filter(Boolean)
+        )
+      )
+    : [];
+  if (normalizedApiKeyHashes.length > 0) {
+    filters.api_key_hashes = normalizedApiKeyHashes;
+  } else if (isActiveFilterValue(scopeFilters.apiKeyHash)) {
     filters.api_key_hashes = [scopeFilters.apiKeyHash!.trim().toLowerCase()];
   }
   if (isActiveFilterValue(scopeFilters.authFile)) {
@@ -350,6 +370,12 @@ export const buildAnalyticsFilters = (
   }
   if (isActiveFilterValue(scopeFilters.requestType)) {
     filters.request_types = [scopeFilters.requestType!.trim()];
+  }
+  if (isActiveFilterValue(scopeFilters.clientCategory)) {
+    filters.client_category = scopeFilters.clientCategory!.trim();
+  }
+  if (isActiveFilterValue(scopeFilters.failCode)) {
+    filters.fail_code = scopeFilters.failCode!.trim();
   }
   if (scopeFilters.status === 'success') {
     filters.include_failed = false;
@@ -412,10 +438,7 @@ export const buildAnalyticsFilters = (
     }
   }
   if (isActiveFilterValue(scopeFilters.provider)) {
-    filters.providers = addProviderFilterConstraint(
-      filters.providers,
-      scopeFilters.provider!.trim()
-    );
+    filters.providers = addProviderFilterConstraint(filters.providers, scopeFilters.provider!.trim());
   }
   if (isActiveFilterValue(scopeFilters.channel)) {
     const channel = scopeFilters.channel!.trim();
@@ -754,18 +777,27 @@ export const buildApiKeyRowsFromAnalytics = (
           authProviderSnapshot: row.auth_provider_snapshot,
           channel: channelNames[0],
         },
-        { authMetaMap, authFileMap, sourceInfoMap, channelByAuthIndex }
+        { authMetaMap, authFileMap, sourceInfoMap, channelByAuthIndex, apiKeyDisplayMap }
       );
       const apiKeyDisplay = apiKeyDisplayMap.get(apiKeyHash);
       const fallbackApiKeyLabel = formatApiKeyHashLabel(apiKeyHash);
       const apiKeyLabel = sanitizeApiKeyDisplayText(
-        apiKeyDisplay?.label || fallbackApiKeyLabel,
+        apiKeyDisplay?.label || apiKeyDisplay?.maskedPreview || fallbackApiKeyLabel,
         fallbackApiKeyLabel
       );
-      const apiKeyMasked = sanitizeApiKeyDisplayText(
-        apiKeyDisplay?.masked || apiKeyLabel,
-        apiKeyLabel
+      const apiKeyMasked =
+        readString(apiKeyDisplay?.maskedPreview) ||
+        sanitizeApiKeyDisplayText(apiKeyDisplay?.masked || apiKeyLabel, apiKeyLabel);
+      const apiKeyDisplayName = apiKeyDisplay
+        ? resolveApiKeyDisplayName(apiKeyDisplay)
+        : apiKeyLabel;
+      const apiKeyIsRevoked = Boolean(
+        apiKeyDisplay?.isRevoked || apiKeyDisplay?.lifecycle === 'superseded'
       );
+      const apiKeyIsRotated =
+        !apiKeyIsRevoked &&
+        Boolean(apiKeyDisplay?.isRotated || apiKeyDisplay?.lifecycle === 'rotated');
+      const apiKeyLifecycle = apiKeyDisplay?.lifecycle;
       const isUnknown = !apiKeyHash;
 
       return {
@@ -773,6 +805,10 @@ export const buildApiKeyRowsFromAnalytics = (
         apiKeyHash,
         apiKeyLabel: isUnknown ? '' : apiKeyLabel,
         apiKeyMasked: isUnknown ? '' : apiKeyMasked,
+        ...(!isUnknown && apiKeyDisplayName ? { apiKeyDisplayName } : {}),
+        ...(!isUnknown && apiKeyIsRevoked ? { apiKeyIsRevoked } : {}),
+        ...(!isUnknown && apiKeyIsRotated ? { apiKeyIsRotated } : {}),
+        ...(!isUnknown && apiKeyLifecycle ? { apiKeyLifecycle } : {}),
         apiKeyCopyValue: isUnknown ? undefined : apiKeyDisplay?.copyValue,
         isUnknown,
         authLabels: uniqueReadableValues([
@@ -882,18 +918,31 @@ export const buildFilterOptionsFromAnalytics = (
       const apiKeyDisplay = apiKeyDisplayMap.get(apiKeyHash);
       const fallbackLabel = formatApiKeyHashLabel(apiKeyHash);
       const apiKeyLabel = sanitizeApiKeyDisplayText(
-        apiKeyDisplay?.label || fallbackLabel,
+        apiKeyDisplay?.label || apiKeyDisplay?.maskedPreview || fallbackLabel,
         fallbackLabel
       );
-      const apiKeyMasked = sanitizeApiKeyDisplayText(
-        apiKeyDisplay?.masked || apiKeyLabel,
-        apiKeyLabel
+      const apiKeyMasked =
+        readString(apiKeyDisplay?.maskedPreview) ||
+        sanitizeApiKeyDisplayText(apiKeyDisplay?.masked || apiKeyLabel, apiKeyLabel);
+      const apiKeyDisplayName = apiKeyDisplay
+        ? resolveApiKeyDisplayName(apiKeyDisplay)
+        : apiKeyLabel;
+      const apiKeyIsRevoked = Boolean(
+        apiKeyDisplay?.isRevoked || apiKeyDisplay?.lifecycle === 'superseded'
       );
+      const apiKeyIsRotated =
+        !apiKeyIsRevoked &&
+        Boolean(apiKeyDisplay?.isRotated || apiKeyDisplay?.lifecycle === 'rotated');
+      const apiKeyLifecycle = apiKeyDisplay?.lifecycle;
       return {
         id: apiKeyHash,
         apiKeyHash,
         apiKeyLabel,
         apiKeyMasked,
+        ...(apiKeyDisplayName ? { apiKeyDisplayName } : {}),
+        ...(apiKeyIsRevoked ? { apiKeyIsRevoked } : {}),
+        ...(apiKeyIsRotated ? { apiKeyIsRotated } : {}),
+        ...(apiKeyLifecycle ? { apiKeyLifecycle } : {}),
         apiKeyCopyValue: apiKeyDisplay?.copyValue,
         isUnknown: false,
         authLabels: [],
@@ -989,7 +1038,8 @@ export const buildFailureRowsFromAnalytics = (
   authMetaMap: Map<string, MonitoringAuthMeta>,
   authFileMap: Map<string, CredentialInfo>,
   sourceInfoMap: ReturnType<typeof buildSourceInfoMap>,
-  channelByAuthIndex: Map<string, MonitoringChannelMeta>
+  channelByAuthIndex: Map<string, MonitoringChannelMeta>,
+  apiKeyDisplayMap?: ReadonlyMap<string, ApiKeyDisplayInfo>
 ): MonitoringFailureRow[] =>
   rows.map((row) => {
     const authIndex = normalizeAuthIndex(row.auth_index) ?? '-';
@@ -1003,7 +1053,7 @@ export const buildFailureRowsFromAnalytics = (
         authLabelSnapshot: row.auth_label_snapshot,
         authProviderSnapshot: row.auth_provider_snapshot,
       },
-      { authMetaMap, authFileMap, sourceInfoMap, channelByAuthIndex }
+      { authMetaMap, authFileMap, sourceInfoMap, channelByAuthIndex, apiKeyDisplayMap }
     );
     return {
       id: `${row.timestamp_ms}-${row.source_hash}-${row.api_key_hash}-${row.model}`,
@@ -1069,6 +1119,7 @@ export const buildUsageDetailsFromAnalyticsEvents = (
       reasoning_effort: readString(item.reasoning_effort),
       service_tier: readString(item.service_tier),
       executor_type: readString(item.executor_type),
+      auth_type: readString(item.auth_type),
       latency_ms: item.latency_ms ?? undefined,
       ttft_ms: item.ttft_ms ?? undefined,
       tokens: {
@@ -1083,6 +1134,8 @@ export const buildUsageDetailsFromAnalyticsEvents = (
       failed: item.failed === true,
       fail_status_code: item.fail_status_code ?? null,
       fail_summary: readString(item.fail_summary),
+      fail_code: readString(item.fail_code),
+      client_category: readString(item.client_category),
       response_metadata: item.response_metadata,
       header_quota_recover_at_ms: item.header_quota_recover_at_ms ?? null,
       header_quota_used_percent: item.header_quota_used_percent ?? null,
@@ -1092,13 +1145,7 @@ export const buildUsageDetailsFromAnalyticsEvents = (
       header_trace_id: readString(item.header_trace_id),
       analytics_model: analyticsModel,
       requested_model: requestedModel,
-      resolved_model: readString(item.resolved_model),
       response_model: readString(item.response_model),
-      session_id: readString(item.session_id),
-      parent_session_id: readString(item.parent_session_id),
-      access_token_sha256: readString(item.access_token_sha256),
-      generate: typeof item.generate === 'boolean' ? item.generate : undefined,
-      stream: typeof item.stream === 'boolean' ? item.stream : undefined,
       __modelName: analyticsModel,
       __requestedModel: requestedModel,
       __resolvedModel: readString(item.resolved_model),

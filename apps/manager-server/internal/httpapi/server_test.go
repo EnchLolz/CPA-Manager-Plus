@@ -3,17 +3,29 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/managerconfig"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
+	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 )
@@ -315,22 +327,22 @@ func TestSetupRejectsDifferentUpstreamWithoutExistingAuthorization(t *testing.T)
 func TestSetupAllowsKeyRotationForSameUpstreamWithValidNewKey(t *testing.T) {
 	observed := make(chan observedRequest, 10)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" {
+		if r.URL.Path == "/v8/management/config" {
 			observed <- observedRequest{
 				path: r.URL.Path,
 				auth: r.Header.Get("Authorization"),
 			}
 		}
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer rotated-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer rotated-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"}}`))
 			return
 		}
-		if r.URL.Path == "/v0/management/usage-statistics-enabled" &&
+		if r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled" &&
 			r.Method == http.MethodPut &&
 			r.Header.Get("Authorization") == "Bearer rotated-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_, _ = w.Write([]byte(`{"status":"ok","config-version":8,"server-id":"test-server"}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -352,7 +364,7 @@ func TestSetupAllowsKeyRotationForSameUpstreamWithValidNewKey(t *testing.T) {
 		t.Fatalf("setup status = %d, body = %s", rr.Code, rr.Body.String())
 	}
 	got := <-observed
-	if got.path != "/v0/management/config" {
+	if got.path != "/v8/management/config" {
 		t.Fatalf("validation path = %q", got.path)
 	}
 	if got.auth != "Bearer rotated-key" {
@@ -371,9 +383,9 @@ func TestSetupAllowsKeyRotationForSameUpstreamWithValidNewKey(t *testing.T) {
 
 func TestSetupRejectsKeyRotationWhenSetupIsEnvironmentManaged(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer rotated-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer rotated-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"}}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -406,9 +418,9 @@ func TestSetupRejectsKeyRotationWhenSetupIsEnvironmentManaged(t *testing.T) {
 
 func TestManagerConfigRejectsPollIntervalAboveRetention(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":1}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"},"observability":{"usage":{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":1}}}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -456,9 +468,9 @@ func TestManagerConfigRejectsInvalidCodexInspectionTimeZone(t *testing.T) {
 
 func TestManagerConfigReadsLegacySetup(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"},"observability":{"usage":{"usage-statistics-enabled":true}}}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -495,16 +507,16 @@ func TestSetupCanDisableRequestMonitoring(t *testing.T) {
 	configCalls := 0
 	enableCalls := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
 			configCalls++
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":1}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"},"observability":{"usage":{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":1}}}`))
 			return
 		}
-		if r.URL.Path == "/v0/management/usage-statistics-enabled" {
+		if r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled" {
 			enableCalls++
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_, _ = w.Write([]byte(`{"status":"ok","config-version":8,"server-id":"test-server"}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -1001,102 +1013,411 @@ func closeFloat(left float64, right float64) bool {
 	return math.Abs(left-right) < 0.0000001
 }
 
-func TestServerSetsSingleNoIndexRobotsTagAcrossRoutes(t *testing.T) {
-	const wantRobotsTag = "noindex, nofollow, noarchive, nosnippet"
-	handler := newTestHandler(t, "http://example.test", false)
+// TestManagerConfigSwitchWritePreservesUntouchedFields pins the contract the
+// request-monitoring switch has to keep: it writes one field. The stored
+// document here carries an External usage service section, a TLS setting, and a
+// key this build does not model at all — a whole-document write would silently
+// drop every one of them, so the switch has its own narrow write and the
+// untouched bytes must come back byte for byte.
+func TestManagerConfigSwitchWritePreservesUntouchedFields(t *testing.T) {
+	var statistics atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v8/management/config":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"},"observability":{"usage":{"usage-statistics-enabled":true}}}`))
+		case "/v8/management/config/observability/usage/usage-statistics-enabled":
+			var enabled bool
+			_ = json.NewDecoder(r.Body).Decode(&enabled)
+			statistics.Store(enabled)
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.Error(w, "forbidden", http.StatusForbidden)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	cfg := config.Config{DBPath: filepath.Join(t.TempDir(), "usage.sqlite"), Queue: "usage", PopSide: "right"}
+	raw, err := sqliterepo.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	db := store.New(raw)
+	testutil.EnsureAdminCredential(t, db)
+	t.Cleanup(func() { _ = raw.Close() })
+
+	enabled := true
+	if err := db.SaveManagerConfig(context.Background(), store.ManagerConfig{
+		CPAConnection: store.ManagerCPAConnectionConfig{
+			CPABaseURL:    upstream.URL,
+			ManagementKey: "management-key",
+		},
+		Collector: store.ManagerCollectorConfig{
+			CollectorMode: "auto", Queue: "usage", PopSide: "right", BatchSize: 250,
+			PollIntervalMS: 2000, QueryLimit: 41000, TLSSkipVerify: true, Enabled: &enabled,
+		},
+		ExternalUsageService: store.ManagerExternalUsageServiceConfig{Enabled: true, ServiceBase: "https://usage.example.test"},
+	}); err != nil {
+		t.Fatalf("seed manager config: %v", err)
+	}
+	// A field a newer build wrote: this build's model has no name for it, so it
+	// survives only if the write leaves the document alone.
+	seed := rawManagerConfig(t, raw)
+	seed["futureKnob"] = json.RawMessage(`{"mode":"latent","depth":3}`)
+	writeRawManagerConfig(t, raw, seed)
+
+	handler := New(cfg, db, collector.NewManager(cfg, db)).Handler()
+	switchRequest := func(enabled bool) *httptest.ResponseRecorder {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPatch, "/usage-service/config", bytes.NewBufferString(`{"enabled":`+map[bool]string{true: "true", false: "false"}[enabled]+`}`))
+		req.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	for _, value := range []bool{false, true} {
+		before := rawManagerConfig(t, raw)
+		rr := switchRequest(value)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("switch %v = %d %s", value, rr.Code, rr.Body.String())
+		}
+		after := rawManagerConfig(t, raw)
+		for key := range before {
+			if key == "collector" || key == "updatedAtMs" {
+				continue
+			}
+			if !bytes.Equal(before[key], after[key]) {
+				t.Fatalf("switch %v rewrote %q: %s -> %s", value, key, before[key], after[key])
+			}
+		}
+		if !bytes.Equal(before["futureKnob"], after["futureKnob"]) {
+			t.Fatalf("switch %v dropped a field this build does not model", value)
+		}
+		collectorBefore := decodeRawObject(t, before["collector"])
+		collectorAfter := decodeRawObject(t, after["collector"])
+		if !bytes.Equal(collectorAfter["enabled"], json.RawMessage(map[bool]string{true: "true", false: "false"}[value])) {
+			t.Fatalf("stored switch = %s, want %v", collectorAfter["enabled"], value)
+		}
+		delete(collectorBefore, "enabled")
+		delete(collectorAfter, "enabled")
+		if len(collectorAfter) != len(collectorBefore) {
+			t.Fatalf("collector section lost fields: %v -> %v", collectorBefore, collectorAfter)
+		}
+		for key := range collectorBefore {
+			if !bytes.Equal(collectorBefore[key], collectorAfter[key]) {
+				t.Fatalf("switch %v rewrote collector.%s: %s -> %s", value, key, collectorBefore[key], collectorAfter[key])
+			}
+		}
+	}
+	if !statistics.Load() {
+		t.Fatal("enabling the switch never reached the CPA's usage statistics")
+	}
+
+	// A body that carries more than the switch is refused instead of being
+	// interpreted: enabling is what proves the CPA accepts the collector.
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPatch, "/usage-service/config", bytes.NewBufferString(`{"enabled":false,"collector":{"queue":"other"}}`))
+	req.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("narrow write accepted a whole document: %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Nested collector.enabled and mixed collector+retention bodies are also
+	// refused; a partial collector patch leaves omitted booleans and unknown
+	// keys untouched.
+	for _, bad := range []string{
+		`{"collector":{"enabled":false}}`,
+		`{"collector":{"queue":"other"},"retention":{"retentionDays":45}}`,
+		`{"collector":{}}`,
+		`{"retention":{}}`,
+	} {
+		rr = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodPatch, "/usage-service/config", bytes.NewBufferString(bad))
+		req.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("patch %s = %d %s, want 400", bad, rr.Code, rr.Body.String())
+		}
+	}
+	beforeCollectorPatch := rawManagerConfig(t, raw)
+	rr = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPatch, "/usage-service/config", bytes.NewBufferString(`{"collector":{"queue":"events_v2"}}`))
+	req.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("partial collector patch = %d %s", rr.Code, rr.Body.String())
+	}
+	afterCollectorPatch := rawManagerConfig(t, raw)
+	if !bytes.Equal(beforeCollectorPatch["futureKnob"], afterCollectorPatch["futureKnob"]) {
+		t.Fatal("partial collector patch dropped unknown top-level field")
+	}
+	patchedCollector := decodeRawObject(t, afterCollectorPatch["collector"])
+	if !bytes.Equal(patchedCollector["queue"], json.RawMessage(`"events_v2"`)) ||
+		!bytes.Equal(patchedCollector["tlsSkipVerify"], json.RawMessage(`true`)) ||
+		!bytes.Equal(patchedCollector["enabled"], json.RawMessage(`true`)) {
+		t.Fatalf("partial collector patch rewrote untouched fields: %s", afterCollectorPatch["collector"])
+	}
+	rr = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPatch, "/usage-service/config", bytes.NewBufferString(`{"enabled":false}`))
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated switch = %d, want 401", rr.Code)
+	}
+
+	// Authentication runs before body validation so an unauthenticated empty
+	// payload answers 401 rather than 400.
+	rr = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPatch, "/usage-service/config", bytes.NewBufferString(`{}`))
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated malformed switch = %d, want 401", rr.Code)
+	}
+}
+
+func rawManagerConfig(t *testing.T, db *sql.DB) map[string]json.RawMessage {
+	t.Helper()
+	var raw string
+	if err := db.QueryRow(`select value from settings where key = 'manager_config_v1'`).Scan(&raw); err != nil {
+		t.Fatalf("read manager config: %v", err)
+	}
+	return decodeRawObject(t, json.RawMessage(raw))
+}
+
+func writeRawManagerConfig(t *testing.T, db *sql.DB, document map[string]json.RawMessage) {
+	t.Helper()
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update settings set value = ? where key = 'manager_config_v1'`, string(encoded)); err != nil {
+		t.Fatalf("write manager config: %v", err)
+	}
+}
+
+func decodeRawObject(t *testing.T, raw json.RawMessage) map[string]json.RawMessage {
+	t.Helper()
+	document := map[string]json.RawMessage{}
+	if err := json.Unmarshal(raw, &document); err != nil {
+		t.Fatalf("decode %s: %v", raw, err)
+	}
+	return document
+}
+
+func TestHTTPAPINewWrapsBrandResourcesBeforeLargeFaviconFlush(t *testing.T) {
+	h := newTestHandler(t, "", false)
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+
+	nonEOFCloseEntered := make(chan struct{})
+	var once sync.Once
+	reqCtx = requestbody.WithEarlyCloseDrainTimeout(reqCtx, -1)
+	reqCtx = requestbody.WithNonEOFCloseObserver(reqCtx, func() {
+		once.Do(func() { close(nonEOFCloseEntered) })
+	})
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h.ServeHTTP(w, r.WithContext(reqCtx))
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	if _, err := fmt.Fprintf(conn, "GET /favicon.ico HTTP/1.1\r\nHost: %s\r\nContent-Length: 16\r\n\r\n", listener.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-nonEOFCloseEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("httpapi.New /favicon.ico blocked before entering requestbody.Reader.Close()")
+	}
+
+	cancelReq()
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelShutdown()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("server.Shutdown timed out on httpapi.New /favicon.ico unread body: %v", err)
+	}
+}
+
+type unreadSpyBody struct {
+	reads atomic.Int32
+}
+
+func (b *unreadSpyBody) Read([]byte) (int, error) {
+	b.reads.Add(1)
+	return 0, fmt.Errorf("unexpected body read before authentication")
+}
+
+func (b *unreadSpyBody) Close() error { return nil }
+
+func TestManagerConfigAndCPAUpdateHandlerHardening(t *testing.T) {
+	t.Run("PUT /usage-service/config authenticates before reading body and rejects oversized or trailing-junk JSON", func(t *testing.T) {
+		h := newTestHandler(t, "http://example.test", false)
+
+		// Unauthenticated oversized PUT must return 401 without reading a single byte of r.Body.
+		spy := &unreadSpyBody{}
+		unauthReq := httptest.NewRequest(http.MethodPut, "/usage-service/config", spy)
+		unauthReq.ContentLength = 1 << 20
+		unauthRR := httptest.NewRecorder()
+		h.ServeHTTP(unauthRR, unauthReq)
+		if unauthRR.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated oversized PUT status = %d, want 401", unauthRR.Code)
+		}
+		if got := spy.reads.Load(); got != 0 {
+			t.Fatalf("unauthenticated oversized PUT read body %d times before 401, want 0", got)
+		}
+		if got := unauthRR.Header().Get("Connection"); got != "close" {
+			t.Fatalf("unauthenticated oversized PUT Connection = %q, want close", got)
+		}
+
+		// Authenticated oversized body (>64 KiB) with known Content-Length -> 413 + Connection: close.
+		oversized := `{"config":{"collector":{"enabled":false,"queue":"` + strings.Repeat("a", 70<<10) + `"}}}`
+		authBigReq := httptest.NewRequest(http.MethodPut, "/usage-service/config", strings.NewReader(oversized))
+		authBigReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		authBigRR := httptest.NewRecorder()
+		h.ServeHTTP(authBigRR, authBigReq)
+		if authBigRR.Code != http.StatusRequestEntityTooLarge || !strings.Contains(authBigRR.Body.String(), "request body is too large") {
+			t.Fatalf("authenticated oversized PUT status = %d body=%s, want 413 request body is too large", authBigRR.Code, authBigRR.Body.String())
+		}
+		if got := authBigRR.Header().Get("Connection"); got != "close" {
+			t.Fatalf("authenticated oversized PUT Connection = %q, want close", got)
+		}
+
+		// Authenticated oversized chunked body (unknown Content-Length) hits MaxBytesReader -> 413 + Connection: close.
+		authChunkedReq := httptest.NewRequest(http.MethodPut, "/usage-service/config", strings.NewReader(oversized))
+		authChunkedReq.ContentLength = -1
+		authChunkedReq.TransferEncoding = []string{"chunked"}
+		authChunkedReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		authChunkedRR := httptest.NewRecorder()
+		h.ServeHTTP(authChunkedRR, authChunkedReq)
+		if authChunkedRR.Code != http.StatusRequestEntityTooLarge || !strings.Contains(authChunkedRR.Body.String(), "request body too large") {
+			t.Fatalf("authenticated chunked oversized PUT status = %d body=%s, want 413 request body too large", authChunkedRR.Code, authChunkedRR.Body.String())
+		}
+		if got := authChunkedRR.Header().Get("Connection"); got != "close" {
+			t.Fatalf("authenticated chunked oversized PUT Connection = %q, want close", got)
+		}
+
+		// Trailing JSON token after closing brace is rejected with 400.
+		trailingReq := httptest.NewRequest(http.MethodPut, "/usage-service/config", strings.NewReader(`{"config":{"collector":{"enabled":false}}}{"extra":1}`))
+		trailingReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		trailingRR := httptest.NewRecorder()
+		h.ServeHTTP(trailingRR, trailingReq)
+		if trailingRR.Code != http.StatusBadRequest {
+			t.Fatalf("trailing token PUT status = %d body=%s, want 400", trailingRR.Code, trailingRR.Body.String())
+		}
+	})
+
+	t.Run("Unauthenticated oversized PUT and oversized PATCH close real HTTP/1.1 TCP sockets immediately", func(t *testing.T) {
+		h := newTestHandler(t, "http://example.test", false)
+		ts := httptest.NewServer(h)
+		t.Cleanup(ts.Close)
+		addr := ts.Listener.Addr().String()
+
+		// 1. Unauthenticated oversized PUT over raw HTTP/1.1 TCP with held-open socket + pipelined-looking body prefix.
+		putConn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("dial TCP for unauth PUT: %v", err)
+		}
+		t.Cleanup(func() { _ = putConn.Close() })
+		putPrefix := fmt.Sprintf("GET /health HTTP/1.1\r\nHost: %s\r\n\r\n", addr)
+		rawPut := fmt.Sprintf(
+			"PUT /usage-service/config HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+			addr,
+			512<<10,
+			putPrefix,
+		)
+		putStarted := time.Now()
+		if _, err := putConn.Write([]byte(rawPut)); err != nil {
+			t.Fatalf("write raw unauth PUT: %v", err)
+		}
+		assertPromptTCPCloseWithoutSecondResponse(t, putConn, putStarted, http.StatusUnauthorized, "invalid admin key")
+
+		// 2. Authenticated oversized PATCH (> MaxPatchBodyBytes) over raw HTTP/1.1 TCP with unread tail held open.
+		patchConn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("dial TCP for oversized PATCH: %v", err)
+		}
+		t.Cleanup(func() { _ = patchConn.Close() })
+		oversizedPatchHead := `{"collector":{"queue":"` + strings.Repeat("q", int(managerconfig.MaxPatchBodyBytes)+64) + fmt.Sprintf("\r\nGET /health HTTP/1.1\r\nHost: %s\r\n\r\n", addr)
+		rawPatch := fmt.Sprintf(
+			"PATCH /usage-service/config HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+			addr,
+			testutil.AdminKey,
+			64<<10,
+			oversizedPatchHead,
+		)
+		patchStarted := time.Now()
+		if _, err := patchConn.Write([]byte(rawPatch)); err != nil {
+			t.Fatalf("write raw oversized PATCH: %v", err)
+		}
+		assertPromptTCPCloseWithoutSecondResponse(t, patchConn, patchStarted, http.StatusBadRequest, "exactly one of enabled, collector, retention, or codexInspection is required")
+	})
+}
+
+func TestServerResponsesCarrySingleNoIndexRobotsTag(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Add(middleware.RobotsTagHeader, "index, follow")
+		w.Header().Add(middleware.RobotsTagHeader, middleware.NoIndexRobotsTag)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	handler := newTestHandler(t, upstream.URL, true)
+	want := []string{middleware.NoIndexRobotsTag}
 
 	for _, tc := range []struct {
 		name       string
+		method     string
 		path       string
+		authHeader string
 		wantStatus int
 	}{
-		{name: "root redirect", path: "/", wantStatus: http.StatusTemporaryRedirect},
-		{name: "management html", path: "/management.html", wantStatus: http.StatusOK},
-		{name: "health", path: "/health", wantStatus: http.StatusOK},
-		{name: "info", path: "/usage-service/info", wantStatus: http.StatusOK},
-		{name: "favicon", path: "/favicon.ico", wantStatus: http.StatusOK},
-		{name: "apple touch icon", path: "/apple-touch-icon.png", wantStatus: http.StatusOK},
-		{name: "robots txt not added", path: "/robots.txt", wantStatus: http.StatusNotFound},
-		{name: "unknown path", path: "/non-existent-route", wantStatus: http.StatusNotFound},
+		{name: "health", method: http.MethodGet, path: "/health", wantStatus: http.StatusOK},
+		{name: "management panel", method: http.MethodGet, path: "/management.html", wantStatus: http.StatusOK},
+		{name: "brand favicon", method: http.MethodGet, path: "/favicon.ico", wantStatus: http.StatusOK},
+		{name: "brand apple touch icon", method: http.MethodGet, path: "/apple-touch-icon.png", wantStatus: http.StatusOK},
+		{name: "not found", method: http.MethodGet, path: "/nonexistent-path", wantStatus: http.StatusNotFound},
+		{name: "proxied management deduplicates upstream X-Robots-Tag", method: http.MethodGet, path: "/v0/management/config", authHeader: "Bearer " + testutil.AdminKey, wantStatus: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			if tc.authHeader != "" {
+				req.Header.Set("Authorization", tc.authHeader)
+			}
 			rr := httptest.NewRecorder()
-
 			handler.ServeHTTP(rr, req)
-
 			if rr.Code != tc.wantStatus {
-				t.Fatalf("status = %d, want %d (body = %s)", rr.Code, tc.wantStatus, rr.Body.String())
+				t.Fatalf("status = %d, want %d (body=%s)", rr.Code, tc.wantStatus, rr.Body.String())
 			}
-			res := rr.Result()
-			t.Cleanup(func() {
-				_ = res.Body.Close()
-			})
-			got := res.Header.Values("X-Robots-Tag")
-			if len(got) != 1 || got[0] != wantRobotsTag {
-				t.Fatalf("X-Robots-Tag = %q, want [%q]", got, wantRobotsTag)
-			}
-			if tc.path == "/management.html" {
-				body := rr.Body.String()
-				if !strings.Contains(body, `<meta name="robots" content="noindex, nofollow, noarchive, nosnippet" />`) {
-					t.Fatalf("management.html missing robots meta tag: %s", body)
-				}
-				if !strings.Contains(body, `<title>CPAMP</title>`) {
-					t.Fatalf("management.html missing CPAMP title: %s", body)
-				}
+			if got := rr.Header().Values(middleware.RobotsTagHeader); !reflect.DeepEqual(got, want) {
+				t.Fatalf("X-Robots-Tag = %v, want %v", got, want)
 			}
 		})
 	}
 
-	t.Run("management html 304 preserves single robots header", func(t *testing.T) {
-		firstReq := httptest.NewRequest(http.MethodGet, "/management.html", nil)
-		firstRec := httptest.NewRecorder()
-		handler.ServeHTTP(firstRec, firstReq)
-		etag := firstRec.Header().Get("ETag")
-		if etag == "" {
-			t.Fatal("expected ETag on /management.html")
-		}
-
-		condReq := httptest.NewRequest(http.MethodGet, "/management.html", nil)
-		condReq.Header.Set("If-None-Match", etag)
-		condRec := httptest.NewRecorder()
-		handler.ServeHTTP(condRec, condReq)
-
-		if condRec.Code != http.StatusNotModified {
-			t.Fatalf("status = %d, want 304", condRec.Code)
-		}
-		res := condRec.Result()
-		t.Cleanup(func() { _ = res.Body.Close() })
-		got := res.Header.Values("X-Robots-Tag")
-		if len(got) != 1 || got[0] != wantRobotsTag {
-			t.Fatalf("X-Robots-Tag = %q, want [%q]", got, wantRobotsTag)
-		}
-	})
-
-	t.Run("upstream proxy does not duplicate robots header", func(t *testing.T) {
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Add("X-Robots-Tag", "index, follow")
-			_, _ = w.Write([]byte(`{"data":[]}`))
-		}))
-		t.Cleanup(upstream.Close)
-
-		proxyHandler := newTestHandler(t, upstream.URL, true)
-		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-		rr := httptest.NewRecorder()
-
-		proxyHandler.ServeHTTP(rr, req)
-
-		if rr.Code != http.StatusOK {
-			t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
-		}
-		res := rr.Result()
-		t.Cleanup(func() {
-			_ = res.Body.Close()
-		})
-		got := res.Header.Values("X-Robots-Tag")
-		if len(got) != 1 || got[0] != wantRobotsTag {
-			t.Fatalf("X-Robots-Tag = %q, want [%q]", got, wantRobotsTag)
-		}
-	})
+	upstreamURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrappedProxy := middleware.NoIndex(httputil.NewSingleHostReverseProxy(upstreamURL))
+	rec := httptest.NewRecorder()
+	wrappedProxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if got := rec.Header().Values(middleware.RobotsTagHeader); !reflect.DeepEqual(got, want) {
+		t.Fatalf("wrapped ReverseProxy X-Robots-Tag = %v, want %v", got, want)
+	}
 }

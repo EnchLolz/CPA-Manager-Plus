@@ -2,68 +2,66 @@ import { describe, expect, it } from 'vitest';
 import { resolveAcknowledgedPendingModelsAfterSync } from './resolveAcknowledgedPendingModelsAfterSync';
 
 describe('resolveAcknowledgedPendingModelsAfterSync', () => {
-  const scope = 'http://localhost:18317';
-
-  it('acknowledges all pending snapshot models when runtime discovery succeeds', () => {
+  it('acknowledges all pending models when runtime discovery succeeded (no error)', () => {
     const result = resolveAcknowledgedPendingModelsAfterSync({
       pendingSnapshot: {
-        scope,
-        models: ['model-A', 'model-B'],
+        scope: 'http://localhost:18317',
+        models: ['known-model-A', 'runtime-only-model-B'],
       },
-      syncModels: ['model-A'],
-      runtimeModelDiscoveryError: null,
+      syncModels: ['known-model-A'],
+      runtimeModelDiscoveryError: undefined,
     });
 
     expect(result).toEqual({
-      scope,
-      models: ['model-A', 'model-B'],
+      scope: 'http://localhost:18317',
+      models: ['known-model-A', 'runtime-only-model-B'],
     });
   });
 
-  it('acknowledges only (pendingSnapshot ∩ syncModels) when runtime discovery fails', () => {
+  it('acknowledges only (pendingSnapshot ∩ syncModels) when runtime discovery failed with fallback', () => {
     const result = resolveAcknowledgedPendingModelsAfterSync({
       pendingSnapshot: {
-        scope,
-        models: ['model-A', 'model-B'],
+        scope: 'http://localhost:18317',
+        models: ['known-model-A', 'runtime-only-model-B', 'runtime-only-model-C'],
       },
-      syncModels: ['model-A'],
-      runtimeModelDiscoveryError: '504 gateway timeout fetching runtime models',
+      syncModels: ['known-model-A', 'other-known-model'],
+      runtimeModelDiscoveryError: 'cpa timeout',
     });
 
     expect(result).toEqual({
-      scope,
-      models: ['model-A'],
+      scope: 'http://localhost:18317',
+      models: ['known-model-A'],
     });
   });
 
-  it('acknowledges nothing when runtime discovery fails and pending models were not in syncModels', () => {
+  it('acknowledges nothing when runtime discovery failed and syncModels is empty (Case C)', () => {
     const result = resolveAcknowledgedPendingModelsAfterSync({
       pendingSnapshot: {
-        scope,
-        models: ['model-B'],
+        scope: 'http://localhost:18317',
+        models: ['runtime-only-model-B'],
       },
-      syncModels: ['model-A'],
-      runtimeModelDiscoveryError: 'network error',
+      syncModels: [],
+      runtimeModelDiscoveryError: 'cpa connection refused',
     });
 
     expect(result).toEqual({
-      scope,
+      scope: 'http://localhost:18317',
       models: [],
     });
   });
 
-  it('handles empty pending snapshot gracefully', () => {
+  it('returns empty models when pendingSnapshot is empty', () => {
     const result = resolveAcknowledgedPendingModelsAfterSync({
       pendingSnapshot: {
-        scope,
+        scope: 'http://localhost:18317',
         models: [],
       },
-      syncModels: ['model-A'],
-      runtimeModelDiscoveryError: null,
+      syncModels: ['known-model-A'],
+      runtimeModelDiscoveryError: undefined,
     });
 
     expect(result).toEqual({
-      scope,
+      scope: 'http://localhost:18317',
       models: [],
     });
   });

@@ -18,6 +18,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagecube"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	adminauthsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
 	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
@@ -495,4 +496,486 @@ func catchUpHandlerRollups(t *testing.T, ctx context.Context, st *store.Store) {
 		}
 	}
 	var _ = (*sql.DB)(nil)
+}
+
+func TestHandleAnalyticsCubeAndClientsContractAndValidation(t *testing.T) {
+	ctx := context.Background()
+	st := newHandlerTestStore(t)
+	const adminKey = "cpamp_test_key"
+	credential, err := security.NewAdminCredential(adminKey, "test")
+	if err != nil {
+		t.Fatalf("create admin credential: %v", err)
+	}
+	if err := st.SaveAdminCredential(ctx, credential); err != nil {
+		t.Fatalf("save admin credential: %v", err)
+	}
+	if err := st.SaveModelPrices(ctx, map[string]store.ModelPrice{
+		"gpt-4o": {Prompt: 2, Completion: 8},
+	}); err != nil {
+		t.Fatalf("save model prices: %v", err)
+	}
+
+	hourStart := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).UnixMilli()
+	lat := int64(250)
+	sum := sha256.Sum256([]byte("handler-cube-1"))
+	if _, err := st.InsertEvents(ctx, []usage.Event{{
+		EventHash:            hex.EncodeToString(sum[:]),
+		TimestampMS:          hourStart + 1000,
+		Timestamp:            time.UnixMilli(hourStart + 1000).UTC().Format(time.RFC3339Nano),
+		Model:                "gpt-4o",
+		Provider:             "openai",
+		AuthProviderSnapshot: "openai",
+		AuthFileSnapshot:     "openai.json",
+		Endpoint:             "POST /v1/chat/completions",
+		Method:               "POST",
+		Path:                 "/v1/chat/completions",
+		InputTokens:          100,
+		OutputTokens:         25,
+		TotalTokens:          125,
+		LatencyMS:            &lat,
+		ClientCategory:       "codex-cli",
+		UserAgent:            "codex-cli/1.0 Bearer sk-secret-1234567890abcdef",
+	}}); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+
+	handler := &Handler{App: &app.Context{
+		AdminAuthService:  adminauthsvc.New(config.Config{}, st),
+		MonitoringService: monitoringsvc.New(st),
+	}}
+
+	for _, path := range []string{
+		"/v0/management/monitoring/analytics/cube",
+		"/v0/management/monitoring/analytics/clients",
+	} {
+		// 401 without auth.
+		unauthReq := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(`{}`))
+		unauthRec := httptest.NewRecorder()
+		handler.Handle(unauthRec, unauthReq)
+		if unauthRec.Code != http.StatusUnauthorized {
+			t.Fatalf("POST %s without auth status = %d, want 401", path, unauthRec.Code)
+		}
+
+		// 405 on GET.
+		getReq := httptest.NewRequest(http.MethodGet, path, nil)
+		getReq.Header.Set("Authorization", "Bearer "+adminKey)
+		getRec := httptest.NewRecorder()
+		handler.Handle(getRec, getReq)
+		if getRec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("GET %s status = %d, want 405", path, getRec.Code)
+		}
+
+		// 400 on invalid window (from_ms >= to_ms).
+		badReq := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(fmt.Sprintf(`{"from_ms":%d,"to_ms":%d}`, hourStart, hourStart)))
+		badReq.Header.Set("Authorization", "Bearer "+adminKey)
+		badRec := httptest.NewRecorder()
+		handler.Handle(badRec, badReq)
+		if badRec.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s invalid window status = %d, want 400", path, badRec.Code)
+		}
+	}
+
+	// 200 on cube endpoint matching frozen contract fields.
+	cubeReq := httptest.NewRequest(
+		http.MethodPost,
+		"/v0/management/monitoring/analytics/cube",
+		bytes.NewBufferString(fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"timezone":"UTC","granularity":"hour"}`, hourStart, hourStart+time.Hour.Milliseconds())),
+	)
+	cubeReq.Header.Set("Authorization", "Bearer "+adminKey)
+	cubeRec := httptest.NewRecorder()
+	handler.Handle(cubeRec, cubeReq)
+	if cubeRec.Code != http.StatusOK {
+		t.Fatalf("POST cube status = %d body = %s", cubeRec.Code, cubeRec.Body.String())
+	}
+	var cubePayload map[string]any
+	if err := json.Unmarshal(cubeRec.Body.Bytes(), &cubePayload); err != nil {
+		t.Fatalf("unmarshal cube payload: %v", err)
+	}
+	cols, ok := cubePayload["columns"].([]any)
+	if !ok || len(cols) != 24 {
+		t.Fatalf("cube columns = %#v, want 24 columns", cubePayload["columns"])
+	}
+	rows, ok := cubePayload["rows"].([]any)
+	if !ok || len(rows) != 1 {
+		t.Fatalf("cube rows = %#v, want 1 row", cubePayload["rows"])
+	}
+	if _, ok := cubePayload["comparison"].(map[string]any); !ok {
+		t.Fatalf("cube comparison missing: %#v", cubePayload["comparison"])
+	}
+
+	// 200 on clients endpoint matching frozen contract fields.
+	clientsReq := httptest.NewRequest(
+		http.MethodPost,
+		"/v0/management/monitoring/analytics/clients",
+		bytes.NewBufferString(fmt.Sprintf(`{"from_ms":%d,"to_ms":%d}`, hourStart, hourStart+time.Hour.Milliseconds())),
+	)
+	clientsReq.Header.Set("Authorization", "Bearer "+adminKey)
+	clientsRec := httptest.NewRecorder()
+	handler.Handle(clientsRec, clientsReq)
+	if clientsRec.Code != http.StatusOK {
+		t.Fatalf("POST clients status = %d body = %s", clientsRec.Code, clientsRec.Body.String())
+	}
+	if strings.Contains(clientsRec.Body.String(), "sk-secret") {
+		t.Fatalf("clients payload leaked raw secret: %s", clientsRec.Body.String())
+	}
+	var clientsPayload monitoringsvc.AnalyticsClientsResponse
+	if err := json.Unmarshal(clientsRec.Body.Bytes(), &clientsPayload); err != nil {
+		t.Fatalf("unmarshal clients payload: %v", err)
+	}
+	if len(clientsPayload.Categories) != 1 || clientsPayload.Categories[0].Category != "codex-cli" {
+		t.Fatalf("clients categories = %+v", clientsPayload.Categories)
+	}
+}
+
+func TestHandleAnalyticsCubeAndClientsHardeningLimits(t *testing.T) {
+	hourStart := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).UnixMilli()
+	tooLongSpanEnd := hourStart + int64(367*24*time.Hour/time.Millisecond)
+	oversizedBody := fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"search_query":"%s"}`, hourStart, hourStart+time.Hour.Milliseconds(), strings.Repeat("a", maxAnalyticsRequestBytes))
+
+	tooManyModels := make([]string, maxAnalyticsFilterSliceLen+1)
+	for i := range tooManyModels {
+		tooManyModels[i] = fmt.Sprintf("m-%d", i)
+	}
+	tooManyModelsJSON, err := json.Marshal(tooManyModels)
+	if err != nil {
+		t.Fatalf("marshal models: %v", err)
+	}
+
+	for _, path := range []string{
+		"/v0/management/monitoring/analytics/cube",
+		"/v0/management/monitoring/analytics/clients",
+	} {
+		// Body > 1 MiB -> 413 Request Entity Too Large.
+		rec413 := executeAuthorizedMonitoringRequest(t, path, oversizedBody)
+		if rec413.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("POST %s oversized body status = %d, want 413 (body=%s)", path, rec413.Code, rec413.Body.String())
+		}
+
+		// Unknown field -> 400 Bad Request.
+		recUnknown := executeAuthorizedMonitoringRequest(
+			t,
+			path,
+			fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"unexpected_field":true}`, hourStart, hourStart+time.Hour.Milliseconds()),
+		)
+		if recUnknown.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s unknown field status = %d, want 400 (body=%s)", path, recUnknown.Code, recUnknown.Body.String())
+		}
+
+		// Window span > 366 days -> 400 Bad Request.
+		recSpan := executeAuthorizedMonitoringRequest(
+			t,
+			path,
+			fmt.Sprintf(`{"from_ms":%d,"to_ms":%d}`, hourStart, tooLongSpanEnd),
+		)
+		if recSpan.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s >366d span status = %d, want 400 (body=%s)", path, recSpan.Code, recSpan.Body.String())
+		}
+
+		// Filter slice > 256 -> 400 Bad Request.
+		recFilter := executeAuthorizedMonitoringRequest(
+			t,
+			path,
+			fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"filters":{"models":%s}}`, hourStart, hourStart+time.Hour.Milliseconds(), string(tooManyModelsJSON)),
+		)
+		if recFilter.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s >256 filter slice status = %d, want 400 (body=%s)", path, recFilter.Code, recFilter.Body.String())
+		}
+	}
+
+	// Cube granularity & timezone validation.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "invalid granularity",
+			body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"granularity":"minute"}`, hourStart, hourStart+time.Hour.Milliseconds()),
+		},
+		{
+			name: "Local timezone rejected",
+			body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"timezone":"Local"}`, hourStart, hourStart+time.Hour.Milliseconds()),
+		},
+		{
+			name: "invalid timezone rejected",
+			body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"timezone":"Not/A_Zone"}`, hourStart, hourStart+time.Hour.Milliseconds()),
+		},
+		{
+			name: "invalid compare_mode rejected",
+			body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"compare_mode":"last_month"}`, hourStart, hourStart+time.Hour.Milliseconds()),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := executeAuthorizedMonitoringRequest(t, "/v0/management/monitoring/analytics/cube", tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestHandleAnalyticsCubeCompareModes(t *testing.T) {
+	hourStart := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC).UnixMilli()
+	hourEnd := hourStart + 2*time.Hour.Milliseconds()
+
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantMode string
+	}{
+		{
+			name:     "default omitted",
+			body:     fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"include_comparison":true}`, hourStart, hourEnd),
+			wantMode: monitoringsvc.CubeCompareModePreviousSpan,
+		},
+		{
+			name:     "same_time_previous_day",
+			body:     fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"include_comparison":true,"compare_mode":"same_time_previous_day"}`, hourStart, hourEnd),
+			wantMode: monitoringsvc.CubeCompareModeSameTimePreviousDay,
+		},
+		{
+			name:     "same_time_previous_week",
+			body:     fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"include_comparison":true,"compare_mode":"same_time_previous_week"}`, hourStart, hourEnd),
+			wantMode: monitoringsvc.CubeCompareModeSameTimePreviousWeek,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := executeAuthorizedMonitoringRequest(t, "/v0/management/monitoring/analytics/cube", tc.body)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+			var payload struct {
+				Comparison *struct {
+					CompareMode string `json:"compare_mode"`
+				} `json:"comparison"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("unmarshal response: %v", err)
+			}
+			if payload.Comparison == nil || payload.Comparison.CompareMode != tc.wantMode {
+				t.Fatalf("comparison.compare_mode = %+v, want %q", payload.Comparison, tc.wantMode)
+			}
+		})
+	}
+}
+
+func TestHandleAnalyticsTelemetryContractAndHardening(t *testing.T) {
+	ctx := context.Background()
+	st := newHandlerTestStore(t)
+	const adminKey = "cpamp_test_key"
+	credential, err := security.NewAdminCredential(adminKey, "test")
+	if err != nil {
+		t.Fatalf("create admin credential: %v", err)
+	}
+	if err := st.SaveAdminCredential(ctx, credential); err != nil {
+		t.Fatalf("save admin credential: %v", err)
+	}
+
+	hourStart := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).UnixMilli()
+	lat, ttft := int64(350), int64(100)
+	status := 500
+	streamTrue := true
+	sum := sha256.Sum256([]byte("handler-telemetry-1"))
+	if _, err := st.InsertEvents(ctx, []usage.Event{{
+		EventHash:            hex.EncodeToString(sum[:]),
+		TimestampMS:          hourStart + 1000,
+		Timestamp:            time.UnixMilli(hourStart + 1000).UTC().Format(time.RFC3339Nano),
+		Model:                "gpt-4o",
+		RequestedModel:       "gpt-4o",
+		ResolvedModel:        "gpt-4o-2026",
+		ResponseModel:        "gpt-4o-2026",
+		Provider:             "openai",
+		AuthProviderSnapshot: "openai",
+		AuthFileSnapshot:     "openai.json",
+		Endpoint:             "POST /v1/chat/completions",
+		Method:               "POST",
+		Path:                 "/v1/chat/completions",
+		InputTokens:          100,
+		OutputTokens:         50,
+		TotalTokens:          150,
+		LatencyMS:            &lat,
+		TTFTMS:               &ttft,
+		Stream:               &streamTrue,
+		Failed:               true,
+		FailStatusCode:       status,
+		FailCode:             "stream_truncated",
+		FailSummary:          "stream interrupted",
+		FailBody:             "SECRET_HANDLER_FAIL_BODY",
+	}}); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+
+	handler := &Handler{App: &app.Context{
+		AdminAuthService:  adminauthsvc.New(config.Config{}, st),
+		MonitoringService: monitoringsvc.New(st),
+	}}
+	const path = "/v0/management/monitoring/analytics/telemetry"
+
+	// 401 without auth.
+	unauthReq := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(`{}`))
+	unauthRec := httptest.NewRecorder()
+	handler.Handle(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST %s without auth status = %d, want 401", path, unauthRec.Code)
+	}
+
+	// 405 on GET.
+	getReq := httptest.NewRequest(http.MethodGet, path, nil)
+	getReq.Header.Set("Authorization", "Bearer "+adminKey)
+	getRec := httptest.NewRecorder()
+	handler.Handle(getRec, getReq)
+	if getRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET %s status = %d, want 405", path, getRec.Code)
+	}
+
+	// 200 with strict contract fields and zero fail_body leak.
+	okBody := fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"timezone":"UTC","granularity":"hour","tps_mode":"exclude_ttft","dimension":"model"}`, hourStart, hourStart+time.Hour.Milliseconds())
+	okReq := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(okBody))
+	okReq.Header.Set("Authorization", "Bearer "+adminKey)
+	okRec := httptest.NewRecorder()
+	handler.Handle(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("POST %s status = %d body = %s", path, okRec.Code, okRec.Body.String())
+	}
+	if strings.Contains(okRec.Body.String(), "SECRET_HANDLER_FAIL_BODY") {
+		t.Fatalf("telemetry response leaked fail_body: %s", okRec.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(okRec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal telemetry payload: %v", err)
+	}
+	for _, field := range []string{"buckets", "by_dimension", "model_provider_matrix", "scatter", "failure_groups", "substitution_pairs"} {
+		arr, ok := payload[field].([]any)
+		if !ok || arr == nil {
+			t.Fatalf("telemetry field %q = %#v, want non-null array", field, payload[field])
+		}
+	}
+
+	// 413 oversized body.
+	oversizedBody := fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"search_query":"%s"}`, hourStart, hourStart+time.Hour.Milliseconds(), strings.Repeat("a", maxAnalyticsRequestBytes))
+	rec413 := executeAuthorizedMonitoringRequest(t, path, oversizedBody)
+	if rec413.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status = %d, want 413", rec413.Code)
+	}
+
+	// 400 validation matrix.
+	tooLongSpanEnd := hourStart + int64(367*24*time.Hour/time.Millisecond)
+	tooManyModels := make([]string, maxAnalyticsFilterSliceLen+1)
+	for i := range tooManyModels {
+		tooManyModels[i] = fmt.Sprintf("m-%d", i)
+	}
+	tooManyModelsJSON, err := json.Marshal(tooManyModels)
+	if err != nil {
+		t.Fatalf("marshal models: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "unknown field", body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"extra":1}`, hourStart, hourStart+time.Hour.Milliseconds())},
+		{name: "invalid window", body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d}`, hourStart, hourStart)},
+		{name: "span > 366d", body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d}`, hourStart, tooLongSpanEnd)},
+		{name: "filter > 256", body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"filters":{"models":%s}}`, hourStart, hourStart+time.Hour.Milliseconds(), string(tooManyModelsJSON))},
+		{name: "week granularity rejected", body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"granularity":"week"}`, hourStart, hourStart+time.Hour.Milliseconds())},
+		{name: "invalid tps_mode", body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"tps_mode":"raw"}`, hourStart, hourStart+time.Hour.Milliseconds())},
+		{name: "invalid dimension", body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"dimension":"api_key"}`, hourStart, hourStart+time.Hour.Milliseconds())},
+		{name: "Local timezone rejected", body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"timezone":"Local"}`, hourStart, hourStart+time.Hour.Milliseconds())},
+		{name: "invalid timezone rejected", body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"timezone":"Invalid/Zone"}`, hourStart, hourStart+time.Hour.Milliseconds())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := executeAuthorizedMonitoringRequest(t, path, tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestHandleAnalyticsCubeReturns422WhenRowLimitExceeded(t *testing.T) {
+	ctx := context.Background()
+	st := newHandlerTestStore(t)
+	const adminKey = "cpamp_test_key"
+	credential, err := security.NewAdminCredential(adminKey, "test")
+	if err != nil {
+		t.Fatalf("create admin credential: %v", err)
+	}
+	if err := st.SaveAdminCredential(ctx, credential); err != nil {
+		t.Fatalf("save admin credential: %v", err)
+	}
+
+	hourStart := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC).UnixMilli()
+	sqlDB := st.SQLDB()
+	// Seed the ready cube so this exercises the HTTP row limit without also
+	// benchmarking the raw SQLite GROUP BY under the request deadline.
+	revision, err := usagecube.StructureRevision(ctx, sqlDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `
+		with recursive seq(i) as (select 1 union all select i+1 from seq where i < 40001)
+		insert into usage_analytics_hourly_cube_v1 (
+			structure_revision, bucket_ms, analytics_model, billing_model, pricing_model,
+			context_threshold_tokens, service_tier, provider, api_key_hash, auth_file_snapshot,
+			failed, calls, updated_at_ms
+		)
+		select ?, ?, 'm-' || i, '', '', 0, '', '', '', '', 0, 1, ? from seq
+	`, revision, hourStart, hourStart); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `update usage_analytics_cube_state
+		set status = 'ready', structure_revision = ?, schema_version = ? where rollup_name = ?`,
+		revision, usagecube.SchemaVersion, usagecube.RollupName); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := &Handler{App: &app.Context{
+		AdminAuthService:  adminauthsvc.New(config.Config{}, st),
+		MonitoringService: monitoringsvc.New(st),
+	}}
+	body := fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"timezone":"UTC","granularity":"week","include_comparison":false}`, hourStart, hourStart+time.Hour.Milliseconds())
+	req := httptest.NewRequest(http.MethodPost, "/v0/management/monitoring/analytics/cube", bytes.NewBufferString(body))
+	req.Header.Set("Authorization", "Bearer "+adminKey)
+	rec := httptest.NewRecorder()
+	handler.Handle(rec, req)
+
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "analytics cube row limit exceeded") {
+		t.Fatalf("cube overflow status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandleAnalyticsEndpointsRejectTrailingJSONTokens(t *testing.T) {
+	hourStart := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).UnixMilli()
+	validJSON := fmt.Sprintf(`{"from_ms":%d,"to_ms":%d}`, hourStart, hourStart+time.Hour.Milliseconds())
+
+	for _, path := range []string{
+		"/v0/management/monitoring/analytics/cube",
+		"/v0/management/monitoring/analytics/clients",
+		"/v0/management/monitoring/analytics/telemetry",
+	} {
+		t.Run(path, func(t *testing.T) {
+			for _, tc := range []struct {
+				name       string
+				body       string
+				wantStatus int
+			}{
+				{name: "trailing object", body: validJSON + `{}`, wantStatus: http.StatusBadRequest},
+				{name: "trailing garbage", body: validJSON + ` trailing`, wantStatus: http.StatusBadRequest},
+				{name: "trailing whitespace allowed", body: validJSON + " \n\t ", wantStatus: http.StatusOK},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					rec := executeAuthorizedMonitoringRequest(t, path, tc.body)
+					if rec.Code != tc.wantStatus {
+						t.Fatalf("POST %s (%s) status = %d, want %d (body=%s)", path, tc.name, rec.Code, tc.wantStatus, rec.Body.String())
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestWriteAnalyticsQueryLimitError(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeAnalyticsQueryError(rec, fmt.Errorf("internal detail: %w", monitoringsvc.ErrAnalyticsQueryLimitExceeded))
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "narrow the time range or filters") || strings.Contains(rec.Body.String(), "internal detail") {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
 }

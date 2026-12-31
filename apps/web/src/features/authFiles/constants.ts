@@ -2,22 +2,22 @@ import type { TFunction } from 'i18next';
 import iconAntigravity from '@/assets/icons/antigravity.svg';
 import iconClaude from '@/assets/icons/claude.svg';
 import iconCodex from '@/assets/icons/codex.svg';
-import iconDevin from '@/assets/icons/devin.svg';
-import iconDevinDark from '@/assets/icons/devin-dark.svg';
 import iconGemini from '@/assets/icons/gemini.svg';
 import iconGrok from '@/assets/icons/grok.svg';
 import iconGrokDark from '@/assets/icons/grok-dark.svg';
 import iconIflow from '@/assets/icons/iflow.svg';
 import iconKimiDark from '@/assets/icons/kimi-dark.svg';
 import iconKimiLight from '@/assets/icons/kimi-light.svg';
-import iconMeta from '@/assets/icons/meta.svg';
 import iconQwen from '@/assets/icons/qwen.svg';
 import iconVertex from '@/assets/icons/vertex.svg';
 import type { AuthFileItem } from '@/types';
+import {
+  hasSiwcCredentialTokens,
+  isSiwcBound,
+  supportsSiwcBinding,
+} from '@/entities/accounts/siwcBinding';
 import { parseTimestamp } from '@/utils/timestamp';
 
-export type ThemeColors = { bg: string; text: string; border?: string };
-export type TypeColorSet = { light: ThemeColors; dark?: ThemeColors };
 export type ResolvedTheme = 'light' | 'dark';
 export type AuthFileModelItem = {
   id: string;
@@ -27,7 +27,7 @@ export type AuthFileModelItem = {
 };
 export type AuthFileIconAsset = string | { light: string; dark: string };
 
-export type QuotaProviderType = 'antigravity' | 'claude' | 'codex' | 'kimi' | 'xai' | 'devin' | 'meta';
+export type QuotaProviderType = 'antigravity' | 'claude' | 'codex' | 'kimi' | 'xai';
 export type OAuthConfigLoadState = 'loading' | 'ready' | 'unsupported' | 'error';
 
 export const QUOTA_PROVIDER_TYPES = new Set<QuotaProviderType>([
@@ -36,8 +36,6 @@ export const QUOTA_PROVIDER_TYPES = new Set<QuotaProviderType>([
   'codex',
   'kimi',
   'xai',
-  'devin',
-  'meta',
 ]);
 
 export const AUTH_FILE_REFRESH_WARNING_MS = 24 * 60 * 60 * 1000;
@@ -60,87 +58,16 @@ export const AUTH_FILE_WEBSOCKET_PROVIDERS = new Set(['codex', 'xai']);
 export const supportsAuthFileUsingApi = (provider: string) =>
   normalizeProviderKey(provider) === 'xai';
 
-// 标签类型颜色配置 — 基于各提供商 Logo 品牌色调配，确保彼此不重复
-export const TYPE_COLORS: Record<string, TypeColorSet> = {
-  // Qwen logo: 紫罗兰渐变 #6336E7 → #6F69F7
-  qwen: {
-    light: { bg: '#ede5fd', text: '#5530c7' },
-    dark: { bg: '#36208a', text: '#b5a3f0' },
-  },
-  // Kimi logo: 亮蓝 #027AFF（K字 + 蓝色圆点）
-  kimi: {
-    light: { bg: '#dce8ff', text: '#0560cf' },
-    dark: { bg: '#003880', text: '#70b5ff' },
-  },
-  // Gemini logo: 多色蓝 #3186FF（偏柔和的蓝）
-  gemini: {
-    light: { bg: '#e3f2fd', text: '#1565c0' },
-    dark: { bg: '#0d47a1', text: '#64b5f6' },
-  },
-  // AI Studio: 使用 Gemini 图标，中性灰标签
-  aistudio: {
-    light: { bg: '#f0f2f5', text: '#2f343c' },
-    dark: { bg: '#373c42', text: '#cfd3db' },
-  },
-  // Claude logo: 陶土橙 #D97757
-  claude: {
-    light: { bg: '#fbece4', text: '#c05621' },
-    dark: { bg: '#5e2c14', text: '#e8a882' },
-  },
-  // Codex logo: 靛蓝渐变 #B1A7FF → #3941FF
-  codex: {
-    light: { bg: '#eae7ff', text: '#3538d4' },
-    dark: { bg: '#262395', text: '#b5b0ff' },
-  },
-  // Antigravity logo: 多色（主色 #3789F9 蓝 + #53A89A 青绿），用青色区分
-  antigravity: {
-    light: { bg: '#e0f7fa', text: '#006064' },
-    dark: { bg: '#004d40', text: '#80deea' },
-  },
-  // xAI / Grok: graphite brand treatment, distinct from blue and purple providers
-  xai: {
-    light: { bg: '#f3f4f6', text: '#111827', border: '1px solid #d1d5db' },
-    dark: { bg: '#111827', text: '#f9fafb', border: '1px solid #374151' },
-  },
-  // iFlow logo: 品红紫渐变 #5C5CFF → #AE5CFF，偏品红以区别于 Qwen 的紫罗兰
-  iflow: {
-    light: { bg: '#f5e3fc', text: '#9025c8' },
-    dark: { bg: '#521490', text: '#d49cf5' },
-  },
-  // Vertex logo: Google 蓝 #4285F4
-  vertex: {
-    light: { bg: '#e4edfd', text: '#2b5fbc' },
-    dark: { bg: '#1a3d80', text: '#89b3f7' },
-  },
-  devin: {
-    light: { bg: '#e8f4ff', text: '#155e9b' },
-    dark: { bg: '#123b5d', text: '#8dc9f5' },
-  },
-  meta: {
-    light: { bg: '#e5f2ff', text: '#0064e0' },
-    dark: { bg: '#0b3564', text: '#70b5ff' },
-  },
-  empty: {
-    light: { bg: '#f5f5f5', text: '#616161' },
-    dark: { bg: '#424242', text: '#bdbdbd' },
-  },
-  unknown: {
-    light: { bg: '#f0f0f0', text: '#666666', border: '1px dashed #999999' },
-    dark: { bg: '#3a3a3a', text: '#aaaaaa', border: '1px dashed #666666' },
-  },
-};
 
 export const AUTH_FILE_ICONS: Record<string, AuthFileIconAsset> = {
   antigravity: iconAntigravity,
   aistudio: iconGemini,
   claude: iconClaude,
   codex: iconCodex,
-  devin: { light: iconDevin, dark: iconDevinDark },
   gemini: iconGemini,
   xai: { light: iconGrok, dark: iconGrokDark },
   iflow: iconIflow,
   kimi: { light: iconKimiLight, dark: iconKimiDark },
-  meta: iconMeta,
   qwen: iconQwen,
   vertex: iconVertex,
 };
@@ -158,13 +85,8 @@ export const resolveQuotaErrorMessage = (
 export const normalizeProviderKey = (value: string) => {
   const key = value.trim().toLowerCase().replace(/_/g, '-');
   if (key === 'x-ai' || key === 'grok') return 'xai';
-  if (key === 'muse') return 'meta';
   return key;
 };
-
-export const isQuotaRefreshSupportedProvider = (provider: string): boolean =>
-  QUOTA_PROVIDER_TYPES.has(normalizeProviderKey(provider) as QuotaProviderType);
-
 
 export const getEquivalentProviderKeys = (value: string): string[] => {
   const providerKey = normalizeProviderKey(value);
@@ -202,14 +124,9 @@ export const getTypeLabel = (t: TFunction, type: string): string => {
   const translated = t(key);
   if (translated !== key) return translated;
   if (providerKey === 'iflow') return 'iFlow';
-  if (providerKey === 'meta') return 'Muse (Meta)';
   return type.charAt(0).toUpperCase() + type.slice(1);
 };
 
-export const getTypeColor = (type: string, resolvedTheme: ResolvedTheme): ThemeColors => {
-  const set = TYPE_COLORS[normalizeProviderKey(type)] || TYPE_COLORS.unknown;
-  return resolvedTheme === 'dark' && set.dark ? set.dark : set.light;
-};
 
 export const getAuthFileIcon = (type: string, resolvedTheme: ResolvedTheme): string | null => {
   const iconEntry = AUTH_FILE_ICONS[normalizeProviderKey(type)];
@@ -283,6 +200,113 @@ export const applyAuthFileWebsockets = (
 
 export const readCodexAuthFileWebsockets = readAuthFileWebsockets;
 export const applyCodexAuthFileWebsockets = applyAuthFileWebsockets;
+
+export type AuthFileSiwcCapabilityOptions = {
+  file?: AuthFileItem | null;
+  record?: Record<string, unknown> | null;
+};
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+const readNonEmptyRecordString = (
+  record: Record<string, unknown> | null | undefined,
+  ...keys: string[]
+): string => {
+  if (!record) return '';
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return '';
+};
+
+const readNestedAuthProperty = (
+  record: Record<string, unknown> | null | undefined,
+  ...keys: string[]
+): string => {
+  if (!record) return '';
+  const direct = readNonEmptyRecordString(record, ...keys);
+  if (direct) return direct;
+  for (const containerKey of ['attributes', 'metadata']) {
+    const nested = record[containerKey];
+    if (isPlainRecord(nested)) {
+      const nestedValue = readNonEmptyRecordString(nested, ...keys);
+      if (nestedValue) return nestedValue;
+    }
+  }
+  return '';
+};
+
+const hasAuthRecordOAuthTokens = (record: Record<string, unknown> | null | undefined): boolean => {
+  if (!record) return false;
+  if (
+    readNonEmptyRecordString(
+      record,
+      'access_token',
+      'accessToken',
+      'refresh_token',
+      'refreshToken'
+    )
+  ) {
+    return true;
+  }
+  for (const containerKey of ['tokens', 'credentials', 'metadata']) {
+    const nested = record[containerKey];
+    if (
+      isPlainRecord(nested) &&
+      readNonEmptyRecordString(
+        nested,
+        'access_token',
+        'accessToken',
+        'refresh_token',
+        'refreshToken'
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+
+export const supportsAuthFileSiwc = (
+  providerKey: string,
+  options?: AuthFileSiwcCapabilityOptions
+): boolean => {
+  if (normalizeProviderKey(providerKey) !== 'codex') return false;
+  if (!options) return true;
+
+  const { file, record } = options;
+  if (file) {
+    return supportsSiwcBinding(file);
+  }
+  if (record && parseDisableCoolingValue(record.runtime_only ?? record.runtimeOnly) === true) {
+    return false;
+  }
+
+  const source = readNestedAuthProperty(record, 'source').toLowerCase();
+  if (source && source !== 'file') return false;
+
+  const authKind = readNestedAuthProperty(record, 'auth_kind', 'authKind').toLowerCase();
+  if (authKind && authKind !== 'oauth') return false;
+
+  const hasOAuth = hasAuthRecordOAuthTokens(record) || hasSiwcCredentialTokens(record);
+  if (readNestedAuthProperty(record, 'api_key', 'apiKey').length > 0 && !hasOAuth) {
+    return false;
+  }
+
+  return true;
+};
+
+export const isAuthFileSiwcBound = (options?: AuthFileSiwcCapabilityOptions): boolean =>
+  Boolean((options?.file && isSiwcBound(options.file)) || hasSiwcCredentialTokens(options?.record));
+
+export const readAuthFileUseSiwc = (value: Record<string, unknown>): boolean =>
+  parseDisableCoolingValue(value.use_siwc ?? value.useSiwc) ?? false;
 
 export function isRuntimeOnlyAuthFile(file: AuthFileItem): boolean {
   const raw = file['runtime_only'] ?? file.runtimeOnly;

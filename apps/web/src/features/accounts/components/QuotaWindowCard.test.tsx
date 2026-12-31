@@ -105,11 +105,12 @@ const makeWindow = (overrides: Partial<AccountDetailQuotaWindow> = {}): AccountD
 
 const renderCard = (
   window: AccountDetailQuotaWindow,
-  mode?: 'standard' | 'model' | 'other'
+  mode?: 'standard' | 'model' | 'other',
+  nowMs?: number
 ): ReactTestRenderer => {
   let renderer!: ReactTestRenderer;
   act(() => {
-    renderer = create(<QuotaWindowCard window={window} mode={mode} locale="en-US" />);
+    renderer = create(<QuotaWindowCard window={window} mode={mode} locale="en-US" nowMs={nowMs} />);
   });
   return renderer;
 };
@@ -263,6 +264,34 @@ describe('QuotaWindowCard', () => {
     }
   });
 
+  it('suppresses the sliding reset in an unconfirmed lifecycle card', () => {
+    const sliding = makeWindow({
+      resetAtMs: Date.now() + 60 * 60 * 1000,
+      resetLabel: 'sliding reset',
+      boundaryAccuracy: 'unknown',
+      availability: 'active',
+      currentCycle: null,
+      usage: null,
+      currentUsage: null,
+      forecast: null,
+    });
+    const idleText = readText(renderCard(sliding).root);
+    const liveText = readText(
+      renderCard({ ...sliding, availability: undefined, currentCycle: undefined }).root
+    );
+    const unknownAvailabilityText = readText(
+      renderCard({ ...sliding, availability: 'unknown', currentCycle: null, previousCycle: null })
+        .root
+    );
+    expect(idleText).toContain('accounts.detail_current_window_boundary_unconfirmed');
+    expect(idleText).not.toContain('accounts.detail_quota_reset_at');
+    expect(liveText).toContain('accounts.detail_quota_reset_at');
+    expect(unknownAvailabilityText).toContain('accounts.detail_quota_reset_at');
+    expect(unknownAvailabilityText).not.toContain(
+      'accounts.detail_current_window_boundary_unconfirmed'
+    );
+  });
+
   it('does not present a provisional current candidate as a confirmed range', () => {
     const currentStartMs = Date.parse('2026-08-28T17:42:00Z');
     const currentEndMs = Date.parse('2026-08-28T22:42:00Z');
@@ -315,7 +344,7 @@ describe('QuotaWindowCard', () => {
     expect(readText(previous)).toContain(formatDisplayRange(previousStartMs, previousEndMs));
   });
 
-  it('shows scheduled previous-cycle bounds while retaining actual usage bounds', () => {
+  it('shows actual usage dates after early reset and retains the planned range in a tip', () => {
     const scheduledStartMs = Date.parse('2026-08-09T00:28:00Z');
     const scheduledEndMs = Date.parse('2026-08-16T00:28:00Z');
     const actualEndMs = Date.parse('2026-08-11T00:00:00Z');
@@ -342,8 +371,11 @@ describe('QuotaWindowCard', () => {
       const previous = renderer.root.findByProps({ 'data-quota-usage-period': 'previous' });
       const previousText = readText(previous);
 
-      expect(previousText).toContain(formatDisplayRange(scheduledStartMs, scheduledEndMs));
-      expect(previousText).not.toContain(formatDisplayRange(scheduledStartMs, actualEndMs));
+      expect(previousText).toContain(formatDisplayRange(scheduledStartMs, actualEndMs));
+      expect(previousText).not.toContain(formatDisplayRange(scheduledStartMs, scheduledEndMs));
+      expect(
+        previous.findByProps({ ariaLabel: 'accounts.detail_quota_planned_range' })
+      ).toBeTruthy();
       expect(window.previousUsage).toMatchObject({
         fromMs: scheduledStartMs,
         toMs: actualEndMs,
@@ -368,9 +400,55 @@ describe('QuotaWindowCard', () => {
     expect(text).toContain('accounts.detail_rolling_estimated_recovery');
     expect(text).toContain('accounts.quota_boundary_estimated');
     expect(text).toContain('accounts.detail_quota_snapshot_stale');
-    expect(text).toContain('accounts.detail_forecast_unavailable');
+    expect(text).toContain('accounts.detail_quota_history');
+    expect(text).toContain('accounts.detail_quota_observed_usage');
+    expect(text).not.toContain('accounts.detail_current_forecast');
     expect(renderer.root.findAllByProps({ 'data-quota-usage-forecast': 'true' })).toHaveLength(0);
   });
+
+  it.each([null, emptyUsage()])(
+    'does not warn about missing stats on confirmed empty periods',
+    (previousUsage) => {
+      const renderer = renderCard(
+        makeWindow({
+          previousPeriod: previousUsage ? 'previous' : null,
+          previousUsage,
+          currentUsage: emptyUsage(),
+          usage: emptyUsage(),
+          forecast: null,
+          forecastState: 'recalibrating',
+        }),
+        'standard'
+      );
+      expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
+      expect(readText(renderer.root)).toContain('accounts.quota_forecast_state_recalibrating');
+    }
+  );
+
+  it.each(['standard', 'model'] as const)(
+    'keeps expired %s data in history without presenting a live balance',
+    (mode) => {
+      const renderer = renderCard(
+        makeWindow({
+          stale: false,
+          source: 'antigravity',
+          description: 'It will fully refresh in 2 hours.',
+          currentUsage: null,
+          usage: null,
+          forecast: null,
+        }),
+        mode,
+        20_000
+      );
+      const text = readText(renderer.root);
+      expect(text).not.toContain('fully refresh');
+      expect(text).toContain('accounts.detail_quota_expired_at');
+      expect(text).toContain('accounts.detail_quota_last_remaining');
+      expect(text).not.toContain('accounts.detail_quota_reset_at');
+      expect(text).not.toContain('accounts.detail_current_forecast');
+      expect(readText(renderer.root.findByType('details'))).toContain('$100.00');
+    }
+  );
 
   it('renders lifecycle, reset, reopening, and subwindow evidence', () => {
     const renderer = renderCard(
@@ -633,7 +711,7 @@ describe('QuotaWindowCard', () => {
     expect(renderer.root.findAllByProps({ 'data-quota-model-warning': 'true' })).toHaveLength(0);
   });
 
-  it('distinguishes unavailable usage from an explicit empty period', () => {
+  it('distinguishes unavailable usage from an explicit empty period and keeps the alert visible when previous usage exists', () => {
     const renderer = renderCard(
       makeWindow({
         modelScope: { kind: 'family', key: 'gemini', complete: true },
@@ -648,10 +726,73 @@ describe('QuotaWindowCard', () => {
     const comparison = renderer.root.findByProps({ 'data-quota-model-comparison': 'true' });
     const current = comparison.findByProps({ 'data-quota-usage-period': 'current' });
     const currentText = readText(current);
+    const warning = renderer.root.findByProps({ 'data-quota-model-warning': 'true' });
     expect(currentText).toContain('accounts.detail_model_window_usage_unavailable');
     expect(currentText).not.toContain('accounts.detail_model_window_empty_usage');
     expect(renderer.root.findAllByProps({ 'data-quota-window-empty': 'true' })).toHaveLength(0);
-    expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
+    expect(warning.props.role).toBe('alert');
+    expect(warning.props['data-quota-window-warning-reason']).toBe('usage_unavailable');
+    expect(readText(warning)).toContain('accounts.detail_model_window_usage_unavailable');
+    expect(readText(warning)).toContain('accounts.detail_model_window_usage_unavailable_desc');
+  });
+
+  it('warns when the current window sync status is unknown even if previous usage or forecast exists', () => {
+    const renderer = renderCard(
+      makeWindow({
+        modelScope: { kind: 'family', key: 'gemini', complete: true },
+        usage: usage({ matched: false, syncStatus: 'unknown' }),
+        currentUsage: usage({ matched: false, syncStatus: 'unknown' }),
+        previousUsage: usage({ fromMs: -17_999_000, toMs: 1_000, successRate: 98 }),
+        forecast: { requests: 120, tokens: 1_200_000, cost: 120, basis: 'previous' },
+      }),
+      'model'
+    );
+
+    const comparison = renderer.root.findByProps({ 'data-quota-model-comparison': 'true' });
+    const current = comparison.findByProps({ 'data-quota-usage-period': 'current' });
+    const warning = renderer.root.findByProps({ 'data-quota-model-warning': 'true' });
+    expect(readText(current)).toContain('accounts.detail_model_window_usage_unavailable');
+    expect(warning.props.role).toBe('alert');
+    expect(warning.props['data-quota-window-warning-reason']).toBe('usage_unavailable');
+    expect(renderer.root.findAllByProps({ 'data-quota-window-empty': 'true' })).toHaveLength(0);
+  });
+
+  it('does not let a quota-based forecast suppress the unavailable current-window warning', () => {
+    const renderer = renderCard(
+      makeWindow({
+        modelScope: { kind: 'family', key: 'gemini', complete: true },
+        usage: null,
+        currentUsage: null,
+        previousUsage: emptyUsage({ fromMs: -17_999_000, toMs: 1_000 }),
+        forecast: { requests: 80, tokens: 800_000, cost: 80, basis: 'quota' },
+      }),
+      'model'
+    );
+
+    const warning = renderer.root.findByProps({ 'data-quota-model-warning': 'true' });
+    expect(warning.props.role).toBe('alert');
+    expect(warning.props['data-quota-window-warning-reason']).toBe('usage_unavailable');
+    expect(renderer.root.findAllByProps({ 'data-quota-window-empty': 'true' })).toHaveLength(0);
+  });
+
+  it('keeps the scope-incomplete alert when current window is empty with partial scope even if previous usage exists', () => {
+    const renderer = renderCard(
+      makeWindow({
+        modelScope: { kind: 'models', models: ['demo-model'], complete: true },
+        usage: emptyUsage({ scopeMatchStatus: 'partial', unmatchedRequests: 3 }),
+        currentUsage: emptyUsage({ scopeMatchStatus: 'partial', unmatchedRequests: 3 }),
+        previousUsage: usage({ fromMs: -17_999_000, toMs: 1_000, successRate: 98 }),
+        forecast: null,
+      }),
+      'model'
+    );
+
+    const warning = renderer.root.findByProps({ 'data-quota-model-warning': 'true' });
+    expect(warning.props.role).toBe('alert');
+    expect(warning.props['data-quota-window-warning-reason']).toBe('scope_incomplete');
+    expect(readText(warning)).toContain('accounts.detail_scope_incomplete');
+    expect(renderer.root.findAllByProps({ 'data-quota-window-empty': 'true' })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-quota-source-warnings': 'true' })).toHaveLength(0);
   });
 
   it('merges missing model scope into the single alert while keeping stale evidence separate', () => {
@@ -773,5 +914,374 @@ describe('QuotaWindowCard', () => {
     expect(readText(renderer.root.findByProps({ 'data-quota-model-warning': 'true' }))).toContain(
       'accounts.detail_scope_unknown'
     );
+  });
+
+  it('renders non-percentage summary metric cards with amountLabel and no empty progress bar', () => {
+    const renderer = renderCard(
+      makeWindow({
+        key: 'generic:summary:balance',
+        label: 'Balance',
+        kind: 'summary',
+        windowMode: 'non_window',
+        remainingPercent: null,
+        usedPercent: null,
+        amountLabel: '$12.50',
+        modelScope: { kind: 'feature', key: 'Balance', complete: true },
+        usage: null,
+        currentUsage: null,
+        previousUsage: null,
+        previousPeriod: null,
+        forecast: null,
+      }),
+      'other'
+    );
+
+    const card = renderer.root.findByProps({ 'data-quota-metric-only': 'true' });
+    expect(card).toBeTruthy();
+    const valueEl = renderer.root.findByProps({ 'data-quota-metric-value': 'true' });
+    expect(readText(valueEl)).toContain('$12.50');
+    expect(readText(card)).not.toContain('accounts.detail_used');
+    expect(readText(card)).not.toContain('accounts.detail_quota_remaining_label');
+    expect(renderer.root.findAllByProps({ role: 'progressbar' })).toHaveLength(0);
+  });
+
+  it('shows cumulative usage boundaries and remaining capacity after a refill', () => {
+    const startMs = Date.UTC(2026, 11, 21, 7);
+    const endMs = startMs + 7 * 86_400_000;
+    const lastRefillAtMs = startMs + 3 * 86_400_000;
+    const renderer = renderCard(
+      makeWindow({
+        cycleStartMs: lastRefillAtMs,
+        cycleEndMs: endMs,
+        accountingCycle: { startMs, endMs, complete: true, refillCount: 2, lastRefillAtMs },
+        forecast: { basis: 'segment_delta', requests: 160, tokens: 1_600_000, cost: 160 },
+        forecastRemaining: { requests: 60, tokens: 600_000, cost: 60 },
+        forecastObservedAtMs: lastRefillAtMs + 3_600_000,
+      })
+    );
+    const current = renderer.root.findByProps({ 'data-quota-usage-period': 'current' });
+    expect(readText(current)).toContain(formatDisplayRange(startMs, endMs));
+    const details = readText(renderer.root.findByProps({ 'data-quota-accounting': 'true' }));
+    expect(details).toContain('accounts.detail_quota_refill_count');
+    expect(details).toContain('accounts.detail_quota_refill_time');
+    expect(details).toContain('accounts.detail_forecast_remaining');
+    expect(details).toContain('accounts.detail_forecast_observed');
+    expect(readText(renderer.root)).toContain('accounts.detail_forecast_basis_segment');
+  });
+
+  it('retains refill evidence but hides remaining capacity when a window expires in the drawer', () => {
+    const endMs = 20_000;
+    const renderer = renderCard(
+      makeWindow({
+        accountingCycle: {
+          startMs: 1_000,
+          endMs,
+          complete: true,
+          refillCount: 1,
+          lastRefillAtMs: 5_000,
+        },
+        forecast: { basis: 'segment_delta', requests: 160, tokens: 1_600_000, cost: 160 },
+        forecastRemaining: { requests: 60, tokens: 600_000, cost: 60 },
+        forecastObservedAtMs: 8_000,
+      }),
+      'model',
+      endMs
+    );
+    const text = readText(renderer.root);
+    expect(text).toContain('accounts.detail_quota_refill_count');
+    expect(text).toContain('accounts.detail_quota_history');
+    expect(text).not.toContain('accounts.detail_forecast_remaining');
+    expect(text).not.toContain('accounts.detail_forecast_observed');
+  });
+
+  it('surfaces recalibrating and insufficient_evidence forecast states without changing the column title', () => {
+    const recalibrating = renderCard(
+      makeWindow({
+        forecast: null,
+        forecastState: 'recalibrating',
+      })
+    );
+    const recalibratingCol = recalibrating.root.findByProps({
+      'data-quota-forecast-state': 'recalibrating',
+    });
+    const recalibratingText = readText(recalibratingCol);
+    expect(recalibratingText).toContain('accounts.detail_current_forecast');
+    expect(recalibratingText).toContain('accounts.quota_forecast_state_recalibrating');
+    expect(recalibratingText).toContain('accounts.detail_forecast_state_recalibrating');
+    expect(recalibrating.root.findAllByProps({ 'data-quota-usage-forecast': 'true' })).toHaveLength(
+      0
+    );
+
+    const insufficient = renderCard(
+      makeWindow({
+        forecast: null,
+        forecastState: 'insufficient_evidence',
+      })
+    );
+    const insufficientCol = insufficient.root.findByProps({
+      'data-quota-forecast-state': 'insufficient_evidence',
+    });
+    const insufficientText = readText(insufficientCol);
+    expect(insufficientText).toContain('accounts.detail_current_forecast');
+    expect(insufficientText).toContain('accounts.quota_forecast_state_insufficient_evidence');
+    expect(insufficientText).toContain('accounts.detail_forecast_state_insufficient_evidence');
+    expect(insufficient.root.findAllByProps({ 'data-quota-usage-forecast': 'true' })).toHaveLength(
+      0
+    );
+  });
+
+  it('binds previous history range, reset notice, planned tooltip, and refill count to accountingCycle.previousPeriod even after current refills', () => {
+    const currentStartMs = Date.UTC(2026, 11, 20, 0);
+    const currentEndMs = currentStartMs + 7 * 86_400_000;
+    const currentRefillAtMs = currentStartMs + 2 * 86_400_000;
+    const prevStartMs = Date.UTC(2026, 11, 13, 0);
+    const prevActualEndMs = Date.UTC(2026, 11, 18, 6);
+    const prevScheduledEndMs = currentStartMs;
+
+    const renderer = renderCard(
+      makeWindow({
+        cycleStartMs: currentRefillAtMs,
+        cycleEndMs: currentEndMs,
+        accountingCycle: {
+          startMs: currentStartMs,
+          endMs: currentEndMs,
+          complete: true,
+          refillCount: 1,
+          lastRefillAtMs: currentRefillAtMs,
+          previousPeriod: {
+            startMs: prevStartMs,
+            endMs: prevActualEndMs,
+            scheduledStartMs: prevStartMs,
+            scheduledEndMs: prevScheduledEndMs,
+            endReason: 'early_reset',
+            boundaryAccuracy: 'exact',
+            refillCount: 2,
+          },
+        },
+        previousCycle: {
+          id: 9,
+          activationId: 1,
+          state: 'closed',
+          scheduledStartMs: currentStartMs,
+          scheduledEndMs: currentEndMs,
+          actualStartMs: currentStartMs,
+          actualEndMs: currentRefillAtMs,
+          durationSeconds: 7 * 86_400,
+          boundaryAccuracy: 'exact',
+          endReason: 'provider_reset',
+          parentCycleId: null,
+          forecastEligible: false,
+        },
+        previousUsage: usage({ fromMs: prevStartMs, toMs: prevActualEndMs, totalCost: 42 }),
+      })
+    );
+    const previousCol = renderer.root.findByProps({ 'data-quota-usage-period': 'previous' });
+    const previousText = readText(previousCol);
+    expect(previousText).toContain(formatDisplayRange(prevStartMs, prevActualEndMs));
+    expect(previousText).not.toContain(formatDisplayRange(prevStartMs, prevScheduledEndMs));
+    expect(previousText).toContain('$42.00');
+    expect(
+      previousCol.findByProps({ ariaLabel: 'accounts.detail_quota_planned_range' })
+    ).toBeTruthy();
+    expect(
+      renderer.root.findByProps({ 'data-quota-lifecycle-notice': 'early_reset' })
+    ).toBeTruthy();
+    expect(
+      renderer.root.findAllByProps({ 'data-quota-lifecycle-notice': 'provider_reset' })
+    ).toHaveLength(0);
+    const details = readText(renderer.root.findByProps({ 'data-quota-accounting': 'true' }));
+    expect(details).toContain('accounts.detail_quota_refill_count');
+    expect(details).toContain('accounts.detail_quota_previous_refill_count');
+  });
+
+  it('prefers native accounting previous over a different previousPeriod and does not leak unselected or malformed metadata', () => {
+    const currentStartMs = Date.UTC(2026, 11, 20, 0);
+    const currentEndMs = currentStartMs + 7 * 86_400_000;
+    const nativePrevStartMs = currentStartMs - 7 * 86_400_000;
+    const differentStartMs = currentStartMs - 5 * 86_400_000;
+    const differentEndMs = currentStartMs - 86_400_000;
+
+    const nativeWon = renderCard(
+      makeWindow({
+        accountingCycle: {
+          startMs: currentStartMs,
+          endMs: currentEndMs,
+          complete: true,
+          refillCount: 0,
+          previousStartMs: nativePrevStartMs,
+          previousEndMs: currentStartMs,
+          previousPeriod: {
+            startMs: differentStartMs,
+            endMs: differentEndMs,
+            scheduledStartMs: differentStartMs,
+            scheduledEndMs: currentStartMs,
+            endReason: 'provider_reset',
+            boundaryAccuracy: 'exact',
+            refillCount: 3,
+          },
+        },
+        previousUsage: usage({ fromMs: nativePrevStartMs, toMs: currentStartMs, totalCost: 88 }),
+      })
+    );
+    const nativePrevText = readText(
+      nativeWon.root.findByProps({ 'data-quota-usage-period': 'previous' })
+    );
+    expect(nativePrevText).toContain(formatDisplayRange(nativePrevStartMs, currentStartMs));
+    expect(nativePrevText).toContain('$88.00');
+    expect(
+      nativeWon.root.findAllByProps({ 'data-quota-lifecycle-notice': 'provider_reset' })
+    ).toHaveLength(0);
+    expect(readText(nativeWon.root)).not.toContain('accounts.detail_quota_previous_refill_count');
+
+    for (const previousPeriod of [null, undefined]) {
+      const rejected = renderCard(
+        makeWindow({
+          accountingCycle: {
+            startMs: currentStartMs,
+            endMs: currentEndMs,
+            complete: true,
+            refillCount: 0,
+            ...(previousPeriod === null ? { previousPeriod } : {}),
+          },
+          previousCycle: {
+            id: 1,
+            activationId: 1,
+            state: 'closed',
+            scheduledStartMs: differentStartMs,
+            scheduledEndMs: currentStartMs,
+            actualStartMs: differentStartMs,
+            actualEndMs: differentEndMs,
+            durationSeconds: 7 * 86_400,
+            boundaryAccuracy: 'exact',
+            endReason: 'early_reset',
+            parentCycleId: null,
+            forecastEligible: false,
+          },
+          previousUsage: usage({ fromMs: differentStartMs, toMs: differentEndMs, totalCost: 77 }),
+        })
+      );
+      const previousText = readText(
+        rejected.root.findByProps({ 'data-quota-usage-period': 'previous' })
+      );
+      expect(previousText).not.toContain('$77.00');
+      expect(previousText).toContain('accounts.detail_model_window_usage_unavailable');
+      expect(
+        rejected.root.findAllByProps({ 'data-quota-lifecycle-notice': 'early_reset' })
+      ).toHaveLength(0);
+    }
+  });
+
+  it('retains expired previousPeriod data in history fold and distinguishes incomplete, empty, and unavailable states', () => {
+    const currentStartMs = Date.UTC(2026, 11, 20, 0);
+    const currentEndMs = currentStartMs + 7 * 86_400_000;
+    const prevStartMs = Date.UTC(2026, 11, 13, 0);
+    const prevEndMs = Date.UTC(2026, 11, 18, 0);
+    const baseAccounting = {
+      startMs: currentStartMs,
+      endMs: currentEndMs,
+      complete: true,
+      refillCount: 0,
+      previousPeriod: {
+        startMs: prevStartMs,
+        endMs: prevEndMs,
+        scheduledStartMs: prevStartMs,
+        scheduledEndMs: currentStartMs,
+        endReason: 'provider_reset' as const,
+        boundaryAccuracy: 'exact' as const,
+        refillCount: 1,
+      },
+    };
+
+    const expired = renderCard(
+      makeWindow({
+        stale: true,
+        accountingCycle: baseAccounting,
+        currentUsage: null,
+        usage: null,
+        forecast: null,
+        previousUsage: usage({
+          fromMs: prevStartMs,
+          toMs: prevEndMs,
+          totalCost: 55,
+          coverageIncomplete: true,
+        }),
+      })
+    );
+    const historyText = readText(expired.root.findByType('details'));
+    expect(historyText).toContain(formatDisplayRange(prevStartMs, prevEndMs));
+    expect(historyText).toContain('$55.00');
+    expect(historyText).not.toContain('accounts.detail_quota_observed_usage');
+    const expiredMeta = readText(expired.root.findByProps({ 'data-quota-accounting': 'true' }));
+    expect(expiredMeta).toContain('accounts.detail_quota_previous_incomplete');
+    expect(expiredMeta).toContain('accounts.detail_quota_previous_refill_count');
+    expect(
+      expired.root.findByProps({ 'data-quota-lifecycle-notice': 'provider_reset' })
+    ).toBeTruthy();
+
+    const incompleteEmpty = renderCard(
+      makeWindow({
+        accountingCycle: baseAccounting,
+        previousUsage: emptyUsage({
+          fromMs: prevStartMs,
+          toMs: prevEndMs,
+          coverageIncomplete: true,
+        }),
+      })
+    );
+    expect(
+      readText(incompleteEmpty.root.findByProps({ 'data-quota-usage-period': 'previous' }))
+    ).toContain('accounts.detail_quota_previous_incomplete');
+
+    const unresolvedScope = renderCard(
+      makeWindow({
+        accountingCycle: baseAccounting,
+        previousUsage: emptyUsage({
+          fromMs: prevStartMs,
+          toMs: prevEndMs,
+          scopeMatchStatus: 'partial',
+          unmatchedRequests: 3,
+        }),
+      })
+    );
+    const unresolvedText = readText(
+      unresolvedScope.root.findByProps({ 'data-quota-usage-period': 'previous' })
+    );
+    expect(unresolvedText).toContain('accounts.detail_scope_incomplete');
+    expect(unresolvedText).not.toContain('accounts.detail_model_window_empty_usage');
+
+    const noStats = renderCard(
+      makeWindow({
+        accountingCycle: baseAccounting,
+        usage: emptyUsage(),
+        currentUsage: emptyUsage(),
+        forecast: null,
+        previousUsage: emptyUsage({
+          fromMs: prevStartMs,
+          toMs: prevEndMs,
+          coverageIncomplete: true,
+        }),
+      })
+    );
+    expect(readText(noStats.root)).toContain('accounts.detail_quota_previous_incomplete');
+
+    const confirmedEmpty = renderCard(
+      makeWindow({
+        accountingCycle: baseAccounting,
+        previousUsage: emptyUsage({ fromMs: prevStartMs, toMs: prevEndMs }),
+      })
+    );
+    expect(
+      readText(confirmedEmpty.root.findByProps({ 'data-quota-usage-period': 'previous' }))
+    ).toContain('accounts.detail_model_window_empty_usage');
+
+    const unavailable = renderCard(
+      makeWindow({
+        accountingCycle: baseAccounting,
+        previousUsage: null,
+      })
+    );
+    expect(
+      readText(unavailable.root.findByProps({ 'data-quota-usage-period': 'previous' }))
+    ).toContain('accounts.detail_model_window_usage_unavailable');
   });
 });

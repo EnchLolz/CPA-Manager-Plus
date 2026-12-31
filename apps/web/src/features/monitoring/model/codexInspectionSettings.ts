@@ -3,6 +3,7 @@ import type {
   CodexInspectionAutoActionMode,
   CodexInspectionConfigurableSettings,
   CodexInspectionLogLevel,
+  CodexInspectionQuotaWindowMode,
   CodexInspectionStoredActionFilter,
 } from '@/features/monitoring/codexInspection';
 import type { Config } from '@/types';
@@ -22,6 +23,12 @@ export const CODEX_INSPECTION_AUTO_ACTION_MODES: readonly CodexInspectionAutoAct
   'enable',
   'disable',
   'delete',
+];
+
+export const CODEX_INSPECTION_QUOTA_WINDOW_MODES: readonly CodexInspectionQuotaWindowMode[] = [
+  'either',
+  'five_hour',
+  'long',
 ];
 
 export const CODEX_INSPECTION_TARGET_TYPES = ['codex', 'xai'] as const;
@@ -69,6 +76,7 @@ export const DEFAULT_CODEX_INSPECTION_SETTINGS: CodexInspectionConfigurableSetti
   xaiInferenceModel: DEFAULT_XAI_INSPECTION_MODEL,
   xaiInferencePrompt: DEFAULT_XAI_INSPECTION_PROMPT,
   usedPercentThreshold: 100,
+  quotaWindowMode: 'either',
   sampleSize: 0,
   autoActionMode: 'none',
   autoRecoverEnabled: false,
@@ -140,6 +148,20 @@ export const normalizeAutoActionMode = (
   return DEFAULT_CODEX_INSPECTION_SETTINGS.autoActionMode;
 };
 
+const isQuotaWindowMode = (value: string): value is CodexInspectionQuotaWindowMode =>
+  CODEX_INSPECTION_QUOTA_WINDOW_MODES.includes(value as CodexInspectionQuotaWindowMode);
+
+export const normalizeQuotaWindowMode = (
+  value: unknown,
+  fallback: CodexInspectionQuotaWindowMode = 'either'
+): CodexInspectionQuotaWindowMode => {
+  const normalized = readString(value).toLowerCase();
+  if (isQuotaWindowMode(normalized)) {
+    return normalized;
+  }
+  return isQuotaWindowMode(fallback) ? fallback : 'either';
+};
+
 export const normalizeInspectionAction = (
   value: unknown,
   fallback: CodexInspectionAction = 'keep'
@@ -203,6 +225,16 @@ export const readConfigurableSettingsFromConfig = (
     xaiInferenceModel: readString(clean?.xaiInferenceModel),
     xaiInferencePrompt: readString(clean?.xaiInferencePrompt),
     usedPercentThreshold: normalizeNumberValue(clean?.usedPercentThreshold) ?? undefined,
+    quotaWindowMode:
+      cleanRecord.quotaWindowMode === undefined &&
+      cleanRecord.quota_window_mode === undefined &&
+      cleanRecord['quota-window-mode'] === undefined
+        ? undefined
+        : normalizeQuotaWindowMode(
+            cleanRecord.quotaWindowMode ??
+              cleanRecord.quota_window_mode ??
+              cleanRecord['quota-window-mode']
+          ),
     sampleSize: normalizeNumberValue(clean?.sampleSize) ?? undefined,
     autoActionMode:
       cleanRecord.autoActionMode === undefined
@@ -225,6 +257,7 @@ type CodexInspectionConfigurableSettingsInput = {
   xaiInferenceModel?: unknown;
   xaiInferencePrompt?: unknown;
   usedPercentThreshold?: unknown;
+  quotaWindowMode?: unknown;
   sampleSize?: unknown;
   autoExecuteActions?: unknown;
   autoActionMode?: unknown;
@@ -287,6 +320,10 @@ export const normalizeConfigurableSettings = (
     usedPercentThreshold: Number.isFinite(threshold)
       ? Math.max(0, Math.min(100, threshold))
       : DEFAULT_CODEX_INSPECTION_SETTINGS.usedPercentThreshold,
+    quotaWindowMode: normalizeQuotaWindowMode(
+      merged.quotaWindowMode,
+      DEFAULT_CODEX_INSPECTION_SETTINGS.quotaWindowMode
+    ),
     sampleSize:
       sampleSizeValue === null
         ? DEFAULT_CODEX_INSPECTION_SETTINGS.sampleSize

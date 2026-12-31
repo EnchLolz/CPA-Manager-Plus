@@ -5,9 +5,12 @@ export const CONFIG_SECTION_KEYS: RawConfigSection[] = [
   'proxy-url',
   'request-retry',
   'quota-exceeded',
+  'usage-statistics-enabled',
+  'redis-usage-queue-retention-seconds',
   'request-log',
   'logging-to-file',
   'logs-max-total-size-mb',
+  'error-logs-max-files',
   'plugins',
   'ws-auth',
   'force-model-prefix',
@@ -17,9 +20,9 @@ export const CONFIG_SECTION_KEYS: RawConfigSection[] = [
   'interactions-api-key',
   'codex-api-key',
   'xai-api-key',
-  'meta-api-key',
   'claude-api-key',
   'vertex-api-key',
+  'meta-api-key',
   'openai-compatibility',
   'oauth-excluded-models',
 ];
@@ -35,12 +38,18 @@ export const extractConfigSectionValue = (config: Config | null, section?: RawCo
       return config.requestRetry;
     case 'quota-exceeded':
       return config.quotaExceeded;
+    case 'usage-statistics-enabled':
+      return config.usageStatisticsEnabled;
+    case 'redis-usage-queue-retention-seconds':
+      return config.redisUsageQueueRetentionSeconds;
     case 'request-log':
       return config.requestLog;
     case 'logging-to-file':
       return config.loggingToFile;
     case 'logs-max-total-size-mb':
       return config.logsMaxTotalSizeMb;
+    case 'error-logs-max-files':
+      return config.errorLogsMaxFiles;
     case 'plugins':
       return config.pluginsEnabled === undefined
         ? config.raw?.plugins
@@ -61,12 +70,12 @@ export const extractConfigSectionValue = (config: Config | null, section?: RawCo
       return config.codexApiKeys;
     case 'xai-api-key':
       return config.xaiApiKeys;
-    case 'meta-api-key':
-      return config.metaApiKeys;
     case 'claude-api-key':
       return config.claudeApiKeys;
     case 'vertex-api-key':
       return config.vertexApiKeys;
+    case 'meta-api-key':
+      return config.metaApiKeys;
     case 'openai-compatibility':
       return config.openaiCompatibility;
     case 'oauth-excluded-models':

@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { useIsRouteActive } from '@/router/routeActivity';
 
 export type HeaderRefreshHandler = () => void | Promise<void>;
 
@@ -10,14 +11,19 @@ export const triggerHeaderRefresh = async () => {
 };
 
 export const useHeaderRefresh = (handler?: HeaderRefreshHandler | null, enabled = true) => {
+  const isRouteActive = useIsRouteActive();
+  const effectiveEnabled = enabled && isRouteActive;
   const lastHandlerRef = useRef<HeaderRefreshHandler | null>(null);
 
   useEffect(() => {
     const previousHandler = lastHandlerRef.current;
     lastHandlerRef.current = handler ?? null;
 
-    if (!enabled || !handler) {
+    if (!effectiveEnabled || !handler) {
       if (previousHandler && activeHeaderRefreshHandler === previousHandler) {
+        activeHeaderRefreshHandler = null;
+      }
+      if (handler && activeHeaderRefreshHandler === handler) {
         activeHeaderRefreshHandler = null;
       }
       return;
@@ -30,5 +36,5 @@ export const useHeaderRefresh = (handler?: HeaderRefreshHandler | null, enabled 
         activeHeaderRefreshHandler = null;
       }
     };
-  }, [enabled, handler]);
+  }, [effectiveEnabled, handler]);
 };

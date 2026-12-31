@@ -1,0 +1,22 @@
+🚀 <b>CPAMP v2.0.0-beta.1 · 首个公开 Beta 版本发布</b>
+
+🎉 <b>全新品牌与镜像地址</b>
+• 项目正式更名为 <b>CPAMP</b>，主仓库迁至 <code>cpamp-hq/cpamp</code>（旧链接自动跳转），命令与环境变量统一为 <code>cpamp</code> / <code>cpampctl</code> / <code>CPAMP_*</code>，同时兼容原有 <code>CPA_MANAGER_*</code> 与 1.x 加密数据（<code>data.key</code> 无需重加密）。
+• 新镜像已同步发布至 <code>seakee/cpamp</code> 与 <code>ghcr.io/cpamp-hq/cpamp</code>（<code>2.0.0-beta.1-full</code> / <code>beta-full</code> 内置 CPA <code>v8.0.55</code> 开箱即用；<code>2.0.0-beta.1</code> / <code>beta</code> 面向外部 CPA <code>&gt;= v8.0.55</code>），旧仓库 <code>seakee/cpa-manager-plus</code> 也会提供同版本 Beta 标签。
+
+✨ <b>v2 新特性与体验升级</b>
+• <b>更灵活的部署方式</b>：提供单容器快速部署（附校验和锁定的 Compose 文件）、宿主机单目录 Bind 存储（带目录与权限自动预检），以及 <code>linux/amd64</code> Linux 原生安装包。
+• <b>后台一键安全在线更新</b>：无需挂载 Docker Socket，支持在全新「系统更新」中心完成带官方数字签名校验的在线/离线更新与镜像加速，更新前自动备份数据库，启动异常自动回退。
+• <b>更完整的配置迁移与统计精度</b>：1.x 迁移与 CPA 接入支持完整导入绝大多数业务配置并自动检查潜在冲突；托管模式下升级不丢插件数据；修复重启后历史用量与最后使用时间丢失，暂停监控也可随时查阅历史用量与精确美元费用。
+• <b>更轻快的界面与安全加固</b>：优化 API Keys 加载与全新视图，统一全站交互与引导体验，清零前端高危依赖告警。
+
+⚠️ <b>使用与升级提示</b>
+• <b>1.x 生产环境完全不受影响</b>：<code>releases/latest</code>、<code>install-cpamp.sh</code> 与 <code>seakee/cpa-manager-plus:latest</code> 继续留在 1.x 稳定版（<code>v1.14.10</code>），绝不会自动升级。
+• 1.x 升级至 v2 需先停机备份 <code>data.key</code> 与完整数据目录，Docker 用户可使用 <code>bin/upgrade-cpamp-v2.sh</code> 分步迁移并支持随时回滚；使用 Bind 存储时请显式指定 <code>CPAMP_IMAGE</code>（如 <code>seakee/cpamp:2.0.0-beta.1-full</code>）；本 Beta 目前仅提供 <code>linux/amd64</code>。
+
+💬 <b>欢迎尝鲜与反馈</b>
+• 问题与建议：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a>
+• Telegram 群：<a href="https://t.me/cpa_mp">https://t.me/cpa_mp</a>
+• QQ 群：<a href="https://qm.qq.com/q/p75iBd47Xc">https://qm.qq.com/q/p75iBd47Xc</a>
+
+📖 <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.1/docs/release-notes/v2.0.0-beta.1-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.1/docs/release-notes/v2.0.0-beta.1-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.1/docs/release-notes/v2.0.0-beta.1-ja.md">日本語</a> · <a href="https://cpamp-docs.seakee.dev/next/deployment/agent-playbook.html">AI Agent 部署/升级指南</a> · <a href="https://cpamp-docs.seakee.dev/next/deployment/installer.html">脚本部署指南</a> · <a href="https://cpamp-docs.seakee.dev/next/">v2 文档</a>

@@ -2,7 +2,11 @@ import { act, createElement, createRef, useImperativeHandle, type Ref } from 're
 import { create, type ReactTestRenderer } from 'react-test-renderer';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import { getCodexIdentityConfuseCompatibility, useVisualConfig } from './useVisualConfig';
+import {
+  extractApiKeysTextFromYaml,
+  getCodexIdentityConfuseCompatibility,
+  useVisualConfig,
+} from './useVisualConfig';
 
 type UseVisualConfigResult = ReturnType<typeof useVisualConfig>;
 type VisualConfigRuntime = Parameters<typeof useVisualConfig>[0];
@@ -431,7 +435,6 @@ describe('useVisualConfig', () => {
         codexHeaderBetaFeatures: 'feature-a',
         codexIdentityConfuse: false,
         codexIdentityConfuseSupported: false,
-        devinSensitiveWords: ['alpha', 'beta'],
         routingStrategy: 'weighted-round-robin',
         routingSessionAffinity: true,
         routingSessionAffinityTTL: '2h',
@@ -1707,246 +1710,460 @@ describe('useVisualConfig', () => {
     harness.unmount();
   });
 
-  describe('devin sensitive words', () => {
-    it('parses devin.sensitive-words with trimming, filtering empty items, and preserving order', () => {
-      const harness = mountUseVisualConfig();
-      const yaml = [
-        'devin:',
-        '  sensitive-words:',
-        '    - "  forbidden-token  "',
-        '    - ""',
-        '    - "   "',
-        '    - "system prompt leak"',
-        '    - "secret-key"',
-        '',
-      ].join('\n');
+  it('keeps an explicit empty override when clearing a root-merged inherited field', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'defaults: &defaults',
+      '  observability:',
+      '    logs:',
+      '      logs-max-total-size-mb: 256',
+      '<<: *defaults',
+      '',
+    ].join('\n');
 
-      act(() => {
-        expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
-      });
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.logsMaxTotalSizeMb).toBe('256');
 
-      expect(harness.getCurrent().visualValues.devinSensitiveWords).toEqual([
-        'forbidden-token',
-        'system prompt leak',
-        'secret-key',
-      ]);
-
-      // Verify non-canonical keys are ignored
-      const nonCanonicalYaml = [
-        'devin:',
-        '  sensitiveWords:',
-        '    - "bad1"',
-        'devin-sensitive-words:',
-        '  - "bad2"',
-        '',
-      ].join('\n');
-
-      act(() => {
-        expect(harness.getCurrent().loadVisualValuesFromYaml(nonCanonicalYaml).ok).toBe(true);
-      });
-      expect(harness.getCurrent().visualValues.devinSensitiveWords).toEqual([]);
-
-      harness.unmount();
+    act(() => {
+      harness.getCurrent().setVisualValues({ logsMaxTotalSizeMb: '' });
     });
 
-    it('canonically writes devin.sensitive-words into yaml', () => {
-      const harness = mountUseVisualConfig();
-      const initialYaml = ['port: 8080', ''].join('\n');
+    const updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    const effective = parseYaml(updated, { merge: true }) as {
+      observability?: { logs?: Record<string, unknown> };
+    };
+    expect(effective.observability?.logs?.['logs-max-total-size-mb']).toBeUndefined();
 
-      act(() => {
-        expect(harness.getCurrent().loadVisualValuesFromYaml(initialYaml).ok).toBe(true);
-        harness.getCurrent().setVisualValues({
-          devinSensitiveWords: ['word1', 'word2'],
-        });
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(updated).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.logsMaxTotalSizeMb).toBe('');
+    harness.unmount();
+  });
+
+  it('prevents multi-level merge resurrection on deletion and preserves sibling writes', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'base_logs: &base_logs',
+      '  logs-max-total-size-mb: 256',
+      'obs_defaults: &obs_defaults',
+      '  logs:',
+      '    <<: *base_logs',
+      'defaults: &defaults',
+      '  observability:',
+      '    <<: *obs_defaults',
+      '<<: *defaults',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.logsMaxTotalSizeMb).toBe('256');
+
+    act(() => {
+      harness.getCurrent().setVisualValues({
+        logsMaxTotalSizeMb: '',
+        debug: true,
       });
-
-      const resultYaml = harness.getCurrent().applyVisualChangesToYaml(initialYaml);
-      const parsed = parseYaml(resultYaml) as Record<string, unknown>;
-      expect(parsed.devin).toEqual({
-        'sensitive-words': ['word1', 'word2'],
-      });
-
-      harness.unmount();
     });
 
-    it('canonically writes devin.sensitive-words trimming items and dropping empty strings', () => {
-      const harness = mountUseVisualConfig();
-      const initialYaml = ['port: 8080', ''].join('\n');
+    const updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    const effective = parseYaml(updated, { merge: true }) as {
+      observability?: { logs?: Record<string, unknown> };
+    };
+    expect(effective.observability?.logs?.['logs-max-total-size-mb']).toBeUndefined();
+    expect(effective.observability?.logs?.debug).toBe(true);
 
-      act(() => {
-        expect(harness.getCurrent().loadVisualValuesFromYaml(initialYaml).ok).toBe(true);
-        harness.getCurrent().setVisualValues({
-          devinSensitiveWords: [' API ', '', 'Claude Code'],
-        });
-      });
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(updated).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.logsMaxTotalSizeMb).toBe('');
+    expect(harness.getCurrent().visualValues.debug).toBe(true);
+    harness.unmount();
+  });
 
-      const resultYaml = harness.getCurrent().applyVisualChangesToYaml(initialYaml);
-      const parsed = parseYaml(resultYaml) as Record<string, unknown>;
-      expect(parsed.devin).toEqual({
-        'sensitive-words': ['API', 'Claude Code'],
-      });
+  it('preserves alias integrity and unedited alias values when materializing an anchored map', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'defaults: &defaults',
+      '  debug: false',
+      'observability:',
+      '  logs: &logs',
+      '    <<: *defaults',
+      '    logging-to-file: true',
+      'custom-logs-1: *logs',
+      'custom-logs-2: *logs',
+      '',
+    ].join('\n');
 
-      harness.unmount();
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.debug).toBe(false);
+    expect(harness.getCurrent().visualValues.loggingToFile).toBe(true);
+
+    act(() => {
+      harness.getCurrent().setVisualValues({ debug: true });
     });
 
-    it('removes the devin map completely when clearing sensitive words and no other fields exist', () => {
-      const harness = mountUseVisualConfig();
-      const yaml = [
-        'devin:',
-        '  sensitive-words:',
-        '    - secret',
-        'port: 8080',
-        '',
-      ].join('\n');
+    const updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    const effective = parseYaml(updated, { merge: true }) as {
+      observability?: { logs?: Record<string, unknown> };
+      'custom-logs-1'?: Record<string, unknown>;
+      'custom-logs-2'?: Record<string, unknown>;
+    };
+    expect(effective.observability?.logs).toEqual({
+      debug: true,
+      'logging-to-file': true,
+    });
+    expect(effective['custom-logs-1']).toEqual({
+      debug: false,
+      'logging-to-file': true,
+    });
+    expect(effective['custom-logs-2']).toEqual({
+      debug: false,
+      'logging-to-file': true,
+    });
+    harness.unmount();
+  });
 
-      act(() => {
-        expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
-        harness.getCurrent().setVisualValues({
-          devinSensitiveWords: [],
-        });
+  it('throws on invalid YAML instead of silently returning the original string', () => {
+    const harness = mountUseVisualConfig();
+    const brokenYaml = 'server:\n  port: [unclosed\n';
+    expect(() => harness.getCurrent().applyVisualChangesToYaml(brokenYaml)).toThrow();
+    harness.unmount();
+  });
+
+  it('clears camelCase and legacy aliases consistently on write and delete without disturbing siblings', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'observability:',
+      '  usage:',
+      '    usage-statistics-enabled: true',
+      '    redis-usage-queue-retention-seconds: 120',
+      'usageStatisticsEnabled: true',
+      'redisUsageQueueRetentionSeconds: 60',
+      'custom-unrelated: keep-me',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.usageStatisticsEnabled).toBe(true);
+    expect(harness.getCurrent().visualValues.redisUsageQueueRetentionSeconds).toBe('120');
+
+    act(() => {
+      harness.getCurrent().setVisualValues({
+        usageStatisticsEnabled: false,
+        redisUsageQueueRetentionSeconds: '',
       });
-
-      const resultYaml = harness.getCurrent().applyVisualChangesToYaml(yaml);
-      const parsed = parseYaml(resultYaml) as Record<string, unknown>;
-      expect(parsed.devin).toBeUndefined();
-      expect(parsed.port).toBe(8080);
-
-      harness.unmount();
     });
 
-    it('preserves unknown future sibling properties under devin when editing sensitive words', () => {
-      const harness = mountUseVisualConfig();
-      const yaml = [
-        'devin:',
-        '  sensitive-words:',
-        '    - old-secret',
-        '  future-option: true',
-        '  nested-config:',
-        '    feature-flag: enabled',
-        'port: 8080',
-        '',
-      ].join('\n');
+    const updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    const parsed = parseYaml(updated, { merge: true }) as {
+      observability?: { usage?: Record<string, unknown> };
+      usageStatisticsEnabled?: unknown;
+      redisUsageQueueRetentionSeconds?: unknown;
+      'custom-unrelated'?: unknown;
+    };
+    expect(parsed.observability?.usage?.['usage-statistics-enabled']).toBe(false);
+    expect(parsed.observability?.usage?.['redis-usage-queue-retention-seconds']).toBeUndefined();
+    expect(parsed.usageStatisticsEnabled).toBeUndefined();
+    expect(parsed.redisUsageQueueRetentionSeconds).toBeUndefined();
+    expect(parsed['custom-unrelated']).toBe('keep-me');
 
-      act(() => {
-        expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
-        harness.getCurrent().setVisualValues({
-          devinSensitiveWords: ['new-secret'],
-        });
-      });
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(updated).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.usageStatisticsEnabled).toBe(false);
+    expect(harness.getCurrent().visualValues.redisUsageQueueRetentionSeconds).toBe('');
+    harness.unmount();
+  });
 
-      const resultYaml = harness.getCurrent().applyVisualChangesToYaml(yaml);
-      const parsed = parseYaml(resultYaml) as Record<string, unknown>;
-      expect(parsed.devin).toEqual({
-        'sensitive-words': ['new-secret'],
-        'future-option': true,
-        'nested-config': {
-          'feature-flag': 'enabled',
-        },
-      });
+  it('detaches scalar anchors on in-place mutation so sibling aliases keep their original values', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'observability:',
+      '  logs:',
+      '    debug: &flag false',
+      '    request-log: *flag',
+      '',
+    ].join('\n');
 
-      harness.unmount();
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.debug).toBe(false);
+    expect(harness.getCurrent().visualValues.requestLog).toBe(false);
+
+    act(() => {
+      harness.getCurrent().setVisualValues({ debug: true });
     });
 
-    it('preserves future sibling properties when clearing devin.sensitive-words', () => {
-      const harness = mountUseVisualConfig();
-      const yaml = [
-        'devin:',
-        '  sensitive-words:',
-        '    - secret',
-        '  future-option: "keep-me"',
-        'port: 8080',
-        '',
-      ].join('\n');
+    const updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    const effective = parseYaml(updated, { merge: true }) as {
+      observability?: { logs?: { debug?: boolean; 'request-log'?: boolean } };
+    };
+    expect(effective.observability?.logs?.debug).toBe(true);
+    expect(effective.observability?.logs?.['request-log']).toBe(false);
 
-      act(() => {
-        expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
-        harness.getCurrent().setVisualValues({
-          devinSensitiveWords: [],
-        });
-      });
+    // Subsequent edit on the same anchored config should also succeed cleanly.
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(updated).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.debug).toBe(true);
+    expect(harness.getCurrent().visualValues.requestLog).toBe(false);
 
-      const resultYaml = harness.getCurrent().applyVisualChangesToYaml(yaml);
-      const parsed = parseYaml(resultYaml) as Record<string, unknown>;
-      expect(parsed.devin).toEqual({
-        'future-option': 'keep-me',
-      });
-      expect(parsed.port).toBe(8080);
+    act(() => {
+      harness.getCurrent().setVisualValues({ requestLog: true });
+    });
+    const updatedAgain = harness.getCurrent().applyVisualChangesToYaml(updated);
+    const effectiveAgain = parseYaml(updatedAgain, { merge: true }) as {
+      observability?: { logs?: { debug?: boolean; 'request-log'?: boolean } };
+    };
+    expect(effectiveAgain.observability?.logs?.debug).toBe(true);
+    expect(effectiveAgain.observability?.logs?.['request-log']).toBe(true);
+    harness.unmount();
+  });
 
-      harness.unmount();
+  it('preserves alias integrity when migrating and deleting a historical root field with an anchor', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'server:',
+      '  port: 8317',
+      'debug: &flag false',
+      'request-log: *flag',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.debug).toBe(false);
+    expect(harness.getCurrent().visualValues.requestLog).toBe(false);
+
+    act(() => {
+      harness.getCurrent().setVisualValues({ debug: true });
     });
 
-    it('does not touch or modify the devin subtree on unrelated visual edits', () => {
-      const harness = mountUseVisualConfig();
-      const yaml = [
-        '# Custom devin comment',
-        'devin:',
-        '  sensitive-words:',
-        '    - do-not-touch',
-        '  custom-flag: 123',
-        'port: 8080',
-        '',
-      ].join('\n');
+    const updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    const effective = parseYaml(updated, { merge: true }) as {
+      observability?: { logs?: { debug?: boolean } };
+      debug?: unknown;
+      'request-log'?: boolean;
+    };
+    expect(effective.observability?.logs?.debug).toBe(true);
+    expect(effective.debug).toBeUndefined();
+    expect(effective['request-log']).toBe(false);
+    harness.unmount();
+  });
 
-      act(() => {
-        expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
-        harness.getCurrent().setVisualValues({
-          port: '9090',
-        });
+  it('preserves anchored collections and empty-pruned parents referenced by external aliases', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'access:',
+      '  api-keys: &client_keys',
+      '    - sk-old-1',
+      'backup-api-keys: *client_keys',
+      'observability:',
+      '  logs: &logs_block',
+      '    logs-max-total-size-mb: 100',
+      'backup-logs: *logs_block',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.apiKeysText).toBe('sk-old-1');
+    expect(harness.getCurrent().visualValues.logsMaxTotalSizeMb).toBe('100');
+
+    act(() => {
+      harness.getCurrent().setVisualValues({
+        apiKeysText: 'sk-new-1\nsk-new-2',
+        logsMaxTotalSizeMb: '',
       });
-
-      const resultYaml = harness.getCurrent().applyVisualChangesToYaml(yaml);
-      expect(resultYaml).toContain('# Custom devin comment');
-      expect(resultYaml).toContain('custom-flag: 123');
-      const parsed = parseYaml(resultYaml) as Record<string, unknown>;
-      expect(parsed.port).toBe(9090);
-      expect(parsed.devin).toEqual({
-        'sensitive-words': ['do-not-touch'],
-        'custom-flag': 123,
-      });
-
-      harness.unmount();
     });
 
-    it('tracks the dirty lifecycle accurately for devinSensitiveWords', () => {
-      const harness = mountUseVisualConfig();
-      const yaml = [
-        'devin:',
-        '  sensitive-words:',
-        '    - foo',
-        '    - bar',
-        '',
-      ].join('\n');
+    const updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    const effective = parseYaml(updated, { merge: true }) as {
+      access?: { 'api-keys'?: string[] };
+      'backup-api-keys'?: string[];
+      observability?: unknown;
+      'backup-logs'?: Record<string, unknown>;
+    };
+    expect(effective.access?.['api-keys']).toEqual(['sk-new-1', 'sk-new-2']);
+    expect(effective['backup-api-keys']).toEqual(['sk-old-1']);
+    expect(effective.observability).toBeUndefined();
+    expect(effective['backup-logs']).toEqual({ 'logs-max-total-size-mb': 100 });
+    harness.unmount();
+  });
 
-      act(() => {
-        expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
-      });
-      expect(harness.getCurrent().visualDirty).toBe(false);
+  it('fails closed when YAML contains duplicate anchor names instead of corrupting aliases', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'observability:',
+      '  logs:',
+      '    debug: &flag false',
+      '    logging-to-file: &flag true',
+      '    request-log: *flag',
+      '',
+    ].join('\n');
 
-      // Setting to identical values does not mark dirty
-      act(() => {
-        harness.getCurrent().setVisualValues({
-          devinSensitiveWords: ['foo', 'bar'],
-        });
-      });
-      expect(harness.getCurrent().visualDirty).toBe(false);
-
-      // Editing marks dirty
-      act(() => {
-        harness.getCurrent().setVisualValues({
-          devinSensitiveWords: ['foo', 'bar', 'baz'],
-        });
-      });
-      expect(harness.getCurrent().visualDirty).toBe(true);
-
-      // Reverting clears dirty
-      act(() => {
-        harness.getCurrent().setVisualValues({
-          devinSensitiveWords: ['foo', 'bar'],
-        });
-      });
-      expect(harness.getCurrent().visualDirty).toBe(false);
-
-      harness.unmount();
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
     });
+    act(() => {
+      harness.getCurrent().setVisualValues({ debug: true });
+    });
+
+    expect(() => harness.getCurrent().applyVisualChangesToYaml(yaml)).toThrow(
+      /Duplicate YAML anchor "&flag"/
+    );
+    harness.unmount();
+  });
+
+  it('preserves semantics or fails closed when editing a parent map containing nested anchors', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'observability:',
+      '  logs: &logs_block',
+      '    debug: &flag false',
+      '    logging-to-file: false',
+      '    request-log: *flag',
+      'backup-logs: *logs_block',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    act(() => {
+      harness.getCurrent().setVisualValues({
+        loggingToFile: true,
+      });
+    });
+
+    let updated: string | null = null;
+    let caughtError: unknown = null;
+    try {
+      updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    } catch (error) {
+      caughtError = error;
+    }
+
+    if (caughtError !== null) {
+      expect(caughtError).toBeInstanceOf(Error);
+      expect((caughtError as Error).message).toMatch(/Duplicate YAML anchor "&flag"/);
+    } else {
+      expect(updated).not.toBeNull();
+      const effective = parseYaml(updated!, { merge: true }) as {
+        observability?: {
+          logs?: { debug?: boolean; 'logging-to-file'?: boolean; 'request-log'?: boolean };
+        };
+        'backup-logs'?: {
+          debug?: boolean;
+          'logging-to-file'?: boolean;
+          'request-log'?: boolean;
+        };
+      };
+      expect(effective.observability?.logs?.debug).toBe(false);
+      expect(effective.observability?.logs?.['logging-to-file']).toBe(true);
+      expect(effective.observability?.logs?.['request-log']).toBe(false);
+      expect(effective['backup-logs']).toEqual({
+        debug: false,
+        'logging-to-file': false,
+        'request-log': false,
+      });
+    }
+    harness.unmount();
+  });
+
+  it('extracts client api-keys from v8 and legacy YAML without misreading provider mappings', () => {
+    expect(
+      extractApiKeysTextFromYaml(
+        [
+          'config-version: 8',
+          'access:',
+          '  api-keys: []',
+          'api-keys:',
+          '  gemini:',
+          '    - keys:',
+          '        - api-key: upstream-gemini',
+          '',
+        ].join('\n')
+      )
+    ).toBe('');
+
+    expect(
+      extractApiKeysTextFromYaml(
+        [
+          'config-version: 8',
+          'access:',
+          '  api-keys:',
+          '    - sk-v8-one',
+          '    - sk-v8-two',
+          'api-keys:',
+          '  claude:',
+          '    - keys:',
+          '        - api-key: upstream-claude',
+          '',
+        ].join('\n')
+      )
+    ).toBe('sk-v8-one\nsk-v8-two');
+
+    expect(extractApiKeysTextFromYaml('api-keys:\n  - sk-legacy-one\n')).toBe('sk-legacy-one');
+    expect(extractApiKeysTextFromYaml('access:\n  api-keys: [unterminated\n')).toBeNull();
+  });
+
+  it('keeps committed online api-keys clean across other visual edits and YAML parse errors', () => {
+    const harness = mountUseVisualConfig();
+    const v8SanitizedYaml = [
+      'config-version: 8',
+      'access:',
+      '  api-keys: []',
+      'api-keys:',
+      '  gemini:',
+      '    - keys:',
+      '        - api-key: upstream-gemini',
+      'observability:',
+      '  logs:',
+      '    debug: false',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(v8SanitizedYaml).ok).toBe(true);
+      harness.getCurrent().commitApiKeysText('cpamp_sk_…1111\nsk-…2222');
+    });
+
+    expect(harness.getCurrent().visualValues.apiKeysText).toBe('cpamp_sk_…1111\nsk-…2222');
+    expect(harness.getCurrent().visualDirty).toBe(false);
+
+    act(() => {
+      harness.getCurrent().setVisualValues({ debug: true });
+    });
+
+    const updatedYaml = harness.getCurrent().applyVisualChangesToYaml(v8SanitizedYaml);
+    const parsedUpdated = parseYaml(updatedYaml) as Record<string, unknown>;
+    expect(parsedUpdated.access).toEqual({ 'api-keys': [] });
+    expect(parsedUpdated['api-keys']).toEqual({
+      gemini: [{ keys: [{ 'api-key': 'upstream-gemini' }] }],
+    });
+    expect(parsedUpdated.observability).toEqual({ logs: { debug: true } });
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml('access:\n  api-keys: [broken').ok).toBe(
+        false
+      );
+    });
+
+    expect(harness.getCurrent().visualParseError).toBeTruthy();
+    expect(harness.getCurrent().visualValues.apiKeysText).toBe('cpamp_sk_…1111\nsk-…2222');
+    harness.unmount();
   });
 });

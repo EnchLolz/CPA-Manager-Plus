@@ -6,45 +6,23 @@ import type {
 import type { AuthFileItem } from '@/types/authFile';
 import type { Config } from '@/types/config';
 import type { ModelPrice } from '@/utils/usage';
+import type {
+  ApiKeyDisplayInfo,
+  MonitoringAuthMeta,
+  MonitoringChannelMeta,
+  MonitoringCustomTimeRange,
+  MonitoringMetaPayload,
+  MonitoringTimeRange,
+} from '@/entities/monitoring';
 import type { MonitoringDataTab } from '../monitoringCenterUiState';
 
-export type MonitoringChannelMeta = {
-  key: string;
-  name: string;
-  baseUrl: string;
-  host: string;
-  disabled: boolean;
-  authIndices: string[];
-  modelNames: string[];
+export type {
+  MonitoringAuthMeta,
+  MonitoringChannelMeta,
+  MonitoringCustomTimeRange,
+  MonitoringMetaPayload,
+  MonitoringTimeRange,
 };
-
-export type MonitoringAuthMeta = {
-  authIndex: string;
-  label: string;
-  account: string;
-  provider: string;
-  status: string;
-  disabled: boolean;
-  unavailable: boolean;
-  runtimeOnly: boolean;
-  planType: string;
-  updatedAt: string;
-};
-
-export type MonitoringTimeRange =
-  | 'today'
-  | 'yesterday'
-  | '7d'
-  | '14d'
-  | '30d'
-  | 'all'
-  | 'custom';
-
-export type MonitoringCustomTimeRange = {
-  startMs: number;
-  endMs: number;
-};
-
 export type MonitoringStatusTone = 'good' | 'warn' | 'bad';
 
 export type MonitoringStatusChip = {
@@ -161,14 +139,11 @@ export type MonitoringEventRow = {
   requestedModel?: string;
   resolvedModel?: string;
   responseModel?: string;
-  sessionId?: string;
-  parentSessionId?: string;
-  accessTokenSha256?: string;
-  generate?: boolean;
-  stream?: boolean;
   endpoint: string;
   endpointMethod: string;
   endpointPath: string;
+  clientCategory?: string;
+  failCode?: string;
   clientIp?: string;
   xForwardedFor?: string;
   userAgent?: string;
@@ -182,6 +157,7 @@ export type MonitoringEventRow = {
   accountMasked: string;
   authIndex: string;
   authIndexIdentity?: string;
+  authFileIdentity?: string;
   authIndexMasked: string;
   authLabel: string;
   authLabelIdentity?: string;
@@ -190,6 +166,10 @@ export type MonitoringEventRow = {
   apiKeyHash: string;
   apiKeyLabel: string;
   apiKeyMasked: string;
+  apiKeyDisplayName?: string;
+  apiKeyIsRevoked?: boolean;
+  apiKeyIsRotated?: boolean;
+  apiKeyLifecycle?: string;
   provider: string;
   providerIdentity?: string;
   planType: string;
@@ -307,6 +287,10 @@ export type MonitoringApiKeyRow = {
   apiKeyLabel: string;
   apiKeyMasked: string;
   apiKeyCopyValue?: string;
+  apiKeyDisplayName?: string;
+  apiKeyIsRevoked?: boolean;
+  apiKeyIsRotated?: boolean;
+  apiKeyLifecycle?: string;
   isUnknown: boolean;
   authLabels: string[];
   sourceLabels: string[];
@@ -382,11 +366,14 @@ export interface MonitoringScopeFilters {
   provider?: string;
   authFile?: string;
   authIndex?: string;
+  clientCategory?: string;
+  failCode?: string;
   projectId?: string;
   requestType?: string;
   model?: string;
   channel?: string;
   apiKeyHash?: string;
+  apiKeyHashes?: string[];
   status?: 'all' | 'success' | 'failed';
   minLatencyMs?: number;
   cacheStatus?: string;
@@ -405,6 +392,9 @@ export interface UseMonitoringDataParams {
   searchApiKeyHash?: string;
   scopeFilters?: MonitoringScopeFilters;
   activeDataTab?: MonitoringDataTab;
+  language?: string;
+  suspendAnalytics?: boolean;
+  paused?: boolean;
 }
 
 export interface UseMonitoringDataReturn {
@@ -415,7 +405,6 @@ export interface UseMonitoringDataReturn {
   channels: MonitoringChannelMeta[];
   channelsLoaded: boolean;
   summary: MonitoringSummary;
-  coverage?: MonitoringAnalyticsCoverage;
   metadata: MonitoringMetadata;
   statusChips: MonitoringStatusChip[];
   timeline: MonitoringTimelinePoint[];
@@ -429,6 +418,7 @@ export interface UseMonitoringDataReturn {
   recentFailures: MonitoringFailureRow[];
   accountRows: MonitoringAccountRow[];
   apiKeyRows: MonitoringApiKeyRow[];
+  apiKeyDisplayMap?: Map<string, ApiKeyDisplayInfo>;
   filterOptions: MonitoringFilterOptions;
   filteredRows: MonitoringEventRow[];
   eventsHasMore: boolean;
@@ -436,17 +426,13 @@ export interface UseMonitoringDataReturn {
   eventsRetentionLimited: boolean;
   eventsTotalCount: number;
   eventsLoadedCount: number;
+  coverage?: MonitoringAnalyticsCoverage;
   lastRefreshedAt: Date | null;
   isTransitioningScope: boolean;
+  analyticsInvalidated?: boolean;
+  analyticsError?: string;
   hasPresentationSnapshot: boolean;
   refreshMeta: (showLoading?: boolean) => Promise<MonitoringMetaPayload | null>;
+  refreshInvalidatedAnalytics: () => Promise<void>;
   loadMoreEvents: () => void;
 }
-
-export type MonitoringMetaPayload = {
-  authFiles: AuthFileItem[];
-  authFilesLoaded: boolean;
-  channels: MonitoringChannelMeta[];
-  channelsLoaded: boolean;
-  error: string;
-};

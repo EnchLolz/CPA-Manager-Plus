@@ -16,7 +16,6 @@ vi.mock('@/hooks/usePanelFeatureAvailability', () => ({
     managerServiceBase: 'http://manager.test',
   }),
 }));
-vi.mock('@/features/demo/demoMode', () => ({ isDemoMode: () => false }));
 vi.mock('./managerUpdateApi', () => ({ managerUpdateRequest: mocks.request }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en' } }),
@@ -34,23 +33,59 @@ function Consumer() {
   }, [value, go]);
   return null;
 }
-const info = (tag: string) =>
-  ({
-    schema_version: 1,
+const info = (tag: string) => {
+  const versionTag = tag.replace(/^v/, '');
+  const slimDigest = 'sha256:' + '1'.repeat(64);
+  const fullDigest = 'sha256:' + '2'.repeat(64);
+  return {
+    schema_version: 2,
     release: { version: tag, stage: 'stable', source_commit: 'a'.repeat(40) },
     content: { summary: { en: tag, zh: tag }, notes: {} },
     update: {
       breaking: false,
       migration_required: false,
       minimum_direct_upgrade_version: null,
-      upgrade_guide_url: 'https://github.com/seakee/CPA-Manager-Plus/releases/tag/' + tag,
+      upgrade_guide_url: 'https://github.com/cpamp-hq/cpamp/releases/tag/' + tag,
     },
     distribution: {
-      docker: { image: 'seakee/cpa-manager-plus', version_tag: tag },
-      native: { assets: [] },
+      docker: {
+        version_tag: versionTag,
+        images: [
+          {
+            role: 'slim',
+            name: 'seakee/cpamp',
+            tag: versionTag,
+            digest: slimDigest,
+            platforms: ['linux/amd64'],
+          },
+          {
+            role: 'full',
+            name: 'seakee/cpamp',
+            tag: versionTag + '-full',
+            digest: fullDigest,
+            platforms: ['linux/amd64'],
+          },
+          {
+            role: 'slim',
+            name: 'ghcr.io/cpamp-hq/cpamp',
+            tag: versionTag,
+            digest: slimDigest,
+            platforms: ['linux/amd64'],
+          },
+          {
+            role: 'full',
+            name: 'ghcr.io/cpamp-hq/cpamp',
+            tag: versionTag + '-full',
+            digest: fullDigest,
+            platforms: ['linux/amd64'],
+          },
+        ],
+      },
+      native: { assets: ['cpamp-native-v2_' + tag + '_linux_amd64.tar.gz'] },
     },
     compatibility: { minimum_cpa_version: null },
-  }) as ReleaseInfo;
+  } as ReleaseInfo;
+};
 let target: ReleaseInfo;
 let claimed: Set<string>;
 beforeEach(() => {
@@ -313,5 +348,427 @@ describe('one-time update notification', () => {
     });
     expect(controls.error).toBe(true);
     expect(renderer!.root.findAllByType('aside')).toHaveLength(0);
+  });
+
+  it('exposes connection and self_update fields from status', async () => {
+    mocks.request.mockResolvedValue({
+      current_version: 'v2.0.0-beta.2',
+      base_image_version: 'v2.0.0-beta.1',
+      active_slot: 'v2.0.0-beta.2',
+      state: 'up_to_date',
+      stale: false,
+      self_update: {
+        supported: true,
+        state: 'committed',
+        active_slot: 'v2.0.0-beta.2',
+        base_version: 'v2.0.0-beta.1',
+        rollback_available: true,
+        rollback_target_version: 'v2.0.0-beta.1',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: ['v2.0.0-beta.2'],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/', 'https://gh-proxy.com/'],
+      },
+    } as UpdateStatus);
+    await mount();
+    expect(controls.status?.active_slot).toBe('v2.0.0-beta.2');
+    expect(controls.status?.self_update?.supported).toBe(true);
+    expect(controls.connection).toEqual({
+      base: 'http://manager.test',
+      key: 'test',
+    });
+  });
+
+  it('preserves structured HTTP 503 persistence_failed errorCode through useManagerUpdates', async () => {
+    const err503 = Object.assign(new Error('Request failed with status code 503'), {
+      isAxiosError: true,
+      response: {
+        status: 503,
+        data: { code: 'persistence_failed', error: 'update state unavailable' },
+      },
+    });
+    mocks.request.mockRejectedValueOnce(err503);
+    await mount();
+    expect(controls.error).toBe(true);
+    expect(controls.errorCode).toBe('persistence_failed');
+  });
+
+  it('prevents a delayed provider GET returning terminal attempt A from overwriting newer pending attempt B published by a direct observation', async () => {
+    const attemptA = 'attempt-aaaaaaaaaaaaaaaa';
+    const attemptB = 'attempt-bbbbbbbbbbbbbbbb';
+    const baseSelf = {
+      supported: true,
+      state: 'committed' as const,
+      active_slot: 'v2.0.0-beta.2',
+      base_version: 'v2.0.0-beta.1',
+      rollback_available: false,
+      rollback_target_version: 'v2.0.0-beta.1',
+      rollback_same_schema: true,
+      rollback_blocked_reason: '',
+      staged_slots: ['v2.0.0-beta.2'],
+      prepare_operation: null,
+      last_failure_code: '',
+      last_rolled_back_slot: '',
+      active_attempt_id: '',
+      last_attempt_id: attemptA,
+      cdn_presets: ['https://ghfast.top/', 'https://gh-proxy.com/'],
+    };
+    await mount();
+
+    let resolveDelayedProviderGet!: (value: UpdateStatus) => void;
+    mocks.request.mockImplementationOnce(
+      () =>
+        new Promise<UpdateStatus>((resolve) => {
+          resolveDelayedProviderGet = resolve;
+        })
+    );
+
+    // 1) Provider refresh starts first and is delayed in flight (will return terminal attempt A).
+    let refreshPromise!: Promise<void>;
+    await act(async () => {
+      refreshPromise = controls.refresh();
+    });
+
+    // 2) Direct observation (e.g. standalone poll) starts afterward and publishes pending attempt B first.
+    await act(async () => {
+      const token = controls.beginSelfUpdateObservation!();
+      const accepted = controls.commitSelfUpdateObservation!(token, {
+        ...baseSelf,
+        active_attempt_id: attemptB,
+      });
+      expect(accepted).toBe(true);
+    });
+    expect(controls.status?.self_update?.active_attempt_id).toBe(attemptB);
+
+    // 3) Delayed provider GET finally arrives with older terminal attempt A -> MUST preserve pending attempt B!
+    await act(async () => {
+      resolveDelayedProviderGet({
+        state: 'up_to_date',
+        stale: false,
+        channel_preference: 'beta',
+        self_update: {
+          ...baseSelf,
+          active_attempt_id: '',
+          last_attempt_id: attemptA,
+        },
+      } as UpdateStatus);
+      await refreshPromise;
+    });
+    expect(controls.status?.self_update?.active_attempt_id).toBe(attemptB);
+    expect(controls.getLatestVerifiedSelfUpdate!()?.active_attempt_id).toBe(attemptB);
+  });
+
+  it('overlays the newest degraded observation_error and activation_operation onto the cached verified self_update', async () => {
+    const cached = {
+      supported: true,
+      state: 'committed' as const,
+      active_slot: 'v2.0.0-beta.2',
+      base_version: 'v2.0.0-beta.1',
+      running_version: 'v2.0.0-beta.2',
+      rollback_available: true,
+      rollback_target_version: 'v2.0.0-beta.1',
+      rollback_same_schema: true,
+      rollback_blocked_reason: '',
+      staged_slots: ['v2.0.0-beta.2', 'v2.0.0-beta.3'],
+      prepare_operation: null,
+      last_failure_code: '',
+      last_rolled_back_slot: '',
+      active_attempt_id: '',
+      last_attempt_id: 'attempt-aaaaaaaaaaaaaaaa',
+      cdn_presets: ['https://ghfast.top/', 'https://gh-proxy.com/'],
+      capabilities: ['async_activation_v1'],
+    };
+    mocks.request.mockResolvedValueOnce({
+      state: 'up_to_date',
+      stale: false,
+      channel_preference: 'beta',
+      self_update: cached,
+    } as unknown as UpdateStatus);
+    await mount();
+    expect(controls.status?.self_update?.supported).toBe(true);
+    expect(controls.status?.self_update?.staged_slots).toEqual([
+      'v2.0.0-beta.2',
+      'v2.0.0-beta.3',
+    ]);
+
+    // Degraded launcher snapshot: the observation fields must survive the cache fallback.
+    mocks.request.mockResolvedValueOnce({
+      state: 'up_to_date',
+      stale: false,
+      channel_preference: 'beta',
+      self_update: {
+        supported: false,
+        state: '',
+        active_slot: '',
+        base_version: '',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: false,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: null,
+        last_failure_code: 'launcher_unavailable',
+        last_rolled_back_slot: '',
+        cdn_presets: [],
+        observation_error: 'launcher_unavailable',
+        activation_operation: {
+          attempt_id: 'attempt-bbbbbbbbbbbbbbbb',
+          target_version: 'v2.0.0-beta.3',
+          phase: 'snapshotting',
+          revision: 3,
+          started_at: '2026-12-20T10:00:00Z',
+          phase_started_at: '2026-12-20T10:00:00Z',
+          updated_at: '2026-12-20T10:00:00Z',
+        },
+      },
+    } as unknown as UpdateStatus);
+    await act(async () => {
+      await controls.refresh();
+    });
+    const degraded = controls.status?.self_update;
+    expect(degraded?.supported).toBe(false);
+    expect(degraded?.observation_error).toBe('launcher_unavailable');
+    expect(degraded?.last_failure_code).toBe('launcher_unavailable');
+    expect(degraded?.activation_operation?.attempt_id).toBe('attempt-bbbbbbbbbbbbbbbb');
+    expect(degraded?.activation_operation?.phase).toBe('snapshotting');
+    // Static slot projection from the verified snapshot is preserved.
+    expect(degraded?.staged_slots).toEqual(['v2.0.0-beta.2', 'v2.0.0-beta.3']);
+    expect(degraded?.active_slot).toBe('v2.0.0-beta.2');
+    expect(degraded?.rollback_target_version).toBe('v2.0.0-beta.1');
+    expect(degraded?.capabilities).toEqual(['async_activation_v1']);
+
+    // A later bare degraded response (no observation fields) falls back to the cache.
+    mocks.request.mockResolvedValueOnce({
+      state: 'up_to_date',
+      stale: false,
+      channel_preference: 'beta',
+      self_update: {
+        supported: false,
+        state: '',
+        active_slot: '',
+        base_version: '',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: false,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: [],
+      },
+    } as unknown as UpdateStatus);
+    await act(async () => {
+      await controls.refresh();
+    });
+    expect(controls.status?.self_update?.supported).toBe(true);
+    expect(controls.status?.self_update?.staged_slots).toEqual([
+      'v2.0.0-beta.2',
+      'v2.0.0-beta.3',
+    ]);
+    expect(controls.getLatestVerifiedSelfUpdate!()?.staged_slots).toEqual([
+      'v2.0.0-beta.2',
+      'v2.0.0-beta.3',
+    ]);
+  });
+
+  it('clears degraded observation_error when a later verified supported observation arrives without it', async () => {
+    const cached = {
+      supported: true,
+      state: 'none' as const,
+      active_slot: '',
+      base_version: 'v2.0.0-beta.1',
+      rollback_available: false,
+      rollback_target_version: '',
+      rollback_same_schema: true,
+      rollback_blocked_reason: '',
+      staged_slots: ['v2.0.0-beta.2'],
+      prepare_operation: null,
+      last_failure_code: '',
+      last_rolled_back_slot: '',
+      cdn_presets: [],
+    };
+    mocks.request.mockResolvedValueOnce({
+      state: 'up_to_date',
+      stale: false,
+      channel_preference: 'beta',
+      self_update: cached,
+    } as unknown as UpdateStatus);
+    await mount();
+
+    mocks.request.mockResolvedValueOnce({
+      state: 'up_to_date',
+      stale: false,
+      channel_preference: 'beta',
+      self_update: {
+        ...cached,
+        supported: false,
+        state: '',
+        observation_error: 'launcher_unavailable',
+        activation_operation: {
+          attempt_id: 'attempt-cccccccccccccccc',
+          target_version: 'v2.0.0-beta.2',
+          phase: 'verifying_snapshot',
+          revision: 4,
+          started_at: '2026-12-20T10:00:00Z',
+          phase_started_at: '2026-12-20T10:00:00Z',
+          updated_at: '2026-12-20T10:00:00Z',
+        },
+      },
+    } as unknown as UpdateStatus);
+    await act(async () => {
+      await controls.refresh();
+    });
+    expect(controls.status?.self_update?.supported).toBe(false);
+    expect(controls.status?.self_update?.observation_error).toBe('launcher_unavailable');
+    expect(controls.status?.self_update?.activation_operation?.phase).toBe('verifying_snapshot');
+
+    // Once Launcher recovers, Go omits observation_error (omitempty) on the verified response;
+    // committing that newer verified snapshot must clear the stale degraded banner.
+    await act(async () => {
+      const token = controls.beginSelfUpdateObservation!();
+      const accepted = controls.commitSelfUpdateObservation!(token, {
+        ...cached,
+        supported: true,
+        activation_operation: null,
+      });
+      expect(accepted).toBe(true);
+    });
+    expect(controls.status?.self_update?.supported).toBe(true);
+    expect(controls.status?.self_update?.observation_error).toBeUndefined();
+    expect(controls.status?.self_update?.activation_operation).toBeNull();
+  });
+
+  it('prevents a stale delayed GET carrying activation_operation or observation_error from overwriting a newer direct observation', async () => {
+    const baseSelf = {
+      supported: true,
+      state: 'committed' as const,
+      active_slot: 'v2.0.0-beta.2',
+      base_version: 'v2.0.0-beta.1',
+      rollback_available: false,
+      rollback_target_version: '',
+      rollback_same_schema: true,
+      rollback_blocked_reason: '',
+      staged_slots: ['v2.0.0-beta.3'],
+      prepare_operation: null,
+      last_failure_code: '',
+      last_rolled_back_slot: '',
+      cdn_presets: [],
+    };
+    mocks.request.mockResolvedValueOnce({
+      state: 'up_to_date',
+      stale: false,
+      channel_preference: 'beta',
+      self_update: baseSelf,
+    } as unknown as UpdateStatus);
+    await mount();
+    const createDeferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    // 1. Start a Provider GET that will lag behind a newer direct observation.
+    const delayedVerified = createDeferred<UpdateStatus>();
+    mocks.request.mockImplementationOnce(() => delayedVerified.promise);
+    let delayedVerifiedPromise!: Promise<void>;
+    await act(async () => {
+      delayedVerifiedPromise = controls.refresh();
+    });
+
+    // Newer direct observation commits attempt B (supported: true, no observation_error).
+    await act(async () => {
+      const token = controls.beginSelfUpdateObservation!();
+      const accepted = controls.commitSelfUpdateObservation!(token, {
+        ...baseSelf,
+        activation_operation: {
+          attempt_id: 'attempt-bbbbbbbbbbbbbbbb',
+          target_version: 'v2.0.0-beta.3',
+          phase: 'verifying_snapshot',
+          revision: 5,
+          started_at: '2026-12-20T10:00:00Z',
+          phase_started_at: '2026-12-20T10:00:05Z',
+          updated_at: '2026-12-20T10:00:05Z',
+        },
+      });
+      expect(accepted).toBe(true);
+    });
+
+    // Stale GET resolves with supported: true + older attempt A. Must NOT flip supported:false or regress to attempt A.
+    await act(async () => {
+      delayedVerified.resolve({
+        state: 'up_to_date',
+        stale: false,
+        channel_preference: 'beta',
+        self_update: {
+          ...baseSelf,
+          supported: true,
+          activation_operation: {
+            attempt_id: 'attempt-aaaaaaaaaaaaaaaa',
+            target_version: 'v2.0.0-beta.3',
+            phase: 'snapshotting',
+            revision: 2,
+            started_at: '2026-12-20T10:00:00Z',
+            phase_started_at: '2026-12-20T10:00:01Z',
+            updated_at: '2026-12-20T10:00:01Z',
+          },
+        },
+      } as unknown as UpdateStatus);
+      await delayedVerifiedPromise;
+    });
+    expect(controls.status?.self_update?.supported).toBe(true);
+    expect(controls.status?.self_update?.activation_operation?.attempt_id).toBe(
+      'attempt-bbbbbbbbbbbbbbbb'
+    );
+    expect(controls.status?.self_update?.observation_error).toBeUndefined();
+
+    // 2. Start another lagging GET that resolves with a stale degraded observation_error after recovery.
+    const delayedDegraded = createDeferred<UpdateStatus>();
+    mocks.request.mockImplementationOnce(() => delayedDegraded.promise);
+    let delayedDegradedPromise!: Promise<void>;
+    await act(async () => {
+      delayedDegradedPromise = controls.refresh();
+    });
+
+    await act(async () => {
+      const token = controls.beginSelfUpdateObservation!();
+      const accepted = controls.commitSelfUpdateObservation!(token, {
+        ...baseSelf,
+        supported: true,
+        activation_operation: null,
+      });
+      expect(accepted).toBe(true);
+    });
+
+    await act(async () => {
+      delayedDegraded.resolve({
+        state: 'up_to_date',
+        stale: false,
+        channel_preference: 'beta',
+        self_update: {
+          ...baseSelf,
+          supported: false,
+          observation_error: 'launcher_unavailable',
+          activation_operation: {
+            attempt_id: 'attempt-aaaaaaaaaaaaaaaa',
+            target_version: 'v2.0.0-beta.3',
+            phase: 'snapshotting',
+            revision: 2,
+            started_at: '2026-12-20T10:00:00Z',
+            phase_started_at: '2026-12-20T10:00:01Z',
+            updated_at: '2026-12-20T10:00:01Z',
+          },
+        },
+      } as unknown as UpdateStatus);
+      await delayedDegradedPromise;
+    });
+    expect(controls.status?.self_update?.supported).toBe(true);
+    expect(controls.status?.self_update?.observation_error).toBeUndefined();
+    expect(controls.status?.self_update?.activation_operation).toBeNull();
   });
 });

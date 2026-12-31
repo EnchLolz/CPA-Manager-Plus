@@ -14,6 +14,5 @@ export * from './resetCredits';
 export * from './resetCreditLock';
 export * from './resetCreditAudit';
 export * from './providerRequests';
-export * from './devinQuota';
-export * from './metaQuota';
-
+export * from './capability';
+export * from './genericQuota';

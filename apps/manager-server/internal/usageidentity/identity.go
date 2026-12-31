@@ -20,6 +20,12 @@ const (
 	// CodexLegacyIdentityEvidenceSchemaVersion changes independently from
 	// monitoring SchemaVersion.
 	CodexLegacyIdentityEvidenceSchemaVersion = 1
+	// AnalyticsCubeRollupName, AnalyticsCubeSchemaVersion, and
+	// AnalyticsCubeFormatVersion identify the hourly usage analytics cube
+	// shared across usagecube and usagepricing.
+	AnalyticsCubeRollupName    = "cube_v1"
+	AnalyticsCubeSchemaVersion = 1
+	AnalyticsCubeFormatVersion = "2"
 )
 
 // CodexAccountIDSnapshot marks a freshly observed, explicit ChatGPT account_id
@@ -189,6 +195,10 @@ func LegacyAccountKey(fields Fields) (string, bool) {
 
 func PricingStructureRevision(modelPriceRevision string) string {
 	return fmt.Sprintf("model-%s:identity-%s:codex-%s:%s", ModelFormatVersion, FormatVersion, CodexIdentityRevision, strings.TrimSpace(modelPriceRevision))
+}
+
+func AnalyticsCubeStructureRevision(pricingRevision string) string {
+	return fmt.Sprintf("cube-%d:v%s:%s", AnalyticsCubeSchemaVersion, AnalyticsCubeFormatVersion, pricingRevision)
 }
 
 func AccountHistoryStructureRevision() string {

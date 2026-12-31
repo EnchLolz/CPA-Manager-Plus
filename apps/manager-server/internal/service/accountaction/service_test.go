@@ -65,7 +65,7 @@ func TestEnableValidatesCurrentAuthFileBeforePatch(t *testing.T) {
 	var patched bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-codex-7",
 				"name":       "codex-auth.json",
@@ -75,7 +75,7 @@ func TestEnableValidatesCurrentAuthFileBeforePatch(t *testing.T) {
 				"account_id": "acct-123",
 				"disabled":   true,
 			}})
-		case "PATCH /v0/management/auth-files/status":
+		case "PATCH /v8/management/credentials/status":
 			var payload struct {
 				Name      string `json:"name"`
 				AuthIndex string `json:"auth_index"`
@@ -133,7 +133,7 @@ func TestExternalActionPersistsStatusAfterRequestCancellation(t *testing.T) {
 	}{
 		{
 			name:       "enable",
-			actionPath: http.MethodPatch + " /v0/management/auth-files/status",
+			actionPath: http.MethodPatch + " /v8/management/credentials/status",
 			wantStatus: model.AccountActionStatusResolved,
 			run: func(ctx context.Context, svc *Service, id int64) (model.AccountActionCandidate, error) {
 				return svc.Enable(ctx, id)
@@ -141,7 +141,7 @@ func TestExternalActionPersistsStatusAfterRequestCancellation(t *testing.T) {
 		},
 		{
 			name:       "delete",
-			actionPath: http.MethodDelete + " /v0/management/auth-files",
+			actionPath: http.MethodDelete + " /v8/management/credentials",
 			wantStatus: model.AccountActionStatusDeleted,
 			run: func(ctx context.Context, svc *Service, id int64) (model.AccountActionCandidate, error) {
 				return svc.DeleteAuthFile(ctx, id)
@@ -177,7 +177,7 @@ func TestExternalActionPersistsStatusAfterRequestCancellation(t *testing.T) {
 			actionCtx, cancel := context.WithCancel(background)
 			client := &http.Client{Transport: accountActionRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				switch r.Method + " " + r.URL.Path {
-				case http.MethodGet + " /v0/management/auth-files":
+				case http.MethodGet + " /v8/management/credentials":
 					return accountActionResponse(r, io.NopCloser(strings.NewReader(
 						`[{"id":"runtime-codex-7","name":"codex-auth.json","auth_index":"7","provider":"codex","account":"user@example.com","account_id":"acct-123","disabled":true}]`,
 					))), nil
@@ -226,7 +226,7 @@ func TestEnableRestoresDisabledStateWhenResultPersistenceFails(t *testing.T) {
 	patchedStates := make([]bool, 0, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case http.MethodGet + " /v0/management/auth-files":
+		case http.MethodGet + " /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-codex-7",
 				"name":       "codex-auth.json",
@@ -235,7 +235,7 @@ func TestEnableRestoresDisabledStateWhenResultPersistenceFails(t *testing.T) {
 				"account_id": "acct-123",
 				"disabled":   disabled,
 			}})
-		case http.MethodPatch + " /v0/management/auth-files/status":
+		case http.MethodPatch + " /v8/management/credentials/status":
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -290,7 +290,7 @@ func TestDeleteReportsExternalSuccessWhenResultPersistenceFails(t *testing.T) {
 	deleteCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case http.MethodGet + " /v0/management/auth-files":
+		case http.MethodGet + " /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-codex-7",
 				"name":       "codex-auth.json",
@@ -298,7 +298,7 @@ func TestDeleteReportsExternalSuccessWhenResultPersistenceFails(t *testing.T) {
 				"provider":   "codex",
 				"account_id": "acct-123",
 			}})
-		case http.MethodDelete + " /v0/management/auth-files":
+		case http.MethodDelete + " /v8/management/credentials":
 			deleteCalls++
 			_ = st.Close()
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
@@ -347,7 +347,7 @@ func TestEnableRejectsAmbiguousStatusMutationScope(t *testing.T) {
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{
 					"id":         "shared.json",
@@ -368,7 +368,7 @@ func TestEnableRejectsAmbiguousStatusMutationScope(t *testing.T) {
 					"disabled":   true,
 				},
 			})
-		case "PATCH /v0/management/auth-files/status":
+		case "PATCH /v8/management/credentials/status":
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -421,7 +421,7 @@ func TestDeleteRejectsMismatchedCurrentAuthFile(t *testing.T) {
 	var deleted bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"name":       "codex-auth.json",
 				"auth_index": "7",
@@ -429,7 +429,7 @@ func TestDeleteRejectsMismatchedCurrentAuthFile(t *testing.T) {
 				"account":    "different@example.com",
 				"account_id": "acct-456",
 			}})
-		case "DELETE /v0/management/auth-files":
+		case "DELETE /v8/management/credentials":
 			deleted = true
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -482,7 +482,7 @@ func TestDeleteAcceptsCurrentAuthFileProjectID(t *testing.T) {
 	deletedSelector := ""
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-antigravity-1",
 				"name":       "antigravity-auth.json",
@@ -491,7 +491,7 @@ func TestDeleteAcceptsCurrentAuthFileProjectID(t *testing.T) {
 				"account":    "vertex@example.com",
 				"project_id": "vertex-project-42",
 			}})
-		case "DELETE /v0/management/auth-files":
+		case "DELETE /v8/management/credentials":
 			deletedSelector = r.URL.Query().Get("name")
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -540,7 +540,7 @@ func TestDeleteRejectsSharedPhysicalAuthFile(t *testing.T) {
 	deleteCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{
 					"id":         "shared.json",
@@ -559,7 +559,7 @@ func TestDeleteRejectsSharedPhysicalAuthFile(t *testing.T) {
 					"account_id": "acct-456",
 				},
 			})
-		case "DELETE /v0/management/auth-files":
+		case "DELETE /v8/management/credentials":
 			deleteCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -660,11 +660,11 @@ func TestDeleteSerializesSameCandidateStatusChanges(t *testing.T) {
 	releaseDelete := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id": "runtime-delete", "name": "delete.json", "auth_index": "delete-auth", "provider": "codex", "account_id": "delete-account",
 			}})
-		case "DELETE /v0/management/auth-files":
+		case "DELETE /v8/management/credentials":
 			close(deleteStarted)
 			<-releaseDelete
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})

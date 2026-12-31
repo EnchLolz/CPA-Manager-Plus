@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { AuthFileItem, CodexQuotaState, XaiBillingSummary } from '@/types';
+import type { AccountQuotaSnapshotWindow } from '@/services/api/usageService';
 import { getAuthFileSelectionKey } from '@/features/authFiles/model/credentialStatus';
 import { CODEX_SPARK_MODEL_ID } from '@/utils/quota/codexQuota';
 import { buildQuotaCredentialIdentity } from '@/utils/quota/credentialScope';
 import {
   hasConfirmedXaiBillingEntitlement,
+  readAuthFileCredentialRefreshAtMs,
+  readAuthFileVerifiedAuthAtMs,
   resolveAccountQuota,
   type AccountQuotaStores,
 } from './accountQuotaSummary';
@@ -13,9 +16,7 @@ const emptyStores = (): AccountQuotaStores => ({
   antigravityQuota: {},
   claudeQuota: {},
   codexQuota: {},
-  devinQuota: {},
   kimiQuota: {},
-  metaQuota: {},
   xaiQuota: {},
 });
 
@@ -34,6 +35,59 @@ const makeXaiBilling = (overrides: Partial<XaiBillingSummary> = {}): XaiBillingS
 });
 
 describe('resolveAccountQuota', () => {
+  it.each(['weekly', 'product'] as const)(
+    'does not substitute monthly reset for observed %s quota',
+    (observation) => {
+      const file = {
+        name: 'xai-paid-reset.json',
+        type: 'xai',
+        planType: 'SuperGrok',
+      } as AuthFileItem;
+      const stores = emptyStores();
+      stores.xaiQuota[file.name] = {
+        ...buildQuotaCredentialIdentity(file),
+        status: 'success',
+        billing: makeXaiBilling({
+          usagePercent: observation === 'weekly' ? 100 : null,
+          productUsage: observation === 'product' ? [{ product: 'Grok', usagePercent: 100 }] : [],
+          monthlyLimitCents: 10_000,
+          includedUsedCents: 0,
+          usedPercent: 0,
+          billingPeriodEnd: '2026-08-01T00:00:00Z',
+        }),
+      };
+      expect(resolveAccountQuota(file, stores)).toMatchObject({
+        remainingPercent: 0,
+        usedPercent: 100,
+        resetLabel: '-',
+        resetAtMs: null,
+        resetAccuracy: 'unknown',
+      });
+    }
+  );
+
+  it('keeps the genuine weekly reset separate from monthly reset', () => {
+    const file = {
+      name: 'xai-paid-weekly.json',
+      type: 'xai',
+      planType: 'SuperGrok',
+    } as AuthFileItem;
+    const stores = emptyStores();
+    stores.xaiQuota[file.name] = {
+      ...buildQuotaCredentialIdentity(file),
+      status: 'success',
+      billing: makeXaiBilling({
+        usagePercent: 100,
+        periodEnd: '2026-07-08T00:00:00Z',
+        billingPeriodEnd: '2026-08-01T00:00:00Z',
+      }),
+    };
+    expect(resolveAccountQuota(file, stores)).toMatchObject({
+      resetAtMs: Date.parse('2026-07-08T00:00:00Z'),
+      resetAccuracy: 'exact',
+    });
+  });
+
   it.each([
     {
       label: 'weekly current-period data',
@@ -138,60 +192,6 @@ describe('resolveAccountQuota', () => {
       status: 'unknown',
       remainingPercent: null,
       usedPercent: null,
-    });
-  });
-
-  it('does not expose quota when plan is unknown even if positive on-demand limit exists', () => {
-    const file = { name: 'xai-unknown-payg.json', type: 'xai' } as AuthFileItem;
-    const stores = emptyStores();
-    stores.xaiQuota[file.name] = {
-      ...buildQuotaCredentialIdentity(file),
-      status: 'success',
-      billing: makeXaiBilling({
-        periodType: 'monthly',
-        monthlyLimitCents: null,
-        onDemandCapCents: 5_000,
-        onDemandUsedCents: 2_500,
-        onDemandUsedPercent: 50,
-        billingPeriodEnd: '2026-10-01T00:00:00Z',
-      }),
-    };
-
-    expect(resolveAccountQuota(file, stores)).toMatchObject({
-      status: 'unknown',
-      remainingPercent: null,
-      usedPercent: null,
-    });
-  });
-
-  it('keeps account quota summary fail-closed unknown for unconfirmed plan even with valid weekly observation (issue #744)', () => {
-    const file = { name: 'xai-issue-744.json', type: 'xai', planType: null } as AuthFileItem;
-    const stores = emptyStores();
-    stores.xaiQuota[file.name] = {
-      ...buildQuotaCredentialIdentity(file),
-      status: 'success',
-      billing: makeXaiBilling({
-        periodType: 'weekly',
-        usagePercent: 2.0,
-        periodStart: '2026-09-11T13:42:16.586061+00:00',
-        periodEnd: '2026-09-18T13:42:16.586061+00:00',
-        productUsage: [{ product: 'GrokBuild', usagePercent: 2.0 }],
-        monthlyLimitCents: 0,
-        usedCents: 0,
-        includedUsedCents: 0,
-        onDemandCapCents: 0,
-        onDemandUsedCents: 0,
-        onDemandUsedPercent: null,
-        billingPeriodEnd: '2026-10-01T00:00:00Z',
-        usedPercent: 0,
-      }),
-    };
-
-    expect(resolveAccountQuota(file, stores)).toMatchObject({
-      status: 'unknown',
-      remainingPercent: null,
-      usedPercent: null,
-      planType: null,
     });
   });
 
@@ -473,128 +473,6 @@ describe('resolveAccountQuota', () => {
 
     expect(resolveAccountQuota(file, stores).planType).toBe('Antigravity Future');
   });
-
-  it('resolves Devin quota summary choosing the limiting window and preserving live plan', () => {
-    const file = { name: 'devin.json', type: 'devin', authIndex: 'd-1' };
-    const stores = emptyStores();
-    stores.devinQuota['devin.json::d-1'] = {
-      status: 'success',
-      authFileKey: 'devin.json::d-1',
-      authFileName: 'devin.json',
-      authIndex: 'd-1',
-      authFileIdentityVerified: true,
-      windows: [
-        { id: 'daily', remainingPercent: 0, resetAtMs: 1726400000000, periodHours: 24 },
-        { id: 'weekly', remainingPercent: 80, resetAtMs: 1726900000000, periodHours: 168 },
-      ],
-      plan: 'Pro',
-      planStartMs: 1726000000000,
-      planEndMs: 1727000000000,
-      observedAtMs: 1726000000100,
-      fetchedAtMs: 1726000000100,
-    };
-
-    const exhaustedSummary = resolveAccountQuota(file, stores);
-    expect(exhaustedSummary.status).toBe('exhausted');
-    expect(exhaustedSummary.remainingPercent).toBe(0);
-    expect(exhaustedSummary.usedPercent).toBe(100);
-    expect(exhaustedSummary.planType).toBe('Pro');
-    expect(exhaustedSummary.resetAccuracy).toBe('exact');
-
-    // daily = 54, weekly = 77 -> summary = 54
-    stores.devinQuota['devin.json::d-1'].windows[0].remainingPercent = 54;
-    stores.devinQuota['devin.json::d-1'].windows[1].remainingPercent = 77;
-
-    const activeSummary = resolveAccountQuota(file, stores);
-    expect(activeSummary.status).toBe('ok');
-    expect(activeSummary.remainingPercent).toBe(54);
-    expect(activeSummary.usedPercent).toBe(46);
-    expect(activeSummary.planType).toBe('Pro');
-
-    // daily = 80, weekly = 35 -> summary = 35 (limiting window = min(daily, weekly))
-    stores.devinQuota['devin.json::d-1'].windows[0].remainingPercent = 80;
-    stores.devinQuota['devin.json::d-1'].windows[1].remainingPercent = 35;
-
-    const reverseSummary = resolveAccountQuota(file, stores);
-    expect(reverseSummary.status).toBe('ok');
-    expect(reverseSummary.remainingPercent).toBe(35);
-    expect(reverseSummary.usedPercent).toBe(65);
-    expect(reverseSummary.planType).toBe('Pro');
-  });
-
-  it('resolves Meta quota summary choosing the limiting window and preserving live plan', () => {
-    const file = { name: 'meta.json', type: 'meta', authIndex: 'm-1' } as AuthFileItem;
-    const stores = emptyStores();
-    stores.metaQuota['meta.json::m-1'] = {
-      status: 'success',
-      authFileKey: 'meta.json::m-1',
-      authFileName: 'meta.json',
-      authIndex: 'm-1',
-      authFileIdentityVerified: true,
-      windows: [
-        {
-          id: 'window',
-          usedPercent: 15,
-          resetAtMs: 1726400000000,
-          resetAccuracy: 'exact',
-          limitWindowSeconds: 3600,
-          quotaProgressObservedAtMs: 1726398000000,
-        },
-        {
-          id: 'weekly',
-          usedPercent: 60,
-          resetAtMs: 1726900000000,
-          resetAccuracy: 'exact',
-          limitWindowSeconds: null,
-          quotaProgressObservedAtMs: 1726398000000,
-        },
-      ],
-      plan: 'Meta Pro',
-      isSubscriptionActive: true,
-      quotaInventoryObserved: true,
-      observedAtMs: 1726398000000,
-      fetchedAtMs: 1726398000000,
-    };
-
-    // weekly (40) < window (85) -> limiting window is weekly (40)
-    const summary = resolveAccountQuota(file, stores);
-    expect(summary.status).toBe('ok');
-    expect(summary.remainingPercent).toBe(40);
-    expect(summary.usedPercent).toBe(60);
-    expect(summary.planType).toBe('Meta Pro');
-    expect(summary.resetAccuracy).toBe('exact');
-    expect(summary.resetAtMs).toBe(1726900000000);
-
-    // exhausted when remaining is 0
-    stores.metaQuota['meta.json::m-1'].windows[0].usedPercent = 100;
-    const exhaustedSummary = resolveAccountQuota(file, stores);
-    expect(exhaustedSummary.status).toBe('exhausted');
-    expect(exhaustedSummary.remainingPercent).toBe(0);
-    expect(exhaustedSummary.usedPercent).toBe(100);
-
-    // unknown when usedPercent is null
-    stores.metaQuota['meta.json::m-1'].windows[0].usedPercent = null;
-    stores.metaQuota['meta.json::m-1'].windows[1].usedPercent = null;
-    const unknownSummary = resolveAccountQuota(file, stores);
-    expect(unknownSummary.status).toBe('unknown');
-    expect(unknownSummary.remainingPercent).toBeNull();
-    expect(unknownSummary.usedPercent).toBeNull();
-
-    // error state
-    stores.metaQuota['meta.json::m-1'].status = 'error';
-    stores.metaQuota['meta.json::m-1'].error = 'Quota fetch failed';
-    const errorSummary = resolveAccountQuota(file, stores);
-    expect(errorSummary.status).toBe('error');
-
-    // credential identity mismatch resolves to unknown
-    const otherStores = emptyStores();
-    otherStores.metaQuota['meta.json::other'] = {
-      ...stores.metaQuota['meta.json::m-1'],
-      authFileKey: 'meta.json::other',
-    };
-    const mismatchSummary = resolveAccountQuota(file, otherStores);
-    expect(mismatchSummary.status).toBe('unknown');
-  });
 });
 
 describe('hasConfirmedXaiBillingEntitlement', () => {
@@ -656,3 +534,353 @@ describe('hasConfirmedXaiBillingEntitlement', () => {
   });
 });
 
+describe('resolveAccountQuota passive Claude snapshots', () => {
+  const makeClaudeSnapshot = (
+    overrides: Partial<AccountQuotaSnapshotWindow> = {}
+  ): AccountQuotaSnapshotWindow => ({
+    provider_window_id: 'five-hour',
+    window_kind: 'five_hour',
+    window_mode: 'fixed',
+    model_scope_kind: 'all',
+    source: 'response_header',
+    observed_at_ms: 2_000,
+    boundary_accuracy: 'derived',
+    duration_seconds: 18_000,
+    cycle_start_ms: 1_794_524_400_000,
+    cycle_end_ms: 1_794_542_400_000,
+    used_percent: 28,
+    remaining_percent: 72,
+    stale: false,
+    availability: 'active',
+    ...overrides,
+  });
+
+  it('computes summary health from passive five-hour and seven-day snapshots before manual refresh', () => {
+    const file = {
+      name: 'claude-passive.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-c1',
+    } as AuthFileItem;
+    const selectionKey = getAuthFileSelectionKey(file);
+    const summary = resolveAccountQuota(file, emptyStores(), {
+      claudeQuotaSnapshotsBySelectionKey: new Map([
+        [
+          selectionKey,
+          [
+            makeClaudeSnapshot({ provider_window_id: 'five-hour', used_percent: 0, remaining_percent: 100 }),
+            makeClaudeSnapshot({
+              provider_window_id: 'seven-day',
+              window_kind: 'weekly',
+              duration_seconds: 604_800,
+              used_percent: 32,
+              remaining_percent: 68,
+            }),
+            makeClaudeSnapshot({
+              provider_window_id: 'extra-usage',
+              window_kind: 'billing',
+              window_mode: 'non_window',
+              used_percent: 99,
+              remaining_percent: 1,
+            }),
+            makeClaudeSnapshot({
+              provider_window_id: 'weekly-scoped-sonnet',
+              window_kind: 'weekly',
+              model_scope_kind: 'models',
+              model_ids: ['claude-sonnet'],
+              used_percent: 100,
+              remaining_percent: 0,
+            }),
+          ],
+        ],
+      ]),
+    });
+
+    expect(summary).toMatchObject({
+      status: 'ok',
+      usedPercent: 32,
+      remainingPercent: 68,
+      source: 'observed-header',
+      observedAtMs: 2_000,
+      observedQuotaAtMs: 2_000,
+    });
+  });
+
+  it('preserves manual 401/403 auth errors over passive Claude snapshots', () => {
+    const file = {
+      name: 'claude-auth-fail.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-c2',
+    } as AuthFileItem;
+    const selectionKey = getAuthFileSelectionKey(file);
+    const stores = emptyStores();
+    stores.claudeQuota[file.name] = {
+      ...buildQuotaCredentialIdentity(file),
+      status: 'error',
+      error: 'Unauthorized',
+      errorStatus: 401,
+      failedAtMs: 5_000,
+      windows: [],
+    };
+
+    const summary = resolveAccountQuota(file, stores, {
+      claudeQuotaSnapshotsBySelectionKey: new Map([[selectionKey, [makeClaudeSnapshot()]]]),
+    });
+
+    expect(summary.status).toBe('error');
+    expect(summary.errorStatus).toBe(401);
+  });
+
+  it('keeps disabled Claude credentials disabled while displaying known snapshot percentages', () => {
+    const file = {
+      name: 'claude-disabled.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-c3',
+      disabled: true,
+    } as AuthFileItem;
+    const selectionKey = getAuthFileSelectionKey(file);
+
+    const summary = resolveAccountQuota(file, emptyStores(), {
+      claudeQuotaSnapshotsBySelectionKey: new Map([
+        [selectionKey, [makeClaudeSnapshot({ used_percent: 100, remaining_percent: 0 })]],
+      ]),
+    });
+
+    expect(summary).toMatchObject({
+      status: 'disabled',
+      usedPercent: 100,
+      remainingPercent: 0,
+      source: 'observed-header',
+    });
+  });
+
+  it('clears cached 100% Claude summary on a newer boundary-only rollover and adopts fresh progress', () => {
+    const file = {
+      name: 'claude-rollover.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-c4',
+    } as AuthFileItem;
+    const selectionKey = getAuthFileSelectionKey(file);
+    const oldCycleEnd = 1_794_542_400_000;
+    const newCycleEnd = oldCycleEnd + 18_000_000;
+    const stores = emptyStores();
+    stores.claudeQuota[file.name] = {
+      ...buildQuotaCredentialIdentity(file),
+      status: 'success',
+      fetchedAtMs: oldCycleEnd - 60_000,
+      windows: [
+        {
+          id: 'five-hour',
+          label: '5-hour limit',
+          usedPercent: 100,
+          resetLabel: 'old-reset',
+          resetAtMs: oldCycleEnd,
+          resetAccuracy: 'exact',
+        },
+      ],
+    };
+
+    const rolloverOnlySummary = resolveAccountQuota(file, stores, {
+      claudeQuotaSnapshotsBySelectionKey: new Map([
+        [
+          selectionKey,
+          [
+            makeClaudeSnapshot({
+              observed_at_ms: oldCycleEnd + 30_000,
+              cycle_start_ms: oldCycleEnd,
+              cycle_end_ms: newCycleEnd,
+              used_percent: undefined,
+              remaining_percent: undefined,
+              field_sources: {
+                boundary: { source: 'response_header', observed_at_ms: oldCycleEnd + 30_000 },
+              },
+            }),
+          ],
+        ],
+      ]),
+    });
+    expect(rolloverOnlySummary.usedPercent).toBeNull();
+    expect(rolloverOnlySummary.remainingPercent).toBeNull();
+
+    const freshSummary = resolveAccountQuota(file, stores, {
+      claudeQuotaSnapshotsBySelectionKey: new Map([
+        [
+          selectionKey,
+          [
+            makeClaudeSnapshot({
+              observed_at_ms: oldCycleEnd + 60_000,
+              cycle_start_ms: oldCycleEnd,
+              cycle_end_ms: newCycleEnd,
+              used_percent: 12,
+              remaining_percent: 88,
+              field_sources: {
+                quota: { source: 'response_header', observed_at_ms: oldCycleEnd + 60_000 },
+                boundary: { source: 'response_header', observed_at_ms: oldCycleEnd + 30_000 },
+              },
+            }),
+          ],
+        ],
+      ]),
+    });
+    expect(freshSummary).toMatchObject({
+      status: 'ok',
+      usedPercent: 12,
+      remainingPercent: 88,
+    });
+  });
+});
+
+describe('readAuthFileCredentialRefreshAtMs and readAuthFileVerifiedAuthAtMs', () => {
+  it('keeps readAuthFileCredentialRefreshAtMs restricted to explicit last_refresh fields', () => {
+    const explicitRefreshIso = '2026-12-27T11:00:00Z';
+    const explicitRefreshMs = Date.parse(explicitRefreshIso);
+    const verifiedIso = '2026-12-27T14:00:00Z';
+
+    expect(
+      readAuthFileCredentialRefreshAtMs({
+        name: 'codex-explicit-refresh.json',
+        type: 'codex',
+        status: 'error',
+        last_refresh: explicitRefreshIso,
+      })
+    ).toBe(explicitRefreshMs);
+
+    // Adoption, disk modtime, and verification timestamps never leak into explicit credentialRefreshAtMs.
+    expect(
+      readAuthFileCredentialRefreshAtMs({
+        name: 'codex-no-last-refresh.json',
+        type: 'codex',
+        status: 'active',
+        adopted: true,
+        adopted_at: verifiedIso,
+        modtime: verifiedIso,
+        updated_at: verifiedIso,
+        renewal_verified: true,
+        last_renewal_verified_at: verifiedIso,
+        inference_verified: true,
+        last_inference_verified_at: verifiedIso,
+      })
+    ).toBeNull();
+  });
+
+  it('does not infer verification from adopted_at or modtime across restarts, missing files, or metadata edits', () => {
+    const metadataEditIso = '2026-12-27T10:05:00Z';
+    const restartIso = '2026-12-27T10:10:00Z';
+
+    // Metadata-only edit after a failure followed by a CPA restart must never emit a cutoff.
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-meta-then-restart.json',
+        type: 'codex',
+        status: 'active',
+        source: 'file',
+        size: 1024,
+        adopted: true,
+        adopted_at: restartIso,
+        updated_at: restartIso,
+        modtime: metadataEditIso,
+      })
+    ).toBeNull();
+
+    // Missing or un-statted file on restart where CPA leaves modtime = runtime updated_at must fail closed.
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-unstat-restart.json',
+        type: 'codex',
+        status: 'active',
+        source: 'memory',
+        size: 0,
+        adopted: true,
+        adopted_at: restartIso,
+        updated_at: restartIso,
+        modtime: restartIso,
+      })
+    ).toBeNull();
+
+    // Unverified live adoption (even with matching modtime and adopted_at) does not claim verification.
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-adopted-only.json',
+        type: 'codex',
+        status: 'active',
+        source: 'file',
+        size: 1024,
+        adopted: true,
+        adopted_at: restartIso,
+        modtime: restartIso,
+      })
+    ).toBeNull();
+  });
+
+  it('returns the newest healthy CPA v8 renewal_verified or inference_verified timestamp', () => {
+    const renewalMs = Date.parse('2026-12-27T14:00:00Z');
+    const inferenceMs = Date.parse('2026-12-27T15:00:00Z');
+
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-renewed.json',
+        type: 'codex',
+        status: 'active',
+        renewal_verified: true,
+        last_renewal_verified_at: '2026-12-27T14:00:00Z',
+      })
+    ).toBe(renewalMs);
+
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-inferred.json',
+        type: 'codex',
+        status: 'active',
+        renewal_verified: 'true',
+        last_renewal_verified_at: '2026-12-27T14:00:00Z',
+        inference_verified: 'true',
+        last_inference_verified_at: '2026-12-27T15:00:00Z',
+      })
+    ).toBe(inferenceMs);
+
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-unverified.json',
+        type: 'codex',
+        status: 'active',
+        renewal_verified: false,
+        last_renewal_verified_at: '2026-12-27T14:00:00Z',
+        inference_verified: false,
+        last_inference_verified_at: '2026-12-27T15:00:00Z',
+      })
+    ).toBeNull();
+  });
+
+  it('ignores verification timestamps when credential reports unhealthy, sign-in-required, or credential_saved state', () => {
+    const base: AuthFileItem = {
+      name: 'codex-unhealthy.json',
+      type: 'codex',
+      status: 'active',
+      renewal_verified: true,
+      last_renewal_verified_at: '2026-12-27T12:00:05Z',
+      inference_verified: true,
+      last_inference_verified_at: '2026-12-27T12:00:06Z',
+    };
+
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, requires_sign_in: true })).toBeNull();
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, requires_sign_in: 'true' })).toBeNull();
+    expect(
+      readAuthFileVerifiedAuthAtMs({ ...base, recovery_stage: 'sign_in_required' })
+    ).toBeNull();
+    expect(
+      readAuthFileVerifiedAuthAtMs({ ...base, recovery_stage: 'credential_saved' })
+    ).toBeNull();
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, disabled: true })).toBeNull();
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, unavailable: true })).toBeNull();
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, status: 'error' })).toBeNull();
+    expect(
+      readAuthFileVerifiedAuthAtMs({ ...base, status_message: 'HTTP 401 token_revoked' })
+    ).toBeNull();
+    expect(
+      readAuthFileVerifiedAuthAtMs({ ...base, refresh_error: { code: 'token_revoked' } })
+    ).toBeNull();
+  });
+});

@@ -3,20 +3,107 @@
  */
 
 import axios from 'axios';
-import { normalizeModelList } from '@/utils/models';
+import { normalizeModelList, type ModelInfo } from '@/utils/models';
 import { normalizeApiBase } from '@/utils/connection';
 import { buildClaudeRequestHeaders } from '@/utils/claudeAuth';
-import { getDemoProviderModels } from '@/features/demo/demoFixtures';
-import { isDemoMode } from '@/features/demo/demoMode';
 import { apiCallApi, getApiCallErrorMessage } from './apiCall';
+import { withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
+
+export type ModelDiscoveryCompleteness = 'complete' | 'partial' | 'unknown';
+
+const DISCOVERY_COMPLETENESS_SYMBOL = Symbol('model-discovery-completeness');
+
+type ModelListWithCompleteness = ModelInfo[] & {
+  [DISCOVERY_COMPLETENESS_SYMBOL]?: ModelDiscoveryCompleteness;
+};
+
+export const attachDiscoveryCompleteness = (
+  list: ModelInfo[],
+  completeness: ModelDiscoveryCompleteness
+): ModelInfo[] => {
+  Object.defineProperty(list, DISCOVERY_COMPLETENESS_SYMBOL, {
+    value: completeness,
+    enumerable: false,
+    configurable: true,
+  });
+  return list;
+};
+
+export const getDiscoveryCompleteness = (
+  list: readonly unknown[]
+): ModelDiscoveryCompleteness => {
+  const candidate = (list as ModelListWithCompleteness)[DISCOVERY_COMPLETENESS_SYMBOL];
+  return candidate ?? 'unknown';
+};
+
+const hasValidModelsCollection = (payload: unknown): boolean => {
+  if (Array.isArray(payload)) return true;
+  if (!isRecord(payload)) return false;
+  if (
+    payload.error !== undefined &&
+    payload.error !== null &&
+    payload.error !== false &&
+    payload.error !== ''
+  ) {
+    return false;
+  }
+  return Array.isArray(payload.models) || Array.isArray(payload.data);
+};
+
+const detectPayloadCompleteness = (payload: unknown): ModelDiscoveryCompleteness => {
+  if (!hasValidModelsCollection(payload)) return 'partial';
+  if (!isRecord(payload)) return 'unknown';
+  if (
+    payload.has_more === true ||
+    (typeof payload.next_page === 'string' && payload.next_page.trim().length > 0) ||
+    (typeof payload.nextPageToken === 'string' && payload.nextPageToken.trim().length > 0) ||
+    (typeof payload.next_cursor === 'string' && payload.next_cursor.trim().length > 0)
+  ) {
+    return 'partial';
+  }
+  if (payload.has_more === false) {
+    return 'complete';
+  }
+  return 'unknown';
+};
 
 const DEFAULT_CLAUDE_BASE_URL = 'https://api.anthropic.com';
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
-const CLAUDE_MODELS_IN_FLIGHT = new Map<string, Promise<ReturnType<typeof normalizeModelList>>>();
-const GEMINI_MODELS_IN_FLIGHT = new Map<string, Promise<ReturnType<typeof normalizeModelList>>>();
+const CLAUDE_MODELS_IN_FLIGHT = new Map<string, Promise<ModelInfo[]>>();
+const GEMINI_MODELS_IN_FLIGHT = new Map<string, Promise<ModelInfo[]>>();
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
+
+/**
+ * The embedded Manager deliberately keeps the model Gateway closed until a
+ * real CPA/provider configuration is applied. Keep that expected 503 in
+ * product language instead of exposing the Gateway's transport text.
+ */
+export const isGatewayPendingError = (error: unknown): boolean => {
+  const response = axios.isAxiosError(error) ? error.response : undefined;
+  const record = isRecord(error) ? error : undefined;
+  const responseData = response?.data ?? record?.data ?? record?.details;
+  const status =
+    response?.status ?? (typeof record?.status === 'number' ? record.status : undefined);
+  const messageCandidates = [
+    error instanceof Error ? error.message : undefined,
+    typeof responseData === 'string' ? responseData : undefined,
+    isRecord(responseData) && typeof responseData.error === 'string'
+      ? responseData.error
+      : undefined,
+    isRecord(responseData) && typeof responseData.message === 'string'
+      ? responseData.message
+      : undefined,
+    typeof record?.error === 'string' ? record.error : undefined,
+  ];
+  return (
+    status === 503 &&
+    messageCandidates.some(
+      (candidate) => candidate?.trim().toLowerCase() === 'gateway pending configuration'
+    )
+  );
+};
 
 const buildRequestSignature = (
   url: string,
@@ -48,6 +135,15 @@ const buildV1ModelsEndpoint = (baseUrl: string): string => {
   return `${trimmed}/v1/models`;
 };
 
+const buildV8ModelsRefreshEndpoint = (baseUrl: string): string => {
+  const normalized = normalizeApiBase(baseUrl);
+  if (!normalized) return '';
+  let trimmed = normalized.replace(/\/+$/g, '');
+  trimmed = trimmed.replace(/\/v1\/models$/i, '');
+  trimmed = trimmed.replace(/\/v1$/i, '');
+  if (!trimmed) return '';
+  return `${trimmed}/v8/management/models/refresh`;
+};
 const buildClaudeModelsEndpoint = (baseUrl: string): string => {
   const normalized = normalizeApiBase(baseUrl);
   const fallback = normalized || DEFAULT_CLAUDE_BASE_URL;
@@ -82,10 +178,6 @@ export const modelsApi = {
    * Fetch available models from /v1/models endpoint (for system info page)
    */
   async fetchModels(baseUrl: string, apiKey?: string, headers: Record<string, string> = {}) {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoProviderModels();
-    }
-
     const endpoint = buildV1ModelsEndpoint(baseUrl);
     if (!endpoint) {
       throw new Error('Invalid base url');
@@ -96,13 +188,44 @@ export const modelsApi = {
       resolvedHeaders.Authorization = `Bearer ${apiKey}`;
     }
 
-    const response = await axios.get(endpoint, {
-      headers: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined
-    });
+    const response = await axios.get(
+      endpoint,
+      withSameOriginEdgeAuthAxiosConfig(endpoint, {
+        headers: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
+      })
+    );
     const payload = response.data?.data ?? response.data?.models ?? response.data;
     return normalizeModelList(payload, { dedupe: true });
   },
 
+  /**
+   * Trigger CPA v8 upstream model list refresh (`POST /v8/management/models/refresh`).
+   */
+  async refreshUpstreamModels(
+    baseUrl: string,
+    managementKey?: string,
+    headers: Record<string, string> = {}
+  ): Promise<unknown> {
+    const endpoint = buildV8ModelsRefreshEndpoint(baseUrl);
+    if (!endpoint) {
+      throw new Error('Invalid base url');
+    }
+
+    const resolvedHeaders = { ...headers };
+    const trimmedKey = managementKey?.trim();
+    if (trimmedKey && !hasHeader(resolvedHeaders, 'authorization')) {
+      resolvedHeaders.Authorization = `Bearer ${trimmedKey}`;
+    }
+
+    const response = await axios.post(
+      endpoint,
+      undefined,
+      withSameOriginEdgeAuthAxiosConfig(endpoint, {
+        headers: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
+      })
+    );
+    return response.data;
+  },
   /**
    * Fetch models from /v1/models endpoint via api-call.
    * Useful when the configured baseUrl is the upstream host root (e.g. https://api.example.com).
@@ -133,7 +256,7 @@ export const modelsApi = {
       proxyUrl: trimmedProxyUrl,
       method: 'GET',
       url: endpoint,
-      header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined
+      header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
     });
 
     if (result.statusCode < 200 || result.statusCode >= 300) {
@@ -141,7 +264,10 @@ export const modelsApi = {
     }
 
     const payload = result.body ?? result.bodyText;
-    return normalizeModelList(payload, { dedupe: true });
+    return attachDiscoveryCompleteness(
+      normalizeModelList(payload, { dedupe: true }),
+      detectPayloadCompleteness(payload)
+    );
   },
 
   /**
@@ -160,11 +286,12 @@ export const modelsApi = {
       throw new Error('Invalid base url');
     }
 
+    const trimmedApiKey = apiKey?.trim() || undefined;
     const trimmedAuthIndex = authIndex?.trim() || undefined;
     const trimmedProxyUrl = proxyUrl?.trim() || undefined;
     const resolvedHeaders = { ...headers };
-    if (apiKey && !hasHeader(resolvedHeaders, 'authorization')) {
-      resolvedHeaders.Authorization = `Bearer ${apiKey}`;
+    if (trimmedApiKey && !hasHeader(resolvedHeaders, 'authorization')) {
+      resolvedHeaders.Authorization = `Bearer ${trimmedApiKey}`;
     } else if (trimmedAuthIndex && !keyless && !hasHeader(resolvedHeaders, 'authorization')) {
       resolvedHeaders.Authorization = 'Bearer $TOKEN$';
     }
@@ -174,7 +301,7 @@ export const modelsApi = {
       proxyUrl: trimmedProxyUrl,
       method: 'GET',
       url: endpoint,
-      header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined
+      header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
     });
 
     if (result.statusCode < 200 || result.statusCode >= 300) {
@@ -182,7 +309,10 @@ export const modelsApi = {
     }
 
     const payload = result.body ?? result.bodyText;
-    return normalizeModelList(payload, { dedupe: true });
+    return attachDiscoveryCompleteness(
+      normalizeModelList(payload, { dedupe: true }),
+      detectPayloadCompleteness(payload)
+    );
   },
 
   buildV1ModelsEndpoint(baseUrl: string) {
@@ -237,7 +367,7 @@ export const modelsApi = {
         proxyUrl: trimmedProxyUrl,
         method: 'GET',
         url: endpoint,
-        header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined
+        header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
       });
 
       if (result.statusCode < 200 || result.statusCode >= 300) {
@@ -245,7 +375,10 @@ export const modelsApi = {
       }
 
       const payload = result.body ?? result.bodyText;
-      return normalizeModelList(payload, { dedupe: true });
+      return attachDiscoveryCompleteness(
+        normalizeModelList(payload, { dedupe: true }),
+        detectPayloadCompleteness(payload)
+      );
     })();
 
     CLAUDE_MODELS_IN_FLIGHT.set(signature, request);
@@ -293,8 +426,10 @@ export const modelsApi = {
 
     const request = (async () => {
       const seen = new Set<string>();
-      const collected: ReturnType<typeof normalizeModelList> = [];
+      const collected: ModelInfo[] = [];
       let pageToken = '';
+      const seenPageTokens = new Set<string>();
+      let truncated = false;
 
       for (let page = 0; page < 20; page += 1) {
         const url = new URL(endpoint);
@@ -307,7 +442,7 @@ export const modelsApi = {
           proxyUrl: trimmedProxyUrl,
           method: 'GET',
           url: url.toString(),
-          header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined
+          header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
         });
 
         if (result.statusCode < 200 || result.statusCode >= 300) {
@@ -315,6 +450,10 @@ export const modelsApi = {
         }
 
         const payload = result.body ?? result.bodyText;
+        if (!hasValidModelsCollection(payload)) {
+          truncated = true;
+          break;
+        }
         const normalized = normalizeModelList(payload, { dedupe: false });
         normalized.forEach((model) => {
           const name = stripGeminiModelResourceName(model.name);
@@ -325,21 +464,25 @@ export const modelsApi = {
           if (resolved.alias && resolved.alias.trim() === name) {
             resolved.alias = undefined;
           }
-          if (resolved.displayName && resolved.displayName.trim() === name) {
-            resolved.displayName = undefined;
-          }
           collected.push(resolved);
         });
 
         const nextToken =
-          isRecord(payload) && typeof payload.nextPageToken === 'string' ? payload.nextPageToken : '';
+          isRecord(payload) && typeof payload.nextPageToken === 'string'
+            ? payload.nextPageToken.trim()
+            : '';
         if (!nextToken) {
           break;
         }
+        if (seenPageTokens.has(nextToken) || page === 19) {
+          truncated = true;
+          break;
+        }
+        seenPageTokens.add(nextToken);
         pageToken = nextToken;
       }
 
-      return collected;
+      return attachDiscoveryCompleteness(collected, truncated ? 'partial' : 'complete');
     })();
 
     GEMINI_MODELS_IN_FLIGHT.set(signature, request);

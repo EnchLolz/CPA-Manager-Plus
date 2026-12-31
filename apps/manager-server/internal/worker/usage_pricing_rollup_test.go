@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagepricing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
@@ -521,5 +524,102 @@ func usagePricingRollupWorkerEvent(hash string, timestampMS, inputTokens int64) 
 		OutputTokens:  5,
 		TotalTokens:   inputTokens + 5,
 		CreatedAtMS:   timestampMS,
+	}
+}
+
+type spyUsagePricingRepo struct {
+	usagepricing.Repository
+	recordFailureCalls atomic.Int32
+}
+
+func (s *spyUsagePricingRepo) RecordFailure(ctx context.Context, rollupErr error, nowMS int64) error {
+	s.recordFailureCalls.Add(1)
+	return s.Repository.RecordFailure(ctx, rollupErr, nowMS)
+}
+
+type spyUsageMonitoringRepo struct {
+	usagemonitoring.Repository
+	recordFailureCalls atomic.Int32
+}
+
+func (s *spyUsageMonitoringRepo) RecordFailure(ctx context.Context, rollupName string, rollupErr error, nowMS int64) error {
+	s.recordFailureCalls.Add(1)
+	return s.Repository.RecordFailure(ctx, rollupName, rollupErr, nowMS)
+}
+
+func TestUsagePricingRollupWorkerSQLiteBusySkipsRecordTaskFailure(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "usage.sqlite")
+	sqlDB, err := sqliterepo.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	sqlDB.SetMaxOpenConns(1)
+	if _, err := sqlDB.Exec(`pragma busy_timeout = 25`); err != nil {
+		t.Fatalf("set busy timeout: %v", err)
+	}
+	db := store.New(sqlDB)
+	pricingSpy := &spyUsagePricingRepo{Repository: db.UsagePricing}
+	monitoringSpy := &spyUsageMonitoringRepo{Repository: db.UsageMonitoring}
+	db.UsagePricing = pricingSpy
+	db.UsageMonitoring = monitoringSpy
+
+	ctx := context.Background()
+	if _, err := db.InsertEvents(ctx, []usage.Event{
+		usagePricingRollupWorkerEvent("usage-pricing-worker-skip-fail-write", 1_800_000_000_000, 10),
+	}); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+
+	blockerDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open blocker db: %v", err)
+	}
+	t.Cleanup(func() { _ = blockerDB.Close() })
+	lockConn, err := blockerDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("blocker conn: %v", err)
+	}
+	t.Cleanup(func() { _ = lockConn.Close() })
+	if _, err := lockConn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatalf("acquire external write lock: %v", err)
+	}
+
+	worker := NewUsagePricingRollupWorker(db)
+	for range maxConsecutiveBusyContinues + 2 {
+		worker.catchUp(ctx)
+	}
+	if got := pricingSpy.recordFailureCalls.Load(); got != 0 {
+		t.Fatalf("SQLITE_BUSY invoked UsagePricing.RecordFailure %d times, want 0", got)
+	}
+	if got := monitoringSpy.recordFailureCalls.Load(); got != 0 {
+		t.Fatalf("SQLITE_BUSY invoked UsageMonitoring.RecordFailure %d times, want 0", got)
+	}
+
+	if _, err := lockConn.ExecContext(ctx, `ROLLBACK`); err != nil {
+		t.Fatalf("release external write lock: %v", err)
+	}
+	for range 5 {
+		if !worker.catchUp(ctx) {
+			break
+		}
+	}
+	if worker.busyStreak != 0 {
+		t.Fatalf("busyStreak after recovery = %d, want 0", worker.busyStreak)
+	}
+
+	// Non-BUSY error must still invoke recordTaskFailure.
+	if _, err := db.InsertEvents(ctx, []usage.Event{
+		usagePricingRollupWorkerEvent("usage-pricing-worker-non-busy-after", 1_800_000_060_000, 10),
+	}); err != nil {
+		t.Fatalf("insert second event: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `drop table usage_pricing_hourly_rollups_v1`); err != nil {
+		t.Fatalf("drop pricing rollup fixture: %v", err)
+	}
+	worker.nextTask = usageDerivedPricingTask
+	worker.catchUp(ctx)
+	if got := pricingSpy.recordFailureCalls.Load(); got != 1 {
+		t.Fatalf("non-BUSY error invoked UsagePricing.RecordFailure %d times, want 1", got)
 	}
 }

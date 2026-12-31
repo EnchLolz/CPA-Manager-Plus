@@ -1,4 +1,5 @@
 import { renderToStaticMarkup } from 'react-dom/server';
+import type { ReactTestRenderer } from 'react-test-renderer';
 import { describe, expect, it } from 'vitest';
 import type { TFunction } from 'i18next';
 import { AccountExpandedDetails, AccountOverviewCard } from './MonitoringCenterPage';
@@ -473,14 +474,14 @@ describe('MonitoringCenterPage account card', () => {
   it('keeps the provider metadata line when it matches the realtime primary label', () => {
     const display = buildRealtimeSourceDisplay(
       {
-        account: '',
-        accountMasked: '',
-        authLabel: '',
+        account: '-',
+        accountMasked: '-',
+        authLabel: '-',
         channel: 'deepseek',
         channelHost: '-',
         provider: 'deepseek',
-        source: 'deepseek',
-        sourceMasked: 'deepseek',
+        source: '-',
+        sourceMasked: '-',
       },
       t
     );
@@ -1022,7 +1023,6 @@ describe('MonitoringCenterPage account card', () => {
       <AccountOverviewPanel
         mode="table"
         accountDisplayMode="full"
-        searchInput=""
         rows={[accountRow]}
         columns={[
           { key: 'account', label: 'Account' },
@@ -1048,12 +1048,9 @@ describe('MonitoringCenterPage account card', () => {
         accountOverviewScopeText="Scope: current filters"
         hasPrices
         pricingUnavailable
-        overallLoading={false}
         locale="en"
         emptyState="Empty"
         t={t}
-        onSearchChange={() => {}}
-        onRefreshAll={() => {}}
         onAccountSortKeyChange={() => {}}
         onModeChange={() => {}}
         onAccountDisplayModeChange={() => {}}
@@ -1210,5 +1207,322 @@ describe('MonitoringCenterPage account card', () => {
     );
     expect(realtimeHtml).toContain('title="Cost metrics unavailable">—<');
     expect(realtimeHtml).not.toContain('$0.123');
+  });
+});
+
+describe('MonitoringCenterPage hot route URL re-sync', () => {
+  it('re-applies and clears drilldown query params when reactivated with a new location.search', async () => {
+    const { useEffect } = await import('react');
+    const { create, act } = await import('react-test-renderer');
+    const { RouteActivityContext } = await import('@/router/routeActivity');
+    const { MemoryRouter, useNavigate } = await import('react-router-dom');
+    const { vi } = await import('vitest');
+
+    (
+      globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+    ).IS_REACT_ACT_ENVIRONMENT = true;
+
+    vi.resetModules();
+    let capturedScopeFilters: Record<string, unknown> = {};
+    let navigateFn: ((to: string) => void) | null = null;
+
+    vi.doMock('react-i18next', () => ({
+      initReactI18next: { type: '3rdParty', init: () => undefined },
+      useTranslation: () => ({
+        t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue || key,
+        i18n: { language: 'en' },
+      }),
+    }));
+    vi.doMock('@/stores', () => ({
+      useAuthStore: (selector: (state: Record<string, unknown>) => unknown) =>
+        selector({
+          apiBase: '/console/api/v2/cpamp',
+          managementKey: 'manager-key',
+          connectionStatus: 'connected',
+        }),
+      useConfigStore: (selector: (state: Record<string, unknown>) => unknown) =>
+        selector({ config: { apiKeys: [] } }),
+      useNotificationStore: (selector: (state: Record<string, unknown>) => unknown) =>
+        selector({ showNotification: vi.fn(), showConfirmation: vi.fn() }),
+      useQuotaStore: (selector: (state: Record<string, unknown>) => unknown) =>
+        selector({
+          antigravityQuota: {},
+          claudeQuota: {},
+          codexQuota: {},
+          kimiQuota: {},
+          genericQuota: {},
+          xaiQuota: {},
+          setAntigravityQuota: vi.fn(),
+          setClaudeQuota: vi.fn(),
+          setCodexQuota: vi.fn(),
+          setKimiQuota: vi.fn(),
+          setXaiQuota: vi.fn(),
+          setGenericQuota: vi.fn(),
+        }),
+    }));
+    vi.doMock('@/stores/useUsageHeaderSnapshotStore', () => ({
+      useUsageHeaderSnapshotStore: (selector: (state: Record<string, unknown>) => unknown) =>
+        selector({ items: [], generatedAtMs: 0 }),
+    }));
+    vi.doMock('@/entities/monitoring/hooks/useUsageData', () => ({
+      useUsageData: () => ({
+        loading: false,
+        error: '',
+        modelPrices: {},
+        apiKeyAliases: [
+          {
+            apiKeyId: 'key_prod',
+            apiKeyHash: 'hash_prod',
+            alias: 'Production Key',
+          },
+        ],
+        apiKeyAliasesLoaded: true,
+        apiKeyAliasesError: false,
+        loadApiKeyAliases: vi.fn(async () => undefined),
+        exportUsage: vi.fn(),
+        importUsage: vi.fn(),
+        cancelUsageImport: vi.fn(),
+      }),
+    }));
+    vi.doMock('@/features/monitoring/hooks/useMonitoringData', () => ({
+      buildRealtimeMonitorRows: () => [],
+      getRangeBounds: () => ({ startMs: 0, endMs: Date.now() }),
+      useMonitoringData: (params: { scopeFilters?: Record<string, unknown> }) => {
+        capturedScopeFilters = params.scopeFilters ?? {};
+        return {
+          loading: false,
+          error: '',
+          authFiles: [],
+          channels: [],
+          summary: {
+            totalCalls: 0,
+            successCalls: 0,
+            failureCalls: 0,
+            successRate: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            reasoningTokens: 0,
+            cachedTokens: 0,
+            cacheReadTokens: 0,
+            cacheCreationTokens: 0,
+            totalTokens: 0,
+            totalCost: 0,
+            averageLatencyMs: null,
+            rpm30m: 0,
+            tpm30m: 0,
+            avgDailyRequests: 0,
+            avgDailyTokens: 0,
+            approxTasks: 0,
+            approxTaskFailures: 0,
+            approxTaskSuccessRate: 0,
+            zeroTokenCalls: 0,
+            zeroTokenModels: [],
+          },
+          metadata: {
+            totalAuthFiles: 0,
+            activeAuthFiles: 0,
+            unavailableAuthFiles: 0,
+            runtimeOnlyAuthFiles: 0,
+            totalChannels: 0,
+            enabledChannels: 0,
+            configuredModels: 0,
+            planTypes: [],
+          },
+          statusChips: [],
+          timeline: [],
+          timelineGranularity: 'hour' as const,
+          hourlyDistribution: [],
+          modelShareRows: [],
+          channelRows: [],
+          modelRows: [],
+          failureSourceRows: [],
+          taskBuckets: [],
+          recentFailures: [],
+          accountRows: [],
+          apiKeyRows: [],
+          filterOptions: {
+            accountRows: [],
+            apiKeyRows: [],
+            providers: [],
+            models: [],
+            channels: [],
+            headerTraceIds: [],
+          },
+          filteredRows: [],
+          eventsHasMore: false,
+          eventsLoadingMore: false,
+          eventsRetentionLimited: false,
+          eventsTotalCount: 0,
+          eventsLoadedCount: 0,
+          lastRefreshedAt: new Date(1),
+          isTransitioningScope: false,
+          hasPresentationSnapshot: true,
+          refreshMeta: vi.fn(),
+          refreshInvalidatedAnalytics: vi.fn(async () => undefined),
+          loadMoreEvents: vi.fn(),
+        };
+      },
+    }));
+    vi.doMock('@/features/monitoring/hooks/useHeaderSnapshotsLoader', () => ({
+      useHeaderSnapshotsLoader: () => vi.fn(async () => undefined),
+    }));
+    vi.doMock('@/hooks/useHeaderRefresh', () => ({ useHeaderRefresh: vi.fn() }));
+    vi.doMock('@/hooks/useInterval', () => ({ useInterval: vi.fn() }));
+    vi.doMock('@/hooks/useRequestMonitoringAvailability', () => ({
+      useRequestMonitoringAvailability: () => ({
+        checking: false,
+        available: true,
+        serviceBase: 'http://manager.local:8318',
+        modelPricesAvailable: true,
+        reason: '',
+      }),
+    }));
+    vi.doMock('@/components/common/PageTransitionLayer', () => ({
+      usePageTransitionLayer: () => null,
+    }));
+    vi.doMock('@/components/common/useDatabaseMaintenance', async () => {
+      const actual = await vi.importActual<Record<string, unknown>>(
+        '@/components/common/useDatabaseMaintenance'
+      );
+      return {
+        ...actual,
+        useDatabaseMaintenance: () => ({ status: null }),
+      };
+    });
+    vi.doMock('@/features/monitoring/components/MonitoringDataPanel', () => ({
+      MonitoringDataPanel: () => null,
+    }));
+    vi.doMock('@/features/monitoring/components/AccountOverviewPanel', () => ({
+      AccountOverviewPanel: () => null,
+      AccountOverviewPanelActions: () => null,
+    }));
+    vi.doMock('@/features/monitoring/components/ApiKeySummaryPanel', () => ({
+      ApiKeySummaryPanel: () => null,
+      ApiKeySummaryPanelActions: () => null,
+    }));
+    vi.doMock('@/features/monitoring/components/MonitoringActionBar', () => ({
+      MonitoringActionBar: () => null,
+    }));
+    vi.doMock('@/features/monitoring/components/MonitoringDatabaseMaintenanceHint', () => ({
+      MonitoringDatabaseMaintenanceHint: () => null,
+    }));
+    vi.doMock('@/features/monitoring/components/MonitoringFiltersPanel', () => ({
+      MonitoringFiltersPanel: () => null,
+    }));
+    vi.doMock('@/features/monitoring/components/UsageImportProgressModal', () => ({
+      UsageImportProgressModal: () => null,
+    }));
+    vi.doMock('@/features/monitoring/components/MonitoringSummarySection', () => ({
+      MonitoringSummarySection: () => null,
+    }));
+    vi.doMock('@/features/monitoring/components/MonitoringStatusHeader', () => ({
+      MonitoringStatusHeader: () => null,
+      MonitoringStatusSummary: () => null,
+    }));
+    vi.doMock('@/features/monitoring/components/RealtimeEventsPanel', () => ({
+      RealtimeEventsPanel: () => null,
+      RealtimeEventsPanelActions: () => null,
+    }));
+
+    // Dynamic import after vi.resetModules() so route mocks apply to a fresh module graph.
+    const { MonitoringCenterPage: ReloadedPage } = await import('./MonitoringCenterPage');
+    const { RouteActivityContext: ReloadedActivity } = await import('@/router/routeActivity');
+    expect(ReloadedActivity).toBeDefined();
+    const NavProbe = () => {
+      const nav = useNavigate();
+      useEffect(() => {
+        navigateFn = (to: string) => nav(to);
+      }, [nav]);
+      return null;
+    };
+    const wrap = (active: boolean) => (
+      <MemoryRouter
+        initialEntries={['/monitoring?auth_index=idx-1&auth_file=a.json&model=gpt-4o']}
+      >
+        <NavProbe />
+        <ReloadedActivity.Provider value={active}>
+          <ReloadedPage />
+        </ReloadedActivity.Provider>
+      </MemoryRouter>
+    );
+    let renderer!: ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = create(wrap(true));
+        await Promise.resolve();
+      });
+      expect(capturedScopeFilters).toMatchObject({
+        authIndex: 'idx-1',
+        authFile: 'a.json',
+        model: 'gpt-4o',
+      });
+
+      // Re-entering with a new deep link while parked applies once reactivated.
+      await act(async () => {
+        renderer.update(wrap(false));
+        navigateFn?.('/monitoring?auth_index=idx-2&project_id=proj-9&cache_status=hit&min_latency_ms=250');
+        await Promise.resolve();
+      });
+      expect(capturedScopeFilters).toMatchObject({
+        authIndex: 'idx-1',
+        authFile: 'a.json',
+      });
+
+      await act(async () => {
+        renderer.update(wrap(true));
+        await Promise.resolve();
+      });
+      expect(capturedScopeFilters).toMatchObject({
+        authIndex: 'idx-2',
+        authFile: undefined,
+        projectId: 'proj-9',
+        cacheStatus: 'hit',
+        minLatencyMs: 250,
+      });
+      // Re-entering with the same apiKeyId across changed time bounds preserves the resolved hash scope.
+      await act(async () => {
+        navigateFn?.('/monitoring?from_ms=1000&to_ms=2000&apiKeyId=key_prod');
+        await Promise.resolve();
+      });
+      expect(capturedScopeFilters).toMatchObject({
+        apiKeyHash: 'hash_prod',
+        apiKeyHashes: ['hash_prod'],
+      });
+
+      await act(async () => {
+        renderer.update(wrap(false));
+        navigateFn?.('/monitoring?from_ms=3000&to_ms=4000&apiKeyId=key_prod');
+        await Promise.resolve();
+      });
+      await act(async () => {
+        renderer.update(wrap(true));
+        await Promise.resolve();
+      });
+      expect(capturedScopeFilters).toMatchObject({
+        apiKeyHash: 'hash_prod',
+        apiKeyHashes: ['hash_prod'],
+      });
+
+      // Returning to plain /monitoring clears drilldown and apiKeyId filters.
+      await act(async () => {
+        navigateFn?.('/monitoring');
+        await Promise.resolve();
+      });
+      expect(capturedScopeFilters).toMatchObject({
+        authIndex: undefined,
+        authFile: undefined,
+        projectId: undefined,
+        cacheStatus: undefined,
+        minLatencyMs: undefined,
+        apiKeyHash: 'all',
+        apiKeyHashes: undefined,
+      });
+    } finally {
+      await act(async () => {
+        renderer?.unmount();
+      });
+      vi.resetModules();
+      expect(RouteActivityContext).toBeDefined();
+    }
   });
 });

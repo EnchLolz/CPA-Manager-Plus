@@ -60,16 +60,24 @@ describe('modelPricesPageModel', () => {
     ]);
   });
 
-  it('includes runtime models without prior usage in row universe', () => {
+  it('includes runtime models without prior usage in sync scope and row universe', () => {
+    expect(buildSyncPriceModelsFromSummary(null, {}, ['runtime-only-model', '  '])).toEqual([
+      'runtime-only-model',
+    ]);
     const rows = buildModelPriceRows(null, {}, [], ['runtime-only-model']);
     expect(rows).toEqual([
       expect.objectContaining({
         model: 'runtime-only-model',
         calls: 0,
         hasPrice: false,
-        candidateCount: 0,
       }),
     ]);
+    expect(buildModelPriceSummary(rows)).toMatchObject({
+      total: 1,
+      saved: 0,
+      missing: 1,
+    });
+    expect(filterModelPriceRows(rows, 'missing', '')).toHaveLength(1);
   });
 
   it('marks missing models with candidates before saved rows', () => {

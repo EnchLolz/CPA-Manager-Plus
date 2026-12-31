@@ -51,4 +51,47 @@ describe('buildAccountLatestRequestFailureDetails', () => {
       )
     ).toBeNull();
   });
+
+  it('extracts a trusted Antigravity verification link from fail_summary', () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=abc123';
+    const details = buildAccountLatestRequestFailureDetails(
+      {
+        timestamp_ms: 1_700_000_000_000,
+        failed: true,
+        fail_status_code: 403,
+        fail_summary: JSON.stringify({
+          error: {
+            code: 403,
+            message: 'Verify your account to continue.',
+            details: [
+              {
+                reason: 'VALIDATION_REQUIRED',
+                metadata: { validation_url: verifyUrl },
+              },
+            ],
+          },
+        }),
+      },
+      t as never,
+      { provider: 'antigravity' }
+    );
+
+    expect(details?.actionLink).toEqual({ url: verifyUrl, kind: 'validation' });
+  });
+
+  it('extracts action links after masking so sensitive query tokens do not leak into href', () => {
+    const details = buildAccountLatestRequestFailureDetails(
+      {
+        timestamp_ms: 1_700_000_000_000,
+        failed: true,
+        fail_status_code: 403,
+        fail_summary:
+          '{"error":{"details":[{"reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/signin/continue?sarp=1&access_token=super-secret-value"}}]}}',
+      },
+      t as never,
+      { provider: 'antigravity' }
+    );
+
+    expect(details?.actionLink).toBeUndefined();
+  });
 });

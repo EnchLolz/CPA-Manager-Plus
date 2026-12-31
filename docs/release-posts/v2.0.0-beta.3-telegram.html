@@ -1,0 +1,24 @@
+🚀 <b>CPAMP v2.0.0-beta.3 发布</b>
+
+✨ <b>本次主要更新</b>
+• <b>双架构交付与内置 CPA 升级至 v8.1.12</b>：首次同步发布 <code>linux/amd64</code> 与 <code>linux/arm64</code> 双架构 Docker 镜像（<code>slim</code> / <code>full</code>）、Linux 原生包及按宿主机架构自动匹配的签名自更新包；<code>full</code> 镜像与原生包内置官方 CPA 升级至完成双架构验证的 <code>v8.1.12</code>（仍兼容 <code>v8 &gt;= v8.0.55</code>）。
+• <b>Linux 原生 1.x 引导迁移到 v2</b>：原生安装包新增 <code>cpampctl migrate-from-v1</code>，支持停机前干跑预览、1.x 数据只读保留复制、浏览器向导激活、同进程平滑切入 <code>systemd</code>，以及激活前一键 <code>--rollback</code> 回退。
+• <b>1.x 升级与反代/大库稳定性加固</b>：新增可选 <code>CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true</code> 适配 Cloudflare Access 等同源前置认证反代，并在代理转发至 CPA 时严格剥离 Cookie；放宽大体积 SQLite 核验与状态查询预算并引入缓存复用；修复 <code>fs.protected_regular=2</code> 与跨用户目录的进程锁及 SQLite 只读报错，并区分真实持锁与权限故障提示。
+• <b>在线更新、配额与账号体验修复</b>：支持透明代理 / Fake-IP（TUN）环境下载更新包并本地化错误提示；Codex 重置券支持按券选择兑换与并发对账保护，手动刷新配额同步清理陈旧冷却；适配 xAI / Grok <code>1.0.46</code> 客户端版本与 426 诊断；修复每日失败统计分组、Codex Fast 档位计费、账号行内编辑失焦及 OpenAI 新模型连通性测试。
+
+🔄 <b>升级与注意事项</b>
+• <code>v2.0.0-beta.1</code> / <code>beta.2</code> 用户可直接在后台 <b>「系统更新」</b> 一键签名自更新（或拉取 <code>2.0.0-beta.3-full</code> / <code>2.0.0-beta.3</code> 镜像、执行 <code>cpampctl upgrade</code>）；后台自更新保留现有受管 CPA 版本，如需切到新内置基线可在「CPA 引擎」升级或换用新 <code>full</code> 镜像。
+• Cloudflare Access 等前置认证反代用户升级后需按需配置 <code>CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true</code> 并重启刷新。
+• 1.x 生产稳定版（<code>v1.14.11</code>）及 <code>seakee/cpa-manager-plus:latest</code> 完全不受影响。
+
+🙏 <b>致谢</b>
+• <a href="https://github.com/Shallow-dusty">@Shallow-dusty</a> — 手动刷新配额同步清理陈旧 Codex 冷却状态
+• <a href="https://github.com/vangee0528">@vangee0528</a> · <a href="https://github.com/17600120049">@17600120049</a> · <a href="https://github.com/Gaoshou101">@Gaoshou101</a> · <a href="https://github.com/softwind68">@softwind68</a> — 账号行内保焦、OpenAI 参数兼容、Fast 计费与每日监控聚合原始实现贡献
+• <a href="https://github.com/n1majne3">@n1majne3</a> · <a href="https://github.com/decade6666">@decade6666</a> — Cloudflare Access、大库与 <code>fs.protected_regular=2</code> 升级问题的详尽复现与根因定位
+
+💬 <b>欢迎体验与反馈</b>
+• 问题与建议：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a>
+• Telegram 群：<a href="https://t.me/cpa_mp">https://t.me/cpa_mp</a>
+• QQ 群：<a href="https://qm.qq.com/q/p75iBd47Xc">https://qm.qq.com/q/p75iBd47Xc</a>
+
+📖 <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.3/docs/release-notes/v2.0.0-beta.3-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.3/docs/release-notes/v2.0.0-beta.3-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.3/docs/release-notes/v2.0.0-beta.3-ja.md">日本語</a> · <a href="https://cpamp-docs.seakee.dev/next/deployment/agent-playbook.html">AI Agent 部署/升级指南</a> · <a href="https://cpamp-docs.seakee.dev/next/deployment/installer.html">脚本部署指南</a> · <a href="https://cpamp-docs.seakee.dev/next/">v2 文档</a>

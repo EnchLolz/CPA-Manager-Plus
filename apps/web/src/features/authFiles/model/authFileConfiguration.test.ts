@@ -6,8 +6,11 @@ import {
   buildAuthFileConfigurationDraft,
   buildAuthFileConfigurationPatch,
   buildRedactedAuthFileConfigurationText,
+  authFileConfigurationDraftsEqual,
   getAuthFileConfigurationCapabilities,
   parseAuthFileConfigurationSource,
+  readPreservedOpenApiModelEntries,
+  redactAuthFileConfigurationValue,
   type AuthFileConfigurationDraft,
 } from './authFileConfiguration';
 
@@ -25,23 +28,117 @@ describe('authFileConfiguration provider capabilities', () => {
   it('keeps provider-only OAuth fields distinct', () => {
     expect(getAuthFileConfigurationCapabilities('codex')).toEqual({
       websockets: true,
+      supportsSiwc: true,
+      canEnableSiwc: false,
       xaiRouting: false,
       claudeCloak: false,
     });
     expect(getAuthFileConfigurationCapabilities('grok')).toEqual({
       websockets: true,
+      supportsSiwc: false,
+      canEnableSiwc: false,
       xaiRouting: true,
       claudeCloak: false,
     });
     expect(getAuthFileConfigurationCapabilities('claude')).toEqual({
       websockets: false,
+      supportsSiwc: false,
+      canEnableSiwc: false,
       xaiRouting: false,
       claudeCloak: true,
     });
     expect(getAuthFileConfigurationCapabilities('gemini')).toEqual({
       websockets: false,
+      supportsSiwc: false,
+      canEnableSiwc: false,
       xaiRouting: false,
       claudeCloak: false,
+    });
+  });
+
+  it('evaluates Codex SIWC support and binding eligibility from credential metadata and records', () => {
+    expect(
+      getAuthFileConfigurationCapabilities('codex', {
+        file: makeFile({ siwc_bind_supported: false, siwc_bound: true }),
+        record: {
+          type: 'codex',
+          siwc: { access_token: 'sa', refresh_token: 'sr', client_id: 'cid' },
+        },
+      })
+    ).toMatchObject({
+      supportsSiwc: false,
+      canEnableSiwc: false,
+    });
+
+    expect(
+      getAuthFileConfigurationCapabilities('codex', {
+        record: { type: 'codex', api_key: 'sk-codex-only' },
+      })
+    ).toMatchObject({
+      supportsSiwc: false,
+      canEnableSiwc: false,
+    });
+
+    expect(
+      getAuthFileConfigurationCapabilities('codex', {
+        record: { type: 'codex', auth_kind: 'apikey' },
+      })
+    ).toMatchObject({
+      supportsSiwc: false,
+      canEnableSiwc: false,
+    });
+
+    expect(
+      getAuthFileConfigurationCapabilities('codex', {
+        file: makeFile({ siwc_bind_supported: true, siwc_bound: false }),
+        record: {
+          type: 'codex',
+          access_token: 'oauth-at',
+          refresh_token: 'oauth-rt',
+          siwc: { access_token: 'partial-only' },
+        },
+      })
+    ).toMatchObject({
+      supportsSiwc: true,
+      canEnableSiwc: false,
+    });
+
+    expect(
+      getAuthFileConfigurationCapabilities('codex', {
+        file: makeFile({ siwc_bind_supported: true, siwc_bound: true }),
+        record: { type: 'codex' },
+      })
+    ).toMatchObject({
+      supportsSiwc: true,
+      canEnableSiwc: true,
+    });
+
+    expect(
+      getAuthFileConfigurationCapabilities('codex', {
+        record: {
+          type: 'codex',
+          access_token: 'oauth-at',
+          refresh_token: 'oauth-rt',
+          siwc: {
+            access_token: 'siwc-access',
+            refresh_token: 'siwc-refresh',
+            client_id: 'siwc-client',
+          },
+        },
+      })
+    ).toMatchObject({
+      supportsSiwc: true,
+      canEnableSiwc: true,
+    });
+
+    expect(
+      getAuthFileConfigurationCapabilities('codex', {
+        file: makeFile(),
+        record: { type: 'codex', access_token: 'oauth-at', refresh_token: 'oauth-rt' },
+      })
+    ).toMatchObject({
+      supportsSiwc: false,
+      canEnableSiwc: false,
     });
   });
 });
@@ -433,6 +530,479 @@ describe('buildAuthFileConfigurationPatch', () => {
       baseUrl: 'accounts.config_error_xai_base_url',
     });
   });
+
+  it('enforces Codex SIWC binding before emitting use_siwc=true while preserving disable recovery', () => {
+    const unboundRecord = { type: 'codex' };
+    const unboundOriginal = buildAuthFileConfigurationDraft(unboundRecord, 'codex');
+    expect(unboundOriginal.useSiwc).toBe(false);
+    expect(
+      buildAuthFileConfigurationPatch(
+        unboundRecord,
+        'codex',
+        unboundOriginal,
+        { ...unboundOriginal, useSiwc: true },
+        makeFile({ siwc_bind_supported: true, siwc_bound: false })
+      )
+    ).toEqual({
+      errors: {},
+      patch: {},
+    });
+
+    const misconfiguredUnboundRecord = { type: 'codex', use_siwc: true };
+    const misconfiguredOriginal = buildAuthFileConfigurationDraft(
+      misconfiguredUnboundRecord,
+      'codex'
+    );
+    expect(misconfiguredOriginal.useSiwc).toBe(true);
+    expect(
+      buildAuthFileConfigurationPatch(
+        misconfiguredUnboundRecord,
+        'codex',
+        misconfiguredOriginal,
+        misconfiguredOriginal,
+        makeFile({ siwc_bind_supported: true, siwc_bound: false })
+      )
+    ).toEqual({
+      errors: {},
+      patch: {},
+    });
+    expect(
+      buildAuthFileConfigurationPatch(
+        misconfiguredUnboundRecord,
+        'codex',
+        misconfiguredOriginal,
+        { ...misconfiguredOriginal, useSiwc: false },
+        makeFile({ siwc_bind_supported: true, siwc_bound: false })
+      )
+    ).toEqual({
+      errors: {},
+      patch: { use_siwc: false },
+    });
+
+    const unsupportedFile = makeFile({ siwc_bind_supported: false, siwc_bound: true });
+    const recordWithSiwcTokens = {
+      type: 'codex',
+      siwc: {
+        access_token: 'siwc-access',
+        refresh_token: 'siwc-refresh',
+        client_id: 'siwc-client',
+      },
+    };
+    const unsupportedOriginal = buildAuthFileConfigurationDraft(recordWithSiwcTokens, 'codex');
+    expect(
+      buildAuthFileConfigurationPatch(
+        recordWithSiwcTokens,
+        'codex',
+        unsupportedOriginal,
+        { ...unsupportedOriginal, useSiwc: true },
+        unsupportedFile
+      )
+    ).toEqual({
+      errors: {},
+      patch: {},
+    });
+
+    const boundByRecordOriginal = buildAuthFileConfigurationDraft(recordWithSiwcTokens, 'codex');
+    expect(
+      buildAuthFileConfigurationPatch(recordWithSiwcTokens, 'codex', boundByRecordOriginal, {
+        ...boundByRecordOriginal,
+        useSiwc: true,
+      })
+    ).toEqual({
+      errors: {},
+      patch: { use_siwc: true },
+    });
+
+    const boundFile = makeFile({ siwc_bind_supported: true, siwc_bound: true });
+    expect(
+      buildAuthFileConfigurationPatch(
+        unboundRecord,
+        'codex',
+        unboundOriginal,
+        { ...unboundOriginal, useSiwc: true },
+        boundFile
+      )
+    ).toEqual({
+      errors: {},
+      patch: { use_siwc: true },
+    });
+
+    const boundEnabledRecord = { ...recordWithSiwcTokens, use_siwc: true };
+    const boundEnabledOriginal = buildAuthFileConfigurationDraft(boundEnabledRecord, 'codex');
+    expect(
+      buildAuthFileConfigurationPatch(
+        boundEnabledRecord,
+        'codex',
+        boundEnabledOriginal,
+        { ...boundEnabledOriginal, useSiwc: false },
+        boundFile
+      )
+    ).toEqual({
+      errors: {},
+      patch: { use_siwc: false },
+    });
+
+    for (const provider of ['xai', 'claude', 'gemini'] as const) {
+      const record = { type: provider };
+      const original = buildAuthFileConfigurationDraft(record, provider);
+      expect(
+        buildAuthFileConfigurationPatch(
+          record,
+          provider,
+          original,
+          { ...original, useSiwc: true },
+          makeFile({ type: provider, provider, siwc_bind_supported: true, siwc_bound: true })
+        )
+      ).toEqual({
+        errors: {},
+        patch: {},
+      });
+    }
+  });
+});
+
+
+describe('per-credential model_aliases', () => {
+  const stripRowKey = (entries: ReturnType<typeof buildAuthFileConfigurationDraft>['modelAliases']) =>
+    entries.map(({ rowKey: _rowKey, ...entry }) => entry);
+
+  it('merges canonical model_aliases, legacy model-aliases, and models in CPA precedence order', () => {
+    const draft = buildAuthFileConfigurationDraft(
+      {
+        type: 'codex',
+        model_aliases: [
+          {
+            name: 'gpt-5-codex',
+            alias: 'codex',
+            'display-name': 'Codex',
+            fork: true,
+            'force-mapping': true,
+          },
+        ],
+        'model-aliases': [
+          { name: 'gpt-5-codex', alias: 'codex' },
+          { name: 'legacy', alias: 'legacy-alias' },
+        ],
+        models: [
+          { name: 'legacy-alias-model', alias: 'LEGACY-ALIAS' },
+          { name: 'model-entry', alias: 'from-models' },
+        ],
+      },
+      'codex'
+    );
+    expect(stripRowKey(draft.modelAliases)).toEqual([
+      {
+        name: 'gpt-5-codex',
+        alias: 'codex',
+        displayName: 'Codex',
+        fork: true,
+        forceMapping: true,
+      },
+      { name: 'legacy', alias: 'legacy-alias', displayName: '', fork: false, forceMapping: false },
+      { name: 'model-entry', alias: 'from-models', displayName: '', fork: false, forceMapping: false },
+    ]);
+  });
+
+  it('keeps valid legacy entries when canonical contains only a malformed entry', () => {
+    const draft = buildAuthFileConfigurationDraft(
+      {
+        type: 'codex',
+        model_aliases: [{ name: 'missing-alias' }, null, 'bad'],
+        'model-aliases': [{ name: 'legacy', alias: 'legacy-alias' }],
+      },
+      'codex'
+    );
+    expect(stripRowKey(draft.modelAliases)).toEqual([
+      { name: 'legacy', alias: 'legacy-alias', displayName: '', fork: false, forceMapping: false },
+    ]);
+  });
+
+  it('keeps non-alias Vertex openapi rules out of editable rows and preserves them', () => {
+    const draft = buildAuthFileConfigurationDraft(
+      {
+        type: 'vertex',
+        model_aliases: [
+          { name: 'gemini-2.5-pro', alias: 'gemini-pro', openapi: true },
+          { name: 'gemini-2.5-flash', 'display-name': 'Flash', openapi: false },
+          { name: 'gemini-2.5-pro', alias: 'gemini-2.5-pro', openapi: true },
+        ],
+      },
+      'vertex'
+    );
+    expect(stripRowKey(draft.modelAliases)).toEqual([
+      {
+        name: 'gemini-2.5-pro',
+        alias: 'gemini-pro',
+        displayName: '',
+        fork: false,
+        forceMapping: false,
+        openapi: true,
+      },
+    ]);
+    expect(readPreservedOpenApiModelEntries({
+      type: 'vertex',
+      model_aliases: [
+        { name: 'gemini-2.5-pro', alias: 'gemini-pro', openapi: true },
+        { name: 'gemini-2.5-flash', 'display-name': 'Flash', openapi: false },
+        { name: 'gemini-2.5-pro', alias: 'gemini-2.5-pro', openapi: true },
+      ],
+    })).toEqual([
+      { name: 'gemini-2.5-flash', 'display-name': 'Flash', openapi: false },
+      { name: 'gemini-2.5-pro', alias: 'gemini-2.5-pro', openapi: true },
+    ]);
+  });
+
+  it('reads stringified model-aliases arrays', () => {
+    const draft = buildAuthFileConfigurationDraft(
+      {
+        type: 'codex',
+        'model-aliases': JSON.stringify([{ name: 'old-model', alias: 'old-alias' }]),
+      },
+      'codex'
+    );
+    expect(stripRowKey(draft.modelAliases)).toEqual([
+      { name: 'old-model', alias: 'old-alias', displayName: '', fork: false, forceMapping: false },
+    ]);
+  });
+
+  it('saves canonical model_aliases with trimmed optional fields and tombstones legacy model-aliases', () => {
+    const record = {
+      type: 'codex',
+      'model-aliases': [{ name: 'old', alias: 'old' }],
+    };
+    const original = buildAuthFileConfigurationDraft(record, 'codex');
+    const result = buildAuthFileConfigurationPatch(record, 'codex', original, {
+      ...original,
+      modelAliases: [
+        {
+          name: ' gpt-5-codex ',
+          alias: ' gpt-5 ',
+          displayName: ' GPT-5 ',
+          fork: true,
+          forceMapping: false,
+        },
+      ],
+    });
+
+    expect(result.errors).toEqual({});
+    expect(result.patch).toEqual({
+      model_aliases: [
+        { name: 'gpt-5-codex', alias: 'gpt-5', 'display-name': 'GPT-5', fork: true },
+      ],
+      'model-aliases': null,
+    });
+  });
+
+  it('preserves pure-custom models and mixed non-alias entries without deleting them', () => {
+    const pureRecord = {
+      type: 'vertex',
+      model_aliases: [{ name: 'gpt-5-codex', alias: 'gpt-5' }],
+      models: ['anthropic/claude-sonnet-4', { name: 'custom', context: 128 }],
+    };
+    const pureOriginal = buildAuthFileConfigurationDraft(pureRecord, 'vertex');
+    expect(
+      buildAuthFileConfigurationPatch(pureRecord, 'vertex', pureOriginal, {
+        ...pureOriginal,
+        modelAliases: [],
+      }).patch
+    ).toEqual({ model_aliases: [] });
+    expect(buildAuthFileConfigurationPatch(pureRecord, 'vertex', pureOriginal, {
+      ...pureOriginal,
+      prefix: 'kept',
+    }).patch).toEqual({ prefix: 'kept' });
+
+    const mixedRecord = {
+      type: 'codex',
+      model_aliases: [{ name: 'gpt-5-codex', alias: 'gpt-5' }],
+      models: [{ name: 'legacy-model', alias: 'legacy' }, { name: 'keep-me', context: 128 }, 'keep-str'],
+    };
+    const mixedOriginal = buildAuthFileConfigurationDraft(mixedRecord, 'codex');
+    expect(
+      buildAuthFileConfigurationPatch(mixedRecord, 'codex', mixedOriginal, {
+        ...mixedOriginal,
+        modelAliases: [],
+      }).patch
+    ).toEqual({
+      model_aliases: [],
+      models: [{ name: 'keep-me', context: 128 }, 'keep-str'],
+    });
+
+    const stringifiedMixed = {
+      type: 'codex',
+      models: JSON.stringify([{ name: 'legacy-model', alias: 'legacy' }, 'keep-str']),
+      model_aliases: [{ name: 'gpt-5-codex', alias: 'gpt-5' }],
+    };
+    const stringifiedOriginal = buildAuthFileConfigurationDraft(stringifiedMixed, 'codex');
+    expect(
+      buildAuthFileConfigurationPatch(stringifiedMixed, 'codex', stringifiedOriginal, {
+        ...stringifiedOriginal,
+        modelAliases: [],
+      }).patch
+    ).toEqual({ model_aliases: [], models: ['keep-str'] });
+  });
+
+  it('preserves Vertex openapi flags and non-alias openapi rules during alias edits and clears', () => {
+    const record = {
+      type: 'vertex',
+      model_aliases: [
+        { name: 'gemini-2.5-pro', alias: 'gemini-pro', openapi: true },
+        { name: 'gemini-2.5-flash', 'display-name': 'Flash', openapi: false },
+        { name: 'gemini-2.5-pro', alias: 'gemini-2.5-pro', openapi: true },
+      ],
+    };
+    const original = buildAuthFileConfigurationDraft(record, 'vertex');
+    const next = original.modelAliases.map((entry) =>
+      entry.alias === 'gemini-pro' ? { ...entry, displayName: 'Gemini Pro' } : entry
+    );
+    expect(
+      buildAuthFileConfigurationPatch(record, 'vertex', original, {
+        ...original,
+        modelAliases: next,
+      }).patch.model_aliases
+    ).toEqual([
+      {
+        name: 'gemini-2.5-pro',
+        alias: 'gemini-pro',
+        'display-name': 'Gemini Pro',
+        openapi: true,
+      },
+      { name: 'gemini-2.5-flash', 'display-name': 'Flash', openapi: false },
+      { name: 'gemini-2.5-pro', alias: 'gemini-2.5-pro', openapi: true },
+    ]);
+
+    expect(
+      buildAuthFileConfigurationPatch(record, 'vertex', original, {
+        ...original,
+        modelAliases: [],
+      }).patch
+    ).toEqual({
+      model_aliases: [
+        { name: 'gemini-2.5-flash', 'display-name': 'Flash', openapi: false },
+        { name: 'gemini-2.5-pro', alias: 'gemini-2.5-pro', openapi: true },
+      ],
+    });
+  });
+
+  it('preserves complete non-alias openapi and identity-name objects in models and model_aliases including unknown properties', () => {
+    const record = {
+      type: 'vertex',
+      model_aliases: [
+        { name: 'gemini-2.5-pro', alias: 'gemini-pro', openapi: true },
+        { name: 'vertex-only', openapi: false, context: 128, customFlag: 'keep' },
+      ],
+      models: [
+        { name: 'legacy-src', alias: 'legacy-dst' },
+        { name: 'custom', openapi: false, context: 128 },
+        { name: 'same', alias: 'same', extra: 'keep-identity' },
+        'anthropic/claude-sonnet-4',
+      ],
+    };
+    const original = buildAuthFileConfigurationDraft(record, 'vertex');
+    expect(original.modelAliases.map((entry) => entry.alias)).toEqual(['gemini-pro', 'legacy-dst']);
+
+    const { patch } = buildAuthFileConfigurationPatch(record, 'vertex', original, {
+      ...original,
+      modelAliases: [],
+    });
+    expect(patch).toEqual({
+      model_aliases: [{ name: 'vertex-only', openapi: false, context: 128, customFlag: 'keep' }],
+      models: [
+        { name: 'custom', openapi: false, context: 128 },
+        { name: 'same', alias: 'same', extra: 'keep-identity' },
+        'anthropic/claude-sonnet-4',
+      ],
+    });
+  });
+
+  it('validates incomplete, identity, and duplicate aliases without emitting invalid fields', () => {
+    const record = { type: 'codex' };
+    const original = buildAuthFileConfigurationDraft(record, 'codex');
+    const alias = {
+      name: 'gpt-5-codex',
+      alias: 'gpt-5',
+      displayName: '',
+      fork: false,
+      forceMapping: false,
+    };
+
+    expect(
+      buildAuthFileConfigurationPatch(record, 'codex', original, {
+        ...original,
+        modelAliases: [{ ...alias, alias: '' }],
+      })
+    ).toEqual({
+      errors: { modelAliases: 'accounts.config_error_model_alias_incomplete' },
+      patch: {},
+    });
+
+    expect(
+      buildAuthFileConfigurationPatch(record, 'codex', original, {
+        ...original,
+        modelAliases: [{ ...alias, alias: 'GPT-5-CODEX' }],
+      })
+    ).toEqual({
+      errors: { modelAliases: 'accounts.config_error_model_alias_identity' },
+      patch: {},
+    });
+
+    expect(
+      buildAuthFileConfigurationPatch(record, 'codex', original, {
+        ...original,
+        modelAliases: [alias, { ...alias, name: 'gpt-4o' }],
+      })
+    ).toEqual({
+      errors: { modelAliases: 'accounts.config_error_model_alias_duplicate_alias' },
+      patch: {},
+    });
+  });
+
+  it('ignores a completely blank draft row while still rejecting partially filled rows', () => {
+    const record = { type: 'codex' };
+    const original = buildAuthFileConfigurationDraft(record, 'codex');
+    expect(
+      buildAuthFileConfigurationPatch(record, 'codex', original, {
+        ...original,
+        modelAliases: [
+          { name: '', alias: '', displayName: '', fork: false, forceMapping: false },
+        ],
+      }).patch
+    ).toEqual({});
+    expect(
+      buildAuthFileConfigurationPatch(record, 'codex', original, {
+        ...original,
+        modelAliases: [
+          { name: 'gpt-5-codex', alias: '', displayName: '', fork: false, forceMapping: false },
+        ],
+      }).errors
+    ).toEqual({ modelAliases: 'accounts.config_error_model_alias_incomplete' });
+  });
+
+  it('preserves existing model_aliases and legacy model-aliases on unrelated credential edits', () => {
+    const record = {
+      type: 'codex',
+      prefix: 'old',
+      model_aliases: [{ name: 'gpt-5-codex', alias: 'gpt-5' }],
+      'model-aliases': [{ name: 'legacy-model', alias: 'legacy' }],
+    };
+    const original = buildAuthFileConfigurationDraft(record, 'codex');
+    const result = buildAuthFileConfigurationPatch(record, 'codex', original, {
+      ...original,
+      prefix: 'new',
+    });
+
+    expect(result.errors).toEqual({});
+    expect(result.patch).toEqual({ prefix: 'new' });
+  });
+
+  it('compares drafts independent of client row keys', () => {
+    const record = { type: 'codex', model_aliases: [{ name: 'gpt-5-codex', alias: 'gpt-5' }] };
+    expect(
+      authFileConfigurationDraftsEqual(
+        buildAuthFileConfigurationDraft(record, 'codex'),
+        buildAuthFileConfigurationDraft(record, 'codex')
+      )
+    ).toBe(true);
+  });
 });
 
 describe('buildRedactedAuthFileConfigurationText', () => {
@@ -528,6 +1098,43 @@ describe('buildRedactedAuthFileConfigurationText', () => {
         endpoint: 'wss://stream.example/events',
         callback_url: '[redacted]',
         note: 'keep this non-URL value?yes',
+      },
+    });
+  });
+
+  it('redacts nested SIWC tokens while preserving use_siwc and siwc.expires_at', () => {
+    const source = {
+      type: 'codex',
+      use_siwc: true,
+      access_token: 'outer-access-token',
+      refresh_token: 'outer-refresh-token',
+      siwc: {
+        access_token: 'siwc-access-token',
+        refresh_token: 'siwc-refresh-token',
+        expires_at: '2035-01-01T00:00:00Z',
+      },
+    };
+
+    expect(redactAuthFileConfigurationValue(source)).toEqual({
+      type: 'codex',
+      use_siwc: true,
+      access_token: '[redacted]',
+      refresh_token: '[redacted]',
+      siwc: {
+        access_token: '[redacted]',
+        refresh_token: '[redacted]',
+        expires_at: '2035-01-01T00:00:00Z',
+      },
+    });
+    expect(JSON.parse(buildRedactedAuthFileConfigurationText(source))).toEqual({
+      type: 'codex',
+      use_siwc: true,
+      access_token: '[redacted]',
+      refresh_token: '[redacted]',
+      siwc: {
+        access_token: '[redacted]',
+        refresh_token: '[redacted]',
+        expires_at: '2035-01-01T00:00:00Z',
       },
     });
   });

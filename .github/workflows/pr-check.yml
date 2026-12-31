@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - dev
+      - v2
     types:
       - opened
       - edited
@@ -14,13 +15,16 @@ on:
     branches:
       - main
       - dev
+      - v2
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # A PR run is superseded by the next push to that PR; a branch push cancels
+  # nothing so every commit on main/dev/v2 still finishes its gates.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}@{1}', github.ref, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   security:
@@ -30,15 +34,26 @@ jobs:
   changes:
     name: Scope
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     outputs:
       frontend: ${{ steps.classify.outputs.frontend }}
+      repo_contracts: ${{ steps.classify.outputs.repo_contracts }}
       manager_server: ${{ steps.classify.outputs.manager_server }}
+      manager_fresh_race: ${{ steps.classify.outputs.manager_fresh_race }}
+      runtime_supervisor: ${{ steps.classify.outputs.runtime_supervisor }}
+      ingress: ${{ steps.classify.outputs.ingress }}
       windows_sqlite: ${{ steps.classify.outputs.windows_sqlite }}
+      windows_preflight: ${{ steps.classify.outputs.windows_preflight }}
+      bundle_boundary: ${{ steps.classify.outputs.bundle_boundary }}
+      manager_runtime: ${{ steps.classify.outputs.manager_runtime }}
+      runtime_lifecycle: ${{ steps.classify.outputs.runtime_lifecycle }}
+      runtime_e2e: ${{ steps.classify.outputs.runtime_e2e }}
       native_control: ${{ steps.classify.outputs.native_control }}
       docker: ${{ steps.classify.outputs.docker }}
-      demo: ${{ steps.classify.outputs.demo }}
+      docker_all_images: ${{ steps.classify.outputs.docker_all_images }}
       release_content: ${{ steps.classify.outputs.release_content }}
+      arm64_linux: ${{ steps.classify.outputs.arm64_linux }}
 
     steps:
       - name: Checkout code
@@ -73,17 +88,22 @@ jobs:
           done < "${changed_files}"
           node bin/ci/classify-pr-checks.mjs --null < "${changed_files}" >> "${GITHUB_OUTPUT}"
 
+      - name: Test private candidate image audit (offline)
+        run: |
+          python3 -m py_compile bin/ci/check-v2-private-candidate.py bin/ci/test-check-v2-private-candidate.py
+          python3 bin/ci/test-check-v2-private-candidate.py -v
+          python3 -m unittest discover -s bin/ci -p 'test_fresh*_proof.py' -v
+
   frontend:
     name: Frontend
     needs: changes
     if: needs.changes.outputs.frontend == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -100,25 +120,95 @@ jobs:
       - name: Lint
         run: npm run lint
 
-      - name: Test
-        run: npm run test
+      - name: Check design tokens
+        run: npm run check:design-tokens
+
+      - name: Test web and frontend contracts
+        run: |
+          npm run test:web
+          npx vitest run \
+            tests/frontendArchitectureBoundaries.test.mjs \
+            tests/frontendTransportIsolation.test.mjs \
+            tests/localePluralForms.test.mjs \
+            tests/databaseMaintenanceUiIntegrity.test.mjs
 
       - name: Build
         run: npm --workspace apps/web run build:bundle
         env:
           VERSION: ci
 
-      - name: Check demo isolation
-        run: npm run check:demo-isolation
+  repo-contracts:
+    name: Repo Contracts
+    needs: changes
+    if: needs.changes.outputs.repo_contracts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
 
-      - name: Check web icon artifact
-        run: npm run check:web-icons
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24.22.1'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # `npm run test:repo` runs tests/imageEvidence.test.mjs, which shells out
+      # to the license collector and reads every module's go.mod with
+      # `go mod edit -json` under GOPROXY=off. The Go toolchain therefore has to
+      # be installed before the repo tests, not only before packaged preflight.
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: apps/manager-server/go.mod
+          cache-dependency-path: |
+            apps/manager-server/go.sum
+            apps/ingress/go.mod
+            apps/runtime-supervisor/go.sum
+
+      - name: Test repository contracts
+        run: npm run test:repo
+
+      # Native `node:test` acceptance suites under bin/ci and bin/upgrade are not
+      # collected by vitest, so run them directly here.
+      - name: Test D harness lifecycle
+        run: node --test bin/ci/fresh-adopt-lifecycle.test.mjs
+
+      - name: Test Panel Lite acceptance harness
+        run: node --test bin/ci/panel-lite-cpa-v8.test.mjs
+
+      - name: Test Gate B/C readiness harness
+        run: node --test bin/ci/readiness-gate-bc.test.mjs
+
+      - name: Test Docker upgrade orchestration
+        run: |
+          bash -n bin/upgrade-cpamp-v2.sh
+          node --test bin/upgrade/upgrade-cpamp-v2.test.mjs
+
+      - name: Test Upgrade Docker acceptance harness
+        run: node --test bin/ci/upgrade-docker.test.mjs
+
+      - name: Build packaged web bundle
+        run: npm --workspace apps/web run build:bundle
+        env:
+          VERSION: ci
+
+      - name: Verify packaged read-only preflight HTTP transport
+        env:
+          CPAMP_FULLWEB_PACKAGED_TEST: '1'
+        run: go -C apps/manager-server test -count=1 -run '^TestReadOnlyStartupWizardPackagedTransport$' ./cmd/cpa-manager-plus
   manager-server:
     name: Manager Server
     needs: changes
-    if: needs.changes.outputs.manager_server == 'true'
+    if: needs.changes.outputs.manager_server == 'true' || needs.changes.outputs.manager_runtime == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout code
@@ -134,11 +224,292 @@ jobs:
         working-directory: apps/manager-server
         run: go test ./...
 
-  manager-server-windows-sqlite:
-    name: Manager Server SQLite (Windows)
+      - name: Race test Bootstrap contract
+        working-directory: apps/manager-server
+        run: go test -race ./internal/domain/bootstrap
+
+      - name: Race test Runtime ownership paths
+        if: needs.changes.outputs.manager_runtime == 'true'
+        working-directory: apps/manager-server
+        run: go test -race ./internal/service/cpaupdate ./internal/service/runtime ./internal/repository/setting ./internal/service/bootstrap
+
+      - name: Vet
+        working-directory: apps/manager-server
+        run: go vet ./...
+
+      - name: Verify Fresh adoption with exact CPA v8 and Supervisor
+        if: needs.changes.outputs.manager_runtime == 'true'
+        shell: bash
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Ordinary Debian sandbox matching the Runtime image base; only the
+          # two root-requiring proofs execute inside it.
+          CPAMP_TEST_IMAGE: debian:bookworm-slim
+        run: |
+          set -euo pipefail
+          umask 077
+
+          # Private, runner-owned staging replaces the fixed /tmp path; the
+          # cleanup trap removes it on every exit path.
+          work="$(mktemp -d "${RUNNER_TEMP}/fresh-adoption-work.XXXXXXXX")"
+          inputs="${work}/inputs"
+          evidence="${RUNNER_TEMP}/fresh-adoption-v8"
+          cleanup() {
+            rm -rf "${work}"
+          }
+          trap cleanup EXIT
+          rm -rf "${evidence}"
+          install -d -m 0700 "${inputs}/v8" "${evidence}"
+          curl --fail --location --max-time 120 --retry 5 --retry-all-errors --retry-delay 10 --output "${inputs}/v8/cpa.tar.gz" \
+            https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.29/CLIProxyAPI_8.1.29_linux_amd64.tar.gz
+          printf '%s  %s\n' bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77 "${inputs}/v8/cpa.tar.gz" | sha256sum --check --status
+          tar -xzf "${inputs}/v8/cpa.tar.gz" -C "${inputs}/v8" cli-proxy-api
+          printf '%s  %s\n' 1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c "${inputs}/v8/cli-proxy-api" | sha256sum --check --status
+
+          # Ordinary runner user builds the Supervisor and compiles the proofs;
+          # the race detector and the exact run selection stay as they were.
+          # No Go command, cache or test binary is ever created as root. The
+          # Supervisor keeps the Runtime image's static build (Dockerfile.runtime).
+          CGO_ENABLED=0 go -C apps/runtime-supervisor build -trimpath -o "${inputs}/cpamp-runtime-supervisor" ./cmd/cpamp-runtime-supervisor
+          go -C apps/runtime-supervisor test -c -race -o "${inputs}/supervisor.test" ./internal/lifecycle
+          go -C apps/manager-server test -c -race -o "${inputs}/adoption.test" ./internal/service/freshstrategy
+
+          # Both exact proofs pin the image layout: the runtime root is 0711,
+          # the Supervisor root is root:10001 0710 and the CPA child runs as the
+          # image identity, so the compiled tests require root
+          # (apps/manager-server/internal/service/freshstrategy/adoption_cpa_test.go).
+          # Root is granted only inside a throwaway container: no host
+          # namespace, no Docker socket, no writable host mount, no added
+          # capability and no credential. The proofs use loopback only, so the
+          # container keeps its network disabled. Evidence leaves through a tar
+          # stream, so nothing root-owned is created on the runner filesystem.
+          export CPAMP_TEST_CPA_LEGACY="${inputs}/v8/cli-proxy-api"
+          export CPAMP_TEST_CPA_LEGACY_ARCHIVE_SHA256="bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77"
+          export CPAMP_TEST_FRESH_TRANSITION_HEAD="$(git rev-parse HEAD)"
+          export CPAMP_TEST_FRESH_TRANSITION_TREE="$(git rev-parse HEAD^{tree})"
+          export CPAMP_TEST_FRESH_TRANSITION_SOURCE_HEAD="${SOURCE_HEAD}"
+
+          cat > "${work}/run-proofs.sh" <<'CONTAINER'
+          set -euo pipefail
+          test "$(id -u)" -eq 0 || { echo "the exact adoption proofs require root inside the sandbox" >&2; exit 1; }
+          tools=/opt/fresh-adoption-tools
+          evidence=/evidence
+          mkdir -p "${evidence}"
+          install -d -m 0755 "${tools}"
+          install -m 0755 /inputs/v8/cli-proxy-api "${tools}/cpa-v8"
+          install -m 0755 /inputs/cpamp-runtime-supervisor "${tools}/cpamp-runtime-supervisor"
+          install -m 0755 /inputs/supervisor.test "${tools}/supervisor.test"
+          install -m 0755 /inputs/adoption.test "${tools}/adoption.test"
+          # The destination child runs as the image identity (uid/gid 10001);
+          # prove it can execute every staged executable before spending the
+          # proofs on it.
+          for executable in "${tools}/cpa-v8" "${tools}/cpamp-runtime-supervisor"; do
+            if ! setpriv --reuid 10001 --regid 10001 --clear-groups test -x "${executable}"; then
+              echo "the destination identity cannot execute ${executable}" >&2
+              exit 1
+            fi
+          done
+          export CPAMP_TEST_CPA_V8="${tools}/cpa-v8"
+          export CPAMP_TEST_CPA_LEGACY="${tools}/cpa-v8"
+          export CPAMP_TEST_RUNTIME="${tools}/cpamp-runtime-supervisor"
+          export CPAMP_TEST_CPA_LEGACY_ARCHIVE_SHA256=bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77
+          export CPAMP_TEST_FRESH_TRANSITION_OUT="${evidence}/fresh-legacy-transition.json"
+          export CPAMP_TEST_FRESH_RESOURCE_OUT_DIR="${evidence}"
+          # The compiled binaries only emit -test.v text; the runner converts it
+          # to the JSON event stream. Both proofs run so a failure still yields
+          # the full evidence set.
+          status=0
+          "${tools}/supervisor.test" -test.v -test.count=1 -test.run '^TestDestinationRealCPAV8$' > "${evidence}/supervisor.testlog" 2>&1 || status=$?
+          adoption_status=0
+          "${tools}/adoption.test" -test.v -test.count=1 -test.run '^TestAdoptionExactCPAV8WithSupervisor$' > "${evidence}/adoption.testlog" 2>&1 || adoption_status=$?
+          if [ "${status}" -eq 0 ]; then
+            status="${adoption_status}"
+          fi
+          tar -C "${evidence}" -cf - .
+          exit "${status}"
+          CONTAINER
+
+          docker pull --platform linux/amd64 "${CPAMP_TEST_IMAGE}"
+          status=0
+          docker run --rm \
+            --platform linux/amd64 \
+            --network none \
+            --user 0:0 \
+            --env CPAMP_TEST_FRESH_TRANSITION_HEAD \
+            --env CPAMP_TEST_FRESH_TRANSITION_TREE \
+            --env CPAMP_TEST_FRESH_TRANSITION_SOURCE_HEAD \
+            --mount "type=bind,source=${inputs},target=/inputs,readonly" \
+            --mount "type=bind,source=${work}/run-proofs.sh,target=/run-proofs.sh,readonly" \
+            "${CPAMP_TEST_IMAGE}" bash /run-proofs.sh > "${work}/evidence.tar" || status=$?
+
+          if [ -s "${work}/evidence.tar" ]; then
+            if ! tar -C "${evidence}" -xf "${work}/evidence.tar"; then
+              echo "the sandbox did not return a complete evidence archive" >&2
+              if [ "${status}" -ne 0 ]; then
+                exit "${status}"
+              fi
+              exit 1
+            fi
+            rm -f "${work}/evidence.tar"
+          fi
+          find "${evidence}" -type d -exec chmod 0700 {} +
+          find "${evidence}" -type f -exec chmod 0600 {} +
+
+          # Authentic JSON events from the runner-side converter, and never a
+          # silently skipped proof.
+          if [ -s "${evidence}/supervisor.testlog" ]; then
+            go tool test2json -t -p github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/lifecycle \
+              < "${evidence}/supervisor.testlog" > "${evidence}/supervisor.jsonl"
+            rm -f "${evidence}/supervisor.testlog"
+          fi
+          if [ -s "${evidence}/adoption.testlog" ]; then
+            go tool test2json -t -p github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshstrategy \
+              < "${evidence}/adoption.testlog" > "${evidence}/adoption.jsonl"
+            rm -f "${evidence}/adoption.testlog"
+          fi
+          if [ "${status}" -ne 0 ]; then
+            exit "${status}"
+          fi
+          python3 - \
+            "TestDestinationRealCPAV8=${evidence}/supervisor.jsonl" \
+            "TestAdoptionExactCPAV8WithSupervisor=${evidence}/adoption.jsonl" <<'PY'
+          import json, os, sys
+
+          for pair in sys.argv[1:]:
+              name, path = pair.split('=', 1)
+              if not os.path.exists(path):
+                  raise SystemExit(path + ' is missing; the exact proof must run in CI')
+              passed = skipped = False
+              with open(path) as stream:
+                  for line in stream:
+                      line = line.strip()
+                      if not line:
+                          continue
+                      event = json.loads(line)
+                      if event.get('Test') != name:
+                          continue
+                      passed = passed or event.get('Action') == 'pass'
+                      skipped = skipped or event.get('Action') == 'skip'
+              if skipped or not passed:
+                  raise SystemExit(path + ' did not run to a pass for ' + name)
+          PY
+          python3 - <<'PY'
+          import hashlib, json, os, platform, subprocess
+          def output(*args):
+              return subprocess.check_output(args, text=True).strip()
+          evidence = os.path.join(os.environ['RUNNER_TEMP'],'fresh-adoption-v8')
+          def sha(name):
+              with open(os.path.join(evidence, name), 'rb') as f:
+                  return hashlib.sha256(f.read()).hexdigest()
+          manifest_sha = sha('fresh-legacy-transition-manifest.json')
+          report_sha = sha('fresh-legacy-transition-report.json')
+          observation_sha = sha('fresh-legacy-transition.json')
+          with open(os.path.join(evidence, 'fresh-legacy-transition-report.json')) as f:
+              report = json.load(f)
+          with open(os.path.join(evidence, 'fresh-legacy-transition-authority.json')) as f:
+              authority = json.load(f)
+          tested_commit = output('git','rev-parse','HEAD')
+          tested_tree = output('git','rev-parse','HEAD^{tree}')
+          target_archive = 'bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77'
+          target_binary = '1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c'
+          legacy_archive = os.environ['CPAMP_TEST_CPA_LEGACY_ARCHIVE_SHA256']
+          legacy_binary = output('sha256sum', os.environ['CPAMP_TEST_CPA_LEGACY']).split()[0]
+          if report['manifestSha256'] != manifest_sha or report['evidence'][0]['sha256'] != observation_sha or report['run']['runnerCommit'] != tested_commit or report['run'].get('testedTree') != tested_tree:
+              raise SystemExit('transition report does not bind the emitted manifest/observation/head/tree')
+          if authority['manifest']['sha256'] != manifest_sha or authority['report']['sha256'] != report_sha or authority['observation']['sha256'] != observation_sha:
+              raise SystemExit('transition authority digest mismatch')
+          with open(os.path.join(evidence, 'fresh-legacy-transition.json')) as f:
+              transition = json.load(f)
+          transition_digest = transition['consumerImplementationSha256']
+          def verify_resource(short, expected_class):
+              base = 'fresh-adoption-resource-' + short
+              names = {role: base + '-' + role + '.json' for role in ('manifest','report','read','replay','verify')}
+              shas = {role: sha(name) for role, name in names.items()}
+              with open(os.path.join(evidence, names['manifest'])) as f:
+                  manifest = json.load(f)
+              with open(os.path.join(evidence, names['report'])) as f:
+                  resource_report = json.load(f)
+              with open(os.path.join(evidence, base + '-authority.json')) as f:
+                  resource_authority = json.load(f)
+              if manifest['sourceClass'] != expected_class or manifest['candidate']['artifactId'] != 'sha256:' + target_binary or manifest['candidate']['declaredSha256'] != target_archive:
+                  raise SystemExit(base + ' manifest source/target mismatch')
+              if expected_class == 'network_existing':
+                  if manifest.get('sourceProfile') != 'cpa_v8' or manifest.get('legacySource') is not None:
+                      raise SystemExit(base + ' source profile mismatch')
+              else:
+                  if manifest.get('sourceProfile') not in (None, '') or manifest.get('legacySource') != {'version':'v8.1.29','archiveSha256':legacy_archive,'binarySha256':legacy_binary}:
+                      raise SystemExit(base + ' source profile mismatch')
+              if resource_report['manifestSha256'] != shas['manifest'] or resource_report['run']['runnerCommit'] != tested_commit or resource_report['run'].get('testedTree') != tested_tree:
+                  raise SystemExit(base + ' report does not bind manifest/head/tree')
+              if len(resource_report['results']) != 3 or any(r['executionState'] != 'completed' or r['assertionOutcome'] != 'pass' or r['capability'] != 'supported' for r in resource_report['results']):
+                  raise SystemExit(base + ' results are not three completed supported cases')
+              cases = [c['id'] for c in manifest['cases']]
+              by_case = {e['id']: e['sha256'] for e in resource_report['evidence']}
+              if [by_case.get(case) for case in cases] != [shas['read'], shas['replay'], shas['verify']]:
+                  raise SystemExit(base + ' report evidence does not bind the three traces')
+              if resource_authority['manifest']['sha256'] != shas['manifest'] or resource_authority['report']['sha256'] != shas['report'] or resource_authority['traces']['read']['sha256'] != shas['read'] or resource_authority['traces']['replay']['sha256'] != shas['replay'] or resource_authority['traces']['verify']['sha256'] != shas['verify']:
+                  raise SystemExit(base + ' authority digest mismatch')
+              digests = set()
+              for role, case in zip(('read','replay','verify'), cases):
+                  with open(os.path.join(evidence, names[role])) as f:
+                      trace = json.load(f)
+                  if trace['runId'] != resource_report['run']['id'] or trace['caseRef'] != case or trace['sourceClass'] != expected_class:
+                      raise SystemExit(base + ' trace binding mismatch')
+                  digests.add(trace['consumerImplementationSha256'])
+              if len(digests) != 1 or digests.pop() != transition_digest:
+                  raise SystemExit(base + ' implementation digest mismatch')
+              return shas
+          network_shas = verify_resource('network', 'network_existing')
+          legacy_shas = verify_resource('legacy', 'legacy_managed')
+          value = dict(sourceHead=os.environ['SOURCE_HEAD'], testedCommit=tested_commit,
+                       testedTree=tested_tree,
+                       platform=platform.platform(), goVersion=output('go','version'),
+                       archiveSha256=target_archive, binarySha256=target_binary,
+                       legacyVersion='v8.1.29', legacyArchiveSha256=legacy_archive, legacyBinarySha256=legacy_binary,
+                       legacyTransition='live-legacy-managed-v8-source-to-manager-owned-staging-v8',
+                       legacyTransitionCaseRef='fresh-legacy-managed-stage-v8-r1',
+                       transitionManifestSha256=manifest_sha, transitionReportSha256=report_sha,
+                       transitionObservationSha256=observation_sha, consumerImplementationSha256=transition_digest,
+                       resourceProfile='CPA8-ADOPT-RESOURCE-r1',
+                       resourceNetworkManifestSha256=network_shas['manifest'], resourceNetworkReportSha256=network_shas['report'],
+                       resourceNetworkReadTraceSha256=network_shas['read'], resourceNetworkReplayTraceSha256=network_shas['replay'],
+                       resourceNetworkVerifyTraceSha256=network_shas['verify'],
+                       resourceLegacyManifestSha256=legacy_shas['manifest'], resourceLegacyReportSha256=legacy_shas['report'],
+                       resourceLegacyReadTraceSha256=legacy_shas['read'], resourceLegacyReplayTraceSha256=legacy_shas['replay'],
+                       resourceLegacyVerifyTraceSha256=legacy_shas['verify'],
+                       sourceClasses=['network_existing','legacy_managed'], resourceInventory='explicit-bounded-decisions',
+                       migratedResource='client-api-keys', productionAcceptance='pending', gateway='pending')
+          with open(os.path.join(evidence,'environment.json'),'w') as f:
+              json.dump(value, f, indent=2)
+          PY
+
+      - name: Upload controlled Fresh adoption observations
+        if: always() && needs.changes.outputs.manager_runtime == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fresh-adoption-v8-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fresh-adoption-v8/
+          if-no-files-found: error
+          retention-days: 14
+
+  # The Fresh race gate used to run the whole `cmd/cpa-manager-plus` package
+  # serially; that single package is most of the wall clock, so it is sharded
+  # across four runners instead. `go-test-shard.mjs plan` enumerates the catalog
+  # with `go test -race -list` (the same build tags CI executes with) and hands
+  # each shard a disjoint `-run` value; `verify` then proves the executed tests
+  # are exactly that shard's assignment, so sharding cannot shrink coverage.
+  manager-fresh-race:
+    name: Manager Server Fresh race (${{ matrix.shard }}/4)
     needs: changes
-    if: needs.changes.outputs.windows_sqlite == 'true'
-    runs-on: windows-latest
+    if: >-
+      needs.changes.outputs.manager_server == 'true' &&
+      (needs.changes.outputs.manager_fresh_race == 'true' || github.event_name == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
 
     steps:
       - name: Checkout code
@@ -150,15 +521,402 @@ jobs:
           go-version-file: apps/manager-server/go.mod
           cache-dependency-path: apps/manager-server/go.sum
 
-      - name: Test SQLite repository
+      - name: Plan Fresh race shard
+        id: plan
         working-directory: apps/manager-server
-        run: go test ./internal/repository/sqlite
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="${RUNNER_TEMP}/manager-fresh-race"
+          mkdir -p "${evidence}"
+          run="$(node ../../bin/ci/go-test-shard.mjs plan \
+            --pkg ./cmd/cpa-manager-plus \
+            --race \
+            --shards 4 \
+            --index "${{ matrix.shard }}" \
+            --manifest "${evidence}/manifest.json")"
+          echo "run=${run}" >> "${GITHUB_OUTPUT}"
+          echo "This shard runs: ${run}"
+
+      # The cmd package alone runs close to Go's 10-minute default under -race on
+      # hosted runners; an explicit ceiling keeps a slow runner from reading as a
+      # hang while still stopping a real one.
+      - name: Race test Fresh admission and authentication cutover
+        working-directory: apps/manager-server
+        shell: bash
+        env:
+          RUN_PATTERN: ${{ steps.plan.outputs.run }}
+        run: |
+          set -euo pipefail
+          evidence="${RUNNER_TEMP}/manager-fresh-race"
+          go test -race -timeout 20m -json -run "${RUN_PATTERN}" ./cmd/cpa-manager-plus |
+            tee "${evidence}/cmd.jsonl"
+          node ../../bin/ci/go-test-shard.mjs verify \
+            --manifest "${evidence}/manifest.json" --results "${evidence}/cmd.jsonl"
+
+      # The remaining packages of the original command are small, so they run on
+      # one shard as a separate `go test` invocation. A `-run` filter is global
+      # to every package named on the command line, which would silently select
+      # no tests here, so they must never be appended to the sharded command.
+      - name: Race test Fresh support packages
+        if: matrix.shard == 0
+        working-directory: apps/manager-server
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="${RUNNER_TEMP}/manager-fresh-race"
+          go test -race -timeout 20m -json ./internal/processlock ./internal/repository/freshstore ./internal/repository/freshkeys ./internal/service/fresh ./internal/service/freshrouting ./internal/service/freshstrategy ./internal/service/cpa ./internal/service/freshkeyapply ./internal/service/freshconfig ./internal/http/controller/freshbootstrap |
+            tee "${evidence}/other.jsonl"
+
+      - name: Upload Fresh race evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: manager-fresh-race-shard${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/manager-fresh-race/
+          if-no-files-found: error
+          retention-days: 14
+
+  # Same split for the bundle boundary: `maintenancebundle` dominates the run
+  # time, so it is sharded with the same planner, and the two small companion
+  # packages run on shard 0 in a separate `go test` invocation.
+  manager-bundle-race:
+    name: Manager Server bundle race (${{ matrix.shard }}/4)
+    needs: changes
+    if: needs.changes.outputs.manager_server == 'true' && needs.changes.outputs.bundle_boundary == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: apps/manager-server/go.mod
+          cache-dependency-path: apps/manager-server/go.sum
+
+      - name: Record Linux bundle boundary environment
+        working-directory: apps/manager-server
+        shell: bash
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: '4'
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/manager-bundle-linux"
+          python3 - <<'PY'
+          import json, os, platform, subprocess
+          def output(*args):
+              return subprocess.check_output(args, text=True).strip()
+          with open(os.path.join(os.environ['RUNNER_TEMP'], 'manager-bundle-linux/environment.json'), 'w') as f:
+              json.dump(dict(sourceHead=os.environ['SOURCE_HEAD'], testedCommit=output('git','rev-parse','HEAD'),
+                             runnerOS=os.environ['RUNNER_OS'], runnerArch=os.environ['RUNNER_ARCH'],
+                             kernel=platform.release(), goVersion=output('go','version'),
+                             sqliteDriver=output('go','list','-m','modernc.org/sqlite'),
+                             shard=int(os.environ['SHARD']), shards=int(os.environ['SHARDS'])), f, indent=2)
+          PY
+
+      - name: Plan bundle race shard
+        id: plan
+        working-directory: apps/manager-server
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="${RUNNER_TEMP}/manager-bundle-linux"
+          run="$(node ../../bin/ci/go-test-shard.mjs plan \
+            --pkg ./internal/service/maintenancebundle \
+            --race \
+            --shards 4 \
+            --index "${{ matrix.shard }}" \
+            --manifest "${evidence}/manifest.json")"
+          echo "run=${run}" >> "${GITHUB_OUTPUT}"
+          echo "This shard runs: ${run}"
+
+      # These packages contain `//go:build race` test files, so the enumeration
+      # ran under -race and execution must use the same flag.
+      - name: Test bundle recovery and publication boundaries with race
+        working-directory: apps/manager-server
+        shell: bash
+        env:
+          RUN_PATTERN: ${{ steps.plan.outputs.run }}
+        run: |
+          set -euo pipefail
+          evidence="${RUNNER_TEMP}/manager-bundle-linux"
+          go test -race -count=1 -timeout 20m -json -run "${RUN_PATTERN}" ./internal/service/maintenancebundle |
+            tee "${evidence}/boundary.jsonl"
+          node ../../bin/ci/go-test-shard.mjs verify \
+            --manifest "${evidence}/manifest.json" --results "${evidence}/boundary.jsonl"
+
+      # Separate invocation for the non-sharded companions: a `-run` filter
+      # applies to every named package and would select nothing here.
+      - name: Test bundle command and lock boundaries with race
+        if: matrix.shard == 0
+        working-directory: apps/manager-server
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="${RUNNER_TEMP}/manager-bundle-linux"
+          go test -race -count=1 -timeout 20m -json ./internal/command/managerdatabundle ./internal/processlock |
+            tee "${evidence}/boundary-other.jsonl"
+
+      - name: Upload Linux bundle boundary evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: manager-bundle-linux-shard${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/manager-bundle-linux/
+          if-no-files-found: error
+          retention-days: 14
+
+  runtime-supervisor:
+    name: Runtime Supervisor
+    needs: changes
+    if: needs.changes.outputs.runtime_supervisor == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOWORK: 'off'
+      GOFLAGS: -mod=readonly
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: apps/runtime-supervisor/go.mod
+          cache-dependency-path: apps/runtime-supervisor/go.mod
+
+      - name: Test
+        working-directory: apps/runtime-supervisor
+        run: go test ./...
+
+      - name: Test deterministic Runtime prepare and staging
+        working-directory: apps/runtime-supervisor
+        run: go test ./internal/update -run '^(TestSourceResolvesOnlyExactOfficialReleaseAsset|TestSourceBoundsMetadataAndArchiveAndVerifiesDigest|TestStoreStagesOnlyExactExecutableWithExactIdentity|TestStoreReusesOnlyVerifiedImmutableFinalStageAcrossReopen)$' -count=1
+
+      - name: Race test
+        working-directory: apps/runtime-supervisor
+        run: go test -race ./...
+
+      - name: Vet
+        working-directory: apps/runtime-supervisor
+        run: go vet ./...
+
+      - name: Portability build
+        working-directory: apps/runtime-supervisor
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in linux/amd64 linux/arm64 windows/amd64; do
+            echo "Building ${target}"
+            output="${RUNNER_TEMP}/cpamp-runtime-supervisor-${target%/*}-${target#*/}"
+            if [ "${target%/*}" = windows ]; then output+=".exe"; fi
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" \
+              go build -trimpath -o "${output}" ./cmd/cpamp-runtime-supervisor
+          done
+
+      - name: Test architecture boundary
+        run: go test ./bin/ci/runtime-boundary/main.go ./bin/ci/runtime-boundary/main_test.go
+
+      - name: Validate architecture boundary
+        run: go run ./bin/ci/runtime-boundary/main.go
+
+  runtime-supervisor-windows:
+    name: Runtime Supervisor (Windows)
+    needs: changes
+    if: needs.changes.outputs.runtime_supervisor == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      GOWORK: 'off'
+      GOFLAGS: -mod=readonly
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: apps/runtime-supervisor/go.mod
+          cache-dependency-path: apps/runtime-supervisor/go.mod
+
+      - name: Test selection filesystem portability
+        working-directory: apps/runtime-supervisor
+        run: go test ./internal/selection -run '^TestSelectionStoreAcceptsPlatformNativeDirectoryPermissions$' -count=1
+
+      - name: Test Windows native launcher
+        working-directory: apps/runtime-supervisor
+        run: go test -count=1 ./cmd/cpamp-launcher
+
+      - name: Test Windows runtime journal persistence
+        working-directory: apps/runtime-supervisor
+        run: go test -count=1 ./internal/journal
+
+      - name: Test Windows journal observation DSN
+        working-directory: apps/runtime-supervisor
+        run: go test -count=1 ./internal/lifecycle -run '^TestObserveUpdateOperationReadsEveryRetainedStateAcrossGenerations$'
+  ingress:
+    name: Ingress
+    needs: changes
+    if: needs.changes.outputs.ingress == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOWORK: 'off'
+      GOFLAGS: -mod=readonly
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: apps/ingress/go.mod
+          cache-dependency-path: apps/ingress/go.mod
+
+      - name: Test
+        working-directory: apps/ingress
+        run: go test ./...
+
+      - name: Race test
+        working-directory: apps/ingress
+        run: go test -race ./...
+
+      - name: Vet
+        working-directory: apps/ingress
+        run: go vet ./...
+
+      - name: Verify stdlib-only architecture boundary
+        working-directory: apps/ingress
+        shell: bash
+        run: |
+          set -euo pipefail
+          modules="$(go list -mod=readonly -m all)"
+          if [ "$(printf '%s\n' "${modules}" | wc -l)" -ne 1 ]; then
+            printf 'Ingress must remain stdlib-only; module graph:\n%s\n' "${modules}" >&2
+            exit 1
+          fi
+
+      - name: Portability build
+        working-directory: apps/ingress
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in linux/amd64 linux/arm64; do
+            echo "Building ${target}"
+            output="${RUNNER_TEMP}/cpamp-ingress-${target%/*}-${target#*/}"
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" \
+              go build -trimpath -o "${output}" ./cmd/cpamp-ingress
+          done
+
+  manager-server-windows-sqlite:
+    name: Manager Server SQLite (Windows)
+    needs: changes
+    if: >-
+      needs.changes.outputs.windows_sqlite == 'true' ||
+      needs.changes.outputs.windows_preflight == 'true' ||
+      needs.changes.outputs.bundle_boundary == 'true' ||
+      needs.changes.outputs.manager_runtime == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: apps/manager-server/go.mod
+          cache-dependency-path: apps/manager-server/go.sum
+
+      - name: Record Windows test environment
+        working-directory: apps/manager-server
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/manager-preflight-windows" | Out-Null
+          @{
+            sourceHead = '${{ github.event.pull_request.head.sha || github.sha }}'
+            testedCommit = (git rev-parse HEAD)
+            runnerOS = $env:RUNNER_OS
+            runnerArch = $env:RUNNER_ARCH
+            imageOS = $env:ImageOS
+            imageVersion = $env:ImageVersion
+            goVersion = (go version)
+            sqliteDriver = (go list -m modernc.org/sqlite)
+          } | ConvertTo-Json | Set-Content -Encoding utf8 "$env:RUNNER_TEMP/manager-preflight-windows/environment.json"
+
+      - name: Test SQLite repository and source inspection
+        if: needs.changes.outputs.windows_sqlite == 'true'
+        working-directory: apps/manager-server
+        shell: pwsh
+        run: |
+          go test -count=1 -json ./internal/repository/sqlite ./internal/adapters/sqlite/identitystore |
+            Tee-Object -FilePath "$env:RUNNER_TEMP/manager-preflight-windows/sqlite.jsonl"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test preflight ownership and commands
+        if: needs.changes.outputs.windows_preflight == 'true'
+        working-directory: apps/manager-server
+        shell: pwsh
+        run: |
+          go test -count=1 -json ./internal/processlock ./internal/config ./internal/service/legacypreflight ./internal/command/legacypreflight ./internal/command/cpaexport ./internal/domain/bootstrap ./internal/repository/freshstore ./internal/service/fresh ./internal/service/freshstrategy |
+            Tee-Object -FilePath "$env:RUNNER_TEMP/manager-preflight-windows/preflight.jsonl"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test preflight startup and recovery
+        if: needs.changes.outputs.windows_preflight == 'true'
+        working-directory: apps/manager-server
+        shell: pwsh
+        run: |
+          go test -count=1 -json -run '^(TestBlockedLegacyNormalStartupHasNoSourceSideEffects|TestNativePreflightRetainsEncryptedKeyGuardsForBothSettings|TestLegacyPreflightMainDispatchReturnsBeforeServer|TestNativeV2FreshAndReopenStartup|TestFreshNoConfigNormalStartup|TestStartupPreflightTimeout|TestNativeV2CrashWALStartupReadsCommittedUsage|TestFreshInitializationFailureAllowsRetry|TestFreshProductionQualificationCannotBeGrantedByHTTPOrRestart|TestFreshCommittedStrategyReplayChecksTargetsWithoutUpdating|TestFreshCompleteRejectsMalformedStrategyCheckpoint)$' ./cmd/cpa-manager-plus |
+            Tee-Object -FilePath "$env:RUNNER_TEMP/manager-preflight-windows/startup.jsonl"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test Runtime portability
+        if: needs.changes.outputs.manager_runtime == 'true'
+        working-directory: apps/manager-server
+        run: go test ./internal/service/runtime ./internal/repository/setting ./internal/service/bootstrap
+
+      - name: Test bundle runtime recovery and Windows file semantics
+        if: needs.changes.outputs.bundle_boundary == 'true'
+        working-directory: apps/manager-server
+        shell: pwsh
+        run: |
+          go test -count=1 -timeout 20m -json ./internal/service/maintenancebundle ./internal/command/managerdatabundle |
+            Tee-Object -FilePath "$env:RUNNER_TEMP/manager-preflight-windows/bundle-boundary.jsonl"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Manager Server
+        working-directory: apps/manager-server
+        run: go build ./cmd/cpa-manager-plus
+
+      - name: Upload Windows preflight evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: manager-preflight-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/manager-preflight-windows/
+          if-no-files-found: error
+          retention-days: 14
 
   native-control:
     name: Native Control (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.native_control == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -183,23 +941,248 @@ jobs:
       - name: Test native control scripts
         run: npx vitest run tests/nativeControlScripts.test.mjs
 
+      - name: Test v2 native launcher, migration, and packaging
+        if: runner.os != 'Windows'
+        shell: bash
+        run: node --test bin/native/native-launcher.test.mjs bin/native/migrate-from-v1.test.mjs bin/native/user-mode.test.mjs
+
+      - name: Test macOS and Windows native packaging contracts
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if [ -f bin/native/macos-windows-native.test.mjs ]; then
+            node --test bin/native/macos-windows-native.test.mjs
+          fi
+
       - name: Validate native packaging script syntax
         if: runner.os != 'Windows'
         shell: bash
-        run: bash -n bin/release/package-native.sh
+        run: |
+          for script in bin/native/cpamp-native-launcher bin/native/cpamp-user-mode.sh bin/native/cpampctl.sh bin/release/package-native.sh; do
+            bash -n "${script}"
+          done
 
+      - name: Setup Go for Linux non-root user-mode smoke
+        if: runner.os == 'Linux'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: apps/manager-server/go.mod
+          cache-dependency-path: |
+            apps/manager-server/go.sum
+            apps/ingress/go.sum
+            apps/runtime-supervisor/go.sum
+
+      - name: Test Linux non-root real user-mode binaries (2-process)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          (cd apps/ingress && go test -race -count=1 ./internal/ingress ./cmd/cpamp-ingress)
+          (cd apps/runtime-supervisor && go test -race -count=1 -run 'TestUserExternal|TestCheckLauncherExecutionPrivilege|TestParseLauncherCLIArgs' ./cmd/cpamp-launcher)
+          (cd apps/manager-server && go test -count=1 -run 'TestLinuxUserExternal|TestAccessShow|TestVerifyLinuxUserExternal|TestFreshAuthorityEnforces|TestRunRollbackCheck' ./cmd/cpa-manager-plus ./internal/command/upgrade)
+          smoke_dir="$(mktemp -d)"
+          trap 'if [ -x "${smoke_dir}/inst/cpampctl" ]; then "${smoke_dir}/inst/cpampctl" stop >/dev/null 2>&1 || true; fi; rm -rf "${smoke_dir}"' EXIT
+          mkdir -p "${smoke_dir}/bundle/bin"
+          cp bin/native/cpampctl.sh "${smoke_dir}/bundle/cpampctl"
+          cp bin/native/cpamp-user-mode.sh "${smoke_dir}/bundle/bin/cpamp-user-mode.sh"
+          cp bin/native/cpamp-native-launcher "${smoke_dir}/bundle/bin/cpamp-native-launcher"
+          chmod 0755 "${smoke_dir}/bundle/cpampctl" "${smoke_dir}/bundle/bin/cpamp-user-mode.sh" "${smoke_dir}/bundle/bin/cpamp-native-launcher"
+          (cd apps/manager-server && go build -o "${smoke_dir}/bundle/bin/cpamp" ./cmd/cpa-manager-plus)
+          (cd apps/ingress && go build -o "${smoke_dir}/bundle/bin/cpamp-ingress" ./cmd/cpamp-ingress)
+          (cd apps/runtime-supervisor && go build -o "${smoke_dir}/bundle/bin/cpamp-launcher" ./cmd/cpamp-launcher)
+          "${smoke_dir}/bundle/cpampctl" install --user-mode \
+            --home "${smoke_dir}/inst" \
+            --http-addr 127.0.0.1:29317 \
+            --manager-addr 127.0.0.1:29319 \
+            --ingress-control-addr 127.0.0.1:29320
+          "${smoke_dir}/inst/cpampctl" status
+          # Unauthenticated loopback control read must be rejected (401); instance token must succeed (200).
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:29320/internal/routing/fresh)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:29319/internal/routing/fresh-authority)" = "401"
+          tok="$(tr -d '\r\n' < "${smoke_dir}/inst/run/ingress-control.token")"
+          test "$(curl -s -H "Authorization: Bearer ${tok}" -o /dev/null -w '%{http_code}' http://127.0.0.1:29320/internal/routing/fresh)" = "200"
+          "${smoke_dir}/inst/cpampctl" restart
+          "${smoke_dir}/inst/cpampctl" status
+          printf '2.0.1\n' > "${smoke_dir}/inst/VERSION"
+          cp -a "${smoke_dir}/bundle" "${smoke_dir}/pkg-202"
+          printf '2.0.2\n' > "${smoke_dir}/pkg-202/VERSION"
+          "${smoke_dir}/inst/cpampctl" upgrade --user-mode --package "${smoke_dir}/pkg-202"
+          test "$(tr -d '\r\n' < "${smoke_dir}/inst/VERSION")" = "2.0.2"
+          "${smoke_dir}/inst/cpampctl" status
+          "${smoke_dir}/inst/cpampctl" stop
+
+  arm64-linux:
+    name: ARM64 Linux
+    needs: changes
+    if: needs.changes.outputs.arm64_linux == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    env:
+      GOWORK: 'off'
+      GOFLAGS: -mod=readonly
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: apps/manager-server/go.mod
+          cache-dependency-path: |
+            apps/manager-server/go.sum
+            apps/runtime-supervisor/go.sum
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24.22.1'
+
+      - name: Verify architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          test "$(uname -m)" = "aarch64" || test "$(uname -m)" = "arm64"
+
+      - name: Test Manager Server ARM64 core update packages
+        working-directory: apps/manager-server
+        run: go test -count=1 ./internal/service/updatecheck ./internal/service/upgradeworker
+
+      - name: Test Runtime Supervisor ARM64 core update packages
+        working-directory: apps/runtime-supervisor
+        run: |
+          go test -count=1 ./cmd/cpamp-launcher ./internal/update
+          go test -count=1 -run '^TestAcquireArtifact' ./internal/lifecycle
+      - name: Test native scripts and migration on ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          for script in bin/native/cpamp-native-launcher bin/native/cpampctl.sh bin/release/package-native.sh; do
+            bash -n "${script}"
+          done
+          node --test bin/native/migrate-from-v1.test.mjs
+
+  # The image only consumes the worktree, so it starts as soon as scope is known
+  # instead of waiting out the Manager Server and Runtime gates at the end of
+  # the critical path. The gates still run in parallel and still gate the PR
+  # through Required checks.
   docker-build:
     name: Docker Build
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     needs:
       - changes
-      - frontend
-      - manager-server
-    if: >-
-      always() &&
-      needs.changes.outputs.docker == 'true' &&
-      (needs.frontend.result == 'success' || needs.frontend.result == 'skipped') &&
-      (needs['manager-server'].result == 'success' || needs['manager-server'].result == 'skipped')
+    if: needs.changes.outputs.docker == 'true'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up QEMU
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.docker_all_images == 'true'
+        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - name: Validate Docker Compose configurations
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose config --format json | node bin/ci/validate-runtime12-compose.mjs
+          docker compose -f docker-compose.manager.yml config >/dev/null
+
+      - name: Build CPAMP slim image
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: Dockerfile
+          target: slim
+          platforms: linux/amd64
+          tags: seakee/cpamp:ci-slim
+          push: false
+          load: true
+          cache-from: type=gha,scope=docker-amd64
+          cache-to: type=gha,scope=docker-amd64,mode=min
+          build-args: |
+            VERSION=ci
+            SOURCE_COMMIT=${{ github.sha }}
+
+      - name: Build CPAMP full image
+        if: needs.changes.outputs.runtime_lifecycle == 'true' || needs.changes.outputs.docker_all_images == 'true'
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: Dockerfile
+          target: full
+          platforms: linux/amd64
+          tags: seakee/cpamp:latest
+          push: false
+          load: true
+          cache-from: type=gha,scope=docker-amd64
+          cache-to: type=gha,scope=docker-amd64,mode=min
+          build-args: |
+            VERSION=ci
+            SOURCE_COMMIT=${{ github.sha }}
+
+      - name: Build CPAMP slim images
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.docker_all_images == 'true'
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: Dockerfile
+          target: slim
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: |
+            VERSION=ci
+            SOURCE_COMMIT=${{ github.sha }}
+
+      - name: Build CPAMP full images with pinned CPA
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.docker_all_images == 'true'
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: Dockerfile
+          target: full
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: |
+            VERSION=ci
+            SOURCE_COMMIT=${{ github.sha }}
+
+      - name: Run normal default CPA v8 Compose smoke
+        if: needs.changes.outputs.runtime_lifecycle == 'true'
+        run: |
+          docker pull python:3.13-alpine
+          python3 bin/ci/runtime-v8-default-smoke.py \
+            seakee/cpamp:latest \
+            bin/tmp/runtime-v8-default-ci
+
+      - name: Run slim runtime CPA acquisition smoke
+        if: needs.changes.outputs.runtime_lifecycle == 'true'
+        run: |
+          python3 bin/ci/runtime-slim-acquire-smoke.py \
+            seakee/cpamp:ci-slim \
+            seakee/cpamp:latest \
+            bin/tmp/runtime-slim-acquire-ci
+
+      - name: Run single-public-port Runtime smoke
+        if: needs.changes.outputs.runtime_lifecycle == 'true'
+        env:
+          CPAMP_SMOKE_PORT: '18317'
+          CPAMP_SMOKE_SKIP_BUILD: 'true'
+        run: bin/ci/runtime12-docker-smoke.sh
+
+  runtime-e2e:
+    name: Runtime E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs:
+      - changes
+    if: needs.changes.outputs.runtime_e2e == 'true' || (github.event_name == 'push' && needs.changes.outputs.runtime_lifecycle == 'true')
 
     steps:
       - name: Checkout code
@@ -208,57 +1191,87 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
 
-      - name: Validate Docker Compose configuration
-        run: docker compose -f docker-compose.manager.yml config
-
-      - name: Build Manager Server image
+      - name: Build CPAMP slim image
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
-          file: Dockerfile.manager-server
+          file: Dockerfile
+          target: slim
+          platforms: linux/amd64
+          tags: seakee/cpamp:ci-slim
           push: false
+          load: true
+          cache-from: type=gha,scope=docker-amd64
           build-args: |
             VERSION=ci
+            SOURCE_COMMIT=${{ github.sha }}
 
-  demo:
-    name: Demo
-    needs: changes
-    if: needs.changes.outputs.demo == 'true'
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - name: Build CPAMP full image
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
-          node-version: '24.22.1'
-          cache: npm
+          context: .
+          file: Dockerfile
+          target: full
+          platforms: linux/amd64
+          tags: seakee/cpamp:latest
+          push: false
+          load: true
+          cache-from: type=gha,scope=docker-amd64
+          build-args: |
+            VERSION=ci
+            SOURCE_COMMIT=${{ github.sha }}
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Run signed-slot self-update and rollback smoke
+        run: |
+          python3 bin/ci/runtime-slot-self-update-smoke.py \
+            seakee/cpamp:ci-slim \
+            bin/tmp/runtime-slot-self-update-ci
 
-      - name: Build demo site
-        run: npm --workspace apps/web run build:demo:bundle
+      - name: Reject unsupported CPA v8 architecture without fallback
+        run: |
+          if docker buildx build --platform linux/riscv64 --target cpa-v8-download \
+              --build-arg VERSION=ci --build-arg SOURCE_COMMIT=${{ github.sha }} \
+              -f Dockerfile . > /tmp/cpamp-unsupported-cpa-v8.log 2>&1; then
+            echo "Unsupported CPA architecture unexpectedly built"
+            exit 1
+          fi
+          grep -F 'unsupported official CPA v8 target: linux/riscv64 (no v7 fallback)' /tmp/cpamp-unsupported-cpa-v8.log
+
+      - name: Run Runtime failure-behavior E2E
         env:
-          VERSION: ci-demo
+          CPAMP_RUNTIME14_PORT: '18317'
+          CPAMP_RUNTIME14_SKIP_BUILD: 'true'
+        run: bin/ci/runtime14-failure-e2e.sh
 
+      - name: Run Runtime activation and rollback E2E
+        env:
+          CPAMP_RUNTIME17_PORT: '18317'
+          CPAMP_RUNTIME17_SKIP_BUILD: 'true'
+        run: bin/ci/runtime17-activation-e2e.sh
+
+      - name: Run Runtime secret and state segmentation E2E
+        env:
+          CPAMP_RUNTIME18_PORT: '18317'
+          CPAMP_RUNTIME18_SKIP_BUILD: 'true'
+        run: bin/ci/runtime18-secret-state-e2e.sh
+
+      - name: Run Runtime Phase1 exit E2E
+        env:
+          CPAMP_RUNTIME19_PORT: '18317'
+          CPAMP_RUNTIME19_SKIP_BUILD: 'true'
+        run: bin/ci/runtime19-phase1-exit-e2e.sh
   release-content:
     name: Release Content
     needs: changes
     if: needs.changes.outputs.release_content == 'true'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
+    timeout-minutes: 10
 
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          fetch-tags: true
 
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -270,17 +1283,14 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           CURRENT_SHA: ${{ github.sha }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
           changed_files="${RUNNER_TEMP}/release-content-changed-files.bin"
-          validation_json="${RUNNER_TEMP}/release-content-validation.json"
           if [ "${EVENT_NAME}" = "pull_request" ]; then
             git diff --name-only --no-renames --diff-filter=A -z "${PR_BASE_SHA}...${PR_HEAD_SHA}" > "${changed_files}"
           elif [ -z "${PUSH_BEFORE_SHA}" ] || [[ "${PUSH_BEFORE_SHA}" =~ ^0+$ ]]; then
@@ -289,19 +1299,7 @@ jobs:
             git diff --name-only --no-renames --diff-filter=A -z "${PUSH_BEFORE_SHA}..${CURRENT_SHA}" > "${changed_files}"
           fi
 
-          npm run --silent release:validate -- --changed-content --null < "${changed_files}" > "${validation_json}"
-          cat "${validation_json}"
-
-          if [ "${EVENT_NAME}" = "pull_request" ] && [ "${PR_BASE_REF}" = "dev" ]; then
-            while IFS= read -r release_tag; do
-              if [ -z "${release_tag}" ]; then
-                continue
-              fi
-              node bin/release/validate-release-contributors.mjs \
-                --tag "${release_tag}" \
-                --source-sha "${PR_BASE_SHA}"
-            done < <(jq -r '.tags[]' "${validation_json}")
-          fi
+          npm run --silent release:validate -- --changed-content --null --dry-run --allow-v2-beta < "${changed_files}"
 
   required:
     name: Required checks
@@ -309,14 +1307,22 @@ jobs:
       - security
       - changes
       - frontend
+      - repo-contracts
       - manager-server
+      - manager-fresh-race
+      - manager-bundle-race
+      - runtime-supervisor
+      - runtime-supervisor-windows
+      - ingress
       - manager-server-windows-sqlite
       - native-control
+      - arm64-linux
       - docker-build
-      - demo
+      - runtime-e2e
       - release-content
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Verify applicable checks
@@ -324,11 +1330,18 @@ jobs:
           SECURITY_RESULT: ${{ needs.security.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           FRONTEND_RESULT: ${{ needs.frontend.result }}
+          REPO_CONTRACTS_RESULT: ${{ needs['repo-contracts'].result }}
           MANAGER_SERVER_RESULT: ${{ needs['manager-server'].result }}
+          MANAGER_FRESH_RACE_RESULT: ${{ needs['manager-fresh-race'].result }}
+          MANAGER_BUNDLE_RACE_RESULT: ${{ needs['manager-bundle-race'].result }}
+          RUNTIME_SUPERVISOR_RESULT: ${{ needs['runtime-supervisor'].result }}
+          RUNTIME_SUPERVISOR_WINDOWS_RESULT: ${{ needs['runtime-supervisor-windows'].result }}
+          INGRESS_RESULT: ${{ needs.ingress.result }}
           WINDOWS_SQLITE_RESULT: ${{ needs['manager-server-windows-sqlite'].result }}
           NATIVE_CONTROL_RESULT: ${{ needs['native-control'].result }}
+          ARM64_LINUX_RESULT: ${{ needs['arm64-linux'].result }}
           DOCKER_BUILD_RESULT: ${{ needs['docker-build'].result }}
-          DEMO_RESULT: ${{ needs['demo'].result }}
+          RUNTIME_E2E_RESULT: ${{ needs['runtime-e2e'].result }}
           RELEASE_CONTENT_RESULT: ${{ needs['release-content'].result }}
         shell: bash
         run: |
@@ -343,11 +1356,18 @@ jobs:
           results=(
             "Scope:${CHANGES_RESULT}"
             "Frontend:${FRONTEND_RESULT}"
+            "Repo Contracts:${REPO_CONTRACTS_RESULT}"
             "Manager Server:${MANAGER_SERVER_RESULT}"
+            "Manager Server Fresh race:${MANAGER_FRESH_RACE_RESULT}"
+            "Manager Server bundle race:${MANAGER_BUNDLE_RACE_RESULT}"
+            "Runtime Supervisor:${RUNTIME_SUPERVISOR_RESULT}"
+            "Runtime Supervisor (Windows):${RUNTIME_SUPERVISOR_WINDOWS_RESULT}"
+            "Ingress:${INGRESS_RESULT}"
             "Manager Server SQLite (Windows):${WINDOWS_SQLITE_RESULT}"
+            "ARM64 Linux:${ARM64_LINUX_RESULT}"
             "Native Control:${NATIVE_CONTROL_RESULT}"
             "Docker Build:${DOCKER_BUILD_RESULT}"
-            "Demo:${DEMO_RESULT}"
+            "Runtime E2E:${RUNTIME_E2E_RESULT}"
             "Release Content:${RELEASE_CONTENT_RESULT}"
           )
 

@@ -1,11 +1,16 @@
 import type { TFunction } from 'i18next';
 import type { MonitoringAccountLatestRequest } from '@/services/api/usageService';
 import { maskSensitiveText, truncateText } from '@/utils/format';
+import {
+  extractAntigravityActionLinkFromText,
+  type AntigravityErrorActionLink,
+} from '@/utils/antigravityErrorLinks';
 
 export interface AccountLatestRequestFailureDetails {
   ariaLabel: string;
   statusText: string;
   detailLines: string[];
+  actionLink?: AntigravityErrorActionLink | null;
   copyText: string;
 }
 
@@ -16,7 +21,8 @@ const readSafeText = (value: string | null | undefined) => {
 
 export const buildAccountLatestRequestFailureDetails = (
   request: MonitoringAccountLatestRequest,
-  t: TFunction
+  t: TFunction,
+  options?: { provider?: string | null }
 ): AccountLatestRequestFailureDetails | null => {
   if (!request.failed) return null;
 
@@ -41,10 +47,14 @@ export const buildAccountLatestRequestFailureDetails = (
   ].filter(Boolean);
 
   if (detailLines.length === 0) return null;
+  const actionLink = extractAntigravityActionLinkFromText(summary, {
+    provider: options?.provider,
+  });
 
   return {
     statusText,
     detailLines,
+    ...(actionLink ? { actionLink } : {}),
     copyText: [statusText, ...detailLines].join('\n'),
     ariaLabel: [
       t('monitoring.result_failed'),

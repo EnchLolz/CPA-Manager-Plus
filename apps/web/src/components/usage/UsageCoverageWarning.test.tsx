@@ -32,8 +32,6 @@ const createMemoryStorage = (): StorageLike => {
   };
 };
 
-const originalWindow = (globalThis as { window?: unknown }).window;
-
 const t = ((key: string, options?: Record<string, unknown>) => {
   const translations: Record<string, string> = {
     'monitoring.coverage_warning_current': 'current {{deleted}}',
@@ -43,6 +41,7 @@ const t = ((key: string, options?: Record<string, unknown>) => {
     'monitoring.coverage_warning_auxiliary': 'auxiliary {{deleted}}',
     'monitoring.coverage_warning_dismiss': '我知道了，不再显示',
     'monitoring.pricing_degraded_diagnostic': 'Diagnostics: {{summary}}',
+    'monitoring.coverage_incomplete_days': 'days {{days}}',
   };
   let value = translations[key] ?? key;
   Object.entries(options ?? {}).forEach(([name, replacement]) => {
@@ -56,15 +55,11 @@ describe('UsageCoverageWarning', () => {
 
   beforeEach(() => {
     storage = createMemoryStorage();
-    (globalThis as { window?: unknown }).window = { localStorage: storage };
+    vi.stubGlobal('window', { localStorage: storage });
   });
 
   afterEach(() => {
-    if (originalWindow === undefined) {
-      delete (globalThis as { window?: unknown }).window;
-    } else {
-      (globalThis as { window?: unknown }).window = originalWindow;
-    }
+    vi.unstubAllGlobals();
   });
 
   it('identifies current and comparison deletion separately and reports fidelity limits', () => {
@@ -404,5 +399,164 @@ describe('UsageCoverageWarning', () => {
     expect(html).not.toContain('x'.repeat(200));
     expect(html).not.toContain('NaN');
   });
-});
 
+  it('renders non-dismissible incomplete-day notice for primary-only, comparison-only, and auxiliary-only marks without deletions', () => {
+    storage.setItem(USAGE_COVERAGE_WARNING_DISMISSED_KEY, 'true');
+
+    const primaryHtml = renderToStaticMarkup(
+      <UsageCoverageWarning
+        t={t}
+        coverage={{
+          scope: 'time_range',
+          mode: 'raw',
+          raw_complete: false,
+          core_aggregate_used: false,
+          raw_event_count: 5,
+          raw_deleted_event_count: 0,
+          min_deleted_timestamp_ms: 0,
+          max_deleted_timestamp_ms: 0,
+          fidelity_limitations: [],
+          incomplete: true,
+          incomplete_days: [{ day: '2026-04-02', reason: 'upgrade_partial' }],
+        }}
+      />
+    );
+    expect(primaryHtml).toContain('data-incomplete-days="true"');
+    expect(primaryHtml).toContain('monitoring.coverage_incomplete_title');
+    expect(primaryHtml).toContain('monitoring.coverage_incomplete_current');
+    expect(primaryHtml).toContain('2026-04-02');
+    expect(primaryHtml).toContain('monitoring.coverage_incomplete_lower_bound');
+    expect(primaryHtml).not.toContain('monitoring.coverage_warning_derived');
+
+    const comparisonHtml = renderToStaticMarkup(
+      <UsageCoverageWarning
+        t={t}
+        coverage={{
+          scope: 'time_range',
+          mode: 'raw',
+          raw_complete: false,
+          core_aggregate_used: false,
+          raw_event_count: 5,
+          raw_deleted_event_count: 0,
+          min_deleted_timestamp_ms: 0,
+          max_deleted_timestamp_ms: 0,
+          fidelity_limitations: [],
+          comparison_incomplete: true,
+          comparison_incomplete_days: [{ day: '2026-04-01', reason: 'upgrade_partial' }],
+        }}
+      />
+    );
+    expect(comparisonHtml).toContain('data-incomplete-days="true"');
+    expect(comparisonHtml).toContain('monitoring.coverage_incomplete_comparison');
+    expect(comparisonHtml).toContain('2026-04-01');
+    expect(comparisonHtml).not.toContain('monitoring.coverage_incomplete_current');
+
+    const auxiliaryHtml = renderToStaticMarkup(
+      <UsageCoverageWarning
+        t={t}
+        coverage={{
+          scope: 'time_range',
+          mode: 'raw',
+          raw_complete: false,
+          core_aggregate_used: false,
+          raw_event_count: 5,
+          raw_deleted_event_count: 0,
+          min_deleted_timestamp_ms: 0,
+          max_deleted_timestamp_ms: 0,
+          fidelity_limitations: [],
+          auxiliary_ranges: [
+            {
+              scope: 'rolling_30m',
+              from_ms: 1,
+              to_ms: 2,
+              raw_deleted_event_count: 0,
+              incomplete: true,
+              incomplete_days: [{ day: '2026-04-03', reason: 'upgrade_partial' }],
+            },
+          ],
+        }}
+      />
+    );
+    expect(auxiliaryHtml).toContain('data-incomplete-days="true"');
+    expect(auxiliaryHtml).toContain('monitoring.coverage_incomplete_rolling');
+    expect(auxiliaryHtml).toContain('2026-04-03');
+  });
+
+  it('avoids coverage_warning_derived when deleted events coexist with permanent incomplete-day marks', () => {
+    const html = renderToStaticMarkup(
+      <UsageCoverageWarning
+        t={t}
+        coverage={{
+          scope: 'time_range',
+          mode: 'mixed',
+          raw_complete: false,
+          core_aggregate_used: true,
+          raw_event_count: 10,
+          raw_deleted_event_count: 4,
+          min_deleted_timestamp_ms: 1,
+          max_deleted_timestamp_ms: 2,
+          fidelity_limitations: [],
+          incomplete: true,
+          incomplete_days: [{ day: '2026-04-02', reason: 'upgrade_partial' }],
+        }}
+      />
+    );
+    expect(html).toContain('monitoring.coverage_warning_title');
+    expect(html).toContain('monitoring.coverage_warning_limited');
+    expect(html).not.toContain('monitoring.coverage_warning_derived');
+    expect(html).toContain('data-incomplete-days="true"');
+    expect(html).toContain('monitoring.coverage_incomplete_title');
+  });
+
+  it('renders both incomplete-day notice and pricing degradation banner when both apply', () => {
+    const primaryPricingHtml = renderToStaticMarkup(
+      <UsageCoverageWarning
+        t={t}
+        coverage={{
+          scope: 'time_range',
+          mode: 'mixed',
+          raw_complete: false,
+          core_aggregate_used: true,
+          raw_event_count: 10,
+          raw_deleted_event_count: 0,
+          min_deleted_timestamp_ms: 0,
+          max_deleted_timestamp_ms: 0,
+          fidelity_limitations: ['pricing_metrics_unavailable'],
+          incomplete: true,
+          incomplete_days: [{ day: '2026-04-02', reason: 'upgrade_partial' }],
+          pricing_unavailable: true,
+          pricing_degraded_reason: 'pricing_rollup_incomplete',
+        }}
+      />
+    );
+    expect(primaryPricingHtml).toContain('data-incomplete-days="true"');
+    expect(primaryPricingHtml).toContain('data-pricing-degraded="true"');
+    expect(primaryPricingHtml).toContain('monitoring.coverage_incomplete_title');
+    expect(primaryPricingHtml).toContain('monitoring.pricing_degraded_title');
+
+    const comparisonPricingHtml = renderToStaticMarkup(
+      <UsageCoverageWarning
+        t={t}
+        coverage={{
+          scope: 'time_range',
+          mode: 'raw',
+          raw_complete: false,
+          core_aggregate_used: false,
+          raw_event_count: 10,
+          raw_deleted_event_count: 0,
+          min_deleted_timestamp_ms: 0,
+          max_deleted_timestamp_ms: 0,
+          fidelity_limitations: ['comparison_pricing_unavailable'],
+          comparison_incomplete: true,
+          comparison_incomplete_days: [{ day: '2026-04-01', reason: 'upgrade_partial' }],
+          comparison_pricing_unavailable: true,
+          comparison_degraded_reason: 'pricing_rollup_incomplete',
+        }}
+      />
+    );
+    expect(comparisonPricingHtml).toContain('data-incomplete-days="true"');
+    expect(comparisonPricingHtml).toContain('data-comparison-degraded="true"');
+    expect(comparisonPricingHtml).toContain('monitoring.coverage_incomplete_comparison');
+    expect(comparisonPricingHtml).toContain('monitoring.comparison_degraded_title');
+  });
+});

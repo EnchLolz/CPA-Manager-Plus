@@ -20,6 +20,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/decisionstore"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/quotaobservation"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/quotaevaluation"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/gatewaydecision"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/datamigration"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
@@ -29,6 +34,99 @@ import (
 	usageparser "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
+
+func TestUsageArchiveDeletionDoesNotPersistIncompleteQuotaObservation(t *testing.T) {
+	for _, metric := range []string{"request", "token"} {
+		t.Run(metric, func(t *testing.T) {
+			service, st, db, _ := newRawArchiveTestService(t, 2, 1)
+			ctx := context.Background()
+			keyID := identity.APIKeyID("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+			policyID := "cccccccccccccccccccccccccccccccc"
+			sourceHash := canonicalArchiveTestHash("quota-archive-source")
+			if err := st.Identities.CreateAPIKey(ctx, identity.APIKeyIdentity{
+				ID: keyID, Revision: identity.InitialRevision, Lifecycle: identity.LifecycleActive,
+				CreatedAtMS: 1, UpdatedAtMS: 1,
+			}, identity.APIKeySourceBinding{
+				APIKeyID: keyID, RuntimeIdentity: "archive-fixture", APIKeyHash: sourceHash,
+				ObservedRuntimeGeneration: 1, FirstSeenAtMS: 1, LastSeenAtMS: 1,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			limit := int64(2)
+			if metric == "token" {
+				limit = 10
+			}
+			for _, statement := range []string{
+				`insert into gateway_quota_policies(id,revision,state,enforcement,action,created_at_ms,updated_at_ms)
+				 values ('cccccccccccccccccccccccccccccccc',1,'active','observed','notify',1,1)`,
+				`insert into gateway_api_key_policy_bindings(api_key_id,policy_id,revision,enabled,created_at_ms,updated_at_ms)
+				 values ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','cccccccccccccccccccccccccccccccc',1,1,1,1)`,
+			} {
+				if _, err := db.ExecContext(ctx, statement); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := db.ExecContext(ctx, `insert into gateway_quota_policy_rules
+				(policy_id,metric,limit_value,window_kind,duration_ms,anchor_at_ms,timezone)
+				values (?,?,?,'fixed',10000,1,'')`, policyID, metric, limit); err != nil {
+				t.Fatal(err)
+			}
+			events := archiveTestServiceEvents(3)
+			for i := range events {
+				events[i].APIKeyHash = sourceHash
+				events[i].InputTokens, events[i].OutputTokens, events[i].TotalTokens = 5, 0, 5
+				events[i].Failed = false
+			}
+			insertArchiveTestEvents(t, st, events[:2])
+			catchUpUsageAggregate(t, st)
+			created, err := service.CreateArchive(ctx, 1500)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := service.VerifyArchive(ctx, created.Run.ID); err != nil {
+				t.Fatal(err)
+			}
+			deleted, err := service.DeleteArchive(ctx, created.Run.ID)
+			if err != nil || deleted.Run.DeletedEventCount != 1 {
+				t.Fatalf("real archive deletion: %+v err=%v", deleted, err)
+			}
+			evaluator := quotaevaluation.New(quotaobservation.New(db), decisionstore.New(db))
+			assertIncomplete := func(id, at int64) {
+				t.Helper()
+				result, err := evaluator.EvaluateUsageEvent(ctx, id, at)
+				if !errors.Is(err, quotaobservation.ErrSourceIncomplete) {
+					t.Fatalf("%s incomplete archive window: %+v err=%v", metric, result, err)
+				}
+				var count int
+				if err := db.QueryRowContext(ctx, `select count(*) from gateway_quota_decision_events_v1`).Scan(&count); err != nil {
+					t.Fatal(err)
+				}
+				if count != 0 {
+					t.Fatalf("incomplete source persisted %d audit rows", count)
+				}
+			}
+			assertIncomplete(2, 2500)
+			insertArchiveTestEvents(t, st, events[2:])
+			catchUpUsageAggregate(t, st)
+			assertIncomplete(3, 3500)
+			// A later policy window excludes the deleted event and remains evaluable.
+			if _, err := db.ExecContext(ctx, `update gateway_quota_policy_rules set duration_ms=2000,anchor_at_ms=1501 where policy_id=?`, policyID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `update gateway_quota_policies set revision=2,updated_at_ms=3500 where id=?`, policyID); err != nil {
+				t.Fatal(err)
+			}
+			result, err := evaluator.EvaluateUsageEvent(ctx, 3, 3501)
+			if err != nil || len(result.Events) != 1 || result.Events[0].ObservedValue == nil ||
+				*result.Events[0].ObservedValue != limit || result.Events[0].Outcome != gatewaydecision.OutcomeNotifyRequired {
+				t.Fatalf("complete later window: %+v err=%v", result, err)
+			}
+		})
+	}
+}
 
 func TestUsageArchiveServiceFullLifecycle(t *testing.T) {
 	service, st, archiveDirectory := newArchiveTestService(t, 2, 1, archiveTestServiceEvents(4))
@@ -1211,6 +1309,34 @@ func TestUsageArchiveServiceValidatesCutoff(t *testing.T) {
 	}
 }
 
+func TestUsageArchiveFileInspectionCancellation(t *testing.T) {
+	service, _, _ := newArchiveTestService(t, 1, 1, archiveTestServiceEvents(1))
+	created, err := service.CreateArchive(context.Background(), 5000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archived, err := service.ResumeArchive(context.Background(), created.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service.archive.testHook = func(point string) error {
+		if point == "archive_segment_content_inspection_started" {
+			cancel() // After opening the real file, before checksum/decode reads.
+		}
+		return nil
+	}
+	if err := service.archive.verifyManifestFiles(ctx, archived.Run, archived.Segments, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("in-flight archive read did not observe cancellation: %v", err)
+	}
+	service.archive.testHook = nil
+	after, err := service.ArchiveStatus(context.Background(), archived.Run.ID)
+	if err != nil || !reflect.DeepEqual(after, archived) {
+		t.Fatalf("read-only cancellation changed archive state: %v", err)
+	}
+}
+
 func TestUsageArchiveRecordLimitMatchesImporter(t *testing.T) {
 	service, _, _ := newArchiveTestService(t, 1, 1, nil)
 	runID := strings.Repeat("a", 32)
@@ -1240,7 +1366,7 @@ func TestUsageArchiveRecordLimitMatchesImporter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("write exact-limit archive record: %v", err)
 	}
-	inspection, err := service.archive.inspectSegment(segment, sha256.New(), false)
+	inspection, err := service.archive.inspectSegment(context.Background(), segment, sha256.New(), false)
 	if err != nil {
 		t.Fatalf("inspect exact-limit archive record: %v", err)
 	}
@@ -1270,7 +1396,7 @@ func TestUsageArchiveInspectionRejectsUnrestorableRecord(t *testing.T) {
 	if err != nil {
 		t.Fatalf("write unrestorable archive record: %v", err)
 	}
-	if _, err := service.archive.inspectSegment(segment, sha256.New(), false); !errors.Is(err, usageparser.ErrInvalidArchiveRecord) {
+	if _, err := service.archive.inspectSegment(context.Background(), segment, sha256.New(), false); !errors.Is(err, usageparser.ErrInvalidArchiveRecord) {
 		t.Fatalf("inspect unrestorable archive record error = %v", err)
 	}
 }
@@ -1374,6 +1500,380 @@ func TestUsageArchiveServiceRejectsChecksumMismatch(t *testing.T) {
 	}
 }
 
+func TestUsageArchiveDeleteInspectsContentOnceRegardlessOfBatchCount(t *testing.T) {
+	for _, events := range []int{4, 8, 16} {
+		for _, batchSize := range []int{1, 4} {
+			t.Run(fmt.Sprintf("events=%d/batch=%d", events, batchSize), func(t *testing.T) {
+				service, st, _, _ := newRawArchiveTestService(t, 2, batchSize)
+				ctx := context.Background()
+				insertArchiveTestEvents(t, st, archiveTestServiceEvents(events))
+				catchUpUsageAggregate(t, st)
+				created, err := service.CreateArchive(ctx, 20_000)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+					t.Fatal(err)
+				}
+				verified, err := service.VerifyArchive(ctx, created.Run.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				inspections := 0
+				service.archive.testHook = func(point string) error {
+					if point == "archive_segment_content_inspection_started" {
+						inspections++
+					}
+					return nil
+				}
+				completed, err := service.DeleteArchive(ctx, created.Run.ID)
+				if err != nil || completed.Run.DeletedEventCount != int64(events) || completed.Run.Status != usagearchive.StatusCompleted {
+					t.Fatalf("cleanup failed: run=%#v err=%v", completed.Run, err)
+				}
+				if inspections != len(verified.Segments) {
+					t.Fatalf("full-content inspections=%d, want %d (one pass, independent of %d delete batches)", inspections, len(verified.Segments), (events+batchSize-1)/batchSize)
+				}
+				t.Logf("events=%d batches=%d segments=%d full-content inspections=%d", events, (events+batchSize-1)/batchSize, len(verified.Segments), inspections)
+			})
+		}
+	}
+}
+
+func TestUsageArchiveDeleteRejectsEvidenceChangedBetweenBatches(t *testing.T) {
+	for _, mutation := range []struct {
+		name, change, restore string
+	}{
+		{"manifest digest", `update usage_archive_runs set manifest_sha256 = 'different-digest' where id = ?`, `update usage_archive_runs set manifest_sha256 = ? where id = ?`},
+		{"segment digest", `update usage_archive_segments set content_sha256 = 'different-digest' where run_id = ? and sequence = 1`, `update usage_archive_segments set content_sha256 = ? where run_id = ? and sequence = 1`},
+		{"segment path", `update usage_archive_segments set file_name = 'different-segment.jsonl.gz' where run_id = ? and sequence = 1`, `update usage_archive_segments set file_name = ? where run_id = ? and sequence = 1`},
+		{"verification timestamp", `update usage_archive_runs set verified_at_ms = verified_at_ms + 1 where id = ?`, `update usage_archive_runs set verified_at_ms = ? where id = ?`},
+	} {
+		t.Run(mutation.name, func(t *testing.T) {
+			service, _, db, _, verified := newVerifiedArchiveDeleteTestService(t)
+			ctx := context.Background()
+			changed := false
+			service.archive.testHook = func(point string) error {
+				if point != "delete_batch_committed" || changed {
+					return nil
+				}
+				changed = true
+				_, err := db.ExecContext(ctx, mutation.change, verified.Run.ID)
+				return err
+			}
+			if _, err := service.DeleteArchive(ctx, verified.Run.ID); !errors.Is(err, ErrArchiveCoverageIncomplete) {
+				t.Fatalf("changed %s reused stale content evidence: %v", mutation.name, err)
+			}
+			var raw, deleted int64
+			if err := db.QueryRow(`select (select count(*) from usage_events), deleted_event_count from usage_archive_runs where id = ?`, verified.Run.ID).Scan(&raw, &deleted); err != nil {
+				t.Fatal(err)
+			}
+			if !changed || raw != 3 || deleted != 1 {
+				t.Fatalf("changed evidence advanced deletion: changed=%v raw=%d deleted=%d", changed, raw, deleted)
+			}
+			var original any
+			switch mutation.name {
+			case "manifest digest":
+				original = verified.Run.ManifestSHA256
+			case "segment digest":
+				original = verified.Segments[0].ContentSHA256
+			case "segment path":
+				original = verified.Segments[0].FileName
+			case "verification timestamp":
+				original = verified.Run.VerifiedAtMS
+			}
+			if _, err := db.ExecContext(ctx, mutation.restore, original, verified.Run.ID); err != nil {
+				t.Fatal(err)
+			}
+			inspections := 0
+			service.archive.testHook = func(point string) error {
+				if point == "archive_segment_content_inspection_started" {
+					inspections++
+				}
+				return nil
+			}
+			completed, err := service.ResumeArchive(ctx, verified.Run.ID)
+			if err != nil || completed.Run.Status != usagearchive.StatusCompleted || inspections != len(verified.Segments) {
+				t.Fatalf("recovery must verify fresh content once: run=%#v inspections=%d err=%v", completed.Run, inspections, err)
+			}
+		})
+	}
+}
+
+func TestUsageArchiveDeleteRejectsFileChangedDuringContentVerification(t *testing.T) {
+	service, _, db, directory, verified := newVerifiedArchiveDeleteTestService(t)
+	file := filepath.Join(directory, filepath.FromSlash(verified.Segments[0].FileName))
+	original, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := false
+	service.archive.testHook = func(point string) error {
+		if point != "archive_segment_content_inspection_started" || changed {
+			return nil
+		}
+		changed = true
+		if err := os.WriteFile(file, original, 0o600); err != nil {
+			return err
+		}
+		return os.Chtimes(file, info.ModTime(), info.ModTime())
+	}
+	if _, err := service.DeleteArchive(context.Background(), verified.Run.ID); !errors.Is(err, ErrArchiveCoverageIncomplete) {
+		t.Fatalf("file rewritten during inspection must invalidate the witness: %v", err)
+	}
+	var raw, deleted int64
+	if err := db.QueryRow(`select (select count(*) from usage_events), deleted_event_count from usage_archive_runs where id = ?`, verified.Run.ID).Scan(&raw, &deleted); err != nil {
+		t.Fatal(err)
+	}
+	if !changed || raw != 4 || deleted != 0 {
+		t.Fatalf("changed file published a reusable witness: changed=%v raw=%d deleted=%d", changed, raw, deleted)
+	}
+}
+
+func TestUsageArchiveDeleteFileVerificationAllowsConcurrentWrites(t *testing.T) {
+	service, _, db, _, verified := newVerifiedArchiveDeleteTestService(t)
+	ctx := context.Background()
+	writer, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := writer.ExecContext(ctx, `pragma busy_timeout = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.ExecContext(ctx, `create table archive_verification_writer_test (id integer primary key)`); err != nil {
+		t.Fatal(err)
+	}
+	writes, contentWrites, batchWrites := 0, 0, 0
+	service.archive.testHook = func(point string) error {
+		switch point {
+		case "archive_segment_content_inspection_started":
+			contentWrites++
+		case "delete_batch_files_check_started", "delete_batch_files_checked":
+			batchWrites++
+		default:
+			return nil
+		}
+		writes++
+		_, err := writer.ExecContext(ctx, `insert into archive_verification_writer_test values (?)`, writes)
+		return err
+	}
+	completed, err := service.DeleteArchive(ctx, verified.Run.ID)
+	if err != nil || completed.Run.Status != usagearchive.StatusCompleted || completed.Run.DeletedEventCount != 4 || contentWrites != len(verified.Segments) || batchWrites != 8 {
+		t.Fatalf("content verification and per-batch preparation must allow independent writes: run=%#v content=%d batch=%d err=%v", completed.Run, contentWrites, batchWrites, err)
+	}
+}
+
+func TestUsageArchiveDeleteRejectsFilesChangedAfterContentVerification(t *testing.T) {
+	for _, damage := range []string{"missing manifest", "missing segment", "replace manifest", "replace segment", "in-place manifest", "in-place segment", "rewrite manifest", "rewrite segment"} {
+		t.Run(damage, func(t *testing.T) {
+			service, _, db, directory, verified := newVerifiedArchiveDeleteTestService(t)
+			name := verified.Run.ManifestFile
+			if strings.HasSuffix(damage, "segment") {
+				name = verified.Segments[len(verified.Segments)-1].FileName
+			}
+			file := filepath.Join(directory, filepath.FromSlash(name))
+			original, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			batches := 0
+			service.archive.testHook = func(point string) error {
+				if point != "delete_batch_files_checked" {
+					return nil
+				}
+				batches++
+				if batches != 2 {
+					return nil
+				}
+				switch {
+				case strings.HasPrefix(damage, "missing"):
+					return os.Remove(file)
+				case strings.HasPrefix(damage, "replace"):
+					replacement := file + ".replacement"
+					if err := os.WriteFile(replacement, original, 0o600); err != nil {
+						return err
+					}
+					if err := replaceArchiveFile(replacement, file); err != nil {
+						return err
+					}
+				default:
+					changed := append([]byte(nil), original...)
+					if strings.HasPrefix(damage, "in-place") {
+						changed[len(changed)/2] ^= 1
+					}
+					if err := os.WriteFile(file, changed, 0o600); err != nil {
+						return err
+					}
+				}
+				// Size and mtime alone must not let a changed file reuse the proof.
+				return os.Chtimes(file, info.ModTime(), info.ModTime())
+			}
+			if _, err := service.DeleteArchive(context.Background(), verified.Run.ID); err == nil {
+				t.Fatal("later batch accepted file evidence changed after content verification")
+			}
+			var raw, deleted, last int64
+			if err := db.QueryRow(`select (select count(*) from usage_events), deleted_event_count, last_deleted_event_id from usage_archive_runs where id = ?`, verified.Run.ID).Scan(&raw, &deleted, &last); err != nil {
+				t.Fatal(err)
+			}
+			if batches != 2 || raw != 3 || deleted != 1 || last != verified.Segments[0].FirstEventID {
+				t.Fatalf("changed proof advanced deletion: batches=%d raw=%d deleted=%d last=%d", batches, raw, deleted, last)
+			}
+			service.archive.testHook = nil
+			if err := os.WriteFile(file, original, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			completed, err := service.ResumeArchive(context.Background(), verified.Run.ID)
+			if err != nil || completed.Run.Status != usagearchive.StatusCompleted || completed.Run.DeletedEventCount != 4 {
+				t.Fatalf("fresh verification must allow recovery after restoring the file: run=%#v err=%v", completed.Run, err)
+			}
+		})
+	}
+}
+
+func TestUsageArchiveDeleteRollsBackFileChangeBeforeCommit(t *testing.T) {
+	service, st, db, directory, verified := newVerifiedArchiveDeleteTestService(t)
+	ctx := context.Background()
+	if _, err := st.UsageArchives.BeginDelete(ctx, verified.Run.ID, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(directory, filepath.FromSlash(verified.Segments[0].FileName))
+	original, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := 0
+	_, err = st.UsageArchives.DeleteBatch(ctx, verified.Run.ID, 1, time.Now().UnixMilli(), func(ctx context.Context, run usagearchive.Run, segments []usagearchive.Segment) (usagearchive.DeleteFileCheck, error) {
+		prepare, err := service.archive.prepareDeleteFiles(ctx, run, segments)
+		if err != nil {
+			return nil, err
+		}
+		check, err := prepare(ctx, run, segments)
+		if err != nil {
+			return nil, err
+		}
+		return func(ctx context.Context) error {
+			checks++
+			if checks == 2 {
+				if err := os.WriteFile(file, append(original, 'x'), 0o600); err != nil {
+					return err
+				}
+			}
+			return check(ctx)
+		}, nil
+	})
+	if err == nil || checks != 2 {
+		t.Fatalf("pre-commit file change must reject the batch: checks=%d err=%v", checks, err)
+	}
+	var raw, deleted, last, deletedRefs, deletedLedger, dailyCoverage int64
+	if err := db.QueryRow(`select
+		(select count(*) from usage_events), deleted_event_count, last_deleted_event_id,
+		(select count(*) from usage_archive_event_refs where raw_deleted_at_ms is not null),
+		(select count(*) from usage_event_identity_ledger where raw_event_id is null),
+		(select coalesce(sum(deleted_event_count), 0) from usage_archive_deleted_coverage_daily)
+		from usage_archive_runs where id = ?`, verified.Run.ID).Scan(&raw, &deleted, &last, &deletedRefs, &deletedLedger, &dailyCoverage); err != nil {
+		t.Fatal(err)
+	}
+	if raw != 4 || deleted != 0 || last != 0 || deletedRefs != 0 || deletedLedger != 0 || dailyCoverage != 0 {
+		t.Fatalf("file change must roll back the whole destructive batch: raw=%d deleted=%d last=%d refs=%d ledger=%d coverage=%d", raw, deleted, last, deletedRefs, deletedLedger, dailyCoverage)
+	}
+	if err := os.WriteFile(file, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	completed, err := service.DeleteArchive(ctx, verified.Run.ID)
+	if err != nil || completed.Run.Status != usagearchive.StatusCompleted {
+		t.Fatalf("rollback must leave the delete run resumable: run=%#v err=%v", completed.Run, err)
+	}
+}
+
+func newVerifiedArchiveDeleteTestService(t *testing.T) (*Service, *store.Store, *sql.DB, string, ArchiveStatus) {
+	t.Helper()
+	service, st, db, directory := newRawArchiveTestService(t, 2, 1)
+	ctx := context.Background()
+	insertArchiveTestEvents(t, st, archiveTestServiceEvents(4))
+	catchUpUsageAggregate(t, st)
+	created, err := service.CreateArchive(ctx, 5_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+		t.Fatal(err)
+	}
+	verified, err := service.VerifyArchive(ctx, created.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service, st, db, directory, verified
+}
+
+func TestUsageArchiveDeletionRevalidatesFilesBetweenCommittedBatches(t *testing.T) {
+	for _, damage := range []string{"missing manifest", "corrupt manifest", "missing next segment", "corrupt next segment"} {
+		t.Run(damage, func(t *testing.T) {
+			service, st, rawDB, directory := newRawArchiveTestService(t, 2, 1)
+			ctx := context.Background()
+			insertArchiveTestEvents(t, st, archiveTestServiceEvents(4))
+			catchUpUsageAggregate(t, st)
+			created, err := service.CreateArchive(ctx, 5_000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+				t.Fatal(err)
+			}
+			verified, err := service.VerifyArchive(ctx, created.Run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			name := verified.Run.ManifestFile
+			if strings.Contains(damage, "segment") {
+				name = verified.Segments[len(verified.Segments)-1].FileName
+			}
+			file := filepath.Join(directory, filepath.FromSlash(name))
+			original, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fired := false
+			service.archive.testHook = func(point string) error {
+				if point != "delete_batch_committed" || fired {
+					return nil
+				}
+				fired = true
+				if strings.HasPrefix(damage, "missing") {
+					return os.Remove(file)
+				}
+				return os.WriteFile(file, append(append([]byte(nil), original...), []byte("corrupt")...), 0o600)
+			}
+			if _, err := service.DeleteArchive(ctx, created.Run.ID); err == nil {
+				t.Fatal("later raw batch deleted after archive evidence changed between committed batches")
+			}
+			var remaining, retained int64
+			if err := rawDB.QueryRow(`select (select count(*) from usage_events), (select count(*) from usage_event_identity_ledger)`).Scan(&remaining, &retained); err != nil {
+				t.Fatal(err)
+			}
+			failed, err := service.ArchiveStatus(ctx, created.Run.ID)
+			if !fired || err != nil || remaining != 3 || retained != 4 || failed.Run.Status != usagearchive.StatusFailed || failed.Run.ResumeStatus != usagearchive.StatusDeleting || failed.Run.DeletedEventCount != 1 {
+				t.Fatalf("failed later batch must preserve committed checkpoint and remaining history: raw=%d ledger=%d run=%#v err=%v", remaining, retained, failed.Run, err)
+			}
+			service.archive.testHook = nil
+			if err := os.WriteFile(file, original, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			completed, err := service.ResumeArchive(ctx, created.Run.ID)
+			if err != nil || completed.Run.Status != usagearchive.StatusCompleted || completed.Run.DeletedEventCount != 4 {
+				t.Fatalf("exact archive restoration must resume remaining batches: %#v %v", completed.Run, err)
+			}
+		})
+	}
+}
+
 func TestUsageArchiveDeletionRevalidatesPublishedFiles(t *testing.T) {
 	for _, stage := range []string{"verified", "deleting", "failed-deleting"} {
 		for _, damage := range []string{"missing manifest", "corrupt manifest", "missing segment", "corrupt segment"} {
@@ -1395,10 +1895,15 @@ func TestUsageArchiveDeletionRevalidatesPublishedFiles(t *testing.T) {
 				}
 				var deletedBefore int64
 				if stage != "verified" {
-					if _, err := st.UsageArchives.BeginDelete(ctx, created.Run.ID, time.Now().UnixMilli()); err != nil {
+					deleting, err := st.UsageArchives.BeginDelete(ctx, created.Run.ID, time.Now().UnixMilli())
+					if err != nil {
 						t.Fatal(err)
 					}
-					batch, err := st.UsageArchives.DeleteBatch(ctx, created.Run.ID, 1, time.Now().UnixMilli())
+					prepare, err := service.archive.prepareDeleteFiles(ctx, deleting, verified.Segments)
+					if err != nil {
+						t.Fatal(err)
+					}
+					batch, err := st.UsageArchives.DeleteBatch(ctx, created.Run.ID, 1, time.Now().UnixMilli(), prepare)
 					if err != nil || batch.Deleted != 1 {
 						t.Fatalf("initial delete batch = %#v, %v", batch, err)
 					}
@@ -1811,7 +2316,11 @@ func TestUsageArchiveServiceResumesBoundedDelete(t *testing.T) {
 	}
 	interrupted := errors.New("simulated interruption after delete batch")
 	fired := false
+	inspections := 0
 	service.archive.testHook = func(point string) error {
+		if point == "archive_segment_content_inspection_started" {
+			inspections++
+		}
 		if point == "delete_batch_committed" && !fired {
 			fired = true
 			return interrupted
@@ -1828,18 +2337,31 @@ func TestUsageArchiveServiceResumesBoundedDelete(t *testing.T) {
 	if failed.Run.Status != usagearchive.StatusFailed || failed.Run.ResumeStatus != usagearchive.StatusDeleting || failed.Run.DeletedEventCount != 1 {
 		t.Fatalf("failed delete = %#v", failed)
 	}
+	if inspections != 1 {
+		t.Fatalf("interrupted invocation content inspections=%d, want 1", inspections)
+	}
 	restarted := New(st, WithArchive(ArchiveConfig{
 		Directory:             archiveDirectory,
 		SegmentEventLimit:     3,
 		DeleteBatchSize:       1,
 		AggregateReadsEnabled: true,
 	}))
+	inspections = 0
+	restarted.archive.testHook = func(point string) error {
+		if point == "archive_segment_content_inspection_started" {
+			inspections++
+		}
+		return nil
+	}
 	completed, err := restarted.ResumeArchive(ctx, created.Run.ID)
 	if err != nil {
 		t.Fatalf("resume delete: %v", err)
 	}
 	if completed.Run.Status != usagearchive.StatusCompleted || completed.Run.DeletedEventCount != 3 {
 		t.Fatalf("completed delete = %#v", completed)
+	}
+	if inspections != 1 {
+		t.Fatalf("restarted invocation content inspections=%d, want 1 fresh pass", inspections)
 	}
 }
 
@@ -1979,6 +2501,18 @@ func catchUpUsageAggregate(t *testing.T, st *store.Store) {
 	t.Helper()
 	ctx := context.Background()
 	nowMS := time.Now().UnixMilli()
+	for iteration := 0; iteration < 100; iteration++ {
+		result, err := st.IdentityProjections.CatchUp(ctx, 2, nowMS+int64(iteration))
+		if err != nil {
+			t.Fatalf("catch up canonical identity: %v", err)
+		}
+		if !result.Pending {
+			break
+		}
+		if iteration == 99 {
+			t.Fatal("canonical identity catch-up did not complete")
+		}
+	}
 	aggregateComplete := false
 	for iteration := 0; iteration < 100; iteration++ {
 		result, err := st.CatchUpUsageHourlyAggregate(ctx, 2, nowMS+int64(iteration))
@@ -2007,6 +2541,20 @@ func catchUpUsageAggregate(t *testing.T, st *store.Store) {
 	}
 	if !pricingComplete {
 		t.Fatal("usage pricing catch-up did not complete")
+	}
+	cubeComplete := false
+	for iteration := range 100 {
+		result, err := st.CatchUpUsageAnalyticsCube(ctx, 2, nowMS+150+int64(iteration))
+		if err != nil {
+			t.Fatalf("catch up usage analytics cube: %v", err)
+		}
+		if !result.Pending {
+			cubeComplete = true
+			break
+		}
+	}
+	if !cubeComplete {
+		t.Fatal("usage analytics cube catch-up did not complete")
 	}
 
 	for _, catchUp := range []struct {
@@ -2560,7 +3108,7 @@ func TestUsageArchiveInspectionRequireRestorableEventHash(t *testing.T) {
 	}
 
 	// With requireRestorableEventHash = false, inspection should succeed
-	inspection, err := service.archive.inspectSegment(segment, sha256.New(), false)
+	inspection, err := service.archive.inspectSegment(context.Background(), segment, sha256.New(), false)
 	if err != nil {
 		t.Fatalf("inspectSegment with requireRestorableEventHash=false failed: %v", err)
 	}
@@ -2569,7 +3117,7 @@ func TestUsageArchiveInspectionRequireRestorableEventHash(t *testing.T) {
 	}
 
 	// With requireRestorableEventHash = true, inspection must fail
-	_, err = service.archive.inspectSegment(segment, sha256.New(), true)
+	_, err = service.archive.inspectSegment(context.Background(), segment, sha256.New(), true)
 	if err == nil {
 		t.Fatal("inspectSegment with requireRestorableEventHash=true succeeded, want error")
 	}
@@ -3461,6 +4009,111 @@ func TestUsageArchiveBeginDeleteFailureRecordsErrorOnlyWhenAlreadyDeleting(t *te
 			t.Fatalf("maintenance lock: locked=%v err=%v, want released", locked, err)
 		}
 	})
+
+	t.Run("persisted StatusDeleting records failure and releases lock on canonical identity coverage failure", func(t *testing.T) {
+		service, st, rawDB, _ := newRawArchiveTestService(t, 2, 1)
+		ctx := context.Background()
+		insertArchiveTestEvents(t, st, archiveTestServiceEvents(3))
+		catchUpUsageAggregate(t, st)
+
+		created, err := service.CreateArchive(ctx, 2_500)
+		if err != nil {
+			t.Fatalf("create archive: %v", err)
+		}
+		if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+			t.Fatalf("archive run: %v", err)
+		}
+		if _, err := service.VerifyArchive(ctx, created.Run.ID); err != nil {
+			t.Fatalf("verify archive: %v", err)
+		}
+		deleting, err := st.UsageArchives.BeginDelete(ctx, created.Run.ID, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatalf("enter deleting state: %v", err)
+		}
+		if deleting.Status != usagearchive.StatusDeleting {
+			t.Fatalf("deleting status = %q, want %q", deleting.Status, usagearchive.StatusDeleting)
+		}
+
+		// Break v2's canonical identity projection gate before resuming the active deleting run.
+		if _, err := rawDB.ExecContext(ctx, `update gateway_usage_identity_projection_state set status = 'pending'`); err != nil {
+			t.Fatalf("break canonical identity projection state: %v", err)
+		}
+
+		_, err = service.ResumeArchive(ctx, created.Run.ID)
+		if !errors.Is(err, ErrArchiveCoverageIncomplete) {
+			t.Fatalf("ResumeArchive error = %v, want ErrArchiveCoverageIncomplete", err)
+		}
+		if strings.Contains(err.Error(), "usage archive run not found") || strings.Contains(err.Error(), "record usage archive failure") {
+			t.Fatalf("ResumeArchive error clobbered run ID during failure recording: %v", err)
+		}
+
+		persisted, err := st.UsageArchives.Run(ctx, created.Run.ID)
+		if err != nil {
+			t.Fatalf("load persisted run: %v", err)
+		}
+		if persisted.Status != usagearchive.StatusFailed || persisted.ResumeStatus != usagearchive.StatusDeleting {
+			t.Fatalf("persisted run = status:%q resume:%q, want failed/deleting", persisted.Status, persisted.ResumeStatus)
+		}
+		if !strings.Contains(persisted.LastError, "canonical identity projection") {
+			t.Fatalf("persisted last_error = %q, want canonical identity projection diagnostic", persisted.LastError)
+		}
+		if _, locked, err := st.UsageMaintenanceLock(ctx); err != nil || locked {
+			t.Fatalf("maintenance lock after recorded failure: locked=%v err=%v, want released", locked, err)
+		}
+	})
+
+	t.Run("persisted StatusDeleting records failure and releases lock when prepareDeleteFiles fails", func(t *testing.T) {
+		service, st, _, archiveDirectory := newRawArchiveTestService(t, 2, 1)
+		ctx := context.Background()
+		insertArchiveTestEvents(t, st, archiveTestServiceEvents(3))
+		catchUpUsageAggregate(t, st)
+
+		created, err := service.CreateArchive(ctx, 2_500)
+		if err != nil {
+			t.Fatalf("create archive: %v", err)
+		}
+		if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+			t.Fatalf("archive run: %v", err)
+		}
+		verified, err := service.VerifyArchive(ctx, created.Run.ID)
+		if err != nil {
+			t.Fatalf("verify archive: %v", err)
+		}
+		deleting, err := st.UsageArchives.BeginDelete(ctx, created.Run.ID, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatalf("enter deleting state: %v", err)
+		}
+		if deleting.Status != usagearchive.StatusDeleting {
+			t.Fatalf("deleting status = %q, want %q", deleting.Status, usagearchive.StatusDeleting)
+		}
+
+		// Remove the manifest file so BeginDelete succeeds while v2's prepareDeleteFiles fails.
+		if err := os.Remove(filepath.Join(archiveDirectory, filepath.FromSlash(verified.Run.ManifestFile))); err != nil {
+			t.Fatalf("remove archive manifest: %v", err)
+		}
+
+		_, err = service.ResumeArchive(ctx, created.Run.ID)
+		if err == nil {
+			t.Fatal("ResumeArchive succeeded with missing manifest, want error")
+		}
+		if strings.Contains(err.Error(), "usage archive run not found") || strings.Contains(err.Error(), "record usage archive failure") {
+			t.Fatalf("ResumeArchive error clobbered run ID during prepareDeleteFiles failure recording: %v", err)
+		}
+
+		persisted, err := st.UsageArchives.Run(ctx, created.Run.ID)
+		if err != nil {
+			t.Fatalf("load persisted run: %v", err)
+		}
+		if persisted.Status != usagearchive.StatusFailed || persisted.ResumeStatus != usagearchive.StatusDeleting {
+			t.Fatalf("persisted run = status:%q resume:%q, want failed/deleting", persisted.Status, persisted.ResumeStatus)
+		}
+		if !strings.Contains(persisted.LastError, "revalidate usage archive before raw cleanup") {
+			t.Fatalf("persisted last_error = %q, want prepareDeleteFiles revalidation diagnostic", persisted.LastError)
+		}
+		if _, locked, err := st.UsageMaintenanceLock(ctx); err != nil || locked {
+			t.Fatalf("maintenance lock after prepareDeleteFiles failure: locked=%v err=%v, want released", locked, err)
+		}
+	})
 }
 
 func TestUsageArchiveServiceResumeRejectsRawLossBeyondNextBatchWindow(t *testing.T) {
@@ -3478,16 +4131,22 @@ func TestUsageArchiveServiceResumeRejectsRawLossBeyondNextBatchWindow(t *testing
 			if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
 				t.Fatalf("archive run: %v", err)
 			}
-			if _, err := service.VerifyArchive(ctx, created.Run.ID); err != nil {
+			verified, err := service.VerifyArchive(ctx, created.Run.ID)
+			if err != nil {
 				t.Fatalf("verify archive: %v", err)
 			}
 
 			if mode == "persisted_deleting_crash_restart" {
 				// Simulate crash directly after committing batch 1 while run remains StatusDeleting.
-				if _, err := st.UsageArchives.BeginDelete(ctx, created.Run.ID, time.Now().UnixMilli()); err != nil {
+				deleting, err := st.UsageArchives.BeginDelete(ctx, created.Run.ID, time.Now().UnixMilli())
+				if err != nil {
 					t.Fatalf("begin delete: %v", err)
 				}
-				first, err := st.UsageArchives.DeleteBatch(ctx, created.Run.ID, 1, time.Now().UnixMilli())
+				prepare, err := service.archive.prepareDeleteFiles(ctx, deleting, verified.Segments)
+				if err != nil {
+					t.Fatalf("prepare delete files: %v", err)
+				}
+				first, err := st.UsageArchives.DeleteBatch(ctx, created.Run.ID, 1, time.Now().UnixMilli(), prepare)
 				if err != nil || first.Deleted != 1 || first.Completed || first.Run.Status != usagearchive.StatusDeleting {
 					t.Fatalf("first delete batch = %#v err=%v", first, err)
 				}
@@ -3546,5 +4205,203 @@ func TestUsageArchiveServiceResumeRejectsRawLossBeyondNextBatchWindow(t *testing
 				t.Fatalf("maintenance lock after rejected resume: locked=%v err=%v, want false/nil", locked, err)
 			}
 		})
+	}
+}
+
+func TestUsageArchiveDeleteGateRejectsMidRecoveryAndResumesAfterRecovery(t *testing.T) {
+	service, st, rawDB, _ := newRawArchiveTestService(t, 2, 1)
+	ctx := context.Background()
+
+	keyHash := canonicalArchiveTestHash("archive-recovery-existing-key")
+	if _, err := rawDB.ExecContext(ctx, `insert into gateway_api_key_identities(id, revision, lifecycle, created_at_ms, updated_at_ms) values('key-a', 1, 'active', 100, 100)`); err != nil {
+		t.Fatalf("insert key identity: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `insert into gateway_api_key_source_bindings(api_key_id, runtime_identity, api_key_hash, observed_runtime_generation, first_seen_at_ms, last_seen_at_ms) values('key-a', 'rt-1', ?, '1', 100, 100)`, keyHash); err != nil {
+		t.Fatalf("insert key binding: %v", err)
+	}
+
+	events := archiveTestServiceEvents(4)
+	for i := range events {
+		events[i].APIKeyHash = keyHash
+	}
+	insertArchiveTestEvents(t, st, events)
+	catchUpUsageAggregate(t, st)
+
+	// First archive + delete removes events 1..2 while preserving their canonical projections.
+	first, err := service.CreateArchive(ctx, 2_500)
+	if err != nil {
+		t.Fatalf("create first archive: %v", err)
+	}
+	if _, err := service.ResumeArchive(ctx, first.Run.ID); err != nil {
+		t.Fatalf("archive first run: %v", err)
+	}
+	if _, err := service.VerifyArchive(ctx, first.Run.ID); err != nil {
+		t.Fatalf("verify first run: %v", err)
+	}
+	if _, err := service.DeleteArchive(ctx, first.Run.ID); err != nil {
+		t.Fatalf("delete first run: %v", err)
+	}
+
+	// Add a new unrelated key binding to bump gateway_source_binding_revision.
+	newHash := canonicalArchiveTestHash("archive-recovery-new-key")
+	if _, err := rawDB.ExecContext(ctx, `insert into gateway_api_key_identities(id, revision, lifecycle, created_at_ms, updated_at_ms) values('key-b', 1, 'active', 5000, 5000)`); err != nil {
+		t.Fatalf("insert new key identity: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `insert into gateway_api_key_source_bindings(api_key_id, runtime_identity, api_key_hash, observed_runtime_generation, first_seen_at_ms, last_seen_at_ms) values('key-b', 'rt-1', ?, '1', 5000, 5000)`, newHash); err != nil {
+		t.Fatalf("insert new key binding: %v", err)
+	}
+
+	// Step bounded pages until archive recovery enters replayRetained (status=backfilling)
+	// while still holding the old binding_revision and old checkpoint covering events 1..4.
+	enteredBackfilling := false
+	for i := range 20 {
+		page, err := st.IdentityProjections.CatchUp(ctx, 1, 6_000+int64(i))
+		if err != nil {
+			t.Fatalf("recovery page %d: %v", i, err)
+		}
+		var status string
+		var projRev, srcRev int64
+		if err := rawDB.QueryRowContext(ctx, `select p.status, p.binding_revision, s.revision
+			from gateway_usage_identity_projection_state p
+			join gateway_source_binding_revision s on s.id = 1
+			where p.state_name = 'canonical_identity_v1'`).Scan(&status, &projRev, &srcRev); err != nil {
+			t.Fatal(err)
+		}
+		if status == "backfilling" && page.Pending && projRev < srcRev {
+			enteredBackfilling = true
+			break
+		}
+	}
+	if !enteredBackfilling {
+		t.Fatal("did not observe status=backfilling with stale binding_revision mid-recovery")
+	}
+
+	// Prepare a second archive for retained events 3..4; even though status is
+	// backfilling and checkpoint covers 1..4, the stale binding_revision must
+	// still reject deletion with ErrArchiveCoverageIncomplete.
+	second, err := service.CreateArchive(ctx, 4_500)
+	if err != nil {
+		t.Fatalf("create second archive: %v", err)
+	}
+	if _, err := service.ResumeArchive(ctx, second.Run.ID); err != nil {
+		t.Fatalf("archive second run: %v", err)
+	}
+	if _, err := service.VerifyArchive(ctx, second.Run.ID); err != nil {
+		t.Fatalf("verify second run: %v", err)
+	}
+	if _, err := service.DeleteArchive(ctx, second.Run.ID); !errors.Is(err, ErrArchiveCoverageIncomplete) {
+		t.Fatalf("DeleteArchive mid-recovery (backfilling + stale revision) error = %v, want ErrArchiveCoverageIncomplete", err)
+	}
+	var remainingRaw int
+	if err := rawDB.QueryRowContext(ctx, `select count(*) from usage_events`).Scan(&remainingRaw); err != nil || remainingRaw != 2 {
+		t.Fatalf("raw events after rejected mid-recovery delete = %d, err = %v; want 2", remainingRaw, err)
+	}
+
+	// Complete ONLY canonical identity projection recovery (no unrelated rollups);
+	// once binding_revision matches, deletion succeeds.
+	for i := range 20 {
+		res, err := st.IdentityProjections.CatchUp(ctx, 1, 7_000+int64(i))
+		if err != nil {
+			t.Fatalf("finish recovery page %d: %v", i, err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+	if _, err := service.DeleteArchive(ctx, second.Run.ID); err != nil {
+		t.Fatalf("DeleteArchive after completed recovery: %v", err)
+	}
+	if err := rawDB.QueryRowContext(ctx, `select count(*) from usage_events`).Scan(&remainingRaw); err != nil || remainingRaw != 0 {
+		t.Fatalf("raw events after post-recovery delete = %d, err = %v; want 0", remainingRaw, err)
+	}
+	var projCount int
+	if err := rawDB.QueryRowContext(ctx, `select count(*) from gateway_usage_identity_projection_v1 where api_key_state = 'mapped' and api_key_id = 'key-a'`).Scan(&projCount); err != nil || projCount != 4 {
+		t.Fatalf("preserved canonical projections = %d, err = %v; want 4", projCount, err)
+	}
+}
+
+func TestUsageArchiveDeletePacesBetweenBatchesAndHonorsCancellation(t *testing.T) {
+	service, st, _, _ := newRawArchiveTestService(t, 3, 1)
+	ctx := context.Background()
+
+	insertArchiveTestEvents(t, st, archiveTestServiceEvents(3))
+	catchUpUsageAggregate(t, st)
+
+	created, err := service.CreateArchive(ctx, 3_500)
+	if err != nil {
+		t.Fatalf("create archive: %v", err)
+	}
+	if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+		t.Fatalf("archive run: %v", err)
+	}
+	if _, err := service.VerifyArchive(ctx, created.Run.ID); err != nil {
+		t.Fatalf("verify run: %v", err)
+	}
+
+	// Cancellation while actively blocked inside waitArchiveDeleteBatchPause must
+	// exit promptly with context.Canceled without waiting for the full pause.
+	const longPause = 5 * time.Second
+	service.archive.deleteBatchPause = longPause
+	waitEntered := make(chan struct{})
+	waitReturned := make(chan error, 1)
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	service.archive.deleteBatchWait = func(waitCtx context.Context, pause time.Duration) error {
+		if pause != longPause {
+			t.Errorf("pause = %v, want %v", pause, longPause)
+		}
+		close(waitEntered)
+		err := waitArchiveDeleteBatchPause(waitCtx, pause)
+		waitReturned <- err
+		return err
+	}
+	go func() {
+		<-waitEntered
+		cancel()
+	}()
+	waitStart := time.Now()
+	if _, err := service.DeleteArchive(cancelCtx, created.Run.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("DeleteArchive canceled while waiting = %v, want context.Canceled", err)
+	}
+	if waitErr := <-waitReturned; !errors.Is(waitErr, context.Canceled) {
+		t.Fatalf("waitArchiveDeleteBatchPause error = %v, want context.Canceled", waitErr)
+	}
+	if elapsed := time.Since(waitStart); elapsed >= longPause {
+		t.Fatalf("DeleteArchive cancellation while waiting took %v, expected exit before longPause=%v", elapsed, longPause)
+	}
+
+	// Reset to a fresh 3-event run and assert exactly one wait per non-final
+	// commit (2 waits for 3 batches) and zero wait after completion.
+	service2, st2, _, _ := newRawArchiveTestService(t, 3, 1)
+	insertArchiveTestEvents(t, st2, archiveTestServiceEvents(3))
+	catchUpUsageAggregate(t, st2)
+	created2, err := service2.CreateArchive(ctx, 3_500)
+	if err != nil {
+		t.Fatalf("create second archive: %v", err)
+	}
+	if _, err := service2.ResumeArchive(ctx, created2.Run.ID); err != nil {
+		t.Fatalf("archive second run: %v", err)
+	}
+	if _, err := service2.VerifyArchive(ctx, created2.Run.ID); err != nil {
+		t.Fatalf("verify second run: %v", err)
+	}
+	var waitCalls int
+	service2.archive.deleteBatchPause = defaultArchiveDeleteBatchPause
+	service2.archive.deleteBatchWait = func(_ context.Context, pause time.Duration) error {
+		if pause != defaultArchiveDeleteBatchPause {
+			t.Errorf("pause = %v, want %v", pause, defaultArchiveDeleteBatchPause)
+		}
+		waitCalls++
+		return nil
+	}
+	status, err := service2.DeleteArchive(ctx, created2.Run.ID)
+	if err != nil {
+		t.Fatalf("delete second archive: %v", err)
+	}
+	if status.Run.DeletedEventCount != 3 || status.Run.Status != usagearchive.StatusCompleted {
+		t.Fatalf("unexpected final status: %+v", status.Run)
+	}
+	if waitCalls != 2 {
+		t.Fatalf("inter-batch wait calls = %d, want 2 (none after final batch)", waitCalls)
 	}
 }

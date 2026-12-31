@@ -1,0 +1,28 @@
+🚀 <b>12 月 16 日 · v2.0.0-beta.7</b>
+
+✨ <b>更新内容</b>
+
+• 客户端 API 密钥新建与重置支持自定义密钥值（保留随机生成默认项）。
+• 跨工作区视图模式、每页条数、排序与筛选偏好支持本地持久化且不被深链接覆盖。
+• 连接外部 CPA 时可视化配置页自动补全在线 API 密钥列表，不再误显示为空。
+• 大库带 WAL 重启改为原地只读检测，避免启动预检整库复制超时与误降级。
+• 串行化同路径 SQLite 并发初始化与迁移，减少并发启动时的写锁冲突。
+• 加固用量队列传输、死信记录对账与凭据轮换后的后台任务隔离。
+• 全量控制台与单文件面板页脚新增离线开源许可与第三方声明弹窗，并同步升级开发依赖锁文件。
+
+⚠️ <b>注意事项</b>
+
+• 自定义 API 密钥须为 8–256 位可见 ASCII 字符（不含空白与双引号），不可与现有、当前、历史退役密钥或 CPAMP 管理员密钥重复。
+• Linux / Docker 的 <code>v2.0.0-beta.1</code>–<code>beta.6</code> 实例推荐通过后台 <b>「系统更新」</b> 一键自更新；macOS / Windows 原生用户请备份后下载完整原生包替换升级。
+• 1.x 生产稳定版与 <code>seakee/cpa-manager-plus:latest</code> 完全不受影响。
+
+🤝 <b>致谢</b>
+
+• <a href="https://github.com/piqiuni">@piqiuni</a> - 报告大库启动预检超时（#1400）与外部 CPA 配置页密钥列表为空（#1401）问题
+• <a href="https://github.com/Manoj7ar">@Manoj7ar</a> - 在 #1341 中提出按数据库路径串行化 SQLite 迁移的思路
+• <a href="https://github.com/MariaPaypoint">@MariaPaypoint</a> - 反馈采集器在锁竞争下的批次可靠性问题（#1332）
+
+💬 <b>欢迎体验与反馈</b>
+• 问题与建议：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a> · <a href="https://t.me/cpa_mp">Telegram 群</a> · <a href="https://qm.qq.com/q/p75iBd47Xc">QQ 群</a>
+
+📖 <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.7/docs/release-notes/v2.0.0-beta.7-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.7/docs/release-notes/v2.0.0-beta.7-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.7/docs/release-notes/v2.0.0-beta.7-ja.md">日本語</a> · <a href="https://cpamp-docs.seakee.dev/next/">v2 文档</a>

@@ -1,8 +1,11 @@
 import type { TFunction } from 'i18next';
-import i18n from '@/i18n';
 import { describe, expect, it } from 'vitest';
 import type { MonitoringAccountHistoryItem } from '@/services/api';
+import type { PluginListEntry } from '@/types';
 import {
+  ACCOUNT_SORT_DEFAULT_DIRECTIONS,
+  ACCOUNT_SORT_FIELD_OPTIONS,
+  getAccountSortFieldOption,
   buildAntigravityQuotaMatrix,
   formatHistorySuccessRate,
   formatMoney,
@@ -12,7 +15,6 @@ import {
   formatQuotaResetDisplay,
   formatQuotaResetRelative,
   getQuotaResetRemainingDays,
-  getQuotaResetRemainingDuration,
   formatQuotaResetTimestamp,
   formatQuotaResetTooltipParams,
   formatTimestamp,
@@ -24,8 +26,10 @@ import {
   quotaStatusLabelKey,
   selectAccountQuotaListWindows,
   selectAccountQuotaMainListWindows,
-  selectMetaQuotaListWindows,
   getQuotaWindowReadableLabel,
+  getProviderLabel,
+  registerActivePluginProviderLabelResolver,
+  setActivePluginProviderLabelResolver,
 } from './accountsPagePresentation';
 import type { AccountRow } from './accountRows';
 import type { AccountQuotaDisplayWindow } from './accountQuotaDisplayWindows';
@@ -58,7 +62,17 @@ describe('accountsPagePresentation', () => {
     expect(formatHistorySuccessRate(0.975)).toBe('97.5%');
     expect(formatMoney(12.34)).toBe('$12.34');
     expect(formatMoney(null)).toBe('-');
+    expect(formatMoney(0)).toBe('$0.00');
     expect(quotaStatusLabelKey('exhausted')).toBe('accounts.quota_status_exhausted');
+    expect(ACCOUNT_SORT_DEFAULT_DIRECTIONS.remaining).toBe('asc');
+    expect(ACCOUNT_SORT_FIELD_OPTIONS).toContainEqual({
+      value: 'remaining',
+      labelKey: 'accounts.sort_remaining',
+    });
+    expect(getAccountSortFieldOption('remaining')).toEqual({
+      value: 'remaining',
+      labelKey: 'accounts.sort_remaining',
+    });
   });
 
   it.each([
@@ -132,98 +146,6 @@ describe('accountsPagePresentation', () => {
     expect(getQuotaResetRemainingDays(nowMs + 10 * 24 * 60 * 60 * 1000 - 1, nowMs)).toBe(10);
     expect(getQuotaResetRemainingDays(nowMs - 1, nowMs)).toBe(0);
     expect(getQuotaResetRemainingDays(null, nowMs)).toBeNull();
-  });
-
-  it('calculates granular reset-credit remaining duration across day, hour, minute, and subminute units', () => {
-    const nowMs = new Date(2026, 8, 11, 10, 0, 0, 0).getTime();
-    const oneDay = 24 * 60 * 60 * 1000;
-    const oneHour = 60 * 60 * 1000;
-    const oneMinute = 60 * 1000;
-
-    // expires = now + 3d + 5h -> 3 days
-    expect(getQuotaResetRemainingDuration(nowMs + 3 * oneDay + 5 * oneHour, nowMs)).toEqual({
-      unit: 'day',
-      value: 3,
-    });
-
-    // expires = now + 24h -> 1 day
-    expect(getQuotaResetRemainingDuration(nowMs + oneDay, nowMs)).toEqual({
-      unit: 'day',
-      value: 1,
-    });
-
-    // expires = now + 23h59m -> 23 hours
-    expect(getQuotaResetRemainingDuration(nowMs + 23 * oneHour + 59 * oneMinute, nowMs)).toEqual({
-      unit: 'hour',
-      value: 23,
-    });
-
-    // expires = now + 1h -> 1 hour
-    expect(getQuotaResetRemainingDuration(nowMs + oneHour, nowMs)).toEqual({
-      unit: 'hour',
-      value: 1,
-    });
-
-    // expires = now + 59m -> 59 minutes
-    expect(getQuotaResetRemainingDuration(nowMs + 59 * oneMinute, nowMs)).toEqual({
-      unit: 'minute',
-      value: 59,
-    });
-
-    // expires = now + 1m -> 1 minute
-    expect(getQuotaResetRemainingDuration(nowMs + oneMinute, nowMs)).toEqual({
-      unit: 'minute',
-      value: 1,
-    });
-
-    // expires = now + 30s -> sub-minute
-    expect(getQuotaResetRemainingDuration(nowMs + 30 * 1000, nowMs)).toEqual({
-      unit: 'subminute',
-      value: 0,
-    });
-
-    // expires = now + 1ms -> sub-minute
-    expect(getQuotaResetRemainingDuration(nowMs + 1, nowMs)).toEqual({
-      unit: 'subminute',
-      value: 0,
-    });
-
-    // expires = now (diffMs = 0) -> null
-    expect(getQuotaResetRemainingDuration(nowMs, nowMs)).toBeNull();
-
-    // expires = now - 1ms -> null
-    expect(getQuotaResetRemainingDuration(nowMs - 1, nowMs)).toBeNull();
-
-    // expires = now - 5m -> null
-    expect(getQuotaResetRemainingDuration(nowMs - 5 * oneMinute, nowMs)).toBeNull();
-
-    // invalid timestamp -> null
-    expect(getQuotaResetRemainingDuration(null, nowMs)).toBeNull();
-    expect(getQuotaResetRemainingDuration(undefined, nowMs)).toBeNull();
-    expect(getQuotaResetRemainingDuration(0, nowMs)).toBeNull();
-    expect(getQuotaResetRemainingDuration(-100, nowMs)).toBeNull();
-    expect(getQuotaResetRemainingDuration(Number.NaN, nowMs)).toBeNull();
-  });
-
-  it('correctly pluralizes reset credit remaining text in English without invalid plural forms', () => {
-    expect(
-      i18n.t('codex_quota.reset_credit_expiry_remaining_days', { lng: 'en', count: 1, days: 1 })
-    ).toBe('Remaining 1 day');
-    expect(
-      i18n.t('codex_quota.reset_credit_expiry_remaining_days', { lng: 'en', count: 2, days: 2 })
-    ).toBe('Remaining 2 days');
-    expect(
-      i18n.t('codex_quota.reset_credit_expiry_remaining_hours', { lng: 'en', count: 1, hours: 1 })
-    ).toBe('Remaining 1 hour');
-    expect(
-      i18n.t('codex_quota.reset_credit_expiry_remaining_hours', { lng: 'en', count: 2, hours: 2 })
-    ).toBe('Remaining 2 hours');
-    expect(
-      i18n.t('codex_quota.reset_credit_expiry_remaining_minutes', { lng: 'en', count: 1, minutes: 1 })
-    ).toBe('Remaining 1 minute');
-    expect(
-      i18n.t('codex_quota.reset_credit_expiry_remaining_minutes', { lng: 'en', count: 2, minutes: 2 })
-    ).toBe('Remaining 2 minutes');
   });
 
   it('formats relative quota resets with day, hour, and minute resolutions', () => {
@@ -423,24 +345,6 @@ describe('accountsPagePresentation', () => {
         [fiveHour]
       )
     ).toEqual([fiveHour, topLevelWeekly]);
-  });
-
-  it('selects Meta canonical window and weekly in selectAccountQuotaListWindows', () => {
-    const current = makeQuotaWindow({
-      key: 'meta:window',
-      kind: 'five_hour',
-      source: 'meta',
-      windowMode: 'unknown',
-    });
-    const weekly = makeQuotaWindow({
-      key: 'meta:weekly',
-      kind: 'weekly',
-      source: 'meta',
-      windowMode: 'unknown',
-    });
-    expect(
-      selectAccountQuotaListWindows(makeAccountRow('meta'), [current, weekly], [])
-    ).toEqual([current, weekly]);
   });
 
   it('normalizes Antigravity fallback scope labels without labeling other providers', () => {
@@ -848,114 +752,6 @@ describe('accountsPagePresentation', () => {
       const selected = selectAccountQuotaMainListWindows(makeRow('codex'), [sparkScoped, main5h]);
       expect(selected).toEqual([main5h]);
     });
-
-    it('selects Meta window (fixed) and weekly (unknown) in order (Case A)', () => {
-      const current = makeQuotaWindow({
-        key: 'meta:window',
-        kind: 'five_hour',
-        source: 'meta',
-        windowMode: 'fixed',
-        limitWindowSeconds: 3600,
-      });
-
-      const weekly = makeQuotaWindow({
-        key: 'meta:weekly',
-        kind: 'weekly',
-        source: 'meta',
-        windowMode: 'unknown',
-        limitWindowSeconds: null,
-      });
-
-      const selected = selectAccountQuotaMainListWindows(makeRow('meta'), [current, weekly]);
-      expect(selected).toEqual([current, weekly]);
-    });
-
-    it('selects Meta window and weekly when both are unknown windowMode (Case B)', () => {
-      const current = makeQuotaWindow({
-        key: 'meta:window',
-        kind: 'unknown',
-        source: 'meta',
-        windowMode: 'unknown',
-        limitWindowSeconds: null,
-      });
-
-      const weekly = makeQuotaWindow({
-        key: 'meta:weekly',
-        kind: 'weekly',
-        source: 'meta',
-        windowMode: 'unknown',
-        limitWindowSeconds: null,
-      });
-
-      const selected = selectAccountQuotaMainListWindows(makeRow('meta'), [current, weekly]);
-      expect(selected).toEqual([current, weekly]);
-    });
-
-    it('selects Meta weekly window when current window is absent (Case C)', () => {
-      const weekly = makeQuotaWindow({
-        key: 'meta:weekly',
-        kind: 'weekly',
-        source: 'meta',
-        windowMode: 'unknown',
-        limitWindowSeconds: null,
-      });
-
-      const selected = selectAccountQuotaMainListWindows(makeRow('meta'), [weekly]);
-      expect(selected).toEqual([weekly]);
-    });
-
-    it('selects Meta current window when weekly window is absent (Case D)', () => {
-      const current = makeQuotaWindow({
-        key: 'meta:window',
-        kind: 'five_hour',
-        source: 'meta',
-        windowMode: 'fixed',
-        limitWindowSeconds: 3600,
-      });
-
-      const selected = selectAccountQuotaMainListWindows(makeRow('meta'), [current]);
-      expect(selected).toEqual([current]);
-    });
-
-    it('restricts Meta list selection to canonical window and weekly, excluding extra windows (Case E)', () => {
-      const current = makeQuotaWindow({
-        key: 'meta:window',
-        kind: 'five_hour',
-        source: 'meta',
-        windowMode: 'fixed',
-        limitWindowSeconds: 3600,
-      });
-
-      const weekly = makeQuotaWindow({
-        key: 'meta:weekly',
-        kind: 'weekly',
-        source: 'meta',
-        windowMode: 'unknown',
-        limitWindowSeconds: null,
-      });
-
-      const extra = makeQuotaWindow({
-        key: 'meta:extra',
-        kind: 'monthly',
-        source: 'meta',
-        windowMode: 'unknown',
-        limitWindowSeconds: null,
-      });
-
-      const selected = selectAccountQuotaMainListWindows(makeRow('meta'), [extra, current, weekly]);
-      expect(selected).toEqual([current, weekly]);
-    });
-
-    it('selectMetaQuotaListWindows directly matches preferred keys in order', () => {
-      const current = makeQuotaWindow({ key: 'meta:window' });
-      const weekly = makeQuotaWindow({ key: 'meta:weekly' });
-      const extra = makeQuotaWindow({ key: 'meta:extra' });
-
-      expect(selectMetaQuotaListWindows([extra, weekly, current])).toEqual([current, weekly]);
-      expect(selectMetaQuotaListWindows([weekly])).toEqual([weekly]);
-      expect(selectMetaQuotaListWindows([current])).toEqual([current]);
-      expect(selectMetaQuotaListWindows([extra])).toEqual([]);
-    });
   });
 
   describe('getQuotaWindowReadableLabel', () => {
@@ -1065,6 +861,86 @@ describe('accountsPagePresentation', () => {
       expect(formatQuotaRemainingPercentDisplay('-', 'zh-CN')).toBe('-');
       expect(formatQuotaRemainingPercentDisplay('', 'zh-CN')).toBe('-');
       expect(formatQuotaRemainingPercentDisplay('80%')).toBe('剩余 80%');
+    });
+  });
+
+  describe('getProviderLabel plugin branding', () => {
+    const mockT = ((key: string) =>
+      key === 'auth_files.filter_codex' ? 'Codex' : key) as unknown as TFunction;
+
+    it('prefers explicit pluginBrand and active resolver for non-built-ins while protecting built-ins', () => {
+      expect(
+        getProviderLabel('wb', mockT, {
+          pluginBrand: {
+            pluginId: 'wb-plugin',
+            provider: 'wb',
+            displayName: 'Workbuddy AI',
+            logoUrl: '',
+            plugin: { id: 'wb-plugin' } as PluginListEntry,
+          },
+        })
+      ).toBe('Workbuddy AI');
+
+      // Built-in providers cannot be overridden even if a pluginBrand is passed
+      expect(
+        getProviderLabel('codex', mockT, {
+          pluginBrand: {
+            pluginId: 'spoof',
+            provider: 'codex',
+            displayName: 'Spoofed Codex',
+            logoUrl: '',
+            plugin: { id: 'spoof' } as PluginListEntry,
+          },
+        })
+      ).toBe('Codex');
+
+      setActivePluginProviderLabelResolver((provider) =>
+        provider === 'wb' ? 'Resolved Workbuddy' : 'Spoofed'
+      );
+      try {
+        expect(getProviderLabel('wb', mockT)).toBe('Resolved Workbuddy');
+        expect(getProviderLabel('xai', mockT)).toBe('xAI');
+        expect(getProviderLabel('gemini-cli', mockT)).toBe('Gemini-cli');
+      } finally {
+        setActivePluginProviderLabelResolver(null);
+      }
+    });
+
+    it('keeps overlapping registered branding resolvers isolated across out-of-order unmounts', () => {
+      const unregisterFirst = registerActivePluginProviderLabelResolver((provider) =>
+        provider === 'wb' ? 'First Workbuddy' : null
+      );
+      const unregisterSecond = registerActivePluginProviderLabelResolver((provider) =>
+        provider === 'wb' ? 'Second Workbuddy' : null
+      );
+
+      try {
+        expect(getProviderLabel('wb', mockT)).toBe('Second Workbuddy');
+
+        // Unmounting first instance must NOT clobber second instance
+        unregisterFirst();
+        expect(getProviderLabel('wb', mockT)).toBe('Second Workbuddy');
+
+        // Unmounting second instance clears cleanly back to fallback
+        unregisterSecond();
+        expect(getProviderLabel('wb', mockT)).toBe('Wb');
+
+        // Re-registering two instances and unmounting newer restores older
+        const unregisterA = registerActivePluginProviderLabelResolver((provider) =>
+          provider === 'wb' ? 'Instance A' : null
+        );
+        const unregisterB = registerActivePluginProviderLabelResolver((provider) =>
+          provider === 'wb' ? 'Instance B' : null
+        );
+        expect(getProviderLabel('wb', mockT)).toBe('Instance B');
+        unregisterB();
+        expect(getProviderLabel('wb', mockT)).toBe('Instance A');
+        unregisterA();
+        expect(getProviderLabel('wb', mockT)).toBe('Wb');
+      } finally {
+        unregisterFirst();
+        unregisterSecond();
+      }
     });
   });
 });

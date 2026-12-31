@@ -1,7 +1,9 @@
 import {
   useCallback,
+  useEffect,
   useMemo,
   useRef,
+  useState,
   type ComponentType,
   type KeyboardEvent,
   type MouseEvent,
@@ -14,7 +16,10 @@ export type SegmentedTabItem<Id extends string = string> = {
   label: ReactNode;
   disabled?: boolean;
   title?: string;
+  ariaLabel?: string;
+  ariaControls?: string;
   to?: string;
+  testId?: string;
 };
 
 export type SegmentedTabsLinkProps = {
@@ -39,6 +44,10 @@ type SegmentedTabsProps<Id extends string> = {
   onChange?: (tab: Id) => void;
   idBase?: string;
   className?: string;
+  variant?: 'default' | 'joined';
+  size?: 'md' | 'sm';
+  roleMode?: 'tablist' | 'group';
+  allowReselect?: boolean;
   fullWidth?: boolean;
   equalWidth?: boolean;
   responsiveFullWidth?: boolean;
@@ -53,13 +62,47 @@ export function SegmentedTabs<Id extends string>({
   onChange,
   idBase = 'segmented-tabs',
   className = '',
+  variant = 'default',
+  size = 'md',
+  roleMode = 'tablist',
+  allowReselect = false,
   fullWidth = false,
   equalWidth = false,
   responsiveFullWidth = true,
   disabled = false,
   linkComponent: LinkComponent,
 }: SegmentedTabsProps<Id>) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Map<Id, HTMLElement | null>>(new Map());
+  const [scrollFade, setScrollFade] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
+  const updateScrollFade = useCallback(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const maxScrollLeft = el.scrollWidth - el.clientWidth;
+    const nextLeft = el.scrollLeft > 2;
+    const nextRight = maxScrollLeft > 2 && el.scrollLeft < maxScrollLeft - 2;
+    setScrollFade((prev) =>
+      prev.left === nextLeft && prev.right === nextRight
+        ? prev
+        : { left: nextLeft, right: nextRight }
+    );
+  }, []);
+  useEffect(() => {
+    updateScrollFade();
+    const el = rootRef.current;
+    if (!el || typeof window === 'undefined') return;
+    window.addEventListener('resize', updateScrollFade);
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateScrollFade) : null;
+    observer?.observe(el);
+    return () => {
+      window.removeEventListener('resize', updateScrollFade);
+      observer?.disconnect();
+    };
+  }, [items, activeTab, updateScrollFade]);
   const enabledItems = useMemo(
     () => items.filter((item) => !disabled && !item.disabled),
     [disabled, items]
@@ -108,6 +151,8 @@ export function SegmentedTabs<Id extends string>({
 
   const rootClassName = [
     styles.root,
+    variant === 'joined' ? styles.variantJoined : '',
+    size === 'sm' ? styles.sizeSm : '',
     fullWidth ? styles.fullWidth : '',
     equalWidth ? styles.equalWidth : '',
     responsiveFullWidth ? styles.responsiveFullWidth : '',
@@ -116,8 +161,20 @@ export function SegmentedTabs<Id extends string>({
     .filter(Boolean)
     .join(' ');
 
+  const isTablist = roleMode === 'tablist';
+
   return (
-    <div className={rootClassName} role="tablist" aria-label={ariaLabel}>
+    <div
+      ref={rootRef}
+      className={rootClassName}
+      role={isTablist ? 'tablist' : 'group'}
+      aria-label={ariaLabel}
+      data-variant={variant}
+      data-size={size}
+      data-scroll-left={scrollFade.left ? 'true' : undefined}
+      data-scroll-right={scrollFade.right ? 'true' : undefined}
+      onScroll={updateScrollFade}
+    >
       {items.map((item) => {
         const isActive = item.id === activeTab;
         const isDisabled = disabled || Boolean(item.disabled);
@@ -137,42 +194,56 @@ export function SegmentedTabs<Id extends string>({
             event.preventDefault();
             return;
           }
-          if (!isActive) {
+          if (!isActive || allowReselect) {
             onChange?.(item.id);
           }
         };
-        const commonProps = {
-          className: itemClassName,
-          role: 'tab' as const,
-          id: itemId,
-          'aria-selected': isActive,
-          tabIndex: isActive && !isDisabled ? 0 : -1,
-          title: item.title,
-          onClick: handleClick,
-          onKeyDown: (event: KeyboardEvent<HTMLElement>) => handleKeyDown(event, item.id),
-          children: item.label,
-        };
-
         if (item.to && !isDisabled && LinkComponent) {
           return (
             <LinkComponent
               key={item.id}
-              {...commonProps}
+              className={itemClassName}
+              role="tab"
+              id={itemId}
+              aria-selected={isActive}
+              tabIndex={isActive && !isDisabled ? 0 : -1}
+              title={item.title}
+              onClick={handleClick}
+              onKeyDown={(event: KeyboardEvent<HTMLElement>) => handleKeyDown(event, item.id)}
               ref={setItemRef}
               to={item.to}
-            />
+            >
+              {item.label}
+            </LinkComponent>
           );
         }
 
         return (
           <button
             key={item.id}
-            {...commonProps}
             ref={setItemRef}
             type="button"
+            className={itemClassName}
+            role={isTablist ? 'tab' : undefined}
+            id={isTablist ? itemId : undefined}
+            data-testid={item.testId}
+            aria-label={item.ariaLabel}
+            aria-selected={isTablist ? isActive : undefined}
+            aria-controls={isTablist ? item.ariaControls : undefined}
+            aria-pressed={!isTablist ? isActive : undefined}
+            tabIndex={isTablist ? (isActive && !isDisabled ? 0 : -1) : undefined}
+            title={item.title}
             disabled={isDisabled}
             aria-disabled={isDisabled || undefined}
-          />
+            onClick={handleClick}
+            onKeyDown={
+              isTablist
+                ? (event: KeyboardEvent<HTMLElement>) => handleKeyDown(event, item.id)
+                : undefined
+            }
+          >
+            {item.label}
+          </button>
         );
       })}
     </div>

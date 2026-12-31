@@ -14,6 +14,8 @@ var ErrCommitUncertain = errors.New("dead letter commit outcome uncertain")
 
 type Repository interface {
 	Insert(ctx context.Context, payload string, errText string) error
+	MaxID(ctx context.Context) (int64, error)
+	ExistsAfterID(ctx context.Context, afterID int64, payload string, errText string) (bool, error)
 	ExistsSince(ctx context.Context, payload string, errText string, sinceMS int64) (bool, error)
 	Count(ctx context.Context) (int64, error)
 }
@@ -50,6 +52,26 @@ func (r *repository) Insert(ctx context.Context, payload string, errText string)
 		return errors.Join(ErrCommitUncertain, err)
 	}
 	return nil
+}
+
+func (r *repository) MaxID(ctx context.Context) (int64, error) {
+	var maxID int64
+	if err := r.db.QueryRowContext(ctx, `select coalesce(max(id), 0) from dead_letter_events`).Scan(&maxID); err != nil {
+		return 0, err
+	}
+	return maxID, nil
+}
+
+func (r *repository) ExistsAfterID(ctx context.Context, afterID int64, payload string, errText string) (bool, error) {
+	var exists int
+	err := r.db.QueryRowContext(
+		ctx,
+		`select exists(select 1 from dead_letter_events where id > ? and payload = ? and error = ?)`,
+		afterID,
+		payload,
+		errText,
+	).Scan(&exists)
+	return exists == 1, err
 }
 
 func (r *repository) ExistsSince(ctx context.Context, payload string, errText string, sinceMS int64) (bool, error) {

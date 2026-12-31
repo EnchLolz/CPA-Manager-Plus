@@ -86,8 +86,10 @@ func TestBoundedHistoricalUsagePropagatesSQLError(t *testing.T) {
 func seedBoundedRestampTest(t *testing.T, db *sql.DB, nonLeadingPK bool) {
 	t.Helper()
 	for _, group := range stateARestampGroups() {
+		oldRev := group.revisionFor("old")
+		newRev := group.revisionFor("new")
 		execBoundedPriceTest(t, db, "create table "+group.stateTable+"(rollup_name text primary key, schema_version integer, status text, structure_revision text, updated_at_ms integer)")
-		execBoundedPriceTest(t, db, "insert into "+group.stateTable+" values (?, ?, 'ready', 'old', 0)", group.rollupName, group.schema)
+		execBoundedPriceTest(t, db, "insert into "+group.stateTable+" values (?, ?, 'ready', ?, 0)", group.rollupName, group.schema, oldRev)
 		for _, table := range group.tables {
 			primaryKey := "structure_revision, k"
 			if nonLeadingPK {
@@ -95,7 +97,7 @@ func seedBoundedRestampTest(t *testing.T, db *sql.DB, nonLeadingPK bool) {
 			}
 			execBoundedPriceTest(t, db, "create table "+table.name+"(structure_revision text, k integer, calls integer, primary key("+primaryKey+"))")
 			execBoundedPriceTest(t, db, "create index "+table.index+" on "+table.name+"(structure_revision, k)")
-			execBoundedPriceTest(t, db, "insert into "+table.name+" values ('old', 1, 3), ('new', 1, 99)")
+			execBoundedPriceTest(t, db, "insert into "+table.name+" values (?, 1, 3), (?, 1, 99)", oldRev, newRev)
 		}
 	}
 }
@@ -109,18 +111,19 @@ func TestBoundedStateARestampSharedBudget(t *testing.T) {
 		failUpdate   bool
 		wantAdvance  bool
 	}{
-		{name: "below total", budget: 7},
-		{name: "exact total", budget: 8, wantAdvance: true},
-		{name: "above total", budget: 9, wantAdvance: true},
-		{name: "deferred secondary index", budget: 8, missingIndex: true, wantAdvance: true},
-		{name: "no eligible last index", budget: 8, missingIndex: true, nonLeadingPK: true},
-		{name: "last update failure", budget: 8, failUpdate: true},
+		{name: "below total", budget: 9},
+		{name: "exact total", budget: 10, wantAdvance: true},
+		{name: "above total", budget: 11, wantAdvance: true},
+		{name: "deferred secondary index", budget: 10, missingIndex: true, wantAdvance: true},
+		{name: "no eligible last index", budget: 10, missingIndex: true, nonLeadingPK: true},
+		{name: "last update failure", budget: 10, failUpdate: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := openBoundedPriceTestDB(t)
 			seedBoundedRestampTest(t, db, tc.nonLeadingPK)
 			groups := stateARestampGroups()
-			last := groups[1].tables[1]
+			lastGroup := groups[len(groups)-1]
+			last := lastGroup.tables[len(lastGroup.tables)-1]
 			if tc.missingIndex {
 				execBoundedPriceTest(t, db, "drop index "+last.index)
 			}
@@ -150,21 +153,23 @@ func TestBoundedStateARestampSharedBudget(t *testing.T) {
 				}
 			}
 			for _, group := range groups {
+				oldRev := group.revisionFor("old")
+				newRev := group.revisionFor("new")
 				var revision string
 				if err := db.QueryRow("select structure_revision from "+group.stateTable+" where rollup_name=?", group.rollupName).Scan(&revision); err != nil {
 					t.Fatal(err)
 				}
-				wantRevision := "old"
+				wantRevision := oldRev
 				if tc.wantAdvance {
-					wantRevision = "new"
+					wantRevision = newRev
 				}
 				if revision != wantRevision {
 					t.Fatalf("%s revision=%q want %q", group.stateTable, revision, wantRevision)
 				}
 				for _, table := range group.tables {
 					var oldRows, newRows, newCalls int
-					query := fmt.Sprintf("select count(case when structure_revision='old' then 1 end), count(case when structure_revision='new' then 1 end), sum(case when structure_revision='new' then calls else 0 end) from %s", table.name)
-					if err := db.QueryRow(query).Scan(&oldRows, &newRows, &newCalls); err != nil {
+					query := fmt.Sprintf("select count(case when structure_revision=? then 1 end), count(case when structure_revision=? then 1 end), sum(case when structure_revision=? then calls else 0 end) from %s", table.name)
+					if err := db.QueryRow(query, oldRev, newRev, newRev).Scan(&oldRows, &newRows, &newCalls); err != nil {
 						t.Fatal(err)
 					}
 					if tc.wantAdvance {
@@ -179,7 +184,6 @@ func TestBoundedStateARestampSharedBudget(t *testing.T) {
 		})
 	}
 }
-
 
 func TestBoundedStateACancellationIsNotBudgetFallback(t *testing.T) {
 	db := openBoundedPriceTestDB(t)
@@ -210,16 +214,17 @@ func TestBoundedStateACancellationIsNotBudgetFallback(t *testing.T) {
 			}
 		})
 	}
-	if err := boundedStateARestampTx(ctx, tx, "old", "new", 123, 8); !errors.Is(err, context.Canceled) {
+	if err := boundedStateARestampTx(ctx, tx, "old", "new", 123, 10); !errors.Is(err, context.Canceled) {
 		t.Fatalf("restamp cancellation: %v", err)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	for _, group := range stateARestampGroups() {
+		wantRev := group.revisionFor("old")
 		var revision string
-		if err := db.QueryRow("select structure_revision from "+group.stateTable+" where rollup_name=?", group.rollupName).Scan(&revision); err != nil || revision != "old" {
-			t.Fatalf("canceled state: revision=%q err=%v", revision, err)
+		if err := db.QueryRow("select structure_revision from "+group.stateTable+" where rollup_name=?", group.rollupName).Scan(&revision); err != nil || revision != wantRev {
+			t.Fatalf("canceled state: revision=%q want %q err=%v", revision, wantRev, err)
 		}
 	}
 }

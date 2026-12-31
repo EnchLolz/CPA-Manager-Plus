@@ -2,63 +2,7 @@
  * Quota constants for API URLs, headers, and theme colors.
  */
 
-import type { AntigravityQuotaGroupDefinition, TypeColorSet } from '@/types';
-
-// Theme colors for type badges — 与 authFiles/constants.ts 保持同步
-export const TYPE_COLORS: Record<string, TypeColorSet> = {
-  qwen: {
-    light: { bg: '#ede5fd', text: '#5530c7' },
-    dark: { bg: '#36208a', text: '#b5a3f0' },
-  },
-  gemini: {
-    light: { bg: '#e3f2fd', text: '#1565c0' },
-    dark: { bg: '#0d47a1', text: '#64b5f6' },
-  },
-  aistudio: {
-    light: { bg: '#f0f2f5', text: '#2f343c' },
-    dark: { bg: '#373c42', text: '#cfd3db' },
-  },
-  claude: {
-    light: { bg: '#fbece4', text: '#c05621' },
-    dark: { bg: '#5e2c14', text: '#e8a882' },
-  },
-  codex: {
-    light: { bg: '#eae7ff', text: '#3538d4' },
-    dark: { bg: '#262395', text: '#b5b0ff' },
-  },
-  kimi: {
-    light: { bg: '#dce8ff', text: '#0560cf' },
-    dark: { bg: '#003880', text: '#70b5ff' },
-  },
-  antigravity: {
-    light: { bg: '#e0f7fa', text: '#006064' },
-    dark: { bg: '#004d40', text: '#80deea' },
-  },
-  xai: {
-    light: { bg: '#f3f4f6', text: '#111827', border: '1px solid #d1d5db' },
-    dark: { bg: '#111827', text: '#f9fafb', border: '1px solid #374151' },
-  },
-  devin: {
-    light: { bg: '#e8f4ff', text: '#155e9b' },
-    dark: { bg: '#123b5d', text: '#8dc9f5' },
-  },
-  iflow: {
-    light: { bg: '#f5e3fc', text: '#9025c8' },
-    dark: { bg: '#521490', text: '#d49cf5' },
-  },
-  vertex: {
-    light: { bg: '#e4edfd', text: '#2b5fbc' },
-    dark: { bg: '#1a3d80', text: '#89b3f7' },
-  },
-  empty: {
-    light: { bg: '#f5f5f5', text: '#616161' },
-    dark: { bg: '#424242', text: '#bdbdbd' },
-  },
-  unknown: {
-    light: { bg: '#f0f0f0', text: '#666666', border: '1px dashed #999999' },
-    dark: { bg: '#3a3a3a', text: '#aaaaaa', border: '1px dashed #666666' },
-  },
-};
+import type { AntigravityQuotaGroupDefinition } from '@/types';
 
 // Antigravity API configuration
 export const ANTIGRAVITY_QUOTA_SUMMARY_URLS = [
@@ -154,10 +98,20 @@ export const CLAUDE_PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile';
 
 export const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 
+// The cedar_ember reset program is opt-in and read by a separate request, so the
+// regular usage refresh keeps its original URL and headers.
+export const CLAUDE_RESET_STATUS_URL = `${CLAUDE_USAGE_URL}?cedar_ember=1&skip_spend=1`;
+
 export const CLAUDE_REQUEST_HEADERS = {
   Authorization: 'Bearer $TOKEN$',
   'Content-Type': 'application/json',
   'anthropic-beta': 'oauth-2025-04-20',
+};
+
+// Only the reset-program read and redemption identify as the Claude CLI.
+export const CLAUDE_RESET_REQUEST_HEADERS = {
+  ...CLAUDE_REQUEST_HEADERS,
+  'User-Agent': 'claude-cli/2.1.280 (external, cli)',
 };
 
 export const CLAUDE_USAGE_WINDOW_KEYS = [
@@ -248,13 +202,3 @@ export const XAI_REQUEST_HEADERS = {
   accept: '*/*',
   'user-agent': XAI_GROK_USER_AGENT,
 };
-
-// Devin API configuration
-export const DEVIN_GET_USER_STATUS_URL =
-  'https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus';
-
-export const DEVIN_REQUEST_HEADERS = {
-  'Content-Type': 'application/json',
-  'Connect-Protocol-Version': '1',
-};
-

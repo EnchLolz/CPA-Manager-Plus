@@ -6,10 +6,12 @@ import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
+import { hasOpenDrawer, hasOpenModal } from '@/components/ui/overlayEscapeStack';
 import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
+import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { modelsApi } from '@/services/api';
-import { modelDisplayLabel, type ModelInfo } from '@/utils/models';
+import type { ModelInfo } from '@/utils/models';
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import { getOpenAIModelDiscoveryEntry } from '@/utils/openAIKeyEntries';
 import { buildHeaderObject, hasHeader } from '@/utils/headers';
@@ -17,6 +19,12 @@ import { buildOpenAIModelsEndpoint } from '@/components/providers/utils';
 import type { OpenAIEditOutletContext } from './AiProvidersOpenAIEditLayout';
 import styles from './AiProvidersPage.module.scss';
 import layoutStyles from './AiProvidersEditLayout.module.scss';
+
+// The discovery reset runs whenever discoveryScope changes. Reusing one empty
+// array keeps a reset that changes nothing from becoming a state change: each
+// one keeps React's commit chain alive, and after ~50 the next update is
+// aborted with "Maximum update depth exceeded".
+const EMPTY_DISCOVERED_MODELS: ModelInfo[] = [];
 
 const getErrorMessage = (err: unknown) => {
   if (err instanceof Error) return err.message;
@@ -48,9 +56,9 @@ export function AiProvidersOpenAIModelsPage() {
     if (!filter) return models;
     return models.filter((model) => {
       const name = (model.name || '').toLowerCase();
-      const label = modelDisplayLabel(model).toLowerCase();
+      const alias = (model.alias || '').toLowerCase();
       const desc = (model.description || '').toLowerCase();
-      return name.includes(filter) || label.includes(filter) || desc.includes(filter);
+      return name.includes(filter) || alias.includes(filter) || desc.includes(filter);
     });
   }, [models, search]);
 
@@ -90,7 +98,7 @@ export function AiProvidersOpenAIModelsPage() {
   const modelDiscoveryRequestIdRef = useRef(0);
   useLayoutEffect(() => {
     modelDiscoveryRequestIdRef.current += 1;
-    setModels([]);
+    setModels((prev) => (prev.length === 0 ? prev : EMPTY_DISCOVERED_MODELS));
     setModelsLoaded(false);
     setError('');
     setFetching(false);
@@ -146,6 +154,9 @@ export function AiProvidersOpenAIModelsPage() {
   }, [fetchOpenaiModelDiscovery, form.baseUrl, initialLoading]);
 
   useEffect(() => {
+    // This effect reruns whenever discovery results are replaced, so it must
+    // return the previous selection when nothing changed: writing back
+    // unconditionally would add a state change to every reset.
     const availableNames = new Set(models.map((model) => model.name));
     setSelected((prev) => {
       let changed = false;
@@ -165,18 +176,27 @@ export function AiProvidersOpenAIModelsPage() {
     navigate(-1);
   }, [navigate]);
 
+  const pageTransitionLayer = usePageTransitionLayer();
+  const isCurrentLayer = pageTransitionLayer ? pageTransitionLayer.isCurrentLayer : true;
   const swipeRef = useEdgeSwipeBack({ onBack: handleBack });
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        handleBack();
+      if (
+        !isCurrentLayer ||
+        event.key !== 'Escape' ||
+        event.defaultPrevented ||
+        hasOpenModal() ||
+        hasOpenDrawer()
+      ) {
+        return;
       }
+      event.preventDefault();
+      handleBack();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleBack]);
-
+  }, [handleBack, isCurrentLayer]);
   const toggleSelection = (name: string) => {
     if (configuredModelNames.has(name.toLowerCase())) return;
     setSelected((prev) => {
@@ -320,7 +340,6 @@ export function AiProvidersOpenAIModelsPage() {
             <div className={styles.modelDiscoveryList}>
               {filteredModels.map((model) => {
                 const checked = selected.has(model.name);
-                const discoveryLabel = modelDisplayLabel(model);
                 const alreadyConfigured = configuredModelNames.has(model.name.trim().toLowerCase());
                 return (
                   <SelectionCheckbox
@@ -338,8 +357,8 @@ export function AiProvidersOpenAIModelsPage() {
                         <div className={styles.modelDiscoveryName}>
                           <div className={styles.modelDiscoveryNameText}>
                             {model.name}
-                            {discoveryLabel && (
-                              <span className={styles.modelDiscoveryAlias}>{discoveryLabel}</span>
+                            {model.alias && (
+                              <span className={styles.modelDiscoveryAlias}>{model.alias}</span>
                             )}
                           </div>
                           {alreadyConfigured && (

@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageprojection"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
@@ -415,7 +415,7 @@ func (r *repository) LoadHeaderSnapshots(ctx context.Context, sinceMS int64, lim
 
 func mergeStoredHeaderRows(ctx context.Context, tx *sql.Tx, sinceMS int64, limit int, grouped map[string]headerRow) error {
 	rows, err := tx.QueryContext(ctx, `select
-		stored.snapshot_key, stored.event_id, stored.event_hash, stored.timestamp_ms,
+		`+usageevent.HeaderSnapshotKeySQL("stored.", "''")+`, stored.event_id, stored.event_hash, stored.timestamp_ms,
 		coalesce(usage_event.model, ''),
 		`+usageidentity.SQLRequestAnalyticsModelExpression("usage_event.model", "usage_event.requested_model")+`,
 		coalesce(usage_event.requested_model, ''), coalesce(usage_event.resolved_model, ''),
@@ -451,7 +451,7 @@ func mergeRawHeaderRows(ctx context.Context, tx *sql.Tx, sinceMS, afterID int64,
 			coalesce(auth_index, '') as auth_index,
 			coalesce(account_snapshot, '') as account_snapshot,
 			coalesce(auth_label_snapshot, '') as auth_label_snapshot,
-			coalesce(nullif(auth_provider_snapshot, ''), provider, '') as auth_provider_snapshot,
+			coalesce(nullif(trim(auth_provider_snapshot), ''), provider, '') as auth_provider_snapshot,
 			coalesce(auth_account_id_snapshot, '') as auth_account_id_snapshot,
 			coalesce(auth_project_id_snapshot, '') as auth_project_id_snapshot,
 			coalesce(source, '') as source,
@@ -498,7 +498,7 @@ func mergeRawHeaderRows(ctx context.Context, tx *sql.Tx, sinceMS, afterID int64,
 		header_error_code, header_trace_id
 	from ranked where rn = 1
 	order by timestamp_ms desc, id desc
-		limit ?`, usageprojection.SnapshotKeyExpression(""))
+		limit ?`, usageevent.HeaderSnapshotKeySQL("", "provider"))
 	rows, err := tx.QueryContext(ctx, query, afterID, sinceMS, limit)
 	if err != nil {
 		return err

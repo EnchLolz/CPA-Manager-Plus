@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { buildRealtimeSourceDisplay } from '@/features/monitoring/realtimeSourceDisplay';
+import { resolveAccountDisplayText } from '@/features/monitoring/accountOverviewState';
 import type { MonitoringAuthMeta } from './types';
 import type { ModelPrice, UsageDetailWithEndpoint } from '@/utils/usage';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
 import { sha256Hex } from '@/utils/apiKeyHash';
 import { buildEventRows } from './eventRows';
+import { buildAccountRows } from './rowBuilders';
 
 const buildRows = (
   overrides: Partial<UsageDetailWithEndpoint> = {},
@@ -197,6 +199,18 @@ describe('buildEventRows', () => {
     expect(row.searchText).toContain('resolved-deepseek-v4-flash');
   });
 
+  it('preserves response model on the realtime row without adding it to search text', () => {
+    const [row] = buildRows({
+      __modelName: 'gemini-4-neon',
+      __requestedModel: 'gemini-4-neon-high',
+      __resolvedModel: 'gemini-4-neon-high',
+      __responseModel: 'gemini-4-neon',
+    });
+
+    expect(row.responseModel).toBe('gemini-4-neon');
+    expect(row.searchText).toContain('gemini-4-neon-high');
+  });
+
   it('keeps downstream request metadata searchable', () => {
     const [row] = buildRows({
       client_ip: '192.0.2.10',
@@ -210,27 +224,6 @@ describe('buildEventRows', () => {
     expect(row.searchText).toContain('192.0.2.10');
     expect(row.searchText).toContain('198.51.100.8');
     expect(row.searchText).toContain('test-client/1.0');
-  });
-
-  it('populates request metadata fields on row without leaking new tokens into searchText', () => {
-    const [row] = buildRows({
-      __responseModel: 'gpt-4o-mini',
-      session_id: 'secret-session-id-999',
-      parent_session_id: 'parent-secret-session-888',
-      access_token_sha256: 'sha256-secret-hash-777',
-      generate: true,
-      stream: false,
-    });
-
-    expect(row.responseModel).toBe('gpt-4o-mini');
-    expect(row.sessionId).toBe('secret-session-id-999');
-    expect(row.parentSessionId).toBe('parent-secret-session-888');
-    expect(row.accessTokenSha256).toBe('sha256-secret-hash-777');
-    expect(row.generate).toBe(true);
-    expect(row.stream).toBe(false);
-    expect(row.searchText).not.toContain('secret-session-id-999');
-    expect(row.searchText).not.toContain('parent-secret-session-888');
-    expect(row.searchText).not.toContain('sha256-secret-hash-777');
   });
 
   it('keeps response header diagnostics searchable', () => {
@@ -407,7 +400,14 @@ describe('buildEventRows', () => {
     });
 
     const [claudeRow] = buildEventRows(
-      [{ ...events[0], auth_label_snapshot: 'claude', auth_provider_snapshot: 'claude', provider: 'claude' }],
+      [
+        {
+          ...events[0],
+          auth_label_snapshot: 'claude',
+          auth_provider_snapshot: 'claude',
+          provider: 'claude',
+        },
+      ],
       new Map(),
       new Map(),
       sourceInfoMap,
@@ -629,57 +629,34 @@ describe('buildEventRows', () => {
     expect(hashedRow.source).toBe(legacyRow.source);
   });
 
-  it('preserves underlying row contract while displaying credential account for unknown provider (#686)', () => {
-    const authMetaMap = new Map<string, MonitoringAuthMeta>([
-      [
-        'workbuddy-auth-1',
+  it('prefers configured resolvedSourceName over opaque historical snapshots across realtime and account views while preserving real human snapshots and multi-key disambiguation', () => {
+    const singleKey = 'sk-proj-codex-opaque-snapshot-test-key-1234567890';
+    const singleHashedKey = sha256Hex(singleKey);
+    const multiKeyOne = 'sk-proj-codex-multi-opaque-key-one-11111111aaaa';
+    const multiKeyTwo = 'sk-proj-codex-multi-opaque-key-two-22222222bbbb';
+    const multiHashedKeyOne = sha256Hex(multiKeyOne);
+
+    const sourceInfoMap = buildSourceInfoMap({
+      codexApiKeys: [
         {
-          authIndex: 'workbuddy-auth-1',
-          label: 'workbuddy',
-          account: 'marscosmo',
-          provider: 'workbuddy',
-          status: 'active',
-          disabled: false,
-          unavailable: false,
-          runtimeOnly: false,
-          planType: '-',
-          updatedAt: '',
+          name: 'Configured Codex Pool',
+          prefix: 'shared-prefix',
+          apiKey: singleKey,
+          baseUrl: 'https://api.codex-pool.example/v1',
+          authIndex: 'live-codex-idx',
+        },
+        {
+          apiKey: multiKeyOne,
+          baseUrl: 'https://relay.example.com/v1',
+          authIndex: 'live-multi-1',
+        },
+        {
+          apiKey: multiKeyTwo,
+          baseUrl: 'https://relay.example.com/v1',
+          authIndex: 'live-multi-2',
         },
       ],
-    ]);
-
-    const [row] = buildEventRows(
-      [
-        {
-          timestamp: '2026-05-19T10:00:00Z',
-          source: 'workbuddy',
-          auth_index: 'workbuddy-auth-1',
-          account_snapshot: 'marscosmo',
-          auth_label_snapshot: 'workbuddy',
-          auth_provider_snapshot: 'workbuddy',
-          provider: 'workbuddy',
-          latency_ms: 1000,
-          tokens: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
-          failed: false,
-          __modelName: 'claude-3-7-sonnet',
-          __endpoint: 'POST /v1/messages',
-          __endpointMethod: 'POST',
-          __endpointPath: '/v1/messages',
-          __timestampMs: Date.parse('2026-05-19T10:00:00Z'),
-        },
-      ],
-      authMetaMap,
-      new Map(),
-      buildSourceInfoMap({}),
-      new Map(),
-      {},
-      new Map()
-    );
-
-    expect(row.provider).toBe('workbuddy');
-    expect(row.channel).toBe('workbuddy');
-    expect(row.source).toBe('workbuddy');
-    expect(row.account).toBe('marscosmo');
+    });
 
     const t = ((key: string) => {
       if (key === 'monitoring.filter_provider') return 'Provider';
@@ -688,11 +665,205 @@ describe('buildEventRows', () => {
       return key;
     }) as Parameters<typeof buildRealtimeSourceDisplay>[1];
 
-    const display = buildRealtimeSourceDisplay(row, t);
+    for (const opaqueSnapshot of [
+      `h:${'1234567890abcdef'.repeat(4)}`,
+      'k:0123456789abcdef',
+      'm:sk-p...7890',
+    ]) {
+      const [row] = buildEventRows(
+        [
+          {
+            timestamp: '2026-05-19T10:00:00Z',
+            source: `h:${singleHashedKey}`,
+            source_hash: singleHashedKey,
+            auth_index: 'stale-missing-auth-idx',
+            account_snapshot: opaqueSnapshot,
+            auth_label_snapshot: opaqueSnapshot,
+            auth_provider_snapshot: 'codex',
+            latency_ms: 1000,
+            tokens: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
+            failed: false,
+            __modelName: 'gpt-5.4',
+            __endpoint: 'POST /v1/chat/completions',
+            __endpointMethod: 'POST',
+            __endpointPath: '/v1/chat/completions',
+            __timestampMs: Date.parse('2026-05-19T10:00:00Z'),
+          },
+        ],
+        new Map(),
+        new Map(),
+        sourceInfoMap,
+        new Map(),
+        {},
+        new Map()
+      );
 
-    expect(display.primary).toBe('marscosmo');
-    expect(display.meta).toBe('Provider: workbuddy');
-    expect(row.searchText).toContain('workbuddy');
-    expect(row.searchText).toContain('marscosmo');
+      expect(row.source).toBe('Configured Codex Pool');
+      expect(row.sourceMasked).toBe('Configured Codex Pool');
+      expect(row.account).toBe('Configured Codex Pool');
+      expect(row.accountMasked).toBe('Configured Codex Pool');
+      expect(row.authLabel).toBe('Configured Codex Pool');
+      expect(row.accountIdentity).toBe(opaqueSnapshot);
+      expect(row.authLabelIdentity).toBe(opaqueSnapshot);
+
+      const realtimeDisplay = buildRealtimeSourceDisplay(row, t, 'masked');
+      expect(realtimeDisplay.primary).toBe('Configured Codex Pool');
+      expect(realtimeDisplay.meta).toBe('Provider: codex');
+
+      const [accountRow] = buildAccountRows([row]);
+      const accountDisplay = resolveAccountDisplayText(accountRow, 'masked');
+      expect(accountDisplay.primary).toBe('Configured Codex Pool');
+      expect(accountDisplay.secondary).toBe('codex');
+    }
+
+    const [multiKeyRow] = buildEventRows(
+      [
+        {
+          timestamp: '2026-05-19T10:00:00Z',
+          source: `h:${multiHashedKeyOne}`,
+          source_hash: multiHashedKeyOne,
+          auth_index: '',
+          account_snapshot: 'k:0123456789abcdef',
+          auth_label_snapshot: 'm:sk-p...aaaa',
+          auth_provider_snapshot: 'codex',
+          latency_ms: 1000,
+          tokens: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
+          failed: false,
+          __modelName: 'gpt-5.4',
+          __endpoint: 'POST /v1/chat/completions',
+          __endpointMethod: 'POST',
+          __endpointPath: '/v1/chat/completions',
+          __timestampMs: Date.parse('2026-05-19T10:00:00Z'),
+        },
+      ],
+      new Map(),
+      new Map(),
+      sourceInfoMap,
+      new Map(),
+      {},
+      new Map()
+    );
+    expect(multiKeyRow.source).toBe('relay.example.com #1');
+    expect(buildRealtimeSourceDisplay(multiKeyRow, t, 'masked').primary).toBe(
+      'relay.example.com #1'
+    );
+
+    const [humanSnapshotRow] = buildEventRows(
+      [
+        {
+          timestamp: '2026-05-19T10:00:00Z',
+          source: 't:shared-prefix',
+          auth_index: 'rotated-out-idx',
+          account_snapshot: 'Legacy Dedicated Relay',
+          auth_label_snapshot: 'Legacy Dedicated Relay',
+          auth_provider_snapshot: 'codex',
+          latency_ms: 1000,
+          tokens: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
+          failed: false,
+          __modelName: 'gpt-5.4',
+          __endpoint: 'POST /v1/chat/completions',
+          __endpointMethod: 'POST',
+          __endpointPath: '/v1/chat/completions',
+          __timestampMs: Date.parse('2026-05-19T10:00:00Z'),
+        },
+      ],
+      new Map(),
+      new Map(),
+      sourceInfoMap,
+      new Map(),
+      {},
+      new Map()
+    );
+    expect(humanSnapshotRow.source).toBe('Legacy Dedicated Relay');
+    expect(humanSnapshotRow.account).toBe('Legacy Dedicated Relay');
+    expect(buildRealtimeSourceDisplay(humanSnapshotRow, t, 'masked').primary).toBe(
+      'Legacy Dedicated Relay'
+    );
+  });
+
+  it('adds Gemini reasoning tokens to the derived total when the model is a custom alias with auth_type', () => {
+    const [row] = buildRows({
+      __modelName: 'my-alias',
+      auth_type: 'gemini',
+      tokens: {
+        input_tokens: 100,
+        output_tokens: 50,
+        reasoning_tokens: 30,
+      },
+    });
+
+    expect(row.totalTokens).toBe(180);
+  });
+
+  it('does not add reasoning tokens to the derived total for included models', () => {
+    const [openaiRow] = buildRows({
+      __modelName: 'gpt-5',
+      tokens: { input_tokens: 100, output_tokens: 50, reasoning_tokens: 30 },
+    });
+    const [claudeRow] = buildRows({
+      __modelName: 'claude-sonnet-4-5',
+      tokens: { input_tokens: 100, output_tokens: 50, reasoning_tokens: 30 },
+    });
+
+    expect(openaiRow.totalTokens).toBe(150);
+    expect(claudeRow.totalTokens).toBe(150);
+  });
+
+  it('includes Gemini reasoning tokens in totalCost without double-charging Claude or OpenAI', () => {
+    const prices = {
+      'gemini-2.5-pro': { prompt: 1.25, completion: 10, cache: 0.3125 },
+      'my-alias': { prompt: 1.25, completion: 10, cache: 0.3125 },
+      'gpt-5': { prompt: 1.25, completion: 10, cache: 0.3125 },
+      'claude-sonnet-4-5': { prompt: 1.25, completion: 10, cache: 0.3125 },
+    };
+
+    const [geminiByName] = buildRows(
+      {
+        __modelName: 'gemini-2.5-pro',
+        tokens: { input_tokens: 100, output_tokens: 10, reasoning_tokens: 10 },
+      },
+      prices
+    );
+    const [geminiByResolvedModel] = buildRows(
+      {
+        __modelName: 'my-alias',
+        __resolvedModel: 'gemini-2.5-pro',
+        auth_type: 'gemini',
+        tokens: { input_tokens: 100, output_tokens: 10, reasoning_tokens: 10 },
+      },
+      prices
+    );
+    const [unresolvedAlias] = buildRows(
+      {
+        __modelName: 'my-alias',
+        auth_type: 'gemini',
+        tokens: { input_tokens: 100, output_tokens: 10, reasoning_tokens: 10 },
+      },
+      prices
+    );
+    const [openaiRow] = buildRows(
+      {
+        __modelName: 'gpt-5',
+        auth_type: 'gemini',
+        tokens: { input_tokens: 100, output_tokens: 10, reasoning_tokens: 10 },
+      },
+      prices
+    );
+    const [claudeRow] = buildRows(
+      {
+        __modelName: 'claude-sonnet-4-5',
+        tokens: { input_tokens: 100, output_tokens: 10, reasoning_tokens: 10 },
+      },
+      prices
+    );
+
+    // 100 input * 1.25 + 20 output/reasoning * 10 -> 325 micros.
+    expect(Math.round(geminiByName.totalCost * 1_000_000)).toBe(325);
+    expect(Math.round(geminiByResolvedModel.totalCost * 1_000_000)).toBe(325);
+    // Unresolved non-gemini alias matches Go pricing.CostForModel (225 micros) while derived total still uses auth_type.
+    expect(Math.round(unresolvedAlias.totalCost * 1_000_000)).toBe(225);
+    // Reasoning already inside output for OpenAI/Claude: 100 * 1.25 + 10 * 10 = 225 micros.
+    expect(Math.round(openaiRow.totalCost * 1_000_000)).toBe(225);
+    expect(Math.round(claudeRow.totalCost * 1_000_000)).toBe(225);
   });
 });

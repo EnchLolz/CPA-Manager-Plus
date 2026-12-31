@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
@@ -15,6 +16,7 @@ var (
 	ErrHourlyIdentityRepairSourceIncomplete  = usageaggregate.ErrHourlyIdentityRepairSourceIncomplete
 	ErrHourlyIdentityRepairNotReady          = usageaggregate.ErrHourlyIdentityRepairNotReady
 	ErrHourlyIdentityRepairMaintenanceLocked = usageaggregate.ErrHourlyIdentityRepairMaintenanceLocked
+	ErrHourlyIdentityRepairTrialHoldActive   = errors.New("usage hourly identity repair paused for upgrade trial verification")
 )
 
 type HourlyIdentityRepairOptions = store.UsageHourlyIdentityRepairOptions
@@ -34,6 +36,12 @@ func (s *Service) RepairHourlyIdentity(
 	}
 
 	if !validated.DryRun {
+		done, blocked := middleware.BeginBackgroundMutation()
+		if blocked {
+			return HourlyIdentityRepairResult{}, ErrHourlyIdentityRepairTrialHoldActive
+		}
+		defer done()
+
 		if !s.repairMu.TryLock() {
 			return HourlyIdentityRepairResult{}, fmt.Errorf(
 				"%w: %w",

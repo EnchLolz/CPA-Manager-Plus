@@ -220,36 +220,114 @@ describe('account credential mutation markers', () => {
     ).toBe(false);
   });
 
-  it('normalizes muse to meta and recognizes new Meta credential evidence after OAuth', () => {
-    const existing = [
+  it('matches credentials across multi-entry plugin candidate providers when baseline covers all candidates', () => {
+    const baselineFiles = [
       {
-        id: 'runtime-meta-1',
-        name: 'meta-1.json',
-        provider: 'meta',
-        authIndex: 'auth-1',
+        id: 'runtime-wb-old',
+        name: 'workbuddy-old.json',
+        provider: 'workbuddy',
+        authIndex: 'auth-wb-old',
+        account_id: 'wb-account-1',
       },
     ] as AuthFileItem[];
-    const baseline = createAccountCredentialMutationBaseline(existing, 'muse');
-    expect(baseline?.provider).toBe('meta');
+    const baseline = createAccountCredentialMutationBaseline(
+      baselineFiles,
+      'workbuddy',
+      ['workbuddy', 'workbuddy-ai']
+    );
+    expect(baseline).toEqual({
+      provider: 'workbuddy',
+      providers: ['workbuddy', 'workbuddy-ai'],
+      credentials: [
+        {
+          identityKey: JSON.stringify(['workbuddy', 'wb-account-1', 'workbuddy-old.json', 'runtime-wb-old', 'auth-wb-old']),
+          credentialRefreshAtMs: 0,
+          updatedAtMs: 0,
+          statusMessage: '',
+        },
+      ],
+    });
 
     const marker = recordAccountCredentialMutationMarker({
       connectionFingerprint: 'connection-a',
-      provider: 'muse',
+      provider: 'workbuddy',
+      matchProviders: ['workbuddy', 'workbuddy-ai'],
       baseline,
       requireObservedMutation: true,
       createdAtMs: Date.now(),
     });
-    expect(marker?.provider).toBe('meta');
+    expect(marker?.providers).toEqual(['workbuddy', 'workbuddy-ai']);
 
-    const newCredential = {
-      id: 'runtime-meta-2',
-      name: 'meta-2.json',
-      provider: 'meta',
-      authIndex: 'auth-2',
+    // Existing baseline workbuddy credential alone is not a new mutation.
+    expect(hasAccountCredentialMutationEvidence(marker!, baselineFiles)).toBe(false);
+
+    // A new credential saved under primary 'workbuddy' after workbuddy-ai OAuth matches.
+    const newPrimaryFile = {
+      id: 'runtime-wb-new',
+      name: 'workbuddy-new.json',
+      provider: 'workbuddy',
+      authIndex: 'auth-wb-new',
+      account_id: 'wb-account-2',
     } as AuthFileItem;
+    expect(resolveAccountCredentialMutationFiles(marker!, [...baselineFiles, newPrimaryFile])).toEqual([
+      newPrimaryFile,
+    ]);
 
-    expect(hasAccountCredentialMutationEvidence(marker!, existing)).toBe(false);
-    expect(hasAccountCredentialMutationEvidence(marker!, [...existing, newCredential])).toBe(true);
-    expect(resolveAccountCredentialMutationFiles(marker!, [...existing, newCredential])).toEqual([newCredential]);
+    // A new credential saved directly under 'workbuddy-ai' also matches.
+    const newEntryFile = {
+      id: 'runtime-wb-ai-new',
+      name: 'workbuddy-ai-new.json',
+      provider: 'workbuddy-ai',
+      authIndex: 'auth-wb-ai-new',
+      account_id: 'wb-ai-account-1',
+    } as AuthFileItem;
+    expect(resolveAccountCredentialMutationFiles(marker!, [...baselineFiles, newEntryFile])).toEqual([
+      newEntryFile,
+    ]);
+
+    // Fails closed if baseline did not cover every candidate provider in matchProviders.
+    const singleBaseline = createAccountCredentialMutationBaseline(baselineFiles, 'workbuddy-ai');
+    expect(
+      recordAccountCredentialMutationMarker({
+        connectionFingerprint: 'connection-a',
+        provider: 'workbuddy',
+        matchProviders: ['workbuddy', 'workbuddy-ai'],
+        baseline: singleBaseline,
+        requireObservedMutation: true,
+        createdAtMs: Date.now(),
+      })
+    ).toBeNull();
+  });
+
+  it('normalizes mixed-case provider candidates case-insensitively and rejects control characters', () => {
+    const baseline = createAccountCredentialMutationBaseline(
+      [],
+      '  ZCode-Zai  ',
+      ['ZCODE-ZAI', 'ZCode-Quota', 'zcode-zai']
+    );
+    expect(baseline).toEqual({
+      provider: 'zcode-zai',
+      providers: ['zcode-zai', 'zcode-quota'],
+      credentials: [],
+    });
+
+    const marker = recordAccountCredentialMutationMarker({
+      connectionFingerprint: 'connection-a',
+      provider: '  ZCODE-ZAI ',
+      matchProviders: ['zcode-zai', 'ZCODE-QUOTA'],
+      baseline,
+      requireObservedMutation: true,
+      createdAtMs: Date.now(),
+    });
+    expect(marker?.provider).toBe('zcode-zai');
+    expect(marker?.providers).toEqual(['zcode-zai', 'zcode-quota']);
+
+    expect(
+      recordAccountCredentialMutationMarker({
+        connectionFingerprint: 'connection-a',
+        provider: 'bad\nprovider',
+        createdAtMs: Date.now(),
+      })
+    ).toBeNull();
   });
 });

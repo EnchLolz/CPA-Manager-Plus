@@ -237,12 +237,18 @@ function AccountQuotaPanel({
   const renderQuotaWindows = (windows: AccountQuotaWindow[], entry: AccountQuotaEntry) => (
     <div className={styles.quotaWindowList}>
       {windows.map((window) => {
-        const percentLabel =
-          window.remainingPercent === null ? '--' : `${Math.round(window.remainingPercent)}%`;
+        const isMetricOnly = window.remainingPercent === null && Boolean(window.usageLabel?.trim());
+        const valueLabel = isMetricOnly
+          ? window.usageLabel!.trim()
+          : window.remainingPercent === null
+            ? '--'
+            : `${Math.round(window.remainingPercent)}%`;
         const barStyle =
           window.remainingPercent === null
             ? undefined
             : { width: `${Math.max(0, Math.min(100, window.remainingPercent))}%` };
+        const hasResetInfo =
+          window.resetAtMs !== null || (Boolean(window.resetLabel) && window.resetLabel !== '-');
 
         return (
           <div key={window.id} className={styles.quotaWindowRow}>
@@ -251,15 +257,21 @@ function AccountQuotaPanel({
                 <span>{window.label}</span>
                 {renderQuotaInfo(entry, window.label)}
               </span>
-              <strong>{percentLabel}</strong>
+              <strong>{valueLabel}</strong>
             </div>
-            <div className={styles.quotaProgressTrack}>
-              <span className={styles.quotaProgressBar} style={barStyle} />
-            </div>
-            <div className={styles.quotaWindowMeta}>
-              <small>{`${t('monitoring.account_quota_reset_at')}: ${formatAccountQuotaResetDisplay(window.resetAtMs, window.resetLabel)}`}</small>
-              {window.usageLabel ? <small>{window.usageLabel}</small> : null}
-            </div>
+            {isMetricOnly ? null : (
+              <div className={styles.quotaProgressTrack}>
+                <span className={styles.quotaProgressBar} style={barStyle} />
+              </div>
+            )}
+            {!isMetricOnly || hasResetInfo ? (
+              <div className={styles.quotaWindowMeta}>
+                {hasResetInfo || !isMetricOnly ? (
+                  <small>{`${t('monitoring.account_quota_reset_at')}: ${formatAccountQuotaResetDisplay(window.resetAtMs, window.resetLabel)}`}</small>
+                ) : null}
+                {!isMetricOnly && window.usageLabel ? <small>{window.usageLabel}</small> : null}
+              </div>
+            ) : null}
           </div>
         );
       })}

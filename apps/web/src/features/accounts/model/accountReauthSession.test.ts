@@ -134,4 +134,71 @@ describe('accountReauthSession', () => {
       readCompletedAccountReauthResultKeys('connection-a', storage, 25 * 60 * 60 * 1_000)
     ).toEqual(new Set());
   });
+
+  it('completes a reauth session using candidate credential providers for multi-entry plugins', () => {
+    const storage = createStorage();
+    beginAccountOAuthReauthSession(
+      {
+        connectionFingerprint: 'connection-a',
+        oauthProvider: 'workbuddy',
+        resultKeys: ['wb-result-1'],
+        createdAtMs: 1_000,
+        sessionId: 'session-wb',
+      },
+      storage
+    );
+
+    expect(
+      completeAccountOAuthReauthSessionFromSearch(
+        '?accountReauth=session-wb',
+        ['workbuddy-ai', 'workbuddy'],
+        'connection-a',
+        storage,
+        2_000
+      )
+    ).toBe(true);
+    expect(readCompletedAccountReauthResultKeys('connection-a', storage, 2_500)).toEqual(
+      new Set(['wb-result-1'])
+    );
+  });
+
+  it('normalizes mixed-case provider candidates and rejects control characters', () => {
+    const storage = createStorage();
+    const sessionId = beginAccountOAuthReauthSession(
+      {
+        connectionFingerprint: 'connection-a',
+        oauthProvider: '  WorkBuddy  ',
+        resultKeys: ['wb-case-1'],
+        createdAtMs: 1_000,
+        sessionId: 'session-wb-case',
+      },
+      storage
+    );
+    expect(sessionId).toBe('session-wb-case');
+    expect(
+      beginAccountOAuthReauthSession(
+        {
+          connectionFingerprint: 'connection-a',
+          oauthProvider: 'bad\nprovider',
+          resultKeys: ['bad-key'],
+          createdAtMs: 1_000,
+          sessionId: 'session-bad',
+        },
+        storage
+      )
+    ).toBeNull();
+
+    expect(
+      completeAccountOAuthReauthSessionFromSearch(
+        '?accountReauth=session-wb-case',
+        ['WORKBUDDY-AI', ' workbuddy '],
+        'connection-a',
+        storage,
+        2_000
+      )
+    ).toBe(true);
+    expect(readCompletedAccountReauthResultKeys('connection-a', storage, 2_500)).toEqual(
+      new Set(['wb-case-1'])
+    );
+  });
 });

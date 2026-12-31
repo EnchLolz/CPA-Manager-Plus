@@ -21,6 +21,7 @@ export interface AccountCredentialMutationMarker {
   id: string;
   connectionFingerprint: string;
   provider: string;
+  providers?: string[];
   createdAtMs: number;
   requireObservedMutation: boolean;
   baseline?: AccountCredentialMutationBaseline;
@@ -35,9 +36,9 @@ export interface AccountCredentialMutationEvidence {
 
 export interface AccountCredentialMutationBaseline {
   provider: string;
+  providers?: string[];
   credentials: AccountCredentialMutationEvidence[];
 }
-
 interface StoredAccountCredentialMutationMarkers {
   version: number;
   markers: AccountCredentialMutationMarker[];
@@ -46,14 +47,36 @@ interface StoredAccountCredentialMutationMarkers {
 let memoryMarkers: AccountCredentialMutationMarker[] = [];
 let markerSequence = 0;
 
+const hasControlCharacter = (value: string): boolean => {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+};
+
 const normalizeProvider = (value: string): string => {
+  if (typeof value !== 'string') return '';
   const provider = value.trim().toLowerCase().replace(/_/g, '-');
+  if (!provider || hasControlCharacter(provider)) return '';
   if (provider === 'x-ai' || provider === 'grok') return 'xai';
   if (provider === 'anthropic') return 'claude';
-  if (provider === 'muse') return 'meta';
   return provider;
 };
 
+const normalizeProviders = (
+  primaryProvider: string,
+  matchProviders?: readonly string[]
+): string[] => {
+  const seen = new Set<string>();
+  const normalizedPrimary = normalizeProvider(primaryProvider);
+  if (normalizedPrimary) seen.add(normalizedPrimary);
+  (matchProviders ?? []).forEach((candidate) => {
+    const normalized = normalizeProvider(candidate);
+    if (normalized) seen.add(normalized);
+  });
+  return Array.from(seen);
+};
 const readTimestamp = (value: unknown): number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
 
@@ -91,8 +114,15 @@ const normalizeBaseline = (value: unknown): AccountCredentialMutationBaseline | 
   const record = value as Record<string, unknown>;
   const provider = typeof record.provider === 'string' ? normalizeProvider(record.provider) : '';
   if (!provider || !Array.isArray(record.credentials)) return null;
+  const providers = normalizeProviders(
+    provider,
+    Array.isArray(record.providers)
+      ? record.providers.filter((item): item is string => typeof item === 'string')
+      : undefined
+  );
   return {
     provider,
+    ...(providers.length > 1 ? { providers } : {}),
     credentials: record.credentials
       .map(normalizeEvidence)
       .filter((item): item is AccountCredentialMutationEvidence => item !== null),
@@ -110,11 +140,22 @@ const normalizeMarker = (value: unknown): AccountCredentialMutationMarker | null
   const requireObservedMutation = record.requireObservedMutation === true;
   const baseline = normalizeBaseline(record.baseline);
   if (!id || !connectionFingerprint || !provider || createdAtMs <= 0) return null;
-  if (requireObservedMutation && (!baseline || baseline.provider !== provider)) return null;
+  const providers = normalizeProviders(
+    provider,
+    Array.isArray(record.providers)
+      ? record.providers.filter((item): item is string => typeof item === 'string')
+      : undefined
+  );
+  if (requireObservedMutation) {
+    if (!baseline) return null;
+    const baselineProviderSet = new Set(normalizeProviders(baseline.provider, baseline.providers));
+    if (!providers.every((candidate) => baselineProviderSet.has(candidate))) return null;
+  }
   return {
     id,
     connectionFingerprint,
     provider,
+    ...(providers.length > 1 ? { providers } : {}),
     createdAtMs,
     requireObservedMutation,
     ...(baseline ? { baseline } : {}),
@@ -180,12 +221,14 @@ const saveMarkers = (markers: readonly AccountCredentialMutationMarker[]): void 
 export const recordAccountCredentialMutationMarker = ({
   connectionFingerprint,
   provider,
+  matchProviders,
   createdAtMs = Date.now(),
   baseline,
   requireObservedMutation = false,
 }: {
   connectionFingerprint: string;
   provider: string;
+  matchProviders?: readonly string[];
   createdAtMs?: number;
   baseline?: AccountCredentialMutationBaseline | null;
   requireObservedMutation?: boolean;
@@ -197,17 +240,25 @@ export const recordAccountCredentialMutationMarker = ({
     return null;
   }
   const normalizedBaseline = normalizeBaseline(baseline);
-  if (
-    requireObservedMutation &&
-    (!normalizedBaseline || normalizedBaseline.provider !== normalizedProvider)
-  ) {
-    return null;
+  const providers = normalizeProviders(
+    normalizedProvider,
+    matchProviders ?? normalizedBaseline?.providers
+  );
+  if (requireObservedMutation) {
+    if (!normalizedBaseline) return null;
+    const baselineProviderSet = new Set(
+      normalizeProviders(normalizedBaseline.provider, normalizedBaseline.providers)
+    );
+    if (!providers.every((candidate) => baselineProviderSet.has(candidate))) {
+      return null;
+    }
   }
   markerSequence += 1;
   const marker: AccountCredentialMutationMarker = {
     id: `${normalizedCreatedAtMs.toString(36)}-${markerSequence.toString(36)}`,
     connectionFingerprint: normalizedConnectionFingerprint,
     provider: normalizedProvider,
+    ...(providers.length > 1 ? { providers } : {}),
     createdAtMs: normalizedCreatedAtMs,
     requireObservedMutation,
     ...(normalizedBaseline ? { baseline: normalizedBaseline } : {}),
@@ -218,14 +269,18 @@ export const recordAccountCredentialMutationMarker = ({
 
 export const createAccountCredentialMutationBaseline = (
   files: readonly AuthFileItem[],
-  provider: string
+  provider: string,
+  matchProviders?: readonly string[]
 ): AccountCredentialMutationBaseline | null => {
   const normalizedProvider = normalizeProvider(provider);
   if (!normalizedProvider) return null;
+  const providers = normalizeProviders(normalizedProvider, matchProviders);
+  const providerSet = new Set(providers);
   return {
     provider: normalizedProvider,
+    ...(providers.length > 1 ? { providers } : {}),
     credentials: files
-      .filter((file) => normalizeProvider(readAuthFileStatusProvider(file)) === normalizedProvider)
+      .filter((file) => providerSet.has(normalizeProvider(readAuthFileStatusProvider(file))))
       .map(buildCredentialEvidence),
   };
 };
@@ -235,15 +290,20 @@ export const resolveAccountCredentialMutationFiles = (
   files: readonly AuthFileItem[]
 ): AuthFileItem[] => {
   if (!marker.requireObservedMutation) return [];
-  if (!marker.baseline || marker.baseline.provider !== marker.provider) return [];
+  if (!marker.baseline) return [];
+  const markerProviders = normalizeProviders(marker.provider, marker.providers);
+  const markerProviderSet = new Set(markerProviders);
+  const baselineProviderSet = new Set(
+    normalizeProviders(marker.baseline.provider, marker.baseline.providers)
+  );
+  if (!markerProviders.every((candidate) => baselineProviderSet.has(candidate))) return [];
   const baselineIdentityKeys = new Set(
     marker.baseline.credentials.map((credential) => credential.identityKey)
   );
   return files
-    .filter((file) => normalizeProvider(readAuthFileStatusProvider(file)) === marker.provider)
+    .filter((file) => markerProviderSet.has(normalizeProvider(readAuthFileStatusProvider(file))))
     .filter((file) => !baselineIdentityKeys.has(buildCredentialIdentityKey(file)));
 };
-
 export const hasAccountCredentialMutationEvidence = (
   marker: AccountCredentialMutationMarker,
   files: readonly AuthFileItem[]

@@ -1,4 +1,5 @@
 import type { TFunction } from 'i18next';
+import { AntigravityValidationError } from '@/utils/antigravityErrorLinks';
 import type {
   AntigravityQuotaState,
   AuthFileItem,
@@ -7,11 +8,7 @@ import type {
   CodexQuotaWindow,
   CodexRateLimitResetCredit,
   CredentialScopedQuotaState,
-  DevinQuotaData,
-  DevinQuotaState,
   KimiQuotaState,
-  MetaQuotaData,
-  MetaQuotaState,
   XaiBillingSummary,
   XaiQuotaState,
 } from '@/types';
@@ -24,7 +21,6 @@ import type {
   ClaudeQuotaData,
   CodexQuotaData,
   KimiQuotaData,
-  QuotaFetchContext,
 } from '@/utils/quota';
 import {
   buildCodexQuotaWindows,
@@ -33,20 +29,19 @@ import {
   fetchClaudeQuota,
   fetchCodexQuota,
   fetchCodexQuotaSummary,
-  fetchDevinQuota,
   fetchKimiQuota,
-  fetchMetaQuota,
   fetchXaiQuota,
   filterFreshCodexQuotaWindows,
   findCodexProviderWindowMatch,
   isCodexMainQuotaWindow,
   isCodexMainQuotaModelScope,
   isValidQuotaResetAtMs,
-  parseCodexResetCreditTimestampMs,
-  resolveCodexUsageQuotaScope,
-  resolveCodexPlanType,
-  shouldClearInheritedCodexQuotaProgress,
   mergeCodexResetCreditsEvidence,
+  normalizeStringValue,
+  parseCodexResetCreditTimestampMs,
+  resolveCodexPlanType,
+  resolveCodexUsageQuotaScope,
+  shouldClearInheritedCodexQuotaProgress,
 } from '@/utils/quota';
 import {
   buildObservedCodexQuotaFromHeaderSnapshot,
@@ -64,9 +59,11 @@ import {
   scopeQuotaStateToCredential,
 } from '@/utils/quota/credentialScope';
 
-type QuotaType = 'antigravity' | 'claude' | 'codex' | 'kimi' | 'xai' | 'devin' | 'meta';
+type QuotaType = 'antigravity' | 'claude' | 'codex' | 'kimi' | 'xai';
 
-export type { QuotaFetchContext };
+export interface QuotaFetchContext {
+  isCurrent: () => boolean;
+}
 
 export interface QuotaConfig<TState, TData> {
   type: QuotaType;
@@ -86,13 +83,19 @@ export interface QuotaConfig<TState, TData> {
   ) => Promise<TState>;
   buildLoadingState: (file?: AuthFileItem) => TState;
   buildSuccessState: (data: TData, file?: AuthFileItem, currentState?: TState) => TState;
-  buildErrorState: (message: string, status?: number, file?: AuthFileItem) => TState;
+  buildErrorState: (
+    message: string,
+    status?: number,
+    file?: AuthFileItem,
+    cause?: unknown
+  ) => TState;
   buildFailureState?: (
     message: string,
     status: number | undefined,
     file: AuthFileItem | undefined,
     activeState: TState | undefined,
-    failedAtMs: number
+    failedAtMs: number,
+    cause?: unknown
   ) => TState;
   scopeState?: (file: AuthFileItem, state: TState | undefined) => TState | undefined;
   buildObservedState?: (
@@ -126,13 +129,14 @@ export const buildQuotaFailureState = <TState, TData>(
   status: number | undefined,
   file: AuthFileItem | undefined,
   activeState: TState | undefined,
-  failedAtMs = Date.now()
+  failedAtMs = Date.now(),
+  cause?: unknown
 ): TState => {
   if (config.buildFailureState) {
-    return config.buildFailureState(message, status, file, activeState, failedAtMs);
+    return config.buildFailureState(message, status, file, activeState, failedAtMs, cause);
   }
 
-  const errorState = config.buildErrorState(message, status, file);
+  const errorState = config.buildErrorState(message, status, file, cause);
   if (!activeState || typeof activeState !== 'object') {
     return { ...errorState, failedAtMs } as TState;
   }
@@ -140,14 +144,20 @@ export const buildQuotaFailureState = <TState, TData>(
   // Provider states own the payload shape. Preserve it on a transient refresh
   // failure while replacing only the lifecycle/error metadata from the failed
   // request. This keeps non-Codex windows/groups/rows/billing visible too.
-  return {
+  const merged = {
     ...errorState,
     ...activeState,
     status: 'error',
     error: message,
     errorStatus: status,
     failedAtMs,
-  } as TState;
+  } as Record<string, unknown>;
+  if (errorState && typeof errorState === 'object' && 'validation' in errorState) {
+    merged.validation = (errorState as Record<string, unknown>).validation;
+  } else if ('validation' in merged) {
+    delete merged.validation;
+  }
+  return merged as TState;
 };
 
 type DisplayQuotaState = {
@@ -602,46 +612,73 @@ export type CodexResetCreditExpiryInfo = {
   id: string;
   expiresAt: string;
   expiresAtMs: number;
+  grantedAt: string | null;
   grantedAtMs: number | null;
-  title?: string | null;
-  description?: string | null;
+  title: string | null;
+  description: string | null;
 };
 
 export const getSortedCodexResetCreditExpiries = (
   credits: CodexRateLimitResetCredit[] | undefined,
   nowMs = Date.now()
-): CodexResetCreditExpiryInfo[] =>
-  (credits ?? [])
-    .map((credit) => {
-      const id = typeof credit.id === 'string' ? credit.id.trim() : '';
-      if (!id) return null;
-      const resetType =
-        typeof credit.resetType === 'string' ? credit.resetType.trim().toLowerCase() : '';
-      if (resetType && resetType !== 'codex_rate_limits') return null;
-      const status = typeof credit.status === 'string' ? credit.status.trim().toLowerCase() : '';
-      if (status && status !== 'available') return null;
-      const expiresAt = typeof credit.expiresAt === 'string' ? credit.expiresAt.trim() : '';
-      const expiresAtMs = parseCodexResetCreditTimestampMs(expiresAt);
-      if (expiresAtMs === null || expiresAtMs <= nowMs) return null;
-      const rawGrantedAt = typeof credit.grantedAt === 'string' ? credit.grantedAt.trim() : '';
-      let grantedAtMs: number | null = null;
-      if (rawGrantedAt) {
-        grantedAtMs = parseCodexResetCreditTimestampMs(rawGrantedAt);
-        if (grantedAtMs === null) return null;
-      }
-      const info: CodexResetCreditExpiryInfo = {
-        id,
-        expiresAt,
-        expiresAtMs,
-        grantedAtMs,
-      };
-      if (credit.title !== undefined) info.title = credit.title;
-      if (credit.description !== undefined) info.description = credit.description;
-      return info;
-    })
-    .filter((credit): credit is CodexResetCreditExpiryInfo => Boolean(credit))
-    .sort(compareConsumableCodexResetCredits);
+): CodexResetCreditExpiryInfo[] => {
+  const byId = new Map<string, CodexResetCreditExpiryInfo>();
+  const conflictingIds = new Set<string>();
 
+  for (const credit of credits ?? []) {
+    const id = normalizeStringValue(credit.id);
+    if (!id) continue;
+    if (credit.resetType && credit.resetType.trim().toLowerCase() !== 'codex_rate_limits') {
+      continue;
+    }
+    if (credit.status && credit.status.trim().toLowerCase() !== 'available') {
+      continue;
+    }
+    const expiresAt = normalizeStringValue(credit.expiresAt);
+    const expiresAtMs = expiresAt ? parseCodexResetCreditTimestampMs(expiresAt) : null;
+    if (!expiresAt || expiresAtMs === null || expiresAtMs <= nowMs) {
+      continue;
+    }
+    const grantedAt = normalizeStringValue(credit.grantedAt);
+    let grantedAtMs: number | null = null;
+    if (grantedAt !== null) {
+      grantedAtMs = parseCodexResetCreditTimestampMs(grantedAt);
+      if (grantedAtMs === null) {
+        continue;
+      }
+    }
+
+    const entry: CodexResetCreditExpiryInfo = {
+      id,
+      expiresAt,
+      expiresAtMs,
+      grantedAt,
+      grantedAtMs,
+      title: normalizeStringValue(credit.title),
+      description: normalizeStringValue(credit.description),
+    };
+
+    if (conflictingIds.has(id)) {
+      continue;
+    }
+    const existing = byId.get(id);
+    if (existing) {
+      const same =
+        existing.expiresAtMs === entry.expiresAtMs &&
+        existing.grantedAtMs === entry.grantedAtMs &&
+        existing.title === entry.title &&
+        existing.description === entry.description;
+      if (!same) {
+        byId.delete(id);
+        conflictingIds.add(id);
+      }
+      continue;
+    }
+    byId.set(id, entry);
+  }
+
+  return Array.from(byId.values()).sort(compareConsumableCodexResetCredits);
+};
 export const CLAUDE_CONFIG: QuotaConfig<ClaudeQuotaState, ClaudeQuotaData> = {
   type: 'claude',
   i18nPrefix: 'claude_quota',
@@ -656,6 +693,7 @@ export const CLAUDE_CONFIG: QuotaConfig<ClaudeQuotaState, ClaudeQuotaData> = {
     status: 'success',
     windows: data.windows,
     quotaInventoryObserved: data.quotaInventoryObserved,
+    resetStatus: data.resetStatus,
     extraUsage: data.extraUsage,
     planType: data.planType,
     ...buildQuotaCredentialIdentity(file),
@@ -693,13 +731,16 @@ export const ANTIGRAVITY_CONFIG: QuotaConfig<AntigravityQuotaState, AntigravityQ
     ...buildQuotaCredentialIdentity(file),
     fetchedAtMs: Date.now(),
   }),
-  buildErrorState: (message, status, file) => ({
+  buildErrorState: (message, status, file, cause) => ({
     status: 'error',
     groups: [],
     subscription: null,
     serverTimeOffsetMs: null,
     error: message,
     errorStatus: status,
+    ...(cause instanceof AntigravityValidationError
+      ? { validation: { url: cause.url, kind: cause.actionKind } }
+      : {}),
     ...buildQuotaCredentialIdentity(file),
     failedAtMs: Date.now(),
   }),
@@ -879,82 +920,3 @@ export const XAI_CONFIG: QuotaConfig<XaiQuotaState, XaiBillingSummary> = {
   }),
   scopeState: scopeCredentialQuotaState,
 };
-
-export const DEVIN_CONFIG: QuotaConfig<DevinQuotaState, DevinQuotaData> = {
-  type: 'devin',
-  i18nPrefix: 'devin_quota',
-  fetchQuota: fetchDevinQuota,
-  getStoreKey: getQuotaCredentialStoreKey,
-  buildLoadingState: (file) => ({
-    status: 'loading',
-    windows: [],
-    observedAtMs: null,
-    plan: null,
-    planStartMs: null,
-    planEndMs: null,
-    ...buildQuotaCredentialIdentity(file),
-  }),
-  buildSuccessState: (data, file) => ({
-    status: 'success',
-    windows: data.windows,
-    observedAtMs: data.observedAtMs,
-    plan: data.plan,
-    planStartMs: data.planStartMs,
-    planEndMs: data.planEndMs,
-    ...buildQuotaCredentialIdentity(file),
-    fetchedAtMs: data.observedAtMs ?? Date.now(),
-  }),
-  buildErrorState: (message, status, file) => ({
-    status: 'error',
-    windows: [],
-    observedAtMs: null,
-    plan: null,
-    planStartMs: null,
-    planEndMs: null,
-    error: message,
-    errorStatus: status,
-    ...buildQuotaCredentialIdentity(file),
-    failedAtMs: Date.now(),
-  }),
-  scopeState: scopeCredentialQuotaState,
-};
-
-export const META_CONFIG: QuotaConfig<MetaQuotaState, MetaQuotaData> = {
-  type: 'meta',
-  i18nPrefix: 'meta_quota',
-  fetchQuota: fetchMetaQuota,
-  getStoreKey: getQuotaCredentialStoreKey,
-  buildLoadingState: (file) => ({
-    status: 'loading',
-    windows: [],
-    observedAtMs: Date.now(),
-    plan: null,
-    isSubscriptionActive: null,
-    quotaInventoryObserved: false,
-    ...buildQuotaCredentialIdentity(file),
-  }),
-  buildSuccessState: (data, file) => ({
-    status: 'success',
-    windows: data.windows,
-    observedAtMs: data.observedAtMs,
-    plan: data.plan,
-    isSubscriptionActive: data.isSubscriptionActive,
-    quotaInventoryObserved: data.quotaInventoryObserved,
-    ...buildQuotaCredentialIdentity(file),
-    fetchedAtMs: data.observedAtMs ?? Date.now(),
-  }),
-  buildErrorState: (message, status, file) => ({
-    status: 'error',
-    windows: [],
-    observedAtMs: Date.now(),
-    plan: null,
-    isSubscriptionActive: null,
-    quotaInventoryObserved: false,
-    error: message,
-    errorStatus: status,
-    ...buildQuotaCredentialIdentity(file),
-    failedAtMs: Date.now(),
-  }),
-  scopeState: scopeCredentialQuotaState,
-};
-

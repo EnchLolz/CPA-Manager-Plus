@@ -17,8 +17,8 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const unixControlScript = path.join(repoRoot, 'bin/native/cpa-manager-plusctl.sh');
-const windowsControlScript = path.join(repoRoot, 'bin/native/cpa-manager-plusctl.ps1');
+const unixControlScript = path.join(repoRoot, 'bin/native/cpampctl.sh');
+const windowsControlScript = path.join(repoRoot, 'bin/native/cpampctl.ps1');
 const tempDirs = [];
 
 const findExecutable = (candidates) => candidates.find((candidate) => existsSync(candidate));
@@ -113,8 +113,8 @@ describe('native control scripts', () => {
     mkdirSync(packageDir, { recursive: true });
     mkdirSync(callerDir, { recursive: true });
 
-    const controlScript = path.join(packageDir, 'cpa-manager-plusctl');
-    const fakeBinary = path.join(packageDir, 'cpa-manager-plus');
+    const controlScript = path.join(packageDir, 'cpampctl');
+    const fakeBinary = path.join(packageDir, 'cpamp');
     const cwdFile = path.join(tempDir, 'cwd.txt');
     const dataEnvFile = path.join(tempDir, 'data-env.txt');
     copyFileSync(unixControlScript, controlScript);
@@ -124,8 +124,8 @@ describe('native control scripts', () => {
       [
         '#!/usr/bin/env bash',
         'set -euo pipefail',
-        'pwd >"${CPA_MANAGER_PLUS_TEST_CWD_FILE}"',
-        'printf "%s\\n" "${USAGE_DATA_DIR:-}" >"${CPA_MANAGER_PLUS_TEST_DATA_FILE}"',
+        'pwd >"${CPAMP_TEST_CWD_FILE}"',
+        'printf "%s\\n" "${USAGE_DATA_DIR:-}" >"${CPAMP_TEST_DATA_FILE}"',
         'sleep 30',
         '',
       ].join('\n'),
@@ -134,8 +134,8 @@ describe('native control scripts', () => {
 
     const env = {
       ...process.env,
-      CPA_MANAGER_PLUS_TEST_CWD_FILE: cwdFile,
-      CPA_MANAGER_PLUS_TEST_DATA_FILE: dataEnvFile,
+      CPAMP_TEST_CWD_FILE: cwdFile,
+      CPAMP_TEST_DATA_FILE: dataEnvFile,
       USAGE_DATA_DIR: './data',
     };
 
@@ -168,11 +168,11 @@ describe('native control scripts', () => {
     const logFile = path.join(tempDir, 'custom-logs', 'nested', 'manager.log');
     const env = {
       ...process.env,
-      CPA_MANAGER_PLUS_BIN: sleepBinary,
-      CPA_MANAGER_PLUS_RUN_DIR: path.join(tempDir, 'default-run'),
-      CPA_MANAGER_PLUS_LOG_DIR: path.join(tempDir, 'default-logs'),
-      CPA_MANAGER_PLUS_PID_FILE: pidFile,
-      CPA_MANAGER_PLUS_LOG_FILE: logFile,
+      CPAMP_BIN: sleepBinary,
+      CPAMP_RUN_DIR: path.join(tempDir, 'default-run'),
+      CPAMP_LOG_DIR: path.join(tempDir, 'default-logs'),
+      CPAMP_PID_FILE: pidFile,
+      CPAMP_LOG_FILE: logFile,
     };
 
     try {
@@ -219,13 +219,13 @@ describe('native control scripts', () => {
     chmodSync(runDir, 0o755);
     chmodSync(logDir, 0o755);
 
-    const pidFile = path.join(runDir, 'cpa-manager-plus.pid');
-    const logFile = path.join(logDir, 'cpa-manager-plus.log');
+    const pidFile = path.join(runDir, 'cpamp.pid');
+    const logFile = path.join(logDir, 'cpamp.log');
     const env = {
       ...process.env,
-      CPA_MANAGER_PLUS_BIN: sleepBinary,
-      CPA_MANAGER_PLUS_RUN_DIR: runDir,
-      CPA_MANAGER_PLUS_LOG_DIR: logDir,
+      CPAMP_BIN: sleepBinary,
+      CPAMP_RUN_DIR: runDir,
+      CPAMP_LOG_DIR: logDir,
     };
 
     try {
@@ -261,9 +261,9 @@ describe('native control scripts', () => {
     const unsafeParentResult = spawnSync('bash', [unixControlScript, 'start', '30'], {
       env: {
         ...process.env,
-        CPA_MANAGER_PLUS_BIN: sleepBinary,
-        CPA_MANAGER_PLUS_RUN_DIR: path.join(tempDir, 'run'),
-        CPA_MANAGER_PLUS_LOG_FILE: path.join(unsafeDir, 'manager.log'),
+        CPAMP_BIN: sleepBinary,
+        CPAMP_RUN_DIR: path.join(tempDir, 'run'),
+        CPAMP_LOG_FILE: path.join(unsafeDir, 'manager.log'),
       },
       encoding: 'utf8',
     });
@@ -279,9 +279,9 @@ describe('native control scripts', () => {
     const symlinkResult = spawnSync('bash', [unixControlScript, 'start', '30'], {
       env: {
         ...process.env,
-        CPA_MANAGER_PLUS_BIN: sleepBinary,
-        CPA_MANAGER_PLUS_RUN_DIR: path.join(tempDir, 'run-2'),
-        CPA_MANAGER_PLUS_LOG_FILE: symlinkedLog,
+        CPAMP_BIN: sleepBinary,
+        CPAMP_RUN_DIR: path.join(tempDir, 'run-2'),
+        CPAMP_LOG_FILE: symlinkedLog,
       },
       encoding: 'utf8',
     });
@@ -305,7 +305,7 @@ describe('native control scripts', () => {
       const result = spawnSync('bash', [unixControlScript, 'logs', invalidLineCount], {
         env: {
           ...process.env,
-          CPA_MANAGER_PLUS_LOG_FILE: logFile,
+          CPAMP_LOG_FILE: logFile,
         },
         encoding: 'utf8',
       });
@@ -338,9 +338,9 @@ describe('native control scripts', () => {
 
     const env = {
       ...process.env,
-      CPA_MANAGER_PLUS_BIN: sleepBinary,
-      CPA_MANAGER_PLUS_PID_FILE: pidFile,
-      CPA_MANAGER_PLUS_LOG_FILE: logFile,
+      CPAMP_BIN: sleepBinary,
+      CPAMP_PID_FILE: pidFile,
+      CPAMP_LOG_FILE: logFile,
     };
 
     try {
@@ -379,13 +379,13 @@ describe('native control scripts', () => {
     const logFile = path.join(tempDir, 'logs', 'manager.log');
     const realEnv = {
       ...process.env,
-      CPA_MANAGER_PLUS_BIN: sleepBinary,
-      CPA_MANAGER_PLUS_PID_FILE: pidFile,
-      CPA_MANAGER_PLUS_LOG_FILE: logFile,
+      CPAMP_BIN: sleepBinary,
+      CPAMP_PID_FILE: pidFile,
+      CPAMP_LOG_FILE: logFile,
     };
     const linkedEnv = {
       ...realEnv,
-      CPA_MANAGER_PLUS_PID_FILE: linkPidFile,
+      CPAMP_PID_FILE: linkPidFile,
     };
 
     try {
@@ -426,8 +426,8 @@ describe('native control scripts', () => {
 
     const env = {
       ...process.env,
-      CPA_MANAGER_PLUS_PID_FILE: pidFile,
-      CPA_MANAGER_PLUS_LOG_FILE: path.join(tempDir, 'logs', 'manager.log'),
+      CPAMP_PID_FILE: pidFile,
+      CPAMP_LOG_FILE: path.join(tempDir, 'logs', 'manager.log'),
     };
 
     for (const command of ['status', 'stop']) {
@@ -473,10 +473,10 @@ describe('native control scripts', () => {
 
     const env = {
       ...process.env,
-      CPA_MANAGER_PLUS_BIN: process.execPath,
-      CPA_MANAGER_PLUS_PID_FILE: pidFile,
-      CPA_MANAGER_PLUS_LOG_FILE: logFile,
-      CPA_MANAGER_PLUS_ERR_LOG_FILE: errLogFile,
+      CPAMP_BIN: process.execPath,
+      CPAMP_PID_FILE: pidFile,
+      CPAMP_LOG_FILE: logFile,
+      CPAMP_ERR_LOG_FILE: errLogFile,
     };
 
     try {
@@ -564,10 +564,10 @@ describe('native control scripts', () => {
       {
         env: {
           ...process.env,
-          CPA_MANAGER_PLUS_BIN: process.execPath,
-          CPA_MANAGER_PLUS_RUN_DIR: path.join(tempDir, 'safe-run'),
-          CPA_MANAGER_PLUS_LOG_DIR: path.join(tempDir, 'safe-logs'),
-          CPA_MANAGER_PLUS_PID_FILE: path.join(unsafeDir, 'manager.pid'),
+          CPAMP_BIN: process.execPath,
+          CPAMP_RUN_DIR: path.join(tempDir, 'safe-run'),
+          CPAMP_LOG_DIR: path.join(tempDir, 'safe-logs'),
+          CPAMP_PID_FILE: path.join(unsafeDir, 'manager.pid'),
         },
         encoding: 'utf8',
       },
@@ -595,7 +595,7 @@ describe('native control scripts', () => {
 
     const env = {
       ...process.env,
-      CPA_MANAGER_PLUS_PID_FILE: pidReparsePath,
+      CPAMP_PID_FILE: pidReparsePath,
     };
 
     for (const command of ['status', 'stop']) {
@@ -641,7 +641,7 @@ describe('native control scripts', () => {
 
     const env = {
       ...process.env,
-      CPA_MANAGER_PLUS_PID_FILE: pidFile,
+      CPAMP_PID_FILE: pidFile,
     };
 
     for (const command of ['status', 'stop']) {
@@ -657,5 +657,246 @@ describe('native control scripts', () => {
       expect(result.status).not.toBe(0);
       expect(result.stderr).toContain('unsafe runtime directory');
     }
+  });
+
+  it('starts a legacy 1.x cpa-manager-plus archive layout via cpa-manager-plusctl without env overrides', () => {
+    if (process.platform === 'win32') {
+      return;
+    }
+
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'cpamp-native-v1-compat-'));
+    tempDirs.push(tempDir);
+
+    const legacyBin = path.join(tempDir, 'cpa-manager-plus');
+    writeFileSync(legacyBin, '#!/usr/bin/env bash\nsleep 30\n');
+    chmodSync(legacyBin, 0o755);
+
+    const legacyCtl = path.join(tempDir, 'cpa-manager-plusctl');
+    copyFileSync(unixControlScript, legacyCtl);
+    chmodSync(legacyCtl, 0o755);
+
+    const cleanEnv = { PATH: process.env.PATH, HOME: process.env.HOME };
+    try {
+      const startOut = runUnixControl(legacyCtl, cleanEnv, ['start']);
+      expect(startOut).toContain('cpa-manager-plus started');
+      expect(existsSync(path.join(tempDir, 'run', 'cpa-manager-plus.pid'))).toBe(true);
+      const statusOut = runUnixControl(legacyCtl, cleanEnv, ['status']);
+      expect(statusOut).toContain('cpa-manager-plus is running');
+    } finally {
+      runUnixControl(legacyCtl, cleanEnv, ['stop']);
+    }
+  });
+
+  it('does not bake a default CPAMP_DATA_KEY_PATH into static cpamp.service so legacy CPA_MANAGER_DATA_KEY_PATH in cpamp.env is not masked', () => {
+    const staticUnit = readFileSync(path.join(repoRoot, 'bin/native/cpamp.service'), 'utf8');
+    expect(staticUnit).not.toMatch(/^Environment="CPAMP_DATA_KEY_PATH=/m);
+    expect(staticUnit).toMatch(/^EnvironmentFile=-\/opt\/cpamp\/cpamp\.env$/m);
+  });
+
+  it('enforces complete Windows V2 shared-asset startup locking, finally release, and lock-checked failure cleanup in cpampctl.ps1', () => {
+    const psScript = readFileSync(windowsControlScript, 'utf8');
+
+    // 1. Authoritative shared-asset inventory covers every Go-locked V2 directory
+    const sharedHelperMatch = psScript.match(/function Get-V2SharedAssetDirectories \{[\s\S]*?\n\}/);
+    expect(sharedHelperMatch).not.toBeNull();
+    const sharedHelper = sharedHelperMatch[0];
+    expect(sharedHelper).toContain('$RunDir');
+    expect(sharedHelper).toContain('$DataDir');
+    expect(sharedHelper).toContain('$LogDir');
+    expect(sharedHelper).toContain('$PidFile');
+    expect(sharedHelper).toContain('$LogFile');
+    expect(sharedHelper).toContain('$ErrLogFile');
+    expect(sharedHelper).toContain('$env:CPAMP_RUNTIME_TOKEN_FILE');
+    expect(sharedHelper).toContain('$env:CPAMP_RUNTIME_JOURNAL_PATH');
+    expect(sharedHelper).toContain('$env:CPAMP_RUNTIME_DATA_DIR');
+    expect(sharedHelper).toContain("Join-Path $DataDir 'runtime'");
+    expect(sharedHelper).toContain("Join-Path $runtimeRoot 'supervisor'");
+    expect(sharedHelper).toContain("Join-Path $runtimeRoot 'gateway'");
+
+    // 2. Instance lock inventory checks launcher.lock, .cpamp-data.lock, and every dir/.cpamp-dir.lock without descendant skipping
+    const lockPathsMatch = psScript.match(/function Get-V2InstanceLockPaths \{[\s\S]*?\n\}/);
+    expect(lockPathsMatch).not.toBeNull();
+    const lockPathsFn = lockPathsMatch[0];
+    expect(lockPathsFn).toContain("Join-Path $RunDir 'launcher.lock'");
+    expect(lockPathsFn).toContain("Join-Path $DataDir '.cpamp-data.lock'");
+    expect(lockPathsFn).toContain("Join-Path $dir '.cpamp-dir.lock'");
+    expect(lockPathsFn).toContain('Get-V2SharedAssetDirectories');
+    expect(lockPathsFn).not.toContain('Test-PathSameOrDescendant');
+
+    // 3. Held .cpamp-ctl-start.lock acquisition checks Go locks before AND after acquiring,
+    //    sorts lock paths culture-invariantly, snapshots pre-existing dirs to harden newly
+    //    created dirs only after lock ownership, and releases in reverse order on error
+    const acquireMatch = psScript.match(/function Acquire-V2CtlStartLocks \{[\s\S]*?\n\}/);
+    expect(acquireMatch).not.toBeNull();
+    const acquireFn = acquireMatch[0];
+    expect(acquireFn).toContain('.cpamp-ctl-start.lock');
+    expect(acquireFn).toContain('[System.IO.FileShare]::None');
+    expect(acquireFn).toContain('[System.IO.FileMode]::OpenOrCreate');
+    expect(acquireFn).toContain('$sortedLockPaths.Sort([System.StringComparer]::OrdinalIgnoreCase)');
+    expect(acquireFn).not.toContain('Sort-Object');
+    expect(acquireFn).toContain('$preExistingDirs');
+    expect(acquireFn).toContain('Set-PrivateAcl -Path $newDir -Directory');
+    expect(acquireFn).toContain('Release-V2Locks -Locks $acquiredLocks.ToArray()');
+    const assertCalls = acquireFn.match(/Assert-NoActiveV2InstanceLocks/g) ?? [];
+    expect(assertCalls.length).toBeGreaterThanOrEqual(2);
+    expect(acquireFn.lastIndexOf('Assert-NoActiveV2InstanceLocks')).toBeLessThan(
+      acquireFn.indexOf('Set-PrivateAcl -Path $newDir -Directory')
+    );
+
+    // 3b. Test-AnyV2InstanceLockHeld treats UnauthorizedAccessException as held
+    const lockHeldMatch = psScript.match(/function Test-AnyV2InstanceLockHeld \{[\s\S]*?\n\}/);
+    expect(lockHeldMatch).not.toBeNull();
+    expect(lockHeldMatch[0]).toContain('[System.UnauthorizedAccessException]');
+
+    // 3c. Lexical relative journal parent helper matches Go filepath.Dir(filepath.Dir(Clean(p)))
+    expect(sharedHelper).toContain('Get-LexicalWindowsCleanPath');
+    expect(sharedHelper).toContain('Get-LexicalWindowsParentPath');
+
+    // 4. Start-V2App holds $ctlLocks across Prepare-RuntimePaths and startup, releases in finally,
+    //    exports resolved absolute CPAMP_NATIVE_* / CPAMP_ERR_LOG_FILE paths, and guards failure cleanup
+    const startV2Match = psScript.match(/function Start-V2App \{[\s\S]*?\n\}/);
+    expect(startV2Match).not.toBeNull();
+    const startV2Fn = startV2Match[0];
+    expect(startV2Fn).toContain('$ctlLocks = @(Acquire-V2CtlStartLocks)');
+    expect(startV2Fn).toContain('Release-V2Locks -Locks $ctlLocks');
+    expect(startV2Fn).toContain('$env:CPAMP_NATIVE_DATA_DIR = Normalize-V2DirectoryPath -Path $DataDir');
+    expect(startV2Fn).toContain('$env:CPAMP_ERR_LOG_FILE = Resolve-NormalizedPath $ErrLogFile');
+    expect(startV2Fn).toContain('Prepare-RuntimePaths -DeferExistingAcl');
+    expect(startV2Fn).toMatch(/if \(-not \(Test-AnyV2InstanceLockHeld\)\) \{\s*Remove-Item -LiteralPath \$PidFile, \$readyFile, \$stopFile/);
+    expect(startV2Fn.indexOf('Acquire-V2CtlStartLocks')).toBeLessThan(startV2Fn.indexOf('Prepare-RuntimePaths -DeferExistingAcl'));
+
+    // 5. Array-returning V2 helpers must not wrap their return with unary comma, which
+    //    causes @(Get-V2...) to yield a nested string[] and breaks Test-Path / File.Open.
+    expect(sharedHelper).not.toMatch(/return\s+,\$dirs\.ToArray\(\)/);
+    expect(lockPathsFn).not.toMatch(/return\s+,\$lockPaths\.ToArray\(\)/);
+    expect(acquireFn).not.toMatch(/return\s+,\$acquiredLocks\.ToArray\(\)/);
+  });
+
+  it('runs Windows V2 cpampctl.ps1 start, status, lock contention rejection, and stop without nested-array path errors', () => {
+    if (process.platform !== 'win32') {
+      return;
+    }
+
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'cpamp-native-win-v2-'));
+    tempDirs.push(tempDir);
+
+    const homeDir = path.join(tempDir, 'home with spaces');
+    const binDir = path.join(homeDir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+
+    const fakeLauncherExe = path.join(binDir, 'cpamp-launcher.exe');
+    const csharpSource = [
+      'using System;',
+      'using System.IO;',
+      'using System.Threading;',
+      'public static class FakeLauncher {',
+      '  public static int Main(string[] args) {',
+      '    var runDir = Environment.GetEnvironmentVariable("CPAMP_NATIVE_RUN_DIR");',
+      '    var dataDir = Environment.GetEnvironmentVariable("CPAMP_NATIVE_DATA_DIR");',
+      '    Directory.CreateDirectory(runDir);',
+      '    Directory.CreateDirectory(dataDir);',
+      '    using (var dataLock = new FileStream(Path.Combine(dataDir, ".cpamp-data.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)) {',
+      '      File.WriteAllText(Path.Combine(runDir, "launcher.ready"), "ready\\n");',
+      '      var stopPath = Path.Combine(runDir, "launcher.stop");',
+      '      var deadline = DateTime.UtcNow.AddSeconds(25);',
+      '      while (!File.Exists(stopPath) && DateTime.UtcNow < deadline) { Thread.Sleep(50); }',
+      '      return 0;',
+      '    }',
+      '  }',
+      '}',
+    ].join('\r\n');
+    const csFile = path.join(tempDir, 'FakeLauncher.cs');
+    writeFileSync(csFile, csharpSource);
+
+    runPowerShell([
+      '-Command',
+      `Add-Type -Path ${psQuote(csFile)} -OutputType ConsoleApplication -OutputAssembly ${psQuote(fakeLauncherExe)}`,
+    ]);
+
+    const env = {
+      ...process.env,
+      CPAMP_HOME: homeDir,
+      CPAMP_NATIVE_MODE: 'v2',
+      CPAMP_LAUNCHER: fakeLauncherExe,
+      CPAMP_STARTUP_TIMEOUT_SEC: '15',
+    };
+
+    try {
+      const startOut = runPowerShellControl(env, ['start']);
+      expect(startOut).toContain('cpamp (v2) started with PID');
+
+      const statusOut = runPowerShellControl(env, ['status']);
+      expect(statusOut).toContain('cpamp (v2) is running with PID');
+
+      // Contending V2 start with a separate run-dir sharing the same data-dir must fail
+      // cleanly on .cpamp-data.lock without creating the contending run directory.
+      const altRunDir = path.join(homeDir, 'run-contend');
+      const contendResult = spawnSync(
+        windowsPowerShell(),
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', windowsControlScript, 'start'],
+        {
+          env: {
+            ...env,
+            CPAMP_RUN_DIR: altRunDir,
+            CPAMP_PID_FILE: path.join(altRunDir, 'cpamp.pid'),
+          },
+          encoding: 'utf8',
+        },
+      );
+      expect(contendResult.status).not.toBe(0);
+      expect(contendResult.stderr).toContain('.cpamp-data.lock');
+      expect(existsSync(altRunDir)).toBe(false);
+
+      const stopOut = runPowerShellControl(env, ['stop']);
+      expect(stopOut).toContain('cpamp (v2) stopped');
+    } finally {
+      spawnSync(windowsPowerShell(), ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', windowsControlScript, 'stop'], {
+        env,
+        encoding: 'utf8',
+      });
+    }
+  }, 30000);
+
+  it('stops cleanly without stderr noise when Unix cpamp.pid is removed concurrently during stop', () => {
+    if (process.platform === 'win32') {
+      return;
+    }
+
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'cpamp-native-stop-race-'));
+    tempDirs.push(tempDir);
+
+    const runDir = path.join(tempDir, 'run');
+    const logDir = path.join(tempDir, 'logs');
+    const pidFile = path.join(runDir, 'cpamp.pid');
+    mkdirSync(runDir, { recursive: true });
+    mkdirSync(logDir, { recursive: true });
+
+    const fakeBinary = path.join(tempDir, 'cpamp');
+    // On SIGTERM, remove the PID file immediately before exiting to exercise concurrent stop reads.
+    writeFileSync(
+      fakeBinary,
+      `#!/usr/bin/env bash\ntrap 'rm -f "${pidFile}"; exit 0' TERM INT\nwhile true; do sleep 0.2; done\n`,
+    );
+    chmodSync(fakeBinary, 0o755);
+
+    const env = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      CPAMP_HOME: tempDir,
+      CPAMP_BIN: fakeBinary,
+      CPAMP_RUN_DIR: runDir,
+      CPAMP_LOG_DIR: logDir,
+      CPAMP_PID_FILE: pidFile,
+      CPAMP_NATIVE_MODE: 'v1',
+    };
+
+    runControl(env, ['start']);
+    const stopResult = spawnSync('bash', [unixControlScript, 'stop'], {
+      env,
+      encoding: 'utf8',
+    });
+    expect(stopResult.status).toBe(0);
+    expect(stopResult.stderr).toBe('');
+    expect(stopResult.stdout).toContain('cpamp stopped');
   });
 });

@@ -82,10 +82,18 @@ type stateARestampTable struct {
 }
 
 type stateARestampGroup struct {
-	stateTable string
-	rollupName string
-	schema     int
-	tables     []stateARestampTable
+	stateTable     string
+	rollupName     string
+	schema         int
+	formatRevision func(string) string
+	tables         []stateARestampTable
+}
+
+func (g stateARestampGroup) revisionFor(base string) string {
+	if g.formatRevision != nil {
+		return g.formatRevision(base)
+	}
+	return base
 }
 
 func stateARestampGroups() []stateARestampGroup {
@@ -106,6 +114,15 @@ func stateARestampGroups() []stateARestampGroup {
 			tables: []stateARestampTable{
 				{"usage_monitoring_account_daily_rollups_v1", "idx_usage_monitoring_account_daily_bucket"},
 				{"usage_monitoring_api_key_daily_rollups_v1", "idx_usage_monitoring_api_key_daily_bucket"},
+			},
+		},
+		{
+			stateTable:     "usage_analytics_cube_state",
+			rollupName:     usageidentity.AnalyticsCubeRollupName,
+			schema:         usageidentity.AnalyticsCubeSchemaVersion,
+			formatRevision: usageidentity.AnalyticsCubeStructureRevision,
+			tables: []stateARestampTable{
+				{"usage_analytics_hourly_cube_v1", "idx_usage_analytics_cube_rev_bucket"},
 			},
 		},
 	}
@@ -133,6 +150,8 @@ func boundedStateARestampTx(ctx context.Context, tx *sql.Tx, before, after strin
 	remaining := budget
 	var applicable []stateARestampGroup
 	for _, group := range stateARestampGroups() {
+		groupBefore := group.revisionFor(before)
+		groupAfter := group.revisionFor(after)
 		var version int
 		var status, revision string
 		err := tx.QueryRowContext(ctx, "select schema_version, status, structure_revision from "+group.stateTable+" where rollup_name = ?", group.rollupName).Scan(&version, &status, &revision)
@@ -143,7 +162,7 @@ func boundedStateARestampTx(ctx context.Context, tx *sql.Tx, before, after strin
 			return err
 		}
 		// Same state guards as the retained-history restamp path.
-		if version != group.schema || revision != before || status == "clearing" {
+		if version != group.schema || revision == "" || revision != groupBefore || status == "clearing" {
 			continue
 		}
 		for i, table := range group.tables {
@@ -177,7 +196,7 @@ func boundedStateARestampTx(ctx context.Context, tx *sql.Tx, before, after strin
 			// the exact selected index for the mutation phase.
 			table.index = "\"" + strings.ReplaceAll(index, "\"", "\"\"") + "\""
 			group.tables[i] = table
-			for _, rev := range []string{before, after} {
+			for _, rev := range []string{groupBefore, groupAfter} {
 				var count int
 				query := "select count(*) from (select 1 from " + table.name + " indexed by " + table.index + " where structure_revision = ? limit ?)"
 				if err := tx.QueryRowContext(ctx, query, rev, remaining+1).Scan(&count); err != nil {
@@ -195,16 +214,18 @@ func boundedStateARestampTx(ctx context.Context, tx *sql.Tx, before, after strin
 		return err
 	}
 	for _, group := range applicable {
+		groupBefore := group.revisionFor(before)
+		groupAfter := group.revisionFor(after)
 		for _, table := range group.tables {
 			target := table.name + " indexed by " + table.index
-			if _, err := tx.ExecContext(ctx, "delete from "+target+" where structure_revision = ?", after); err != nil {
+			if _, err := tx.ExecContext(ctx, "delete from "+target+" where structure_revision = ?", groupAfter); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, "update "+target+" set structure_revision = ? where structure_revision = ?", after, before); err != nil {
+			if _, err := tx.ExecContext(ctx, "update "+target+" set structure_revision = ? where structure_revision = ?", groupAfter, groupBefore); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, "update "+group.stateTable+" set structure_revision = ?, updated_at_ms = ? where rollup_name = ? and structure_revision = ?", after, nowMS, group.rollupName, before); err != nil {
+		if _, err := tx.ExecContext(ctx, "update "+group.stateTable+" set structure_revision = ?, updated_at_ms = ? where rollup_name = ? and structure_revision = ?", groupAfter, nowMS, group.rollupName, groupBefore); err != nil {
 			return err
 		}
 	}

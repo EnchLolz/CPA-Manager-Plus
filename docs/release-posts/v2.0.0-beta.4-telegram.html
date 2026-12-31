@@ -1,0 +1,24 @@
+🚀 <b>CPAMP v2.0.0-beta.4 发布</b>
+
+✨ <b>本次主要更新</b>
+• <b>在线更新代理支持与「系统更新」页面重排</b>：后台自更新与 CPA 引擎在线更新全面支持 IPv4/IPv6 Fake-IP 透明代理及 <code>HTTPS_PROXY</code> / <code>HTTP_PROXY</code> / <code>NO_PROXY</code>（内部健康检查保持直连）；全面改版「系统更新」卡片、结构化更新说明与脱敏失败提示，统一提供 GitHub 官方 / CDN 加速（支持自定义 HTTPS 镜像源）/ 手动上传切换，展示架构匹配的离线包直链与复制按钮，上传前自动拦截选错包或架构不匹配文件；仪表盘「系统概览」新增直达 <b>系统更新</b> 与 <b>运行状态</b> 的快捷入口。
+• <b>Claude 额度重置权益展示与安全确认兑换</b>：账号列表与详情页新增 Claude 重置次数与到期时间展示（交互对齐 Codex 重置券）；兑换前需选券并二次确认，内置跨标签页并发锁（兼容 HTTPS 与纯 HTTP 局域网）、异常同请求安全重试/只读对账与网关冷却自动同步，避免重复扣减权益。
+• <b>大体积 1.x SQLite 升级磁盘峰值减半与诊断增强</b>：高峰期额外磁盘占用从约 4 倍以上降至约 2 倍左右；按磁盘分区精确预检空间，并在 <code>upgrade-cpamp-v2.sh</code> 与 <code>cpampctl migrate-from-v1</code> 新增 <code>--scratch-dir</code> 支持将临时文件分流到其他磁盘；前置检查拦截非官方数据表时直接列出具体表名，首次初始化失败也会展示明确原因分类。
+• <b>局域网 HTTP 嵌入式插件、多提供商 OAuth、配置安全与 Codex 档位更新</b>：修复内网 HTTP 打开 CPA 嵌入式插件返回 403（兼容 Chromium / Safari）并收紧跨源边界；完整展开多提供商插件的全部 OAuth 入口；远程管理密钥默认锁定防浏览器自动填充静默覆盖；ChatGPT / Codex Pro 标签对齐官方 <code>Pro 100</code> / <code>Pro 200</code> / <code>Pro 500</code> 并支持 <code>promax</code>。
+
+🔄 <b>升级与注意事项</b>
+• <code>v2.0.0-beta.1</code> / <code>beta.2</code> / <code>beta.3</code> 用户可直接在后台 <b>「系统更新」</b> 一键签名自更新（或拉取 <code>2.0.0-beta.4-full</code> / <code>2.0.0-beta.4</code> 镜像、执行 <code>cpampctl upgrade</code>）；内置官方 CPA 保持 <code>v8.1.12</code>。
+• 1.x 生产稳定版（<code>v1.14.11</code>）及 <code>seakee/cpa-manager-plus:latest</code> 完全不受影响。
+
+🙏 <b>致谢</b>
+• <a href="https://github.com/decade6666">@decade6666</a> — Claude 额度重置权益展示、显式确认兑换与异常安全恢复完整实现
+• <a href="https://github.com/M1nt-Ch0c0">@M1nt-Ch0c0</a> — Codex Pro 套餐标签升级至 Pro 100 / Pro 200 / Pro 500
+• <a href="https://github.com/lanslot4n93r">@lanslot4n93r</a> — 远程管理密钥防浏览器自动填充保护原始实现贡献
+• <a href="https://github.com/kitdine">@kitdine</a> · <a href="https://github.com/gumpjt">@gumpjt</a> · <a href="https://github.com/n1majne3">@n1majne3</a> — 局域网 HTTP 插件 403、多提供商 OAuth 与大库升级磁盘诊断反馈
+
+💬 <b>欢迎体验与反馈</b>
+• 问题与建议：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a>
+• Telegram 群：<a href="https://t.me/cpa_mp">https://t.me/cpa_mp</a>
+• QQ 群：<a href="https://qm.qq.com/q/p75iBd47Xc">https://qm.qq.com/q/p75iBd47Xc</a>
+
+📖 <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.4/docs/release-notes/v2.0.0-beta.4-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.4/docs/release-notes/v2.0.0-beta.4-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.4/docs/release-notes/v2.0.0-beta.4-ja.md">日本語</a> · <a href="https://cpamp-docs.seakee.dev/next/operations/update.html">v2 更新指南</a> · <a href="https://cpamp-docs.seakee.dev/next/deployment/agent-playbook.html">AI Agent 部署/升级指南</a> · <a href="https://cpamp-docs.seakee.dev/next/">v2 文档</a>

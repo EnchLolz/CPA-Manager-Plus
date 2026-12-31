@@ -81,6 +81,106 @@ func TestHandleQuotaSnapshotsRejectsUnknownFields(t *testing.T) {
 	}
 }
 
+func TestHandleWriteAndQueryCustomPluginProviderQuotaSnapshots(t *testing.T) {
+	handler := newQuotaSnapshotHandler(t)
+	write := executeQuotaSnapshotRequest(t, handler, "/v0/management/quota-snapshots", `{
+		"entries": [{
+			"row_key": "workbuddy:1",
+			"provider": "workbuddy",
+			"account": {
+				"auth_file_snapshot": "workbuddy.json",
+				"auth_provider_snapshot": "workbuddy",
+				"auth_index": "wb-1",
+				"account_snapshot": "wb@example.com"
+			},
+			"observation": {
+				"source": "api_query",
+				"inventory_scope_key": "generic-plugin:workbuddy-quota",
+				"inventory_mode": "complete"
+			},
+			"windows": [
+				{
+					"provider_window_id": "generic:bucket:chat:5h",
+					"window_label": "总积分",
+					"description": "745 / 838 积分",
+					"window_kind": "5h",
+					"window_mode": "unknown",
+					"model_scope_kind": "family",
+					"model_scope_key": "Chat",
+					"source": "api_query",
+					"boundary_accuracy": "unknown",
+					"used_percent": 30,
+					"remaining_percent": 70,
+					"plan_type": "pro"
+				},
+				{
+					"provider_window_id": "generic:summary:balance",
+					"window_kind": "summary",
+					"window_mode": "non_window",
+					"model_scope_kind": "feature",
+					"model_scope_key": "Balance",
+					"source": "api_query",
+					"boundary_accuracy": "unknown",
+					"used_value": 12.5,
+					"quota_unit": "currency:USD",
+					"plan_type": "pro"
+				}
+			]
+		}]
+	}`)
+	if write.Code != http.StatusOK {
+		t.Fatalf("write status = %d body = %s", write.Code, write.Body.String())
+	}
+
+	query := executeQuotaSnapshotRequest(t, handler, "/v0/management/quota-snapshots/query", `{
+		"accounts": [{
+			"row_key": "workbuddy:1",
+			"provider": "workbuddy",
+			"account": {
+				"auth_file_snapshot": "workbuddy.json",
+				"auth_provider_snapshot": "workbuddy",
+				"auth_index": "wb-1",
+				"account_snapshot": "wb@example.com"
+			}
+		}]
+	}`)
+	if query.Code != http.StatusOK {
+		t.Fatalf("query status = %d body = %s", query.Code, query.Body.String())
+	}
+	var resp quotasnapshotsvc.QueryResponse
+	if err := json.Unmarshal(query.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode query response: %v", err)
+	}
+	if len(resp.Items) != 1 || resp.Items[0].Provider != "workbuddy" || len(resp.Items[0].Windows) != 2 {
+		t.Fatalf("query response = %#v", resp)
+	}
+	var foundBucket bool
+	for _, window := range resp.Items[0].Windows {
+		if window.ProviderWindowID == "generic:bucket:chat:5h" {
+			foundBucket = true
+			if window.WindowLabel != "总积分" || window.Description != "745 / 838 积分" {
+				t.Fatalf("bucket window = %#v, want label=总积分 description=745 / 838 积分", window)
+			}
+		}
+	}
+	if !foundBucket {
+		t.Fatalf("bucket window missing in response: %#v", resp.Items[0].Windows)
+	}
+
+	for _, rejected := range []string{"summary", "generic", "unknown", "all", "bad/provider"} {
+		bad := executeQuotaSnapshotRequest(t, handler, "/v0/management/quota-snapshots/query", `{
+			"accounts": [{
+				"row_key": "bad:1",
+				"provider": "`+rejected+`",
+				"account": {"auth_index": "wb-1"}
+			}]
+		}`)
+		if bad.Code != http.StatusBadRequest {
+			t.Fatalf("provider %q status = %d, want 400 (body=%s)", rejected, bad.Code, bad.Body.String())
+		}
+	}
+}
+
 func newQuotaSnapshotHandler(t *testing.T) *Handler {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))

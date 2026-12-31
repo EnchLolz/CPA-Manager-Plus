@@ -4,6 +4,7 @@ import type { CodexQuotaState } from '@/types';
 import {
   buildAccountSubscriptionPresentation,
   parseValidSubscriptionUntilMs,
+  resolveAccountListSubscriptionQuota,
   resolveCodexSubscriptionUntilMs,
 } from './accountSubscriptionPresentation';
 
@@ -221,6 +222,21 @@ describe('accountSubscriptionPresentation', () => {
 
       expect(result.isPaidCodex).toBe(false);
       expect(result.remainingDays).toBeNull();
+    });
+  });
+
+  describe('resolveAccountListSubscriptionQuota', () => {
+    it('returns displayCodexQuota only for codex rows without falling back', () => {
+      const displayQuota = makeCodexQuota({ planType: 'plus', subscriptionActiveUntil: 1_800_000_000 });
+      expect(
+        resolveAccountListSubscriptionQuota({ provider: 'codex', displayCodexQuota: displayQuota })
+      ).toBe(displayQuota);
+      expect(
+        resolveAccountListSubscriptionQuota({ provider: 'codex', displayCodexQuota: undefined })
+      ).toBeUndefined();
+      expect(
+        resolveAccountListSubscriptionQuota({ provider: 'claude', displayCodexQuota: displayQuota })
+      ).toBeUndefined();
     });
   });
 });

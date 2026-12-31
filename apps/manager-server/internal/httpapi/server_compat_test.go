@@ -19,9 +19,11 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagearchive"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/derivedmaintenance"
 	usagesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
@@ -131,30 +133,6 @@ func TestServerCompatHealthInfoAndPanel(t *testing.T) {
 	if got, want := panelRR.Header().Get("Content-Length"), strconv.Itoa(panelRR.Body.Len()); got != want {
 		t.Fatalf("panel content length = %q, want %q", got, want)
 	}
-
-	for _, tc := range []struct {
-		path        string
-		contentType string
-		marker      string
-	}{
-		{path: "/favicon.ico", contentType: "image/x-icon", marker: "favicon"},
-		{path: "/apple-touch-icon.png", contentType: "image/png", marker: "apple-touch-icon"},
-	} {
-		rr := testutil.Request(t, handler, http.MethodGet, tc.path, "", "")
-		testutil.RequireStatus(t, rr, http.StatusOK)
-		if got := rr.Header().Get("Content-Type"); got != tc.contentType {
-			t.Fatalf("%s content type = %q, want %q", tc.path, got, tc.contentType)
-		}
-		if rr.Body.Len() == 0 {
-			t.Fatalf("%s returned an empty body", tc.path)
-		}
-		if got := rr.Header().Get("X-CPAMP-Asset"); got != tc.marker {
-			t.Fatalf("%s X-CPAMP-Asset = %q, want %q", tc.path, got, tc.marker)
-		}
-		if rr.Header().Get("ETag") == "" {
-			t.Fatalf("%s is missing an ETag validator", tc.path)
-		}
-	}
 }
 
 func TestServerCompatPanelPathOverridesEmbeddedPanel(t *testing.T) {
@@ -174,20 +152,6 @@ func TestServerCompatPanelPathOverridesEmbeddedPanel(t *testing.T) {
 	}
 	if got, want := rr.Header().Get("Content-Length"), strconv.Itoa(len(customPanel)); got != want {
 		t.Fatalf("panel content length = %q, want %q", got, want)
-	}
-
-	for _, tc := range []struct {
-		path   string
-		marker string
-	}{
-		{path: "/favicon.ico", marker: "favicon"},
-		{path: "/apple-touch-icon.png", marker: "apple-touch-icon"},
-	} {
-		iconRR := testutil.Request(t, handler, http.MethodHead, tc.path, "", "")
-		testutil.RequireStatus(t, iconRR, http.StatusOK)
-		if got := iconRR.Header().Get("X-CPAMP-Asset"); got != tc.marker {
-			t.Fatalf("%s X-CPAMP-Asset = %q, want %q", tc.path, got, tc.marker)
-		}
 	}
 }
 
@@ -573,6 +537,71 @@ func TestServerCompatStatusIncludesSanitizedDerivedMaintenanceState(t *testing.T
 		if _, found := boundedPayload[forbidden]; found {
 			t.Fatalf("bounded maintenance payload includes %q: %s", forbidden, boundedRR.Body.String())
 		}
+	}
+}
+
+func TestServerCompatDatabaseMaintenanceControlsDuringHold(t *testing.T) {
+	cfg := testutil.NewConfig(t)
+	db := testutil.NewStore(t, cfg)
+	if err := db.RunDerivedStartupMaintenance(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SQLDB().Exec(`drop index idx_usage_events_request_id`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents(t.Context(), []usage.Event{compatEvent("online-maintenance", 2)}); err != nil {
+		t.Fatal(err)
+	}
+	app := New(cfg, db, collector.NewManager(cfg, db))
+	service := derivedmaintenance.New(t.Context(), derivedmaintenance.Options{DB: db.SQLDB(), DBPath: cfg.DBPath})
+	app.AppContext().DerivedMaintenance = service
+	gate := middleware.NewTrialHoldGate(false, "")
+	middleware.SetProcessTrialHoldGate(gate)
+	t.Cleanup(func() {
+		service.Close()
+		middleware.SetProcessTrialHoldGate(nil)
+	})
+	app.WrapHandler(gate.Wrap)
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		t.Fatal("could not admit fixture writer")
+	}
+	defer done()
+
+	run := middleware.DatabaseMaintenanceRunPath
+	cancel := middleware.DatabaseMaintenanceCancelPath
+	for _, path := range []string{run, cancel} {
+		testutil.RequireStatus(t, testutil.Request(t, app.Handler(), http.MethodPost, path, `{}`, "upstream-management-key"), http.StatusUnauthorized)
+	}
+	w := testutil.Request(t, app.Handler(), http.MethodPost, run, "", testutil.AdminKey)
+	testutil.RequireStatus(t, w, http.StatusAccepted)
+	var start struct {
+		Maintenance derivedmaintenance.Status `json:"databaseMaintenance"`
+	}
+	testutil.DecodeJSON(t, w, &start)
+	id := start.Maintenance.Execution.OperationID
+	deadline := time.Now().Add(3 * time.Second)
+	for !middleware.IsProcessWriteHoldActive() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !middleware.IsProcessWriteHoldActive() || id == "" {
+		t.Fatal("expected maintenance to be draining earlier writes")
+	}
+	req := httptest.NewRequest(http.MethodPost, cancel, strings.NewReader(`{"operationId":"`+id+`"}`))
+	req.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossSite := httptest.NewRecorder()
+	app.Handler().ServeHTTP(crossSite, req)
+	testutil.RequireStatus(t, crossSite, http.StatusForbidden)
+	duplicate := testutil.Request(t, app.Handler(), http.MethodPost, run, `{}`, testutil.AdminKey)
+	testutil.RequireStatus(t, duplicate, http.StatusAccepted)
+	if !strings.Contains(duplicate.Body.String(), id) {
+		t.Fatalf("idempotent start changed the operation: %s", duplicate.Body)
+	}
+	paused := testutil.Request(t, app.Handler(), http.MethodPost, cancel, `{"operationId":"`+id+`"}`, testutil.AdminKey)
+	testutil.RequireStatus(t, paused, http.StatusAccepted)
+	if !strings.Contains(paused.Body.String(), `"state":"pausing"`) || !strings.Contains(paused.Body.String(), `"cancelRequested":true`) {
+		t.Fatalf("cancel response: %s", paused.Body)
 	}
 }
 
@@ -1613,65 +1642,1048 @@ func TestServerCompatProxyRoutes(t *testing.T) {
 	}
 }
 
+// TestServerCompatV8APIKeysConfigProxy pins the CPA v8 provider API-key
+// routes Manager forwards: root and whitelisted family GET reads plus
+// whitelisted family PUT writes for a verified CPAMP admin, substituting the
+// saved CPA management key and preserving If-Match/ETag headers. Everything
+// else under /v8/management stays unforwarded.
 func TestServerCompatV8APIKeysConfigProxy(t *testing.T) {
 	cpa := testutil.NewCPAMock(t)
 	setup := &store.Setup{CPAUpstreamURL: cpa.URL(), ManagementKey: "management-key", Queue: "usage", PopSide: "right"}
 	handler, _ := newCompatHandler(t, testutil.NewConfig(t), setup)
 
 	for _, tc := range []struct {
+		method string
 		target string
 		path   string
 		query  string
+		body   string
 	}{
-		{target: "/v8/management/config/api-keys?format=json", path: "/v8/management/config/api-keys", query: "format=json"},
-		{target: "/v8/management/config/api-keys/claude", path: "/v8/management/config/api-keys/claude"},
+		{method: http.MethodGet, target: "/v8/management/config/api-keys?format=json", path: "/v8/management/config/api-keys", query: "format=json"},
+		{method: http.MethodGet, target: "/v8/management/config/api-keys/claude", path: "/v8/management/config/api-keys/claude"},
+		{method: http.MethodPut, target: "/v8/management/config/api-keys/claude", path: "/v8/management/config/api-keys/claude", body: `[{"name":"claude-main","api-key":"sk-ant-1"}]`},
+		{method: http.MethodPut, target: "/v8/management/config/api-keys/openai-compatibility", path: "/v8/management/config/api-keys/openai-compatibility", body: `[{"name":"relay","base-url":"https://api.example.com/v1"}]`},
 	} {
-		rr := testutil.Request(t, handler, http.MethodGet, tc.target, "", testutil.AdminKey)
+		rr := testutil.Request(t, handler, tc.method, tc.target, tc.body, testutil.AdminKey)
 		testutil.RequireStatus(t, rr, http.StatusOK)
 		got, ok := cpa.LastRequest(tc.path)
 		if !ok {
 			t.Fatalf("CPA mock did not receive %s", tc.path)
 		}
-		if got.Method != http.MethodGet || got.Authorization != "Bearer management-key" || got.Query != tc.query {
-			t.Fatalf("%s proxy request = %#v", tc.target, got)
+		if got.Method != tc.method || got.Authorization != "Bearer management-key" || got.Query != tc.query || got.Body != tc.body {
+			t.Fatalf("%s %s proxy request = %#v", tc.method, tc.target, got)
 		}
 	}
 
 	for _, tc := range []struct {
-		name   string
-		method string
-		target string
-		key    string
-		want   int
+		name       string
+		method     string
+		target     string
+		key        string
+		want       int
+		noRedirect bool
 	}{
 		{name: "missing admin key", method: http.MethodGet, target: "/v8/management/config/api-keys", want: http.StatusUnauthorized},
+		{name: "missing admin key on family put", method: http.MethodPut, target: "/v8/management/config/api-keys/claude", want: http.StatusUnauthorized},
 		{name: "wrong admin key", method: http.MethodGet, target: "/v8/management/config/api-keys", key: "wrong-key", want: http.StatusUnauthorized},
 		{name: "CPA management key", method: http.MethodGet, target: "/v8/management/config/api-keys", key: "management-key", want: http.StatusUnauthorized},
-		{name: "put", method: http.MethodPut, target: "/v8/management/config/api-keys", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
-		{name: "patch", method: http.MethodPatch, target: "/v8/management/config/api-keys/claude", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
-		{name: "delete", method: http.MethodDelete, target: "/v8/management/config/api-keys", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "CPA management key on family put", method: http.MethodPut, target: "/v8/management/config/api-keys/claude", key: "management-key", want: http.StatusUnauthorized},
+		{name: "options with admin key", method: http.MethodOptions, target: "/v8/management/config/api-keys", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "options without admin key", method: http.MethodOptions, target: "/v8/management/config/api-keys", want: http.StatusMethodNotAllowed},
+		{name: "options on family", method: http.MethodOptions, target: "/v8/management/config/api-keys/claude", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "root put", method: http.MethodPut, target: "/v8/management/config/api-keys", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "root post", method: http.MethodPost, target: "/v8/management/config/api-keys", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "root patch", method: http.MethodPatch, target: "/v8/management/config/api-keys", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "family post", method: http.MethodPost, target: "/v8/management/config/api-keys/claude", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "family patch", method: http.MethodPatch, target: "/v8/management/config/api-keys/claude", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "root delete", method: http.MethodDelete, target: "/v8/management/config/api-keys", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "family delete", method: http.MethodDelete, target: "/v8/management/config/api-keys/claude", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
 		{name: "head", method: http.MethodHead, target: "/v8/management/config/api-keys", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
-		{name: "config root", method: http.MethodGet, target: "/v8/management/config", key: testutil.AdminKey, want: http.StatusNotFound},
-		{name: "config yaml", method: http.MethodGet, target: "/v8/management/config.yaml", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "unknown family get", method: http.MethodGet, target: "/v8/management/config/api-keys/unknown", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "unknown family put", method: http.MethodPut, target: "/v8/management/config/api-keys/unknown", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "nested family subpath", method: http.MethodPut, target: "/v8/management/config/api-keys/claude/extra", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "trailing slash root", method: http.MethodGet, target: "/v8/management/config/api-keys/", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "trailing slash family", method: http.MethodPut, target: "/v8/management/config/api-keys/claude/", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "config root put disallowed", method: http.MethodPut, target: "/v8/management/config", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "config management unexposed", method: http.MethodGet, target: "/v8/management/config/management", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "config remote-management unexposed", method: http.MethodGet, target: "/v8/management/config/remote-management", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "config server unexposed", method: http.MethodGet, target: "/v8/management/config/server", key: testutil.AdminKey, want: http.StatusNotFound},
 		{name: "sibling config key", method: http.MethodGet, target: "/v8/management/config/api-keys-x", key: testutil.AdminKey, want: http.StatusNotFound},
-		{name: "other v8 route", method: http.MethodGet, target: "/v8/management/credentials/download?name=a.json", key: testutil.AdminKey, want: http.StatusNotFound},
-		{name: "dot segments", method: http.MethodGet, target: "/v8/management/config/api-keys/../../credentials/download", key: testutil.AdminKey},
-		{name: "encoded dot segments", method: http.MethodGet, target: "/v8/management/config/api-keys/%2e%2e/%2e%2e/credentials/download", key: testutil.AdminKey},
-		{name: "encoded slash dot segments", method: http.MethodGet, target: "/v8/management/config/api-keys%2F..%2F..%2Fcredentials/download", key: testutil.AdminKey},
+		{name: "unknown v8 route", method: http.MethodGet, target: "/v8/management/unknown", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "dot segments", method: http.MethodGet, target: "/v8/management/config/api-keys/../../credentials/download", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "single dot segment", method: http.MethodGet, target: "/v8/management/config/api-keys/./claude", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "duplicate slash", method: http.MethodGet, target: "/v8/management/config/api-keys//claude", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "duplicate slash in prefix", method: http.MethodGet, target: "/v8//management/config/api-keys", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "leading duplicate slash", method: http.MethodGet, target: "//v8/management/config/api-keys", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "leading triple slash", method: http.MethodGet, target: "///v8/management/config/api-keys", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "absolute-form leading duplicate slash", method: http.MethodGet, target: "http://example.test//v8/management/config/api-keys", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded dot segments", method: http.MethodGet, target: "/v8/management/config/api-keys/%2e%2e/%2e%2e/credentials/download", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "uppercase encoded dot segments", method: http.MethodGet, target: "/v8/management/config/api-keys/%2E%2e/claude", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "double-encoded dot segments", method: http.MethodGet, target: "/v8/management/config/api-keys/%252e%252e/claude", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "double-encoded slash", method: http.MethodGet, target: "/v8/management/config/api-keys/claude%252Fsub", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded slash dot segments", method: http.MethodGet, target: "/v8/management/config/api-keys%2F..%2F..%2Fcredentials/download", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := len(cpa.Requests())
 			rr := testutil.Request(t, handler, tc.method, tc.target, "", tc.key)
-			if tc.want != 0 {
-				testutil.RequireStatus(t, rr, tc.want)
-			} else if rr.Code == http.StatusOK {
-				t.Fatalf("%s %s status = 200, body = %s", tc.method, tc.target, rr.Body.String())
+			testutil.RequireStatus(t, rr, tc.want)
+			if tc.noRedirect {
+				if location := rr.Header().Get("Location"); location != "" {
+					t.Fatalf("%s %s redirected to %q instead of refusing", tc.method, tc.target, location)
+				}
 			}
 			if requests := cpa.Requests(); len(requests) != before {
 				t.Fatalf("%s %s reached CPA: %#v", tc.method, tc.target, requests[before:])
 			}
 		})
 	}
+
+	// End-to-end ETag / If-Match conditional update and CORS header exposure.
+	t.Run("etag and if-match roundtrip", func(t *testing.T) {
+		currentETag := `"sha256-v1"`
+		var gotIfMatch string
+		var gotAuth string
+		etagUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			gotIfMatch = r.Header.Get("If-Match")
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "*")
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Max-Age", "600")
+			w.Header().Set("Access-Control-Expose-Headers", "ETag")
+			w.Header().Set("X-CPA-Version", "v8.1.0")
+			if r.Method == http.MethodPut {
+				if gotIfMatch != currentETag {
+					w.Header().Set("ETag", currentETag)
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = w.Write([]byte(`{"error":"precondition_failed"}`))
+					return
+				}
+				if currentETag == `"sha256-v1"` {
+					currentETag = `"sha256-v2"`
+				} else {
+					currentETag = `"sha256-v3"`
+				}
+			}
+			w.Header().Set("ETag", currentETag)
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/v8/management/config/api-keys" {
+				_, _ = w.Write([]byte(`{"claude":[{"name":"claude-alias"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{"name":"claude-alias"}]`))
+		}))
+		defer etagUpstream.Close()
+
+		etagCfg := testutil.NewConfig(t)
+		etagCfg.CORSOrigins = []string{"http://localhost:5173"}
+		etagHandler, _ := newCompatHandler(t, etagCfg, &store.Setup{
+			CPAUpstreamURL: etagUpstream.URL,
+			ManagementKey:  "management-key",
+			Queue:          "usage",
+			PopSide:        "right",
+		})
+
+		assertSingleOriginAndExposeHeaders := func(rr *httptest.ResponseRecorder, wantOrigin string, label string) {
+			t.Helper()
+			origins := rr.Header().Values("Access-Control-Allow-Origin")
+			if wantOrigin == "" {
+				if len(origins) != 0 {
+					t.Fatalf("%s Access-Control-Allow-Origin values = %#v, want empty", label, origins)
+				}
+			} else if len(origins) != 1 || origins[0] != wantOrigin {
+				t.Fatalf("%s Access-Control-Allow-Origin values = %#v, want [%q]", label, origins, wantOrigin)
+			}
+			exposeValues := rr.Header().Values("Access-Control-Expose-Headers")
+			if len(exposeValues) != 1 {
+				t.Fatalf("%s Access-Control-Expose-Headers values = %#v, want 1 value", label, exposeValues)
+			}
+			exposeLower := strings.ToLower(exposeValues[0])
+			for _, required := range []string{
+				"etag",
+				"x-cpa-version",
+				"x-cpa-commit",
+				"x-cpa-build-date",
+				"x-cpa-support-plugin",
+				"x-server-version",
+				"x-server-commit",
+				"x-server-build-date",
+			} {
+				if !strings.Contains(exposeLower, required) {
+					t.Fatalf("%s Access-Control-Expose-Headers = %q, missing %q", label, exposeValues[0], required)
+				}
+			}
+			if got := rr.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+				t.Fatalf("%s leaked Access-Control-Allow-Credentials = %q", label, got)
+			}
+			if got := rr.Header().Get("Access-Control-Max-Age"); got != "" {
+				t.Fatalf("%s leaked Access-Control-Max-Age = %q", label, got)
+			}
+		}
+
+		rootAllowedReq := httptest.NewRequest(http.MethodGet, "/v8/management/config/api-keys", nil)
+		rootAllowedReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		rootAllowedReq.Header.Set("Origin", "http://localhost:5173")
+		rootAllowedRR := httptest.NewRecorder()
+		etagHandler.ServeHTTP(rootAllowedRR, rootAllowedReq)
+		testutil.RequireStatus(t, rootAllowedRR, http.StatusOK)
+		assertSingleOriginAndExposeHeaders(rootAllowedRR, "http://localhost:5173", "allowed root GET")
+
+		rootDisallowedReq := httptest.NewRequest(http.MethodGet, "/v8/management/config/api-keys", nil)
+		rootDisallowedReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		rootDisallowedReq.Header.Set("Origin", "https://disallowed.example")
+		rootDisallowedRR := httptest.NewRecorder()
+		etagHandler.ServeHTTP(rootDisallowedRR, rootDisallowedReq)
+		testutil.RequireStatus(t, rootDisallowedRR, http.StatusOK)
+		assertSingleOriginAndExposeHeaders(rootDisallowedRR, "", "disallowed root GET")
+
+		getReq := httptest.NewRequest(http.MethodGet, "/v8/management/config/api-keys/claude", nil)
+		getReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		getReq.Header.Set("Origin", "http://localhost:5173")
+		getRR := httptest.NewRecorder()
+		etagHandler.ServeHTTP(getRR, getReq)
+		testutil.RequireStatus(t, getRR, http.StatusOK)
+		if getRR.Header().Get("ETag") != `"sha256-v1"` {
+			t.Fatalf("GET ETag=%q", getRR.Header().Get("ETag"))
+		}
+		assertSingleOriginAndExposeHeaders(getRR, "http://localhost:5173", "allowed family GET")
+
+		staleReq := httptest.NewRequest(http.MethodPut, "/v8/management/config/api-keys/claude", strings.NewReader(`[]`))
+		staleReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		staleReq.Header.Set("Origin", "https://disallowed.example")
+		staleReq.Header.Set("If-Match", `"stale"`)
+		staleRR := httptest.NewRecorder()
+		etagHandler.ServeHTTP(staleRR, staleReq)
+		testutil.RequireStatus(t, staleRR, http.StatusPreconditionFailed)
+		if staleRR.Header().Get("ETag") != `"sha256-v1"` || gotIfMatch != `"stale"` {
+			t.Fatalf("stale PUT ETag=%q gotIfMatch=%q", staleRR.Header().Get("ETag"), gotIfMatch)
+		}
+		assertSingleOriginAndExposeHeaders(staleRR, "", "disallowed stale PUT")
+
+		putReq := httptest.NewRequest(http.MethodPut, "/v8/management/config/api-keys/claude", strings.NewReader(`[{"name":"claude-alias"}]`))
+		putReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		putReq.Header.Set("Origin", "http://localhost:5173")
+		putReq.Header.Set("If-Match", `"sha256-v1"`)
+		putRR := httptest.NewRecorder()
+		etagHandler.ServeHTTP(putRR, putReq)
+		testutil.RequireStatus(t, putRR, http.StatusOK)
+		if putRR.Header().Get("ETag") != `"sha256-v2"` || gotIfMatch != `"sha256-v1"` || gotAuth != "Bearer management-key" {
+			t.Fatalf("PUT ETag=%q gotIfMatch=%q gotAuth=%q", putRR.Header().Get("ETag"), gotIfMatch, gotAuth)
+		}
+		assertSingleOriginAndExposeHeaders(putRR, "http://localhost:5173", "allowed family PUT")
+
+		disallowedPutReq := httptest.NewRequest(http.MethodPut, "/v8/management/config/api-keys/claude", strings.NewReader(`[{"name":"claude-alias"}]`))
+		disallowedPutReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		disallowedPutReq.Header.Set("Origin", "https://disallowed.example")
+		disallowedPutReq.Header.Set("If-Match", `"sha256-v2"`)
+		disallowedPutRR := httptest.NewRecorder()
+		etagHandler.ServeHTTP(disallowedPutRR, disallowedPutReq)
+		testutil.RequireStatus(t, disallowedPutRR, http.StatusOK)
+		if disallowedPutRR.Header().Get("ETag") != `"sha256-v3"` {
+			t.Fatalf("disallowed PUT ETag=%q", disallowedPutRR.Header().Get("ETag"))
+		}
+		assertSingleOriginAndExposeHeaders(disallowedPutRR, "", "disallowed family PUT")
+		for _, preflight := range []struct {
+			name          string
+			target        string
+			origin        string
+			requestMethod string
+			want          int
+		}{
+			{
+				name:          "root GET preflight allowed",
+				target:        "/v8/management/config/api-keys",
+				origin:        "http://localhost:5173",
+				requestMethod: http.MethodGet,
+				want:          http.StatusNoContent,
+			},
+			{
+				name:          "family GET preflight allowed",
+				target:        "/v8/management/config/api-keys/claude",
+				origin:        "http://localhost:5173",
+				requestMethod: http.MethodGet,
+				want:          http.StatusNoContent,
+			},
+			{
+				name:          "family PUT preflight allowed",
+				target:        "/v8/management/config/api-keys/claude",
+				origin:        "http://localhost:5173",
+				requestMethod: http.MethodPut,
+				want:          http.StatusNoContent,
+			},
+			{
+				name:          "root PUT preflight rejected",
+				target:        "/v8/management/config/api-keys",
+				origin:        "http://localhost:5173",
+				requestMethod: http.MethodPut,
+				want:          http.StatusMethodNotAllowed,
+			},
+			{
+				name:          "family DELETE preflight rejected",
+				target:        "/v8/management/config/api-keys/claude",
+				origin:        "http://localhost:5173",
+				requestMethod: http.MethodDelete,
+				want:          http.StatusMethodNotAllowed,
+			},
+			{
+				name:          "missing request method rejected",
+				target:        "/v8/management/config/api-keys/claude",
+				origin:        "http://localhost:5173",
+				requestMethod: "",
+				want:          http.StatusMethodNotAllowed,
+			},
+			{
+				name:          "missing origin rejected",
+				target:        "/v8/management/config/api-keys/claude",
+				origin:        "",
+				requestMethod: http.MethodPut,
+				want:          http.StatusMethodNotAllowed,
+			},
+		} {
+			t.Run(preflight.name, func(t *testing.T) {
+				optReq := httptest.NewRequest(http.MethodOptions, preflight.target, nil)
+				if preflight.origin != "" {
+					optReq.Header.Set("Origin", preflight.origin)
+				}
+				if preflight.requestMethod != "" {
+					optReq.Header.Set("Access-Control-Request-Method", preflight.requestMethod)
+				}
+				optReq.Header.Set("Access-Control-Request-Headers", "Authorization, Content-Type, If-Match")
+				optRR := httptest.NewRecorder()
+				etagHandler.ServeHTTP(optRR, optReq)
+				testutil.RequireStatus(t, optRR, preflight.want)
+				if preflight.origin != "" {
+					if gotOrigin := optRR.Header().Get("Access-Control-Allow-Origin"); gotOrigin != preflight.origin {
+						t.Fatalf("Access-Control-Allow-Origin = %q, want %q", gotOrigin, preflight.origin)
+					}
+					if allowHeaders := strings.ToLower(optRR.Header().Get("Access-Control-Allow-Headers")); !strings.Contains(allowHeaders, "if-match") {
+						t.Fatalf("Access-Control-Allow-Headers = %q, want If-Match", optRR.Header().Get("Access-Control-Allow-Headers"))
+					}
+				}
+			})
+		}
+	})
+
+	// v2-only pin: the route stays an admin surface behind
+	// RejectCrossSiteAdmin. A sandboxed plugin document is an opaque-origin
+	// cross-site fetch client, so it cannot use this credentialed surface as a
+	// confused deputy.
+	for _, tc := range []struct {
+		method string
+		target string
+	}{
+		{method: http.MethodGet, target: "/v8/management/config/api-keys"},
+		{method: http.MethodPut, target: "/v8/management/config/api-keys/claude"},
+		{method: http.MethodGet, target: "/v8/management/config/api-keys//claude"},
+	} {
+		before := len(cpa.Requests())
+		crossSite := httptest.NewRequest(tc.method, tc.target, nil)
+		crossSite.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		crossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+		crossSite.Header.Set("Sec-Fetch-Dest", "empty")
+		crossSiteRR := httptest.NewRecorder()
+		handler.ServeHTTP(crossSiteRR, crossSite)
+		testutil.RequireStatus(t, crossSiteRR, http.StatusForbidden)
+		if requests := cpa.Requests(); len(requests) != before {
+			t.Fatalf("cross-site %s of %s reached CPA: %#v", tc.method, tc.target, requests[before:])
+		}
+	}
+
+	// The subtree's 405 for OPTIONS must not change the CORS preflight answer
+	// of non-v8 routes, while exposed v8 routes enforce method-aware CORS preflight.
+	rrV0 := testutil.Request(t, handler, http.MethodOptions, "/v0/management/config", "", "")
+	testutil.RequireStatus(t, rrV0, http.StatusNoContent)
+	rrBareV8 := testutil.Request(t, handler, http.MethodOptions, "/v8/management/config/access/api-keys", "", "")
+	testutil.RequireStatus(t, rrBareV8, http.StatusMethodNotAllowed)
+	corsCfg := testutil.NewConfig(t)
+	corsCfg.CORSOrigins = []string{"http://localhost:5173"}
+	corsHandler, _ := newCompatHandler(t, corsCfg, setup)
+	for _, tc := range []struct {
+		reqMethod string
+		want      int
+	}{
+		{http.MethodGet, http.StatusNoContent},
+		{http.MethodPut, http.StatusNoContent},
+		{http.MethodPatch, http.StatusMethodNotAllowed},
+		{http.MethodDelete, http.StatusMethodNotAllowed},
+	} {
+		req := httptest.NewRequest(http.MethodOptions, "/v8/management/config/access/api-keys", nil)
+		req.Header.Set("Origin", "http://localhost:5173")
+		req.Header.Set("Access-Control-Request-Method", tc.reqMethod)
+		rr := httptest.NewRecorder()
+		corsHandler.ServeHTTP(rr, req)
+		testutil.RequireStatus(t, rr, tc.want)
+	}
+}
+
+func TestServerCompatV8ModelsRefreshProxy(t *testing.T) {
+	cpa := testutil.NewCPAMock(t)
+	setup := &store.Setup{CPAUpstreamURL: cpa.URL(), ManagementKey: "management-key", Queue: "usage", PopSide: "right"}
+	handler, _ := newCompatHandler(t, testutil.NewConfig(t), setup)
+
+	rr := testutil.Request(t, handler, http.MethodPost, "/v8/management/models/refresh", "", testutil.AdminKey)
+	testutil.RequireStatus(t, rr, http.StatusOK)
+	got, ok := cpa.LastRequest("/v8/management/models/refresh")
+	if !ok {
+		t.Fatal("CPA mock did not receive /v8/management/models/refresh")
+	}
+	if got.Method != http.MethodPost || got.Authorization != "Bearer management-key" {
+		t.Fatalf("/v8/management/models/refresh proxy request = %#v", got)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		method     string
+		target     string
+		key        string
+		want       int
+		noRedirect bool
+	}{
+		{name: "missing admin key", method: http.MethodPost, target: "/v8/management/models/refresh", want: http.StatusUnauthorized},
+		{name: "wrong admin key", method: http.MethodPost, target: "/v8/management/models/refresh", key: "wrong-key", want: http.StatusUnauthorized},
+		{name: "CPA management key rejected", method: http.MethodPost, target: "/v8/management/models/refresh", key: "management-key", want: http.StatusUnauthorized},
+		{name: "get not allowed", method: http.MethodGet, target: "/v8/management/models/refresh", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "options not allowed", method: http.MethodOptions, target: "/v8/management/models/refresh", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "nested path denied", method: http.MethodPost, target: "/v8/management/models/refresh/all", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "duplicate slash denied", method: http.MethodPost, target: "/v8//management/models/refresh", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "leading double slash denied", method: http.MethodPost, target: "//v8/management/models/refresh", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(cpa.Requests())
+			res := testutil.Request(t, handler, tc.method, tc.target, "", tc.key)
+			testutil.RequireStatus(t, res, tc.want)
+			if tc.noRedirect && res.Header().Get("Location") != "" {
+				t.Fatalf("%s %s redirected to %q", tc.method, tc.target, res.Header().Get("Location"))
+			}
+			if len(cpa.Requests()) != before {
+				t.Fatalf("%s %s unexpectedly reached CPA", tc.method, tc.target)
+			}
+		})
+	}
+
+	// Cross-site request must be refused before reaching the proxy.
+	before := len(cpa.Requests())
+	crossSite := httptest.NewRequest(http.MethodPost, "/v8/management/models/refresh", nil)
+	crossSite.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	crossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossSite.Header.Set("Sec-Fetch-Dest", "empty")
+	crossSiteRR := httptest.NewRecorder()
+	handler.ServeHTTP(crossSiteRR, crossSite)
+	testutil.RequireStatus(t, crossSiteRR, http.StatusForbidden)
+	if len(cpa.Requests()) != before {
+		t.Fatal("cross-site POST /v8/management/models/refresh reached CPA")
+	}
+}
+
+func TestServerCompatV0OAuthManagementRoutesRequireAdminAuth(t *testing.T) {
+	cpa := testutil.NewCPAMock(t)
+	setup := &store.Setup{CPAUpstreamURL: cpa.URL(), ManagementKey: "management-key", Queue: "usage", PopSide: "right"}
+	handler, _ := newCompatHandler(t, testutil.NewConfig(t), setup)
+
+	oauthRoutes := []struct {
+		method string
+		target string
+		path   string
+		query  string
+		body   string
+	}{
+		{
+			method: http.MethodPost,
+			target: "/v0/management/oauth-callback",
+			path:   "/v0/management/oauth-callback",
+			body:   `{"provider":"codex","redirect_url":"http://127.0.0.1:1455/auth/callback?state=st_1&code=cd_1"}`,
+		},
+		{
+			method: http.MethodDelete,
+			target: "/v0/management/oauth-session?state=st_1",
+			path:   "/v0/management/oauth-session",
+			query:  "state=st_1",
+		},
+		{
+			method: http.MethodGet,
+			target: "/v0/management/get-auth-status?state=st_1",
+			path:   "/v0/management/get-auth-status",
+			query:  "state=st_1",
+		},
+		{
+			method: http.MethodGet,
+			target: "/v0/management/kimi-ai-auth-url?is_webui=true",
+			path:   "/v0/management/kimi-ai-auth-url",
+			query:  "is_webui=true",
+		},
+		{
+			method: http.MethodGet,
+			target: "/v0/management/model-prices-auth-url?is_webui=true",
+			path:   "/v0/management/model-prices-auth-url",
+			query:  "is_webui=true",
+		},
+	}
+
+	for _, route := range oauthRoutes {
+		for _, cred := range []struct {
+			name string
+			key  string
+		}{
+			{name: "missing admin key", key: ""},
+			{name: "wrong admin key", key: "wrong-key"},
+			{name: "raw CPA management key", key: "management-key"},
+		} {
+			t.Run(route.method+" "+route.path+" "+cred.name, func(t *testing.T) {
+				before := len(cpa.Requests())
+				res := testutil.Request(t, handler, route.method, route.target, route.body, cred.key)
+				testutil.RequireStatus(t, res, http.StatusUnauthorized)
+				if len(cpa.Requests()) != before {
+					t.Fatalf("%s %s (%s) unexpectedly reached CPA", route.method, route.target, cred.name)
+				}
+			})
+		}
+
+		okRes := testutil.Request(t, handler, route.method, route.target, route.body, testutil.AdminKey)
+		testutil.RequireStatus(t, okRes, http.StatusOK)
+		got, ok := cpa.LastRequest(route.path)
+		if !ok {
+			t.Fatalf("CPA mock did not receive %s", route.path)
+		}
+		if got.Method != route.method || got.Authorization != "Bearer management-key" || got.Query != route.query || got.Body != route.body {
+			t.Fatalf("%s %s proxy request = %#v", route.method, route.target, got)
+		}
+	}
+}
+
+func TestServerCompatV8CredentialsProxy(t *testing.T) {
+	cpa := testutil.NewCPAMock(t)
+	setup := &store.Setup{CPAUpstreamURL: cpa.URL(), ManagementKey: "management-key", Queue: "usage", PopSide: "right"}
+	handler, _ := newCompatHandler(t, testutil.NewConfig(t), setup)
+
+	for _, tc := range []struct {
+		target string
+		query  string
+	}{
+		{target: "/v8/management/credentials"},
+		{target: "/v8/management/credentials?name=codex-main.json", query: "name=codex-main.json"},
+	} {
+		rr := testutil.Request(t, handler, http.MethodGet, tc.target, "", testutil.AdminKey)
+		testutil.RequireStatus(t, rr, http.StatusOK)
+		got, ok := cpa.LastRequest("/v8/management/credentials")
+		if !ok {
+			t.Fatal("CPA mock did not receive /v8/management/credentials")
+		}
+		if got.Method != http.MethodGet || got.Authorization != "Bearer management-key" || got.Query != tc.query {
+			t.Fatalf("GET %s proxy request = %#v", tc.target, got)
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		method     string
+		target     string
+		key        string
+		want       int
+		noRedirect bool
+	}{
+		{name: "missing admin key", method: http.MethodGet, target: "/v8/management/credentials", want: http.StatusUnauthorized},
+		{name: "wrong admin key", method: http.MethodGet, target: "/v8/management/credentials", key: "wrong-key", want: http.StatusUnauthorized},
+		{name: "CPA management key rejected", method: http.MethodGet, target: "/v8/management/credentials", key: "management-key", want: http.StatusUnauthorized},
+		{name: "put not allowed", method: http.MethodPut, target: "/v8/management/credentials", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "patch not allowed", method: http.MethodPatch, target: "/v8/management/credentials", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "options with key not allowed", method: http.MethodOptions, target: "/v8/management/credentials", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "options without key not allowed", method: http.MethodOptions, target: "/v8/management/credentials", want: http.StatusMethodNotAllowed},
+		{name: "trailing slash denied", method: http.MethodGet, target: "/v8/management/credentials/", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "verify subpath denied", method: http.MethodPost, target: "/v8/management/credentials/verify", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "status get denied with 405", method: http.MethodGet, target: "/v8/management/credentials/status", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "fields post denied with 405", method: http.MethodPost, target: "/v8/management/credentials/fields", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "duplicate slash denied", method: http.MethodGet, target: "/v8//management/credentials", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "leading double slash denied", method: http.MethodGet, target: "//v8/management/credentials", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "dot segment denied", method: http.MethodGet, target: "/v8/management/./credentials", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded dot segment denied", method: http.MethodGet, target: "/v8/management/credentials/%2e%2e/config", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded unreserved denied", method: http.MethodGet, target: "/v8/management/%63redentials", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(cpa.Requests())
+			res := testutil.Request(t, handler, tc.method, tc.target, "", tc.key)
+			testutil.RequireStatus(t, res, tc.want)
+			if tc.noRedirect && res.Header().Get("Location") != "" {
+				t.Fatalf("%s %s redirected to %q", tc.method, tc.target, res.Header().Get("Location"))
+			}
+			if len(cpa.Requests()) != before {
+				t.Fatalf("%s %s unexpectedly reached CPA", tc.method, tc.target)
+			}
+		})
+	}
+
+	for _, target := range []string{"/v8/management/credentials", "/v8/management/%63redentials"} {
+		before := len(cpa.Requests())
+		crossSite := httptest.NewRequest(http.MethodGet, target, nil)
+		crossSite.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		crossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+		crossSite.Header.Set("Sec-Fetch-Dest", "empty")
+		crossSiteRR := httptest.NewRecorder()
+		handler.ServeHTTP(crossSiteRR, crossSite)
+		testutil.RequireStatus(t, crossSiteRR, http.StatusForbidden)
+		if len(cpa.Requests()) != before {
+			t.Fatalf("cross-site GET %s reached CPA", target)
+		}
+	}
+
+	t.Run("CORS preflight trusts configured origin and exact allowed methods on credentials and models refresh", func(t *testing.T) {
+		corsCfg := testutil.NewConfig(t)
+		corsCfg.CORSOrigins = []string{"http://localhost:5173"}
+		corsHandler, _ := newCompatHandler(t, corsCfg, setup)
+
+		for _, tc := range []struct {
+			name          string
+			target        string
+			origin        string
+			requestMethod string
+			want          int
+			wantACAO      string
+		}{
+			{
+				name:          "credentials trusted GET preflight allowed",
+				target:        "/v8/management/credentials",
+				origin:        "http://localhost:5173",
+				requestMethod: http.MethodGet,
+				want:          http.StatusNoContent,
+				wantACAO:      "http://localhost:5173",
+			},
+			{
+				name:          "credentials trusted POST preflight allowed",
+				target:        "/v8/management/credentials",
+				origin:        "http://localhost:5173",
+				requestMethod: http.MethodPost,
+				want:          http.StatusNoContent,
+				wantACAO:      "http://localhost:5173",
+			},
+			{
+				name:          "credentials trusted DELETE preflight allowed",
+				target:        "/v8/management/credentials",
+				origin:        "http://localhost:5173",
+				requestMethod: http.MethodDelete,
+				want:          http.StatusNoContent,
+				wantACAO:      "http://localhost:5173",
+			},
+			{
+				name:          "credentials trusted PUT preflight rejected",
+				target:        "/v8/management/credentials",
+				origin:        "http://localhost:5173",
+				requestMethod: http.MethodPut,
+				want:          http.StatusMethodNotAllowed,
+				wantACAO:      "http://localhost:5173",
+			},
+			{
+				name:          "credentials untrusted GET preflight rejected",
+				target:        "/v8/management/credentials",
+				origin:        "https://untrusted.example",
+				requestMethod: http.MethodGet,
+				want:          http.StatusMethodNotAllowed,
+				wantACAO:      "",
+			},
+			{
+				name:          "credentials bare OPTIONS rejected",
+				target:        "/v8/management/credentials",
+				origin:        "",
+				requestMethod: http.MethodGet,
+				want:          http.StatusMethodNotAllowed,
+				wantACAO:      "",
+			},
+			{
+				name:          "models refresh trusted POST preflight allowed",
+				target:        "/v8/management/models/refresh",
+				origin:        "http://localhost:5173",
+				requestMethod: http.MethodPost,
+				want:          http.StatusNoContent,
+				wantACAO:      "http://localhost:5173",
+			},
+			{
+				name:          "models refresh trusted GET preflight rejected",
+				target:        "/v8/management/models/refresh",
+				origin:        "http://localhost:5173",
+				requestMethod: http.MethodGet,
+				want:          http.StatusMethodNotAllowed,
+				wantACAO:      "http://localhost:5173",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				before := len(cpa.Requests())
+				req := httptest.NewRequest(http.MethodOptions, tc.target, nil)
+				if tc.origin != "" {
+					req.Header.Set("Origin", tc.origin)
+				}
+				if tc.requestMethod != "" {
+					req.Header.Set("Access-Control-Request-Method", tc.requestMethod)
+				}
+				req.Header.Set("Access-Control-Request-Headers", "Authorization, Content-Type")
+				rr := httptest.NewRecorder()
+				corsHandler.ServeHTTP(rr, req)
+				testutil.RequireStatus(t, rr, tc.want)
+				if got := rr.Header().Get("Access-Control-Allow-Origin"); got != tc.wantACAO {
+					t.Fatalf("Access-Control-Allow-Origin = %q, want %q", got, tc.wantACAO)
+				}
+				if len(cpa.Requests()) != before {
+					t.Fatalf("OPTIONS %s unexpectedly reached CPA", tc.target)
+				}
+			})
+		}
+	})
+}
+
+func TestServerCompatV8OAuthProxy(t *testing.T) {
+	cpa := testutil.NewCPAMock(t)
+	setup := &store.Setup{CPAUpstreamURL: cpa.URL(), ManagementKey: "management-key", Queue: "usage", PopSide: "right"}
+	handler, _ := newCompatHandler(t, testutil.NewConfig(t), setup)
+
+	for _, tc := range []struct {
+		method string
+		target string
+		path   string
+		query  string
+		body   string
+	}{
+		{
+			method: http.MethodPost,
+			target: "/v8/management/oauth/siwc/bind",
+			path:   "/v8/management/oauth/siwc/bind",
+			body:   `{"name":"codex-main.json"}`,
+		},
+		{
+			method: http.MethodPost,
+			target: "/v8/management/oauth/callback",
+			path:   "/v8/management/oauth/callback",
+			body:   `{"provider":"codex","redirect_url":"http://127.0.0.1:1455/auth/callback?state=st_abc&code=code_xyz"}`,
+		},
+		{
+			method: http.MethodGet,
+			target: "/v8/management/oauth/status?state=st_abc",
+			path:   "/v8/management/oauth/status",
+			query:  "state=st_abc",
+		},
+		{
+			method: http.MethodDelete,
+			target: "/v8/management/oauth/session?state=st_abc",
+			path:   "/v8/management/oauth/session",
+			query:  "state=st_abc",
+		},
+	} {
+		rr := testutil.Request(t, handler, tc.method, tc.target, tc.body, testutil.AdminKey)
+		testutil.RequireStatus(t, rr, http.StatusOK)
+		got, ok := cpa.LastRequest(tc.path)
+		if !ok {
+			t.Fatalf("CPA mock did not receive %s", tc.path)
+		}
+		if got.Method != tc.method || got.Authorization != "Bearer management-key" || got.Query != tc.query || got.Body != tc.body {
+			t.Fatalf("%s %s proxy request = %#v", tc.method, tc.target, got)
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		method     string
+		target     string
+		key        string
+		want       int
+		noRedirect bool
+	}{
+		{name: "missing admin key on bind", method: http.MethodPost, target: "/v8/management/oauth/siwc/bind", want: http.StatusUnauthorized},
+		{name: "wrong admin key on callback", method: http.MethodPost, target: "/v8/management/oauth/callback", key: "wrong-key", want: http.StatusUnauthorized},
+		{name: "CPA management key rejected on status", method: http.MethodGet, target: "/v8/management/oauth/status?state=st_abc", key: "management-key", want: http.StatusUnauthorized},
+		{name: "missing admin key on session", method: http.MethodDelete, target: "/v8/management/oauth/session?state=st_abc", want: http.StatusUnauthorized},
+		{name: "bind get not allowed", method: http.MethodGet, target: "/v8/management/oauth/siwc/bind", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "callback get not allowed", method: http.MethodGet, target: "/v8/management/oauth/callback", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "status post not allowed", method: http.MethodPost, target: "/v8/management/oauth/status?state=st_abc", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "session get not allowed", method: http.MethodGet, target: "/v8/management/oauth/session?state=st_abc", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "options bind not allowed", method: http.MethodOptions, target: "/v8/management/oauth/siwc/bind", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "options callback without key not allowed", method: http.MethodOptions, target: "/v8/management/oauth/callback", want: http.StatusMethodNotAllowed},
+		{name: "options status not allowed", method: http.MethodOptions, target: "/v8/management/oauth/status", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "options session not allowed", method: http.MethodOptions, target: "/v8/management/oauth/session", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "oauth root denied", method: http.MethodGet, target: "/v8/management/oauth", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "siwc parent denied", method: http.MethodPost, target: "/v8/management/oauth/siwc", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "nested bind path denied", method: http.MethodPost, target: "/v8/management/oauth/siwc/bind/extra", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "trailing slash bind denied", method: http.MethodPost, target: "/v8/management/oauth/siwc/bind/", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "trailing slash status denied", method: http.MethodGet, target: "/v8/management/oauth/status/", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "duplicate slash in prefix denied", method: http.MethodPost, target: "/v8//management/oauth/siwc/bind", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "leading double slash denied", method: http.MethodPost, target: "//v8/management/oauth/callback", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "duplicate slash in subtree denied", method: http.MethodGet, target: "/v8/management/oauth//status", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "dot segment denied", method: http.MethodDelete, target: "/v8/management/oauth/./session", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "parent traversal denied", method: http.MethodPost, target: "/v8/management/oauth/siwc/bind/../../../credentials/download", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded dot segment denied", method: http.MethodGet, target: "/v8/management/oauth/%2e%2e/models/refresh", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded slash denied", method: http.MethodPost, target: "/v8/management/oauth/siwc%2Fbind", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded uppercase dot segment denied", method: http.MethodGet, target: "/v8/management/oauth/%2E%2E/config", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded lowercase slash denied", method: http.MethodPost, target: "/v8/management/oauth/siwc%2fbind", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded unreserved status denied", method: http.MethodGet, target: "/v8/management/oauth/%73tatus", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded unreserved bind denied", method: http.MethodPost, target: "/v8/management/oauth/siwc/%62ind", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(cpa.Requests())
+			res := testutil.Request(t, handler, tc.method, tc.target, "", tc.key)
+			testutil.RequireStatus(t, res, tc.want)
+			if tc.noRedirect && res.Header().Get("Location") != "" {
+				t.Fatalf("%s %s redirected to %q", tc.method, tc.target, res.Header().Get("Location"))
+			}
+			if len(cpa.Requests()) != before {
+				t.Fatalf("%s %s unexpectedly reached CPA", tc.method, tc.target)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		method string
+		target string
+	}{
+		{method: http.MethodPost, target: "/v8/management/oauth/siwc/bind"},
+		{method: http.MethodPost, target: "/v8/management/oauth/callback"},
+		{method: http.MethodGet, target: "/v8/management/oauth/status?state=st_abc"},
+		{method: http.MethodDelete, target: "/v8/management/oauth/session?state=st_abc"},
+		{method: http.MethodGet, target: "/v8/management/oauth//status"},
+	} {
+		before := len(cpa.Requests())
+		crossSite := httptest.NewRequest(tc.method, tc.target, nil)
+		crossSite.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		crossSite.Header.Set("Origin", "https://untrusted.example")
+		crossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+		crossSite.Header.Set("Sec-Fetch-Dest", "empty")
+		crossSiteRR := httptest.NewRecorder()
+		handler.ServeHTTP(crossSiteRR, crossSite)
+		testutil.RequireStatus(t, crossSiteRR, http.StatusForbidden)
+		if len(cpa.Requests()) != before {
+			t.Fatalf("cross-site %s %s reached CPA", tc.method, tc.target)
+		}
+	}
+
+	t.Run("untrusted origin CORS and cross-site isolation on callback and session", func(t *testing.T) {
+		corsCfg := testutil.NewConfig(t)
+		corsCfg.CORSOrigins = []string{"http://localhost:5173"}
+		corsHandler, _ := newCompatHandler(t, corsCfg, setup)
+
+		for _, tc := range []struct {
+			method string
+			target string
+			body   string
+		}{
+			{
+				method: http.MethodPost,
+				target: "/v8/management/oauth/callback",
+				body:   `{"provider":"codex","redirect_url":"http://127.0.0.1:1455/auth/callback?state=st_abc&code=code_xyz"}`,
+			},
+			{
+				method: http.MethodDelete,
+				target: "/v8/management/oauth/session?state=st_abc",
+			},
+		} {
+			before := len(cpa.Requests())
+			preflight := httptest.NewRequest(http.MethodOptions, tc.target, nil)
+			preflight.Header.Set("Origin", "https://untrusted.example")
+			preflight.Header.Set("Access-Control-Request-Method", tc.method)
+			preflight.Header.Set("Access-Control-Request-Headers", "Authorization, Content-Type")
+			preflightRR := httptest.NewRecorder()
+			corsHandler.ServeHTTP(preflightRR, preflight)
+			testutil.RequireStatus(t, preflightRR, http.StatusMethodNotAllowed)
+			if got := preflightRR.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Fatalf("untrusted preflight %s %s Access-Control-Allow-Origin = %q, want empty", tc.method, tc.target, got)
+			}
+
+			crossOriginFetch := httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
+			crossOriginFetch.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+			crossOriginFetch.Header.Set("Origin", "https://untrusted.example")
+			crossOriginFetch.Header.Set("Sec-Fetch-Site", "cross-site")
+			crossOriginFetch.Header.Set("Sec-Fetch-Dest", "empty")
+			crossOriginRR := httptest.NewRecorder()
+			corsHandler.ServeHTTP(crossOriginRR, crossOriginFetch)
+			testutil.RequireStatus(t, crossOriginRR, http.StatusForbidden)
+			if got := crossOriginRR.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Fatalf("cross-site %s %s Access-Control-Allow-Origin = %q, want empty", tc.method, tc.target, got)
+			}
+			if len(cpa.Requests()) != before {
+				t.Fatalf("untrusted cross-site %s %s reached CPA", tc.method, tc.target)
+			}
+
+			untrustedDirect := httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
+			untrustedDirect.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+			untrustedDirect.Header.Set("Origin", "https://untrusted.example")
+			untrustedDirectRR := httptest.NewRecorder()
+			corsHandler.ServeHTTP(untrustedDirectRR, untrustedDirect)
+			if got := untrustedDirectRR.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Fatalf("untrusted Origin %s %s Access-Control-Allow-Origin = %q, want empty", tc.method, tc.target, got)
+			}
+
+			trustedDirect := httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
+			trustedDirect.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+			trustedDirect.Header.Set("Origin", "http://localhost:5173")
+			trustedDirectRR := httptest.NewRecorder()
+			corsHandler.ServeHTTP(trustedDirectRR, trustedDirect)
+			testutil.RequireStatus(t, trustedDirectRR, http.StatusOK)
+			if got := trustedDirectRR.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:5173" {
+				t.Fatalf("trusted Origin %s %s Access-Control-Allow-Origin = %q, want http://localhost:5173", tc.method, tc.target, got)
+			}
+
+			trustedPreflight := httptest.NewRequest(http.MethodOptions, tc.target, nil)
+			trustedPreflight.Header.Set("Origin", "http://localhost:5173")
+			trustedPreflight.Header.Set("Access-Control-Request-Method", tc.method)
+			trustedPreflight.Header.Set("Access-Control-Request-Headers", "Authorization, Content-Type")
+			trustedPreflightRR := httptest.NewRecorder()
+			corsHandler.ServeHTTP(trustedPreflightRR, trustedPreflight)
+			testutil.RequireStatus(t, trustedPreflightRR, http.StatusNoContent)
+			if got := trustedPreflightRR.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:5173" {
+				t.Fatalf("trusted preflight %s %s Access-Control-Allow-Origin = %q, want http://localhost:5173", tc.method, tc.target, got)
+			}
+
+			disallowedMethod := http.MethodGet
+			if tc.method == http.MethodGet {
+				disallowedMethod = http.MethodPost
+			}
+			badMethodPreflight := httptest.NewRequest(http.MethodOptions, tc.target, nil)
+			badMethodPreflight.Header.Set("Origin", "http://localhost:5173")
+			badMethodPreflight.Header.Set("Access-Control-Request-Method", disallowedMethod)
+			badMethodPreflightRR := httptest.NewRecorder()
+			corsHandler.ServeHTTP(badMethodPreflightRR, badMethodPreflight)
+			testutil.RequireStatus(t, badMethodPreflightRR, http.StatusMethodNotAllowed)
+		}
+	})
+}
+
+func TestServerCompatV8PluginQuotaProxy(t *testing.T) {
+	cpa := testutil.NewCPAMock(t)
+	setup := &store.Setup{CPAUpstreamURL: cpa.URL(), ManagementKey: "management-key", Queue: "usage", PopSide: "right"}
+	handler, _ := newCompatHandler(t, testutil.NewConfig(t), setup)
+
+	for _, tc := range []struct {
+		method string
+		target string
+		path   string
+		query  string
+		body   string
+	}{
+		{
+			method: http.MethodGet,
+			target: "/v8/management/plugins/workbuddy/quota?auth_index=idx-1",
+			path:   "/v8/management/plugins/workbuddy/quota",
+			query:  "auth_index=idx-1",
+		},
+		{
+			method: http.MethodPost,
+			target: "/v8/management/plugins/github-copilot/quota",
+			path:   "/v8/management/plugins/github-copilot/quota",
+			body:   `{"auth_index":"idx-2"}`,
+		},
+	} {
+		rr := testutil.Request(t, handler, tc.method, tc.target, tc.body, testutil.AdminKey)
+		testutil.RequireStatus(t, rr, http.StatusOK)
+		got, ok := cpa.LastRequest(tc.path)
+		if !ok {
+			t.Fatalf("CPA mock did not receive %s", tc.path)
+		}
+		if got.Method != tc.method || got.Authorization != "Bearer management-key" || got.Query != tc.query || got.Body != tc.body {
+			t.Fatalf("%s %s proxy request = %#v", tc.method, tc.target, got)
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		method     string
+		target     string
+		key        string
+		want       int
+		noRedirect bool
+	}{
+		{name: "missing admin key on get", method: http.MethodGet, target: "/v8/management/plugins/workbuddy/quota?auth_index=idx-1", want: http.StatusUnauthorized},
+		{name: "wrong admin key on post", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota", key: "wrong-key", want: http.StatusUnauthorized},
+		{name: "CPA management key rejected", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota", key: "management-key", want: http.StatusUnauthorized},
+		{name: "delete not allowed", method: http.MethodDelete, target: "/v8/management/plugins/workbuddy/quota?auth_index=idx-1", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "put not allowed", method: http.MethodPut, target: "/v8/management/plugins/workbuddy/quota", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "patch not allowed", method: http.MethodPatch, target: "/v8/management/plugins/workbuddy/quota", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "bare options not allowed", method: http.MethodOptions, target: "/v8/management/plugins/workbuddy/quota", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "plugins root post denied", method: http.MethodPost, target: "/v8/management/plugins", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "plugin root get denied", method: http.MethodGet, target: "/v8/management/plugins/workbuddy", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "plugin store item denied", method: http.MethodGet, target: "/v8/management/plugins/store/workbuddy", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "plugin config denied", method: http.MethodGet, target: "/v8/management/plugins/workbuddy/config", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "plugin quota reset denied", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota/reset", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "trailing slash denied", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota/", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "duplicate slash in prefix denied", method: http.MethodPost, target: "/v8//management/plugins/workbuddy/quota", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "duplicate slash in subtree denied", method: http.MethodGet, target: "/v8/management/plugins/workbuddy//quota", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "dot segment denied", method: http.MethodPost, target: "/v8/management/plugins/./workbuddy/quota", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "parent traversal denied", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota/../../../credentials", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded dot segment denied", method: http.MethodGet, target: "/v8/management/plugins/%2e%2e/config", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded plugin id denied", method: http.MethodPost, target: "/v8/management/plugins/%77orkbuddy/quota", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded slash in plugin id denied", method: http.MethodPost, target: "/v8/management/plugins/foo%2Fbar/quota", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(cpa.Requests())
+			res := testutil.Request(t, handler, tc.method, tc.target, "", tc.key)
+			testutil.RequireStatus(t, res, tc.want)
+			if tc.noRedirect && res.Header().Get("Location") != "" {
+				t.Fatalf("%s %s redirected to %q", tc.method, tc.target, res.Header().Get("Location"))
+			}
+			if len(cpa.Requests()) != before {
+				t.Fatalf("%s %s unexpectedly reached CPA", tc.method, tc.target)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		method string
+		target string
+		origin string
+		site   string
+		dest   string
+	}{
+		{method: http.MethodGet, target: "/v8/management/plugins/workbuddy/quota?auth_index=idx-1", origin: "https://untrusted.example", site: "cross-site", dest: "empty"},
+		{method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota", origin: "null"},
+	} {
+		before := len(cpa.Requests())
+		req := httptest.NewRequest(tc.method, tc.target, nil)
+		req.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		if tc.site != "" {
+			req.Header.Set("Sec-Fetch-Site", tc.site)
+		}
+		if tc.dest != "" {
+			req.Header.Set("Sec-Fetch-Dest", tc.dest)
+		}
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		testutil.RequireStatus(t, rr, http.StatusForbidden)
+		if len(cpa.Requests()) != before {
+			t.Fatalf("cross-site/opaque %s %s reached CPA", tc.method, tc.target)
+		}
+	}
+
+	t.Run("CORS preflight and direct origin handling on plugin quota", func(t *testing.T) {
+		corsCfg := testutil.NewConfig(t)
+		corsCfg.CORSOrigins = []string{"http://localhost:5173"}
+		corsHandler, _ := newCompatHandler(t, corsCfg, setup)
+		target := "/v8/management/plugins/workbuddy/quota"
+
+		for _, allowedMethod := range []string{http.MethodGet, http.MethodPost} {
+			preflight := httptest.NewRequest(http.MethodOptions, target, nil)
+			preflight.Header.Set("Origin", "http://localhost:5173")
+			preflight.Header.Set("Access-Control-Request-Method", allowedMethod)
+			preflightRR := httptest.NewRecorder()
+			corsHandler.ServeHTTP(preflightRR, preflight)
+			testutil.RequireStatus(t, preflightRR, http.StatusNoContent)
+			if got := preflightRR.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:5173" {
+				t.Fatalf("trusted %s preflight Access-Control-Allow-Origin = %q, want http://localhost:5173", allowedMethod, got)
+			}
+		}
+
+		badMethod := httptest.NewRequest(http.MethodOptions, target, nil)
+		badMethod.Header.Set("Origin", "http://localhost:5173")
+		badMethod.Header.Set("Access-Control-Request-Method", http.MethodDelete)
+		badMethodRR := httptest.NewRecorder()
+		corsHandler.ServeHTTP(badMethodRR, badMethod)
+		testutil.RequireStatus(t, badMethodRR, http.StatusMethodNotAllowed)
+
+		untrusted := httptest.NewRequest(http.MethodOptions, target, nil)
+		untrusted.Header.Set("Origin", "https://untrusted.example")
+		untrusted.Header.Set("Access-Control-Request-Method", http.MethodPost)
+		untrustedRR := httptest.NewRecorder()
+		corsHandler.ServeHTTP(untrustedRR, untrusted)
+		testutil.RequireStatus(t, untrustedRR, http.StatusMethodNotAllowed)
+		if got := untrustedRR.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("untrusted preflight Access-Control-Allow-Origin = %q, want empty", got)
+		}
+	})
 }
 
 func TestServerCompatPluginProxyRoutes(t *testing.T) {
@@ -1687,6 +2699,11 @@ func TestServerCompatPluginProxyRoutes(t *testing.T) {
 
 	observed := make(chan observedRequest, 12)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"GET","path":"/v0/management/codex-invite/accounts"},{"method":"POST","path":"/v0/management/codex-invite/invite"}]}]}`))
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		observed <- observedRequest{
 			method:            r.Method,
@@ -1740,6 +2757,10 @@ func TestServerCompatPluginProxyRoutes(t *testing.T) {
 		}
 		for key, value := range headers {
 			req.Header.Set(key, value)
+		}
+		if strings.HasPrefix(target, "/v0/resource/plugins/") && req.Header.Get("Sec-Fetch-Site") == "" {
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			req.Header.Set("Sec-Fetch-Dest", "empty")
 		}
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
@@ -1818,24 +2839,29 @@ func TestServerCompatPluginProxyRoutes(t *testing.T) {
 		body:              `{"management_origin":"` + upstream.URL + `","refresh":true}`,
 	})
 
-	resourcePostNoAuthRR := testutil.Request(
-		t,
-		handler,
+	// The write pass-through is asserted on a neutral resource name on purpose.
+	// CPA's resource namespace is GET-only, so a write here is forwarded and then
+	// refused upstream; naming the official Codex Invite plugin in this fixture
+	// would suggest it posts under its resource prefix, which it does not - it
+	// registers a Management route at /v0/management/codex-invite/invite (asserted
+	// above).
+	resourcePostNoAuthRR := requestWithHeaders(
 		http.MethodPost,
-		"/v0/resource/plugins/codex-invite/invite",
+		"/v0/resource/plugins/demo-widget/action",
 		`{"managementKey":"plugin-key"}`,
 		"",
+		nil,
 	)
 	testutil.RequireStatus(t, resourcePostNoAuthRR, http.StatusOK)
-	assertObserved("/v0/resource/plugins/codex-invite/invite", observedRequest{
+	assertObserved("/v0/resource/plugins/demo-widget/action", observedRequest{
 		method: http.MethodPost,
-		path:   "/v0/resource/plugins/codex-invite/invite",
+		path:   "/v0/resource/plugins/demo-widget/action",
 		body:   `{"managementKey":"plugin-key"}`,
 	})
 
 	resourcePostCallerAuthRR := requestWithHeaders(
 		http.MethodPost,
-		"/v0/resource/plugins/codex-invite/invite",
+		"/v0/resource/plugins/demo-widget/action",
 		`{"refresh":true}`,
 		"plugin-management-key",
 		map[string]string{
@@ -1843,53 +2869,50 @@ func TestServerCompatPluginProxyRoutes(t *testing.T) {
 		},
 	)
 	testutil.RequireStatus(t, resourcePostCallerAuthRR, http.StatusOK)
-	assertObserved("/v0/resource/plugins/codex-invite/invite", observedRequest{
+	assertObserved("/v0/resource/plugins/demo-widget/action", observedRequest{
 		method:            http.MethodPost,
-		path:              "/v0/resource/plugins/codex-invite/invite",
+		path:              "/v0/resource/plugins/demo-widget/action",
 		authorization:     "Bearer plugin-management-key",
 		codexInviteOrigin: upstream.URL,
 		body:              `{"refresh":true}`,
 	})
 
-	resourcePostRR := testutil.Request(
-		t,
-		handler,
+	resourcePostRR := requestWithHeaders(
 		http.MethodPost,
-		"/v0/resource/plugins/codex-invite/invite",
+		"/v0/resource/plugins/demo-widget/action",
 		`{"refresh":true}`,
 		testutil.AdminKey,
+		nil,
 	)
 	testutil.RequireStatus(t, resourcePostRR, http.StatusOK)
-	assertObserved("/v0/resource/plugins/codex-invite/invite", observedRequest{
+	assertObserved("/v0/resource/plugins/demo-widget/action", observedRequest{
 		method:        http.MethodPost,
-		path:          "/v0/resource/plugins/codex-invite/invite",
+		path:          "/v0/resource/plugins/demo-widget/action",
 		authorization: "Bearer management-key",
 		body:          `{"refresh":true}`,
 	})
 
-	resourcePutRR := testutil.Request(
-		t,
-		handler,
+	resourcePutRR := requestWithHeaders(
 		http.MethodPut,
-		"/v0/resource/plugins/codex-invite/invite",
+		"/v0/resource/plugins/demo-widget/action",
 		`{"key":"value"}`,
 		testutil.AdminKey,
+		nil,
 	)
 	testutil.RequireStatus(t, resourcePutRR, http.StatusOK)
-	assertObserved("/v0/resource/plugins/codex-invite/invite", observedRequest{
+	assertObserved("/v0/resource/plugins/demo-widget/action", observedRequest{
 		method:        http.MethodPut,
-		path:          "/v0/resource/plugins/codex-invite/invite",
+		path:          "/v0/resource/plugins/demo-widget/action",
 		authorization: "Bearer management-key",
 		body:          `{"key":"value"}`,
 	})
 
-	resourceTraceRR := testutil.Request(
-		t,
-		handler,
+	resourceTraceRR := requestWithHeaders(
 		http.MethodTrace,
-		"/v0/resource/plugins/codex-invite/invite",
+		"/v0/resource/plugins/demo-widget/action",
 		"",
 		"",
+		nil,
 	)
 	testutil.RequireStatus(t, resourceTraceRR, http.StatusMethodNotAllowed)
 
@@ -1897,7 +2920,7 @@ func TestServerCompatPluginProxyRoutes(t *testing.T) {
 	// caller must never be elevated to the saved CPA management key.
 	resourceNoAuthRR := requestWithHeaders(
 		http.MethodGet,
-		"/v0/resource/plugins/codex-invite/invite",
+		"/v0/resource/plugins/demo-widget/action",
 		"",
 		"",
 		map[string]string{
@@ -1905,53 +2928,51 @@ func TestServerCompatPluginProxyRoutes(t *testing.T) {
 		},
 	)
 	testutil.RequireStatus(t, resourceNoAuthRR, http.StatusOK)
-	assertObserved("/v0/resource/plugins/codex-invite/invite", observedRequest{
+	assertObserved("/v0/resource/plugins/demo-widget/action", observedRequest{
 		method:            http.MethodGet,
-		path:              "/v0/resource/plugins/codex-invite/invite",
+		path:              "/v0/resource/plugins/demo-widget/action",
 		codexInviteOrigin: upstream.URL,
 	})
 
 	resourceCallerAuthRR := requestWithHeaders(
 		http.MethodGet,
-		"/v0/resource/plugins/codex-invite/invite",
+		"/v0/resource/plugins/demo-widget/action",
 		"",
 		"plugin-management-key",
 		nil,
 	)
 	testutil.RequireStatus(t, resourceCallerAuthRR, http.StatusOK)
-	assertObserved("/v0/resource/plugins/codex-invite/invite", observedRequest{
+	assertObserved("/v0/resource/plugins/demo-widget/action", observedRequest{
 		method:        http.MethodGet,
-		path:          "/v0/resource/plugins/codex-invite/invite",
+		path:          "/v0/resource/plugins/demo-widget/action",
 		authorization: "Bearer plugin-management-key",
 	})
 
-	resourceAdminAuthRR := testutil.Request(
-		t,
-		handler,
+	resourceAdminAuthRR := requestWithHeaders(
 		http.MethodGet,
-		"/v0/resource/plugins/codex-invite/invite",
+		"/v0/resource/plugins/demo-widget/action",
 		"",
 		testutil.AdminKey,
+		nil,
 	)
 	testutil.RequireStatus(t, resourceAdminAuthRR, http.StatusOK)
-	assertObserved("/v0/resource/plugins/codex-invite/invite", observedRequest{
+	assertObserved("/v0/resource/plugins/demo-widget/action", observedRequest{
 		method:        http.MethodGet,
-		path:          "/v0/resource/plugins/codex-invite/invite",
+		path:          "/v0/resource/plugins/demo-widget/action",
 		authorization: "Bearer management-key",
 	})
 
-	resourceHeadNoAuthRR := testutil.Request(
-		t,
-		handler,
+	resourceHeadNoAuthRR := requestWithHeaders(
 		http.MethodHead,
-		"/v0/resource/plugins/codex-invite/invite",
+		"/v0/resource/plugins/demo-widget/action",
 		"",
 		"",
+		nil,
 	)
 	testutil.RequireStatus(t, resourceHeadNoAuthRR, http.StatusOK)
-	assertObserved("/v0/resource/plugins/codex-invite/invite", observedRequest{
+	assertObserved("/v0/resource/plugins/demo-widget/action", observedRequest{
 		method: http.MethodHead,
-		path:   "/v0/resource/plugins/codex-invite/invite",
+		path:   "/v0/resource/plugins/demo-widget/action",
 	})
 }
 
@@ -1967,6 +2988,18 @@ func (s *recordingAutomationRuntimeService) Reload(context.Context) error {
 func catchUpCompatUsageDerived(t *testing.T, st *store.Store) {
 	t.Helper()
 	ctx := context.Background()
+	for attempt := 0; attempt < 100; attempt++ {
+		result, err := st.IdentityProjections.CatchUp(ctx, 100, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatalf("catch up canonical identity: %v", err)
+		}
+		if !result.Pending {
+			break
+		}
+		if attempt == 99 {
+			t.Fatal("canonical identity catch-up remained pending")
+		}
+	}
 	nowMS := time.Now().UnixMilli()
 	for _, catchUp := range []struct {
 		name string
@@ -2025,6 +3058,13 @@ func catchUpCompatUsageDerived(t *testing.T, st *store.Store) {
 			name: "dashboard hourly",
 			run: func(ctx context.Context, limit int, nowMS int64) (bool, error) {
 				result, err := st.CatchUpDashboardHourlyRollups(ctx, limit, nowMS)
+				return result.Pending, err
+			},
+		},
+		{
+			name: "analytics cube",
+			run: func(ctx context.Context, limit int, nowMS int64) (bool, error) {
+				result, err := st.CatchUpUsageAnalyticsCube(ctx, limit, nowMS)
 				return result.Pending, err
 			},
 		},
@@ -2266,4 +3306,101 @@ func TestServerCompatCPAConnectionValidation(t *testing.T) {
 		rr := testutil.Request(t, handler, http.MethodPost, "/v0/management/cpa-connection/validate", body, testutil.AdminKey)
 		testutil.RequireStatus(t, rr, http.StatusOK)
 	})
+}
+
+func TestServerCompatPluginManagementAndModelListCORS(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "*")
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.Header().Set("Access-Control-Max-Age", "600")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Upstream-Only")
+		w.Header().Set("X-Server-Version", "v7.9.0")
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v0/management/codex-invite/status":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"gpt-test"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	cfg := testutil.NewConfig(t)
+	cfg.CORSOrigins = []string{"http://localhost:5173"}
+	handler, _ := newCompatHandler(t, cfg, &store.Setup{
+		CPAUpstreamURL: upstream.URL,
+		ManagementKey:  "management-key",
+		Queue:          "usage",
+		PopSide:        "right",
+	})
+
+	for _, route := range []struct {
+		name   string
+		path   string
+		bearer string
+	}{
+		{
+			name:   "plugin management with admin auth",
+			path:   "/v0/management/codex-invite/status",
+			bearer: testutil.AdminKey,
+		},
+		{
+			name:   "plugin management with caller auth",
+			path:   "/v0/management/codex-invite/status",
+			bearer: "caller-plugin-token",
+		},
+		{
+			name: "v1 models",
+			path: "/v1/models",
+		},
+	} {
+		t.Run(route.name+" allowed origin", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, route.path, nil)
+			if route.bearer != "" {
+				req.Header.Set("Authorization", "Bearer "+route.bearer)
+			}
+			req.Header.Set("Origin", "http://localhost:5173")
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			testutil.RequireStatus(t, rr, http.StatusOK)
+			origins := rr.Header().Values("Access-Control-Allow-Origin")
+			if len(origins) != 1 || origins[0] != "http://localhost:5173" {
+				t.Fatalf("Access-Control-Allow-Origin values = %#v, want [\"http://localhost:5173\"]", origins)
+			}
+			exposeValues := rr.Header().Values("Access-Control-Expose-Headers")
+			if len(exposeValues) != 1 {
+				t.Fatalf("Access-Control-Expose-Headers values = %#v, want 1 value", exposeValues)
+			}
+			exposeLower := strings.ToLower(exposeValues[0])
+			for _, expected := range []string{"x-server-version", "x-server-commit", "x-server-build-date"} {
+				if !strings.Contains(exposeLower, expected) {
+					t.Fatalf("Access-Control-Expose-Headers = %q, missing %q", exposeValues[0], expected)
+				}
+			}
+			if got := rr.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+				t.Fatalf("leaked Access-Control-Allow-Credentials = %q", got)
+			}
+		})
+
+		t.Run(route.name+" disallowed origin", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, route.path, nil)
+			if route.bearer != "" {
+				req.Header.Set("Authorization", "Bearer "+route.bearer)
+			}
+			req.Header.Set("Origin", "https://disallowed.example")
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			testutil.RequireStatus(t, rr, http.StatusOK)
+			if origins := rr.Header().Values("Access-Control-Allow-Origin"); len(origins) != 0 {
+				t.Fatalf("Access-Control-Allow-Origin values = %#v, want empty", origins)
+			}
+			if got := rr.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+				t.Fatalf("leaked Access-Control-Allow-Credentials = %q", got)
+			}
+		})
+	}
 }

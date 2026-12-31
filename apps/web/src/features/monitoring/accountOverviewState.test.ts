@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { MonitoringAccountRow, MonitoringEventRow } from './hooks/useMonitoringData';
 import {
   ACCOUNT_OVERVIEW_CARD_PAGE_SIZE_OPTIONS,
   ACCOUNT_OVERVIEW_CARD_METRIC_KEYS,
+  ACCOUNT_OVERVIEW_UI_STATE_STORAGE_KEY,
   DEFAULT_ACCOUNT_SORT,
   buildEmptyMonitoringStatusData,
   buildMonitoringAccountAuthState,
@@ -15,9 +16,11 @@ import {
   normalizeAccountOverviewMode,
   normalizeAccountOverviewUiState,
   normalizeAccountSortState,
+  readAccountOverviewUiState,
   resolveAccountDisplayText,
   resolveMonitoringAccountFocusAction,
   sortAccountRows,
+  writeAccountOverviewUiState,
 } from './accountOverviewState';
 import { buildMonitoringAccountRowId } from './model/accountIdentity';
 import type { AuthFileItem } from '@/types';
@@ -119,12 +122,14 @@ describe('accountOverviewState', () => {
         mode: 'card',
         accountDisplayMode: 'full',
         sort: { key: 'totalCost', direction: 'asc' },
+        tablePageSize: 50,
         cardPagination: { page: 3, pageSize: 18 },
       })
     ).toEqual({
       mode: 'card',
       accountDisplayMode: 'full',
       sort: { key: 'totalCost', direction: 'asc' },
+      tablePageSize: 50,
       cardPagination: { page: 3, pageSize: 18 },
     });
 
@@ -132,13 +137,30 @@ describe('accountOverviewState', () => {
       normalizeAccountOverviewUiState({
         mode: 'grid',
         sort: { key: 'bad' },
+        tablePageSize: 99,
         cardPagination: { page: 0, pageSize: 11 },
       })
     ).toEqual({
       mode: 'table',
       accountDisplayMode: 'masked',
       sort: DEFAULT_ACCOUNT_SORT,
+      tablePageSize: 12,
       cardPagination: { page: 1, pageSize: 12 },
+    });
+
+    expect(
+      normalizeAccountOverviewUiState({
+        mode: 'table',
+        accountDisplayMode: 'full',
+        sort: { key: 'totalCalls', direction: 'desc' },
+        cardPagination: { page: 2, pageSize: 24 },
+      })
+    ).toEqual({
+      mode: 'table',
+      accountDisplayMode: 'full',
+      sort: { key: 'totalCalls', direction: 'desc' },
+      tablePageSize: 12,
+      cardPagination: { page: 2, pageSize: 24 },
     });
   });
 
@@ -345,7 +367,7 @@ describe('accountOverviewState', () => {
       selectedModel: 'all',
       selectedProvider: 'all',
       selectedStatus: 'all',
-      timeRange: 'all' as const,
+      timeRange: 'today' as const,
     };
 
     expect(shouldResetAccountOverviewPage(null, baseState)).toBe(false);
@@ -368,7 +390,7 @@ describe('accountOverviewState', () => {
       selectedModel: 'all',
       selectedProvider: 'all',
       selectedStatus: 'all',
-      timeRange: 'all' as const,
+      timeRange: 'today' as const,
     };
 
     expect(
@@ -382,6 +404,20 @@ describe('accountOverviewState', () => {
         ...previous,
         selectedApiKeyHash: 'hash-a',
       })
+    ).toBe(true);
+    expect(
+      shouldResetAccountOverviewPage(
+        {
+          ...previous,
+          selectedApiKeyHash: 'hash-a',
+          selectedApiKeyHashes: ['hash-a', 'hash-b'],
+        },
+        {
+          ...previous,
+          selectedApiKeyHash: 'hash-a',
+          selectedApiKeyHashes: ['hash-a', 'hash-c'],
+        }
+      )
     ).toBe(true);
     expect(
       shouldResetAccountOverviewPage(previous, {
@@ -869,5 +905,82 @@ describe('accountOverviewState', () => {
     expect(accountStatus?.blockDetails).toHaveLength(20);
     expect(accountStatus?.blockDetails[0]).toMatchObject({ success: 1, failure: 0 });
     expect(accountStatus?.blockDetails[19]).toMatchObject({ success: 0, failure: 1 });
+  });
+
+  describe('tablePageSize persistence', () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+
+    afterEach(() => {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    });
+
+    it('persists tablePageSize and reads legacy JSON missing tablePageSize safely', () => {
+      const store = new Map<string, string>();
+      (globalThis as { window?: unknown }).window = {
+        localStorage: {
+          getItem: (key: string) => store.get(key) ?? null,
+          setItem: (key: string, value: string) => {
+            store.set(key, value);
+          },
+          removeItem: (key: string) => {
+            store.delete(key);
+          },
+        },
+      };
+
+      store.set(
+        ACCOUNT_OVERVIEW_UI_STATE_STORAGE_KEY,
+        JSON.stringify({
+          mode: 'table',
+          accountDisplayMode: 'full',
+          sort: { key: 'totalCalls', direction: 'desc' },
+          cardPagination: { page: 2, pageSize: 18 },
+        })
+      );
+      expect(readAccountOverviewUiState()).toEqual({
+        mode: 'table',
+        accountDisplayMode: 'full',
+        sort: { key: 'totalCalls', direction: 'desc' },
+        tablePageSize: 12,
+        cardPagination: { page: 2, pageSize: 18 },
+      });
+
+      writeAccountOverviewUiState({
+        mode: 'table',
+        accountDisplayMode: 'full',
+        sort: { key: 'totalCalls', direction: 'desc' },
+        tablePageSize: 50,
+        cardPagination: { page: 2, pageSize: 18 },
+      });
+      expect(readAccountOverviewUiState().tablePageSize).toBe(50);
+    });
+
+    it('degrades gracefully when localStorage throws', () => {
+      (globalThis as { window?: unknown }).window = {
+        localStorage: {
+          getItem: () => {
+            throw new Error('blocked');
+          },
+          setItem: () => {
+            throw new Error('quota');
+          },
+        },
+      };
+
+      expect(() =>
+        writeAccountOverviewUiState({
+          mode: 'table',
+          accountDisplayMode: 'masked',
+          sort: DEFAULT_ACCOUNT_SORT,
+          tablePageSize: 20,
+          cardPagination: { page: 1, pageSize: 12 },
+        })
+      ).not.toThrow();
+      expect(readAccountOverviewUiState().tablePageSize).toBe(12);
+    });
   });
 });

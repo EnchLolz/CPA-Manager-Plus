@@ -2,8 +2,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TFunction } from 'i18next';
 import en from '@/i18n/locales/en.json';
 import { probeXaiInference, probeXaiQuota } from '@/utils/quota/providerRequests';
-import { buildXaiClientOutdatedContext } from '@/utils/quota/xaiErrors';
-import { XaiProbeError, classifyXaiProbe, parseXaiErrorEnvelope } from '@/utils/quota/xaiErrors';
+import {
+  XaiProbeError,
+  buildXaiClientOutdatedContext,
+  classifyXaiProbe,
+  parseXaiErrorEnvelope,
+} from '@/utils/quota/xaiErrors';
 import type {
   CodexInspectionLogDetail,
   CodexInspectionLogLevel,
@@ -668,6 +672,7 @@ describe('inspectSingleXaiAccount', () => {
       errorKind: 'protocol_changed',
     });
   });
+
   it('fails closed without retries on billing-only HTTP 426 and records sanitized client_outdated diagnostics', async () => {
     const rawAccount = Object.freeze({
       name: 'xai-billing-426.json',
@@ -873,5 +878,4 @@ describe('inspectSingleXaiAccount', () => {
       customHeaderConflict: 'x-grok-client-version:0.2.93;user-agent:my-spaced-agent/1.0',
     });
   });
-
 });

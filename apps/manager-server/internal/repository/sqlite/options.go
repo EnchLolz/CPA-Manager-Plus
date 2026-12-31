@@ -3,8 +3,8 @@ package sqlite
 import "time"
 
 const (
-	defaultMaxOpenConns    = 4
-	defaultMaxIdleConns    = 2
+	defaultMaxOpenConns    = 8
+	defaultMaxIdleConns    = 4
 	defaultConnMaxIdleTime = 5 * time.Minute
 )
 

@@ -246,14 +246,6 @@ func aggregateSnapshotCalls(rows []UsageHourlyAggregateRow) int64 {
 	return calls
 }
 
-func pricingSnapshotCalls(rows []UsagePricingHourlyRow) int64 {
-	var calls int64
-	for _, row := range rows {
-		calls += row.Calls
-	}
-	return calls
-}
-
 func TestLoadUsageHourlyPricingSnapshotEdgeErrorClassification(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(t.TempDir() + "/usage.sqlite")
@@ -285,6 +277,14 @@ func TestLoadUsageHourlyPricingSnapshotEdgeErrorClassification(t *testing.T) {
 	if err == nil || errors.Is(err, ErrUsagePricingCoverageIncomplete) {
 		t.Fatalf("expected real query error, not ErrUsagePricingCoverageIncomplete: %v", err)
 	}
+}
+
+func pricingSnapshotCalls(rows []UsagePricingHourlyRow) int64 {
+	var calls int64
+	for _, row := range rows {
+		calls += row.Calls
+	}
+	return calls
 }
 
 func TestRepairUsageHourlyAggregateIdentityRestoresPricingSnapshotCoverage(t *testing.T) {

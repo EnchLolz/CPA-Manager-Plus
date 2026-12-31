@@ -1,7 +1,7 @@
 import { type ReactNode } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AuthFileItem } from '@/types';
+import type { AuthFileItem, GenericQuotaState } from '@/types';
 import type { AccountQuotaState } from './components/accountOverviewPresentation';
 import { createCodexInspectionConnectionFingerprint } from './codexInspection';
 import { getQuotaCredentialStoreKey } from '@/utils/quota/credentialScope';
@@ -19,16 +19,20 @@ import { MonitoringCenterPage } from './MonitoringCenterPage';
 const mocks = vi.hoisted(() => ({
   apiBase: 'http://cpa-a.local:8317',
   managementKey: 'manager-key-a',
+  config: {} as Record<string, unknown> | null,
+  fetchConfig: vi.fn(async () => ({})),
   authFiles: [] as AuthFileItem[],
   nextAuthFiles: null as AuthFileItem[] | null,
   lastAccountOverviewProps: null as null | {
     accountQuotaStatesByRowId: Record<string, AccountQuotaState>;
     onLoadAccountQuota: (rowId: string, force: boolean) => void | Promise<void>;
   },
+  lastFiltersPanelProps: null as null | { usageStatisticsEnabled: boolean },
   lastHeaderRefresh: null as null | (() => void | Promise<void>),
   loadHeaderSnapshots: vi.fn(async () => undefined),
   refreshMeta: vi.fn(),
   refreshQuotaWithConfig: vi.fn(),
+  refreshGenericPluginQuota: vi.fn(),
 }));
 
 const makeCodexFile = (authIndex: string, name: string): AuthFileItem =>
@@ -46,6 +50,7 @@ const makeCodexFile = (authIndex: string, name: string): AuthFileItem =>
 
 vi.mock('react-router-dom', () => ({
   useLocation: () => ({ pathname: '/monitoring', search: '', hash: '', state: null, key: 'test' }),
+  useNavigate: () => vi.fn(),
 }));
 
 vi.mock('react-i18next', async (importOriginal) => {
@@ -69,7 +74,7 @@ vi.mock('@/stores', async () => {
         connectionStatus: 'connected',
       }),
     useConfigStore: (selector: (state: Record<string, unknown>) => unknown) =>
-      selector({ config: {} }),
+      selector({ config: mocks.config, fetchConfig: mocks.fetchConfig }),
     useNotificationStore: (selector: (state: Record<string, unknown>) => unknown) =>
       selector({ showNotification: vi.fn(), showConfirmation: vi.fn() }),
     useQuotaStore: quotaStore.useQuotaStore,
@@ -209,18 +214,22 @@ vi.mock('@/features/monitoring/hooks/useMonitoringData', async () => {
   };
 });
 
-vi.mock('@/features/monitoring/hooks/useUsageData', () => ({
-  useUsageData: () => ({
-    loading: false,
-    error: '',
-    modelPrices: {},
-    apiKeyAliases: {},
-    loadApiKeyAliases: vi.fn(async () => undefined),
-    exportUsage: vi.fn(),
-    importUsage: vi.fn(),
-    cancelUsageImport: vi.fn(),
-  }),
-}));
+vi.mock('@/entities/monitoring', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/entities/monitoring')>();
+  return {
+    ...actual,
+    useUsageData: () => ({
+      loading: false,
+      error: '',
+      modelPrices: {},
+      apiKeyAliases: {},
+      loadApiKeyAliases: vi.fn(async () => undefined),
+      exportUsage: vi.fn(),
+      importUsage: vi.fn(),
+      cancelUsageImport: vi.fn(),
+    }),
+  };
+});
 
 vi.mock('@/features/monitoring/hooks/useHeaderSnapshotsLoader', () => ({
   useHeaderSnapshotsLoader: () => mocks.loadHeaderSnapshots,
@@ -244,15 +253,20 @@ vi.mock('@/hooks/useRequestMonitoringAvailability', () => ({
 vi.mock('@/components/common/PageTransitionLayer', () => ({
   usePageTransitionLayer: () => null,
 }));
-vi.mock('@/components/common/useDatabaseMaintenance', () => ({
-  useDatabaseMaintenance: () => ({ status: null }),
-}));
+vi.mock('@/components/common/useDatabaseMaintenance', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    useDatabaseMaintenance: () => ({ status: null }),
+  };
+});
 
 vi.mock('@/components/quota', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/quota')>();
   return {
     ...actual,
     refreshQuotaWithConfig: mocks.refreshQuotaWithConfig,
+    refreshGenericPluginQuota: mocks.refreshGenericPluginQuota,
   };
 });
 
@@ -260,6 +274,18 @@ vi.mock('@/features/monitoring/model/monitoringCenterPageModel', async (importOr
   const actual =
     await importOriginal<typeof import('@/features/monitoring/model/monitoringCenterPageModel')>();
   return actual;
+});
+
+vi.mock('@/features/monitoring/monitoringCenterUiState', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/features/monitoring/monitoringCenterUiState')>();
+  return {
+    ...actual,
+    readMonitoringCenterUiState: () => ({
+      ...actual.getDefaultMonitoringCenterUiState(),
+      activeDataTab: 'accounts' as const,
+    }),
+  };
 });
 
 vi.mock('@/features/monitoring/components/AccountOverviewPanel', () => ({
@@ -291,11 +317,11 @@ vi.mock('@/features/monitoring/components/MonitoringActionBar', () => ({
 vi.mock('@/features/monitoring/components/MonitoringDatabaseMaintenanceHint', () => ({
   MonitoringDatabaseMaintenanceHint: () => null,
 }));
-vi.mock('@/features/monitoring/components/MonitoringCustomRangeModal', () => ({
-  MonitoringCustomRangeModal: () => null,
-}));
 vi.mock('@/features/monitoring/components/MonitoringFiltersPanel', () => ({
-  MonitoringFiltersPanel: () => null,
+  MonitoringFiltersPanel: (props: { usageStatisticsEnabled: boolean }) => {
+    mocks.lastFiltersPanelProps = props;
+    return null;
+  },
 }));
 vi.mock('@/features/monitoring/components/UsageImportProgressModal', () => ({
   UsageImportProgressModal: () => null,
@@ -345,9 +371,12 @@ describe('MonitoringCenterPage credential quota revision lifecycle', () => {
     useQuotaStore.getState().clearQuotaCache();
     mocks.apiBase = 'http://cpa-a.local:8317';
     mocks.managementKey = 'manager-key-a';
+    mocks.config = {};
+    mocks.fetchConfig.mockClear();
     mocks.authFiles = [makeCodexFile('1', 'codex-old.json')];
     mocks.nextAuthFiles = null;
     mocks.lastAccountOverviewProps = null;
+    mocks.lastFiltersPanelProps = null;
     mocks.lastHeaderRefresh = null;
     mocks.loadHeaderSnapshots.mockClear();
     // Default: refreshMeta resolves with a successful auth-files payload so the
@@ -1051,6 +1080,139 @@ describe('MonitoringCenterPage credential quota revision lifecycle', () => {
 
     vi.useRealTimers();
     timersActivated = false;
+  });
+
+  it('invalidates displayed generic plugin quota and discards in-flight refresh on custom-provider mutation with same filename and authIndex', async () => {
+    const pluginFile: AuthFileItem = {
+      name: 'acme-main.json',
+      type: 'acme-ai',
+      provider: 'acme-ai',
+      authIndex: 'acme-1',
+      auth_index: 'acme-1',
+      account: 'workspace@example.com',
+      account_id: 'workspace-a',
+      status: 'ready',
+      disabled: false,
+      supports_quota: true,
+      quota_provider: 'acme-ai',
+      quota_plugin_id: 'acme-quota',
+    };
+    mocks.authFiles = [pluginFile];
+    mocks.refreshMeta.mockReset().mockImplementation(() => successMetaPayload([pluginFile]));
+
+    const makeGenericState = (remainingFraction: number): GenericQuotaState => ({
+      status: 'success',
+      pluginId: 'acme-quota',
+      provider: 'acme-ai',
+      subscription: { plan: 'Pro', tierName: 'Pro', tierId: 'pro' },
+      summary: [],
+      groups: [
+        {
+          displayName: 'Chat',
+          buckets: [{ window: '5h', remainingFraction }],
+        },
+      ],
+      serverTimeOffsetMs: 0,
+      quotaInventoryObserved: true,
+      authFileKey: getQuotaCredentialStoreKey(pluginFile),
+      authFileName: pluginFile.name,
+      authIndex: 'acme-1',
+      authFileIdentityVerified: true,
+      fetchedAtMs: Date.now(),
+    });
+
+    const inFlightRefresh = deferred<{ status: 'success'; state: GenericQuotaState }>();
+    let callCount = 0;
+    mocks.refreshGenericPluginQuota.mockReset().mockImplementation(({ setQuota }: { setQuota: (u: unknown) => void }) => {
+      callCount += 1;
+      if (callCount === 1) {
+        const state = makeGenericState(0.25);
+        setQuota((prev: Record<string, unknown>) => ({ ...prev, [state.authFileKey!]: state }));
+        return Promise.resolve({ status: 'success' as const, state });
+      }
+      if (callCount === 2) {
+        return inFlightRefresh.promise;
+      }
+      const state = makeGenericState(0.9);
+      setQuota((prev: Record<string, unknown>) => ({ ...prev, [state.authFileKey!]: state }));
+      return Promise.resolve({ status: 'success' as const, state });
+    });
+
+    // Re-render with the plugin file active.
+    await act(async () => {
+      await mocks.lastHeaderRefresh?.();
+      await flushPromises();
+    });
+
+    // Initial load displays 25%.
+    await act(async () => {
+      await mocks.lastAccountOverviewProps?.onLoadAccountQuota('workspace-a', true);
+      await flushPromises();
+    });
+    expect(mocks.refreshGenericPluginQuota).toHaveBeenCalledTimes(1);
+    expect(
+      mocks.lastAccountOverviewProps?.accountQuotaStatesByRowId['workspace-a']?.entries[0]?.windows[0]
+        ?.remainingPercent
+    ).toBe(25);
+
+    // Start an in-flight refresh (call #2) that remains pending when mutation fires.
+    let pendingPromise: void | Promise<void>;
+    await act(async () => {
+      pendingPromise = mocks.lastAccountOverviewProps?.onLoadAccountQuota('workspace-a', true);
+      await flushPromises();
+    });
+    expect(mocks.refreshGenericPluginQuota).toHaveBeenCalledTimes(2);
+
+    // Publish custom-provider mutation while filename + auth_index stay identical.
+    const fingerprint = createCodexInspectionConnectionFingerprint(
+      mocks.apiBase,
+      mocks.managementKey
+    )!;
+    await act(async () => {
+      publishAccountCredentialMutationRevision({
+        connectionFingerprint: fingerprint,
+        provider: 'acme-ai',
+        kind: 'reauth',
+        credentialIdentity: 'workspace-a',
+      });
+      await flushPromises();
+      await flushPromises();
+    });
+
+    // Stale in-flight call #2 resolves with 40%: its requestId is invalidated so 40% is discarded
+    // and the queued post-mutation refresh (call #3) runs and commits 90%.
+    await act(async () => {
+      inFlightRefresh.resolve({ status: 'success', state: makeGenericState(0.4) });
+      await pendingPromise;
+      await flushPromises();
+      await flushPromises();
+    });
+    expect(mocks.refreshGenericPluginQuota).toHaveBeenCalledTimes(3);
+    expect(
+      mocks.lastAccountOverviewProps?.accountQuotaStatesByRowId['workspace-a']?.entries[0]?.windows[0]
+        ?.remainingPercent
+    ).toBe(90);
+  });
+
+  it('does not show usage-disabled warning while config is null and recovers via fetchConfig', async () => {
+    mocks.config = null;
+    await act(async () => {
+      renderer = create(<MonitoringCenterPage />);
+      rendererMounted = true;
+      await flushPromises();
+    });
+
+    expect(mocks.lastFiltersPanelProps?.usageStatisticsEnabled).toBe(true);
+    expect(mocks.fetchConfig).toHaveBeenCalledTimes(1);
+
+    mocks.config = { usageStatisticsEnabled: false };
+    await act(async () => {
+      renderer.update(<MonitoringCenterPage />);
+      await flushPromises();
+    });
+
+    expect(mocks.lastFiltersPanelProps?.usageStatisticsEnabled).toBe(false);
+    expect(mocks.fetchConfig).toHaveBeenCalledTimes(1);
   });
 
   afterEach(async () => {

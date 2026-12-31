@@ -100,27 +100,6 @@ describe('provider health check model', () => {
     ]);
   });
 
-  it('builds Meta API key health-check items with Meta identity', () => {
-    const rows = buildProviderRows({
-      gemini: [],
-      codex: [],
-      xai: [],
-      meta: [{ apiKey: 'meta-key', baseUrl: 'https://api.meta.ai/v1' }],
-      claude: [],
-      vertex: [],
-      openai: [],
-      usageByProvider: emptyUsageByProvider,
-    });
-
-    expect(buildProviderHealthCheckItems(rows)).toEqual([
-      expect.objectContaining({
-        providerKind: 'meta',
-        providerLabel: expect.stringContaining('Muse (Meta)'),
-        providerSubtitle: 'https://api.meta.ai/v1',
-      }),
-    ]);
-  });
-
   it('summarizes progress from item statuses', () => {
     const items = [
       { status: 'success' },
@@ -195,12 +174,14 @@ describe('provider health check model', () => {
       codex: [],
       claude: [],
       vertex: [],
-      openai: [{
-        name: 'local-anonymous',
-        baseUrl: 'http://localhost:11434/v1',
-        apiKeyEntries: [],
-        authIndex: 'auto-assigned-cpa-index',
-      }],
+      openai: [
+        {
+          name: 'local-anonymous',
+          baseUrl: 'http://localhost:11434/v1',
+          apiKeyEntries: [],
+          authIndex: 'auto-assigned-cpa-index',
+        },
+      ],
       usageByProvider: emptyUsageByProvider,
     });
     const [item] = buildProviderHealthCheckItems(rows);
@@ -214,23 +195,35 @@ describe('provider health check model', () => {
       detailLabelKey: 'ai_providers.health_check_no_key_entries',
     });
     expect(mocks.fetchModelsViaApiCall).toHaveBeenCalledWith(
-      'http://localhost:11434/v1', undefined, {}, undefined, undefined, true
+      'http://localhost:11434/v1',
+      undefined,
+      {},
+      undefined,
+      undefined,
+      true
     );
   });
 
   it('retains the auth-index and proxy for an empty-key OpenAI entry without token substitution', async () => {
     mocks.fetchModelsViaApiCall.mockResolvedValueOnce([{ name: 'local-model' }]);
     const rows = buildProviderRows({
-      gemini: [], codex: [], claude: [], vertex: [],
-      openai: [{
-        name: 'keyless-proxy',
-        baseUrl: 'https://model.example/v1',
-        apiKeyEntries: [{
-          apiKey: '',
-          authIndex: 'cpa-keyless-index',
-          proxyUrl: 'socks5://proxy.example:1080',
-        }],
-      }],
+      gemini: [],
+      codex: [],
+      claude: [],
+      vertex: [],
+      openai: [
+        {
+          name: 'keyless-proxy',
+          baseUrl: 'https://model.example/v1',
+          apiKeyEntries: [
+            {
+              apiKey: '',
+              authIndex: 'cpa-keyless-index',
+              proxyUrl: 'socks5://proxy.example:1080',
+            },
+          ],
+        },
+      ],
       usageByProvider: emptyUsageByProvider,
     });
     const [item] = buildProviderHealthCheckItems(rows);
@@ -288,170 +281,116 @@ describe('provider health check model', () => {
     );
   });
 
-  it('rejects Meta health check when Authorization header contains DCA token', async () => {
+  it('uses provider alias in group label when name is configured on key-based providers', () => {
     const rows = buildProviderRows({
       gemini: [],
       codex: [],
-      meta: [
+      claude: [
         {
-          apiKey: 'meta-valid-key',
-          baseUrl: 'https://api.meta.ai/v1',
-          headers: { Authorization: 'Bearer dca:secret-token' },
+          name: 'Claude 主力池',
+          apiKey: 'sk-ant-key-123456',
+          baseUrl: 'https://claude.example.com',
         },
       ],
-      claude: [],
       vertex: [],
       openai: [],
       usageByProvider: emptyUsageByProvider,
     });
-    const [item] = buildProviderHealthCheckItems(rows);
 
-    const result = await runProviderHealthCheckItem(rows, item);
-    expect(result).toMatchObject({
-      status: 'error',
-      messageKey: 'ai_providers.meta_dca_not_accepted',
-    });
-    expect(mocks.fetchV1ModelsViaApiCall).not.toHaveBeenCalled();
+    const items = buildProviderHealthCheckItems(rows);
+    expect(items).toHaveLength(1);
+    expect(items[0].providerLabel).toBe('Claude · Claude 主力池');
   });
 
-  it('rejects Meta health check when lowercase authorization header contains plain dca token', async () => {
+  it('allows baseUrl-only keyless CPA v8 single-key providers (claude, codex, xai, gemini, interactions) without default auth headers', async () => {
+    mocks.fetchClaudeModelsViaApiCall.mockResolvedValueOnce([{ name: 'claude-sonnet-4' }]);
+    mocks.fetchV1ModelsViaApiCall
+      .mockResolvedValueOnce([{ name: 'gpt-5-codex' }])
+      .mockResolvedValueOnce([{ name: 'grok-3' }]);
+    mocks.fetchGeminiModelsViaApiCall
+      .mockResolvedValueOnce([{ name: 'gemini-2.5-pro' }])
+      .mockResolvedValueOnce([{ name: 'gemini-2.5-flash' }]);
+
     const rows = buildProviderRows({
-      gemini: [],
-      codex: [],
-      meta: [
-        {
-          apiKey: 'meta-valid-key',
-          baseUrl: 'https://api.meta.ai/v1',
-          headers: { authorization: 'dca:secret-token' },
-        },
-      ],
-      claude: [],
+      gemini: [{ apiKey: '', baseUrl: 'https://gemini-proxy.example' }],
+      interactions: [{ apiKey: '', baseUrl: 'https://interactions-proxy.example' }],
+      codex: [{ apiKey: '', baseUrl: 'https://codex-proxy.example' }],
+      xai: [{ apiKey: '', baseUrl: 'https://xai-proxy.example' }],
+      claude: [{ apiKey: '', baseUrl: 'https://claude-proxy.example' }],
       vertex: [],
       openai: [],
       usageByProvider: emptyUsageByProvider,
     });
-    const [item] = buildProviderHealthCheckItems(rows);
 
-    const result = await runProviderHealthCheckItem(rows, item);
-    expect(result).toMatchObject({
-      status: 'error',
-      messageKey: 'ai_providers.meta_dca_not_accepted',
-    });
-    expect(mocks.fetchV1ModelsViaApiCall).not.toHaveBeenCalled();
-  });
+    const items = buildProviderHealthCheckItems(rows);
+    expect(items).toHaveLength(5);
 
-  it('rejects Meta health check when apiKey is DCA token', async () => {
-    const rows = buildProviderRows({
-      gemini: [],
-      codex: [],
-      meta: [
-        {
-          apiKey: 'dca:secret-token',
-          baseUrl: 'https://api.meta.ai/v1',
-        },
-      ],
-      claude: [],
-      vertex: [],
-      openai: [],
-      usageByProvider: emptyUsageByProvider,
-    });
-    const [item] = buildProviderHealthCheckItems(rows);
+    for (const item of items) {
+      await expect(runProviderHealthCheckItem(rows, item)).resolves.toMatchObject({
+        status: 'success',
+        modelCount: 1,
+      });
+    }
 
-    const result = await runProviderHealthCheckItem(rows, item);
-    expect(result).toMatchObject({
-      status: 'error',
-      messageKey: 'ai_providers.meta_dca_not_accepted',
-    });
-    expect(mocks.fetchV1ModelsViaApiCall).not.toHaveBeenCalled();
-  });
-
-  it('rejects Meta health check when apiKey is Bearer DCA token', async () => {
-    const rows = buildProviderRows({
-      gemini: [],
-      codex: [],
-      meta: [
-        {
-          apiKey: 'Bearer dca:secret-token',
-          baseUrl: 'https://api.meta.ai/v1',
-        },
-      ],
-      claude: [],
-      vertex: [],
-      openai: [],
-      usageByProvider: emptyUsageByProvider,
-    });
-    const [item] = buildProviderHealthCheckItems(rows);
-
-    const result = await runProviderHealthCheckItem(rows, item);
-    expect(result).toMatchObject({
-      status: 'error',
-      messageKey: 'ai_providers.meta_dca_not_accepted',
-    });
-    expect(mocks.fetchV1ModelsViaApiCall).not.toHaveBeenCalled();
-  });
-
-  it('allows Meta health check with valid custom Authorization header', async () => {
-    mocks.fetchV1ModelsViaApiCall.mockResolvedValueOnce([{ name: 'llama-3.3-70b-instruct' }]);
-    const rows = buildProviderRows({
-      gemini: [],
-      codex: [],
-      meta: [
-        {
-          apiKey: 'meta-valid-key',
-          baseUrl: 'https://api.meta.ai/v1',
-          headers: { Authorization: 'Bearer meta-custom-token' },
-        },
-      ],
-      claude: [],
-      vertex: [],
-      openai: [],
-      usageByProvider: emptyUsageByProvider,
-    });
-    const [item] = buildProviderHealthCheckItems(rows);
-
-    const result = await runProviderHealthCheckItem(rows, item);
-    expect(result).toMatchObject({
-      status: 'success',
-      modelCount: 1,
-    });
-    expect(mocks.fetchV1ModelsViaApiCall).toHaveBeenCalledWith(
-      'https://api.meta.ai/v1',
+    expect(mocks.fetchGeminiModelsViaApiCall).toHaveBeenNthCalledWith(
+      1,
+      'https://gemini-proxy.example',
       undefined,
-      { Authorization: 'Bearer meta-custom-token' },
+      {},
+      undefined,
+      undefined
+    );
+    expect(mocks.fetchGeminiModelsViaApiCall).toHaveBeenNthCalledWith(
+      2,
+      'https://interactions-proxy.example',
+      undefined,
+      {},
+      undefined,
+      undefined
+    );
+    expect(mocks.fetchV1ModelsViaApiCall).toHaveBeenNthCalledWith(
+      1,
+      'https://codex-proxy.example',
+      undefined,
+      {},
+      undefined,
+      undefined
+    );
+    expect(mocks.fetchV1ModelsViaApiCall).toHaveBeenNthCalledWith(
+      2,
+      'https://xai-proxy.example',
+      undefined,
+      {},
+      undefined,
+      undefined
+    );
+    expect(mocks.fetchClaudeModelsViaApiCall).toHaveBeenCalledWith(
+      'https://claude-proxy.example',
+      undefined,
+      {},
       undefined,
       undefined
     );
   });
 
-  it('does not block Codex health check with custom Authorization', async () => {
-    mocks.fetchV1ModelsViaApiCall.mockResolvedValueOnce([{ name: 'gpt-4o' }]);
+  it('still rejects empty baseUrl without credentials and keyless vertex providers', async () => {
     const rows = buildProviderRows({
-      gemini: [],
-      codex: [
-        {
-          apiKey: 'codex-key',
-          baseUrl: 'https://api.openai.com/v1',
-          headers: { Authorization: 'Bearer custom-token' },
-        },
-      ],
+      gemini: [{ apiKey: '', baseUrl: '' }],
+      codex: [],
       claude: [],
-      vertex: [],
+      vertex: [{ apiKey: '', baseUrl: 'https://vertex-proxy.example' }],
       openai: [],
       usageByProvider: emptyUsageByProvider,
     });
-    const [item] = buildProviderHealthCheckItems(rows);
 
-    const result = await runProviderHealthCheckItem(rows, item);
-    expect(result).toMatchObject({
-      status: 'success',
-      modelCount: 1,
-    });
-    expect(mocks.fetchV1ModelsViaApiCall).toHaveBeenCalledWith(
-      'https://api.openai.com/v1',
-      undefined,
-      { Authorization: 'Bearer custom-token' },
-      undefined,
-      undefined
-    );
+    const items = buildProviderHealthCheckItems(rows);
+    expect(items).toHaveLength(2);
+    for (const item of items) {
+      await expect(runProviderHealthCheckItem(rows, item)).resolves.toMatchObject({
+        status: 'error',
+        message: 'Missing API key or auth-index',
+        messageKey: 'ai_providers.health_check_error_missing_credential',
+      });
+    }
   });
 });

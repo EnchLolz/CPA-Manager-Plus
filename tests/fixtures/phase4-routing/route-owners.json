@@ -1,0 +1,117 @@
+{
+  "$schema": "./route-owners.schema.json",
+  "schemaVersion": 3,
+  "contractId": "cpamp-v2-phase4-03-routing-ownership-v3",
+  "fixedBootstrapNamespace": {
+    "root": "/.well-known/cpamp-bootstrap",
+    "shell": "/.well-known/cpamp-bootstrap/ui",
+    "assets": "/.well-known/cpamp-bootstrap/assets/",
+    "api": "/.well-known/cpamp-bootstrap/api/v2/",
+    "owner": "manager",
+    "authentication": "fresh_session_only",
+    "loadingGraph": "same_full_web_static_bootstrap_graph",
+    "unknownOrAmbiguous": "captured_generic_404",
+    "gatewayFallback": "deny",
+    "prefixDisclosure": "deny",
+    "retirement": "verified_initial_route_commit_generic_404"
+  },
+  "fixedBrandResources": [
+    {
+      "path": "/favicon.ico",
+      "methods": ["GET", "HEAD"],
+      "blob": "563aca11ad2e5d544609c4aeb38f55723533bc24",
+      "mime": "image/x-icon",
+      "cacheControl": "public, max-age=86400",
+      "missingOrDisabled": "manager_local_404",
+      "nonMatchingRequest": "normal_classifier"
+    },
+    {
+      "path": "/apple-touch-icon.png",
+      "methods": ["GET", "HEAD"],
+      "blob": "79ad673aa0d426d7de5818619e0207650027b2c8",
+      "mime": "image/png",
+      "cacheControl": "public, max-age=86400",
+      "missingOrDisabled": "manager_local_404",
+      "nonMatchingRequest": "normal_classifier"
+    }
+  ],
+  "fixedBootstrapDiscoveryPath": "/.well-known/cpamp-bootstrap",
+  "canonicalPublicApiV2Suffix": "/api/v2",
+  "publicApiActivation": "verified_effective_snapshot_only",
+  "snapshotStates": ["verified_effective", "desired_only", "stale", "unknown", "unavailable"],
+  "routes": [
+    {
+      "id": "fixed_brand_resources",
+      "match": "exact_fixed_brand_get_head",
+      "owner": "manager",
+      "gatewayFallback": "deny"
+    },
+    {
+      "id": "bootstrap_discovery",
+      "match": "exact_fixed_path",
+      "owner": "manager",
+      "activeMethods": ["GET", "OPTIONS"],
+      "unsupportedMethods": "manager_local_rejection",
+      "completedBehavior": "generic_404",
+      "gatewayFallback": "deny"
+    },
+    {
+      "id": "public_api_v2_namespace",
+      "match": "verified_effective_segment_prefix",
+      "owner": "manager",
+      "authority": "verified_effective_snapshot_only",
+      "noAuthorityBehavior": "inactive_fail_closed",
+      "gatewayFallback": "deny"
+    },
+    {
+      "id": "retired_control_namespace",
+      "match": "previous_verified_segment_prefix",
+      "owner": "manager",
+      "behavior": "deny_only",
+      "reuseBehavior": "collision_fail_closed",
+      "gatewayFallback": "deny"
+    },
+    {
+      "id": "legacy_manager_routes",
+      "match": "existing_fixed_or_segment_prefix",
+      "owner": "manager",
+      "compatibility": "preserve_existing_setup_management_health_status",
+      "gatewayFallback": "deny"
+    },
+    {
+      "id": "gateway_model_protocol",
+      "match": "existing_data_plane_protocol",
+      "owner": "gateway",
+      "credentialHeaders": "do_not_classify",
+      "gatewayFallback": "preserve"
+    },
+    {
+      "id": "unknown_non_control_path",
+      "match": "outside_control_namespaces",
+      "owner": "gateway",
+      "credentialHeaders": "do_not_classify",
+      "gatewayFallback": "preserve"
+    }
+  ],
+  "normalization": {
+    "acceptedRequestPath": "decoded_canonical_path_only",
+    "reject": [
+      "encoded_slash",
+      "double_encoded_slash",
+      "encoded_dot",
+      "double_encoded_dot",
+      "backslash",
+      "duplicate_slash",
+      "dot_segment",
+      "trailing_slash_alias",
+      "segment_prefix_confusion"
+    ],
+    "credentialRouting": "route_ownership_precedes_credentials"
+  },
+  "retiredNamespace": {
+    "persistence": "none_in_phase4_01",
+    "history": "bounded_representation_only",
+    "managerCredentials": "never_forward",
+    "modelTraffic": "never_forward"
+  }
+}

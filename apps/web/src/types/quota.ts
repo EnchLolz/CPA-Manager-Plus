@@ -2,6 +2,7 @@
  * Quota management types.
  */
 
+import type { AntigravityQuotaValidation } from '@/utils/antigravityErrorLinks';
 // Theme types
 export type ThemeColors = { bg: string; text: string; border?: string };
 export type TypeColorSet = { light: ThemeColors; dark?: ThemeColors };
@@ -219,10 +220,12 @@ export interface CodexRateLimitResetCreditsInfo {
 
 export interface CodexRateLimitResetCredit {
   id: string;
+  resetType?: string;
   status: string;
   grantedAt: string;
   expiresAt: string;
-  resetType?: string;
+  redeemStartedAt?: string | null;
+  redeemedAt?: string | null;
   title?: string | null;
   description?: string | null;
   accountId?: string | null;
@@ -234,52 +237,63 @@ export interface CodexRateLimitResetCreditObservation {
   status: string | null;
   grantedAt: string | null;
   expiresAt: string | null;
-  redeemStartedAt?: string | null;
-  redeemedAt?: string | null;
-  title?: string | null;
-  description?: string | null;
-  accountId?: string | null;
+  redeemStartedAt: string | null;
+  redeemedAt: string | null;
+  title: string | null;
+  description: string | null;
+  accountId: string | null;
 }
 
 export interface CodexResetCreditsSummary {
   availableCount: number | null;
+  totalEarnedCount?: number | null;
   credits: CodexRateLimitResetCredit[];
-  rawCredits?: CodexRateLimitResetCreditObservation[];
-  payloadAccountId?: string | null;
+  rawCredits: CodexRateLimitResetCreditObservation[];
+  payloadAccountId: string | null;
   creditsObserved: boolean;
   invalidPayload: boolean;
 }
 
-export interface CodexConsumableResetCredit extends CodexRateLimitResetCredit {
-  resetType: string;
-  expiresAtMs: number;
+export interface CodexConsumableResetCredit {
+  id: string;
+  resetType: 'codex_rate_limits';
+  status: 'available';
+  grantedAt: string | null;
   grantedAtMs: number | null;
+  expiresAt: string;
+  expiresAtMs: number;
+  title: string | null;
+  description: string | null;
+  accountId: string | null;
 }
 
 export type CodexResetCreditSelectionMode = 'auto_fefo' | 'manual';
 
-export type CodexResetCreditSelectionFailureReason =
+export type CodexResetCreditSelectionBlockReason =
   | 'not_realtime'
   | 'invalid_payload'
   | 'count_only_no_details'
   | 'incomplete_credit_details'
   | 'account_mismatch'
-  | 'duplicate_conflicting_id'
-  | 'invalid_credit_payload'
-  | 'all_credits_expired'
   | 'no_valid_credits'
+  | 'all_credits_expired'
+  | 'invalid_credit_payload'
   | 'selected_credit_unavailable';
 
 export interface CodexResetCreditSelectionResult {
   ok: boolean;
-  mode: CodexResetCreditSelectionMode;
-  selectedCredit: CodexConsumableResetCredit | null;
+  reason?: CodexResetCreditSelectionBlockReason;
+  availableCount: number | null;
+  observedCount: number | null;
   candidates: CodexConsumableResetCredit[];
-  earliestCredit: CodexConsumableResetCredit | null;
+  selectedCredit: CodexConsumableResetCredit | null;
+  selectionMode: CodexResetCreditSelectionMode;
   selectedWasEarliest: boolean;
+  requestedCreditFound: boolean;
   isListTruncated: boolean;
-  observedCount?: number | null;
-  reason?: CodexResetCreditSelectionFailureReason;
+  expiredCount: number;
+  invalidCount: number;
+  mismatchedAccountCount: number;
 }
 
 export type CodexResetConsumeOutcome =
@@ -297,21 +311,24 @@ export type CodexResetConsumeStatePhase =
   | 'confirming'
   | 'revalidating'
   | 'consuming'
-  | 'reconciling';
+  | 'reconciling'
+  | 'outcome_unknown';
 
 export type CodexResetUnknownReconciliationStatus =
   | 'still_available_unverified'
   | 'target_redeeming'
-  | 'unresolved_unknown'
   | 'target_redeemed'
   | 'target_expired'
-  | 'target_no_longer_available';
+  | 'target_no_longer_available'
+  | 'unresolved_unknown';
 
 export interface CodexResetUnknownReconciliationResult {
   status: CodexResetUnknownReconciliationStatus;
-  targetCreditId: string;
-  matchedObservation: CodexRateLimitResetCreditObservation | null;
-  remainingCandidates: CodexConsumableResetCredit[];
+  isTerminal: boolean;
+  availableCount: number | null;
+  candidates: CodexConsumableResetCredit[];
+  targetObservation: CodexRateLimitResetCreditObservation | null;
+  targetStillAvailable: boolean;
 }
 
 export interface CodexUsagePayload {
@@ -369,7 +386,32 @@ export interface ClaudeUsageLimit {
   isActive?: unknown;
 }
 
+export interface ClaudeResetGrant {
+  id: string;
+  label: string;
+  resetsTotal: number;
+  resetsLeft: number;
+  startsAt: string | null;
+  endsAt: string | null;
+  clears: string[];
+  paused: boolean;
+  usableNow: boolean;
+  useRequiresLimit: boolean;
+  givesBackWeekly: boolean;
+  percentUsed: Record<string, number>;
+  resetType: 'weekly' | 'session' | 'full' | null;
+}
+
+export interface ClaudeResetStatus {
+  eligible: boolean;
+  atLimit: boolean;
+  grants: ClaudeResetGrant[];
+  nextGrantId: string | null;
+  cooldownUntil: string | null;
+}
+
 export interface ClaudeUsagePayload {
+  cedar_ember?: unknown;
   five_hour?: ClaudeUsageWindow | null;
   seven_day?: ClaudeUsageWindow | null;
   seven_day_oauth_apps?: ClaudeUsageWindow | null;
@@ -428,6 +470,7 @@ export interface CredentialScopedQuotaState {
 export interface ClaudeQuotaState extends CredentialScopedQuotaState {
   status: 'idle' | 'loading' | 'success' | 'error';
   windows: ClaudeQuotaWindow[];
+  resetStatus?: ClaudeResetStatus | null;
   quotaInventoryObserved?: boolean;
   extraUsage?: ClaudeExtraUsage | null;
   planType?: string | null;
@@ -467,6 +510,7 @@ export interface AntigravityQuotaState extends CredentialScopedQuotaState {
   serverTimeOffsetMs?: number | null;
   error?: string;
   errorStatus?: number;
+  validation?: AntigravityQuotaValidation;
 }
 
 export interface CodexQuotaWindow {
@@ -741,52 +785,45 @@ export interface XaiQuotaState extends CredentialScopedQuotaState {
   errorStatus?: number;
 }
 
-export interface DevinQuotaWindow {
-  id: 'daily' | 'weekly';
-  label?: string;
-  remainingPercent: number | null;
-  resetAtMs: number | null;
-  periodHours: number;
+// Generic plugin quota types (CPA v8 /plugins/:id/quota)
+export interface GenericQuotaMetric {
+  key: string;
+  label: string;
+  value: number;
+  unit?: string;
+  format?: 'number' | 'currency' | string;
+  currency?: string;
 }
 
-export interface DevinQuotaData {
-  windows: DevinQuotaWindow[];
-  observedAtMs: number | null;
+export interface GenericQuotaBucket {
+  id?: string;
+  window: string;
+  remainingFraction: number;
+  resetTime?: string;
+  description?: string;
+}
+
+export interface GenericQuotaGroup {
+  id?: string;
+  displayName: string;
+  buckets: GenericQuotaBucket[];
+}
+
+export interface GenericQuotaSubscription {
   plan: string | null;
-  planStartMs: number | null;
-  planEndMs: number | null;
+  tierName: string | null;
+  tierId: string | null;
 }
 
-export interface DevinQuotaState
-  extends CredentialScopedQuotaState,
-    DevinQuotaData {
+export interface GenericQuotaState extends CredentialScopedQuotaState {
   status: 'idle' | 'loading' | 'success' | 'error';
+  pluginId?: string;
+  provider?: string;
+  subscription?: GenericQuotaSubscription | null;
+  summary: GenericQuotaMetric[];
+  groups: GenericQuotaGroup[];
+  serverTimeOffsetMs?: number | null;
+  quotaInventoryObserved?: boolean;
   error?: string;
   errorStatus?: number;
 }
-
-export interface MetaQuotaWindow {
-  id: 'window' | 'weekly';
-  usedPercent: number | null;
-  resetAtMs: number | null;
-  resetAccuracy: QuotaResetAccuracy;
-  limitWindowSeconds: number | null;
-  quotaProgressObservedAtMs: number | null;
-}
-
-export interface MetaQuotaData {
-  windows: MetaQuotaWindow[];
-  observedAtMs: number;
-  plan: string | null;
-  isSubscriptionActive: boolean | null;
-  quotaInventoryObserved: boolean;
-}
-
-export interface MetaQuotaState
-  extends CredentialScopedQuotaState,
-    MetaQuotaData {
-  status: 'idle' | 'loading' | 'success' | 'error';
-  error?: string;
-  errorStatus?: number;
-}
-

@@ -3,6 +3,7 @@ package codexinspection
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -95,6 +96,7 @@ type xaiInferenceProbe struct {
 	Healthy    bool
 	StatusCode int
 	Decision   *xaiProbeDecision
+	Err        error
 }
 
 func (s *Service) inspectSingleXAIAccount(
@@ -103,7 +105,7 @@ func (s *Service) inspectSingleXAIAccount(
 	settings model.ManagerCodexInspectionConfig,
 	item account,
 	logger runLogger,
-) model.CodexInspectionResult {
+) (model.CodexInspectionResult, error) {
 	base := resultFromAccount(item)
 	if item.AuthIndex == "" {
 		base.ActionReason = "monitoring.xai_inspection_reason_missing_auth_index"
@@ -121,18 +123,24 @@ func (s *Service) inspectSingleXAIAccount(
 			"inferenceEnabled": settings.XAIInferenceEnabled,
 			"action":           base.Action,
 		})
-		return base
+		return base, nil
 	}
 
 	var billing xaiBillingProbe
 	var billingErr error
 	for attempt := 0; attempt <= settings.Retries; attempt++ {
 		billing, billingErr = s.requestXAIBilling(ctx, setup, settings, item)
+		if isExternalGateControlError(billingErr) {
+			break
+		}
 		if billingErr == nil && (!xaiProbeShouldRetry(billing) || attempt == settings.Retries) {
 			break
 		}
 	}
 	if billingErr != nil {
+		if isExternalGateControlError(billingErr) {
+			return base, billingErr
+		}
 		billing.Failures = append(billing.Failures, *xaiDecision(0, "upstream_error", billingErr.Error()))
 		billing.Partial = true
 	}
@@ -148,10 +156,13 @@ func (s *Service) inspectSingleXAIAccount(
 			clientCtx = selectedDecision.ClientContext
 		}
 		logXAIInspectionResult(ctx, logger, item, base, billing, nil, clientCtx)
-		return base
+		return base, nil
 	}
 
 	inference := s.requestXAIInferenceWithRetries(ctx, setup, settings, item, billing.OfficialAPIHealthy)
+	if isExternalGateControlError(inference.Err) {
+		return base, inference.Err
+	}
 	var clientCtx *xaiClientOutdatedContext
 	if inference.Healthy {
 		base.Action = "keep"
@@ -191,7 +202,7 @@ func (s *Service) inspectSingleXAIAccount(
 		base.ErrorDetail = decision.ErrorDetail
 	}
 	logXAIInspectionResult(ctx, logger, item, base, billing, &inference.Healthy, clientCtx)
-	return base
+	return base, nil
 }
 
 func logXAIInspectionResult(
@@ -352,6 +363,9 @@ func (s *Service) requestXAIInferenceWithRetries(
 	var probe xaiInferenceProbe
 	for attempt := 0; attempt <= settings.Retries; attempt++ {
 		probe = s.requestXAIInference(ctx, setup, settings, item, forceOfficialAPI)
+		if isExternalGateControlError(probe.Err) {
+			break
+		}
 		if probe.Healthy || probe.Decision == nil || !xaiInferenceShouldRetry(*probe.Decision) {
 			break
 		}
@@ -402,7 +416,7 @@ func (s *Service) requestXAIInference(
 		string(data),
 	)
 	if err != nil {
-		return xaiInferenceProbe{Decision: xaiInferenceDecision(0, "upstream_error", err.Error())}
+		return xaiInferenceProbe{Decision: xaiInferenceDecision(0, "upstream_error", err.Error()), Err: err}
 	}
 	if !response.HasStatusCode {
 		return xaiInferenceProbe{Decision: xaiInferenceDecision(0, "protocol_changed", "xAI inference response missing status_code")}
@@ -559,12 +573,15 @@ func (s *Service) requestXAIBilling(
 
 	var weekly xaiBillingResult
 	var monthly xaiBillingResult
+	var weeklyErr error
+	var monthlyErr error
 	var wait sync.WaitGroup
 	wait.Add(2)
 	go func() {
 		defer wait.Done()
 		result, err := s.requestProviderBilling(ctx, setup, settings, item, xaiBillingWeeklyURL, header, "billing_weekly")
 		if err != nil {
+			weeklyErr = err
 			result = xaiBillingResult{Failure: xaiDecision(0, "upstream_error", err.Error())}
 		}
 		weekly = result
@@ -582,12 +599,16 @@ func (s *Service) requestXAIBilling(
 		defer cancel()
 		result, err := s.requestProviderBilling(legacyCtx, setup, settings, item, xaiBillingMonthlyURL, header, "billing_monthly")
 		if err != nil {
+			monthlyErr = err
 			result = xaiBillingResult{Failure: xaiDecision(0, "upstream_error", err.Error())}
 		}
 		monthly = result
 	}()
 	wait.Wait()
 
+	if gateErr := selectExternalGateControlError(weeklyErr, monthlyErr); gateErr != nil {
+		return xaiBillingProbe{}, gateErr
+	}
 	probe := xaiBillingProbe{}
 	if weekly.Summary != nil {
 		probe.Summary = mergeXAIBillingSummary(weekly.Summary, monthly.Summary)
@@ -616,6 +637,9 @@ func (s *Service) requestXAIBilling(
 		if xaiOfficialAPIFallbackEligible(probe.Failures) {
 			healthy, statusCode, failure, healthErr := s.requestXAIOfficialAPIHealth(ctx, setup, settings, item)
 			if healthErr != nil {
+				if isExternalGateControlError(healthErr) {
+					return xaiBillingProbe{}, healthErr
+				}
 				probe.Failures = append(probe.Failures, *xaiDecision(0, "upstream_error", healthErr.Error()))
 			} else if failure != nil {
 				probe.Failures = append(probe.Failures, *failure)
@@ -940,45 +964,61 @@ func (s *Service) requestProviderAPICallAt(
 	if err != nil {
 		return apiCallResponse{}, 0, err
 	}
-	requestCtx := ctx
-	cancel := func() {}
-	if settings.Timeout > 0 {
-		requestCtx, cancel = context.WithTimeout(ctx, time.Duration(settings.Timeout)*time.Millisecond)
+	callOnce := func(callCtx context.Context, baseURL, managementKey string) (apiCallResponse, int, error) {
+		reqCtx := callCtx
+		cancel := func() {}
+		if settings.Timeout > 0 {
+			reqCtx, cancel = context.WithTimeout(callCtx, time.Duration(settings.Timeout)*time.Millisecond)
+		}
+		defer cancel()
+		res, status, err := s.postManagementAPICall(
+			reqCtx,
+			baseURL,
+			managementKey,
+			managementAPICallV8Path,
+			data,
+		)
+		if err != nil {
+			return apiCallResponse{}, 0, err
+		}
+		cpa.ObserveExternalResponseStatus(callCtx, status)
+		defer res.Body.Close()
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			body, _ := io.ReadAll(io.LimitReader(res.Body, maxStoredBodyText))
+			msg := fmt.Sprintf("api-call failed: %s %s", res.Status, truncate(string(body), maxStoredBodyText))
+			if res.StatusCode == http.StatusUnauthorized {
+				return apiCallResponse{}, res.StatusCode, fmt.Errorf("%s: %w", msg, cpa.ErrManagementRejected)
+			}
+			if res.StatusCode == http.StatusForbidden {
+				return apiCallResponse{}, res.StatusCode, fmt.Errorf("%s: %w", msg, cpa.ErrManagementClientForbidden)
+			}
+			return apiCallResponse{}, res.StatusCode, errors.New(msg)
+		}
+		var raw map[string]any
+		if err := decodeCPAAPICallResponse(res.Body, maxCPAAPICallResponseSize, &raw); err != nil {
+			return apiCallResponse{}, res.StatusCode, err
+		}
+		statusRaw, hasStatus := firstValue(raw, "status_code", "statusCode")
+		bodyRaw, _ := firstValue(raw, "body")
+		bodyText, bodyValue := normalizeBody(bodyRaw)
+		return apiCallResponse{
+			StatusCode:    int(readFloat(statusRaw, 0)),
+			HasStatusCode: hasStatus && strings.TrimSpace(fmt.Sprint(statusRaw)) != "",
+			BodyText:      bodyText,
+			Body:          bodyValue,
+		}, res.StatusCode, nil
 	}
-	defer cancel()
-	req, err := http.NewRequestWithContext(
-		requestCtx,
-		http.MethodPost,
-		cpa.NormalizeBaseURL(setup.CPAUpstreamURL)+"/v0/management/api-call",
-		strings.NewReader(string(data)),
-	)
-	if err != nil {
-		return apiCallResponse{}, 0, err
+	if gate := cpa.ExternalSavedCredentialGateFromContext(ctx); gate != nil {
+		var out apiCallResponse
+		var status int
+		err := gate(ctx, func(gateCtx context.Context, target cpa.ExternalSavedCredentialTarget) error {
+			var callErr error
+			out, status, callErr = callOnce(gateCtx, target.BaseURL, target.ManagementKey)
+			return callErr
+		})
+		return out, status, err
 	}
-	req.Header.Set("Authorization", "Bearer "+setup.ManagementKey)
-	req.Header.Set("Content-Type", "application/json")
-	res, err := s.client.Do(req)
-	if err != nil {
-		return apiCallResponse{}, 0, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(res.Body, maxStoredBodyText))
-		return apiCallResponse{}, res.StatusCode, fmt.Errorf("api-call failed: %s %s", res.Status, truncate(string(body), maxStoredBodyText))
-	}
-	var raw map[string]any
-	if err := decodeCPAAPICallResponse(res.Body, maxCPAAPICallResponseSize, &raw); err != nil {
-		return apiCallResponse{}, res.StatusCode, err
-	}
-	statusRaw, hasStatus := firstValue(raw, "status_code", "statusCode")
-	bodyRaw, _ := firstValue(raw, "body")
-	bodyText, bodyValue := normalizeBody(bodyRaw)
-	return apiCallResponse{
-		StatusCode:    int(readFloat(statusRaw, 0)),
-		HasStatusCode: hasStatus && strings.TrimSpace(fmt.Sprint(statusRaw)) != "",
-		BodyText:      bodyText,
-		Body:          bodyValue,
-	}, res.StatusCode, nil
+	return callOnce(ctx, setup.CPAUpstreamURL, setup.ManagementKey)
 }
 
 func resolveXAIUserID(file authFile) string {
@@ -1473,6 +1513,31 @@ func intPointer(value int) *int {
 		return nil
 	}
 	return &value
+}
+
+func isExternalGateControlError(err error) bool {
+	return errors.Is(err, cpa.ErrExternalRejectionUnavailable) ||
+		errors.Is(err, cpa.ErrManagementRejected) ||
+		errors.Is(err, cpa.ErrExternalTargetMoved)
+}
+
+func selectExternalGateControlError(errs ...error) error {
+	for _, err := range errs {
+		if errors.Is(err, cpa.ErrExternalRejectionUnavailable) {
+			return err
+		}
+	}
+	for _, err := range errs {
+		if errors.Is(err, cpa.ErrExternalTargetMoved) {
+			return err
+		}
+	}
+	for _, err := range errs {
+		if errors.Is(err, cpa.ErrManagementRejected) {
+			return err
+		}
+	}
+	return nil
 }
 
 var (

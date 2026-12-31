@@ -12,6 +12,7 @@ type AccountLatestRequestProps = {
   loading?: boolean;
   unavailable?: boolean;
   locale?: string;
+  provider?: string | null;
   className?: string;
   onCopy: (text: string) => void;
 };
@@ -46,6 +47,7 @@ export function AccountLatestRequest({
   recentRequests,
   loading = false,
   unavailable = false,
+  provider,
   className,
   onCopy,
 }: AccountLatestRequestProps): JSX.Element {
@@ -161,7 +163,7 @@ export function AccountLatestRequest({
             );
           }
 
-          const failureDetails = buildAccountLatestRequestFailureDetails(request, t);
+          const failureDetails = buildAccountLatestRequestFailureDetails(request, t, { provider });
           if (!failureDetails) {
             return (
               <span key={`${request.timestamp_ms}-${index}`} className={styles.statusSlot}>
@@ -181,6 +183,7 @@ export function AccountLatestRequest({
                 ariaLabel={failureDetails.ariaLabel}
                 statusText={failureDetails.statusText}
                 detailLines={failureDetails.detailLines}
+                actionLink={failureDetails.actionLink}
                 copyText={failureDetails.copyText}
                 copyLabel={t('accounts.latest_request_copy_details')}
                 onCopy={onCopy}

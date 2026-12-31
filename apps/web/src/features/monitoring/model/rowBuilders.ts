@@ -1,17 +1,21 @@
-import { formatApiKeyHashLabel } from './base';
+import {
+  formatApiKeyHashLabel,
+  readString,
+  resolveApiKeyDisplayName,
+  sanitizeApiKeyDisplayText,
+  shouldPreferApiKeyAlias,
+  type ApiKeyDisplayInfo,
+} from '@/entities/monitoring';
+import type { MonitoringLineageScopeAliases } from '@/services/api/usageService';
 import {
   calculateCacheHitRateFromTotals,
   getCacheHitTotals,
   isOpaqueUsageSourceId,
 } from '@/utils/usage';
 import {
-  sanitizeApiKeyDisplayText,
-  shouldPreferApiKeyAlias,
-  type ApiKeyDisplayInfo,
-} from './apiKeys';
-import {
   buildMonitoringAccountFilterValue,
   parseMonitoringAccountFilterValue,
+  normalizeScopeProvider,
 } from './analyticsAdapters';
 import { buildMonitoringAccountRowId, normalizeMonitoringProvider } from './accountIdentity';
 import { getRangeBounds } from './range';
@@ -103,23 +107,36 @@ const hasCacheActivity = (
 
 export const buildScopeFilteredRows = (
   rows: MonitoringEventRow[],
-  scopeFilters?: MonitoringScopeFilters
+  scopeFilters?: MonitoringScopeFilters,
+  lineageAliases?: MonitoringLineageScopeAliases
 ) => {
   if (!scopeFilters) return rows;
 
   const accountCriteria = parseMonitoringAccountFilterValue(scopeFilters.account);
   const account = normalizeScopeValue(accountCriteria.accounts[0] || scopeFilters.account);
   const accountAuthIndices = new Set(accountCriteria.authIndices.map(normalizeScopeValue));
+  const lineageAuthIndices = new Set(
+    (lineageAliases?.auth_indices ?? []).map(normalizeScopeValue).filter(Boolean)
+  );
+  const lineageAuthFiles = new Set(
+    (lineageAliases?.auth_files ?? []).map(normalizeScopeValue).filter(Boolean)
+  );
   const accountApiKeyHashes = new Set(accountCriteria.apiKeyHashes.map(normalizeScopeValue));
   const hasAccountSourceHashFilter = accountCriteria.sourceHashes.length > 0;
-  const accountProvider = normalizeScopeValue(accountCriteria.provider);
-  const provider = normalizeScopeValue(scopeFilters.provider);
+  const accountProvider = normalizeScopeProvider(accountCriteria.provider);
+  const provider = normalizeScopeProvider(scopeFilters.provider);
   const authFile = normalizeScopeValue(scopeFilters.authFile);
+  const authIndex = normalizeScopeValue(scopeFilters.authIndex);
+  const clientCategory = normalizeScopeValue(scopeFilters.clientCategory);
+  const failCode = normalizeScopeValue(scopeFilters.failCode);
   const projectId = normalizeScopeValue(scopeFilters.projectId);
   const requestType = normalizeScopeValue(scopeFilters.requestType);
   const model = normalizeScopeValue(scopeFilters.model);
   const channel = normalizeScopeValue(scopeFilters.channel);
   const apiKeyHash = normalizeScopeValue(scopeFilters.apiKeyHash);
+  const apiKeyHashes = new Set(
+    (scopeFilters.apiKeyHashes ?? []).map(normalizeScopeValue).filter(Boolean)
+  );
   const status = scopeFilters.status;
   const minLatencyMs =
     typeof scopeFilters.minLatencyMs === 'number' && scopeFilters.minLatencyMs > 0
@@ -131,7 +148,10 @@ export const buildScopeFilteredRows = (
   return rows.filter((row) => {
     if (isActiveScopeFilterValue(scopeFilters.account)) {
       if (accountAuthIndices.size > 0) {
-        if (!accountAuthIndices.has(normalizeScopeValue(row.authIndex))) return false;
+        const rowAuthIndex = normalizeScopeValue(row.authIndex);
+        if (!accountAuthIndices.has(rowAuthIndex) && !lineageAuthIndices.has(rowAuthIndex)) {
+          return false;
+        }
       } else if (accountApiKeyHashes.size > 0) {
         if (!accountApiKeyHashes.has(normalizeScopeValue(row.apiKeyHash))) return false;
       } else if (hasAccountSourceHashFilter) {
@@ -140,7 +160,7 @@ export const buildScopeFilteredRows = (
       } else {
         if (
           accountProvider &&
-          normalizeScopeValue(row.providerIdentity ?? row.provider) !== accountProvider
+          normalizeScopeProvider(row.providerIdentity || row.provider) !== accountProvider
         ) {
           return false;
         }
@@ -162,7 +182,7 @@ export const buildScopeFilteredRows = (
 
     if (
       isActiveScopeFilterValue(scopeFilters.provider) &&
-      normalizeScopeValue(row.provider) !== provider
+      normalizeScopeProvider(row.providerIdentity || row.provider) !== provider
     ) {
       return false;
     }
@@ -171,9 +191,42 @@ export const buildScopeFilteredRows = (
       isActiveScopeFilterValue(scopeFilters.authFile) &&
       normalizeScopeValue(row.source) !== authFile &&
       normalizeScopeValue(row.sourceMasked) !== authFile &&
-      !normalizeScopeValue(row.searchText).includes(authFile)
+      normalizeScopeValue(row.authFileIdentity) !== authFile &&
+      !normalizeScopeValue(row.searchText).includes(authFile) &&
+      !lineageAuthFiles.has(normalizeScopeValue(row.source)) &&
+      !lineageAuthFiles.has(normalizeScopeValue(row.sourceMasked)) &&
+      !lineageAuthFiles.has(normalizeScopeValue(row.sourceIdentity)) &&
+      !lineageAuthFiles.has(normalizeScopeValue(row.authFileIdentity))
     ) {
       return false;
+    }
+
+    if (
+      isActiveScopeFilterValue(scopeFilters.authIndex) &&
+      normalizeScopeValue(row.authIndex) !== authIndex &&
+      !lineageAuthIndices.has(normalizeScopeValue(row.authIndex))
+    ) {
+      return false;
+    }
+
+    if (
+      isActiveScopeFilterValue(scopeFilters.clientCategory) &&
+      normalizeScopeValue(row.clientCategory) !== clientCategory
+    ) {
+      return false;
+    }
+
+    if (isActiveScopeFilterValue(scopeFilters.failCode)) {
+      const rowFailCodeCandidates = [
+        row.failCode,
+        row.failStatusCode === null || row.failStatusCode === undefined
+          ? ''
+          : String(row.failStatusCode),
+        row.headerErrorCode,
+      ].map(normalizeScopeValue);
+      if (!rowFailCodeCandidates.includes(failCode)) {
+        return false;
+      }
     }
 
     if (
@@ -201,7 +254,11 @@ export const buildScopeFilteredRows = (
       return false;
     }
 
-    if (
+    if (apiKeyHashes.size > 0) {
+      if (!apiKeyHashes.has(normalizeScopeValue(row.apiKeyHash))) {
+        return false;
+      }
+    } else if (
       isActiveScopeFilterValue(scopeFilters.apiKeyHash) &&
       normalizeScopeValue(row.apiKeyHash) !== apiKeyHash
     ) {
@@ -549,6 +606,10 @@ export const buildApiKeyRows = (
       apiKeyHash: string;
       apiKeyLabel: string;
       apiKeyMasked: string;
+      apiKeyDisplayName?: string;
+      apiKeyIsRevoked?: boolean;
+      apiKeyIsRotated?: boolean;
+      apiKeyLifecycle?: string;
       apiKeyCopyValue?: string;
       isUnknown: boolean;
       authLabels: Set<string>;
@@ -593,6 +654,21 @@ export const buildApiKeyRows = (
       (row.apiKeyLabel && row.apiKeyLabel !== '-') ||
       (row.apiKeyMasked && row.apiKeyMasked !== '-')
     );
+    const apiKeyDisplay = row.apiKeyHash
+      ? apiKeyDisplayMap?.get(row.apiKeyHash.toLowerCase())
+      : undefined;
+    const rowDisplayName =
+      row.apiKeyDisplayName ||
+      (apiKeyDisplay ? resolveApiKeyDisplayName(apiKeyDisplay) : undefined);
+    const rowIsRevoked = Boolean(
+      row.apiKeyIsRevoked || apiKeyDisplay?.isRevoked || apiKeyDisplay?.lifecycle === 'superseded'
+    );
+    const rowIsRotated =
+      !rowIsRevoked &&
+      Boolean(
+        row.apiKeyIsRotated || apiKeyDisplay?.isRotated || apiKeyDisplay?.lifecycle === 'rotated'
+      );
+    const rowLifecycle = row.apiKeyLifecycle ?? apiKeyDisplay?.lifecycle;
     const apiKeyGroupKey = hasKnownApiKey
       ? row.apiKeyHash || row.apiKeyLabel || row.apiKeyMasked
       : `${UNKNOWN_API_KEY_GROUP_PREFIX}:${row.sourceKey}:${row.authIndex || row.authLabel || '-'}:${row.channel || '-'}:${row.provider || '-'}`;
@@ -600,10 +676,13 @@ export const buildApiKeyRows = (
       id: apiKeyGroupKey,
       apiKeyHash: row.apiKeyHash,
       apiKeyLabel: sanitizeApiKeyDisplayText(row.apiKeyLabel),
-      apiKeyMasked: sanitizeApiKeyDisplayText(row.apiKeyMasked),
-      apiKeyCopyValue: row.apiKeyHash
-        ? apiKeyDisplayMap?.get(row.apiKeyHash.toLowerCase())?.copyValue
-        : undefined,
+      apiKeyMasked:
+        readString(apiKeyDisplay?.maskedPreview) || sanitizeApiKeyDisplayText(row.apiKeyMasked),
+      apiKeyDisplayName: rowDisplayName,
+      apiKeyIsRevoked: rowIsRevoked,
+      apiKeyIsRotated: rowIsRotated,
+      apiKeyLifecycle: rowLifecycle,
+      apiKeyCopyValue: apiKeyDisplay?.copyValue,
       isUnknown: !hasKnownApiKey,
       authLabels: new Set<string>(),
       sourceLabels: new Set<string>(),
@@ -627,19 +706,33 @@ export const buildApiKeyRows = (
     if (!existing.apiKeyHash && row.apiKeyHash) {
       existing.apiKeyHash = row.apiKeyHash;
     }
-    if (!existing.apiKeyCopyValue && existing.apiKeyHash) {
-      existing.apiKeyCopyValue = apiKeyDisplayMap?.get(
-        existing.apiKeyHash.toLowerCase()
-      )?.copyValue;
+    const resolvedDisplay = existing.apiKeyHash
+      ? apiKeyDisplayMap?.get(existing.apiKeyHash.toLowerCase())
+      : apiKeyDisplay;
+    if (!existing.apiKeyCopyValue && resolvedDisplay?.copyValue) {
+      existing.apiKeyCopyValue = resolvedDisplay.copyValue;
     }
-    if (!existing.apiKeyMasked && row.apiKeyMasked) {
-      existing.apiKeyMasked = sanitizeApiKeyDisplayText(row.apiKeyMasked);
+    if (!existing.apiKeyMasked && (resolvedDisplay?.maskedPreview || row.apiKeyMasked)) {
+      existing.apiKeyMasked =
+        readString(resolvedDisplay?.maskedPreview) || sanitizeApiKeyDisplayText(row.apiKeyMasked);
     }
     if (
       shouldPreferApiKeyAlias(row.apiKeyLabel, row.apiKeyMasked) &&
       !shouldPreferApiKeyAlias(existing.apiKeyLabel, existing.apiKeyMasked)
     ) {
       existing.apiKeyLabel = sanitizeApiKeyDisplayText(row.apiKeyLabel, existing.apiKeyLabel);
+    }
+    if (!existing.apiKeyDisplayName && rowDisplayName) {
+      existing.apiKeyDisplayName = rowDisplayName;
+    }
+    if (!existing.apiKeyIsRevoked && rowIsRevoked) {
+      existing.apiKeyIsRevoked = true;
+    }
+    if (!existing.apiKeyIsRotated && rowIsRotated) {
+      existing.apiKeyIsRotated = true;
+    }
+    if (!existing.apiKeyLifecycle && rowLifecycle) {
+      existing.apiKeyLifecycle = rowLifecycle;
     }
     existing.authLabels.add(row.authLabel);
     existing.sourceLabels.add(row.sourceMasked || row.source);
@@ -699,6 +792,10 @@ export const buildApiKeyRows = (
       apiKeyHash: item.apiKeyHash,
       apiKeyLabel: item.apiKeyLabel || item.apiKeyMasked || formatApiKeyHashLabel(item.apiKeyHash),
       apiKeyMasked: item.apiKeyMasked || item.apiKeyLabel || formatApiKeyHashLabel(item.apiKeyHash),
+      ...(item.apiKeyDisplayName ? { apiKeyDisplayName: item.apiKeyDisplayName } : {}),
+      ...(item.apiKeyIsRevoked ? { apiKeyIsRevoked: item.apiKeyIsRevoked } : {}),
+      ...(item.apiKeyIsRotated ? { apiKeyIsRotated: item.apiKeyIsRotated } : {}),
+      ...(item.apiKeyLifecycle ? { apiKeyLifecycle: item.apiKeyLifecycle } : {}),
       apiKeyCopyValue: item.apiKeyCopyValue,
       isUnknown: item.isUnknown,
       authLabels: Array.from(item.authLabels).filter(Boolean).sort(),

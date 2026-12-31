@@ -4,8 +4,11 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
@@ -93,5 +96,72 @@ func TestCodexAuthSnapshotUsesExplicitAccountIDProvenance(t *testing.T) {
 	}
 	if got := usageidentity.CodexAccountIDFromSnapshot("generic-project"); got != "" {
 		t.Fatalf("generic project unexpectedly trusted as Codex account id: %q", got)
+	}
+}
+
+func TestClaudeUsageEnrichmentRejectsConflictingCredentialMetadata(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"files":[
+			{"auth_index":"api","provider":"claude","account_type":"api_key","name":"apikey.json","label":"Claude API Key"},
+			{"auth_index":"proxy","provider":"claude","account_type":"oauth","name":"proxy.json","account":"alice@example.com","attributes":{"base_url":"https://proxy.example"}},
+			{"auth_index":"official","provider":"claude","account_type":"oauth","name":"native.json","email":"Alice@Example.com","label":"Native Claude","modtime":"2026-11-10T10:00:00Z"}
+		]}`))
+	}))
+	defer server.Close()
+
+	m := &Manager{snapshotResolver: newAuthSnapshotResolver()}
+	m.snapshotResolver.client = server.Client()
+
+	rawEmailMatch, err := usage.NormalizeRaw([]byte(`{"timestamp":"2026-11-10T10:01:00Z","provider":"claude","auth_type":"oauth","auth_index":"official","model":"claude-sonnet-4","source":"Alice@Example.com"}`))
+	if err != nil {
+		t.Fatalf("expected NormalizeRaw to accept Claude email event: %v", err)
+	}
+	if !strings.Contains(rawEmailMatch.Source, "***") {
+		t.Fatalf("expected NormalizeRaw to mask email source, got %q", rawEmailMatch.Source)
+	}
+	rawEmailMismatch, err := usage.NormalizeRaw([]byte(`{"timestamp":"2026-11-10T10:01:00Z","provider":"claude","auth_type":"oauth","auth_index":"official","model":"claude-sonnet-4","source":"bob@example.com"}`))
+	if err != nil {
+		t.Fatalf("expected NormalizeRaw to accept mismatched Claude email event: %v", err)
+	}
+	rawAPIKey, err := usage.NormalizeRaw([]byte(`{"timestamp":"2026-11-10T10:01:00Z","provider":"claude","auth_type":"api_key","auth_index":"api","model":"claude-sonnet-4","source":"sk-ant-api03-1234567890"}`))
+	if err != nil {
+		t.Fatalf("expected NormalizeRaw to accept Claude api_key event: %v", err)
+	}
+	rawBeforeRefresh, err := usage.NormalizeRaw([]byte(`{"timestamp":"2026-11-10T09:59:00Z","provider":"claude","auth_type":"oauth","auth_index":"official","model":"claude-sonnet-4","source":"alice@example.com"}`))
+	if err != nil {
+		t.Fatalf("expected NormalizeRaw to accept pre-modtime Claude email event: %v", err)
+	}
+	events := []usage.Event{
+		rawAPIKey,
+		{Provider: "claude", AuthType: "oauth", AuthIndex: "proxy", ClaudeSourceAccount: "alice@example.com", TimestampMS: time.Date(2026, 11, 10, 10, 1, 0, 0, time.UTC).UnixMilli()},
+		{Provider: "claude", AuthType: "oauth", AuthIndex: "official", AuthFileSnapshot: "other.json", ClaudeSourceAccount: "alice@example.com", TimestampMS: time.Date(2026, 11, 10, 10, 1, 0, 0, time.UTC).UnixMilli()},
+		{Provider: "claude", AuthType: "oauth", AuthIndex: "official", TimestampMS: time.Date(2026, 11, 10, 10, 1, 0, 0, time.UTC).UnixMilli()},
+		rawEmailMismatch,
+		rawBeforeRefresh,
+		rawEmailMatch,
+	}
+	m.enrichAccountSnapshots(context.Background(), RuntimeConfig{CPAUpstreamURL: server.URL, ManagementKey: "test"}, events)
+	for idx, event := range events[:6] {
+		if !event.ClaudeCredentialMismatch || usage.IsNativeClaudeOAuthEvent(event) {
+			t.Errorf("case %d should reject native Claude OAuth quota eligibility: %+v", idx, event)
+		}
+	}
+	// Standard usage-event enrichment must remain intact for API-key, custom-URL, and refreshed OAuth events.
+	if events[0].AuthFileSnapshot != "apikey.json" || events[0].AuthLabelSnapshot != "Claude API Key" || events[0].AccountSnapshot != "Claude API Key" || events[0].AuthProviderSnapshot != "claude" {
+		t.Fatalf("Claude api_key event lost standard usage enrichment: %+v", events[0])
+	}
+	if events[1].AuthFileSnapshot != "proxy.json" || events[1].AccountSnapshot != "alice@example.com" {
+		t.Fatalf("Claude custom-URL event lost standard usage enrichment: %+v", events[1])
+	}
+	if events[5].AuthFileSnapshot != "native.json" || events[5].AccountSnapshot != "Alice@Example.com" {
+		t.Fatalf("pre-modtime Claude OAuth event lost standard usage enrichment: %+v", events[5])
+	}
+	// Live email-based native Claude OAuth event after NormalizeRaw masking must pass end-to-end.
+	if event := events[6]; !usage.IsNativeClaudeOAuthEvent(event) || event.AuthFileSnapshot != "native.json" || event.AccountSnapshot != "alice@example.com" || event.AuthLabelSnapshot != "Native Claude" {
+		t.Fatalf("official Claude email credential not enriched end-to-end: %+v", event)
+	}
+	// File mismatch must not overwrite standard snapshots across different files.
+	if events[2].AccountSnapshot != "" {
+		t.Fatalf("file-conflicting event should not have been enriched: %+v", events[2])
 	}
 }

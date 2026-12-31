@@ -6,6 +6,10 @@ import {
   ANTIGRAVITY_REQUEST_HEADERS,
   ANTIGRAVITY_USER_AGENT,
   buildAntigravityUserAgent,
+  CLAUDE_REQUEST_HEADERS,
+  CLAUDE_RESET_REQUEST_HEADERS,
+  CLAUDE_RESET_STATUS_URL,
+  CLAUDE_USAGE_URL,
   LEGACY_DEFAULT_XAI_INFERENCE_USER_AGENTS,
   XAI_GROK_CLIENT_VERSION,
   XAI_GROK_USER_AGENT,
@@ -96,5 +100,26 @@ describe('xAI Grok client identity', () => {
     expect(
       normalizeXaiInferenceUserAgent(normalizeXaiInferenceUserAgent('xai-grok-workspace/0.2.101'))
     ).toBe('xai-grok-workspace/1.0.46');
+  });
+});
+
+describe('Claude quota endpoints', () => {
+  it('keeps the regular usage refresh on the plain usage URL and headers', () => {
+    expect(CLAUDE_USAGE_URL).toBe('https://api.anthropic.com/api/oauth/usage');
+    expect(CLAUDE_REQUEST_HEADERS).toEqual({
+      Authorization: 'Bearer $TOKEN$',
+      'Content-Type': 'application/json',
+      'anthropic-beta': 'oauth-2025-04-20',
+    });
+  });
+
+  it('reads the opt-in reset program through a separate URL and header set', () => {
+    expect(CLAUDE_RESET_STATUS_URL).toBe(
+      'https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1'
+    );
+    expect(CLAUDE_RESET_REQUEST_HEADERS).toEqual({
+      ...CLAUDE_REQUEST_HEADERS,
+      'User-Agent': 'claude-cli/2.1.280 (external, cli)',
+    });
   });
 });

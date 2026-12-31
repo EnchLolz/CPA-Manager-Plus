@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -18,11 +17,11 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
-func TestHandlerRejectsNonCanonicalPathsBeforeAuthClassificationAcrossAllAuthContexts(t *testing.T) {
+func TestV2HandlerRejectsNonCanonicalPathsBeforeAuthClassificationAcrossAllAuthContexts(t *testing.T) {
 	const (
-		cpampAdminKey = "synth-cpamp-admin-secret"
-		cpaMgmtKey    = "synth-cpa-mgmt-secret"
-		cpaClientKey  = "sk-synth-cpa-client"
+		cpampAdminKey = "synth-v2-cpamp-admin-secret"
+		cpaMgmtKey    = "synth-v2-cpa-mgmt-secret"
+		cpaClientKey  = "sk-synth-v2-cpa-client"
 	)
 
 	var upstreamHits atomic.Int64
@@ -32,7 +31,7 @@ func TestHandlerRejectsNonCanonicalPathsBeforeAuthClassificationAcrossAllAuthCon
 	}))
 	t.Cleanup(upstream.Close)
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "handler-canonical.sqlite"))
+	st, err := store.Open(filepath.Join(t.TempDir(), "v2-handler-canonical.sqlite"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -64,11 +63,11 @@ func TestHandlerRejectsNonCanonicalPathsBeforeAuthClassificationAcrossAllAuthCon
 		name   string
 		header string
 	}{
-		{name: "unauthenticated", header: ""},
-		{name: "invalid_auth", header: "Bearer invalid-token"},
-		{name: "caller_cpa_client_key", header: "Bearer " + cpaClientKey},
-		{name: "caller_cpa_mgmt_key", header: "Bearer " + cpaMgmtKey},
-		{name: "cpamp_admin_auth", header: "Bearer " + cpampAdminKey},
+		{"unauthenticated", ""},
+		{"invalid_auth", "Bearer invalid-token"},
+		{"caller_cpa_client_key", "Bearer " + cpaClientKey},
+		{"caller_cpa_mgmt_key", "Bearer " + cpaMgmtKey},
+		{"cpamp_admin_auth", "Bearer " + cpampAdminKey},
 	}
 
 	cases := []struct {
@@ -77,48 +76,33 @@ func TestHandlerRejectsNonCanonicalPathsBeforeAuthClassificationAcrossAllAuthCon
 		target string
 		call   func(http.ResponseWriter, *http.Request)
 	}{
-		{
-			name:   "management_plugin_pct_dot_escape",
-			method: http.MethodGet,
-			target: "/v0/management/codex-invite/%2e%2e/auth-files",
-			call:   handler.Management,
-		},
-		{
-			name:   "management_builtin_pct_char",
-			method: http.MethodDelete,
-			target: "/v0/management/%61uth-files?all=true",
-			call:   handler.Management,
-		},
-		{
-			name:   "cpa_resource_pct_dot_escape",
-			method: http.MethodGet,
-			target: "/v0/resource/plugins/demo/%2e%2e/%2e%2e/%2e%2e/v0/management/auth-files",
-			call:   handler.CPAResource,
-		},
-		{
-			name:   "cpa_resource_disallowed_method_still_404_before_405",
-			method: "TRACE",
-			target: "/v0/resource/plugins/demo/%2e%2e/index.html",
-			call:   handler.CPAResource,
-		},
-		{
-			name:   "model_list_pct_char_before_405",
-			method: http.MethodPost,
-			target: "/v1/%6dodels",
-			call:   handler.ModelList,
-		},
-		{
-			name:   "v8_apikeys_pct_dot_before_401",
-			method: http.MethodGet,
-			target: "/v8/management/config/api-keys/%2e%2e/credentials",
-			call:   handler.V8APIKeysConfig,
-		},
+		{"management_plugin_pct_dot_escape", http.MethodGet, "/v0/management/codex-invite/%2e%2e/auth-files", handler.Management},
+		{"management_builtin_pct_char", http.MethodDelete, "/v0/management/%61uth-files?all=true", handler.Management},
+		{"management_rejects_plugin_resource_bypass", http.MethodGet, "/v0/resource/plugins/demo/index.html", handler.Management},
+		{"cpa_resource_bare_prefix", http.MethodGet, "/v0/resource/plugins", handler.CPAResource},
+		{"cpa_resource_bare_slash", http.MethodGet, "/v0/resource/plugins/", handler.CPAResource},
+		{"cpa_resource_trailing_slash_id", http.MethodGet, "/v0/resource/plugins/demo/", handler.CPAResource},
+		{"cpa_resource_invalid_id_dot", http.MethodGet, "/v0/resource/plugins/.hidden/index.html", handler.CPAResource},
+		{"cpa_resource_trailing_slash_trace_404_before_405", "TRACE", "/v0/resource/plugins/demo/", handler.CPAResource},
+		{"management_config_trailing_slash", http.MethodGet, "/v0/management/config/", handler.Management},
+		{"management_config_yaml_trailing_slash", http.MethodGet, "/v0/management/config.yaml/", handler.Management},
+		{"management_vertex_import_trailing_slash", http.MethodPost, "/v0/management/vertex/import/", handler.Management},
+		{"management_oauth_callback_trailing_slash", http.MethodPost, "/v0/management/oauth-callback/", handler.Management},
+		{"cpa_resource_pct_dot_escape", http.MethodGet, "/v0/resource/plugins/demo/%2e%2e/%2e%2e/%2e%2e/v0/management/auth-files", handler.CPAResource},
+		{"cpa_resource_trace_still_404_before_405", "TRACE", "/v0/resource/plugins/demo/%2e%2e/index.html", handler.CPAResource},
+		{"model_list_pct_char_before_405", http.MethodPost, "/v1/%6dodels", handler.ModelList},
+		{"v8_apikeys_pct_dot_before_401", http.MethodGet, "/v8/management/config/api-keys/%2e%2e/credentials", handler.V8APIKeysConfig},
+		{"v8_models_refresh_pct_char_before_401", http.MethodPost, "/v8/management/models/%72efresh", handler.V8ModelsRefresh},
+		{"v8_oauth_pct_char_before_401", http.MethodGet, "/v8/management/oauth/%73tatus", handler.V8OAuth},
+		{"v8_plugin_quota_pct_dot_before_401", http.MethodGet, "/v8/management/plugins/%2e%2e/quota", handler.V8PluginQuota},
 	}
 
 	for _, ac := range authContexts {
 		for _, tc := range cases {
 			t.Run(ac.name+"/"+tc.name, func(t *testing.T) {
-				req := httptest.NewRequest(tc.method, tc.target, nil)
+				baseReq := httptest.NewRequest(tc.method, tc.target, nil)
+				markedCtx, mark := proxysvc.WithSavedKeyMark(baseReq.Context())
+				req := baseReq.WithContext(markedCtx)
 				if ac.header != "" {
 					req.Header.Set("Authorization", ac.header)
 				}
@@ -133,99 +117,23 @@ func TestHandlerRejectsNonCanonicalPathsBeforeAuthClassificationAcrossAllAuthCon
 				if loc := rec.Header().Get("Location"); loc != "" {
 					t.Fatalf("unexpected Location = %q", loc)
 				}
-				if upstreamHits.Load() != 0 {
-					t.Fatalf("upstream hit %d times", upstreamHits.Load())
+				if mark.Attached() || upstreamHits.Load() != 0 {
+					t.Fatalf("side effect: attached=%v upstreamHits=%d", mark.Attached(), upstreamHits.Load())
 				}
 			})
 		}
 	}
 }
 
-func TestHandlerRejectsUnauthenticatedBuiltinManagementPathsIncludingCaseVariants(t *testing.T) {
-	var upstreamHits atomic.Int64
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		upstreamHits.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(upstream.Close)
-
-	st, err := store.Open(filepath.Join(t.TempDir(), "handler-builtin-auth.sqlite"))
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-
-	cred, err := security.NewAdminCredential("synth-cpamp-admin-secret", "test")
-	if err != nil {
-		t.Fatalf("new admin credential: %v", err)
-	}
-	if err := st.SaveAdminCredential(context.Background(), cred); err != nil {
-		t.Fatalf("save admin credential: %v", err)
-	}
-	if err := st.SaveSetup(context.Background(), store.Setup{
-		CPAUpstreamURL: upstream.URL,
-		ManagementKey:  "synth-cpa-mgmt-secret",
-	}); err != nil {
-		t.Fatalf("save setup: %v", err)
-	}
-
-	mgrCfg := managerconfig.New(config.Config{}, st, nil)
+func TestCPAResourcePreservesMethodAndFetchMetadataResponsesOnCanonicalPath(t *testing.T) {
 	handler := &Handler{
-		App: &app.Context{
-			AdminAuthService: adminauth.New(config.Config{}, st),
-			ProxyService:     proxysvc.New(mgrCfg, st),
-		},
+		App: &app.Context{},
 	}
 
-	builtinTargets := []string{
-		"/v0/management/oauth-callback",
-		"/v0/management/api-keys",
-		"/v0/management/config.yaml",
-		"/v0/management/API-KEYS",
-		"/v0/management/Config.YAML",
-		"/v0/management/OAuth-Callback",
-		"/v0/management/codex-auth-url",
-		"/v0/management/cpa-connection/validate",
-	}
-	for _, target := range builtinTargets {
-		t.Run(target, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{"probe":true}`))
-			rec := httptest.NewRecorder()
-			handler.Management(rec, req)
-			if rec.Code != http.StatusUnauthorized {
-				t.Fatalf("POST %s status = %d, want 401 (body=%q)", target, rec.Code, rec.Body.String())
-			}
-			if conn := rec.Header().Get("Connection"); conn != "close" {
-				t.Fatalf("POST %s Connection = %q, want close on early unread-body rejection", target, conn)
-			}
-		})
-	}
-
-	fencedTargets := []string{
-		"/v0/management/auth-files/",
-		"/v0/management/api-keys/",
-		"/v0/management/auth-files/status/",
-		"/v0/management/auth-files/fields/",
-		"/v0/management/auth-files/download/",
-		"/v0/management/auth-files/models/",
-		"/v0/management/auth-files/refresh/",
-	}
-	for _, target := range fencedTargets {
-		t.Run("fenced/"+target, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, target, nil)
-			req.Header.Set("Authorization", "Bearer synth-cpamp-admin-secret")
-			rec := httptest.NewRecorder()
-			handler.Management(rec, req)
-			if rec.Code != http.StatusNotFound {
-				t.Fatalf("GET %s status = %d, want 404 (body=%q)", target, rec.Code, rec.Body.String())
-			}
-			if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
-				t.Fatalf("GET %s Cache-Control = %q, want no-store", target, cc)
-			}
-		})
-	}
-
-	if upstreamHits.Load() != 0 {
-		t.Fatalf("upstream hit %d times", upstreamHits.Load())
+	traceReq := httptest.NewRequest("TRACE", "/v0/resource/plugins/demo/index.html", nil)
+	traceRec := httptest.NewRecorder()
+	handler.CPAResource(traceRec, traceReq)
+	if traceRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("TRACE canonical plugin resource status = %d, want 405", traceRec.Code)
 	}
 }

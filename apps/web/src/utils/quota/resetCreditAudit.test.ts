@@ -1,114 +1,115 @@
-import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  CODEX_RESET_CREDIT_AUDIT_MAX_ENTRIES,
-  clearCodexResetCreditAuditEntriesForTests,
-  getCodexResetCreditAuditEntries,
+  clearCodexResetCreditAuditLogForTests,
+  getCodexResetCreditAuditLog,
   recordCodexResetCreditAudit,
-  sanitizeCodexResetAuditText,
+  redactCodexResetAuditText,
 } from './resetCreditAudit';
 
+const createMemoryStorage = (): Storage => {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.has(key) ? (store.get(key) ?? null) : null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+};
+
 describe('resetCreditAudit', () => {
-  let consoleInfoSpy: MockInstance;
+  const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+
   beforeEach(() => {
-    clearCodexResetCreditAuditEntriesForTests();
-    consoleInfoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    vi.stubGlobal('sessionStorage', createMemoryStorage());
+    clearCodexResetCreditAuditLogForTests();
+    infoSpy.mockClear();
   });
 
   afterEach(() => {
-    consoleInfoSpy.mockRestore();
-    clearCodexResetCreditAuditEntriesForTests();
+    clearCodexResetCreditAuditLogForTests();
+    vi.unstubAllGlobals();
   });
 
   it('redacts Bearer tokens, JWTs, API keys, and secret key-value fields', () => {
-    const jwt =
-      'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEyMyJ9.signatureSegment123456';
     const raw =
-      `header=Bearer secretToken12345 jwt=${jwt} key=sk-projAbCdEfGhIjKlMn ` +
-      `admin=cmp_admin_987654321 refresh_token="rt_supersecret999" password=mysecretpass`;
+      'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEyMyJ9.signature_segment_12345 ' +
+      'api_key="sk-proj-secret1234567890" refresh_token=rt_abcdef1234567890 ' +
+      'cookie=session_secret_value management_key=cmp_admin_1234567890ab';
 
-    const sanitized = sanitizeCodexResetAuditText(raw);
+    const sanitized = redactCodexResetAuditText(raw, 400);
 
-    expect(sanitized).not.toContain('secretToken12345');
-    expect(sanitized).not.toContain('eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9');
-    expect(sanitized).not.toContain('sk-projAbCdEfGhIjKlMn');
-    expect(sanitized).not.toContain('cmp_admin_987654321');
-    expect(sanitized).not.toContain('rt_supersecret999');
-    expect(sanitized).not.toContain('mysecretpass');
-    expect(sanitized).toContain('Bearer [REDACTED]');
-    expect(sanitized).toContain('[REDACTED_JWT]');
-    expect(sanitized).toContain('[REDACTED_SECRET]');
-    expect(sanitizeCodexResetAuditText('Authorization: Bearer topSecret999')).toBe(
-      'Authorization: Bearer [REDACTED]'
-    );
-    expect(sanitizeCodexResetAuditText('Basic dXNlcjpwYXNzMTIz')).toBe('Basic [REDACTED]');
-    expect(sanitizeCodexResetAuditText('x-api-key: secretKey987654')).toBe(
-      'x-api-key: [REDACTED]'
-    );
+    expect(sanitized).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    expect(sanitized).not.toContain('sk-proj-secret1234567890');
+    expect(sanitized).not.toContain('rt_abcdef1234567890');
+    expect(sanitized).not.toContain('session_secret_value');
+    expect(sanitized).not.toContain('cmp_admin_1234567890ab');
+    expect(sanitized).toContain('[REDACTED');
   });
 
-  it('does not over-redact benign labels or prose containing Basic or token words', () => {
-    expect(sanitizeCodexResetAuditText('Basic auth failed')).toBe('Basic auth failed');
-    expect(sanitizeCodexResetAuditText('Invalid token expired')).toBe('Invalid token expired');
-    expect(sanitizeCodexResetAuditText('user.token@example.com')).toBe('user.token@example.com');
-  });
-
-  it('completely redacts Base64 padding (= / ==) in standalone Basic and Bearer tokens', () => {
-    expect(sanitizeCodexResetAuditText('Basic dXNlcjpwYXNz==')).toBe('Basic [REDACTED]');
-    expect(sanitizeCodexResetAuditText('Basic dXNlcjoxMjM=')).toBe('Basic [REDACTED]');
-    expect(sanitizeCodexResetAuditText('Bearer secretToken123==')).toBe('Bearer [REDACTED]');
-    expect(sanitizeCodexResetAuditText('failed: Basic dXNlcjpwYXNz==, retry')).toBe(
-      'failed: Basic [REDACTED], retry'
-    );
-    expect(sanitizeCodexResetAuditText('Basic auth failed')).toBe('Basic auth failed');
-  });
-
-  it('records sanitized entries in a bounded ring buffer and logs via console.info', () => {
-    const recorded = recordCodexResetCreditAudit({
-      timestampIso: '2026-12-03T10:00:00.000Z',
-      accountLabel: 'codex@example.com',
+  it('records structured sanitized entries into bounded ring buffer and sessionStorage', () => {
+    const entry = recordCodexResetCreditAudit({
+      timestampIso: '2026-06-15T12:00:00.000Z',
+      accountLabel: 'codex-user@example.com',
       accountId: 'acct-1',
       authIndex: 'auth-1',
-      creditId: 'cred-earliest',
-      consumedCreditId: 'cred-earliest',
+      creditId: 'cr_early',
+      consumedCreditId: 'cr_early',
       redeemRequestId: 'req-uuid-1',
       selectionMode: 'auto_fefo',
       selectedWasEarliest: true,
       outcome: 'reset',
-      reconciliationStatus: 'not_needed',
-      gatewayResetStatus: 'success',
-      managerCooldownStatus: 'skipped',
-      reason: 'Bearer leakToken123456',
+      gatewayResetStatus: 'succeeded',
+      managerCooldownStatus: 'not_attempted',
+      detail: 'upstream err Bearer super_secret_token_value\nline2',
     });
 
-    expect(recorded.reason).toBe('Bearer [REDACTED]');
-    expect(consoleInfoSpy).toHaveBeenCalledWith('[CodexResetCreditAudit]', recorded);
+    expect(entry.outcome).toBe('reset');
+    expect(entry.detail).toBe('upstream err Bearer [REDACTED] line2');
+    expect(infoSpy).toHaveBeenCalledWith('[CodexResetCreditAudit]', entry);
 
-    const stored = getCodexResetCreditAuditEntries();
-    expect(stored).toHaveLength(1);
-    expect(stored[0]).toEqual(recorded);
+    const log = getCodexResetCreditAuditLog();
+    expect(log).toHaveLength(1);
+    expect(log[0]).toEqual(entry);
 
-    for (let index = 0; index < CODEX_RESET_CREDIT_AUDIT_MAX_ENTRIES + 12; index += 1) {
+    // Exceed 50 entries and verify bounded ring buffer keeps only latest 50.
+    for (let i = 0; i < 60; i += 1) {
       recordCodexResetCreditAudit({
-        timestampIso: `2026-12-03T10:00:${String(index % 60).padStart(2, '0')}.000Z`,
-        accountLabel: `acct-${index}@example.com`,
-        accountId: `acct-${index}`,
-        authIndex: `auth-${index}`,
-        creditId: `cred-${index}`,
-        consumedCreditId: `cred-${index}`,
-        redeemRequestId: `req-${index}`,
-        selectionMode: 'auto_fefo',
-        selectedWasEarliest: true,
-        outcome: 'reset',
-        reconciliationStatus: 'not_needed',
-        gatewayResetStatus: 'success',
-        managerCooldownStatus: 'skipped',
+        accountLabel: `acct-${i}`,
+        outcome: 'cancelled',
       });
     }
+    const capped = getCodexResetCreditAuditLog();
+    expect(capped).toHaveLength(50);
+    expect(capped[capped.length - 1]?.accountLabel).toBe('acct-59');
+  });
 
-    const bounded = getCodexResetCreditAuditEntries();
-    expect(bounded).toHaveLength(CODEX_RESET_CREDIT_AUDIT_MAX_ENTRIES);
-    expect(bounded[bounded.length - 1]?.creditId).toBe(
-      `cred-${CODEX_RESET_CREDIT_AUDIT_MAX_ENTRIES + 11}`
+  it('redacts JSON-quoted secret keys and full Basic/Bearer tokens including trailing base64 padding', () => {
+    const redactedJson = redactCodexResetAuditText(
+      '{"access_token": "secret", "management_key": "cmp_secret_123", "ok": true}'
     );
+    expect(redactedJson).not.toContain('secret');
+    expect(redactedJson).not.toContain('cmp_secret_123');
+    expect(redactedJson).toContain('"ok": true');
+
+    const redactedBasic = redactCodexResetAuditText('Authorization: Basic dXNlcjpwYXNz==');
+    expect(redactedBasic).not.toContain('dXNlcjpwYXNz');
+    expect(redactedBasic).not.toContain('==');
+
+    const redactedStandaloneBasic = redactCodexResetAuditText('Basic dXNlcjpwYXNz==');
+    expect(redactedStandaloneBasic).toBe('Basic [REDACTED]');
   });
 });

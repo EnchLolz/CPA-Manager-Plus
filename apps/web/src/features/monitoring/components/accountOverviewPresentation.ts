@@ -22,6 +22,8 @@ export type AccountQuotaWindow = {
 export type AccountQuotaEntry = {
   key: string;
   provider: MonitoringAccountQuotaProvider;
+  credentialProvider?: string;
+  quotaProvider?: string;
   providerLabel: string;
   authLabel: string;
   fileName: string;

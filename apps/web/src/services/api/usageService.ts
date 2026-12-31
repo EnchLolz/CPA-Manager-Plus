@@ -1,48 +1,27 @@
-import axios from 'axios';
-import type { UsagePayload } from '@/features/monitoring/hooks/useUsageData';
-import {
-  createDemoUsageArchive,
-  cancelDemoUsageArchive,
-  deleteDemoUsageArchive,
-  getDemoAccountActionCandidates,
-  getDemoAccountHistory,
-  getDemoAccountWindowUsage,
-  getDemoAccountProcessingPolicy,
-  getDemoApiKeyAliases,
-  getDemoAuthFiles,
-  getDemoCodexInspectionRun,
-  getDemoDashboardSummary,
-  getDemoHeaderSnapshots,
-  getDemoManagerConfig,
-  getDemoModelPriceUsageSummary,
-  getDemoModelPrices,
-  getDemoMonitoringAnalytics,
-  getDemoQuotaCooldowns,
-  getDemoRuntimeModelPricingStatus,
-  getDemoUsageArchive,
-  getDemoUsageArchives,
-  getDemoUsageMaintenance,
-  getDemoUsagePayload,
-  getDemoUsageServiceInfo,
-  getDemoUsageServiceStatus,
-  previewDemoUsageArchive,
-  resumeDemoUsageArchive,
-  verifyDemoUsageArchive,
-} from '@/features/demo/demoFixtures';
-import { isDemoMode } from '@/features/demo/demoMode';
-import { hasCodexInspectionStableIdentity } from '@/features/monitoring/model/codexInspectionOwnership';
-import type { AuthFileItem, QuotaModelScope } from '@/types';
+import axios, { type AxiosRequestConfig } from 'axios';
+import type { UsagePayload } from '@/entities/monitoring';
+import type { QuotaModelScope } from '@/types';
+import { clearSwrCache } from '@/services/cache/swrCache';
 import { normalizeApiBase } from '@/utils/connection';
-import {
-  getAuthFileStatusIdentityKey,
-  readAuthFileStatusPhysicalName,
-  resolveAuthFileStatusMutationTarget,
-} from '@/utils/authFileStatusMutation';
+import { isProxyRedirectFailure, withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
+import { isValidHeaderCredentialValue } from '@/utils/headerCredential';
 import type { ModelPrice } from '@/utils/usage';
+import type { AnalyticsTelemetryDimension, AnalyticsTpsMode } from './usageServiceIdentity';
+import type { UsageServiceHistoricalBackfillStatus } from './historicalBackfill';
+import {
+  isValidCredentialHistoryActionRequest,
+  normalizeCredentialHistoryActionResponse,
+  normalizeCredentialHistoryStatus,
+  type CredentialHistoryActionRequest,
+  type CredentialHistoryActionResponse,
+  type CredentialHistoryStatus,
+} from './credentialHistory';
 
 const USAGE_SERVICE_ERROR_CODES = new Set([
   'request_failed',
   'connection_env_managed',
+  'retention_env_managed',
+  'cpa_connection_already_bound',
   'cpa_connection_required',
   'cpa_connection_required_for_monitoring',
   'management_api_validation_failed',
@@ -61,16 +40,24 @@ const USAGE_SERVICE_ERROR_CODES = new Set([
   'api_key_alias_duplicate',
   'model_price_sync_failed',
   'model_price_structure_locked_by_usage_archive',
+  'model_price_association_conflict',
+  'model_price_candidate_stale',
+  'management_rejected',
+  'target_moved',
+  'external_management_key_rejected',
+  'external_target_moved',
+  'external_cpa_authority_unavailable',
   'method_not_allowed',
   'account_processing_policy_env_locked',
   'usage_import_session_invalid_request',
   'usage_import_session_not_found',
   'usage_import_session_conflict',
+  'usage_import_session_file_mismatch',
   'usage_import_session_too_large',
   'usage_import_session_quota_exceeded',
   'usage_import_session_limit_exceeded',
-  'usage_import_session_file_mismatch',
   'usage_import_session_unavailable',
+  'historical_backfill_pending',
   'usage_archive_invalid_id',
   'usage_archive_invalid_request',
   'usage_archive_request_too_large',
@@ -84,6 +71,16 @@ const USAGE_SERVICE_ERROR_CODES = new Set([
   'usage_archive_delete_unavailable',
   'usage_archive_not_found',
   'usage_archive_unavailable',
+  'database_maintenance_active',
+  'self_update_active',
+  'archive_active',
+  'historical_backfill_active',
+  'subscribe_gap_ack_required',
+  'offline_maintenance_required',
+  'insufficient_disk_space',
+  'startup_write_freeze',
+  'operation_mismatch',
+  'history_stale',
 ]);
 
 export interface UsageServiceApiError extends Error {
@@ -91,6 +88,7 @@ export interface UsageServiceApiError extends Error {
   code?: string;
   details?: unknown;
   data?: unknown;
+  proxyRedirect?: boolean;
 }
 
 export interface UsageServiceInfo {
@@ -147,6 +145,73 @@ export type UsageServiceDatabaseMaintenanceReason =
   | 'legacy_index_replacement'
   | string;
 
+export type UsageServiceDatabaseMaintenanceExecutionState =
+  | 'idle'
+  | 'auto_pending'
+  | 'running'
+  | 'pausing'
+  | 'completed'
+  | 'failed'
+  | 'offline_only';
+
+export type UsageServiceDatabaseMaintenanceMode = '' | 'auto' | 'manual';
+
+export type UsageServiceDatabaseMaintenanceEligibility =
+  | 'auto'
+  | 'manual_recommended'
+  | 'offline_only';
+
+export type UsageServiceDatabaseMaintenanceStepKind = 'query_index' | 'draining_queue' | string;
+
+export type UsageServiceDatabaseMaintenanceBlockedReasonCode =
+  | ''
+  | 'self_update_active'
+  | 'archive_active'
+  | 'historical_backfill_active'
+  | 'insufficient_disk_space'
+  | 'subscribe_mode'
+  | 'retention_unverified'
+  | 'retention_budget_too_short'
+  | 'startup_write_freeze'
+  | 'offline_only_items'
+  | 'pending_receipts'
+  | string;
+
+export type UsageServiceDatabaseMaintenanceErrorCode =
+  | ''
+  | 'disk_full'
+  | 'sqlite_busy'
+  | 'step_failed'
+  | 'quiesce_timeout'
+  | 'collector_backlog_deferred'
+  | 'preempted_by_self_update'
+  | 'cancelled'
+  | string;
+
+export interface UsageServiceDatabaseMaintenanceExecution {
+  operationId: string;
+  state: UsageServiceDatabaseMaintenanceExecutionState;
+  mode?: UsageServiceDatabaseMaintenanceMode;
+  eligibility: UsageServiceDatabaseMaintenanceEligibility;
+  onlineEligibleCount: number;
+  offlineOnlyCount: number;
+  dbSizeBytes: number;
+  walSizeBytes: number;
+  diskSpaceOk: boolean;
+  subscribeGapWarning: boolean;
+  totalSteps: number;
+  completedSteps: number;
+  currentStepKind?: UsageServiceDatabaseMaintenanceStepKind;
+  canStart: boolean;
+  canCancel: boolean;
+  cancelRequested: boolean;
+  blockedReasonCode: UsageServiceDatabaseMaintenanceBlockedReasonCode;
+  lastErrorCode: UsageServiceDatabaseMaintenanceErrorCode;
+  startedAtMs: number;
+  updatedAtMs: number;
+  finishedAtMs: number;
+}
+
 export interface UsageServiceDatabaseMaintenanceStatus {
   required: boolean;
   performanceDegraded: boolean;
@@ -154,6 +219,28 @@ export interface UsageServiceDatabaseMaintenanceStatus {
   offlineJobs: number;
   reasons: UsageServiceDatabaseMaintenanceReason[];
   command?: string;
+  execution?: UsageServiceDatabaseMaintenanceExecution;
+}
+
+export interface UsageServiceDatabaseMaintenanceRunOptions {
+  acknowledgeSubscribeGap?: boolean;
+}
+
+export interface UsageServiceDatabaseMaintenanceActionResponse {
+  databaseMaintenance: UsageServiceDatabaseMaintenanceStatus;
+}
+
+export interface UsageServiceDataMigrationStatus {
+  name: string;
+  status: string;
+  lastEventId: number;
+  targetEventId: number;
+  processedRows: number;
+  changedRows: number;
+  appliedRows: number;
+  startedAtMs?: number;
+  updatedAtMs?: number;
+  finishedAtMs?: number;
 }
 
 export interface UsageServiceStatus {
@@ -164,6 +251,8 @@ export interface UsageServiceStatus {
   collector?: UsageServiceCollectorStatus;
   database?: UsageServiceDatabaseStatus;
   databaseMaintenance?: UsageServiceDatabaseMaintenanceStatus;
+  historicalBackfill?: UsageServiceHistoricalBackfillStatus;
+  dataMigration?: UsageServiceDataMigrationStatus;
 }
 
 export type UsageServiceStatusScope = 'database-maintenance';
@@ -193,14 +282,14 @@ export interface AccountProcessingPolicyPatch {
 }
 
 export interface QuotaCooldownInfo {
-  id?: number;
+  cooldownId?: number;
   updatedAtMs?: number;
-  accountId?: string;
-  identityConflict?: boolean;
-  earlyRecoveryBlocked?: boolean;
   authFileName: string;
   authIndex?: string;
+  accountId?: string;
   accountSnapshot?: string;
+  identityConflict?: boolean;
+  earlyRecoveryBlocked?: boolean;
   provider?: string;
   owner?: string;
   reasonCode?: string;
@@ -215,23 +304,36 @@ export interface QuotaCooldownsResponse {
   items: QuotaCooldownInfo[];
 }
 
-export type QuotaCooldownRecoveryRequest = {
-  authFileName: string;
-  authIndex: string;
-  provider: 'codex';
-} & (
-  | { mode?: never }
+export type QuotaCooldownRecoveryRequest =
+  | ({
+      cooldownId: number;
+      updatedAtMs: number;
+      authFileName: string;
+      authIndex: string;
+      provider: 'codex';
+    } & (
+      | {
+          mode?: never;
+        }
+      | {
+          mode: 'conditional';
+          expectedAccountId?: string;
+          expectedAccountSnapshot?: string;
+        }
+    ))
   | {
+      cooldownId: number;
+      updatedAtMs: number;
+      authFileName: string;
+      authIndex: string;
+      provider: 'claude';
       mode: 'conditional';
-      expectedCooldownId: number;
-      expectedUpdatedAtMs: number;
-      expectedAccountId?: string;
       expectedAccountSnapshot?: string;
-    }
-);
+    };
 
 export interface QuotaCooldownRecoveryResponse {
   recovered: boolean;
+  reason?: string;
 }
 
 export interface UsageServiceSetupRequest {
@@ -271,6 +373,13 @@ export interface ManagerExternalUsageServiceConfig {
   enabled: boolean;
   serviceBase: string;
 }
+export interface ManagerRetentionConfig {
+  enabled?: boolean;
+  retentionDays: number;
+  envLocked?: boolean;
+  enabledEnvLocked?: boolean;
+  retentionDaysEnvLocked?: boolean;
+}
 
 export type ManagerCodexInspectionScheduleMode = 'interval' | 'time_points';
 export type ManagerCodexInspectionAutoActionMode = 'none' | 'enable' | 'disable' | 'delete';
@@ -297,6 +406,7 @@ export interface ManagerCodexInspectionConfig {
   xaiInferenceModel?: string;
   xaiInferencePrompt?: string;
   usedPercentThreshold?: number;
+  quotaWindowMode?: 'either' | 'five_hour' | 'long' | string;
   sampleSize?: number;
   autoActionMode?: ManagerCodexInspectionAutoActionMode | string;
   autoRecoverEnabled?: boolean;
@@ -307,6 +417,7 @@ export interface ManagerConfig {
   collector: ManagerCollectorConfig;
   codexInspection?: ManagerCodexInspectionConfig;
   externalUsageService: ManagerExternalUsageServiceConfig;
+  retention?: ManagerRetentionConfig;
   updatedAtMs?: number;
 }
 
@@ -319,7 +430,139 @@ export interface CPAUsageConfig {
 export interface ManagerConfigResponse {
   config: ManagerConfig;
   source?: 'env' | 'db' | '';
+  runtimeMode?: 'embedded' | 'external' | '';
   cpaUsage?: CPAUsageConfig;
+}
+export interface UsageArchivePreview {
+  cutoff_timestamp_ms: number;
+  target_event_id: number;
+  event_count: number;
+  estimated_bytes: number;
+  min_timestamp_ms?: number;
+  max_timestamp_ms?: number;
+}
+
+export interface UsageArchiveProgressSummary {
+  phase: string;
+  current: number;
+  total: number;
+  unit?: string;
+  updated_at_ms?: number;
+}
+
+export interface UsageArchiveRunSummary {
+  id: string;
+  mode: string;
+  status: string;
+  resume_status?: string;
+  requested_stage?: string;
+  progress?: UsageArchiveProgressSummary;
+  cutoff_timestamp_ms: number;
+  target_event_id: number;
+  event_count: number;
+  estimated_bytes: number;
+  last_archived_event_id: number;
+  archived_event_count: number;
+  archived_uncompressed_bytes: number;
+  archived_compressed_bytes: number;
+  last_deleted_event_id: number;
+  deleted_event_count: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+  started_at_ms?: number;
+  archived_at_ms?: number;
+  verified_at_ms?: number;
+  delete_started_at_ms?: number;
+  completed_at_ms?: number;
+  has_error: boolean;
+}
+
+export interface UsageArchiveSegmentSummary {
+  run_id: string;
+  sequence: number;
+  status: string;
+  first_event_id: number;
+  last_event_id: number;
+  min_timestamp_ms: number;
+  max_timestamp_ms: number;
+  event_count: number;
+  uncompressed_bytes: number;
+  compressed_bytes: number;
+  created_at_ms: number;
+  verified_at_ms?: number;
+}
+
+export interface UsageArchiveStatusSummary {
+  run: UsageArchiveRunSummary;
+  segments: UsageArchiveSegmentSummary[];
+}
+
+export interface UsageArchiveList {
+  runs: UsageArchiveRunSummary[];
+  total: number;
+  status_counts?: Record<string, number>;
+  next_cursor?: string;
+}
+
+export interface UsageMaintenanceLock {
+  run_id: string;
+  operation: string;
+  acquired_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface UsageMaintenanceStorage {
+  page_size: number;
+  page_count: number;
+  freelist_count: number;
+  reclaimable_bytes: number;
+  database_bytes: number;
+  wal_bytes: number;
+  shm_bytes: number;
+  total_bytes: number;
+}
+
+export interface UsageMaintenanceCoverage {
+  status: string;
+  watermark_event_id: number;
+  target_event_id: number;
+  complete: boolean;
+}
+
+export interface UsageMaintenanceStatus {
+  raw_event_count: number;
+  raw_min_timestamp_ms: number;
+  raw_max_timestamp_ms: number;
+  raw_archived_event_count: number;
+  raw_deleted_event_count: number;
+  active_run?: UsageArchiveRunSummary;
+  active_lock?: UsageMaintenanceLock;
+  migration?: {
+    name: string;
+    status: string;
+    last_event_id: number;
+    target_event_id: number;
+    processed_rows: number;
+    changed_rows: number;
+    updated_at_ms: number;
+  };
+  hourly_aggregate?: {
+    name: string;
+    schema_version: number;
+    status: string;
+    coverage_event_id: number;
+    target_event_id: number;
+    updated_at_ms: number;
+  };
+  readiness: {
+    migration_ready: boolean;
+    hourly_aggregate_ready: boolean;
+    archive_delete_enabled: boolean;
+  };
+  migration_coverage?: UsageMaintenanceCoverage;
+  hourly_aggregate_coverage?: UsageMaintenanceCoverage;
+  storage?: UsageMaintenanceStorage;
+  compact_requires_stopped_server: boolean;
 }
 
 export interface CodexInspectionRun {
@@ -434,6 +677,7 @@ export interface CodexInspectionActionOverride {
 
 export interface ModelPricesResponse {
   prices: Record<string, ModelPrice>;
+  revision?: string;
 }
 
 export interface ModelPriceUsageStat {
@@ -469,9 +713,20 @@ export interface ModelPriceSyncSourceResult {
   error?: string;
 }
 
+export interface ModelPriceSyncOptions {
+  includeRuntimeModels?: boolean;
+}
+
 export interface ModelPriceSyncRequest {
   models?: string[];
   includeRuntimeModels?: boolean;
+}
+
+export interface ModelPriceRuntimeModelsResponse {
+  models: string[];
+  unpricedModels: string[];
+  count: number;
+  unpricedCount: number;
 }
 
 export interface ModelPriceSyncResponse extends ModelPricesResponse {
@@ -489,17 +744,14 @@ export interface ModelPriceSyncResponse extends ModelPricesResponse {
   runtimeModelDiscoveryError?: string;
 }
 
-export interface RuntimeModelPricingStatusResponse {
-  models: string[];
-  unpricedModels: string[];
-  count: number;
-  unpricedCount: number;
-}
-
 export interface ApiKeyAlias {
   apiKeyHash: string;
   alias: string;
   updatedAtMs?: number;
+  apiKeyId?: string;
+  maskedPreview?: string;
+  origin?: string;
+  lifecycle?: string;
 }
 
 export interface ApiKeyAliasesResponse {
@@ -565,15 +817,12 @@ export interface UsageImportSession {
   status: UsageImportSessionStatus;
   size_bytes: number;
   received_bytes: number;
-  received_prefix_sha256?: string;
   chunk_size_bytes: number;
   created_at_ms: number;
   updated_at_ms: number;
   expires_at_ms: number;
   retryable?: boolean;
-  has_error?: boolean;
   error?: string;
-  error_code?: string;
   result?: UsageImportResponse;
 }
 
@@ -586,7 +835,7 @@ export interface UsageImportSessionListOptions {
 export interface UsageImportSessionList {
   sessions: UsageImportSession[];
   total: number;
-  status_counts: Partial<Record<UsageImportSessionStatus, number>>;
+  status_counts?: Partial<Record<UsageImportSessionStatus, number>>;
   next_cursor?: string;
   active_sessions: number;
   max_sessions: number;
@@ -594,234 +843,6 @@ export interface UsageImportSessionList {
   disk_quota_bytes: number;
   ttl_seconds: number;
 }
-
-export type UsageArchiveRunStatus =
-  | 'previewed'
-  | 'archiving'
-  | 'archived'
-  | 'verifying'
-  | 'verified'
-  | 'deleting'
-  | 'completed'
-  | 'failed'
-  | 'cancelled'
-  | string;
-
-export type UsageArchiveResumeStage = 'archiving' | 'verifying' | 'deleting';
-
-export type UsageArchiveActionOptions =
-  | { background?: boolean; wait?: never }
-  | { background?: never; wait?: boolean };
-
-export interface UsageArchiveListOptions {
-  status?: UsageArchiveRunStatus;
-  mode?: 'manual' | 'retention';
-  limit?: number;
-  cursor?: string;
-}
-
-export interface UsageArchivePreview {
-  cutoff_timestamp_ms: number;
-  target_event_id: number;
-  event_count: number;
-  estimated_bytes: number;
-  min_timestamp_ms?: number;
-  max_timestamp_ms?: number;
-}
-
-// Public archive DTO. Deliberately excludes archive paths, formats, digests,
-// schema metadata, and raw internal errors.
-export interface UsageArchiveProgress {
-  phase: string;
-  current: number;
-  total: number;
-  unit?: string;
-  updated_at_ms?: number;
-}
-
-export interface UsageArchiveRunSummary {
-  id: string;
-  mode: 'manual' | 'retention' | string;
-  status: UsageArchiveRunStatus;
-  resume_status?: UsageArchiveRunStatus;
-  requested_stage?: UsageArchiveResumeStage;
-  progress?: UsageArchiveProgress;
-  cutoff_timestamp_ms: number;
-  target_event_id: number;
-  event_count: number;
-  estimated_bytes: number;
-  last_archived_event_id: number;
-  archived_event_count: number;
-  archived_uncompressed_bytes: number;
-  archived_compressed_bytes: number;
-  last_deleted_event_id: number;
-  deleted_event_count: number;
-  created_at_ms: number;
-  updated_at_ms: number;
-  started_at_ms?: number;
-  archived_at_ms?: number;
-  verified_at_ms?: number;
-  delete_started_at_ms?: number;
-  completed_at_ms?: number;
-  has_error: boolean;
-}
-
-export interface UsageArchiveSegmentSummary {
-  run_id: string;
-  sequence: number;
-  status: string;
-  first_event_id: number;
-  last_event_id: number;
-  min_timestamp_ms: number;
-  max_timestamp_ms: number;
-  event_count: number;
-  uncompressed_bytes: number;
-  compressed_bytes: number;
-  created_at_ms: number;
-  verified_at_ms?: number;
-}
-
-export interface UsageArchiveStatus {
-  run: UsageArchiveRunSummary;
-  segments: UsageArchiveSegmentSummary[];
-}
-
-export interface UsageArchiveList {
-  runs: UsageArchiveRunSummary[];
-  total?: number;
-  status_counts?: Record<string, number>;
-  next_cursor?: string;
-}
-
-export interface UsageMaintenanceLock {
-  run_id: string;
-  operation: string;
-  acquired_at_ms: number;
-  updated_at_ms: number;
-}
-
-export interface UsageMaintenanceStatus {
-  raw_event_count: number;
-  raw_min_timestamp_ms?: number;
-  raw_max_timestamp_ms?: number;
-  raw_archived_event_count?: number;
-  raw_deleted_event_count: number;
-  active_run?: UsageArchiveRunSummary;
-  active_lock?: UsageMaintenanceLock;
-  migration: {
-    name: string;
-    status: string;
-    last_event_id: number;
-    target_event_id: number;
-    processed_rows: number;
-    changed_rows: number;
-    updated_at_ms: number;
-  };
-  hourly_aggregate: {
-    name: string;
-    schema_version: number;
-    status: string;
-    coverage_event_id: number;
-    target_event_id: number;
-    updated_at_ms: number;
-  };
-  readiness: {
-    migration_ready: boolean;
-    hourly_aggregate_ready: boolean;
-    archive_delete_enabled: boolean;
-  };
-  migration_coverage?: {
-    status: string;
-    watermark_event_id: number;
-    target_event_id: number;
-    complete: boolean;
-  };
-  hourly_aggregate_coverage?: {
-    status: string;
-    watermark_event_id: number;
-    target_event_id: number;
-    complete: boolean;
-  };
-  storage: {
-    page_size: number;
-    page_count: number;
-    freelist_count: number;
-    reclaimable_bytes: number;
-    database_bytes: number;
-    wal_bytes: number;
-    shm_bytes: number;
-    total_bytes: number;
-  };
-  compact_requires_stopped_server: true;
-}
-
-const demoUsageImportSessions = new Map<string, UsageImportSession>();
-let demoUsageImportSessionSequence = 0;
-
-const cloneUsageImportSession = (session: UsageImportSession): UsageImportSession => ({
-  ...session,
-  result: session.result
-    ? { ...session.result, warnings: [...(session.result.warnings ?? [])] }
-    : undefined,
-});
-
-const getDemoUsageImportSession = (sessionId: string): UsageImportSession => {
-  const session = demoUsageImportSessions.get(sessionId);
-  if (!session) {
-    const error = new Error('usage import session not found') as UsageServiceApiError;
-    error.code = 'usage_import_session_not_found';
-    throw error;
-  }
-  return cloneUsageImportSession(session);
-};
-
-const createDemoUsageImportSession = (filename: string, sizeBytes: number): UsageImportSession => {
-  const now = Date.now();
-  const id = `demo-usage-import-${++demoUsageImportSessionSequence}`;
-  const session: UsageImportSession = {
-    id,
-    filename,
-    status: 'uploading',
-    size_bytes: sizeBytes,
-    received_bytes: 0,
-    chunk_size_bytes: Math.min(4 * 1024 * 1024, sizeBytes),
-    created_at_ms: now,
-    updated_at_ms: now,
-    expires_at_ms: now + 24 * 60 * 60 * 1000,
-  };
-  demoUsageImportSessions.set(id, session);
-  return cloneUsageImportSession(session);
-};
-
-const uploadDemoUsageImportSessionChunk = (
-  sessionId: string,
-  offset: number,
-  chunkSize: number
-): UsageImportSession => {
-  const session = getDemoUsageImportSession(sessionId);
-  session.received_bytes = Math.min(session.size_bytes, offset + chunkSize);
-  session.status = session.received_bytes === session.size_bytes ? 'ready' : 'uploading';
-  session.updated_at_ms = Date.now();
-  demoUsageImportSessions.set(sessionId, session);
-  return cloneUsageImportSession(session);
-};
-
-const completeDemoUsageImportSession = (sessionId: string): UsageImportSession => {
-  const session = getDemoUsageImportSession(sessionId);
-  session.status = 'completed';
-  session.updated_at_ms = Date.now();
-  session.result = { format: 'jsonl', added: 12, skipped: 0, total: 12, failed: 0 };
-  demoUsageImportSessions.set(sessionId, session);
-  return cloneUsageImportSession(session);
-};
-
-const cancelDemoUsageImportSession = (sessionId: string): UsageImportSession => {
-  const session = getDemoUsageImportSession(sessionId);
-  session.status = 'cancelled';
-  session.updated_at_ms = Date.now();
-  demoUsageImportSessions.set(sessionId, session);
-  return cloneUsageImportSession(session);
-};
 
 export interface UsageExportResponse {
   blob: Blob;
@@ -971,6 +992,8 @@ export interface DashboardRecentFailure {
   account?: string;
   channel?: string;
   api_key_alias?: string;
+  api_key_masked?: string;
+  api_key_origin?: string;
   source?: string;
   account_snapshot?: string;
   auth_label_snapshot?: string;
@@ -1024,6 +1047,8 @@ export interface MonitoringAnalyticsFilters {
   source_hashes?: string[];
   project_ids?: string[];
   request_types?: string[];
+  client_category?: string;
+  fail_code?: string;
   header_error_kinds?: string[];
   header_error_codes?: string[];
   header_quota_plans?: string[];
@@ -1120,6 +1145,13 @@ export interface MonitoringAccountLatestRequest {
   header_trace_id?: string;
 }
 
+export interface MonitoringAccountRecentBucket {
+  time: string;
+  bucket_start_ms?: number;
+  success: number;
+  failed: number;
+}
+
 export interface MonitoringAccountHistoryItem {
   row_key: string;
   account_key: string;
@@ -1135,6 +1167,7 @@ export interface MonitoringAccountHistoryItem {
   last_seen_ms: number | null;
   latest_request?: MonitoringAccountLatestRequest | null;
   recent_requests?: MonitoringAccountLatestRequest[];
+  recent_buckets?: MonitoringAccountRecentBucket[];
   sync_status: 'ready' | 'pending' | 'empty' | string;
 }
 
@@ -1193,6 +1226,7 @@ export interface MonitoringAccountWindowUsageItem {
   sync_status: 'ready' | 'empty' | string;
   scope_match_status?: 'complete' | 'partial' | 'unmatched' | string;
   unmatched_requests?: number;
+  coverage_incomplete?: boolean;
 }
 
 export interface MonitoringAccountWindowUsageResponse {
@@ -1249,6 +1283,8 @@ export interface AccountQuotaSnapshotRemovedWindowInput {
 export interface AccountQuotaSnapshotWindowInput {
   provider_window_id: string;
   provider_window_aliases?: string[];
+  window_label?: string;
+  description?: string;
   window_kind: string;
   window_mode: AccountQuotaSnapshotWindowMode;
   model_scope_kind: MonitoringAccountWindowModelScope['kind'];
@@ -1305,6 +1341,52 @@ export interface AccountQuotaSnapshotCycle {
   end_reason?: string;
   parent_cycle_id?: number;
   forecast_eligible: boolean;
+  history_only?: boolean;
+}
+
+export type AccountQuotaSnapshotForecastTransitionKind =
+  | 'scheduled'
+  | 'early_reset'
+  | 'quota_refill'
+  | 'counter_discontinuity'
+  | 'counter_correction'
+  | 'provisional';
+
+export type AccountQuotaSnapshotPreviousPeriodEndReason =
+  | 'scheduled'
+  | 'early_reset'
+  | 'provider_reset';
+
+export interface AccountQuotaSnapshotAccountingPreviousPeriod {
+  start_ms: number;
+  end_ms: number;
+  scheduled_start_ms?: number;
+  scheduled_end_ms?: number;
+  end_reason: AccountQuotaSnapshotPreviousPeriodEndReason;
+  boundary_accuracy: Extract<AccountQuotaSnapshotBoundaryAccuracy, 'exact' | 'derived'>;
+  refill_count: number;
+}
+
+export interface AccountQuotaSnapshotAccountingCycle {
+  start_ms: number;
+  end_ms: number;
+  refill_count: number;
+  complete: boolean;
+  last_refill_at_ms?: number;
+  previous_start_ms?: number;
+  previous_end_ms?: number;
+  previous_period?: AccountQuotaSnapshotAccountingPreviousPeriod;
+}
+
+export interface AccountQuotaSnapshotForecastSegment {
+  start_ms: number;
+  baseline_observed_at_ms: number;
+  baseline_used_percent: number;
+  observed_at_ms: number;
+  used_percent: number;
+  transition_kind: AccountQuotaSnapshotForecastTransitionKind;
+  eligible: boolean;
+  reason?: string;
 }
 
 export interface AccountQuotaSnapshotWindow extends AccountQuotaSnapshotWindowInput {
@@ -1319,6 +1401,8 @@ export interface AccountQuotaSnapshotWindow extends AccountQuotaSnapshotWindowIn
   deactivated_at_ms?: number;
   current_cycle?: AccountQuotaSnapshotCycle;
   previous_cycle?: AccountQuotaSnapshotCycle;
+  accounting_cycle?: AccountQuotaSnapshotAccountingCycle;
+  forecast_segment?: AccountQuotaSnapshotForecastSegment;
 }
 
 export interface AccountQuotaSnapshotQueryAccount {
@@ -1336,166 +1420,6 @@ export interface AccountQuotaSnapshotQueryResponse {
     windows: AccountQuotaSnapshotWindow[];
   }>;
 }
-
-const buildDemoAccountQuotaSnapshotWindows = (
-  account: AccountQuotaSnapshotQueryAccount,
-  nowMs: number
-): AccountQuotaSnapshotWindow[] => {
-  if (account.provider === 'codex' && account.account.auth_index === 'codex-team-01') {
-    const fiveHourDuration = 5 * 60 * 60;
-    const weeklyDuration = 7 * 24 * 60 * 60;
-    const fiveHourEndMs = nowMs + 2 * 60 * 60 * 1000 + 18 * 60 * 1000;
-    const fiveHourStartMs = fiveHourEndMs - fiveHourDuration * 1000;
-    const weeklyEndMs = nowMs + (3 * 24 * 60 * 60 + 8 * 60 * 60) * 1000;
-    const weeklyStartMs = weeklyEndMs - weeklyDuration * 1000;
-    const observedAtMs = nowMs - 8 * 60 * 1000;
-    return [
-      {
-        provider_window_id: 'five-hour',
-        window_kind: 'five_hour',
-        window_mode: 'fixed',
-        model_scope_kind: 'all',
-        source: 'api_query',
-        observed_at_ms: observedAtMs,
-        boundary_accuracy: 'exact',
-        cycle_start_ms: fiveHourStartMs,
-        cycle_end_ms: fiveHourEndMs,
-        duration_seconds: fiveHourDuration,
-        used_percent: 55,
-        remaining_percent: 45,
-        relationship_kind: 'concurrent_subwindow',
-        container_provider_window_id: 'weekly',
-        stale: false,
-        logical_window_id: 101,
-        activation_generation: 2,
-        availability: 'active',
-        first_seen_at_ms: weeklyStartMs - weeklyDuration * 1000,
-        last_seen_at_ms: observedAtMs,
-        current_cycle: {
-          id: 301,
-          activation_id: 201,
-          state: 'active',
-          scheduled_start_ms: fiveHourStartMs,
-          scheduled_end_ms: fiveHourEndMs,
-          actual_start_ms: fiveHourStartMs,
-          duration_seconds: fiveHourDuration,
-          boundary_accuracy: 'exact',
-          parent_cycle_id: 302,
-          forecast_eligible: true,
-        },
-        previous_cycle: {
-          id: 299,
-          activation_id: 201,
-          state: 'closed',
-          scheduled_start_ms: fiveHourStartMs - fiveHourDuration * 1000,
-          scheduled_end_ms: fiveHourStartMs,
-          actual_start_ms: fiveHourStartMs - fiveHourDuration * 1000,
-          actual_end_ms: fiveHourStartMs,
-          duration_seconds: fiveHourDuration,
-          boundary_accuracy: 'exact',
-          end_reason: 'scheduled',
-          parent_cycle_id: 298,
-          forecast_eligible: true,
-        },
-      },
-      {
-        provider_window_id: 'weekly',
-        window_kind: 'weekly',
-        window_mode: 'fixed',
-        model_scope_kind: 'all',
-        source: 'api_query',
-        observed_at_ms: observedAtMs,
-        boundary_accuracy: 'exact',
-        cycle_start_ms: weeklyStartMs,
-        cycle_end_ms: weeklyEndMs,
-        duration_seconds: weeklyDuration,
-        used_percent: 9,
-        remaining_percent: 91,
-        stale: false,
-        logical_window_id: 102,
-        activation_generation: 1,
-        availability: 'active',
-        first_seen_at_ms: weeklyStartMs - weeklyDuration * 1000,
-        last_seen_at_ms: observedAtMs,
-        current_cycle: {
-          id: 302,
-          activation_id: 202,
-          state: 'active',
-          scheduled_start_ms: weeklyStartMs,
-          scheduled_end_ms: weeklyEndMs,
-          actual_start_ms: weeklyStartMs,
-          duration_seconds: weeklyDuration,
-          boundary_accuracy: 'exact',
-          forecast_eligible: true,
-        },
-        previous_cycle: {
-          id: 300,
-          activation_id: 202,
-          state: 'closed',
-          scheduled_start_ms: weeklyStartMs - weeklyDuration * 1000,
-          scheduled_end_ms: weeklyStartMs + 3 * 24 * 60 * 60 * 1000,
-          actual_start_ms: weeklyStartMs - 3 * 24 * 60 * 60 * 1000,
-          actual_end_ms: weeklyStartMs,
-          duration_seconds: weeklyDuration,
-          boundary_accuracy: 'exact',
-          end_reason: 'early_reset',
-          forecast_eligible: false,
-        },
-      },
-      {
-        provider_window_id: 'monthly',
-        window_kind: 'monthly',
-        window_mode: 'fixed',
-        model_scope_kind: 'all',
-        source: 'inspection',
-        observed_at_ms: nowMs - 5 * 24 * 60 * 60 * 1000,
-        boundary_accuracy: 'exact',
-        cycle_start_ms: nowMs - 20 * 24 * 60 * 60 * 1000,
-        cycle_end_ms: nowMs + 10 * 24 * 60 * 60 * 1000,
-        duration_seconds: 30 * 24 * 60 * 60,
-        used_percent: 12,
-        remaining_percent: 88,
-        stale: true,
-        logical_window_id: 103,
-        activation_generation: 1,
-        availability: 'inactive',
-        first_seen_at_ms: nowMs - 20 * 24 * 60 * 60 * 1000,
-        last_seen_at_ms: nowMs - 5 * 24 * 60 * 60 * 1000,
-        missing_since_ms: nowMs - 4 * 24 * 60 * 60 * 1000,
-        deactivated_at_ms: nowMs - 4 * 24 * 60 * 60 * 1000,
-      },
-    ];
-  }
-  if (account.provider !== 'xai' || account.account.auth_index !== 'xai-ops-01') return [];
-  const observedAtMs = nowMs - 60_000;
-  return [
-    {
-      provider_window_id: 'included-free-rolling-24h',
-      window_kind: 'rolling_24h',
-      window_mode: 'rolling',
-      model_scope_kind: 'models',
-      model_scope_key: 'grok-4.5-build-free',
-      model_ids: ['grok-4.5-build-free'],
-      source: 'response_body',
-      source_observation_id: 'demo-xai-free-usage-429',
-      observed_at_ms: observedAtMs,
-      boundary_accuracy: 'estimated',
-      cycle_end_ms: observedAtMs + 24 * 60 * 60 * 1000,
-      duration_seconds: 24 * 60 * 60,
-      used_percent: 100,
-      remaining_percent: 0,
-      used_value: 1_024_413,
-      limit_value: 1_000_000,
-      quota_unit: 'tokens',
-      stale: false,
-      logical_window_id: 201,
-      activation_generation: 1,
-      availability: 'active',
-      first_seen_at_ms: observedAtMs,
-      last_seen_at_ms: observedAtMs,
-    },
-  ];
-};
 
 export interface MonitoringAnalyticsSummary {
   total_calls: number;
@@ -1588,6 +1512,7 @@ export interface MonitoringAnalyticsHeatmapPoint {
   tokens: number;
   cost: number;
   failure_rate: number;
+  priced_calls?: number;
   model_contributors?: MonitoringAnalyticsHeatmapContributor[];
   api_key_contributors?: MonitoringAnalyticsHeatmapContributor[];
   provider_contributors?: MonitoringAnalyticsHeatmapContributor[];
@@ -1936,6 +1861,7 @@ export interface ResponseHeaderErrorMetadata {
 export interface ResponseHeaderTraceMetadata {
   primary_trace_id?: string;
   openai_request_id?: string;
+  anthropic_request_id?: string;
   request_id?: string;
   oneapi_request_id?: string;
   cf_ray?: string;
@@ -2007,8 +1933,28 @@ export interface ProviderUsageMetadata {
   source?: string;
 }
 
+export interface ClaudeResponseHeaderQuotaWindow {
+  used_percent?: number;
+  reset_at_ms?: number;
+  status?: string;
+}
+
+export interface ClaudeResponseHeaderQuotaMetadata {
+  five_hour?: ClaudeResponseHeaderQuotaWindow;
+  seven_day?: ClaudeResponseHeaderQuotaWindow;
+  unified_status?: string;
+  unified_reset_at_ms?: number;
+  representative_claim?: string;
+  overage_status?: string;
+  overage_disabled_reason?: string;
+  overage_reset_at_ms?: number;
+  seven_day_oi_status?: string;
+  seven_day_oi_reset_at_ms?: number;
+}
+
 export interface ResponseHeaderMetadata {
   quota?: ResponseHeaderQuotaMetadata;
+  claude_quota?: ClaudeResponseHeaderQuotaMetadata;
   errors?: ResponseHeaderErrorMetadata;
   trace?: ResponseHeaderTraceMetadata;
   routing?: ResponseHeaderRoutingMetadata;
@@ -2086,6 +2032,8 @@ export interface MonitoringAnalyticsEventRow {
   endpoint: string;
   method: string;
   path: string;
+  client_category?: string;
+  fail_code?: string;
   client_ip?: string;
   x_forwarded_for?: string;
   user_agent?: string;
@@ -2101,14 +2049,10 @@ export interface MonitoringAnalyticsEventRow {
   auth_project_id_snapshot?: string;
   resolved_model?: string;
   response_model?: string;
-  session_id?: string;
-  parent_session_id?: string;
-  access_token_sha256?: string;
-  generate?: boolean;
-  stream?: boolean;
   reasoning_effort?: string;
   service_tier?: string;
   executor_type?: string;
+  auth_type?: string;
   input_tokens: number;
   output_tokens: number;
   cached_tokens: number;
@@ -2138,6 +2082,11 @@ export interface MonitoringAnalyticsEventsResponse {
   total_count?: number;
 }
 
+export interface MonitoringAnalyticsCoverageIncompleteDay {
+  day: string;
+  reason: string;
+}
+
 export interface MonitoringAnalyticsCoverageRange {
   scope: 'rolling_30m' | 'drilldown_preview' | string;
   from_ms: number;
@@ -2146,6 +2095,8 @@ export interface MonitoringAnalyticsCoverageRange {
   raw_deleted_event_count: number;
   min_deleted_timestamp_ms?: number;
   max_deleted_timestamp_ms?: number;
+  incomplete?: boolean;
+  incomplete_days?: MonitoringAnalyticsCoverageIncompleteDay[];
 }
 
 export interface MonitoringAnalyticsCoverage {
@@ -2161,7 +2112,11 @@ export interface MonitoringAnalyticsCoverage {
   comparison_raw_deleted_event_count?: number;
   comparison_min_deleted_timestamp_ms?: number;
   comparison_max_deleted_timestamp_ms?: number;
+  comparison_incomplete?: boolean;
+  comparison_incomplete_days?: MonitoringAnalyticsCoverageIncompleteDay[];
   auxiliary_ranges?: MonitoringAnalyticsCoverageRange[];
+  incomplete?: boolean;
+  incomplete_days?: MonitoringAnalyticsCoverageIncompleteDay[];
   fidelity_limitations: string[];
   pricing_unavailable?: boolean;
   pricing_degraded_reason?: string;
@@ -2176,10 +2131,18 @@ export interface MonitoringAnalyticsCoverage {
   comparison_affected_to_ms?: number;
 }
 
+export interface MonitoringLineageScopeAliases {
+  auth_indices?: string[];
+  auth_files?: string[];
+  revision?: string;
+}
+
 export interface MonitoringAnalyticsResponse {
   generated_at_ms: number;
   granularity: 'hour' | 'day' | string;
+  first_stored_ms?: number | null;
   coverage?: MonitoringAnalyticsCoverage;
+  lineage_scope_aliases?: MonitoringLineageScopeAliases;
   summary?: MonitoringAnalyticsSummary;
   summary_comparison?: MonitoringAnalyticsSummaryComparison;
   timeline?: MonitoringAnalyticsTimelinePoint[];
@@ -2203,25 +2166,279 @@ export interface MonitoringAnalyticsResponse {
   drilldown_preview?: MonitoringAnalyticsEventsResponse;
 }
 
+export type AnalyticsCubeGranularity = 'auto' | 'hour' | 'day' | 'week';
+
+export type AnalyticsCubeCompareMode =
+  | 'previous_span'
+  | 'same_time_previous_day'
+  | 'same_time_previous_week';
+
+export interface AnalyticsCubeRequest {
+  from_ms: number;
+  to_ms: number;
+  timezone?: string;
+  granularity?: AnalyticsCubeGranularity;
+  compare_mode?: AnalyticsCubeCompareMode;
+  include_comparison?: boolean;
+  search_query?: string;
+  search_api_key_hash?: string;
+  filters?: MonitoringAnalyticsFilters;
+}
+
+export type AnalyticsComparisonKind = 'normal' | 'new' | 'noise' | 'unavailable';
+
+export interface AnalyticsComparisonMetric {
+  current: number;
+  previous: number;
+  baseline: number;
+  delta: number;
+  delta_pct: number | null;
+  kind: AnalyticsComparisonKind;
+}
+
+export interface AnalyticsCubeWindow {
+  from_ms: number;
+  to_ms: number;
+  timezone: string;
+  requested_granularity: AnalyticsCubeGranularity;
+  granularity: 'hour' | 'day' | 'week';
+  coarsened: boolean;
+  first_stored_ms?: number | null;
+}
+
+export interface AnalyticsCubePricing {
+  pricing_unavailable: boolean;
+  priced_requests: number;
+  total_requests: number;
+  priced_ratio: number;
+  historical_banding_partial: boolean;
+  degraded_reason?: string;
+}
+
+export interface AnalyticsCubeComparisonSeriesPoint {
+  offset_index: number;
+  bucket_ms: number;
+  calls: number;
+  total_tokens: number;
+  cost_usd: number;
+  priced_calls?: number;
+  avg_latency_ms: number | null;
+}
+
+export interface AnalyticsCubeComparison {
+  compare_mode?: AnalyticsCubeCompareMode;
+  window: AnalyticsCubeWindow;
+  coverage: MonitoringAnalyticsCoverage;
+  pricing: AnalyticsCubePricing;
+  baseline_mode: 'robust' | 'raw' | 'unavailable';
+  active_buckets: number;
+  metrics: {
+    cost_usd: AnalyticsComparisonMetric;
+    total_tokens: AnalyticsComparisonMetric;
+    calls: AnalyticsComparisonMetric;
+    avg_latency_ms: AnalyticsComparisonMetric;
+  };
+  series: AnalyticsCubeComparisonSeriesPoint[];
+}
+
+export interface AnalyticsCubeResponse {
+  generated_at_ms: number;
+  source: 'cube' | 'raw';
+  window: AnalyticsCubeWindow;
+  coverage: MonitoringAnalyticsCoverage;
+  pricing: AnalyticsCubePricing;
+  dims: {
+    models: string[];
+    providers: string[];
+    api_keys: string[];
+    credentials: string[];
+  };
+  columns: readonly string[];
+  rows: number[][];
+  comparison?: AnalyticsCubeComparison | null;
+}
+
+export interface AnalyticsClientsRequest {
+  from_ms: number;
+  to_ms: number;
+  search_query?: string;
+  search_api_key_hash?: string;
+  filters?: MonitoringAnalyticsFilters;
+}
+
+export interface AnalyticsClientCategoryRow {
+  category: string;
+  calls: number;
+  failed_calls: number;
+  success_rate: number;
+  total_tokens: number;
+  avg_latency_ms: number | null;
+  share_pct: number;
+  raw_prefixes?: string[];
+}
+
+export interface AnalyticsClientsResponse {
+  generated_at_ms: number;
+  coverage: {
+    fact_requests: number;
+    retained_requests: number;
+    retention_start_ms: number | null;
+    is_truncated_by_retention: boolean;
+    analytics_coverage?: MonitoringAnalyticsCoverage;
+  };
+  categories: AnalyticsClientCategoryRow[];
+}
+
+export interface AnalyticsTelemetryRequest {
+  from_ms: number;
+  to_ms: number;
+  timezone?: string;
+  granularity?: 'auto' | 'hour' | 'day';
+  tps_mode?: AnalyticsTpsMode;
+  dimension?: AnalyticsTelemetryDimension;
+  search_query?: string;
+  search_api_key_hash?: string;
+  filters?: MonitoringAnalyticsFilters;
+}
+
+export interface AnalyticsDistributionStats {
+  samples: number;
+  sampled: boolean;
+  avg: number | null;
+  p50: number | null;
+  p95: number | null;
+}
+
+export interface AnalyticsTelemetryBucket {
+  bucket_ms: number;
+  calls: number;
+  failed_calls: number;
+  latency_p50_ms: number | null;
+  latency_p95_ms: number | null;
+  ttft_p50_ms: number | null;
+  ttft_p95_ms: number | null;
+  tps_p50: number | null;
+  tps_p95: number | null;
+  rate_limit_429: number;
+  upstream_5xx: number;
+  stream_truncated: number;
+  force_cooldown: number;
+  other_failed: number;
+  client_canceled_499?: number;
+}
+
+export interface AnalyticsTelemetryDimensionRow {
+  key: string;
+  secondary_key?: string;
+  calls: number;
+  failed_calls: number;
+  success_rate: number;
+  latency: AnalyticsDistributionStats;
+  ttft: AnalyticsDistributionStats;
+  tps: AnalyticsDistributionStats;
+}
+
+export interface AnalyticsTelemetryScatterPoint {
+  timestamp_ms: number;
+  ttft_ms: number;
+  latency_ms: number;
+  tps: number | null;
+  model: string;
+  provider: string;
+  failed: boolean;
+}
+
+export interface AnalyticsTelemetryMover {
+  key: string;
+  dimension: AnalyticsTelemetryDimension;
+  current_calls: number;
+  previous_calls: number;
+  baseline_calls: number;
+  delta_calls: number;
+  delta_pct: number | null;
+  z_score: number | null;
+  direction: 'riser' | 'faller';
+  kind: 'normal' | 'new' | 'silent';
+}
+
+export interface AnalyticsFailureGroup {
+  model: string;
+  provider: string;
+  credential: string;
+  calls: number;
+  share_pct: number;
+  latest_timestamp_ms: number;
+  status_code_counts: Record<string, number>;
+  fail_code_counts: Record<string, number>;
+  sample_summary?: string;
+}
+
+export interface AnalyticsSubstitutionPair {
+  requested_model: string;
+  response_model: string;
+  resolved_model: string;
+  calls: number;
+  share_pct: number;
+  matches_resolved: boolean;
+  is_variant_suffix?: boolean;
+}
+
+export interface AnalyticsTelemetryResponse {
+  generated_at_ms: number;
+  tps_mode: AnalyticsTpsMode;
+  dimension: AnalyticsTelemetryDimension;
+  window: AnalyticsCubeWindow;
+  coverage: {
+    fact_requests: number;
+    retained_requests: number;
+    retention_start_ms: number | null;
+    is_truncated_by_retention: boolean;
+    missing_response_model_calls: number;
+    analytics_coverage?: MonitoringAnalyticsCoverage;
+  };
+  summary: {
+    total_calls: number;
+    failed_calls: number;
+    success_rate: number;
+    latency: AnalyticsDistributionStats;
+    ttft: AnalyticsDistributionStats;
+    tps: AnalyticsDistributionStats;
+  };
+  buckets: AnalyticsTelemetryBucket[];
+  by_dimension: AnalyticsTelemetryDimensionRow[];
+  model_provider_matrix: AnalyticsTelemetryDimensionRow[];
+  scatter: AnalyticsTelemetryScatterPoint[];
+  movers: {
+    risers: AnalyticsTelemetryMover[];
+    fallers: AnalyticsTelemetryMover[];
+    baseline_mode: 'robust' | 'raw' | 'unavailable';
+  };
+  failure_groups: AnalyticsFailureGroup[];
+  substitution_pairs: AnalyticsSubstitutionPair[];
+}
+
 const USAGE_SERVICE_TIMEOUT_MS = 30 * 1000;
 const USAGE_SERVICE_TRANSFER_TIMEOUT_MS = 60 * 1000;
 const USAGE_IMPORT_CHUNK_TIMEOUT_MS = 5 * 60 * 1000;
-const USAGE_ARCHIVE_OPERATION_TIMEOUT_MS = 0;
 const CODEX_INSPECTION_RUN_TIMEOUT_MS = 10 * 60 * 1000;
-export const USAGE_SERVICE_ID = 'cpa-manager-plus';
-export const LEGACY_USAGE_SERVICE_ID = 'cpa-manager';
-export const LEGACY_USAGE_SERVICE_IDS = [LEGACY_USAGE_SERVICE_ID, 'cpa-usage-service'] as const;
-export const USAGE_SERVICE_LAST_CPA_BASE_KEY = 'cpa-manager-plus:last-cpa-base';
-export const LEGACY_USAGE_SERVICE_LAST_CPA_BASE_KEY = 'cpa-manager:last-cpa-base';
-export const LEGACY_USAGE_SERVICE_LAST_CPA_BASE_KEYS = [
+export {
+  ANALYTICS_CUBE_COLUMNS,
+  ANALYTICS_TELEMETRY_DIMENSIONS,
+  ANALYTICS_TELEMETRY_FAILURE_LANES,
+  ANALYTICS_TPS_MODES,
+  type AnalyticsCubeColumn,
+  type AnalyticsTelemetryDimension,
+  type AnalyticsTelemetryFailureLane,
+  type AnalyticsTpsMode,
+  LEGACY_USAGE_SERVICE_ID,
+  LEGACY_USAGE_SERVICE_IDS,
   LEGACY_USAGE_SERVICE_LAST_CPA_BASE_KEY,
-  'cpa-usage-service:last-cpa-base',
-] as const;
-
-export const isUsageServiceId = (service?: string): boolean =>
-  service === USAGE_SERVICE_ID ||
-  (typeof service === 'string' &&
-    (LEGACY_USAGE_SERVICE_IDS as readonly string[]).includes(service));
+  LEGACY_USAGE_SERVICE_LAST_CPA_BASE_KEYS,
+  USAGE_SERVICE_ID,
+  USAGE_SERVICE_LAST_CPA_BASE_KEY,
+  isUsageServiceId,
+  readLastUsageServiceCpaBase,
+} from './usageServiceIdentity';
 
 export const normalizeUsageServiceBase = (input: string): string => normalizeApiBase(input);
 
@@ -2230,11 +2447,58 @@ const buildUrl = (base: string, path: string): string => {
   return `${normalized}${path}`;
 };
 
-const authHeaders = (managementKey?: string) =>
-  managementKey ? { Authorization: `Bearer ${managementKey}` } : undefined;
+const authHeaders = (managementKey?: string) => {
+  if (!managementKey) return undefined;
+  if (!isValidHeaderCredentialValue(managementKey)) {
+    const apiError = new Error('Invalid admin key') as UsageServiceApiError;
+    apiError.name = 'UsageServiceApiError';
+    apiError.status = 401;
+    apiError.code = 'invalid_admin_key';
+    throw apiError;
+  }
+  return { Authorization: `Bearer ${managementKey}` };
+};
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object';
+
+const readOptionalApiKeyAliasString = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+};
+
+const normalizeApiKeyAlias = (raw: unknown): ApiKeyAlias | null => {
+  if (!isRecord(raw) || Array.isArray(raw)) return null;
+  const apiKeyHash = typeof raw.apiKeyHash === 'string' ? raw.apiKeyHash.trim() : '';
+  if (!apiKeyHash) return null;
+  const alias = typeof raw.alias === 'string' ? raw.alias.trim() : '';
+  const item: ApiKeyAlias = {
+    apiKeyHash,
+    alias,
+  };
+  if (typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs)) {
+    item.updatedAtMs = raw.updatedAtMs;
+  }
+  const apiKeyId = readOptionalApiKeyAliasString(raw.apiKeyId);
+  if (apiKeyId !== undefined) item.apiKeyId = apiKeyId;
+  const maskedPreview = readOptionalApiKeyAliasString(raw.maskedPreview);
+  if (maskedPreview !== undefined) item.maskedPreview = maskedPreview;
+  const origin = readOptionalApiKeyAliasString(raw.origin);
+  if (origin !== undefined) item.origin = origin;
+  const lifecycle = readOptionalApiKeyAliasString(raw.lifecycle);
+  if (lifecycle !== undefined) item.lifecycle = lifecycle;
+  return item;
+};
+
+const normalizeApiKeyAliasesResponse = (raw: unknown): ApiKeyAliasesResponse => {
+  if (!isRecord(raw) || Array.isArray(raw) || !Array.isArray(raw.items)) {
+    return { items: [] };
+  }
+  return {
+    items: raw.items.map(normalizeApiKeyAlias).filter((item): item is ApiKeyAlias => item !== null),
+  };
+};
 
 const parseJsonRecord = (value: unknown): Record<string, unknown> | null => {
   if (isRecord(value)) return value;
@@ -2262,6 +2526,7 @@ const fallbackUsageServiceCodeByStatus = (status?: number): string => {
     case 405:
       return 'method_not_allowed';
     case 412:
+    case 428:
       return 'usage_service_not_configured';
     default:
       return '';
@@ -2295,11 +2560,12 @@ const extractUsageServiceErrorCode = (error: unknown, depth: number): string => 
     if (responseCode) return responseCode;
   }
 
+  const topLevelStatus = typeof record.status === 'number' ? record.status : undefined;
   if (record.name === 'UsageServiceApiError') {
-    const statusCode = fallbackUsageServiceCodeByStatus(
-      typeof record.status === 'number' ? record.status : undefined
-    );
+    const statusCode = fallbackUsageServiceCodeByStatus(topLevelStatus);
     if (statusCode) return statusCode;
+  } else if (topLevelStatus === 428) {
+    return 'usage_service_not_configured';
   }
 
   if ('cause' in record && record.cause !== undefined) {
@@ -2322,14 +2588,21 @@ const readUsageServiceErrorMessage = (value: unknown): string => {
 const toUsageServiceApiError = (error: unknown): UsageServiceApiError => {
   if (axios.isAxiosError(error)) {
     const data = error.response?.data;
+    const extractedCode = getUsageServiceErrorCode(error);
     const message =
-      readUsageServiceErrorMessage(data) || error.message || 'Manager Server request failed';
+      readUsageServiceErrorMessage(data) ||
+      (error.response?.status === 503 && extractedCode === 'database_maintenance_active'
+        ? 'Database index optimization is in progress. Please try again shortly (AI inference is unaffected).'
+        : error.message || 'Manager Server request failed');
     const apiError = new Error(message) as UsageServiceApiError;
     apiError.name = 'UsageServiceApiError';
     apiError.status = error.response?.status;
-    apiError.code = getUsageServiceErrorCode(error) || error.code;
+    apiError.code = extractedCode || error.code;
     apiError.details = data;
     apiError.data = data;
+    if (isProxyRedirectFailure(error)) {
+      apiError.proxyRedirect = true;
+    }
     return apiError;
   }
 
@@ -2377,606 +2650,111 @@ const parseContentDispositionFilename = (value: string): string => {
   return plainMatch?.[1]?.trim() || '';
 };
 
-const getDemoAccountActionCandidateResponse = (
-  id: number,
-  status?: AccountActionStatus
-): AccountActionCandidateResponse => {
-  const candidates = getDemoAccountActionCandidates().items;
-  const fallback = candidates[0];
-  const item = candidates.find((candidate) => candidate.id === id) ?? fallback;
-  return {
-    item: {
-      ...item,
-      status: status ?? item.status,
-      updatedAtMs: Date.now(),
-    },
-  };
-};
-
-const getDemoAccountActionCandidatesResponse = (
-  status: string,
-  limit: number
-): AccountActionCandidatesResponse => {
-  const response = getDemoAccountActionCandidates();
-  const filtered =
-    !status || status === 'all'
-      ? response.items
-      : response.items.filter((item) => item.status === status);
-  return {
-    items: filtered.slice(0, limit),
-    pendingCount: response.pendingCount,
-  };
-};
-
-const getDemoPatchedAccountProcessingPolicy = (
-  patch: AccountProcessingPolicyPatch
-): AccountProcessingPolicy => {
-  const policy = getDemoAccountProcessingPolicy();
-  return {
-    ...policy,
-    updatedAtMs: Date.now(),
-    codexQuotaCooldown: {
-      ...policy.codexQuotaCooldown,
-      enabled: patch.codexQuotaCooldownEnabled ?? policy.codexQuotaCooldown.enabled,
-    },
-    authIssueQueue: {
-      ...policy.authIssueQueue,
-      enabled: patch.authIssueQueueEnabled ?? policy.authIssueQueue.enabled,
-    },
-    authIssueAutoDisable: {
-      ...policy.authIssueAutoDisable,
-      enabled: patch.authIssueAutoDisableEnabled ?? policy.authIssueAutoDisable.enabled,
-    },
-  };
-};
-
-const createDemoCodexInspectionError = (message: string, status: number): UsageServiceApiError => {
-  const details = { error: message, code: 'request_failed' };
-  const error = new Error(message) as UsageServiceApiError;
-  error.name = 'UsageServiceApiError';
-  error.status = status;
-  error.code = 'request_failed';
-  error.details = details;
-  error.data = details;
-  return error;
-};
-
-const cloneDemoCodexInspectionDetail = (
-  detail: CodexInspectionRunDetail
-): CodexInspectionRunDetail => JSON.parse(JSON.stringify(detail)) as CodexInspectionRunDetail;
-
-export const isDemoCodexInspectionStatusMutationAmbiguous = (
-  _results: Array<Pick<CodexInspectionResult, 'accountKey' | 'fileName'>>,
-  result: Pick<
-    CodexInspectionResult,
-    | 'accountKey'
-    | 'fileName'
-    | 'action'
-    | 'authIndex'
-    | 'accountId'
-    | 'provider'
-    | 'accountSnapshot'
-  >,
-  authFiles = getDemoAuthFiles().files
-): boolean => {
-  if (result.action !== 'disable' && result.action !== 'enable') return false;
-  const fileName = result.fileName.trim();
-  if (!fileName) return true;
-  const accountSnapshot = result.accountSnapshot?.trim() ?? '';
-  const resolution = resolveAuthFileStatusMutationTarget(authFiles, {
-    name: fileName,
-    authIndex: result.authIndex,
-    provider: result.provider,
-    accountId: result.accountId,
-    accountSnapshot: accountSnapshot && accountSnapshot !== fileName ? accountSnapshot : null,
-  });
-  return (
-    resolution.failure !== null ||
-    resolution.scope === 'ambiguous' ||
-    resolution.scope === 'expanded-child'
-  );
-};
-
-type DemoSourceFileStatusActionPlan = {
-  canonicalResultId: number;
-  action: 'disable' | 'enable';
-  memberResultIds: Set<number>;
-};
-
-export const buildDemoCodexInspectionSourceFileStatusActionPlans = (
-  results: CodexInspectionResult[],
-  authFiles: AuthFileItem[] = getDemoAuthFiles().files
-): Map<string, DemoSourceFileStatusActionPlan> => {
-  const plans = new Map<string, DemoSourceFileStatusActionPlan>();
-  const filesByName = new Map<string, AuthFileItem[]>();
-  authFiles.forEach((file) => {
-    const fileName = readAuthFileStatusPhysicalName(file);
-    if (!fileName) return;
-    const siblings = filesByName.get(fileName) ?? [];
-    siblings.push(file);
-    filesByName.set(fileName, siblings);
-  });
-
-  const resolved = results.flatMap((result) => {
-    if (result.action !== 'disable' && result.action !== 'enable') return [];
-    const accountSnapshot = result.accountSnapshot?.trim() ?? '';
-    const resolution = resolveAuthFileStatusMutationTarget(authFiles, {
-      name: result.fileName,
-      authIndex: result.authIndex,
-      provider: result.provider,
-      accountId: result.accountId,
-      accountSnapshot:
-        accountSnapshot && accountSnapshot !== result.fileName.trim() ? accountSnapshot : null,
-    });
-    if (!resolution.target || resolution.failure !== null) return [];
-    return [{ result, resolution }];
-  });
-
-  filesByName.forEach((currentFiles, fileName) => {
-    if (currentFiles.length <= 1) return;
-    const entries = resolved.filter(
-      (entry) => readAuthFileStatusPhysicalName(entry.resolution.target!) === fileName
-    );
-    const matchedEntries: typeof entries = [];
-    const members: number[] = [];
-    let action: 'disable' | 'enable' | null = null;
-    for (const currentFile of currentFiles) {
-      const matches = entries.filter((entry) => entry.resolution.target === currentFile);
-      if (matches.length !== 1) return;
-      const matchedAction = matches[0].result.action;
-      if (matchedAction !== 'disable' && matchedAction !== 'enable') return;
-      if (action === null) action = matchedAction;
-      if (matchedAction !== action) return;
-      matchedEntries.push(matches[0]);
-      members.push(matches[0].result.id);
-    }
-    const sourceEntries = matchedEntries.filter(
-      (entry) => entry.resolution.scope === 'source-file'
-    );
-    if (!action || sourceEntries.length > 1) return;
-    const canonicalEntry = sourceEntries[0] ?? matchedEntries[0];
-    if (!canonicalEntry) return;
-    plans.set(fileName, {
-      canonicalResultId: canonicalEntry.result.id,
-      action,
-      memberResultIds: new Set(members),
-    });
-  });
-  return plans;
-};
-
-export const getDemoCodexInspectionActionIdentityKey = (
-  item: Pick<
-    CodexInspectionResult,
-    'fileName' | 'provider' | 'authIndex' | 'accountId' | 'accountSnapshot' | 'displayAccount'
-  >
-): string => {
-  const fileName = item.fileName.trim();
-  const accountSnapshot = item.accountSnapshot?.trim() ?? '';
-  return getAuthFileStatusIdentityKey({
-    name: fileName,
-    provider: item.provider,
-    authIndex: item.authIndex,
-    accountId: item.accountId,
-    accountSnapshot: accountSnapshot && accountSnapshot !== fileName ? accountSnapshot : null,
-  });
-};
-
-let demoCodexInspectionRunState: CodexInspectionRunDetail | null = null;
-
-export const resetDemoCodexInspectionRunState = () => {
-  demoCodexInspectionRunState = null;
-};
-
-const readDemoCodexInspectionRunState = (): CodexInspectionRunDetail => {
-  if (!demoCodexInspectionRunState) {
-    demoCodexInspectionRunState = getDemoCodexInspectionRun();
-  }
-  return cloneDemoCodexInspectionDetail(demoCodexInspectionRunState);
-};
-
-const replaceDemoCodexInspectionRunState = (
-  detail: CodexInspectionRunDetail
-): CodexInspectionRunDetail => {
-  demoCodexInspectionRunState = cloneDemoCodexInspectionDetail(detail);
-  return cloneDemoCodexInspectionDetail(demoCodexInspectionRunState);
-};
-
-const getDemoCodexInspectionActionsResponse = (
-  runId: number,
-  resultIds: number[],
-  actionOverrides: CodexInspectionActionOverride[] = []
-): CodexInspectionActionsResponse => {
-  const requestedIDs = new Set(resultIds.filter((resultId) => resultId > 0));
-  if (requestedIDs.size === 0) {
-    throw createDemoCodexInspectionError('codex inspection action result ids are required', 400);
-  }
-
-  const detail = readDemoCodexInspectionRunState();
-  if (runId !== detail.run.id) {
-    throw createDemoCodexInspectionError('codex inspection run not found', 404);
-  }
-
-  const completedAt = Date.now();
-  const overrideByID = new Map<number, 'delete'>();
-  actionOverrides.forEach((item) => {
-    const result = detail.results.find((candidate) => candidate.id === item.resultId);
+const runUsageAxiosRequest = async <T>(
+  operation: () => Promise<T>,
+  options?: { clearCacheOnUnauthorized?: boolean }
+): Promise<T> => {
+  try {
+    return await operation();
+  } catch (error) {
     if (
-      item.resultId <= 0 ||
-      item.action !== 'delete' ||
-      !requestedIDs.has(item.resultId) ||
-      result?.action !== 'reauth'
+      options?.clearCacheOnUnauthorized !== false &&
+      axios.isAxiosError(error) &&
+      error.response?.status === 401
     ) {
-      throw createDemoCodexInspectionError('codex inspection action override is invalid', 400);
+      clearSwrCache();
     }
-    overrideByID.set(item.resultId, item.action);
-  });
-
-  const manualResults = detail.results.map((result) => {
-    const action = overrideByID.get(result.id);
-    return action ? { ...result, action } : result;
-  });
-  const selected = manualResults.filter((result) => requestedIDs.has(result.id));
-  if (selected.length === 0) {
-    throw createDemoCodexInspectionError('codex inspection has no actionable results', 400);
+    throw error;
   }
-  const executableActions = new Set(['delete', 'disable', 'enable']);
-  const normalizeActionStatus = (result: CodexInspectionResult): string => {
-    switch (result.actionStatus) {
-      case 'none':
-      case 'pending':
-      case 'success':
-      case 'failed':
-      case 'skipped':
-      case 'needs_review':
-        return result.actionStatus;
-      default:
-        return executableActions.has(result.action) ? 'pending' : 'none';
-    }
-  };
-  const sourceFilePlans = buildDemoCodexInspectionSourceFileStatusActionPlans(
-    selected.filter((result) => {
-      const status = normalizeActionStatus(result);
-      return status !== 'success' && status !== 'skipped' && status !== 'needs_review';
-    })
-  );
-  type DemoActionGroup = { key: string; items: CodexInspectionResult[]; mixed: boolean };
-  const itemsByFileName = new Map<string, CodexInspectionResult[]>();
-  manualResults.forEach((result) => {
-    const fileName = result.fileName.trim();
-    if (!fileName) return;
-    const fileItems = itemsByFileName.get(fileName) ?? [];
-    fileItems.push(result);
-    itemsByFileName.set(fileName, fileItems);
-  });
-  const groupByResultID = new Map<number, DemoActionGroup>();
-  itemsByFileName.forEach((allFileItems, fileName) => {
-    const fileItems = allFileItems.filter((item) => executableActions.has(item.action));
-    if (fileItems.length === 0) return;
-    if (fileItems.some((item) => item.action === 'delete')) {
-      const group = {
-        key: `file:${fileName}`,
-        items: fileItems,
-        mixed: allFileItems.some((item) => item.action !== 'delete'),
-      };
-      fileItems.forEach((item) => groupByResultID.set(item.id, group));
-      return;
-    }
-    const identityGroups = new Map<string, DemoActionGroup>();
-    fileItems.forEach((item) => {
-      const identityKey = getDemoCodexInspectionActionIdentityKey(item);
-      const group = identityGroups.get(identityKey) ?? {
-        key: `credential:${identityKey}`,
-        items: [],
-        mixed: false,
-      };
-      if (group.items.length > 0 && group.items[0].action !== item.action) group.mixed = true;
-      group.items.push(item);
-      identityGroups.set(identityKey, group);
-      groupByResultID.set(item.id, group);
-    });
-  });
-  const seenGroupKeys = new Set<string>();
-  const plannedOutcomes = selected.map((result) => {
-    const action = result.action;
-    const currentStatus = normalizeActionStatus(result);
-    if (!executableActions.has(action)) {
-      return {
-        result,
-        action,
-        status: 'skipped',
-        success: true,
-        error: '该巡检结果不是可执行动作',
-      };
-    }
-    if (currentStatus === 'success') {
-      return {
-        result,
-        action,
-        status: 'skipped',
-        success: true,
-        error: '该建议动作已执行成功',
-      };
-    }
-    if (currentStatus === 'skipped') {
-      return {
-        result,
-        action,
-        status: 'skipped',
-        success: true,
-        error: '该建议动作已跳过',
-      };
-    }
-    if (currentStatus === 'needs_review') {
-      return {
-        result,
-        action,
-        status: 'needs_review',
-        success: true,
-        error: '该建议动作需要到凭证管理中人工处理',
-      };
-    }
-    const fileName = result.fileName.trim();
-    if (!fileName) {
-      return {
-        result,
-        action,
-        status: 'failed',
-        success: false,
-        error: '认证文件名为空，无法执行',
-      };
-    }
-    if (
-      !hasCodexInspectionStableIdentity({
-        fileName: result.fileName,
-        runtimeId: result.runtimeId,
-        provider: result.provider,
-        authIndex: result.authIndex,
-        accountId: result.accountId,
-        accountSnapshot: result.accountSnapshot,
-      })
-    ) {
-      return {
-        result,
-        action,
-        status: 'needs_review',
-        success: true,
-        error: '巡检结果缺少稳定账号标识，已阻止处理，请人工确认',
-      };
-    }
-    const sourceFilePlan = sourceFilePlans.get(fileName);
-    if (
-      sourceFilePlan?.memberResultIds.has(result.id) &&
-      sourceFilePlan.canonicalResultId !== result.id
-    ) {
-      return {
-        result,
-        action,
-        status: 'skipped',
-        success: true,
-        error: '该认证目标已由另一条结果处理',
-      };
-    }
-    if (
-      sourceFilePlan?.canonicalResultId !== result.id &&
-      isDemoCodexInspectionStatusMutationAmbiguous(manualResults, result)
-    ) {
-      return {
-        result,
-        action,
-        status: 'needs_review',
-        success: true,
-        error:
-          '认证凭证缺少唯一 runtime ID，或 runtime ID 与物理文件选择器冲突，已阻止状态修改，请人工确认',
-      };
-    }
-    const group = groupByResultID.get(result.id) ?? {
-      key: `credential:${result.id}`,
-      items: [result],
-      mixed: false,
-    };
-    if (group.mixed) {
-      return {
-        result,
-        action,
-        status: 'needs_review',
-        success: true,
-        error: '同一认证文件下存在多个不同建议动作，文件级处理已阻止，请到凭证管理中手动处理',
-      };
-    }
-    if (seenGroupKeys.has(group.key)) {
-      return {
-        result,
-        action,
-        status: 'skipped',
-        success: true,
-        error: '该认证目标已由另一条结果处理',
-      };
-    }
-    seenGroupKeys.add(group.key);
-    return {
-      result,
-      action,
-      status: 'success',
-      success: true,
-      error: '',
-    };
-  });
-  const outcomeByID = new Map(plannedOutcomes.map((outcome) => [outcome.result.id, outcome]));
-  const actionCount = plannedOutcomes.filter((outcome) => outcome.status === 'success').length;
-  let nextLogID = detail.logs.reduce((maximum, entry) => Math.max(maximum, entry.id), 0) + 1;
-  const createLog = (level: string, message: string, logDetail: unknown) => ({
-    id: nextLogID++,
-    runId: detail.run.id,
-    level,
-    message,
-    detail: logDetail,
-    createdAtMs: completedAt,
-  });
-
-  detail.logs.push(
-    createLog('info', '手动处理账号开始', {
-      requestedCount: resultIds.length,
-      actionCount,
-    })
-  );
-  plannedOutcomes
-    .filter((outcome) => outcome.status !== 'success')
-    .forEach((outcome) => {
-      const failed = outcome.status === 'failed' || !outcome.success;
-      detail.logs.push(
-        createLog(
-          failed ? 'error' : outcome.status === 'needs_review' ? 'warning' : 'info',
-          failed ? '手动处理账号失败' : '手动处理账号跳过',
-          {
-            fileName: outcome.result.fileName,
-            displayAccount: outcome.result.displayAccount,
-            action: outcome.action,
-            status: outcome.status,
-            reason: outcome.error,
-          }
-        )
-      );
-    });
-  detail.results = detail.results.map((result) => {
-    const outcome = outcomeByID.get(result.id);
-    if (!outcome) return result;
-    if (normalizeActionStatus(result) === 'success' && outcome.status === 'skipped') {
-      return result;
-    }
-    if (outcome.status !== 'success') {
-      return {
-        ...result,
-        actionStatus: outcome.status,
-        executedAction: undefined,
-        actionError: outcome.error,
-      };
-    }
-    return {
-      ...result,
-      disabled:
-        outcome.action === 'disable' ? true : outcome.action === 'enable' ? false : result.disabled,
-      actionStatus: 'success',
-      executedAction: outcome.action,
-      actionError: undefined,
-    };
-  });
-  plannedOutcomes
-    .filter((outcome) => outcome.status === 'success')
-    .forEach((outcome) => {
-      detail.logs.push(
-        createLog('success', '手动处理账号成功', {
-          fileName: outcome.result.fileName,
-          displayAccount: outcome.result.displayAccount,
-          action: outcome.action,
-        })
-      );
-    });
-  const outcomeSummary = plannedOutcomes.reduce(
-    (summary, outcome) => {
-      if (outcome.status === 'success') summary.success += 1;
-      else if (outcome.status === 'skipped') summary.skipped += 1;
-      else if (outcome.status === 'needs_review') summary.needsReview += 1;
-      else summary.failed += 1;
-      return summary;
-    },
-    { success: 0, failed: 0, skipped: 0, needsReview: 0 }
-  );
-  detail.logs.push(
-    createLog(
-      outcomeSummary.failed > 0 || outcomeSummary.needsReview > 0 ? 'warning' : 'success',
-      '手动处理账号完成',
-      {
-        successCount: outcomeSummary.success,
-        failedCount: outcomeSummary.failed,
-        skippedCount: outcomeSummary.skipped,
-        needsReviewCount: outcomeSummary.needsReview,
-        resultWriteFailedCount: 0,
-      }
-    )
-  );
-  detail.run.disabledCount = detail.results.filter((result) => result.disabled).length;
-  detail.run.enabledCount = detail.results.length - detail.run.disabledCount;
-  detail.run.error =
-    outcomeSummary.failed > 0
-      ? `${outcomeSummary.failed} 个手动处理动作执行失败，详见巡检日志`
-      : undefined;
-  detail.run.updatedAtMs = completedAt;
-  const nextDetail = replaceDemoCodexInspectionRunState(detail);
-  return {
-    outcomes: plannedOutcomes.map((outcome) => ({
-      resultId: outcome.result.id,
-      accountKey: outcome.result.accountKey,
-      fileName: outcome.result.fileName,
-      displayAccount: outcome.result.displayAccount,
-      action: outcome.action,
-      status: outcome.status,
-      success: outcome.success,
-      ...(outcome.error ? { error: outcome.error } : {}),
-    })),
-    detail: nextDetail,
-  };
 };
 
-const getDemoModelPriceSyncResponse = (models?: string[]): ModelPriceSyncResponse => {
-  const prices = getDemoModelPrices().prices;
-  const selectedModels = new Set((models || []).map((model) => model.trim()).filter(Boolean));
-  const selectedPrices =
-    selectedModels.size > 0
-      ? Object.fromEntries(Object.entries(prices).filter(([model]) => selectedModels.has(model)))
-      : prices;
-
-  return {
-    prices: selectedPrices,
-    source: 'demo',
-    sources: ['demo'],
-    imported: Object.keys(selectedPrices).length,
-    skipped: 0,
-    matched: selectedPrices,
-    candidates: [],
-    unmatched: [],
-    proxyUsed: false,
-    sourceResults: [{ source: 'demo', models: Object.keys(selectedPrices).length, skipped: 0 }],
-  };
+const usageAxios = {
+  get: <T = unknown>(
+    url: string,
+    config?: AxiosRequestConfig,
+    options?: { clearCacheOnUnauthorized?: boolean }
+  ) =>
+    runUsageAxiosRequest(
+      () => axios.get<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config)),
+      options
+    ),
+  post: <T = unknown>(
+    url: string,
+    data?: unknown,
+    config?: AxiosRequestConfig,
+    options?: { clearCacheOnUnauthorized?: boolean }
+  ) =>
+    runUsageAxiosRequest(
+      () => axios.post<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config)),
+      options
+    ),
+  put: <T = unknown>(url: string, data?: unknown, config?: AxiosRequestConfig) =>
+    runUsageAxiosRequest(() =>
+      axios.put<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config))
+    ),
+  patch: <T = unknown>(url: string, data?: unknown, config?: AxiosRequestConfig) =>
+    runUsageAxiosRequest(() =>
+      axios.patch<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config))
+    ),
+  delete: <T = unknown>(url: string, config?: AxiosRequestConfig) =>
+    runUsageAxiosRequest(() =>
+      axios.delete<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config))
+    ),
 };
 
-const runUsageArchiveAction = async (
+const createCredentialHistoryApiError = (message: string, status: number): UsageServiceApiError => {
+  const apiError = new Error(message) as UsageServiceApiError;
+  apiError.name = 'UsageServiceApiError';
+  apiError.status = status;
+  apiError.code = 'request_failed';
+  return apiError;
+};
+
+const buildCredentialHistoryUrl = (base: string, path: string): string => {
+  const normalized = normalizeUsageServiceBase(base).replace(/\/+$/, '');
+  if (!normalized || normalized.includes('?') || normalized.includes('#')) {
+    throw createCredentialHistoryApiError('Invalid manager service base URL', 400);
+  }
+  return `${normalized}${path}`;
+};
+
+const postCredentialHistoryAction = async (
   base: string,
-  runId: string,
-  action: 'resume' | 'verify' | 'delete' | 'cancel',
+  path: string,
+  payload: Record<string, unknown>,
   managementKey?: string,
-  signal?: AbortSignal,
-  expectedStage?: UsageArchiveResumeStage,
-  options: UsageArchiveActionOptions = {}
-): Promise<UsageArchiveStatus> =>
-  withUsageServiceError(async () => {
-    const response = await axios.post<UsageArchiveStatus>(
-      buildUrl(base, `/v0/management/usage/archives/${encodeURIComponent(runId)}/${action}`),
-      undefined,
-      {
-        timeout: USAGE_ARCHIVE_OPERATION_TIMEOUT_MS,
-        headers: authHeaders(managementKey),
-        params: {
-          ...(expectedStage ? { expected_stage: expectedStage } : {}),
-          ...(options.background !== undefined ? { background: options.background } : {}),
-          ...(options.wait !== undefined ? { wait: options.wait } : {}),
-        },
-        signal,
-      }
+  signal?: AbortSignal
+): Promise<CredentialHistoryActionResponse> => {
+  const response = await usageAxios.post<unknown>(
+    buildCredentialHistoryUrl(base, path),
+    payload,
+    {
+      timeout: USAGE_SERVICE_TIMEOUT_MS,
+      headers: authHeaders(managementKey),
+      signal,
+    },
+    { clearCacheOnUnauthorized: false }
+  );
+  const normalized = normalizeCredentialHistoryActionResponse(response.data);
+  if (!normalized) {
+    throw createCredentialHistoryApiError(
+      'Invalid credential history action response',
+      response.status
     );
-    return response.data;
-  });
+  }
+  return normalized;
+};
 
 export const usageServiceApi = {
-  getInfo: async (base: string): Promise<UsageServiceInfo> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoUsageServiceInfo();
-    }
-
+  getInfo: async (base: string, managementKey?: string): Promise<UsageServiceInfo> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<UsageServiceInfo>(buildUrl(base, '/usage-service/info'), {
-        timeout: USAGE_SERVICE_TIMEOUT_MS,
-      });
+      const response = await usageAxios.get<UsageServiceInfo>(
+        buildUrl(base, '/usage-service/info'),
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
       return response.data;
     });
   },
@@ -2986,12 +2764,8 @@ export const usageServiceApi = {
     payload: UsageServiceSetupRequest,
     adminKey?: string
   ): Promise<void> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return;
-    }
-
     await withUsageServiceError(async () => {
-      await axios.post(buildUrl(base, '/setup'), payload, {
+      await usageAxios.post(buildUrl(base, '/setup'), payload, {
         timeout: USAGE_SERVICE_TIMEOUT_MS,
         headers: authHeaders(adminKey),
       });
@@ -3002,12 +2776,8 @@ export const usageServiceApi = {
     base: string,
     managementKey?: string
   ): Promise<ManagerConfigResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoManagerConfig();
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.get<ManagerConfigResponse>(
+      const response = await usageAxios.get<ManagerConfigResponse>(
         buildUrl(base, '/usage-service/config'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3023,25 +2793,8 @@ export const usageServiceApi = {
     config: ManagerConfig,
     managementKey?: string
   ): Promise<ManagerConfigResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      const submittedKey = config.cpaConnection.managementKey?.trim();
-      return {
-        ...getDemoManagerConfig(),
-        config: {
-          ...config,
-          cpaConnection: {
-            cpaBaseUrl: config.cpaConnection.cpaBaseUrl,
-            managementKeyConfigured: Boolean(
-              submittedKey || config.cpaConnection.managementKeyConfigured
-            ),
-          },
-        },
-        source: 'db',
-      };
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.put<ManagerConfigResponse>(
+      const response = await usageAxios.put<ManagerConfigResponse>(
         buildUrl(base, '/usage-service/config'),
         { config },
         {
@@ -3053,18 +2806,267 @@ export const usageServiceApi = {
     });
   },
 
+  /**
+   * `PATCH /usage-service/config` accepts one narrow action per request:
+   * the request-monitoring switch (`{ enabled }`), collector tuning
+   * (`{ collector }`), archive retention (`{ retention }`), or codex
+   * inspection (`{ codexInspection }`). Combining actions or passing nested
+   * `collector.enabled` is rejected with 400.
+   */
+  setRequestMonitoring: async (
+    base: string,
+    enabled: boolean,
+    managementKey?: string
+  ): Promise<ManagerConfigResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.patch<ManagerConfigResponse>(
+        buildUrl(base, '/usage-service/config'),
+        { enabled },
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
+      return response.data;
+    });
+  },
+
+  patchSettings: async (
+    base: string,
+    patch:
+      | { collector: Partial<Omit<ManagerCollectorConfig, 'enabled'>> }
+      | {
+          retention: Partial<
+            Omit<
+              ManagerRetentionConfig,
+              'envLocked' | 'enabledEnvLocked' | 'retentionDaysEnvLocked'
+            >
+          >;
+        },
+    managementKey?: string
+  ): Promise<ManagerConfigResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.patch<ManagerConfigResponse>(
+        buildUrl(base, '/usage-service/config'),
+        patch,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
+      return response.data;
+    });
+  },
+
+  patchManagerCodexInspection: async (
+    base: string,
+    codexInspection: ManagerCodexInspectionConfig,
+    managementKey?: string
+  ): Promise<ManagerConfigResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.patch<ManagerConfigResponse>(
+        buildUrl(base, '/usage-service/config'),
+        { codexInspection },
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
+      return response.data;
+    });
+  },
+
+  getMaintenanceStatus: async (
+    base: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<UsageMaintenanceStatus> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.get<UsageMaintenanceStatus>(
+        buildUrl(base, '/v0/management/usage/maintenance'),
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+
+  listArchives: async (
+    base: string,
+    managementKey?: string,
+    params: { limit?: number; status?: string; mode?: string; cursor?: string } = {},
+    signal?: AbortSignal
+  ): Promise<UsageArchiveList> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.get<UsageArchiveList>(
+        buildUrl(base, '/v0/management/usage/archives'),
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          params,
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+
+  previewArchive: async (
+    base: string,
+    managementKey: string | undefined,
+    cutoffTimestampMs: number,
+    signal?: AbortSignal
+  ): Promise<UsageArchivePreview> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<UsageArchivePreview>(
+        buildUrl(base, '/v0/management/usage/archives/preview'),
+        { cutoff_timestamp_ms: cutoffTimestampMs },
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+
+  createArchive: async (
+    base: string,
+    managementKey: string | undefined,
+    cutoffTimestampMs: number,
+    signal?: AbortSignal
+  ): Promise<UsageArchiveStatusSummary> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<UsageArchiveStatusSummary>(
+        buildUrl(base, '/v0/management/usage/archives'),
+        { cutoff_timestamp_ms: cutoffTimestampMs },
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+
+  getArchiveStatus: async (
+    base: string,
+    managementKey: string | undefined,
+    id: string,
+    signal?: AbortSignal
+  ): Promise<UsageArchiveStatusSummary> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.get<UsageArchiveStatusSummary>(
+        buildUrl(base, `/v0/management/usage/archives/${encodeURIComponent(id)}`),
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+
+  verifyArchive: async (
+    base: string,
+    managementKey: string | undefined,
+    id: string,
+    wait = true,
+    signal?: AbortSignal
+  ): Promise<UsageArchiveStatusSummary> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<UsageArchiveStatusSummary>(
+        buildUrl(base, `/v0/management/usage/archives/${encodeURIComponent(id)}/verify`),
+        undefined,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          params: { wait },
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+
+  deleteArchive: async (
+    base: string,
+    managementKey: string | undefined,
+    id: string,
+    wait = true,
+    signal?: AbortSignal
+  ): Promise<UsageArchiveStatusSummary> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<UsageArchiveStatusSummary>(
+        buildUrl(base, `/v0/management/usage/archives/${encodeURIComponent(id)}/delete`),
+        undefined,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          params: { wait },
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+
+  resumeArchive: async (
+    base: string,
+    managementKey: string | undefined,
+    id: string,
+    wait = true,
+    signal?: AbortSignal,
+    expectedStage?: 'archiving' | 'verifying' | 'deleting'
+  ): Promise<UsageArchiveStatusSummary> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<UsageArchiveStatusSummary>(
+        buildUrl(base, `/v0/management/usage/archives/${encodeURIComponent(id)}/resume`),
+        undefined,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          params: { wait, ...(expectedStage ? { expected_stage: expectedStage } : {}) },
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+
+  cancelArchive: async (
+    base: string,
+    managementKey: string | undefined,
+    id: string,
+    signal?: AbortSignal
+  ): Promise<UsageArchiveStatusSummary> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<UsageArchiveStatusSummary>(
+        buildUrl(base, `/v0/management/usage/archives/${encodeURIComponent(id)}/cancel`),
+        undefined,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+
   listCodexInspectionRuns: async (
     base: string,
     managementKey?: string,
     limit = 20
   ): Promise<CodexInspectionRunsResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      const detail = readDemoCodexInspectionRunState();
-      return { items: [detail.run].slice(0, limit) };
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.get<CodexInspectionRunsResponse>(
+      const response = await usageAxios.get<CodexInspectionRunsResponse>(
         buildUrl(base, '/v0/management/codex-inspection/runs'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3081,16 +3083,8 @@ export const usageServiceApi = {
     managementKey: string | undefined,
     id: number
   ): Promise<CodexInspectionRunDetail> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      const detail = readDemoCodexInspectionRunState();
-      if (id !== detail.run.id) {
-        throw createDemoCodexInspectionError('codex inspection run not found', 404);
-      }
-      return detail;
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.get<CodexInspectionRunDetail>(
+      const response = await usageAxios.get<CodexInspectionRunDetail>(
         buildUrl(base, `/v0/management/codex-inspection/runs/${id}`),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3105,12 +3099,8 @@ export const usageServiceApi = {
     base: string,
     managementKey?: string
   ): Promise<CodexInspectionRunDetail> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return replaceDemoCodexInspectionRunState(getDemoCodexInspectionRun());
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.post<CodexInspectionRunDetail>(
+      const response = await usageAxios.post<CodexInspectionRunDetail>(
         buildUrl(base, '/v0/management/codex-inspection/run'),
         undefined,
         {
@@ -3127,37 +3117,8 @@ export const usageServiceApi = {
     managementKey: string | undefined,
     runId: number
   ): Promise<CodexInspectionRunDetail> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      const detail = readDemoCodexInspectionRunState();
-      if (runId !== detail.run.id) {
-        throw createDemoCodexInspectionError('codex inspection run not found', 404);
-      }
-      if (detail.run.status === 'cancelled') {
-        return detail;
-      }
-      if (detail.run.status !== 'running' && detail.run.status !== 'cancelling') {
-        throw createDemoCodexInspectionError('codex inspection run cannot be cancelled', 409);
-      }
-      const completedAt = Date.now();
-      detail.run.status = 'cancelled';
-      detail.run.active = false;
-      detail.run.cancellable = false;
-      detail.run.finishedAtMs = completedAt;
-      detail.run.updatedAtMs = completedAt;
-      detail.run.error = '用户主动取消巡检';
-      detail.logs.push({
-        id: detail.logs.reduce((maximum, entry) => Math.max(maximum, entry.id), 0) + 1,
-        runId,
-        level: 'warning',
-        message: '凭证健康巡检已取消',
-        detail: { status: 'cancelled' },
-        createdAtMs: completedAt,
-      });
-      return replaceDemoCodexInspectionRunState(detail);
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.post<CodexInspectionRunDetail>(
+      const response = await usageAxios.post<CodexInspectionRunDetail>(
         buildUrl(base, `/v0/management/codex-inspection/runs/${runId}/cancel`),
         undefined,
         {
@@ -3176,12 +3137,8 @@ export const usageServiceApi = {
     resultIds: number[],
     actionOverrides: CodexInspectionActionOverride[] = []
   ): Promise<CodexInspectionActionsResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoCodexInspectionActionsResponse(runId, resultIds, actionOverrides);
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.post<CodexInspectionActionsResponse>(
+      const response = await usageAxios.post<CodexInspectionActionsResponse>(
         buildUrl(base, `/v0/management/codex-inspection/runs/${runId}/actions`),
         { resultIds, actionOverrides },
         {
@@ -3198,17 +3155,49 @@ export const usageServiceApi = {
     managementKey?: string,
     scope?: UsageServiceStatusScope
   ): Promise<UsageServiceStatus> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoUsageServiceStatus();
-    }
-
     return withUsageServiceError(async () => {
       const statusPath =
         scope === 'database-maintenance' ? '/status?scope=database-maintenance' : '/status';
-      const response = await axios.get<UsageServiceStatus>(buildUrl(base, statusPath), {
+      const response = await usageAxios.get<UsageServiceStatus>(buildUrl(base, statusPath), {
         timeout: USAGE_SERVICE_TIMEOUT_MS,
         headers: authHeaders(managementKey),
       });
+      return response.data;
+    });
+  },
+
+  runDatabaseMaintenance: async (
+    base: string,
+    managementKey?: string,
+    options?: UsageServiceDatabaseMaintenanceRunOptions
+  ): Promise<UsageServiceDatabaseMaintenanceActionResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<UsageServiceDatabaseMaintenanceActionResponse>(
+        buildUrl(base, '/usage-service/database-maintenance/run'),
+        { acknowledgeSubscribeGap: Boolean(options?.acknowledgeSubscribeGap) },
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
+      return response.data;
+    });
+  },
+
+  cancelDatabaseMaintenance: async (
+    base: string,
+    managementKey: string | undefined,
+    operationId: string
+  ): Promise<UsageServiceDatabaseMaintenanceActionResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<UsageServiceDatabaseMaintenanceActionResponse>(
+        buildUrl(base, '/usage-service/database-maintenance/cancel'),
+        { operationId },
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
       return response.data;
     });
   },
@@ -3217,12 +3206,8 @@ export const usageServiceApi = {
     base: string,
     managementKey?: string
   ): Promise<AccountProcessingPolicy> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoAccountProcessingPolicy();
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.get<AccountProcessingPolicy>(
+      const response = await usageAxios.get<AccountProcessingPolicy>(
         buildUrl(base, '/usage-service/account-processing-policy'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3237,12 +3222,8 @@ export const usageServiceApi = {
     base: string,
     managementKey?: string
   ): Promise<QuotaCooldownInfo[]> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoQuotaCooldowns();
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.get<QuotaCooldownsResponse>(
+      const response = await usageAxios.get<QuotaCooldownsResponse>(
         buildUrl(base, '/usage-service/quota-cooldowns'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3258,12 +3239,8 @@ export const usageServiceApi = {
     managementKey: string,
     request: QuotaCooldownRecoveryRequest
   ): Promise<QuotaCooldownRecoveryResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return { recovered: false };
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.post<QuotaCooldownRecoveryResponse>(
+      const response = await usageAxios.post<QuotaCooldownRecoveryResponse>(
         buildUrl(base, '/usage-service/quota-cooldowns/recover'),
         request,
         {
@@ -3280,12 +3257,8 @@ export const usageServiceApi = {
     managementKey: string,
     patch: AccountProcessingPolicyPatch
   ): Promise<AccountProcessingPolicy> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoPatchedAccountProcessingPolicy(patch);
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.patch<AccountProcessingPolicy>(
+      const response = await usageAxios.patch<AccountProcessingPolicy>(
         buildUrl(base, '/usage-service/account-processing-policy'),
         patch,
         {
@@ -3298,12 +3271,8 @@ export const usageServiceApi = {
   },
 
   getUsage: async (base: string, managementKey?: string): Promise<UsagePayload> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoUsagePayload() as UsagePayload;
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.get<UsagePayload>(buildUrl(base, '/v0/management/usage'), {
+      const response = await usageAxios.get<UsagePayload>(buildUrl(base, '/v0/management/usage'), {
         timeout: USAGE_SERVICE_TIMEOUT_MS,
         headers: authHeaders(managementKey),
       });
@@ -3311,13 +3280,25 @@ export const usageServiceApi = {
     });
   },
 
-  getModelPrices: async (base: string, managementKey?: string): Promise<ModelPricesResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoModelPrices();
-    }
-
+  lookupModelPriceCandidates: async (
+    base: string,
+    model: string,
+    query: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<ModelPriceSyncCandidateSet> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<ModelPricesResponse>(
+      const response = await usageAxios.get<ModelPriceSyncCandidateSet>(
+        buildUrl(base, '/v0/management/model-prices/candidates'),
+        { params: { model, q: query }, headers: authHeaders(managementKey), signal }
+      );
+      return response.data;
+    });
+  },
+
+  getModelPrices: async (base: string, managementKey?: string): Promise<ModelPricesResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.get<ModelPricesResponse>(
         buildUrl(base, '/v0/management/model-prices'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3333,12 +3314,8 @@ export const usageServiceApi = {
     managementKey?: string,
     signal?: AbortSignal
   ): Promise<ModelPriceUsageSummaryResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoModelPriceUsageSummary();
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.get<ModelPriceUsageSummaryResponse>(
+      const response = await usageAxios.get<ModelPriceUsageSummaryResponse>(
         buildUrl(base, '/v0/management/model-prices/usage-summary'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3350,17 +3327,13 @@ export const usageServiceApi = {
     });
   },
 
-  getRuntimeModelPricingStatus: async (
+  getModelPriceRuntimeModels: async (
     base: string,
     managementKey?: string,
     signal?: AbortSignal
-  ): Promise<RuntimeModelPricingStatusResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoRuntimeModelPricingStatus();
-    }
-
+  ): Promise<ModelPriceRuntimeModelsResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<RuntimeModelPricingStatusResponse>(
+      const response = await usageAxios.get<ModelPriceRuntimeModelsResponse>(
         buildUrl(base, '/v0/management/model-prices/runtime-models'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3375,16 +3348,34 @@ export const usageServiceApi = {
   saveModelPrices: async (
     base: string,
     prices: Record<string, ModelPrice>,
+    managementKey?: string,
+    expectedRevision?: string
+  ): Promise<ModelPricesResponse> => {
+    return withUsageServiceError(async () => {
+      const payload = expectedRevision ? { prices, expectedRevision } : { prices };
+      const response = await usageAxios.put<ModelPricesResponse>(
+        buildUrl(base, '/v0/management/model-prices'),
+        payload,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
+      return response.data;
+    });
+  },
+
+  updateModelPriceAssociation: async (
+    base: string,
+    model: string,
+    price: ModelPrice,
+    expected: ModelPrice,
     managementKey?: string
   ): Promise<ModelPricesResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return { prices };
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.put<ModelPricesResponse>(
-        buildUrl(base, '/v0/management/model-prices'),
-        { prices },
+      const response = await usageAxios.put<ModelPricesResponse>(
+        buildUrl(base, '/v0/management/model-prices/association'),
+        { model, price, expected },
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
@@ -3398,19 +3389,15 @@ export const usageServiceApi = {
     base: string,
     managementKey?: string
   ): Promise<ApiKeyAliasesResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoApiKeyAliases();
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.get<ApiKeyAliasesResponse>(
+      const response = await usageAxios.get<ApiKeyAliasesResponse>(
         buildUrl(base, '/v0/management/api-key-aliases'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
         }
       );
-      return response.data;
+      return normalizeApiKeyAliasesResponse(response.data);
     });
   },
 
@@ -3421,10 +3408,6 @@ export const usageServiceApi = {
     activeApiKeyHashes?: string[],
     allowOrphanAliasCleanup?: boolean
   ): Promise<ApiKeyAliasesResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return { items };
-    }
-
     return withUsageServiceError(async () => {
       const body: {
         items: ApiKeyAlias[];
@@ -3437,7 +3420,7 @@ export const usageServiceApi = {
       if (allowOrphanAliasCleanup) {
         body.allowOrphanAliasCleanup = true;
       }
-      const response = await axios.put<ApiKeyAliasesResponse>(
+      const response = await usageAxios.put<ApiKeyAliasesResponse>(
         buildUrl(base, '/v0/management/api-key-aliases'),
         body,
         {
@@ -3445,7 +3428,7 @@ export const usageServiceApi = {
           headers: authHeaders(managementKey),
         }
       );
-      return response.data;
+      return normalizeApiKeyAliasesResponse(response.data);
     });
   },
 
@@ -3454,12 +3437,8 @@ export const usageServiceApi = {
     apiKeyHash: string,
     managementKey?: string
   ): Promise<void> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return;
-    }
-
     await withUsageServiceError(async () => {
-      await axios.delete(
+      await usageAxios.delete(
         buildUrl(base, `/v0/management/api-key-aliases/${encodeURIComponent(apiKeyHash)}`),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3475,12 +3454,8 @@ export const usageServiceApi = {
     status = 'pending',
     limit = 100
   ): Promise<AccountActionCandidatesResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoAccountActionCandidatesResponse(status, limit);
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.get<AccountActionCandidatesResponse>(
+      const response = await usageAxios.get<AccountActionCandidatesResponse>(
         buildUrl(base, '/v0/management/account-action-candidates'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3497,12 +3472,8 @@ export const usageServiceApi = {
     managementKey: string | undefined,
     id: number
   ): Promise<AccountActionCandidateResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoAccountActionCandidateResponse(id, 'ignored');
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.post<AccountActionCandidateResponse>(
+      const response = await usageAxios.post<AccountActionCandidateResponse>(
         buildUrl(
           base,
           `/v0/management/account-action-candidates/${encodeURIComponent(String(id))}/ignore`
@@ -3522,12 +3493,8 @@ export const usageServiceApi = {
     managementKey: string | undefined,
     id: number
   ): Promise<AccountActionCandidateResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoAccountActionCandidateResponse(id, 'resolved');
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.post<AccountActionCandidateResponse>(
+      const response = await usageAxios.post<AccountActionCandidateResponse>(
         buildUrl(
           base,
           `/v0/management/account-action-candidates/${encodeURIComponent(String(id))}/resolve`
@@ -3547,12 +3514,8 @@ export const usageServiceApi = {
     managementKey: string | undefined,
     id: number
   ): Promise<AccountActionCandidateResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoAccountActionCandidateResponse(id, 'resolved');
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.post<AccountActionCandidateResponse>(
+      const response = await usageAxios.post<AccountActionCandidateResponse>(
         buildUrl(
           base,
           `/v0/management/account-action-candidates/${encodeURIComponent(String(id))}/enable`
@@ -3572,12 +3535,8 @@ export const usageServiceApi = {
     managementKey: string | undefined,
     id: number
   ): Promise<AccountActionCandidateResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoAccountActionCandidateResponse(id, 'deleted');
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.delete<AccountActionCandidateResponse>(
+      const response = await usageAxios.delete<AccountActionCandidateResponse>(
         buildUrl(
           base,
           `/v0/management/account-action-candidates/${encodeURIComponent(String(id))}/auth-file`
@@ -3595,28 +3554,27 @@ export const usageServiceApi = {
     base: string,
     managementKey?: string,
     modelsOrRequest?: string[] | ModelPriceSyncRequest,
-    options?: { includeRuntimeModels?: boolean }
+    options?: ModelPriceSyncOptions
   ): Promise<ModelPriceSyncResponse> => {
-    let payload: ModelPriceSyncRequest = {};
-    if (Array.isArray(modelsOrRequest)) {
-      payload = {
-        models: modelsOrRequest,
-        ...(options?.includeRuntimeModels !== undefined
-          ? { includeRuntimeModels: options.includeRuntimeModels }
-          : {}),
-      };
-    } else if (modelsOrRequest) {
-      payload = modelsOrRequest;
-    } else if (options?.includeRuntimeModels !== undefined) {
-      payload = { includeRuntimeModels: options.includeRuntimeModels };
-    }
-
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoModelPriceSyncResponse(payload.models);
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.post<ModelPriceSyncResponse>(
+      let payload: ModelPriceSyncRequest = {};
+      if (Array.isArray(modelsOrRequest)) {
+        payload = {
+          models: modelsOrRequest,
+          ...(options?.includeRuntimeModels ? { includeRuntimeModels: true } : {}),
+        };
+      } else if (modelsOrRequest && typeof modelsOrRequest === 'object') {
+        payload = {
+          ...(modelsOrRequest.models !== undefined ? { models: modelsOrRequest.models } : {}),
+          ...(modelsOrRequest.includeRuntimeModels || options?.includeRuntimeModels
+            ? { includeRuntimeModels: true }
+            : {}),
+        };
+      } else if (options?.includeRuntimeModels) {
+        payload = { includeRuntimeModels: true };
+      }
+
+      const response = await usageAxios.post<ModelPriceSyncResponse>(
         buildUrl(base, '/v0/management/model-prices/sync'),
         payload,
         {
@@ -3629,17 +3587,8 @@ export const usageServiceApi = {
   },
 
   exportUsage: async (base: string, managementKey?: string): Promise<UsageExportResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return {
-        blob: new Blob(['{"demo":true,"event":"usage-export"}\n'], {
-          type: 'application/jsonl',
-        }),
-        filename: 'demo-usage-events.jsonl',
-      };
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.get<Blob>(buildUrl(base, '/v0/management/usage/export'), {
+      const response = await usageAxios.get<Blob>(buildUrl(base, '/v0/management/usage/export'), {
         timeout: USAGE_SERVICE_TRANSFER_TIMEOUT_MS,
         headers: authHeaders(managementKey),
         responseType: 'blob',
@@ -3657,12 +3606,8 @@ export const usageServiceApi = {
     payload: Blob | string,
     managementKey?: string
   ): Promise<UsageImportResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return { format: 'jsonl', added: 12, skipped: 0, total: 12, failed: 0 };
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.post<UsageImportResponse>(
+      const response = await usageAxios.post<UsageImportResponse>(
         buildUrl(base, '/v0/management/usage/import'),
         payload,
         {
@@ -3682,12 +3627,8 @@ export const usageServiceApi = {
     resumeKey?: string,
     signal?: AbortSignal
   ): Promise<UsageImportSession> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return createDemoUsageImportSession(filename, sizeBytes);
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.post<UsageImportSession>(
+      const response = await usageAxios.post<UsageImportSession>(
         buildUrl(base, '/v0/management/usage/import-sessions'),
         {
           filename,
@@ -3710,12 +3651,8 @@ export const usageServiceApi = {
     managementKey?: string,
     signal?: AbortSignal
   ): Promise<UsageImportSession> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoUsageImportSession(sessionId);
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.get<UsageImportSession>(
+      const response = await usageAxios.get<UsageImportSession>(
         buildUrl(base, `/v0/management/usage/import-sessions/${encodeURIComponent(sessionId)}`),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3733,43 +3670,8 @@ export const usageServiceApi = {
     options: UsageImportSessionListOptions = {},
     signal?: AbortSignal
   ): Promise<UsageImportSessionList> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      const sessions = [...demoUsageImportSessions.values()]
-        .filter((session) => !options.status || session.status === options.status)
-        .sort(
-          (left, right) =>
-            right.updated_at_ms - left.updated_at_ms || right.id.localeCompare(left.id)
-        );
-      const limit = options.limit ?? 20;
-      const offset = Math.max(0, Number.parseInt(options.cursor ?? '0', 10) || 0);
-      const page = sessions.slice(offset, offset + limit).map(cloneUsageImportSession);
-      const statusCounts = [...demoUsageImportSessions.values()].reduce<
-        Partial<Record<UsageImportSessionStatus, number>>
-      >((counts, session) => {
-        counts[session.status] = (counts[session.status] ?? 0) + 1;
-        return counts;
-      }, {});
-      const activeSessions = [...demoUsageImportSessions.values()].filter(
-        (session) =>
-          ['uploading', 'ready', 'processing'].includes(session.status) ||
-          (session.status === 'failed' && session.retryable === true)
-      ).length;
-      return {
-        sessions: page,
-        total: sessions.length,
-        status_counts: statusCounts,
-        next_cursor:
-          offset + page.length < sessions.length ? String(offset + page.length) : undefined,
-        active_sessions: activeSessions,
-        max_sessions: 4,
-        chunk_size_bytes: 4 * 1024 * 1024,
-        disk_quota_bytes: 512 * 1024 * 1024,
-        ttl_seconds: 24 * 60 * 60,
-      };
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.get<UsageImportSessionList>(
+      const response = await usageAxios.get<UsageImportSessionList>(
         buildUrl(base, '/v0/management/usage/import-sessions'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3792,15 +3694,10 @@ export const usageServiceApi = {
     offset: number,
     chunk: Blob,
     managementKey?: string,
-    signal?: AbortSignal,
-    prefixSha256?: string
+    signal?: AbortSignal
   ): Promise<UsageImportSession> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return uploadDemoUsageImportSessionChunk(sessionId, offset, chunk.size);
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.put<UsageImportSession>(
+      const response = await usageAxios.put<UsageImportSession>(
         buildUrl(
           base,
           `/v0/management/usage/import-sessions/${encodeURIComponent(sessionId)}/chunk?offset=${offset}`
@@ -3811,36 +3708,7 @@ export const usageServiceApi = {
           headers: {
             ...(authHeaders(managementKey) ?? {}),
             'Content-Type': 'application/octet-stream',
-            ...(prefixSha256 ? { 'X-Usage-Import-Prefix-SHA256': prefixSha256 } : {}),
           },
-          signal,
-        }
-      );
-      return response.data;
-    });
-  },
-
-  validateUsageImportSessionPrefix: async (
-    base: string,
-    sessionId: string,
-    prefixSha256: string,
-    managementKey?: string,
-    signal?: AbortSignal
-  ): Promise<UsageImportSession> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoUsageImportSession(sessionId);
-    }
-
-    return withUsageServiceError(async () => {
-      const response = await axios.post<UsageImportSession>(
-        buildUrl(
-          base,
-          `/v0/management/usage/import-sessions/${encodeURIComponent(sessionId)}/validate`
-        ),
-        { prefix_sha256: prefixSha256 },
-        {
-          timeout: USAGE_SERVICE_TIMEOUT_MS,
-          headers: authHeaders(managementKey),
           signal,
         }
       );
@@ -3854,12 +3722,8 @@ export const usageServiceApi = {
     managementKey?: string,
     signal?: AbortSignal
   ): Promise<UsageImportSession> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return completeDemoUsageImportSession(sessionId);
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.post<UsageImportSession>(
+      const response = await usageAxios.post<UsageImportSession>(
         buildUrl(
           base,
           `/v0/management/usage/import-sessions/${encodeURIComponent(sessionId)}/complete`
@@ -3880,12 +3744,8 @@ export const usageServiceApi = {
     sessionId: string,
     managementKey?: string
   ): Promise<UsageImportSession> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return cancelDemoUsageImportSession(sessionId);
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.delete<UsageImportSession>(
+      const response = await usageAxios.delete<UsageImportSession>(
         buildUrl(base, `/v0/management/usage/import-sessions/${encodeURIComponent(sessionId)}`),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3896,223 +3756,91 @@ export const usageServiceApi = {
     });
   },
 
-  previewUsageArchive: async (
-    base: string,
-    cutoffTimestampMs: number,
-    managementKey?: string,
-    signal?: AbortSignal
-  ): Promise<UsageArchivePreview> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return previewDemoUsageArchive(cutoffTimestampMs);
-    }
-    return withUsageServiceError(async () => {
-      const response = await axios.post<UsageArchivePreview>(
-        buildUrl(base, '/v0/management/usage/archives/preview'),
-        { cutoff_timestamp_ms: cutoffTimestampMs },
-        {
-          timeout: USAGE_ARCHIVE_OPERATION_TIMEOUT_MS,
-          headers: authHeaders(managementKey),
-          signal,
-        }
-      );
-      return response.data;
-    });
-  },
-
-  createUsageArchive: async (
-    base: string,
-    cutoffTimestampMs: number,
-    managementKey?: string,
-    signal?: AbortSignal
-  ): Promise<UsageArchiveStatus> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return createDemoUsageArchive(cutoffTimestampMs);
-    }
-    return withUsageServiceError(async () => {
-      const response = await axios.post<UsageArchiveStatus>(
-        buildUrl(base, '/v0/management/usage/archives'),
-        { cutoff_timestamp_ms: cutoffTimestampMs },
-        {
-          timeout: USAGE_ARCHIVE_OPERATION_TIMEOUT_MS,
-          headers: authHeaders(managementKey),
-          signal,
-        }
-      );
-      return response.data;
-    });
-  },
-
-  listUsageArchives: async (
+  getCredentialHistory: async (
     base: string,
     managementKey?: string,
-    limitOrOptions: number | UsageArchiveListOptions = 20,
-    signal?: AbortSignal
-  ): Promise<UsageArchiveList> => {
-    const options: UsageArchiveListOptions =
-      typeof limitOrOptions === 'number' ? { limit: limitOrOptions } : limitOrOptions;
-    if (__DEMO_SITE__ && isDemoMode()) {
-      const demo = getDemoUsageArchives(100);
-      const modeFiltered = demo.runs.filter((run) => !options.mode || run.mode === options.mode);
-      const filtered = modeFiltered.filter(
-        (run) => !options.status || run.status === options.status
-      );
-      const offset = Math.max(0, Number.parseInt(options.cursor ?? '0', 10) || 0);
-      const limit = options.limit ?? 20;
-      const runs = filtered.slice(offset, offset + limit);
-      return {
-        runs,
-        total: filtered.length,
-        status_counts: modeFiltered.reduce<Record<string, number>>((counts, run) => {
-          counts[run.status] = (counts[run.status] ?? 0) + 1;
-          return counts;
-        }, {}),
-        next_cursor:
-          offset + runs.length < filtered.length ? String(offset + runs.length) : undefined,
-      };
-    }
+    signal?: AbortSignal,
+    options?: { displayMode?: 'masked' | 'full' }
+  ): Promise<CredentialHistoryStatus> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<UsageArchiveList>(
-        buildUrl(base, '/v0/management/usage/archives'),
-        {
-          timeout: USAGE_SERVICE_TIMEOUT_MS,
-          headers: authHeaders(managementKey),
-          params: {
-            ...(options.status ? { status: options.status } : {}),
-            ...(options.mode ? { mode: options.mode } : {}),
-            limit: options.limit ?? 20,
-            ...(options.cursor ? { cursor: options.cursor } : {}),
-          },
-          signal,
-        }
-      );
-      return response.data;
-    });
-  },
-
-  getUsageArchive: async (
-    base: string,
-    runId: string,
-    managementKey?: string,
-    signal?: AbortSignal
-  ): Promise<UsageArchiveStatus> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoUsageArchive(runId);
-    }
-    return withUsageServiceError(async () => {
-      const response = await axios.get<UsageArchiveStatus>(
-        buildUrl(base, `/v0/management/usage/archives/${encodeURIComponent(runId)}`),
+      const endpoint =
+        options?.displayMode === 'full'
+          ? '/usage-service/credential-history?display=full'
+          : '/usage-service/credential-history';
+      const response = await usageAxios.get<unknown>(
+        buildCredentialHistoryUrl(base, endpoint),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
           signal,
-        }
+        },
+        { clearCacheOnUnauthorized: false }
       );
-      return response.data;
-    });
-  },
-
-  resumeUsageArchive: async (
-    base: string,
-    runId: string,
-    managementKey?: string,
-    signal?: AbortSignal,
-    expectedStage?: UsageArchiveResumeStage,
-    options?: UsageArchiveActionOptions
-  ): Promise<UsageArchiveStatus> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return resumeDemoUsageArchive(runId);
-    }
-    return runUsageArchiveAction(
-      base,
-      runId,
-      'resume',
-      managementKey,
-      signal,
-      expectedStage,
-      options
-    );
-  },
-
-  verifyUsageArchive: async (
-    base: string,
-    runId: string,
-    managementKey?: string,
-    signal?: AbortSignal,
-    options?: UsageArchiveActionOptions
-  ): Promise<UsageArchiveStatus> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return verifyDemoUsageArchive(runId);
-    }
-    return runUsageArchiveAction(base, runId, 'verify', managementKey, signal, undefined, options);
-  },
-
-  deleteUsageArchive: async (
-    base: string,
-    runId: string,
-    managementKey?: string,
-    signal?: AbortSignal,
-    options?: UsageArchiveActionOptions
-  ): Promise<UsageArchiveStatus> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return deleteDemoUsageArchive(runId);
-    }
-    return runUsageArchiveAction(base, runId, 'delete', managementKey, signal, undefined, options);
-  },
-
-  cancelUsageArchive: async (
-    base: string,
-    runId: string,
-    managementKey?: string,
-    signal?: AbortSignal
-  ): Promise<UsageArchiveStatus> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return cancelDemoUsageArchive(runId);
-    }
-    return runUsageArchiveAction(base, runId, 'cancel', managementKey, signal);
-  },
-
-  probeUsageMaintenance: async (
-    base: string,
-    managementKey?: string,
-    signal?: AbortSignal
-  ): Promise<void> => {
-    if (__DEMO_SITE__ && isDemoMode()) return;
-    return withUsageServiceError(async () => {
-      const response = await axios.head(buildUrl(base, '/v0/management/usage/maintenance'), {
-        timeout: USAGE_SERVICE_TIMEOUT_MS,
-        headers: authHeaders(managementKey),
-        signal,
-      });
-      if (response.status !== 200 && response.status !== 204) {
-        const error = new Error(
-          'This Manager Server does not support usage maintenance.'
-        ) as UsageServiceApiError;
-        error.status = response.status;
-        error.code = 'usage_archive_unavailable';
-        throw error;
+      const normalized = normalizeCredentialHistoryStatus(response.data);
+      if (!normalized) {
+        throw createCredentialHistoryApiError(
+          'Invalid credential history response',
+          response.status
+        );
       }
+      return normalized;
     });
   },
 
-  getUsageMaintenance: async (
+  confirmCredentialHistory: async (
+    base: string,
+    request: CredentialHistoryActionRequest,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<CredentialHistoryActionResponse> => {
+    return withUsageServiceError(async () => {
+      if (!isValidCredentialHistoryActionRequest(request)) {
+        throw createCredentialHistoryApiError('Invalid credential history action request', 400);
+      }
+      return postCredentialHistoryAction(
+        base,
+        '/usage-service/credential-history/confirm',
+        { id: request.id.trim(), revision: request.revision },
+        managementKey,
+        signal
+      );
+    });
+  },
+
+  revokeCredentialHistory: async (
+    base: string,
+    request: CredentialHistoryActionRequest,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<CredentialHistoryActionResponse> => {
+    return withUsageServiceError(async () => {
+      if (!isValidCredentialHistoryActionRequest(request)) {
+        throw createCredentialHistoryApiError('Invalid credential history action request', 400);
+      }
+      return postCredentialHistoryAction(
+        base,
+        '/usage-service/credential-history/revoke',
+        { id: request.id.trim(), revision: request.revision },
+        managementKey,
+        signal
+      );
+    });
+  },
+
+  rescanCredentialHistory: async (
     base: string,
     managementKey?: string,
     signal?: AbortSignal
-  ): Promise<UsageMaintenanceStatus> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoUsageMaintenance();
-    }
-    return withUsageServiceError(async () => {
-      const response = await axios.get<UsageMaintenanceStatus>(
-        buildUrl(base, '/v0/management/usage/maintenance'),
-        {
-          timeout: USAGE_SERVICE_TIMEOUT_MS,
-          headers: authHeaders(managementKey),
-          signal,
-        }
-      );
-      return response.data;
-    });
+  ): Promise<CredentialHistoryActionResponse> => {
+    return withUsageServiceError(async () =>
+      postCredentialHistoryAction(
+        base,
+        '/usage-service/credential-history/rescan',
+        {},
+        managementKey,
+        signal
+      )
+    );
   },
 };
 
@@ -4122,10 +3850,6 @@ export const dashboardApi = {
     managementKey: string | undefined,
     params: DashboardSummaryParams
   ): Promise<DashboardSummaryResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoDashboardSummary();
-    }
-
     return withUsageServiceError(async () => {
       const query: Record<string, number> = {
         today_start_ms: params.todayStartMs,
@@ -4134,7 +3858,7 @@ export const dashboardApi = {
       if (params.topModels !== undefined) query.top_models = params.topModels;
       if (params.recentFailures !== undefined) query.recent_failures = params.recentFailures;
 
-      const response = await axios.get<DashboardSummaryResponse>(
+      const response = await usageAxios.get<DashboardSummaryResponse>(
         buildUrl(base, '/v0/management/dashboard/summary'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -4154,12 +3878,8 @@ export const monitoringAnalyticsApi = {
     params: { days?: number; limit?: number } = {},
     signal?: AbortSignal
   ): Promise<UsageHeaderSnapshotsResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoHeaderSnapshots();
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.get<UsageHeaderSnapshotsResponse>(
+      const response = await usageAxios.get<UsageHeaderSnapshotsResponse>(
         buildUrl(base, '/v0/management/monitoring/header-snapshots'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -4177,12 +3897,8 @@ export const monitoringAnalyticsApi = {
     request: MonitoringAccountHistoryRequest,
     signal?: AbortSignal
   ): Promise<MonitoringAccountHistoryResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoAccountHistory(request);
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.post<MonitoringAccountHistoryResponse>(
+      const response = await usageAxios.post<MonitoringAccountHistoryResponse>(
         buildUrl(base, '/v0/management/monitoring/account-history'),
         request,
         {
@@ -4200,12 +3916,8 @@ export const monitoringAnalyticsApi = {
     request: MonitoringAccountWindowUsageRequest,
     signal?: AbortSignal
   ): Promise<MonitoringAccountWindowUsageResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoAccountWindowUsage(request);
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.post<MonitoringAccountWindowUsageResponse>(
+      const response = await usageAxios.post<MonitoringAccountWindowUsageResponse>(
         buildUrl(base, '/v0/management/monitoring/account-window-usage'),
         request,
         {
@@ -4223,12 +3935,8 @@ export const monitoringAnalyticsApi = {
     request: MonitoringAnalyticsRequest,
     signal?: AbortSignal
   ): Promise<MonitoringAnalyticsResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return getDemoMonitoringAnalytics(request);
-    }
-
     return withUsageServiceError(async () => {
-      const response = await axios.post<MonitoringAnalyticsResponse>(
+      const response = await usageAxios.post<MonitoringAnalyticsResponse>(
         buildUrl(base, '/v0/management/monitoring/analytics'),
         request,
         {
@@ -4240,6 +3948,82 @@ export const monitoringAnalyticsApi = {
       return response.data;
     });
   },
+  getAnalyticsCube: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsCubeRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsCubeResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsCubeResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/cube'),
+        request,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+  getAnalyticsClients: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsClientsRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsClientsResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsClientsResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/clients'),
+        request,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+  getAnalyticsTelemetry: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsTelemetryRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsTelemetryResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsTelemetryResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/telemetry'),
+        request,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      const data = response.data;
+      return {
+        ...data,
+        buckets: Array.isArray(data.buckets)
+          ? data.buckets.map((bucket) => ({
+              ...bucket,
+              client_canceled_499:
+                typeof bucket.client_canceled_499 === 'number' &&
+                Number.isFinite(bucket.client_canceled_499)
+                  ? bucket.client_canceled_499
+                  : 0,
+            }))
+          : [],
+        substitution_pairs: Array.isArray(data.substitution_pairs)
+          ? data.substitution_pairs.map((pair) => ({
+              ...pair,
+              is_variant_suffix: Boolean(pair.is_variant_suffix),
+            }))
+          : [],
+      };
+    });
+  },
 };
 
 export const accountQuotaSnapshotApi = {
@@ -4249,19 +4033,8 @@ export const accountQuotaSnapshotApi = {
     entries: AccountQuotaSnapshotWriteEntry[],
     signal?: AbortSignal
   ): Promise<AccountQuotaSnapshotWriteResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      return {
-        observed_at_ms: Date.now(),
-        items: entries.map((entry) => ({
-          row_key: entry.row_key,
-          account_key: entry.row_key ?? '',
-          provider: entry.provider,
-          inserted_count: entry.windows.length,
-        })),
-      };
-    }
     return withUsageServiceError(async () => {
-      const response = await axios.post<AccountQuotaSnapshotWriteResponse>(
+      const response = await usageAxios.post<AccountQuotaSnapshotWriteResponse>(
         buildUrl(base, '/v0/management/quota-snapshots'),
         { entries },
         {
@@ -4277,32 +4050,30 @@ export const accountQuotaSnapshotApi = {
     base: string,
     managementKey: string | undefined,
     accounts: AccountQuotaSnapshotQueryAccount[],
-    options: { nowMs?: number; includeInactive?: boolean; latestOnly?: boolean } = {},
+    options: {
+      nowMs?: number;
+      includeInactive?: boolean;
+      includePreviousPeriodEvidence?: boolean;
+    } = {},
     signal?: AbortSignal
   ): Promise<AccountQuotaSnapshotQueryResponse> => {
-    if (__DEMO_SITE__ && isDemoMode()) {
-      const generatedAtMs = options.nowMs ?? Date.now();
-      return {
-        generated_at_ms: generatedAtMs,
-        items: accounts.map((account) => ({
-          row_key: account.row_key,
-          account_key: account.row_key,
-          provider: account.provider,
-          windows: buildDemoAccountQuotaSnapshotWindows(account, generatedAtMs).filter(
-            (window) => options.includeInactive || window.availability !== 'inactive'
-          ),
-        })),
-      };
-    }
     return withUsageServiceError(async () => {
-      const response = await axios.post<AccountQuotaSnapshotQueryResponse>(
+      const payload: {
+        accounts: AccountQuotaSnapshotQueryAccount[];
+        now_ms?: number;
+        include_inactive?: boolean;
+        include_previous_period_evidence?: boolean;
+      } = {
+        accounts,
+        now_ms: options.nowMs,
+        include_inactive: options.includeInactive,
+      };
+      if (options.includePreviousPeriodEvidence !== undefined) {
+        payload.include_previous_period_evidence = options.includePreviousPeriodEvidence;
+      }
+      const response = await usageAxios.post<AccountQuotaSnapshotQueryResponse>(
         buildUrl(base, '/v0/management/quota-snapshots/query'),
-        {
-          accounts,
-          now_ms: options.nowMs,
-          include_inactive: options.includeInactive,
-          ...(options.latestOnly ? { latest_only: true } : {}),
-        },
+        payload,
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),

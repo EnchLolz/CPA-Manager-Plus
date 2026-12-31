@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -39,7 +40,7 @@ func TestRunGeneratesAdminKey(t *testing.T) {
 
 func TestRunUsesProvidedAdminKeyWithoutEchoingIt(t *testing.T) {
 	dbPath := newCommandTestDB(t)
-	const adminKey = "cpamp_from_cli"
+	const adminKey = "cpamp_FromCli_ResetKey_2026!"
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
@@ -94,7 +95,7 @@ func TestRunRejectsUnrelatedSQLiteDBWithoutMigratingIt(t *testing.T) {
 	var stderr bytes.Buffer
 
 	err = Run(context.Background(), []string{"--db-path", dbPath}, &stdout, &stderr)
-	if err == nil || !strings.Contains(err.Error(), "does not look like a CPA Manager Plus") {
+	if err == nil || !strings.Contains(err.Error(), "does not look like a CPAMP") {
 		t.Fatalf("err = %v", err)
 	}
 	requireNoManagerTables(t, dbPath)
@@ -118,7 +119,7 @@ func TestRunRejectsActiveManagerWithoutChangingAdminKey(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = databaseLock.Close() })
 
-	const replacementKey = "cpamp_replacement"
+	const replacementKey = "cpamp_ReplacementKey_2026!"
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	err = Run(context.Background(), []string{"--db-path", dbPath, "--admin-key", replacementKey}, &stdout, &stderr)
@@ -130,6 +131,48 @@ func TestRunRejectsActiveManagerWithoutChangingAdminKey(t *testing.T) {
 	}
 	requireAdminKeyVerifies(t, dbPath, "cpamp_old")
 	requireAdminKeyDoesNotVerify(t, dbPath, replacementKey)
+}
+
+// TestRunRejectsAnInvalidLockFileWithoutBlamingARunningServer pins the lock
+// classification: only real contention may advise stopping Manager Server. A
+// symlinked ownership marker is a filesystem/identity fault, so the command must
+// name that instead of sending the operator to look for a running server.
+func TestRunRejectsAnInvalidLockFileWithoutBlamingARunningServer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires privileges on Windows")
+	}
+	dbPath := newCommandTestDB(t)
+	lockPath := dbPath + ".manager.lock"
+	decoy := filepath.Join(t.TempDir(), "decoy.lock")
+	if err := os.WriteFile(decoy, nil, 0o600); err != nil {
+		t.Fatalf("write decoy lock: %v", err)
+	}
+	if err := os.Symlink(decoy, lockPath); err != nil {
+		t.Fatalf("symlink lock: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(lockPath) })
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	err := Run(context.Background(), []string{"--db-path", dbPath, "--admin-key", "cpamp_replacement"}, &stdout, &stderr)
+	if err == nil {
+		t.Fatalf("run with a symlinked lock succeeded")
+	}
+	if !errors.Is(err, processlock.ErrInvalidLockFile) {
+		t.Fatalf("err = %v, want the wrapped processlock invalid-marker error", err)
+	}
+	if strings.Contains(err.Error(), "stop Manager Server") {
+		t.Fatalf("invalid lock file was reported as a running server: %v", err)
+	}
+	if !strings.Contains(err.Error(), "validation") {
+		t.Fatalf("err = %v, want the invalid-marker explanation", err)
+	}
+	if !strings.Contains(err.Error(), "admin reset") {
+		t.Fatalf("err = %v, want the command name", err)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("stdout = %q, want no success output", stdout.String())
+	}
 }
 
 func newCommandTestDB(t testing.TB) string {

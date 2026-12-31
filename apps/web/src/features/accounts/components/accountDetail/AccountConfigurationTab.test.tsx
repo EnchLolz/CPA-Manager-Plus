@@ -1,6 +1,8 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi, type Mock } from 'vitest';
 import { Input } from '@/components/ui/Input';
+import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
+import { DrawerEmptyBox } from '@/components/common/WorkspaceDrawer';
 import { CoolingPolicySelect } from '@/components/providers/CoolingPolicySelect';
 import type { AccountRow } from '@/features/accounts/model/accountRows';
 import type { UseAuthFileConfigurationEditorResult } from '@/features/authFiles/hooks/useAuthFileConfigurationEditor';
@@ -22,7 +24,8 @@ vi.mock('react-i18next', async (importOriginal) => {
   return {
     ...actual,
     useTranslation: () => ({
-      t: (key: string) => key,
+      t: (key: string, options?: { count?: number }) =>
+        key === 'oauth_model_alias.model_count' ? `${key}:${options?.count}` : key,
     }),
   };
 });
@@ -53,9 +56,11 @@ const makeDraft = (
   note: '',
   headersText: '',
   excludedModelsText: '',
+  modelAliases: [],
   disableCooling: 'inherit',
   requestRetry: '',
   websockets: false,
+  useSiwc: false,
   xaiRoutingMode: 'grok-build',
   baseUrl: '',
   cloakMode: '',
@@ -119,14 +124,15 @@ const makeEditor = (
 const renderTab = (
   row: AccountRow,
   editor: UseAuthFileConfigurationEditorResult,
-  onCopyText = vi.fn()
+  onCopyText = vi.fn(),
+  disableControls = false
 ): ReactTestRenderer => {
   let renderer!: ReactTestRenderer;
   act(() => {
     renderer = create(
       <AccountConfigurationTab
         row={row}
-        disableControls={false}
+        disableControls={disableControls}
         editor={editor}
         onCopyText={onCopyText}
       />
@@ -202,6 +208,7 @@ describe('AccountConfigurationTab', () => {
     ).toBe(true);
     expect(text).toContain('auth_files.websockets_label');
     expect(text).not.toContain('ai_providers.claude_cloak_mode_label');
+    expect(text).not.toContain('auth_files.use_siwc_label');
   });
 
   it('shows Claude cloak controls without xAI or websocket fields', () => {
@@ -212,6 +219,221 @@ describe('AccountConfigurationTab', () => {
     expect(text).toContain('accounts.config_tool_prefix_disabled');
     expect(text).not.toContain('accounts.config_xai_route_mode');
     expect(text).not.toContain('auth_files.websockets_label');
+    expect(text).not.toContain('auth_files.use_siwc_label');
+  });
+
+  it('disables enabling use_siwc on unbound Codex credentials and shows binding guidance', () => {
+    const unboundRow = makeRow('codex', {
+      raw: {
+        name: 'credential.json',
+        type: 'codex',
+        provider: 'codex',
+        siwc_bind_supported: true,
+        siwc_bound: false,
+      },
+    });
+    const unboundEditor = makeEditor('codex', makeDraft({ useSiwc: false }));
+    const renderer = renderTab(unboundRow, unboundEditor);
+    const text = readText(renderer.toJSON());
+
+    expect(text).toContain('auth_files.use_siwc_label');
+    expect(text).toContain('auth_files.use_siwc_requires_bind');
+    expect(text).not.toContain('auth_files.use_siwc_hint');
+
+    const siwcSwitch = renderer.root
+      .findAllByType(ToggleSwitch)
+      .find((node) => node.props.ariaLabel === 'auth_files.use_siwc_label');
+    expect(siwcSwitch).toBeDefined();
+    expect(siwcSwitch?.props.checked).toBe(false);
+    expect(siwcSwitch?.props.disabled).toBe(true);
+    act(() => renderer.unmount());
+  });
+
+  it('allows turning off a misconfigured use_siwc=true on an unbound Codex credential', () => {
+    const unboundRow = makeRow('codex', {
+      raw: {
+        name: 'credential.json',
+        type: 'codex',
+        provider: 'codex',
+        siwc_bind_supported: true,
+        siwc_bound: false,
+      },
+    });
+    const codexEditor = makeEditor('codex', makeDraft({ useSiwc: true }));
+    const codexRenderer = renderTab(unboundRow, codexEditor);
+    const codexText = readText(codexRenderer.toJSON());
+
+    expect(codexText).toContain('auth_files.use_siwc_label');
+    expect(codexText).toContain('auth_files.use_siwc_hint');
+
+    const siwcSwitch = codexRenderer.root
+      .findAllByType(ToggleSwitch)
+      .find((node) => node.props.ariaLabel === 'auth_files.use_siwc_label');
+    expect(siwcSwitch).toBeDefined();
+    expect(siwcSwitch?.props.checked).toBe(true);
+    expect(siwcSwitch?.props.disabled).toBe(false);
+
+    act(() => siwcSwitch!.props.onChange(false));
+    expect(codexEditor.updateField).toHaveBeenCalledWith('useSiwc', false);
+
+    const afterOffEditor = makeEditor('codex', makeDraft({ useSiwc: false }));
+    act(() =>
+      codexRenderer.update(
+        <AccountConfigurationTab
+          row={unboundRow}
+          disableControls={false}
+          editor={afterOffEditor}
+          onCopyText={vi.fn()}
+        />
+      )
+    );
+    const afterOffSwitch = codexRenderer.root
+      .findAllByType(ToggleSwitch)
+      .find((node) => node.props.ariaLabel === 'auth_files.use_siwc_label');
+    expect(afterOffSwitch?.props.disabled).toBe(true);
+    expect(readText(codexRenderer.toJSON())).toContain('auth_files.use_siwc_requires_bind');
+    act(() => codexRenderer.unmount());
+  });
+
+  it('allows bound Codex credentials to toggle use_siwc freely and hides unsupported credentials', () => {
+    const boundRow = makeRow('codex', {
+      raw: {
+        name: 'credential.json',
+        type: 'codex',
+        provider: 'codex',
+        siwc_bind_supported: true,
+        siwc_bound: true,
+      },
+    });
+    const boundEditor = makeEditor('codex', makeDraft({ useSiwc: false }));
+    const boundRenderer = renderTab(boundRow, boundEditor);
+    const boundText = readText(boundRenderer.toJSON());
+
+    expect(boundText).toContain('auth_files.use_siwc_label');
+    expect(boundText).toContain('auth_files.use_siwc_hint');
+    expect(boundText).not.toContain('auth_files.use_siwc_requires_bind');
+
+    const siwcSwitch = boundRenderer.root
+      .findAllByType(ToggleSwitch)
+      .find((node) => node.props.ariaLabel === 'auth_files.use_siwc_label');
+    expect(siwcSwitch?.props.disabled).toBe(false);
+
+    act(() => siwcSwitch!.props.onChange(true));
+    expect(boundEditor.updateField).toHaveBeenCalledWith('useSiwc', true);
+    act(() => boundRenderer.unmount());
+
+    const unsupportedCodexRow = makeRow('codex', {
+      raw: {
+        name: 'codex-apikey.json',
+        type: 'codex',
+        provider: 'codex',
+        siwc_bind_supported: false,
+      },
+    });
+    const unsupportedCodexRenderer = renderTab(unsupportedCodexRow, makeEditor('codex'));
+    const unsupportedText = readText(unsupportedCodexRenderer.toJSON());
+    expect(unsupportedText).toContain('auth_files.websockets_label');
+    expect(unsupportedText).not.toContain('auth_files.use_siwc_label');
+    act(() => unsupportedCodexRenderer.unmount());
+
+    const geminiRenderer = renderTab(makeRow('gemini'), makeEditor('gemini'));
+    expect(readText(geminiRenderer.toJSON())).not.toContain('auth_files.use_siwc_label');
+    act(() => geminiRenderer.unmount());
+  });
+
+  it('prefers fresh state.authFile metadata over stale row.raw and handles invalid and pre-v8 SIWC states', () => {
+    // Fresh state.authFile overrides stale row.raw (e.g., list refresh failed after save).
+    const staleRow = makeRow('codex', {
+      raw: {
+        name: 'credential.json',
+        type: 'codex',
+        provider: 'codex',
+        siwc_bind_supported: true,
+        siwc_bound: false,
+      },
+    });
+    const freshEditor = makeEditor('codex', makeDraft({ useSiwc: false }));
+    freshEditor.state = {
+      ...freshEditor.state!,
+      authFile: {
+        name: 'credential.json',
+        type: 'codex',
+        siwc_bind_supported: true,
+        siwc_bound: true,
+      },
+    };
+    const freshRenderer = renderTab(staleRow, freshEditor);
+    const freshSwitch = freshRenderer.root
+      .findAllByType(ToggleSwitch)
+      .find((node) => node.props.ariaLabel === 'auth_files.use_siwc_label');
+    expect(freshSwitch?.props.disabled).toBe(false);
+    act(() => freshRenderer.unmount());
+
+    // Invalid SIWC credential: use_siwc=true stays toggleable OFF; bound use_siwc=false stays toggleable ON.
+    const invalidActiveRow = makeRow('codex', {
+      raw: {
+        name: 'codex-invalid.json',
+        type: 'codex',
+        provider: 'codex',
+        siwc_bind_supported: true,
+        siwc_bound: false,
+        siwc_status: 'invalid',
+        use_siwc: true,
+      },
+    });
+    const invalidActiveEditor = makeEditor('codex', makeDraft({ useSiwc: true }));
+    const invalidActiveRenderer = renderTab(invalidActiveRow, invalidActiveEditor);
+    const invalidActiveSwitch = invalidActiveRenderer.root
+      .findAllByType(ToggleSwitch)
+      .find((node) => node.props.ariaLabel === 'auth_files.use_siwc_label');
+    expect(invalidActiveSwitch?.props.checked).toBe(true);
+    expect(invalidActiveSwitch?.props.disabled).toBe(false);
+    act(() => invalidActiveSwitch!.props.onChange(false));
+    expect(invalidActiveEditor.updateField).toHaveBeenCalledWith('useSiwc', false);
+    act(() => invalidActiveRenderer.unmount());
+
+    const invalidBoundOffRow = makeRow('codex', {
+      raw: {
+        name: 'codex-invalid-bound.json',
+        type: 'codex',
+        provider: 'codex',
+        siwc_bind_supported: true,
+        siwc_bound: true,
+        siwc_status: 'invalid',
+        use_siwc: false,
+      },
+    });
+    const invalidBoundOffEditor = makeEditor('codex', makeDraft({ useSiwc: false }));
+    const invalidBoundOffRenderer = renderTab(invalidBoundOffRow, invalidBoundOffEditor);
+    const invalidBoundOffSwitch = invalidBoundOffRenderer.root
+      .findAllByType(ToggleSwitch)
+      .find((node) => node.props.ariaLabel === 'auth_files.use_siwc_label');
+    expect(invalidBoundOffSwitch?.props.checked).toBe(false);
+    expect(invalidBoundOffSwitch?.props.disabled).toBe(false);
+    act(() => invalidBoundOffRenderer.unmount());
+
+    // Pre-v8 CPA omits siwc_bind_supported: hide switch when off, keep disable recovery when on.
+    const preV8Row = makeRow('codex', {
+      raw: {
+        name: 'codex-prev8.json',
+        type: 'codex',
+        provider: 'codex',
+      },
+    });
+    const preV8OffRenderer = renderTab(preV8Row, makeEditor('codex', makeDraft({ useSiwc: false })));
+    expect(readText(preV8OffRenderer.toJSON())).not.toContain('auth_files.use_siwc_label');
+    act(() => preV8OffRenderer.unmount());
+
+    const preV8OnEditor = makeEditor('codex', makeDraft({ useSiwc: true }));
+    const preV8OnRenderer = renderTab(preV8Row, preV8OnEditor);
+    const preV8OnSwitch = preV8OnRenderer.root
+      .findAllByType(ToggleSwitch)
+      .find((node) => node.props.ariaLabel === 'auth_files.use_siwc_label');
+    expect(preV8OnSwitch?.props.checked).toBe(true);
+    expect(preV8OnSwitch?.props.disabled).toBe(false);
+    act(() => preV8OnSwitch!.props.onChange(false));
+    expect(preV8OnEditor.updateField).toHaveBeenCalledWith('useSiwc', false);
+    act(() => preV8OnRenderer.unmount());
   });
 
   it('keeps primary save and reset actions at the top of the hierarchy', () => {
@@ -352,6 +574,40 @@ describe('AccountConfigurationTab', () => {
     expect(text).not.toContain('common.save');
   });
 
+  it.each(['custom', null] as const)(
+    'keeps the exclusion list read-only for unrecognized CPA version %j while other fields stay editable',
+    (serverVersion) => {
+      mockAuthState.serverVersion = serverVersion;
+      try {
+        const renderer = renderTab(makeRow(), makeEditor('codex'));
+        const excluded = renderer.root.findByProps({
+          'aria-label': 'auth_files.excluded_models_label',
+        });
+        const headers = renderer.root.findByProps({ 'aria-label': 'auth_files.headers_label' });
+        expect(excluded.props.disabled).toBe(true);
+        expect(headers.props.disabled).toBe(false);
+      } finally {
+        mockAuthState.serverVersion = null;
+      }
+    }
+  );
+
+  it.each(['v8.0.32', 'v8.0.55', 'v8.0.32-0-gabc1234', 'v8.0.33-0-gabc1234'] as const)(
+    'keeps the exclusion list editable on CPA %s',
+    (serverVersion) => {
+      mockAuthState.serverVersion = serverVersion;
+      try {
+        const renderer = renderTab(makeRow(), makeEditor('codex'));
+        const excluded = renderer.root.findByProps({
+          'aria-label': 'auth_files.excluded_models_label',
+        });
+        expect(excluded.props.disabled).toBe(false);
+      } finally {
+        mockAuthState.serverVersion = null;
+      }
+    }
+  );
+
   it.each([
     ['v8.0.32', null],
     ['v8.0.33', 'accounts.config_excluded_models_override_hint'],
@@ -371,4 +627,145 @@ describe('AccountConfigurationTab', () => {
       mockAuthState.serverVersion = null;
     }
   });
+  it('shows the alias empty state and an add action', () => {
+    const renderer = renderTab(makeRow(), makeEditor('codex'));
+    const emptyBox = renderer.root
+      .findAllByType(DrawerEmptyBox)
+      .find((node) => node.props.children === 'accounts.config_model_aliases_empty');
+    expect(emptyBox).toBeDefined();
+    expect(readText(renderer.toJSON())).not.toContain('oauth_model_alias.model_count');
+    const addButton = renderer.root
+      .findAllByType('button')
+      .find((button) => button.props['aria-label'] === 'accounts.config_model_alias_add');
+    expect(addButton?.props.disabled).toBe(false);
+  });
+
+  it('displays, adds, edits, and removes per-credential model aliases', () => {
+    const draft = makeDraft({
+      modelAliases: [
+        { name: 'gpt-5-codex', alias: 'gpt-5', displayName: 'GPT-5', fork: true, forceMapping: true },
+      ],
+    });
+    const editor = makeEditor('codex', draft);
+    const renderer = renderTab(makeRow('codex'), editor);
+    expect(readText(renderer.toJSON())).toContain('oauth_model_alias.model_count:1');
+    expect(renderer.root.findAllByProps({ 'data-model-alias-row': 0 })).toHaveLength(1);
+
+    const nameInputs = renderer.root
+      .findAllByType(Input)
+      .filter((input) => String(input.props.label ?? '').startsWith('accounts.config_model_alias_name_label'));
+    expect(nameInputs).toHaveLength(1);
+    expect(nameInputs[0].props.value).toBe('gpt-5-codex');
+    const aliasInputs = renderer.root
+      .findAllByType(Input)
+      .filter((input) => String(input.props.label ?? '').startsWith('accounts.config_model_alias_alias_label'));
+    expect(aliasInputs[0].props.value).toBe('gpt-5');
+    const displayNameInput = renderer.root.findAllByType(Input).find(
+      (input) => input.props.label === 'accounts.config_model_alias_display_name_label'
+    );
+    expect(displayNameInput?.props.value).toBe('GPT-5');
+    const aliasSwitches = renderer.root
+      .findAllByType(ToggleSwitch)
+      .filter((toggle) => String(toggle.props.ariaLabel ?? '').startsWith('accounts.config_model_alias_'));
+    expect(aliasSwitches).toHaveLength(2);
+    expect(aliasSwitches[1].props.checked).toBe(true);
+    expect(aliasSwitches[0].props.checked).toBe(true);
+    act(() => aliasSwitches[0].props.onChange(false));
+    expect(editor.updateField).toHaveBeenCalledWith('modelAliases', [
+      { name: 'gpt-5-codex', alias: 'gpt-5', displayName: 'GPT-5', fork: false, forceMapping: true },
+    ]);
+
+    act(() => nameInputs[0].props.onChange({ target: { value: 'gpt-5-mini' } }));
+    expect(editor.updateField).toHaveBeenCalledWith('modelAliases', [
+      { name: 'gpt-5-mini', alias: 'gpt-5', displayName: 'GPT-5', fork: true, forceMapping: true },
+    ]);
+
+    const addButton = renderer.root
+      .findAllByType('button')
+      .find((button) => button.props['aria-label'] === 'accounts.config_model_alias_add');
+    expect(addButton).toBeDefined();
+    act(() => addButton!.props.onClick());
+    expect(editor.updateField).toHaveBeenLastCalledWith('modelAliases', [
+      { name: 'gpt-5-codex', alias: 'gpt-5', displayName: 'GPT-5', fork: true, forceMapping: true },
+      expect.objectContaining({
+        name: '',
+        alias: '',
+        displayName: '',
+        fork: false,
+        forceMapping: false,
+        rowKey: expect.any(String),
+      }),
+    ]);
+
+    const removeButton = renderer.root
+      .findAllByType('button')
+      .find((button) => button.props['aria-label'] === 'auth_files.model_alias_remove 1');
+    expect(removeButton).toBeDefined();
+    act(() => removeButton!.props.onClick());
+    expect(editor.updateField).toHaveBeenLastCalledWith('modelAliases', []);
+  });
+
+  it.each(['read-only', 'disconnected', 'administratively disabled'] as const)(
+    'preserves alias control availability when %s',
+    (condition) => {
+      const editor = makeEditor(
+        'codex',
+        makeDraft({
+          modelAliases: [
+            { name: 'source', alias: 'alias', displayName: 'Display', fork: false, forceMapping: false },
+          ],
+        })
+      );
+      editor.sharedSourceReadOnly = condition === 'read-only';
+      const renderer = renderTab(
+        makeRow('codex', { disabled: condition === 'administratively disabled' }),
+        editor,
+        vi.fn(),
+        condition === 'disconnected'
+      );
+      const disabled = condition !== 'administratively disabled';
+      const inputs = renderer.root.findAllByType(Input).filter((input) =>
+        String(input.props.label ?? '').startsWith('accounts.config_model_alias_')
+      );
+      expect(inputs).toHaveLength(3);
+      expect(inputs.every((input) => input.props.disabled === disabled)).toBe(true);
+      const aliasSwitches = renderer.root
+        .findAllByType(ToggleSwitch)
+        .filter((toggle) => String(toggle.props.ariaLabel ?? '').startsWith('accounts.config_model_alias_'));
+      expect(aliasSwitches).toHaveLength(2);
+      expect(aliasSwitches.every((toggle) => toggle.props.disabled === disabled)).toBe(true);
+      for (const label of ['accounts.config_model_alias_add', 'auth_files.model_alias_remove 1']) {
+        const button = renderer.root
+          .findAllByType('button')
+          .find((node) => node.props['aria-label'] === label);
+        expect(button).toBeDefined();
+        expect(button?.props.disabled).toBe(disabled);
+      }
+    }
+  );
+
+
+  it('assigns distinct stable row keys to newly added model aliases', () => {
+    const draft = makeDraft({ modelAliases: [] });
+    const editor = makeEditor('codex', draft);
+    editor.draft = draft;
+    editor.state = { ...editor.state!, draft, originalDraft: draft };
+    const renderer = renderTab(makeRow('codex'), editor);
+    const addButton = renderer.root
+      .findAllByType('button')
+      .find((button) => button.props['aria-label'] === 'accounts.config_model_alias_add')!;
+
+    act(() => addButton.props.onClick());
+    act(() => addButton.props.onClick());
+    const added = (editor.updateField as Mock).mock.calls
+      .filter(([field]) => field === 'modelAliases')
+      .map(([, value]) => value as Array<{ rowKey?: string }>);
+    const firstRowKey = added[0]?.[0]?.rowKey;
+    const secondRowKey = added[1]?.[0]?.rowKey;
+    expect(firstRowKey).toBeTruthy();
+    expect(secondRowKey).toBeTruthy();
+    expect(secondRowKey).not.toBe(firstRowKey);
+  });
+
+
 });

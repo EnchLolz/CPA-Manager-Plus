@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -20,6 +22,9 @@ const (
 	candidateRowsPerSource           = 8
 	LegacySnapshotMigrationName      = "quota_snapshot_lifecycle_v1"
 	LegacySnapshotOfflineErrorMarker = "legacy quota observation group exceeds safe batch limit"
+	// PreviousCycleOverlapJitterMS matches the lifecycle reader's tolerance for
+	// adjacent cycle boundary skew when selecting a closed previous cycle.
+	PreviousCycleOverlapJitterMS = quotaPreviousCycleOverlapJitterMS
 )
 
 var ErrLegacySnapshotGroupTooLarge = errors.New("legacy quota observation group exceeds online batch limit")
@@ -49,21 +54,71 @@ type CyclePlanEvidence struct {
 	PlanTypes        []string
 }
 
+type EligibleClosedCycleQuery struct {
+	WindowID                int64
+	CanonicalCurrentStartMS int64
+	ExcludeProviderCycleKey string
+	ValidFromMS             *int64
+	ValidUntilMS            *int64
+}
+
 type Repository interface {
 	InsertObservationWrites(ctx context.Context, writes []model.AccountQuotaObservationWrite) error
 	ListCandidates(ctx context.Context, accountKey, provider string, limit int) ([]model.AccountQuotaSnapshot, error)
-	ListRecentCandidates(ctx context.Context, accountKey, provider string, limit int) ([]model.AccountQuotaSnapshot, error)
+	ListCandidatesBounded(ctx context.Context, accountKey, provider string, minObservedMS, maxObservedMS *int64, limit int) ([]model.AccountQuotaSnapshot, error)
 	ListWindowStates(ctx context.Context, accountKey, provider string) ([]model.AccountQuotaWindowState, error)
+	ListWindowStatesAsOf(ctx context.Context, accountKey, provider string, minObservedMS, maxObservedMS *int64) ([]model.AccountQuotaWindowState, error)
 	ListLegacyCodexWorkspaceWindowStates(ctx context.Context, accountKey, provider string) ([]model.AccountQuotaWindowState, error)
 	ListCyclePlanEvidence(ctx context.Context, cycleIDs []int64) (map[int64]CyclePlanEvidence, error)
+	ListEligibleClosedCyclesByWindow(ctx context.Context, queries []EligibleClosedCycleQuery) (map[int64]model.AccountQuotaCycle, error)
+	ProjectQuotaWindows(ctx context.Context, queries []QuotaProjectionQuery) (map[QuotaProjectionQuery]QuotaProjection, error)
+	ProjectQuotaWindowsWithOptions(ctx context.Context, queries []QuotaProjectionQuery, opts QuotaProjectionOptions) (map[QuotaProjectionQuery]QuotaProjection, error)
+	LatestCompleteObservationAtByInventoryScope(ctx context.Context, accountKey, provider string) (map[string]int64, error)
+	LatestCompleteObservationAtByInventoryScopeBounded(ctx context.Context, accountKey, provider string, minObservedMS, maxObservedMS *int64) (map[string]int64, error)
 }
 
 type repository struct {
-	db *sql.DB
+	db                   *sql.DB
+	canonicalCache       *canonicalRecoveryCache
+	unassignedIndexMu    sync.RWMutex
+	unassignedIndexReady bool
+	candidateIndexMu     sync.RWMutex
+	candidateIndexReady  bool
 }
 
 func New(db *sql.DB) Repository {
-	return &repository{db: db}
+	return &repository{
+		db:             db,
+		canonicalCache: newCanonicalRecoveryCache(16384),
+	}
+}
+
+func (r *repository) hasUnassignedWindowIndex(ctx context.Context) bool {
+	r.unassignedIndexMu.RLock()
+	ready := r.unassignedIndexReady
+	r.unassignedIndexMu.RUnlock()
+	if ready {
+		return true
+	}
+	if hasQuotaSnapshotUnassignedIndex(ctx, r.db) {
+		r.unassignedIndexMu.Lock()
+		r.unassignedIndexReady = true
+		r.unassignedIndexMu.Unlock()
+		return true
+	}
+	return false
+}
+
+func hasQuotaSnapshotUnassignedIndex(ctx context.Context, db *sql.DB) bool {
+	if db == nil {
+		return false
+	}
+	var name string
+	err := db.QueryRowContext(
+		ctx,
+		`select name from sqlite_master where type = 'index' and name = 'idx_quota_snapshots_unassigned_window_observed'`,
+	).Scan(&name)
+	return err == nil && name != ""
 }
 
 // ScopeFingerprint returns the canonical identity for one provider quota
@@ -226,7 +281,7 @@ func loadLegacySnapshots(ctx context.Context, db legacySnapshotRows, suffix stri
 		boundary_accuracy, cycle_start_ms, cycle_end_ms, duration_seconds,
 		used_percent, remaining_percent, used_value, limit_value,
 		coalesce(quota_unit, ''), reset_credits_available,
-		coalesce(reset_credits_json, ''), coalesce(plan_type, ''), created_at_ms
+		coalesce(reset_credits_json, ''), coalesce(plan_type, ''), coalesce(window_label, ''), coalesce(description, ''), created_at_ms
 		from account_quota_snapshots `+suffix, args...)
 	if err != nil {
 		return nil, err
@@ -263,6 +318,8 @@ func loadLegacySnapshots(ctx context.Context, db legacySnapshotRows, suffix stri
 			&resetCreditsAvailable,
 			&snapshot.ResetCreditsJSON,
 			&snapshot.PlanType,
+			&snapshot.WindowLabel,
+			&snapshot.Description,
 			&snapshot.CreatedAtMS,
 		); err != nil {
 			return nil, err
@@ -513,71 +570,44 @@ func codexWindowFamilyRole(providerWindowID string) (string, string, bool) {
 }
 
 func (r *repository) ListCandidates(ctx context.Context, accountKey, provider string, limit int) ([]model.AccountQuotaSnapshot, error) {
-	return r.listCandidates(ctx, accountKey, provider, limit, "", "")
+	return r.listCandidates(ctx, accountKey, provider, nil, nil, limit)
 }
 
-func (r *repository) listCandidates(ctx context.Context, accountKey, provider string, limit int, access, extraWhere string, extraArgs ...any) ([]model.AccountQuotaSnapshot, error) {
+func (r *repository) ListCandidatesBounded(
+	ctx context.Context,
+	accountKey, provider string,
+	minObservedMS, maxObservedMS *int64,
+	limit int,
+) ([]model.AccountQuotaSnapshot, error) {
+	return r.listCandidates(ctx, accountKey, provider, minObservedMS, maxObservedMS, limit)
+}
+
+func (r *repository) listCandidates(
+	ctx context.Context,
+	accountKey, provider string,
+	minObservedMS, maxObservedMS *int64,
+	limit int,
+) ([]model.AccountQuotaSnapshot, error) {
 	if limit <= 0 {
 		limit = defaultCandidateLimit
 	}
-	rows, err := r.db.QueryContext(ctx, `with ranked as (
-	select
-		id, coalesce(observation_id, 0) as observation_id,
-		coalesce(logical_window_id, 0) as logical_window_id,
-		coalesce(activation_id, 0) as activation_id,
-		coalesce(cycle_id, 0) as cycle_id,
-		account_key, provider, provider_window_id, window_kind, window_mode,
-		model_scope_kind, coalesce(model_scope_key, '') as model_scope_key,
-		coalesce(model_ids_json, '') as model_ids_json,
-		coalesce(scope_fingerprint, '') as scope_fingerprint,
-		coalesce(content_hash, '') as content_hash,
-		source, coalesce(source_observation_id, '') as source_observation_id, observed_at_ms,
-		boundary_accuracy, cycle_start_ms, cycle_end_ms, duration_seconds,
-		used_percent, remaining_percent, used_value, limit_value,
-		coalesce(quota_unit, '') as quota_unit, reset_credits_available,
-		coalesce(reset_credits_json, '') as reset_credits_json,
-		coalesce(plan_type, '') as plan_type, created_at_ms,
-		case when observation_id is null then 'active' else coalesce((
-			select availability from account_quota_windows window
-			where window.id = account_quota_snapshots.logical_window_id
-		), 'inactive') end as window_availability,
-		row_number() over (
-			partition by coalesce(
-				cast(logical_window_id as text),
-				'legacy:' || provider_window_id || char(0) || model_scope_kind ||
-				char(0) || coalesce(model_scope_key, '') || char(0) ||
-				coalesce(model_ids_json, '')
-			), source
-			order by observed_at_ms desc, id desc
-		) as source_rank
-		from account_quota_snapshots `+access+`
-		where account_key = ? and provider = ?
-			and `+excludeLegacyCodexWorkspaceSnapshotSQL("")+`
-			and (observation_id is null or (
-				logical_window_id is not null and exists (
-					select 1 from account_quota_observations observation
-					where observation.id = account_quota_snapshots.observation_id
-						and observation.lifecycle_applied = 1
-				)
-			))
-			`+extraWhere+`
-	)
-	select
-		id, coalesce(observation_id, 0), coalesce(logical_window_id, 0),
-		coalesce(activation_id, 0), coalesce(cycle_id, 0),
-		account_key, provider, provider_window_id, window_kind, window_mode,
-		model_scope_kind, coalesce(model_scope_key, ''), coalesce(model_ids_json, ''),
-		coalesce(scope_fingerprint, ''), coalesce(content_hash, ''),
-		source, coalesce(source_observation_id, ''), observed_at_ms,
-		boundary_accuracy, cycle_start_ms, cycle_end_ms, duration_seconds,
-		used_percent, remaining_percent, used_value, limit_value,
-		coalesce(quota_unit, ''), reset_credits_available,
-		coalesce(reset_credits_json, ''), coalesce(plan_type, ''), created_at_ms
-	from ranked
-	where source_rank <= ?
-	order by case window_availability when 'active' then 0 when 'pending_absent' then 1 else 2 end,
-		source_rank, observed_at_ms desc, id desc
-	limit ?`, append(append([]any{strings.TrimSpace(accountKey), strings.TrimSpace(provider)}, extraArgs...), candidateRowsPerSource, limit)...)
+	if minObservedMS != nil && maxObservedMS != nil && *minObservedMS > *maxObservedMS {
+		return []model.AccountQuotaSnapshot{}, nil
+	}
+	trimmedAccountKey := strings.TrimSpace(accountKey)
+	trimmedProvider := strings.TrimSpace(provider)
+	indexed, err := r.hasCandidateIndex(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var query string
+	var args []any
+	if indexed {
+		query, args = buildIndexedCandidatesQuery(trimmedAccountKey, trimmedProvider, minObservedMS, maxObservedMS, limit)
+	} else {
+		query, args = buildFallbackCandidatesQuery(trimmedAccountKey, trimmedProvider, minObservedMS, maxObservedMS, limit)
+	}
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -620,6 +650,8 @@ func (r *repository) listCandidates(ctx context.Context, accountKey, provider st
 			&resetCreditsAvailable,
 			&item.ResetCreditsJSON,
 			&item.PlanType,
+			&item.WindowLabel,
+			&item.Description,
 			&item.CreatedAtMS,
 		); err != nil {
 			return nil, err
@@ -690,6 +722,420 @@ func (r *repository) ListCyclePlanEvidence(ctx context.Context, cycleIDs []int64
 		return nil, err
 	}
 	return evidenceByCycle, nil
+}
+
+const closedCycleObservationJoins = `
+	left join account_quota_observations first_obs on first_obs.id = candidate.first_observation_id
+	left join account_quota_observations last_obs on last_obs.id = candidate.last_observation_id`
+
+// The writer sets last_observation_id to the observation that closes a cycle,
+// even when the effective end is backdated. Null references keep legacy rows
+// readable using their effective timestamps alone.
+const closedCycleAsOfFilter = `candidate.actual_start_ms <= ?
+	and (candidate.first_observation_id is null or first_obs.observed_at_ms <= ?)
+	and candidate.actual_end_ms <= ?
+	and (candidate.last_observation_id is null or last_obs.observed_at_ms <= ?)`
+
+func previousCycleModeBarrierSQL(bounded bool) string {
+	var join, observationFilter string
+	if bounded {
+		join = `left join account_quota_observations barrier_obs on barrier_obs.id = barrier.last_observation_id`
+		observationFilter = `and (barrier.last_observation_id is null or barrier_obs.observed_at_ms <= ?)`
+	}
+	return `not exists (
+		select 1 from account_quota_cycles barrier ` + join + `
+		where barrier.activation_id = candidate.activation_id
+			and barrier.end_reason = 'mode_changed'
+			and barrier.actual_end_ms >= candidate.actual_start_ms
+			and barrier.actual_end_ms <= ?
+			` + observationFilter + `
+	)`
+}
+
+func (r *repository) ListEligibleClosedCyclesByWindow(ctx context.Context, queries []EligibleClosedCycleQuery) (map[int64]model.AccountQuotaCycle, error) {
+	unique := make([]EligibleClosedCycleQuery, 0, len(queries))
+	seen := make(map[int64]struct{}, len(queries))
+	for _, query := range queries {
+		if query.WindowID <= 0 || query.CanonicalCurrentStartMS <= 0 {
+			continue
+		}
+		if query.ValidFromMS != nil && query.ValidUntilMS != nil && *query.ValidFromMS > *query.ValidUntilMS {
+			continue
+		}
+		if _, exists := seen[query.WindowID]; exists {
+			continue
+		}
+		seen[query.WindowID] = struct{}{}
+		unique = append(unique, query)
+	}
+	if len(unique) == 0 {
+		return map[int64]model.AccountQuotaCycle{}, nil
+	}
+	sort.Slice(unique, func(i, j int) bool { return unique[i].WindowID < unique[j].WindowID })
+
+	result := make(map[int64]model.AccountQuotaCycle, len(unique))
+	for _, query := range unique {
+		overlapCutoffMS := previousCycleOverlapCutoffMS(query.CanonicalCurrentStartMS)
+		activationJoin := `a.window_id = w.id and a.generation = w.generation`
+		var cycleObservationJoins string
+		bounded := query.ValidUntilMS != nil
+		args := make([]any, 0, 13)
+		if bounded {
+			activationJoin = `a.id = (
+				select act.id
+				from account_quota_window_activations act
+				left join account_quota_observations act_obs on act_obs.id = act.activate_observation_id
+				where act.window_id = w.id and act.activated_at_ms <= ?
+					and (act.activate_observation_id is null or act_obs.observed_at_ms <= ?)
+				order by act.generation desc, act.id desc
+				limit 1
+			)`
+			args = append(args, *query.ValidUntilMS, *query.ValidUntilMS)
+			cycleObservationJoins = closedCycleObservationJoins
+		}
+		where := []string{
+			`candidate.activation_id = a.id`,
+			`candidate.actual_end_ms is not null`,
+			`candidate.actual_end_ms > candidate.actual_start_ms`,
+			`candidate.actual_start_ms > 0`,
+			`candidate.actual_start_ms < ?`,
+			`candidate.actual_end_ms <= ?`,
+			`coalesce(candidate.end_reason, '') <> 'mode_changed'`,
+		}
+		args = append(args, query.CanonicalCurrentStartMS, overlapCutoffMS)
+		if bounded {
+			cutoffMS := *query.ValidUntilMS
+			where = append(where, closedCycleAsOfFilter)
+			args = append(args, cutoffMS, cutoffMS, cutoffMS, cutoffMS)
+		}
+		if query.ValidFromMS != nil {
+			where = append(where, `candidate.actual_end_ms >= ?`)
+			args = append(args, *query.ValidFromMS)
+		}
+		if query.ExcludeProviderCycleKey != "" {
+			key := canonicalProviderCycleKey(query.ExcludeProviderCycleKey)
+			where = append(where, `candidate.provider_cycle_key not in (?, ?) and candidate.provider_cycle_key not like ?`)
+			args = append(args, key, key+anchoredZeroCycleKeySuffix, key+observationCycleKeyMarker+"%")
+		}
+		where = append(where, previousCycleModeBarrierSQL(bounded))
+		if bounded {
+			cutoffMS := *query.ValidUntilMS
+			args = append(args, min(query.CanonicalCurrentStartMS, cutoffMS), cutoffMS)
+		} else {
+			args = append(args, query.CanonicalCurrentStartMS)
+		}
+		args = append(args, query.WindowID)
+		cycle, err := scanCycle(r.db.QueryRowContext(ctx, `select
+		c.id, c.activation_id, c.provider_cycle_key, c.state,
+		c.scheduled_start_ms, c.scheduled_end_ms, c.actual_start_ms,
+		c.actual_end_ms, c.duration_seconds, c.boundary_accuracy,
+		coalesce(c.end_reason, ''), c.first_observation_id,
+		c.last_observation_id, c.parent_cycle_id,
+		c.created_at_ms, c.updated_at_ms
+		from account_quota_windows w
+		join account_quota_window_activations a
+			on `+activationJoin+`
+		join account_quota_cycles c
+			on c.id = (
+				select candidate.id
+				from account_quota_cycles candidate `+cycleObservationJoins+`
+				where `+strings.Join(where, "\n\t\t\t\t\tand ")+`
+				order by candidate.actual_start_ms desc, candidate.id desc
+				limit 1
+			)
+		where w.id = ?
+			and `+excludeLegacyCodexWorkspaceSnapshotSQL("w"), args...))
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		result[query.WindowID] = cycle
+	}
+	return result, nil
+}
+
+type activationAsOfRow struct {
+	id              int64
+	generation      int
+	deactivatedAtMS *int64
+}
+
+func previousCycleOverlapCutoffMS(canonicalCurrentStartMS int64) int64 {
+	if canonicalCurrentStartMS > math.MaxInt64-quotaPreviousCycleOverlapJitterMS {
+		return math.MaxInt64
+	}
+	return canonicalCurrentStartMS + quotaPreviousCycleOverlapJitterMS
+}
+
+// ListWindowStatesAsOf returns read-only window lifecycle states reconstructed
+// as of maxObservedMS. When maxObservedMS is nil it delegates to
+// ListWindowStates.
+func (r *repository) ListWindowStatesAsOf(
+	ctx context.Context,
+	accountKey, provider string,
+	minObservedMS, maxObservedMS *int64,
+) ([]model.AccountQuotaWindowState, error) {
+	if maxObservedMS == nil {
+		return r.ListWindowStates(ctx, accountKey, provider)
+	}
+	if minObservedMS != nil && *minObservedMS > *maxObservedMS {
+		return []model.AccountQuotaWindowState{}, nil
+	}
+	cutoffMS := *maxObservedMS
+	rows, err := r.db.QueryContext(ctx, `select
+		id, account_key, provider, provider_window_id, window_kind, window_mode,
+		model_scope_kind, coalesce(model_scope_key, ''), coalesce(model_ids_json, ''),
+		scope_fingerprint, inventory_scope_key, coalesce(relationship_kind, ''),
+		coalesce(container_provider_window_id, ''), availability, generation,
+		first_seen_at_ms, last_seen_at_ms, missing_since_ms, deactivated_at_ms
+		from account_quota_windows
+		where account_key = ? and provider = ?
+			and first_seen_at_ms <= ?
+			and `+excludeLegacyCodexWorkspaceSnapshotSQL("")+`
+		order by updated_at_ms desc, id desc`,
+		strings.TrimSpace(accountKey), strings.TrimSpace(provider), cutoffMS,
+	)
+	if err != nil {
+		return nil, err
+	}
+	rawStates := make([]model.AccountQuotaWindowState, 0)
+	for rows.Next() {
+		var state model.AccountQuotaWindowState
+		var missingSince, deactivatedAt sql.NullInt64
+		if err := rows.Scan(
+			&state.ID, &state.AccountKey, &state.Provider, &state.ProviderWindowID,
+			&state.WindowKind, &state.WindowMode, &state.ModelScopeKind,
+			&state.ModelScopeKey, &state.ModelIDsJSON, &state.ScopeFingerprint,
+			&state.InventoryScopeKey, &state.RelationshipKind,
+			&state.ContainerProviderWindowID, &state.Availability, &state.Generation,
+			&state.FirstSeenAtMS, &state.LastSeenAtMS, &missingSince, &deactivatedAt,
+		); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		state.MissingSinceMS = int64Pointer(missingSince)
+		state.DeactivatedAtMS = int64Pointer(deactivatedAt)
+		rawStates = append(rawStates, state)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	result := make([]model.AccountQuotaWindowState, 0, len(rawStates))
+	for _, state := range rawStates {
+		act, actErr := latestActivationAsOf(ctx, r.db, state.ID, cutoffMS)
+		if errors.Is(actErr, sql.ErrNoRows) {
+			continue
+		}
+		if actErr != nil {
+			return nil, actErr
+		}
+		state.Generation = act.generation
+		state.ActivationID = act.id
+		state.CurrentCycle = nil
+		state.PreviousCycle = nil
+
+		maxObs, obsErr := latestWindowObservedAtAsOf(ctx, r.db, state.ID, cutoffMS)
+		if obsErr != nil {
+			return nil, obsErr
+		}
+		if maxObs.Valid {
+			state.LastSeenAtMS = maxObs.Int64
+		} else if state.LastSeenAtMS > cutoffMS {
+			state.LastSeenAtMS = state.FirstSeenAtMS
+		}
+
+		if act.deactivatedAtMS != nil {
+			state.Availability = "inactive"
+			state.DeactivatedAtMS = act.deactivatedAtMS
+			if state.MissingSinceMS != nil && *state.MissingSinceMS > cutoffMS {
+				state.MissingSinceMS = nil
+			}
+			result = append(result, state)
+			continue
+		}
+
+		state.DeactivatedAtMS = nil
+		if state.MissingSinceMS != nil && *state.MissingSinceMS <= cutoffMS {
+			state.Availability = "pending_absent"
+		} else {
+			state.MissingSinceMS = nil
+			state.Availability = "active"
+		}
+
+		cycle, cycleErr := latestCycleStartedAsOf(ctx, r.db, act.id, cutoffMS)
+		if cycleErr != nil && !errors.Is(cycleErr, sql.ErrNoRows) {
+			return nil, cycleErr
+		}
+		if cycleErr == nil {
+			if cycle.ActualEndMS != nil {
+				if cycle.EndReason != "mode_changed" && *cycle.ActualEndMS > cycle.ActualStartMS {
+					copied := cycle
+					state.PreviousCycle = &copied
+				}
+			} else {
+				state.CurrentCycle = &cycle
+				prev, prevErr := latestClosedCycleBeforeAsOf(ctx, r.db, act.id, cycle.ActualStartMS, cutoffMS)
+				if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {
+					return nil, prevErr
+				}
+				if prevErr == nil {
+					state.PreviousCycle = &prev
+				}
+			}
+		}
+		result = append(result, state)
+	}
+	return result, nil
+}
+
+func latestActivationAsOf(ctx context.Context, db *sql.DB, windowID, cutoffMS int64) (activationAsOfRow, error) {
+	var row activationAsOfRow
+	var deactivatedAt sql.NullInt64
+	err := db.QueryRowContext(ctx, `select a.id, a.generation,
+		case when a.deactivated_at_ms <= ?
+			and (a.deactivate_observation_id is null or deact_obs.observed_at_ms <= ?)
+			then a.deactivated_at_ms end
+		from account_quota_window_activations a
+		left join account_quota_observations act_obs on act_obs.id = a.activate_observation_id
+		left join account_quota_observations deact_obs on deact_obs.id = a.deactivate_observation_id
+		where a.window_id = ? and a.activated_at_ms <= ?
+			and (a.activate_observation_id is null or act_obs.observed_at_ms <= ?)
+		order by a.generation desc, a.id desc
+		limit 1`, cutoffMS, cutoffMS, windowID, cutoffMS, cutoffMS).Scan(&row.id, &row.generation, &deactivatedAt)
+	if err != nil {
+		return activationAsOfRow{}, err
+	}
+	row.deactivatedAtMS = int64Pointer(deactivatedAt)
+	return row, nil
+}
+
+func latestWindowObservedAtAsOf(ctx context.Context, db *sql.DB, windowID, cutoffMS int64) (sql.NullInt64, error) {
+	var maxObs sql.NullInt64
+	err := db.QueryRowContext(ctx, `select max(s.observed_at_ms)
+		from account_quota_snapshots s
+		where s.logical_window_id = ?
+			and s.observed_at_ms <= ?
+			and (s.observation_id is null or exists (
+				select 1 from account_quota_observations obs
+				where obs.id = s.observation_id and obs.lifecycle_applied = 1
+			))`, windowID, cutoffMS).Scan(&maxObs)
+	return maxObs, err
+}
+
+func latestCycleStartedAsOf(ctx context.Context, db *sql.DB, activationID, cutoffMS int64) (model.AccountQuotaCycle, error) {
+	cycle, err := scanCycle(db.QueryRowContext(ctx, `select
+		c.id, c.activation_id, c.provider_cycle_key, c.state, c.scheduled_start_ms, c.scheduled_end_ms,
+		c.actual_start_ms, case when c.actual_end_ms <= ?
+			and (c.last_observation_id is null or last_obs.observed_at_ms <= ?)
+			then c.actual_end_ms end, c.duration_seconds, c.boundary_accuracy,
+		coalesce(c.end_reason, ''), c.first_observation_id, c.last_observation_id, c.parent_cycle_id,
+		c.created_at_ms, c.updated_at_ms
+		from account_quota_cycles c
+		left join account_quota_observations first_obs on first_obs.id = c.first_observation_id
+		left join account_quota_observations last_obs on last_obs.id = c.last_observation_id
+		where c.activation_id = ? and c.actual_start_ms <= ?
+			and (c.first_observation_id is null or first_obs.observed_at_ms <= ?)
+		order by c.actual_start_ms desc, c.id desc
+		limit 1`, cutoffMS, cutoffMS, activationID, cutoffMS, cutoffMS))
+	if err == nil && cycle.ActualEndMS == nil && cycle.State == "closed" {
+		cycle.State = "active"
+		cycle.EndReason = ""
+	}
+	return cycle, err
+}
+
+// The current cycle's start supplies the adjacency bound; cutoffMS limits
+// which lifecycle facts were actually known in the credential era.
+func latestClosedCycleBeforeAsOf(ctx context.Context, db *sql.DB, activationID, currentStartMS, cutoffMS int64) (model.AccountQuotaCycle, error) {
+	return scanCycle(db.QueryRowContext(ctx, `select
+		candidate.id, candidate.activation_id, candidate.provider_cycle_key, candidate.state,
+		candidate.scheduled_start_ms, candidate.scheduled_end_ms, candidate.actual_start_ms,
+		candidate.actual_end_ms, candidate.duration_seconds, candidate.boundary_accuracy,
+		coalesce(candidate.end_reason, ''), candidate.first_observation_id,
+		candidate.last_observation_id, candidate.parent_cycle_id,
+		candidate.created_at_ms, candidate.updated_at_ms
+		from account_quota_cycles candidate `+closedCycleObservationJoins+`
+		where candidate.activation_id = ?
+			and candidate.actual_start_ms < ?
+			and candidate.actual_end_ms <= ?
+			and coalesce(candidate.end_reason, '') <> 'mode_changed'
+			and `+closedCycleAsOfFilter+`
+			and `+previousCycleModeBarrierSQL(true)+`
+		order by candidate.actual_end_ms desc, candidate.id desc limit 1`,
+		activationID, currentStartMS, previousCycleOverlapCutoffMS(currentStartMS),
+		cutoffMS, cutoffMS, cutoffMS, cutoffMS, min(currentStartMS, cutoffMS), cutoffMS))
+}
+
+func (r *repository) LatestCompleteObservationAtByInventoryScope(ctx context.Context, accountKey, provider string) (map[string]int64, error) {
+	return r.latestCompleteObservationAtByInventoryScope(ctx, accountKey, provider, nil, nil)
+}
+
+func (r *repository) LatestCompleteObservationAtByInventoryScopeBounded(
+	ctx context.Context,
+	accountKey, provider string,
+	minObservedMS, maxObservedMS *int64,
+) (map[string]int64, error) {
+	return r.latestCompleteObservationAtByInventoryScope(ctx, accountKey, provider, minObservedMS, maxObservedMS)
+}
+
+func (r *repository) latestCompleteObservationAtByInventoryScope(
+	ctx context.Context,
+	accountKey, provider string,
+	minObservedMS, maxObservedMS *int64,
+) (map[string]int64, error) {
+	accountKey = strings.TrimSpace(accountKey)
+	provider = strings.TrimSpace(provider)
+	if accountKey == "" || provider == "" {
+		return map[string]int64{}, nil
+	}
+	if minObservedMS != nil && maxObservedMS != nil && *minObservedMS > *maxObservedMS {
+		return map[string]int64{}, nil
+	}
+	where := []string{
+		`account_key = ?`,
+		`provider = ?`,
+		`lifecycle_applied = 1`,
+		`inventory_mode = 'complete'`,
+		excludeLegacyCodexWorkspaceSnapshotSQL(""),
+	}
+	args := []any{accountKey, provider}
+	if minObservedMS != nil {
+		where = append(where, `observed_at_ms >= ?`)
+		args = append(args, *minObservedMS)
+	}
+	if maxObservedMS != nil {
+		where = append(where, `observed_at_ms <= ?`)
+		args = append(args, *maxObservedMS)
+	}
+	rows, err := r.db.QueryContext(ctx, `select inventory_scope_key, max(observed_at_ms)
+		from account_quota_observations
+		where `+strings.Join(where, "\n\t\t\tand ")+`
+		group by inventory_scope_key`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make(map[string]int64)
+	for rows.Next() {
+		var scopeKey string
+		var observedAtMS int64
+		if err := rows.Scan(&scopeKey, &observedAtMS); err != nil {
+			return nil, err
+		}
+		result[scopeKey] = observedAtMS
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func nullString(value string) any {

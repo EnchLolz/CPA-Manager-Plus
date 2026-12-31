@@ -1,6 +1,16 @@
 import type { TFunction } from 'i18next';
-import type { AuthFilesApiRequestScope } from '@/services/api';
-import type { AuthFileItem } from '@/types';
+import { pluginsApi, type AuthFilesApiRequestScope } from '@/services/api';
+import type { AuthFileItem, GenericQuotaState } from '@/types';
+import {
+  normalizeAuthIndex,
+  parseGenericQuotaResponse,
+  type GenericQuotaPayloadData,
+} from '@/utils/quota';
+import {
+  buildQuotaCredentialIdentity,
+  getCredentialScopedQuotaState,
+  getQuotaCredentialStoreKey,
+} from '@/utils/quota/credentialScope';
 import {
   buildQuotaFailureState,
   getScopedQuotaState,
@@ -11,7 +21,7 @@ import {
   captureQuotaCacheGeneration,
   commitIfQuotaCacheCurrent,
   isQuotaCacheGenerationCurrent,
-} from '@/stores';
+} from '@/stores/useQuotaStore';
 
 export type QuotaUpdater<T> = T | ((previous: T) => T);
 export type QuotaSetter<T> = (updater: QuotaUpdater<Record<string, T>>) => void;
@@ -81,10 +91,7 @@ export const refreshQuotaWithConfig = async <TState, TData>({
     const context: QuotaFetchContext = {
       isCurrent: isRefreshCurrent,
     };
-    const data =
-      config.type === 'meta'
-        ? await config.fetchQuota(file, t, requestScope, context)
-        : await config.fetchQuota(file, t, requestScope);
+    const data = await config.fetchQuota(file, t, requestScope);
     if (!isRefreshCurrent()) return null;
     let state = config.buildSuccessState(data, file, currentState);
     const committed = commitIfRefreshCurrent(() => {
@@ -134,7 +141,9 @@ export const refreshQuotaWithConfig = async <TState, TData>({
           message,
           errorStatus,
           file,
-          previousState
+          previousState,
+          undefined,
+          error
         );
         const retryAtMs = (error as { retryAtMs?: unknown } | null)?.retryAtMs;
         if (typeof retryAtMs === 'number' && Number.isFinite(retryAtMs)) {
@@ -149,5 +158,135 @@ export const refreshQuotaWithConfig = async <TState, TData>({
     return committed && state
       ? { status: 'error', data: null, state, error: message, errorStatus }
       : null;
+  }
+};
+
+export const refreshGenericPluginQuota = async ({
+  file,
+  pluginId,
+  provider,
+  setQuota,
+  t,
+  isCurrent,
+  requestScope,
+  currentState,
+}: {
+  file: AuthFileItem;
+  pluginId: string;
+  provider: string;
+  setQuota: QuotaSetter<GenericQuotaState>;
+  t: TFunction;
+  isCurrent: () => boolean;
+  requestScope?: AuthFilesApiRequestScope;
+  currentState?: GenericQuotaState;
+}): Promise<QuotaRefreshResult<GenericQuotaState, GenericQuotaPayloadData> | null> => {
+  const storeKey = getQuotaCredentialStoreKey(file);
+  const requestKey = `generic:${storeKey}`;
+  const cacheGeneration = captureQuotaCacheGeneration();
+  if (!isCurrent()) return null;
+  const generation = (quotaRefreshGenerations.get(requestKey) ?? 0) + 1;
+  quotaRefreshGenerations.set(requestKey, generation);
+  const isSharedGenerationCurrent = () => quotaRefreshGenerations.get(requestKey) === generation;
+  const isRefreshCurrent = () =>
+    isCurrent() &&
+    isSharedGenerationCurrent() &&
+    isQuotaCacheGenerationCurrent(cacheGeneration);
+  const commitIfRefreshCurrent = (commit: () => void) =>
+    isRefreshCurrent() && commitIfQuotaCacheCurrent(cacheGeneration, commit);
+
+  const commitFailure = (
+    message: string,
+    errorStatus?: number
+  ): QuotaRefreshResult<GenericQuotaState, GenericQuotaPayloadData> | null => {
+    const failedAtMs = Math.trunc(Date.now());
+    let state: GenericQuotaState | undefined;
+    const committed = commitIfRefreshCurrent(() => {
+      setQuota((previous) => {
+        const previousState = getCredentialScopedQuotaState(previous, file) ?? currentState;
+        state = {
+          ...(previousState ?? { summary: [], groups: [] }),
+          ...buildQuotaCredentialIdentity(file),
+          status: 'error',
+          pluginId,
+          provider,
+          error: message,
+          errorStatus,
+          failedAtMs,
+        };
+        return {
+          ...previous,
+          [storeKey]: state,
+        };
+      });
+    });
+    return committed && state
+      ? { status: 'error', data: null, state, error: message, errorStatus }
+      : null;
+  };
+
+  const authIndex = normalizeAuthIndex(file['auth_index'] ?? file.authIndex);
+  if (!authIndex) {
+    return commitFailure(t('accounts.quota_missing_auth_index'));
+  }
+
+  if (!currentState) {
+    const loadingCommitted = commitIfRefreshCurrent(() => {
+      setQuota((previous) => ({
+        ...previous,
+        [storeKey]: {
+          ...buildQuotaCredentialIdentity(file),
+          status: 'loading',
+          pluginId,
+          provider,
+          summary: [],
+          groups: [],
+        },
+      }));
+    });
+    if (!loadingCommitted) return null;
+  }
+
+  try {
+    const raw = await pluginsApi.fetchQuota(pluginId, authIndex, requestScope);
+    if (!isRefreshCurrent()) return null;
+    const parsed = parseGenericQuotaResponse(raw, { pluginId, provider });
+    if (!parsed.ok) {
+      return commitFailure(t('accounts.quota_plugin_empty_response'));
+    }
+    const fetchedAtMs = Math.trunc(Date.now());
+    let state: GenericQuotaState | undefined;
+    const committed = commitIfRefreshCurrent(() => {
+      setQuota((previous) => {
+        state = {
+          ...buildQuotaCredentialIdentity(file),
+          status: 'success',
+          pluginId,
+          provider,
+          subscription: parsed.data.subscription,
+          summary: parsed.data.summary,
+          groups: parsed.data.groups,
+          serverTimeOffsetMs: parsed.data.serverTimeOffsetMs,
+          quotaInventoryObserved: true,
+          fetchedAtMs,
+        };
+        return {
+          ...previous,
+          [storeKey]: state,
+        };
+      });
+    });
+    return committed && state ? { status: 'success', data: parsed.data, state } : null;
+  } catch (error: unknown) {
+    if (!isRefreshCurrent()) return null;
+    const message =
+      error instanceof Error && error.message.trim()
+        ? error.message.trim()
+        : t('common.unknown_error');
+    const rawStatus =
+      typeof error === 'object' && error !== null && 'status' in error
+        ? Number(error.status)
+        : undefined;
+    const errorStatus = Number.isFinite(rawStatus) ? rawStatus : undefined;
+    return commitFailure(message, errorStatus);
   }
 };

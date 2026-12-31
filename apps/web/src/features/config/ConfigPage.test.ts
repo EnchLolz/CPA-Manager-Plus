@@ -468,3 +468,65 @@ describe('shouldBlockStaleSourceSave', () => {
     );
   });
 });
+
+describe('resolveManagerFormDirty embedded mode', () => {
+  it('ignores collectorMode, popSide, pollIntervalMs, and tlsSkipVerify changes in embedded runtime mode', () => {
+    expect(
+      resolveManagerFormDirty({
+        managerConfig: buildManagerConfig({
+          collector: {
+            enabled: true,
+            collectorMode: 'subscribe',
+            queue: 'usage',
+            popSide: 'right',
+            batchSize: 100,
+            pollIntervalMs: 120000,
+            queryLimit: 50000,
+            tlsSkipVerify: false,
+          },
+        }),
+        cpaBaseUrlInput: 'http://cpa.local:8317',
+        managementKeyInput: '',
+        requestMonitoringEnabled: true,
+        collectorMode: 'http',
+        pollIntervalMs: '500',
+        batchSize: '100',
+        queryLimit: '50000',
+        queue: 'usage',
+        popSide: 'left',
+        tlsSkipVerify: true,
+        isEmbeddedRuntime: true,
+      })
+    ).toBe(false);
+  });
+
+  it('tracks tlsSkipVerify changes in external runtime mode', () => {
+    expect(
+      resolveManagerFormDirty({
+        managerConfig: buildManagerConfig({
+          collector: {
+            enabled: true,
+            collectorMode: 'subscribe',
+            queue: 'usage',
+            popSide: 'right',
+            batchSize: 100,
+            pollIntervalMs: 500,
+            queryLimit: 50000,
+            tlsSkipVerify: false,
+          },
+        }),
+        cpaBaseUrlInput: 'http://cpa.local:8317',
+        managementKeyInput: '',
+        requestMonitoringEnabled: true,
+        collectorMode: 'subscribe',
+        pollIntervalMs: '500',
+        batchSize: '100',
+        queryLimit: '50000',
+        queue: 'usage',
+        popSide: 'right',
+        tlsSkipVerify: true,
+        isEmbeddedRuntime: false,
+      })
+    ).toBe(true);
+  });
+});

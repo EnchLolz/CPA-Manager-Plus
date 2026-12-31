@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsRouteActive } from '@/router/routeActivity';
 import styles from './DropdownMenu.module.scss';
 
 export type DropdownMenuItem =
@@ -54,14 +55,20 @@ export function DropdownMenu({
   align = 'end',
   disabled = false,
 }: DropdownMenuProps) {
+  const isRouteActive = useIsRouteActive();
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [isOpen, setIsOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const [position, setPosition] = useState<{ top: number; left: number } | null>(null);
+  if (!isRouteActive && (isOpen || activeIndex !== -1 || position !== null)) {
+    setIsOpen(false);
+    setActiveIndex(-1);
+    setPosition(null);
+  }
+  const effectiveOpen = isOpen && isRouteActive;
   const menuId = useId();
-
   const enabledIndices = useMemo(
     () =>
       items
@@ -104,21 +111,21 @@ export function DropdownMenu({
   }, [align]);
 
   const open = useCallback(() => {
-    if (disabled) return;
+    if (disabled || !isRouteActive) return;
     setIsOpen(true);
     const firstEnabled = enabledIndices[0] ?? -1;
     setActiveIndex(firstEnabled);
-  }, [disabled, enabledIndices]);
+  }, [disabled, enabledIndices, isRouteActive]);
 
   useLayoutEffect(() => {
-    if (!isOpen) return;
+    if (!effectiveOpen) return;
     // Measure trigger / menu DOM after open to position the portal-rendered menu.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     updatePosition();
-  }, [isOpen, updatePosition]);
+  }, [effectiveOpen, updatePosition]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!effectiveOpen) return;
 
     const handlePointer = (event: MouseEvent) => {
       const target = event.target as Node | null;
@@ -140,12 +147,12 @@ export function DropdownMenu({
       window.removeEventListener('scroll', handleScroll, true);
       window.removeEventListener('resize', handleResize);
     };
-  }, [close, isOpen, updatePosition]);
+  }, [close, effectiveOpen, updatePosition]);
 
   useEffect(() => {
-    if (!isOpen || activeIndex < 0) return;
+    if (!effectiveOpen || activeIndex < 0) return;
     focusItem(activeIndex);
-  }, [activeIndex, focusItem, isOpen]);
+  }, [activeIndex, effectiveOpen, focusItem]);
 
   const handleTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (event.key === 'ArrowDown') {
@@ -206,7 +213,7 @@ export function DropdownMenu({
     item.onClick();
   };
 
-  const triggerClasses = [styles.trigger, isOpen ? styles.triggerOpen : '', triggerClassName]
+  const triggerClasses = [styles.trigger, effectiveOpen ? styles.triggerOpen : '', triggerClassName]
     .filter(Boolean)
     .join(' ');
 
@@ -217,18 +224,18 @@ export function DropdownMenu({
         type="button"
         className={triggerClasses}
         aria-haspopup="menu"
-        aria-expanded={isOpen}
-        aria-controls={isOpen ? menuId : undefined}
+        aria-expanded={effectiveOpen}
+        aria-controls={effectiveOpen ? menuId : undefined}
         aria-label={ariaLabel}
         title={triggerTitle}
         disabled={disabled}
-        onClick={() => (isOpen ? close() : open())}
+        onClick={() => (effectiveOpen ? close() : open())}
         onKeyDown={handleTriggerKeyDown}
       >
         {triggerIcon}
         {triggerLabel}
       </button>
-      {isOpen && typeof document !== 'undefined'
+      {effectiveOpen && typeof document !== 'undefined'
         ? createPortal(
             <div
               ref={menuRef}

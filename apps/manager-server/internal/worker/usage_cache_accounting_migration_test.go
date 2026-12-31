@@ -94,6 +94,39 @@ func TestUsageCacheAccountingMigrationWorkerCompletesOnce(t *testing.T) {
 	}
 }
 
+func TestUsageCacheAccountingMigrationWorkerAllowsValidStartAfterNilAndCanceledContext(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	completed := make(chan struct{}, 1)
+	w := NewUsageCacheAccountingMigrationWorker(db, func() {
+		completed <- struct{}{}
+	})
+
+	var nilCtx context.Context
+	w.Start(nilCtx)
+
+	canceledCtx, cancelCanceled := context.WithCancel(context.Background())
+	cancelCanceled()
+	w.Start(canceledCtx)
+
+	liveCtx, cancelLive := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancelLive()
+		w.Wait()
+	})
+	w.Start(liveCtx)
+
+	select {
+	case <-completed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("migration completion callback timed out after nil and canceled Start calls")
+	}
+}
+
 func TestUsageCacheAccountingMigrationWorkerRediscoverSemanticsRevision(t *testing.T) {
 	rawDB, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
 	if err != nil {
@@ -163,4 +196,171 @@ func TestUsageCacheAccountingMigrationWorkerRediscoverSemanticsRevision(t *testi
 	if revision != "3" {
 		t.Fatalf("revision = %q, want 3", revision)
 	}
+}
+
+func TestUsageCacheAccountingMigrationWorkerDerivedInvalidatedCallback(t *testing.T) {
+	t.Run("already-completed empty database invokes onCompletion without derived invalidated callback", func(t *testing.T) {
+		db, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+
+		var completedCalls, invalidatedCalls atomic.Int32
+		completed := make(chan struct{}, 1)
+		w := NewUsageCacheAccountingMigrationWorker(db, func() {
+			completedCalls.Add(1)
+			select {
+			case completed <- struct{}{}:
+			default:
+			}
+		})
+		w.SetDerivedInvalidatedCallback(func() {
+			invalidatedCalls.Add(1)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(func() {
+			cancel()
+			w.Wait()
+		})
+		w.Start(ctx)
+
+		select {
+		case <-completed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("completion callback timed out")
+		}
+		w.Wait()
+
+		if got := completedCalls.Load(); got != 1 {
+			t.Fatalf("onCompletion calls = %d, want 1", got)
+		}
+		if got := invalidatedCalls.Load(); got != 0 {
+			t.Fatalf("onDerivedInvalidated calls on empty completed DB = %d, want 0", got)
+		}
+	})
+
+	t.Run("previously completed migration with prior changes does not re-trigger derived invalidated callback", func(t *testing.T) {
+		rawDB, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatalf("open sqlite: %v", err)
+		}
+		st := store.New(rawDB)
+		t.Cleanup(func() { _ = st.Close() })
+
+		if _, err := rawDB.Exec(`update usage_data_migrations set
+			status = 'completed', last_event_id = 5, target_event_id = 5,
+			processed_rows = 5, changed_rows = 5, applied_rows = 5,
+			started_at_ms = 1, updated_at_ms = 1, finished_at_ms = 1, last_error = null
+		where name = 'usage_cache_accounting_v2'`); err != nil {
+			t.Fatalf("set completed state: %v", err)
+		}
+		if _, err := rawDB.Exec(`insert into settings (key, value, updated_at_ms)
+			values ('usage_cache_accounting_semantics_revision', '3', 1)
+			on conflict(key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`); err != nil {
+			t.Fatalf("set semantics revision: %v", err)
+		}
+
+		var completedCalls, invalidatedCalls atomic.Int32
+		completed := make(chan struct{}, 1)
+		w := NewUsageCacheAccountingMigrationWorker(st, func() {
+			completedCalls.Add(1)
+			select {
+			case completed <- struct{}{}:
+			default:
+			}
+		})
+		w.SetDerivedInvalidatedCallback(func() {
+			invalidatedCalls.Add(1)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(func() {
+			cancel()
+			w.Wait()
+		})
+		w.Start(ctx)
+
+		select {
+		case <-completed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("completion callback timed out")
+		}
+		w.Wait()
+
+		if got := completedCalls.Load(); got != 1 {
+			t.Fatalf("onCompletion calls = %d, want 1", got)
+		}
+		if got := invalidatedCalls.Load(); got != 0 {
+			t.Fatalf("onDerivedInvalidated calls on already-completed DB = %d, want 0", got)
+		}
+	})
+
+	t.Run("migration batches that invalidate derived state invoke both callbacks", func(t *testing.T) {
+		rawDB, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatalf("open sqlite: %v", err)
+		}
+		st := store.New(rawDB)
+		t.Cleanup(func() { _ = st.Close() })
+
+		for _, hash := range []string{"cb-1", "cb-2"} {
+			if _, err := rawDB.Exec(`insert into usage_events (
+				event_hash, timestamp_ms, timestamp, provider, model, input_tokens,
+				cached_tokens, created_at_ms
+			) values (?, 1, '1', 'openai', 'gpt-5', 100, 10, 1)`, hash); err != nil {
+				t.Fatalf("insert %s: %v", hash, err)
+			}
+		}
+		if _, err := rawDB.Exec(`update usage_data_migrations set
+			status = 'discovering', last_event_id = 0, target_event_id = 0,
+			processed_rows = 0, changed_rows = 0, applied_rows = 0,
+			started_at_ms = null, updated_at_ms = 0, finished_at_ms = null, last_error = null
+		where name = 'usage_cache_accounting_v2'`); err != nil {
+			t.Fatalf("reset migration state: %v", err)
+		}
+
+		var completedCalls, invalidatedCalls atomic.Int32
+		var invalidatedSeenBeforeComplete atomic.Bool
+		completed := make(chan struct{}, 1)
+		w := NewUsageCacheAccountingMigrationWorker(st, func() {
+			invalidatedSeenBeforeComplete.Store(invalidatedCalls.Load() == 1)
+			completedCalls.Add(1)
+			select {
+			case completed <- struct{}{}:
+			default:
+			}
+		})
+		w.SetDerivedInvalidatedCallback(func() {
+			invalidatedCalls.Add(1)
+		})
+		w.batchSize = 1
+		w.delay = time.Millisecond
+		w.retryDelay = time.Millisecond
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(func() {
+			cancel()
+			w.Wait()
+		})
+		w.Start(ctx)
+
+		select {
+		case <-completed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("completion callback timed out")
+		}
+		w.Wait()
+
+		if got := invalidatedCalls.Load(); got != 1 {
+			t.Fatalf("onDerivedInvalidated calls = %d, want 1", got)
+		}
+		if got := completedCalls.Load(); got != 1 {
+			t.Fatalf("onCompletion calls = %d, want 1", got)
+		}
+		if !invalidatedSeenBeforeComplete.Load() {
+			t.Fatal("expected derived invalidated callback to run before onCompletion")
+		}
+	})
 }

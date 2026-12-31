@@ -24,10 +24,10 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 )
 
-func TestProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
+func TestV2ProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
 	const (
-		savedMgmtKey = "cpa-saved-mgmt-key"
-		callerCPAKey = "sk-caller-cpa-client"
+		savedMgmtKey = "cpa-v2-saved-mgmt-key"
+		callerCPAKey = "sk-v2-caller-cpa-client"
 	)
 
 	var normProxyHits atomic.Int64
@@ -43,6 +43,11 @@ func TestProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
 	var lastSeen atomic.Value
 
 	cpaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"POST","path":"/v0/management/codex-invite/invite"}]}]}`))
+			return
+		}
 		cpaHits.Add(1)
 		auth := r.Header.Get("Authorization")
 		if auth == "Bearer "+savedMgmtKey {
@@ -54,6 +59,13 @@ func TestProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
 			query:  r.URL.RawQuery,
 			auth:   auth,
 		})
+		if strings.HasPrefix(r.URL.Path, "/v0/resource/plugins/") {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Set-Cookie", "plugin_leak=1; Path=/")
+			w.Header().Set("Content-Security-Policy", "sandbox allow-same-origin")
+			_, _ = w.Write([]byte(`<!doctype html><title>plugin</title>`))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
@@ -87,11 +99,11 @@ func TestProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
 	}
 	handler, st := newCompatHandler(t, testutil.NewConfig(t), setup)
 	if err := st.UpsertCodexInspectionDisableOwnership(context.Background(), store.CodexInspectionDisableOwnership{
-		FileName:        "protected-codex.json",
+		FileName:        "protected-v2-codex.json",
 		Provider:        "codex",
-		AuthIndex:       "auth-protected",
-		AccountID:       "acct-protected",
-		AccountSnapshot: "protected@example.com",
+		AuthIndex:       "auth-v2-protected",
+		AccountID:       "acct-v2-protected",
+		AccountSnapshot: "protected@v2.example.com",
 	}); err != nil {
 		t.Fatalf("seed ownership: %v", err)
 	}
@@ -100,11 +112,11 @@ func TestProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
 		name string
 		key  string
 	}{
-		{name: "unauthenticated", key: ""},
-		{name: "invalid_auth", key: "wrong-admin-key"},
-		{name: "caller_cpa_client_auth", key: callerCPAKey},
-		{name: "caller_cpa_mgmt_auth", key: savedMgmtKey},
-		{name: "cpamp_admin_auth", key: testutil.AdminKey},
+		{"unauthenticated", ""},
+		{"invalid_auth", "wrong-admin-key"},
+		{"caller_cpa_client_auth", callerCPAKey},
+		{"caller_cpa_mgmt_auth", savedMgmtKey},
+		{"cpamp_admin_auth", testutil.AdminKey},
 	}
 
 	rejected := []struct {
@@ -115,15 +127,19 @@ func TestProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
 		{http.MethodDelete, "/v0/resource/plugins/demo/%2e%2e/%2e%2e/%2e%2e/v0/management/auth-files?all=true"},
 		{http.MethodPut, "/v0/resource/plugins/demo/%2e%2e/%2e%2e/%2e%2e/v8/management/config/api-keys"},
 		{http.MethodGet, "/v0/resource/plugins/demo/%252e%252e/index.html"},
+		{http.MethodGet, "/v0/resource/plugins/demo;x=1/index.html"},
 		{http.MethodGet, "/v0/management/codex-invite/%2e%2e/auth-files"},
 		{http.MethodPut, "/v0/management/codex-invite/%2e%2e/%2e%2e/%2e%2e/v8/management/config/api-keys"},
 		{http.MethodDelete, "/v0/management/%2e/auth-files?all=true"},
 		{http.MethodDelete, "/v0/management/%61uth-files?all=true"},
+		{http.MethodPut, "/v0/management/%61pi-keys"},
 		{http.MethodPatch, "/v0/management/auth-files%2fstatus"},
 		{http.MethodDelete, "/v0/management//auth-files?all=true"},
 		{http.MethodDelete, "/v0/management/auth-files;x=1?all=true"},
 		{http.MethodGet, "/v8/management/config/api-keys/%2e%2e/credentials"},
 		{http.MethodGet, "/v8/management/config/api-keys/"},
+		{http.MethodGet, "/v8/management/credentials/"},
+		{http.MethodPost, "/v8/management/plugins/%77orkbuddy/quota"},
 		{http.MethodGet, "/v1/%6dodels"},
 	}
 
@@ -147,12 +163,40 @@ func TestProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list ownership: %v", err)
 	}
-	if len(items) != 1 || items[0].FileName != "protected-codex.json" {
+	if len(items) != 1 || items[0].FileName != "protected-v2-codex.json" {
 		t.Fatalf("ownership rows mutated during rejected requests: items=%#v", items)
 	}
 
-	// Verify positive compatibility across legitimate management & plugin routes.
-	compatCases := []struct {
+	// Positive compatibility + non-sandbox plugin resource response hardening verification.
+	t.Run("compat_public_plugin_resource_preserves_non_sandbox_hardening", func(t *testing.T) {
+		before := cpaHits.Load()
+		pluginReq := httptest.NewRequest(http.MethodGet, "/v0/resource/plugins/codex-invite/app.js?v=2", nil)
+		pluginReq.Header.Set("Sec-Fetch-Site", "same-origin")
+		pluginReq.Header.Set("Sec-Fetch-Dest", "script")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, pluginReq)
+		testutil.RequireStatus(t, rr, http.StatusOK)
+		if cpaHits.Load() != before+1 {
+			t.Fatalf("expected 1 upstream hit")
+		}
+		if got := rr.Header().Get("Set-Cookie"); got != "" {
+			t.Fatalf("plugin resource leaked Set-Cookie: %q", got)
+		}
+		if csp := rr.Header().Get("Content-Security-Policy"); csp != "" {
+			t.Fatalf("plugin resource retained CSP header: %q", csp)
+		}
+		if got := rr.Header().Get("Referrer-Policy"); got != "no-referrer" {
+			t.Fatalf("plugin resource Referrer-Policy = %q, want no-referrer", got)
+		}
+		if got := rr.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("plugin resource X-Content-Type-Options = %q, want nosniff", got)
+		}
+		if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("plugin resource emitted ACAO = %q, want empty", got)
+		}
+	})
+
+	for _, tc := range []struct {
 		name     string
 		method   string
 		target   string
@@ -162,20 +206,12 @@ func TestProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
 		wantAuth string
 	}{
 		{
-			name:     "admin_management_download_with_encoded_query",
+			name:     "admin_management_download_encoded_query",
 			method:   http.MethodGet,
 			target:   "/v0/management/auth-files/download?name=acct%2B1%40example.com.json",
 			key:      testutil.AdminKey,
 			wantPath: "/v0/management/auth-files/download",
 			wantQry:  "name=acct%2B1%40example.com.json",
-			wantAuth: "Bearer " + savedMgmtKey,
-		},
-		{
-			name:     "admin_management_api_call_trailing_slash",
-			method:   http.MethodPost,
-			target:   "/v0/management/api-call/",
-			key:      testutil.AdminKey,
-			wantPath: "/v0/management/api-call",
 			wantAuth: "Bearer " + savedMgmtKey,
 		},
 		{
@@ -195,47 +231,36 @@ func TestProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
 			wantAuth: "Bearer " + callerCPAKey,
 		},
 		{
-			name:     "public_plugin_resource_unauthenticated",
-			method:   http.MethodGet,
-			target:   "/v0/resource/plugins/codex-invite/assets/app.js?v=1",
-			key:      "",
-			wantPath: "/v0/resource/plugins/codex-invite/assets/app.js",
-			wantQry:  "v=1",
-			wantAuth: "",
-		},
-		{
-			name:     "admin_plugin_resource",
-			method:   http.MethodGet,
-			target:   "/v0/resource/plugins/codex-invite/index.html",
+			name:     "admin_v8_api_keys_family_put",
+			method:   http.MethodPut,
+			target:   "/v8/management/config/api-keys/openai-compatibility",
 			key:      testutil.AdminKey,
-			wantPath: "/v0/resource/plugins/codex-invite/index.html",
+			wantPath: "/v8/management/config/api-keys/openai-compatibility",
 			wantAuth: "Bearer " + savedMgmtKey,
 		},
 		{
-			name:     "caller_model_list",
+			name:     "admin_v8_credentials_get",
 			method:   http.MethodGet,
-			target:   "/v1/models",
-			key:      callerCPAKey,
-			wantPath: "/v1/models",
-			wantAuth: "Bearer " + callerCPAKey,
-		},
-		{
-			name:     "admin_v8_api_keys_family_read",
-			method:   http.MethodGet,
-			target:   "/v8/management/config/api-keys/claude",
+			target:   "/v8/management/credentials",
 			key:      testutil.AdminKey,
-			wantPath: "/v8/management/config/api-keys/claude",
+			wantPath: "/v8/management/credentials",
 			wantAuth: "Bearer " + savedMgmtKey,
 		},
-	}
-
-	for _, tc := range compatCases {
+		{
+			name:     "admin_v8_plugin_quota_post",
+			method:   http.MethodPost,
+			target:   "/v8/management/plugins/workbuddy/quota",
+			key:      testutil.AdminKey,
+			wantPath: "/v8/management/plugins/workbuddy/quota",
+			wantAuth: "Bearer " + savedMgmtKey,
+		},
+	} {
 		t.Run("compat_"+tc.name, func(t *testing.T) {
 			before := cpaHits.Load()
 			rr := testutil.Request(t, handler, tc.method, tc.target, "", tc.key)
 			testutil.RequireStatus(t, rr, http.StatusOK)
 			if cpaHits.Load() != before+1 {
-				t.Fatalf("expected 1 upstream hit, delta=%d", cpaHits.Load()-before)
+				t.Fatalf("expected 1 upstream hit")
 			}
 			got, _ := lastSeen.Load().(seenReq)
 			if got.path != tc.wantPath || got.query != tc.wantQry || got.auth != tc.wantAuth {
@@ -245,7 +270,7 @@ func TestProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
 	}
 }
 
-func TestProxyCanonicalizationAgainstRealCPARuntime(t *testing.T) {
+func TestV2ProxyCanonicalizationAgainstRealCPARuntime(t *testing.T) {
 	cpaBin := strings.TrimSpace(os.Getenv("CPAMP_TEST_CPA_V8_BINARY"))
 	if cpaBin == "" {
 		t.Skip("CPAMP_TEST_CPA_V8_BINARY not set")
@@ -257,7 +282,7 @@ func TestProxyCanonicalizationAgainstRealCPARuntime(t *testing.T) {
 		t.Fatalf("mkdir auth: %v", err)
 	}
 	seedAuthFile := filepath.Join(authDir, "seed.json")
-	if err := os.WriteFile(seedAuthFile, []byte(`{"type":"codex","email":"seed@example.test"}`), 0o600); err != nil {
+	if err := os.WriteFile(seedAuthFile, []byte(`{"type":"codex","email":"seed@v2.example.test"}`), 0o600); err != nil {
 		t.Fatalf("write seed auth file: %v", err)
 	}
 
@@ -269,8 +294,8 @@ func TestProxyCanonicalizationAgainstRealCPARuntime(t *testing.T) {
 	cpaAddr := fmt.Sprintf("127.0.0.1:%d", cpaPort)
 	_ = ln.Close()
 
-	const cpaMgmtKey = "synth-real-cpa-mgmt-v1"
-	const cpaClientKey = "sk-synth-real-cpa-client-v1"
+	const cpaMgmtKey = "synth-real-cpa-mgmt-v2"
+	const cpaClientKey = "sk-synth-real-cpa-client-v2"
 	cfgBytes, err := json.Marshal(map[string]any{
 		"host":     "127.0.0.1",
 		"port":     cpaPort,
@@ -368,6 +393,7 @@ func TestProxyCanonicalizationAgainstRealCPARuntime(t *testing.T) {
 		"/v0/management/%2e/auth-files?all=true",
 		"/v0/management/%61uth-files?all=true",
 		"/v0/management//auth-files?all=true",
+		"/v0/management/auth-files;x=1?all=true",
 	} {
 		for _, key := range []string{"", "wrong", cpaClientKey, cpaMgmtKey, testutil.AdminKey} {
 			if got := sendRaw(http.MethodDelete, rawTarget, key); got != http.StatusNotFound {
@@ -383,7 +409,6 @@ func TestProxyCanonicalizationAgainstRealCPARuntime(t *testing.T) {
 		t.Fatalf("seed auth file in real CPA was deleted or altered: %v", err)
 	}
 
-	// Canonical admin read and caller model list succeed against real CPA Runtime.
 	if got := sendRaw(http.MethodGet, "/v0/management/auth-files", testutil.AdminKey); got != http.StatusOK {
 		t.Fatalf("canonical GET /v0/management/auth-files against real CPA status=%d, want 200", got)
 	}

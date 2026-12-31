@@ -1,5 +1,14 @@
 name: Demo Site
 
+# The demo and docs moved out of this repository: the frozen 1.x demo is at
+# https://cpamp-demo.seakee.dev/, the 1.x docs at https://cpamp-docs.seakee.dev/
+# and the v2 docs under https://cpamp-docs.seakee.dev/next/. This workflow keeps
+# the old project Pages URLs working by publishing the small static redirect
+# site committed in bin/pages-redirect/ (no build, no external assets).
+#
+# The job name is "build" on purpose: branch protection on main records it, and
+# renaming it would leave an inherited required check waiting forever.
+
 on:
   push:
     branches:

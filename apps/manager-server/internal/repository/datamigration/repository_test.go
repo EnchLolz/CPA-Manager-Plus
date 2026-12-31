@@ -2044,3 +2044,68 @@ func TestUsageCacheAccountingLegacyMarkedDBPreservesAggregateRevisionOnNoOpRedis
 		}
 	})
 }
+
+func TestUsageCacheAccountingInvalidationClearsAnalyticsCube(t *testing.T) {
+	db := openMigrationTestDB(t)
+	ctx := context.Background()
+
+	// Populate usage_analytics_hourly_cube_v1 and usage_analytics_cube_state before migration clears derived data.
+	if _, err := db.ExecContext(ctx, `insert into usage_analytics_hourly_cube_v1 (
+		structure_revision, bucket_ms, analytics_model, billing_model, pricing_model,
+		context_threshold_tokens, service_tier, provider, api_key_hash, auth_file_snapshot, failed,
+		calls, updated_at_ms
+	) values ('cube-1:old-rev', 3600000, 'gpt-4o', 'gpt-4o', 'gpt-4o', 0, '', 'openai', '', '', 0, 5, 1000)`); err != nil {
+		t.Fatalf("seed cube row: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `update usage_analytics_cube_state set
+		structure_revision = 'cube-1:old-rev',
+		status = 'ready',
+		coverage_event_id = 10,
+		target_event_id = 10,
+		baseline_floor_event_id = 2,
+		historical_banding_partial = 1
+		where rollup_name = 'cube_v1'`); err != nil {
+		t.Fatalf("seed cube state: %v", err)
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	state := State{Name: UsageCacheAccountingMigrationName}
+	if err := invalidateDerivedDataInTx(ctx, tx, &state); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("invalidateDerivedDataInTx: %v", err)
+	}
+	for {
+		res, err := clearDerivedBatchInTx(ctx, tx, state, 10)
+		if err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("clearDerivedBatchInTx: %v", err)
+		}
+		state = res.State
+		if res.Completed {
+			break
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	var cubeRows int
+	if err := db.QueryRowContext(ctx, `select count(*) from usage_analytics_hourly_cube_v1`).Scan(&cubeRows); err != nil {
+		t.Fatalf("count cube rows: %v", err)
+	}
+	if cubeRows != 0 {
+		t.Fatalf("cube row count after clearing = %d, want 0", cubeRows)
+	}
+	var rev string
+	var floor int64
+	var partial int
+	if err := db.QueryRowContext(ctx, `select structure_revision, baseline_floor_event_id, historical_banding_partial from usage_analytics_cube_state where rollup_name = 'cube_v1'`).Scan(&rev, &floor, &partial); err != nil {
+		t.Fatalf("query cube state: %v", err)
+	}
+	if rev != "" || floor != 0 || partial != 0 {
+		t.Fatalf("cube state after clearing = (rev=%q, floor=%d, partial=%d), want ('', 0, 0)", rev, floor, partial)
+	}
+}

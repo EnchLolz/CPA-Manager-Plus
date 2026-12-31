@@ -71,6 +71,32 @@ describe('encryption (obfuscation) service', () => {
       // deobfuscate must produce identical plaintext regardless of new UA
       expect(deobfuscate2(ciphertext)).toBe(plaintext);
     });
+
+    it('uses official CPAMC enc::v2:: key format (SECRET_SALT|host) and decodes legacy CPAMP |v2| payloads', async () => {
+      const host = 'cpamc.example.com:8317';
+      vi.stubGlobal('window', { location: { host } });
+      // Dynamic import required after vi.stubGlobal('window', ...).
+      const { ENC_PREFIX_V2, obfuscateData, deobfuscateData, deobfuscateLegacyCPAMPV2Data } =
+        await import('./encryption');
+
+      const payload = JSON.stringify({ state: { apiBase: 'http://cpamc.example.com:8317', managementKey: 'k-1' } });
+      const encoded = obfuscateData(payload);
+      expect(encoded.startsWith(ENC_PREFIX_V2)).toBe(true);
+      expect(deobfuscateData(encoded)).toBe(payload);
+
+      // Verify byte-for-byte parity with official CPAMC XOR key `${SECRET_SALT}|${host}` (no `|v2|`).
+      const keyBytes = new TextEncoder().encode(`cli-proxy-api-webui::secure-storage|${host}`);
+      const rawBytes = new TextEncoder().encode(payload);
+      const expectedBytes = rawBytes.map((byte, idx) => byte ^ keyBytes[idx % keyBytes.length]);
+      const expectedB64 = btoa(String.fromCharCode(...expectedBytes));
+      expect(encoded).toBe(`${ENC_PREFIX_V2}${expectedB64}`);
+
+      // Verify historical CPAMP `|v2|` key format is still readable via migration helper.
+      const legacyKeyBytes = new TextEncoder().encode(`cli-proxy-api-webui::secure-storage|v2|${host}`);
+      const legacyBytes = rawBytes.map((byte, idx) => byte ^ legacyKeyBytes[idx % legacyKeyBytes.length]);
+      const legacyEncoded = `${ENC_PREFIX_V2}${btoa(String.fromCharCode(...legacyBytes))}`;
+      expect(deobfuscateLegacyCPAMPV2Data(legacyEncoded)).toBe(payload);
+    });
   });
 
   describe('v1 backward compatibility fixture', () => {

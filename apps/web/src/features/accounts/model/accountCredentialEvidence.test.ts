@@ -572,6 +572,7 @@ describe('confirmed reauth Codex quota state merge', () => {
       providerQuota({
         planType: 'plus',
         rateLimitResetCreditsAvailableCount: 2,
+        resetCreditsCountSource: 'summary',
         rateLimitResetCredits: [
           {
             id: 'credit-1',
@@ -581,6 +582,10 @@ describe('confirmed reauth Codex quota state merge', () => {
           },
         ],
         rateLimitResetCreditsError: 'old refresh warning',
+        resetCreditsEvidenceAtMs: 1_000,
+        resetCreditsCountEvidenceAtMs: 1_000,
+        resetCreditsDetailEvidenceAtMs: 900,
+        resetCreditsDetailStale: true,
       }),
       {
         status: 'error',
@@ -600,8 +605,13 @@ describe('confirmed reauth Codex quota state merge', () => {
       errorStatus: 429,
       planType: 'plus',
       rateLimitResetCreditsAvailableCount: 2,
+      resetCreditsCountSource: 'summary',
       rateLimitResetCredits: [expect.objectContaining({ id: 'credit-1' })],
       rateLimitResetCreditsError: 'old refresh warning',
+      resetCreditsEvidenceAtMs: 1_000,
+      resetCreditsCountEvidenceAtMs: 1_000,
+      resetCreditsDetailEvidenceAtMs: 900,
+      resetCreditsDetailStale: true,
     });
   });
 
@@ -1355,5 +1365,95 @@ describe('account credential evidence', () => {
     });
 
     expect(cutoffs).toEqual({ authenticationAtMs: 0, healthyQuotaAtMs: 0 });
+  });
+
+  it('uses datedAuthProofAtMs to raise authenticationAtMs without claiming healthy quota, and clears only dated auth failures', () => {
+    expect(
+      getAccountCredentialEvidenceCutoffs({
+        datedAuthProofAtMs: 5_000,
+      })
+    ).toEqual({ authenticationAtMs: 5_000, healthyQuotaAtMs: 0 });
+
+    // Respects a newer authenticationBoundaryAtMs without letting pre-replacement proof suppress post-replacement failures.
+    expect(
+      getAccountCredentialEvidenceCutoffs({
+        authenticationBoundaryAtMs: 6_000,
+        datedAuthProofAtMs: 5_000,
+      })
+    ).toEqual({ authenticationAtMs: 6_000, healthyQuotaAtMs: 0 });
+
+    expect(
+      reconcileCodexQuotaEvidence({
+        headerQuota: providerQuota({
+          status: 'error',
+          error: 'token_revoked',
+          errorStatus: 401,
+          failedAtMs: 7_000,
+          observedAtMs: 7_000,
+          observedFromUsageHeaders: true,
+          observedErrorKind: 'auth',
+          observedErrorCode: 'token_revoked',
+        }),
+        authenticationBoundaryAtMs: 6_000,
+        datedAuthProofAtMs: 5_000,
+      })
+    ).toMatchObject({ status: 'error', errorStatus: 401, failedAtMs: 7_000 });
+
+    // Clears a dated 401/token_revoked header failure older than datedAuthProofAtMs.
+    expect(
+      reconcileCodexQuotaEvidence({
+        headerQuota: providerQuota({
+          status: 'error',
+          error: 'token_revoked',
+          errorStatus: 401,
+          failedAtMs: 3_000,
+          observedAtMs: 3_000,
+          observedFromUsageHeaders: true,
+          observedErrorKind: 'auth',
+          observedErrorCode: 'token_revoked',
+        }),
+        datedAuthProofAtMs: 5_000,
+      })
+    ).toBeUndefined();
+
+    // Preserves a newer auth failure after datedAuthProofAtMs.
+    expect(
+      reconcileCodexQuotaEvidence({
+        headerQuota: providerQuota({
+          status: 'error',
+          error: 'token_revoked',
+          errorStatus: 401,
+          failedAtMs: 6_000,
+          observedAtMs: 6_000,
+          observedFromUsageHeaders: true,
+          observedErrorKind: 'auth',
+          observedErrorCode: 'token_revoked',
+        }),
+        datedAuthProofAtMs: 5_000,
+      })
+    ).toMatchObject({ status: 'error', errorStatus: 401, failedAtMs: 6_000 });
+
+    // Preserves an unknown-timestamp auth failure (including unstamped error windows) without fabricating timestamp 1.
+    const undatedProvider401 = reconcileCodexQuotaEvidence({
+      providerQuota: providerQuota({
+        status: 'error',
+        error: 'HTTP 401 unauthorized',
+        errorStatus: 401,
+        fetchedAtMs: undefined,
+        failedAtMs: undefined,
+        windows: [
+          {
+            id: 'five-hour',
+            label: 'Five hours',
+            usedPercent: 50,
+            resetLabel: 'later',
+          },
+        ],
+      }),
+      datedAuthProofAtMs: 5_000,
+    });
+    expect(undatedProvider401).toMatchObject({ status: 'error', errorStatus: 401 });
+    expect(undatedProvider401?.failedAtMs).toBeUndefined();
+    expect(undatedProvider401?.windows[0]?.observedAtMs).toBeUndefined();
   });
 });

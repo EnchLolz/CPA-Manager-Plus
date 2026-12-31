@@ -1,137 +1,49 @@
 import { createHash } from 'node:crypto';
-import { validateInfo } from './update-contract.mjs';
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import {
+  validateInfo,
+  assertSupportedVersion,
+  assertV2Rehearsal,
+  assertV2AssetBindings,
+  assertV2AssetSet,
+  assertBooleanOption,
+  expectedV2AssetNames,
+  isV2Version,
+  parseVersion,
+  v2EmbeddedComposeFilename,
+  v2PairingFilename,
+  v2Platforms,
+  v2SlotArchiveNames,
+  v2SlotRequiresAsset,
+} from './update-contract.mjs';
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseReleaseTag, v114MaintenanceTagPattern } from './validate-release.mjs';
-import {
-  assertNoV2GaEvidence,
-  evaluateV2GaFence,
-  findPublishedV2StableRelease,
-  isV2StableTag,
-  v2StableTagPattern,
-  validateReleaseCatalog,
-  validateWithdrawnList,
-} from './v2-ga-fence.mjs';
+import { parseReleaseTag } from './validate-release.mjs';
+import { extractSlotMetadataFromArchive } from './generate-release-info.mjs';
+import { resolveSlotPublicKeyHex } from './cpamp-slot-sign.mjs';
 
 const fail = (message) => {
   throw new Error(message);
 };
-
-const isPlainObject = (value) =>
-  typeof value === 'object' &&
-  value !== null &&
-  !Array.isArray(value) &&
-  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
 
 const normalizeBody = (body) =>
   String(body ?? '')
     .replace(/\r\n?/g, '\n')
     .trimEnd();
 const sha256DigestPattern = /^sha256:[0-9a-f]{64}$/i;
-export {
-  assertNoV2GaEvidence,
-  evaluateV2GaFence,
-  findPublishedV2StableRelease,
-  isV2StableTag,
-  v2StableTagPattern,
-};
 
-export const assertNoPublishedV2StableRelease = (releases, { context = 'main-recovery' } = {}) => {
-  const result = assertNoV2GaEvidence({
-    releases,
-    stableVersion: null,
-    releaseCatalog: null,
-    withdrawn: null,
-    context,
-  });
-  return {
-    publishedV2StableFound: false,
-    inspectedReleases: result.inspectedReleases,
-  };
-};
-
-export const validateLatestReleasePayload = (latestRelease) => {
-  if (!isPlainObject(latestRelease)) {
-    fail('GitHub Latest Release response must be a plain object');
-  }
-  if (typeof latestRelease.tag_name !== 'string' || latestRelease.tag_name.trim() === '') {
-    fail('GitHub Latest Release response must include a non-empty string tag_name');
-  }
-  if (
-    typeof latestRelease.id !== 'number' ||
-    !Number.isSafeInteger(latestRelease.id) ||
-    latestRelease.id <= 0
-  ) {
-    fail('GitHub Latest Release response must include a positive integer id');
-  }
-  return { tag: latestRelease.tag_name, id: latestRelease.id };
-};
-
-const validateExpectedLatestOptions = ({
-  expectedLatestState = null,
-  expectedLatestTag = null,
-  expectedLatestId = null,
-  allowNoLatestRelease = false,
-}) => {
-  const hasState = expectedLatestState !== null && expectedLatestState !== undefined;
-  if (hasState && expectedLatestState !== 'present' && expectedLatestState !== 'absent') {
-    fail('--expected-latest-state must be present or absent');
-  }
-  const hasExpectedTag = expectedLatestTag !== null && expectedLatestTag !== undefined;
-  const hasExpectedId = expectedLatestId !== null && expectedLatestId !== undefined;
-  if (hasExpectedTag !== hasExpectedId) {
-    fail('--expected-latest-tag and --expected-latest-id must be provided together');
-  }
-  let expectedLatest = null;
-  if (hasExpectedTag) {
-    if (typeof expectedLatestTag !== 'string' || expectedLatestTag.trim() === '') {
-      fail('--expected-latest-tag must be a non-empty string');
-    }
-    if (/[\r\n]/.test(expectedLatestTag)) {
-      fail('--expected-latest-tag must not contain newlines');
-    }
-    if (
-      typeof expectedLatestId !== 'number' ||
-      !Number.isSafeInteger(expectedLatestId) ||
-      expectedLatestId <= 0
-    ) {
-      fail('--expected-latest-id must be a positive integer');
-    }
-    if (allowNoLatestRelease) {
-      fail(
-        '--expected-latest-tag and --expected-latest-id cannot be combined with --allow-no-latest-release'
-      );
-    }
-    expectedLatest = { tag: expectedLatestTag, id: expectedLatestId };
-  }
-  if (expectedLatestState === 'present') {
-    if (allowNoLatestRelease) {
-      fail('--expected-latest-state present cannot be combined with --allow-no-latest-release');
-    }
-    if (!expectedLatest) {
-      fail(
-        '--expected-latest-state present requires --expected-latest-tag and --expected-latest-id'
-      );
-    }
-  }
-  if (expectedLatestState === 'absent' && expectedLatest) {
-    fail(
-      '--expected-latest-state absent cannot be combined with --expected-latest-tag or --expected-latest-id'
-    );
-  }
-  const state = hasState
-    ? expectedLatestState
-    : expectedLatest
-      ? 'present'
-      : allowNoLatestRelease
-        ? 'absent'
-        : null;
-  return { state, expectedLatest };
-};
-
-export const expectedReleaseAssetNames = (tag) => {
+export const expectedReleaseAssetNames = (tag, options = {}) => {
   parseReleaseTag(tag);
+  if (assertSupportedVersion(tag, options).core[0] === '2')
+    return expectedV2AssetNames(tag, {
+      ...(options.platforms !== undefined ? { platforms: options.platforms } : {}),
+      ...(options.nativePlatforms !== undefined
+        ? { nativePlatforms: options.nativePlatforms }
+        : {}),
+      ...(options.slotPlatforms !== undefined ? { slotPlatforms: options.slotPlatforms } : {}),
+      allowV2ChannelDryRun: assertBooleanOption(options, 'allowV2ChannelDryRun'),
+      dryRun: assertBooleanOption(options, 'dryRun'),
+    });
   const prefix = `cpa-manager-plus_${tag}`;
   return [
     'checksums.txt',
@@ -161,7 +73,136 @@ const assetRecord = (filePath) => {
   };
 };
 
-export const buildExpectedReleaseAssets = (assetsDir, tag) => {
+const buildExpectedV2ReleaseAssets = (
+  assetsDir,
+  tag,
+  {
+    requireOptionalSlot = false,
+    nativePlatforms = v2Platforms,
+    slotPlatforms = v2Platforms,
+    allowV2ChannelDryRun = false,
+    dryRun = false,
+  } = {}
+) => {
+  const expected = [
+    ...expectedV2AssetNames(tag, { nativePlatforms, slotPlatforms, allowV2ChannelDryRun, dryRun }),
+  ];
+  if (!v2SlotRequiresAsset(tag)) {
+    const optionalSlotNames = v2SlotArchiveNames(tag, slotPlatforms);
+    const optionalSlotExists = optionalSlotNames.some(
+      (slotName) =>
+        existsSync(path.join(assetsDir, slotName)) ||
+        existsSync(path.join(assetsDir, 'native', slotName))
+    );
+    if (requireOptionalSlot || optionalSlotExists) {
+      expected.push(...optionalSlotNames);
+      expected.sort();
+    }
+  }
+  const locate = (name) => {
+    const candidates = [path.join(assetsDir, name), path.join(assetsDir, 'native', name)].filter(
+      (candidate) => existsSync(candidate)
+    );
+    if (candidates.length === 0) fail(`Missing expected v2 release asset: ${name}`);
+    if (candidates.length > 1) fail(`Duplicate v2 release asset: ${name}`);
+    return assetRecord(candidates[0]);
+  };
+  const collectNames = (directory, { root }) => {
+    if (!existsSync(directory)) return [];
+    const names = [];
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        if (root && entry.name === 'native') {
+          names.push(...collectNames(path.join(directory, entry.name), { root: false }));
+          continue;
+        }
+        fail(`Unexpected v2 release asset directory: ${entry.name}`);
+      }
+      if (!entry.isFile()) fail(`Unexpected v2 release asset entry: ${entry.name}`);
+      // release.yml stages the reviewed notes for `--body-path`; like 1.x it is
+      // never part of the published asset set.
+      if (root && entry.name === 'release-notes.md') continue;
+      names.push(entry.name);
+    }
+    return names;
+  };
+  const unexpected = collectNames(assetsDir, { root: true }).filter(
+    (name) => !expected.includes(name)
+  );
+  if (unexpected.length > 0)
+    fail(`v2 release assets directory contains unexpected assets: ${unexpected.sort().join(', ')}`);
+
+  return expected.map(locate).sort((left, right) => left.name.localeCompare(right.name));
+};
+
+export const buildExpectedReleaseAssets = (assetsDir, tag, options = {}) => {
+  // Live v2 verification is Beta-only and requires an explicit opt-in.
+  assertV2Rehearsal(tag, options);
+  const dryRun = assertBooleanOption(options, 'dryRun');
+  const allowEphemeralSlotKey = assertBooleanOption(options, 'allowEphemeralSlotKey');
+  if (allowEphemeralSlotKey && !dryRun) {
+    fail('--allow-ephemeral-slot-key requires --dry-run');
+  }
+  if (assertSupportedVersion(tag, options).core[0] === '2') {
+    const info = JSON.parse(readFileSync(path.join(assetsDir, 'release-info.json'), 'utf8'));
+    validateInfo(info, tag, { ...options, requireDualArch: true });
+    const assets = buildExpectedV2ReleaseAssets(assetsDir, tag, {
+      requireOptionalSlot: info.distribution?.slot !== undefined,
+      nativePlatforms: info.supported_platforms.native,
+      slotPlatforms: info.supported_platforms.docker,
+      allowV2ChannelDryRun: assertBooleanOption(options, 'allowV2ChannelDryRun'),
+      dryRun,
+    });
+    const byName = new Map(assets.map((asset) => [asset.name, asset]));
+    const compose = byName.get(v2EmbeddedComposeFilename);
+    const pairingRecord = byName.get(v2PairingFilename);
+    if (!compose || !pairingRecord) fail('v2 release assets are missing the compose pairing');
+    const slotFileAssets = assets.filter((asset) =>
+      /^cpamp-slot_.+_linux_(amd64|arm64)\.tar\.gz$/.test(asset.name)
+    );
+    const slotAssets = slotFileAssets.map((asset) => ({
+      name: asset.name,
+      sha256: asset.digest,
+      size: asset.size,
+    }));
+    assertV2AssetBindings(info, {
+      composeSha256: compose.digest,
+      composeSize: compose.size,
+      pairing: JSON.parse(readFileSync(pairingRecord.filePath, 'utf8')),
+      slotAssets,
+    });
+    const slotPubHex =
+      options.slotPublicKeyHex !== undefined && options.slotPublicKeyHex !== null
+        ? options.slotPublicKeyHex
+        : options.publicKeyHex;
+    if (
+      options.slotPublicKeyHex !== undefined &&
+      options.slotPublicKeyHex !== null &&
+      options.publicKeyHex !== undefined &&
+      options.publicKeyHex !== null &&
+      String(options.slotPublicKeyHex).trim().toLowerCase() !==
+        String(options.publicKeyHex).trim().toLowerCase()
+    ) {
+      fail('slotPublicKeyHex and publicKeyHex disagree');
+    }
+    for (const asset of slotFileAssets) {
+      const extracted = extractSlotMetadataFromArchive(asset.filePath, tag, {
+        dryRun,
+        allowEphemeralSlotKey,
+        ...(slotPubHex !== undefined ? { publicKeyHex: slotPubHex } : {}),
+      });
+      const declared = info.distribution?.slot?.assets?.find((entry) => entry.name === asset.name);
+      if (
+        !declared ||
+        declared.platform !== extracted.platform ||
+        declared.min_base_epoch !== extracted.min_base_epoch ||
+        declared.schema_generation !== extracted.schema_generation
+      ) {
+        fail(`Slot archive ${asset.name} manifest metadata does not match release-info.json`);
+      }
+    }
+    return assets;
+  }
   validateInfo(JSON.parse(readFileSync(path.join(assetsDir, 'release-info.json'), 'utf8')), tag);
   const managementPath = path.join(assetsDir, 'management.html');
   const nativeDir = path.join(assetsDir, 'native');
@@ -186,83 +227,139 @@ export const buildExpectedReleaseAssets = (assetsDir, tag) => {
   return assets;
 };
 
+export const verifyLocalReleaseAssets = ({
+  tag,
+  assetsDir,
+  dryRun = false,
+  allowV2Beta = false,
+  allowV2ChannelDryRun = false,
+  allowEphemeralSlotKey = false,
+  slotPublicKeyHex,
+  publicKeyHex,
+}) => {
+  const assets = buildExpectedReleaseAssets(assetsDir, tag, {
+    dryRun,
+    allowV2Beta,
+    allowV2ChannelDryRun,
+    allowEphemeralSlotKey,
+    ...(slotPublicKeyHex !== undefined ? { slotPublicKeyHex } : {}),
+    ...(publicKeyHex !== undefined ? { publicKeyHex } : {}),
+  });
+  const checksums = assets.find((asset) => asset.name === 'checksums.txt');
+  const relativeAssetPath = (asset) =>
+    path.relative(assetsDir, asset.filePath).replaceAll('\\', '/');
+  const expected = new Map(
+    assets
+      .filter((asset) => asset !== checksums)
+      .map((asset) => [relativeAssetPath(asset), asset])
+  );
+  const seen = new Set();
+  for (const line of readFileSync(checksums.filePath, 'utf8').trimEnd().split(/\r?\n/)) {
+    const match = /^([0-9a-f]{64}) [ *]((?:native\/)?([^/\\]+))$/.exec(line);
+    const relativePath = match?.[2];
+    const asset = relativePath ? expected.get(relativePath) : undefined;
+    if (
+      !asset ||
+      relativeAssetPath(asset) !== relativePath ||
+      seen.has(relativePath) ||
+      asset.digest !== `sha256:${match[1]}`
+    )
+      fail(
+        'Release checksums must list every other asset at its exact relative path once with its actual SHA-256'
+      );
+    seen.add(relativePath);
+  }
+  if (seen.size !== expected.size) fail('Release checksums are missing expected assets');
+  return { tag, mode: 'assets', complete: true, expectedAssets: assets.length, assets };
+};
+
 const verifyReleaseIdentity = ({
   release,
   tag,
   prerelease,
   body,
   draft,
-  maintenance = false,
-  latestRelease = null,
-  allowNoLatestRelease = false,
-  expectedLatestState = null,
-  expectedLatestTag = null,
-  expectedLatestId = null,
+  expectedMakeLatest,
+  latestRelease,
+  allowV2Beta = false,
+  allowV2ChannelDryRun = false,
+  dryRun = false,
 }) => {
+  if (expectedMakeLatest !== undefined && typeof expectedMakeLatest !== 'boolean') {
+    throw new TypeError('expectedMakeLatest must be a boolean');
+  }
   parseReleaseTag(tag);
-  const { state: resolvedLatestState, expectedLatest } = validateExpectedLatestOptions({
-    expectedLatestState,
-    expectedLatestTag,
-    expectedLatestId,
-    allowNoLatestRelease,
-  });
-  if (maintenance) {
-    if (!v114MaintenanceTagPattern.test(tag)) {
-      fail(`Maintenance verification requires canonical stable v1.14.z tag; received ${tag}`);
-    }
-    if (prerelease) {
-      fail(`Maintenance release ${tag} cannot be a prerelease`);
+  const version = assertSupportedVersion(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
+  if (version.core[0] === '2') {
+    // Scope 9 / GA-02: v2 Beta and RC must be published as GitHub Prereleases
+    // and must never take the `releases/latest` pointer; v2 Stable must not be prerelease
+    // and follows two-phase `make_latest` promotion (false in Phase 1, true only in Phase 2).
+    if (version.stage !== 'stable') {
+      const label = version.stage === 'beta' ? 'Beta' : 'RC';
+      if (prerelease !== true) fail(`v2 ${label} ${tag} must be published as a GitHub Prerelease`);
+      if (expectedMakeLatest === true) fail(`v2 ${label} ${tag} must not be made Latest`);
+      if (release?.make_latest === 'true' || release?.make_latest === true)
+        fail(`v2 ${label} ${tag} must not be made Latest`);
+      if (
+        latestRelease &&
+        typeof latestRelease === 'object' &&
+        (latestRelease.tag_name === tag ||
+          (release?.id !== undefined && latestRelease.id === release.id))
+      ) {
+        fail(`v2 ${label} ${tag} must not be GitHub Latest`);
+      }
+    } else {
+      if (prerelease !== false) {
+        fail(`v2 Stable ${tag} must not be published as a GitHub Prerelease`);
+      }
+      if (draft) {
+        if (expectedMakeLatest === true) {
+          fail(`Draft GitHub Release ${tag} must not be made Latest`);
+        }
+        if (release?.make_latest === 'true' || release?.make_latest === true) {
+          fail(`Draft GitHub Release ${tag} must not be made Latest`);
+        }
+      } else if (expectedMakeLatest === false) {
+        if (release?.make_latest === 'true' || release?.make_latest === true) {
+          fail(
+            `v2 Stable ${tag} must not be made Latest during Phase 1 before update-index and OCI alias reconciliation`
+          );
+        }
+        if (
+          latestRelease &&
+          typeof latestRelease === 'object' &&
+          (latestRelease.tag_name === tag ||
+            (release?.id !== undefined && latestRelease.id === release.id))
+        ) {
+          fail(`v2 Stable ${tag} must not be GitHub Latest before Phase 2 promotion`);
+        }
+      } else if (expectedMakeLatest === true) {
+        if (release?.make_latest === 'false' || release?.make_latest === false) {
+          fail(`v2 Stable ${tag} was not promoted to GitHub Latest`);
+        }
+        if (latestRelease !== undefined) {
+          if (!latestRelease || typeof latestRelease !== 'object') {
+            fail('GitHub Latest response must be an object');
+          }
+          if (
+            latestRelease.tag_name !== tag ||
+            latestRelease.draft !== false ||
+            latestRelease.prerelease !== false ||
+            (release?.id !== undefined && latestRelease.id !== release.id)
+          ) {
+            fail(
+              `GitHub Latest did not advance to v2 Stable ${tag} (received ${String(latestRelease.tag_name)})`
+            );
+          }
+        } else if (release?.make_latest !== true && release?.make_latest !== 'true') {
+          fail(
+            `Verifying expectedMakeLatest=true for v2 Stable ${tag} requires latestRelease or release.make_latest=true`
+          );
+        }
+      }
     }
   }
   if (!release || typeof release !== 'object') fail('GitHub Release response must be an object');
-  if (latestRelease !== null && latestRelease !== undefined) {
-    validateLatestReleasePayload(latestRelease);
-  }
-  if (maintenance) {
-    if (release.make_latest === 'true' || release.make_latest === true) {
-      fail(`Maintenance release ${tag} must not be marked as GitHub Latest`);
-    }
-    if (!draft) {
-      if (!resolvedLatestState) {
-        fail(
-          'Published maintenance release verification requires --expected-latest-state (present or absent)'
-        );
-      }
-      if (resolvedLatestState === 'present') {
-        if (
-          expectedLatest.tag === tag ||
-          (release.id !== undefined && expectedLatest.id === release.id)
-        ) {
-          fail(`Expected GitHub Latest must not match maintenance release ${tag}`);
-        }
-        if (latestRelease === null || latestRelease === undefined) {
-          fail(
-            `GitHub Latest Release disappeared during maintenance release ${tag}: expected ${expectedLatest.tag} (id ${expectedLatest.id})`
-          );
-        }
-        if (
-          latestRelease.tag_name === tag ||
-          (release.id !== undefined && latestRelease.id === release.id)
-        ) {
-          fail(`Maintenance release ${tag} must not become GitHub Latest`);
-        }
-        if (
-          latestRelease.tag_name !== expectedLatest.tag ||
-          latestRelease.id !== expectedLatest.id
-        ) {
-          fail(
-            `GitHub Latest Release drifted during maintenance release ${tag}: expected ${expectedLatest.tag} (id ${expectedLatest.id}), observed ${latestRelease.tag_name} (id ${latestRelease.id})`
-          );
-        }
-      } else if (resolvedLatestState === 'absent') {
-        if (latestRelease !== null && latestRelease !== undefined) {
-          fail(
-            `GitHub Latest release transitioned from absent to present (${latestRelease.tag_name}, id ${latestRelease.id}); maintenance release must preserve pre-run absent state`
-          );
-        }
-      }
-    }
-  }
   if (release.tag_name !== tag) {
     fail(`Existing GitHub Release tag mismatch: expected ${tag}, received ${release.tag_name}`);
   }
@@ -315,6 +412,19 @@ const verifyUploadedAssetMetadata = (asset) => {
 
 const verifyReleaseAssets = ({ release, tag, assets, allowMissingAssets }) => {
   const actualAssets = sortedPublishedAssets(release);
+  if (isV2Version(tag)) {
+    // Live v2 Beta publishes the exact bundle, including its signed slot when
+    // required by the tag. The 1.x mutable-release resume relaxation does not apply.
+    if (allowMissingAssets === true) fail('v2 release verification does not allow missing assets');
+    assertV2AssetSet(
+      assets.map((asset) => asset.name),
+      tag
+    );
+    assertV2AssetSet(
+      actualAssets.map((asset) => asset.name),
+      tag
+    );
+  }
   const expectedByName = new Map(assets.map((asset) => [asset.name, asset]));
 
   for (const actual of actualAssets) {
@@ -362,25 +472,25 @@ export const verifyPublishedRelease = ({
   body,
   assets,
   allowMissingAssets = false,
-  maintenance = false,
-  latestRelease = null,
-  allowNoLatestRelease = false,
-  expectedLatestState = null,
-  expectedLatestTag = null,
-  expectedLatestId = null,
+  expectedMakeLatest,
+  latestRelease,
+  allowV2Beta = false,
+  allowV2ChannelDryRun = false,
+  dryRun = false,
 }) => {
+  assertV2Rehearsal(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
+  allowMissingAssets = assertBooleanOption({ allowMissingAssets }, 'allowMissingAssets');
   verifyReleaseIdentity({
     release,
     tag,
     prerelease,
     body,
     draft: false,
-    maintenance,
+    expectedMakeLatest,
     latestRelease,
-    allowNoLatestRelease,
-    expectedLatestState,
-    expectedLatestTag,
-    expectedLatestId,
+    allowV2Beta,
+    allowV2ChannelDryRun,
+    dryRun,
   });
   return verifyReleaseAssets({ release, tag, assets, allowMissingAssets });
 };
@@ -392,25 +502,23 @@ export const verifyDraftRelease = ({
   body,
   assets,
   allowMissingAssets = false,
-  maintenance = false,
-  latestRelease = null,
-  allowNoLatestRelease = false,
-  expectedLatestState = null,
-  expectedLatestTag = null,
-  expectedLatestId = null,
+  expectedMakeLatest,
+  allowV2Beta = false,
+  allowV2ChannelDryRun = false,
+  dryRun = false,
 }) => {
+  assertV2Rehearsal(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
+  allowMissingAssets = assertBooleanOption({ allowMissingAssets }, 'allowMissingAssets');
   verifyReleaseIdentity({
     release,
     tag,
     prerelease,
     body,
     draft: true,
-    maintenance,
-    latestRelease,
-    allowNoLatestRelease,
-    expectedLatestState,
-    expectedLatestTag,
-    expectedLatestId,
+    expectedMakeLatest,
+    allowV2Beta,
+    allowV2ChannelDryRun,
+    dryRun,
   });
   return verifyReleaseAssets({
     release,
@@ -425,28 +533,33 @@ export const verifyPublishedReleaseMetadata = ({
   tag,
   prerelease,
   body,
-  maintenance = false,
-  latestRelease = null,
-  allowNoLatestRelease = false,
-  expectedLatestState = null,
-  expectedLatestTag = null,
-  expectedLatestId = null,
+  expectedMakeLatest,
+  latestRelease,
+  allowV2Beta = false,
+  allowV2ChannelDryRun = false,
+  dryRun = false,
 }) => {
+  assertV2Rehearsal(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
   verifyReleaseIdentity({
     release,
     tag,
     prerelease,
     body,
     draft: false,
-    maintenance,
+    expectedMakeLatest,
     latestRelease,
-    allowNoLatestRelease,
-    expectedLatestState,
-    expectedLatestTag,
-    expectedLatestId,
+    allowV2Beta,
+    allowV2ChannelDryRun,
+    dryRun,
   });
   const actualAssets = sortedPublishedAssets(release);
-  const expectedNames = expectedReleaseAssetNames(tag);
+  const expectedNames = isV2Version(tag)
+    ? assertV2AssetSet(
+        actualAssets.map((asset) => asset.name),
+        tag,
+        { allowV2ChannelDryRun, dryRun }
+      )
+    : expectedReleaseAssetNames(tag, { allowV2Beta });
   if (actualAssets.length !== expectedNames.length) {
     fail(
       `Existing GitHub Release asset count mismatch: expected ${expectedNames.length}, received ${actualAssets.length}`
@@ -479,26 +592,19 @@ const parseArguments = (argumentsList) => {
     if (!name?.startsWith('--')) fail('Expected --name value arguments');
     const key = name.slice(2);
     if (options[key] !== undefined) fail(`Duplicate argument: ${name}`);
+    const next = argumentsList[index + 1];
     if (
-      key === 'maintenance' ||
-      key === 'allow-no-latest-release' ||
-      key === 'stable-version-absent' ||
-      key === 'release-catalog-absent' ||
-      key === 'withdrawn-absent'
-    ) {
-      const next = argumentsList[index + 1];
-      if (next === undefined || next.startsWith('--')) {
-        options[key] = 'true';
-        continue;
-      }
+      ['dry-run', 'allow-v2-beta', 'allow-v2-channel-dry-run', 'allow-ephemeral-slot-key'].includes(
+        key
+      ) &&
+      (next === undefined || next.startsWith('--'))
+    )
+      options[key] = 'true';
+    else {
+      if (next === undefined || next.startsWith('--')) fail(`Missing value for ${name}`);
       options[key] = next;
       index += 1;
-      continue;
     }
-    const value = argumentsList[index + 1];
-    if (value === undefined) fail('Expected --name value arguments');
-    options[key] = value;
-    index += 1;
   }
   return options;
 };
@@ -515,17 +621,6 @@ const booleanOption = (options, name, fallback = false) => {
   return value === 'true';
 };
 
-const parsePositiveIntegerOption = (value, name) => {
-  if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value)) {
-    fail(`--${name} must be a positive integer`);
-  }
-  const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    fail(`--${name} must be a positive integer`);
-  }
-  return parsed;
-};
-
 const runCli = () => {
   const options = parseArguments(process.argv.slice(2));
   const allowed = new Set([
@@ -534,133 +629,75 @@ const runCli = () => {
     'body-path',
     'release-json',
     'latest-release-json',
-    'allow-no-latest-release',
-    'expected-latest-state',
-    'expected-latest-tag',
-    'expected-latest-id',
-    'releases-json',
-    'stable-version-file',
-    'stable-version-absent',
-    'release-catalog-json',
-    'release-catalog-absent',
-    'withdrawn-json',
-    'withdrawn-absent',
-    'context',
     'prerelease',
-    'maintenance',
+    'expected-make-latest',
     'mode',
     'allow-missing-assets',
+    'allow-v2-beta',
+    'allow-v2-channel-dry-run',
+    'allow-ephemeral-slot-key',
+    'slot-public-key',
+    'dry-run',
     'result-path',
   ]);
   const unknown = Object.keys(options).filter((key) => !allowed.has(key));
   if (unknown.length > 0) fail(`Unknown arguments: ${unknown.map((key) => `--${key}`).join(', ')}`);
 
-  const fenceOptionNames = [
-    'releases-json',
-    'stable-version-file',
-    'stable-version-absent',
-    'release-catalog-json',
-    'release-catalog-absent',
-    'withdrawn-json',
-    'withdrawn-absent',
-    'context',
-  ];
-  const mode = options.mode || 'artifact';
-  if (mode === 'check-no-v2-stable') {
-    const allowedFenceOptions = new Set(['mode', ...fenceOptionNames]);
-    const unexpectedFenceOptions = Object.keys(options).filter(
-      (key) => !allowedFenceOptions.has(key)
-    );
-    if (unexpectedFenceOptions.length > 0) {
-      fail(
-        `Arguments not allowed for --mode check-no-v2-stable: ${unexpectedFenceOptions
-          .map((key) => `--${key}`)
-          .join(', ')}`
-      );
+  const tag = requiredOption(options, 'tag');
+  const allowV2Beta = booleanOption(options, 'allow-v2-beta');
+  const allowV2ChannelDryRun = booleanOption(options, 'allow-v2-channel-dry-run');
+  const dryRun = booleanOption(options, 'dry-run', process.env.DRY_RUN === 'true');
+  const explicitDryRun = options['dry-run'] === true || options['dry-run'] === 'true';
+  const allowEphemeralSlotKey = booleanOption(options, 'allow-ephemeral-slot-key');
+  if (allowEphemeralSlotKey && !explicitDryRun) {
+    fail('--allow-ephemeral-slot-key requires --dry-run');
+  }
+  if (allowV2ChannelDryRun && !explicitDryRun) {
+    fail('--allow-v2-channel-dry-run requires --dry-run');
+  }
+  if (parseVersion(tag).core[0] === '2') {
+    if (!allowV2Beta && !allowV2ChannelDryRun) {
+      fail('v2 release verification is fail-closed; --allow-v2-beta is required');
     }
-    const releasesJsonPath = requiredOption(options, 'releases-json');
-    const releases = JSON.parse(readFileSync(releasesJsonPath, 'utf8'));
-
-    const resolveOptionalChannelFile = ({ fileKey, absentKey, readPresent }) => {
-      const hasFile = options[fileKey] !== undefined;
-      const hasAbsentOption = options[absentKey] !== undefined;
-      if (hasFile && hasAbsentOption) {
-        fail(`--${fileKey} and --${absentKey} cannot be combined`);
-      }
-      const isAbsent = booleanOption(options, absentKey, false);
-      if (hasFile) {
-        return readPresent(options[fileKey]);
-      }
-      if (isAbsent) {
-        return null;
-      }
-      fail(`--mode check-no-v2-stable requires --${fileKey} or --${absentKey}`);
-    };
-
-    const stableVersion = resolveOptionalChannelFile({
-      fileKey: 'stable-version-file',
-      absentKey: 'stable-version-absent',
-      readPresent: (filePath) => readFileSync(filePath, 'utf8'),
+    assertSupportedVersion(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
+  }
+  const slotPublicKeyHex =
+    options['slot-public-key'] !== undefined
+      ? resolveSlotPublicKeyHex(options['slot-public-key'])
+      : undefined;
+  if (options.mode === 'assets') {
+    const result = verifyLocalReleaseAssets({
+      tag,
+      assetsDir: requiredOption(options, 'assets-dir'),
+      dryRun,
+      allowV2Beta,
+      allowV2ChannelDryRun,
+      allowEphemeralSlotKey,
+      ...(slotPublicKeyHex !== undefined ? { slotPublicKeyHex } : {}),
     });
-    const releaseCatalog = resolveOptionalChannelFile({
-      fileKey: 'release-catalog-json',
-      absentKey: 'release-catalog-absent',
-      readPresent: (filePath) => validateReleaseCatalog(JSON.parse(readFileSync(filePath, 'utf8'))),
-    });
-    const withdrawn = resolveOptionalChannelFile({
-      fileKey: 'withdrawn-json',
-      absentKey: 'withdrawn-absent',
-      readPresent: (filePath) => validateWithdrawnList(JSON.parse(readFileSync(filePath, 'utf8'))),
-    });
-
-    const context = options.context ?? 'main-recovery';
-    const result = assertNoV2GaEvidence({
-      releases,
-      stableVersion,
-      releaseCatalog,
-      withdrawn,
-      context,
-    });
-    console.log(
-      `No v2 GA evidence found in ${result.inspectedReleases} inspected release(s) and pinned update-channel inputs.`
-    );
+    if (options['result-path']) {
+      writeFileSync(options['result-path'], `${JSON.stringify(result, null, 2)}\n`);
+    }
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
-  if (mode !== 'artifact' && mode !== 'draft' && mode !== 'metadata') {
-    fail('--mode must be artifact, draft, metadata, or check-no-v2-stable');
-  }
-  const usedFenceOptions = fenceOptionNames.filter((key) => options[key] !== undefined);
-  if (usedFenceOptions.length > 0) {
-    fail(
-      `${usedFenceOptions.map((key) => `--${key}`).join(', ')} only valid with --mode check-no-v2-stable`
-    );
-  }
-
-  const tag = requiredOption(options, 'tag');
   const bodyPath = requiredOption(options, 'body-path');
   const releaseJsonPath = requiredOption(options, 'release-json');
   const prerelease = booleanOption(options, 'prerelease');
-  const maintenance = booleanOption(options, 'maintenance', false);
-  const allowNoLatestRelease = booleanOption(options, 'allow-no-latest-release', false);
-  const expectedLatestState = options['expected-latest-state'] ?? null;
-  const hasExpectedLatestTag = options['expected-latest-tag'] !== undefined;
-  const hasExpectedLatestId = options['expected-latest-id'] !== undefined;
-  if (hasExpectedLatestTag !== hasExpectedLatestId) {
-    fail('--expected-latest-tag and --expected-latest-id must be provided together');
+  const expectedMakeLatest =
+    options['expected-make-latest'] !== undefined
+      ? booleanOption(options, 'expected-make-latest')
+      : undefined;
+  const latestRelease =
+    options['latest-release-json'] !== undefined
+      ? JSON.parse(readFileSync(options['latest-release-json'], 'utf8'))
+      : undefined;
+  const mode = options.mode || 'artifact';
+  if (mode !== 'artifact' && mode !== 'published' && mode !== 'draft' && mode !== 'metadata') {
+    fail('--mode must be assets, artifact, published, draft, or metadata');
   }
-  const expectedLatestTag = hasExpectedLatestTag ? options['expected-latest-tag'] : null;
-  const expectedLatestId = hasExpectedLatestId
-    ? parsePositiveIntegerOption(options['expected-latest-id'], 'expected-latest-id')
-    : null;
 
   const release = JSON.parse(readFileSync(releaseJsonPath, 'utf8'));
-  const hasLatestReleaseJson = options['latest-release-json'] !== undefined;
-  const latestRelease = hasLatestReleaseJson
-    ? JSON.parse(readFileSync(options['latest-release-json'], 'utf8'))
-    : null;
-  if (hasLatestReleaseJson && (latestRelease === null || latestRelease === undefined)) {
-    fail('GitHub Latest Release response must be a plain object');
-  }
   const body = readFileSync(bodyPath, 'utf8');
   const result =
     mode === 'metadata'
@@ -669,12 +706,11 @@ const runCli = () => {
           tag,
           prerelease,
           body,
-          maintenance,
-          latestRelease,
-          allowNoLatestRelease,
-          expectedLatestState,
-          expectedLatestTag,
-          expectedLatestId,
+          ...(expectedMakeLatest !== undefined ? { expectedMakeLatest } : {}),
+          ...(latestRelease !== undefined ? { latestRelease } : {}),
+          allowV2Beta,
+          allowV2ChannelDryRun,
+          dryRun,
         })
       : mode === 'draft'
         ? verifyDraftRelease({
@@ -682,28 +718,37 @@ const runCli = () => {
             tag,
             prerelease,
             body,
-            assets: buildExpectedReleaseAssets(requiredOption(options, 'assets-dir'), tag),
+            assets: buildExpectedReleaseAssets(requiredOption(options, 'assets-dir'), tag, {
+              allowV2Beta,
+              allowV2ChannelDryRun,
+              dryRun,
+              allowEphemeralSlotKey,
+              ...(slotPublicKeyHex !== undefined ? { slotPublicKeyHex } : {}),
+            }),
             allowMissingAssets: booleanOption(options, 'allow-missing-assets'),
-            maintenance,
-            latestRelease,
-            allowNoLatestRelease,
-            expectedLatestState,
-            expectedLatestTag,
-            expectedLatestId,
+            ...(expectedMakeLatest !== undefined ? { expectedMakeLatest } : {}),
+            allowV2Beta,
+            allowV2ChannelDryRun,
+            dryRun,
           })
         : verifyPublishedRelease({
             release,
             tag,
             prerelease,
             body,
-            assets: buildExpectedReleaseAssets(requiredOption(options, 'assets-dir'), tag),
+            assets: buildExpectedReleaseAssets(requiredOption(options, 'assets-dir'), tag, {
+              allowV2Beta,
+              allowV2ChannelDryRun,
+              dryRun,
+              allowEphemeralSlotKey,
+              ...(slotPublicKeyHex !== undefined ? { slotPublicKeyHex } : {}),
+            }),
             allowMissingAssets: booleanOption(options, 'allow-missing-assets'),
-            maintenance,
-            latestRelease,
-            allowNoLatestRelease,
-            expectedLatestState,
-            expectedLatestTag,
-            expectedLatestId,
+            ...(expectedMakeLatest !== undefined ? { expectedMakeLatest } : {}),
+            ...(latestRelease !== undefined ? { latestRelease } : {}),
+            allowV2Beta,
+            allowV2ChannelDryRun,
+            dryRun,
           });
   if (options['result-path']) {
     writeFileSync(options['result-path'], `${JSON.stringify(result, null, 2)}\n`);
@@ -721,8 +766,7 @@ const runCli = () => {
 };
 
 const entryPoint = process.argv[1]
-  ? fileURLToPath(import.meta.url) ===
-    (existsSync(process.argv[1]) ? realpathSync(process.argv[1]) : path.resolve(process.argv[1]))
+  ? fileURLToPath(import.meta.url) === path.resolve(process.argv[1])
   : false;
 if (entryPoint) {
   try {

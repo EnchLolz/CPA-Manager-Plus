@@ -266,11 +266,16 @@ export const groupModelPriceCandidatesBySource = (
 
 export const buildSyncPriceModelsFromSummary = (
   summary: ModelPriceUsageSummaryResponse | null,
-  prices: Record<string, ModelPrice>
+  prices: Record<string, ModelPrice>,
+  runtimeModels: string[] = []
 ) => {
   const models = new Set<string>(Object.keys(prices));
   summary?.models?.forEach((item) => {
     if (item.model) models.add(item.model);
+  });
+  runtimeModels.forEach((model) => {
+    const trimmed = typeof model === 'string' ? model.trim() : '';
+    if (trimmed) models.add(trimmed);
   });
   return Array.from(models)
     .filter(Boolean)

@@ -1,15 +1,16 @@
+import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import type { TFunction } from 'i18next';
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
 import type { MonitoringStatusTone } from '@/features/monitoring/hooks/useMonitoringData';
-import { formatCompactNumber } from '@/utils/usage';
 import styles from '../MonitoringCenterPage.module.scss';
-
 type MonitoringStatusHeaderProps = {
   showLoadingOverlay: boolean;
   monitoringUnavailable: boolean;
   monitoringUnavailableTitle: string;
   monitoringUnavailableBody: string;
+  /** Replaces the "open configuration" link when this page can act itself. */
+  monitoringUnavailableAction?: ReactNode;
   t: TFunction;
 };
 
@@ -34,17 +35,9 @@ export function MonitoringStatusSummary({
   connectionLabel,
   lastRefreshedAt,
   locale,
-  scopedFailureCount,
-  totalCalls,
   t,
 }: MonitoringStatusSummaryProps) {
   const lastSyncLabel = shortLabel(t, 'monitoring.last_sync_short', 'monitoring.last_sync');
-  const recentFailuresLabel = shortLabel(
-    t,
-    'monitoring.recent_failures_short',
-    'monitoring.recent_failures'
-  );
-  const totalCallsLabel = shortLabel(t, 'monitoring.total_calls_short', 'monitoring.total_calls');
 
   return (
     <div className={styles.statusBar}>
@@ -57,15 +50,6 @@ export function MonitoringStatusSummary({
           {lastSyncLabel}:{' '}
           {lastRefreshedAt ? lastRefreshedAt.toLocaleTimeString(locale) : '--'}
         </span>
-        <span
-          className={scopedFailureCount > 0 ? styles.statusMetaWarn : undefined}
-          title={t('monitoring.recent_failures')}
-        >
-          {`${recentFailuresLabel}: ${scopedFailureCount}`}
-        </span>
-        <span title={t('monitoring.total_calls')}>
-          {`${totalCallsLabel}: ${formatCompactNumber(totalCalls)}`}
-        </span>
       </div>
     </div>
   );
@@ -76,6 +60,7 @@ export function MonitoringStatusHeader({
   monitoringUnavailable,
   monitoringUnavailableTitle,
   monitoringUnavailableBody,
+  monitoringUnavailableAction,
   t,
 }: MonitoringStatusHeaderProps) {
   return (
@@ -93,13 +78,11 @@ export function MonitoringStatusHeader({
         <div className={styles.callout}>
           <strong>{monitoringUnavailableTitle}</strong>
           <span>{monitoringUnavailableBody}</span>
-          <Link
-            to="/config"
-            className={styles.configLink}
-            onClick={() => localStorage.setItem('config-management:tab', 'manager')}
-          >
-            {t('monitoring.open_manager_config')}
-          </Link>
+          {monitoringUnavailableAction ?? (
+            <Link to="/system" className={styles.configLink}>
+              {t('monitoring.open_manager_config')}
+            </Link>
+          )}
         </div>
       ) : null}
     </>

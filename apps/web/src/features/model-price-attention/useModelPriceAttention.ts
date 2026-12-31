@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useSyncExternalStore } from 'react';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { useAuthStore } from '@/stores';
 import {
@@ -6,8 +6,8 @@ import {
   type ModelPriceAttentionStore,
 } from './modelPriceAttention';
 import type {
-  ModelPriceAttentionState,
   ModelPriceAttentionSnapshot,
+  ModelPriceAttentionState,
 } from './modelPriceAttentionTypes';
 
 export interface UseModelPriceAttentionOptions {
@@ -30,10 +30,8 @@ export function useModelPriceAttention(
   const featureAvailability = usePanelFeatureAvailability();
   const managementKey = useAuthStore((state) => state.managementKey);
 
-  const base = featureAvailability.modelPricesAvailable
-    ? featureAvailability.managerServiceBase
-    : '';
   const modelPricesAvailable = featureAvailability.modelPricesAvailable;
+  const base = modelPricesAvailable ? featureAvailability.managerServiceBase : '';
 
   useEffect(() => {
     store.configure({
@@ -46,10 +44,24 @@ export function useModelPriceAttention(
     }
   }, [base, managementKey, modelPricesAvailable, store]);
 
-  const state = useSyncExternalStore(
-    (onStoreChange) => store.subscribe(onStoreChange),
-    () => store.getState(),
-    () => store.getState()
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => store.subscribe(onStoreChange),
+    [store]
+  );
+  const getSnapshot = useCallback(() => store.getState(), [store]);
+  const state = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  const check = useCallback(
+    (checkOptions?: { force?: boolean }) => store.check(checkOptions),
+    [store]
+  );
+  const capturePendingSnapshot = useCallback(
+    () => store.capturePendingSnapshot(),
+    [store]
+  );
+  const acknowledgeSnapshot = useCallback(
+    (snapshot: ModelPriceAttentionSnapshot | string[]) => store.acknowledgeSnapshot(snapshot),
+    [store]
   );
 
   return {
@@ -57,8 +69,8 @@ export function useModelPriceAttention(
     pendingCount: state.pendingModels.length,
     hasAttention: modelPricesAvailable && state.pendingModels.length > 0,
     modelPricesAvailable,
-    check: (checkOptions) => store.check(checkOptions),
-    capturePendingSnapshot: () => store.capturePendingSnapshot(),
-    acknowledgeSnapshot: (snapshot) => store.acknowledgeSnapshot(snapshot),
+    check,
+    capturePendingSnapshot,
+    acknowledgeSnapshot,
   };
 }

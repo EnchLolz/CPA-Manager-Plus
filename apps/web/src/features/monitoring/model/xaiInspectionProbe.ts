@@ -563,6 +563,7 @@ export const inspectSingleXaiAccount = async (
         errorDetail: detail,
       };
     }
+
     const message =
       error instanceof Error ? error.message : String(error || t('xai_quota.load_failed'));
     const inferenceRequestFailed = settings.xaiInferenceEnabled;

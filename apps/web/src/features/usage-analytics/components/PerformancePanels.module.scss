@@ -1,0 +1,245 @@
+.transitioningHint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-secondary);
+  border-radius: var(--app-radius-pill);
+  background: var(--bg-secondary);
+  color: var(--text-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.compactCoverageRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.dimensionControlBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 8px 14px;
+  border: 1px solid var(--border-secondary);
+  border-radius: var(--app-radius-md);
+  background: var(--bg-secondary);
+}
+
+.dimensionBarLead {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dimensionBarLabel {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.scatterControlGroup {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.scatterOutliersBadge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 9px;
+  border: 1px solid color-mix(in srgb, var(--warning-color) 32%, var(--border-secondary));
+  border-radius: var(--app-radius-pill);
+  background: color-mix(in srgb, var(--warning-color) 10%, var(--bg-primary));
+  color: var(--warning-color);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.matrixControlsRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.matrixFilterToggleGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.matrixGroupBoundary td {
+  border-top: 2px solid color-mix(in srgb, var(--border-primary) 72%, transparent);
+}
+
+.matrixModelContinued {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.successRateDanger,
+td.successRateDanger {
+  color: var(--danger-color);
+  font-weight: 700;
+}
+
+.successRateWarning,
+td.successRateWarning {
+  color: var(--warning-color);
+  font-weight: 600;
+}
+
+.successRateGood,
+td.successRateGood {
+  color: var(--success-color);
+  font-weight: 500;
+}
+
+.tableFooterToggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-secondary);
+}
+
+.moversGridCompact {
+  align-items: start;
+}
+
+.failureTable {
+  width: 100%;
+  table-layout: auto;
+
+  th,
+  td {
+    padding: 7px 6px;
+    vertical-align: top;
+    font-size: 12px;
+  }
+
+  td.colModel {
+    max-width: 138px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  td.colProvider {
+    max-width: 104px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  td.colCredential {
+    max-width: 118px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  td.colStatusChips {
+    max-width: 90px;
+    overflow: hidden;
+    white-space: normal;
+  }
+
+  td.colFailChips {
+    max-width: 146px;
+    overflow: hidden;
+    white-space: normal;
+  }
+
+  td.colStatusChips :global(.status-pill),
+  td.colFailChips :global(.status-pill) {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: top;
+    font-size: 11px;
+    padding: 1px 6px;
+  }
+
+  td.colLatestTime {
+    white-space: nowrap;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+  }
+
+  td.colSampleSummary {
+    min-width: 148px;
+    max-width: 210px;
+    white-space: normal;
+    color: var(--text-secondary);
+  }
+
+  th.colAction,
+  td.colAction {
+    width: 1%;
+    white-space: nowrap;
+  }
+}
+
+th.colAction,
+td.colAction {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.summaryClamp {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: normal;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.subControlsRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.subFilterChip {
+  gap: 6px;
+}
+
+.laneChipActive {
+  border-color: var(--primary-color);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+}
+
+@media (max-width: 1200px) {
+  .dimensionControlBar {
+    align-items: flex-start;
+  }
+
+  .matrixControlsRow,
+  .subControlsRow,
+  .scatterControlGroup {
+    justify-content: flex-start;
+  }
+}

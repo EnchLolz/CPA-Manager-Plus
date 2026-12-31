@@ -32,9 +32,10 @@
   padding: 8px 10px;
   overflow-y: auto;
   border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  border-radius: var(--app-radius-sm);
   background: var(--bg-primary);
-  box-shadow: var(--shadow-lg);
+  /* floating layer: elevation allowed */
+  box-shadow: var(--floating-shadow-md);
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.5;

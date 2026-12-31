@@ -18,6 +18,10 @@ const (
 	CodexInspectionAutoActionDisable = "disable"
 	CodexInspectionAutoActionDelete  = "delete"
 
+	CodexInspectionQuotaWindowModeEither   = "either"
+	CodexInspectionQuotaWindowModeFiveHour = "five_hour"
+	CodexInspectionQuotaWindowModeLong     = "long"
+
 	CodexInspectionStatusRunning     = "running"
 	CodexInspectionStatusCompleted   = "completed"
 	CodexInspectionStatusFailed      = "failed"
@@ -62,6 +66,7 @@ type ManagerCodexInspectionConfig struct {
 	XAIInferenceModel     string   `json:"xaiInferenceModel,omitempty"`
 	XAIInferencePrompt    string   `json:"xaiInferencePrompt,omitempty"`
 	UsedPercentThreshold  float64  `json:"usedPercentThreshold,omitempty"`
+	QuotaWindowMode       string   `json:"quotaWindowMode,omitempty"`
 	SampleSize            int      `json:"sampleSize,omitempty"`
 	AutoActionMode        string   `json:"autoActionMode,omitempty"`
 	AutoRecoverEnabled    bool     `json:"autoRecoverEnabled,omitempty"`
@@ -72,6 +77,63 @@ type ManagerCodexInspectionScheduleConfig struct {
 	TimePoints      []string `json:"timePoints,omitempty"`
 	IntervalMinutes int      `json:"intervalMinutes,omitempty"`
 	TimeZone        string   `json:"timeZone,omitempty"`
+}
+
+// ManagerCodexInspectionPatch carries partial updates to codexInspection.
+// Only non-nil fields are validated and merged into the stored document.
+type ManagerCodexInspectionPatch struct {
+	Enabled               *bool                                `json:"enabled,omitempty"`
+	Schedule              *ManagerCodexInspectionSchedulePatch `json:"schedule,omitempty"`
+	TargetTypes           *[]string                            `json:"targetTypes,omitempty"`
+	TargetType            *string                              `json:"targetType,omitempty"`
+	Workers               *int                                 `json:"workers,omitempty"`
+	DeleteWorkers         *int                                 `json:"deleteWorkers,omitempty"`
+	Timeout               *int                                 `json:"timeout,omitempty"`
+	Retries               *int                                 `json:"retries,omitempty"`
+	UserAgent             *string                              `json:"userAgent,omitempty"`
+	XAIInferenceUserAgent *string                              `json:"xaiInferenceUserAgent,omitempty"`
+	XAIInferenceEnabled   *bool                                `json:"xaiInferenceEnabled,omitempty"`
+	XAIInferenceModel     *string                              `json:"xaiInferenceModel,omitempty"`
+	XAIInferencePrompt    *string                              `json:"xaiInferencePrompt,omitempty"`
+	UsedPercentThreshold  *float64                             `json:"usedPercentThreshold,omitempty"`
+	QuotaWindowMode       *string                              `json:"quotaWindowMode,omitempty"`
+	SampleSize            *int                                 `json:"sampleSize,omitempty"`
+	AutoActionMode        *string                              `json:"autoActionMode,omitempty"`
+	AutoRecoverEnabled    *bool                                `json:"autoRecoverEnabled,omitempty"`
+}
+
+func (p ManagerCodexInspectionPatch) IsEmpty() bool {
+	return p.Enabled == nil &&
+		(p.Schedule == nil || p.Schedule.IsEmpty()) &&
+		p.TargetTypes == nil &&
+		p.TargetType == nil &&
+		p.Workers == nil &&
+		p.DeleteWorkers == nil &&
+		p.Timeout == nil &&
+		p.Retries == nil &&
+		p.UserAgent == nil &&
+		p.XAIInferenceUserAgent == nil &&
+		p.XAIInferenceEnabled == nil &&
+		p.XAIInferenceModel == nil &&
+		p.XAIInferencePrompt == nil &&
+		p.UsedPercentThreshold == nil &&
+		p.QuotaWindowMode == nil &&
+		p.SampleSize == nil &&
+		p.AutoActionMode == nil &&
+		p.AutoRecoverEnabled == nil
+}
+
+// ManagerCodexInspectionSchedulePatch carries partial updates to
+// codexInspection.schedule. Only non-nil fields are validated and merged.
+type ManagerCodexInspectionSchedulePatch struct {
+	Mode            *string   `json:"mode,omitempty"`
+	TimePoints      *[]string `json:"timePoints,omitempty"`
+	IntervalMinutes *int      `json:"intervalMinutes,omitempty"`
+	TimeZone        *string   `json:"timeZone,omitempty"`
+}
+
+func (p ManagerCodexInspectionSchedulePatch) IsEmpty() bool {
+	return p.Mode == nil && p.TimePoints == nil && p.IntervalMinutes == nil && p.TimeZone == nil
 }
 
 type CodexInspectionRun struct {
@@ -148,6 +210,7 @@ type CodexInspectionQuotaWindow struct {
 	ResetLabel            string                          `json:"resetLabel"`
 	ResetAtMS             int64                           `json:"resetAtMs,omitempty"`
 	ResetAccuracy         string                          `json:"resetAccuracy,omitempty"`
+	ResetAfterSeconds     *float64                        `json:"resetAfterSeconds,omitempty"`
 	LimitWindowSeconds    *float64                        `json:"limitWindowSeconds,omitempty"`
 	ModelScope            *CodexInspectionQuotaModelScope `json:"modelScope,omitempty"`
 	ProviderWindowAliases []string                        `json:"providerWindowAliases,omitempty"`
@@ -238,6 +301,7 @@ func DefaultCodexInspectionConfig() ManagerCodexInspectionConfig {
 		XAIInferenceModel:     DefaultXAIInspectionModel,
 		XAIInferencePrompt:    DefaultXAIInspectionPrompt,
 		UsedPercentThreshold:  100,
+		QuotaWindowMode:       CodexInspectionQuotaWindowModeEither,
 		SampleSize:            0,
 		AutoActionMode:        CodexInspectionAutoActionNone,
 		AutoRecoverEnabled:    false,
@@ -280,6 +344,7 @@ func NormalizeCodexInspectionConfig(input ManagerCodexInspectionConfig, fallback
 	next.XAIInferenceModel = valueOr(input.XAIInferenceModel, valueOr(base.XAIInferenceModel, DefaultXAIInspectionModel))
 	next.XAIInferencePrompt = valueOr(input.XAIInferencePrompt, valueOr(base.XAIInferencePrompt, DefaultXAIInspectionPrompt))
 	next.UsedPercentThreshold = normalizePercent(input.UsedPercentThreshold, base.UsedPercentThreshold)
+	next.QuotaWindowMode = NormalizeCodexInspectionQuotaWindowMode(input.QuotaWindowMode, base.QuotaWindowMode)
 	if input.SampleSize >= 0 {
 		next.SampleSize = input.SampleSize
 	}
@@ -519,6 +584,26 @@ func NormalizeCodexInspectionAutoActionMode(value string, fallback string) strin
 			return fallback
 		}
 		return CodexInspectionAutoActionNone
+	}
+}
+
+func NormalizeCodexInspectionQuotaWindowMode(value string, fallback string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case CodexInspectionQuotaWindowModeEither:
+		return CodexInspectionQuotaWindowModeEither
+	case CodexInspectionQuotaWindowModeFiveHour:
+		return CodexInspectionQuotaWindowModeFiveHour
+	case CodexInspectionQuotaWindowModeLong:
+		return CodexInspectionQuotaWindowModeLong
+	default:
+		switch strings.ToLower(strings.TrimSpace(fallback)) {
+		case CodexInspectionQuotaWindowModeFiveHour:
+			return CodexInspectionQuotaWindowModeFiveHour
+		case CodexInspectionQuotaWindowModeLong:
+			return CodexInspectionQuotaWindowModeLong
+		default:
+			return CodexInspectionQuotaWindowModeEither
+		}
 	}
 }
 

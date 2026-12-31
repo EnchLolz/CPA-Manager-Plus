@@ -7,7 +7,7 @@ export interface ModelPriceAttentionDotProps {
 export function ModelPriceAttentionDot({ className }: ModelPriceAttentionDotProps) {
   return (
     <span
-      className={`${styles.attentionDot} ${className || ''}`}
+      className={className ? `${styles.attentionDot} ${className}` : styles.attentionDot}
       aria-hidden="true"
       data-testid="model-price-attention-dot"
     />

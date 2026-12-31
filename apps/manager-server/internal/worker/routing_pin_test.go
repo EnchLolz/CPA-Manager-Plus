@@ -75,13 +75,13 @@ func (f *fakeClaudeCPA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch r.URL.Path {
-	case "/v0/management/auth-files":
+	case "/v8/management/credentials":
 		files := []map[string]any{}
 		for _, index := range []string{"a", "b"} {
 			files = append(files, map[string]any{"name": index + ".json", "provider": "claude", "auth_index": index, "disabled": f.disabled[index], "priority": f.priorities[index]})
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"files": files})
-	case "/v0/management/api-call":
+	case "/v8/management/requests/api-call":
 		var req struct {
 			AuthIndex string `json:"authIndex"`
 		}
@@ -91,7 +91,7 @@ func (f *fakeClaudeCPA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"status_code": 200, "body": map[string]any{"seven_day": map[string]any{"utilization": f.used[req.AuthIndex], "resets_at": f.resets[req.AuthIndex].Format(time.RFC3339)}}})
-	case "/v0/management/auth-files/fields":
+	case "/v8/management/credentials/fields":
 		var req struct {
 			Name     string `json:"name"`
 			Priority int    `json:"priority"`

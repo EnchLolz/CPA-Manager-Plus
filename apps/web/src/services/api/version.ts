@@ -4,10 +4,11 @@
 
 import axios from 'axios';
 import { REQUEST_TIMEOUT_MS } from '@/utils/constants';
-import { apiClient } from './client';
+import { withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
+import { v8FirstGet } from './v8Fallback';
 
 export const CPA_MANAGER_UPDATE_INDEX_URL =
-  'https://raw.githubusercontent.com/seakee/CPA-Manager-Plus/update-channel/update-index.json';
+  'https://raw.githubusercontent.com/cpamp-hq/cpamp/update-channel/update-index.json';
 
 export interface ManagerLatestRelease {
   tag_name?: string;
@@ -18,11 +19,15 @@ export interface ManagerLatestRelease {
 }
 
 export const versionApi = {
-  checkLatest: () => apiClient.get<Record<string, unknown>>('/latest-version'),
+  checkLatest: () =>
+    v8FirstGet<Record<string, unknown>>('/server/latest-version', '/latest-version'),
   checkManagerUpdateIndex: async () => {
-    const response = await axios.get(CPA_MANAGER_UPDATE_INDEX_URL, {
-      timeout: REQUEST_TIMEOUT_MS,
-    });
+    const response = await axios.get(
+      CPA_MANAGER_UPDATE_INDEX_URL,
+      withSameOriginEdgeAuthAxiosConfig(CPA_MANAGER_UPDATE_INDEX_URL, {
+        timeout: REQUEST_TIMEOUT_MS,
+      })
+    );
     return response.data;
   },
 };

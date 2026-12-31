@@ -1,41 +1,41 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { generateSlotKeypair } from '../bin/release/cpamp-slot-sign.mjs';
+import { packageSlotArchive } from '../bin/release/package-cpamp-slot.mjs';
 import { generateReleaseInfo } from '../bin/release/generate-release-info.mjs';
+import { v2DockerRoleTag, v2NativePlatforms, v2SlotArchiveName } from '../bin/release/update-contract.mjs';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  assertNoPublishedV2StableRelease,
-  assertNoV2GaEvidence,
   buildExpectedReleaseAssets,
-  evaluateV2GaFence,
   expectedReleaseAssetNames,
-  findPublishedV2StableRelease,
-  isV2StableTag,
-  validateLatestReleasePayload,
   verifyDraftRelease,
   verifyPublishedRelease,
   verifyPublishedReleaseMetadata,
+  verifyLocalReleaseAssets,
 } from '../bin/release/verify-published-release.mjs';
+import { writeCompliantSlotLicenses } from './helpers/slotLicenseFixture.mjs';
 const tag = 'v1.2.3-beta.1';
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const temporaryDirectories = [];
 
-const makeReleaseFixture = (fixtureTag = tag) => {
+const makeReleaseFixture = () => {
   const directory = mkdtempSync(path.join(tmpdir(), 'cpamp-published-release-'));
   temporaryDirectories.push(directory);
   const nativeDirectory = path.join(directory, 'native');
   mkdirSync(nativeDirectory);
 
-  for (const assetName of expectedReleaseAssetNames(fixtureTag)) {
+  for (const assetName of expectedReleaseAssetNames(tag)) {
     const assetPath = ['management.html', 'release-info.json'].includes(assetName)
       ? path.join(directory, assetName)
       : path.join(nativeDirectory, assetName);
     const info =
       assetName === 'release-info.json'
         ? generateReleaseInfo(
-            fixtureTag,
+            tag,
             'a'.repeat(40),
             '<!-- cpamp-update\n' +
               JSON.stringify({
@@ -45,7 +45,7 @@ const makeReleaseFixture = (fixtureTag = tag) => {
                   migration_required: false,
                   minimum_direct_upgrade_version: null,
                   upgrade_guide_url:
-                    'https://github.com/seakee/CPA-Manager-Plus/releases/tag/' + fixtureTag,
+                    'https://github.com/seakee/CPA-Manager-Plus/releases/tag/' + tag,
                 },
                 compatibility: { minimum_cpa_version: null },
               }) +
@@ -318,1447 +318,1585 @@ describe('published release verification', () => {
       })
     ).toThrow('is not uploaded');
   });
+});
 
-  it('verifies canonical v1.14.z maintenance releases without expecting GitHub Latest', () => {
-    const maintTag = 'v1.14.13';
-    const fixtureDir = makeReleaseFixture(maintTag);
-    const assets = buildExpectedReleaseAssets(fixtureDir, maintTag);
-    const maintPublished = makePublishedRelease({
-      assets,
-      overrides: { id: 11413, tag_name: maintTag, prerelease: false },
-    });
-    const maintDraft = makeDraftRelease({
-      assets,
-      overrides: { id: 11413, tag_name: maintTag, prerelease: false },
-    });
-    const v2Latest = { id: 20000, tag_name: 'v2.0.0' };
-
-    expect(
-      verifyPublishedRelease({
-        release: maintPublished,
-        tag: maintTag,
-        prerelease: false,
-        body: '# Release\n',
-        assets,
-        maintenance: true,
-        latestRelease: v2Latest,
-        expectedLatestState: 'present',
-        expectedLatestTag: v2Latest.tag_name,
-        expectedLatestId: v2Latest.id,
-      })
-    ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
-
-    expect(
-      verifyDraftRelease({
-        release: maintDraft,
-        tag: maintTag,
-        prerelease: false,
-        body: '# Release\n',
-        assets,
-        maintenance: true,
-      })
-    ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
-
-    expect(
-      verifyPublishedReleaseMetadata({
-        release: maintPublished,
-        tag: maintTag,
-        prerelease: false,
-        body: '# Release\n',
-        maintenance: true,
-        latestRelease: v2Latest,
-        expectedLatestState: 'present',
-        expectedLatestTag: v2Latest.tag_name,
-        expectedLatestId: v2Latest.id,
-      })
-    ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
-
-    expect(() =>
-      verifyPublishedRelease({
-        release: { ...maintPublished, make_latest: 'true' },
-        tag: maintTag,
-        prerelease: false,
-        body: '# Release\n',
-        assets,
-        maintenance: true,
-      })
-    ).toThrow('must not be marked as GitHub Latest');
-
-    expect(() =>
-      verifyPublishedReleaseMetadata({
-        release: maintPublished,
-        tag: maintTag,
-        prerelease: false,
-        body: '# Release\n',
-        maintenance: true,
-        latestRelease: { id: 11413, tag_name: maintTag },
-        expectedLatestState: 'present',
-        expectedLatestTag: v2Latest.tag_name,
-        expectedLatestId: v2Latest.id,
-      })
-    ).toThrow('must not become GitHub Latest');
-
-    for (const [badTag, isPrerelease, expectedError] of [
-      ['v1.15.0', false, 'canonical stable v1.14.z tag'],
-      ['v2.0.0', false, 'canonical stable v1.14.z tag'],
-      ['v1.14.13-rc.1', true, 'canonical stable v1.14.z tag'],
-      [maintTag, true, 'cannot be a prerelease'],
-    ]) {
-      expect(() =>
-        verifyPublishedReleaseMetadata({
-          release: { ...maintPublished, tag_name: badTag, prerelease: isPrerelease },
-          tag: badTag,
-          prerelease: isPrerelease,
-          body: '# Release\n',
-          maintenance: true,
-        })
-      ).toThrow(expectedError);
-    }
-
-    const cliTempDir = mkdtempSync(path.join(tmpdir(), 'cpamp-verify-cli-'));
-    temporaryDirectories.push(cliTempDir);
-    const bodyPath = path.join(cliTempDir, 'body.md');
-    const releaseJsonPath = path.join(cliTempDir, 'release.json');
-    const latestJsonPath = path.join(cliTempDir, 'latest.json');
-    writeFileSync(bodyPath, '# Release\n');
-    writeFileSync(releaseJsonPath, JSON.stringify(maintPublished));
-    writeFileSync(latestJsonPath, JSON.stringify(v2Latest));
-
-    const cliOutput = execFileSync(
-      'node',
-      [
-        path.join(repoRoot, 'bin/release/verify-published-release.mjs'),
-        '--tag',
-        maintTag,
-        '--assets-dir',
-        fixtureDir,
-        '--body-path',
-        bodyPath,
-        '--release-json',
-        releaseJsonPath,
-        '--latest-release-json',
-        latestJsonPath,
-        '--expected-latest-state',
-        'present',
-        '--expected-latest-tag',
-        v2Latest.tag_name,
-        '--expected-latest-id',
-        String(v2Latest.id),
-        '--prerelease',
-        'false',
-        '--maintenance',
-        '--allow-missing-assets',
-        'false',
-      ],
-      { encoding: 'utf8' }
+const v2Tag = 'v2.0.0-beta.1';
+const v2SourceCommit = '8935bce5ea7ce994185ee97acb8a4fdbd9cdd6cc';
+const v2ComposeContent = [
+  'name: cpamp',
+  'services:',
+  '  cpamp:',
+  `    image: seakee/cpamp:2.0.0-beta.1-full@sha256:${'6'.repeat(64)}`,
+  '',
+].join('\n');
+const v2ComposeDigest = `sha256:${createHash('sha256').update(v2ComposeContent).digest('hex')}`;
+const v2PairingRecord = () => ({
+  schema_version: 2,
+  version: v2Tag,
+  source_commit: v2SourceCommit,
+  platforms: ['linux/amd64', 'linux/arm64'],
+  cpa: {
+    version: '8.1.29',
+    artifacts: {
+      'linux/amd64': {
+        artifact_id: 'sha256:1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c',
+      },
+      'linux/arm64': {
+        artifact_id: 'sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f',
+      },
+    },
+  },
+  fullweb: {
+    manifest_sha256: `sha256:${'3'.repeat(64)}`,
+    index_html_sha256: `sha256:${'4'.repeat(64)}`,
+    asset_count: 12,
+  },
+  api_contract: { sha256: `sha256:${'c'.repeat(64)}` },
+  compose: {
+    filename: 'docker-compose.v2-embedded.yml',
+    sha256: v2ComposeDigest,
+    size: Buffer.byteLength(v2ComposeContent, 'utf8'),
+  },
+  images: {
+    slim: {
+      repository: 'seakee/cpamp',
+      tag: v2DockerRoleTag(v2Tag, 'slim'),
+      image_ref: `seakee/cpamp:2.0.0-beta.1@sha256:${'5'.repeat(64)}`,
+      manifest_digest: `sha256:${'5'.repeat(64)}`,
+      platforms: {
+        'linux/amd64': {
+          manifest_digest: `sha256:${'5'.repeat(63)}1`,
+          image_config_digest: `sha256:${'7'.repeat(64)}`,
+          binary_sha256: `sha256:${'8'.repeat(64)}`,
+          release_provenance_sha256: `sha256:${'9'.repeat(64)}`,
+        },
+        'linux/arm64': {
+          manifest_digest: `sha256:${'5'.repeat(63)}2`,
+          image_config_digest: `sha256:${'7'.repeat(63)}2`,
+          binary_sha256: `sha256:${'8'.repeat(63)}2`,
+          release_provenance_sha256: `sha256:${'9'.repeat(63)}2`,
+        },
+      },
+    },
+    full: {
+      repository: 'seakee/cpamp',
+      tag: v2DockerRoleTag(v2Tag, 'full'),
+      image_ref: `seakee/cpamp:2.0.0-beta.1-full@sha256:${'6'.repeat(64)}`,
+      manifest_digest: `sha256:${'6'.repeat(64)}`,
+      platforms: {
+        'linux/amd64': {
+          manifest_digest: `sha256:${'6'.repeat(63)}1`,
+          image_config_digest: `sha256:${'a'.repeat(64)}`,
+          binary_sha256: `sha256:${'8'.repeat(63)}3`,
+          release_provenance_sha256: `sha256:${'b'.repeat(64)}`,
+        },
+        'linux/arm64': {
+          manifest_digest: `sha256:${'6'.repeat(63)}2`,
+          image_config_digest: `sha256:${'a'.repeat(63)}2`,
+          binary_sha256: `sha256:${'8'.repeat(63)}4`,
+          release_provenance_sha256: `sha256:${'b'.repeat(63)}2`,
+        },
+      },
+    },
+  },
+});
+const v2Notes = () =>
+  '<!-- cpamp-update\n' +
+  JSON.stringify({
+    summary: { zh: '更新', en: 'Update', ja: 'アップデート' },
+    update: {
+      breaking: true,
+      migration_required: true,
+      minimum_direct_upgrade_version: 'v1.14.10',
+      upgrade_guide_url: `https://github.com/cpamp-hq/cpamp/releases/tag/${v2Tag}`,
+    },
+    compatibility: { minimum_cpa_version: 'v8.1.29' },
+  }) +
+  '\n-->';
+const makeV2ReleaseFixture = () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'cpamp-v2-published-release-'));
+  temporaryDirectories.push(directory);
+  const nativeDirectory = path.join(directory, 'native');
+  mkdirSync(nativeDirectory);
+  const info = generateReleaseInfo(v2Tag, v2SourceCommit, v2Notes(), {
+    dryRun: true,
+    allowV2Beta: true,
+    pairing: v2PairingRecord(),
+  });
+  writeFileSync(path.join(directory, 'release-info.json'), JSON.stringify(info, null, 2));
+  for (const name of expectedReleaseAssetNames(v2Tag, { dryRun: true, allowV2Beta: true })) {
+    if (name === 'release-info.json') continue;
+    const assetPath = [
+      'management.html',
+      'checksums.txt',
+      'docker-compose.v2-embedded.yml',
+      'embedded-release-pairing.json',
+    ].includes(name)
+      ? path.join(directory, name)
+      : path.join(nativeDirectory, name);
+    writeFileSync(
+      assetPath,
+      name === 'embedded-release-pairing.json'
+        ? JSON.stringify(v2PairingRecord())
+        : name === 'docker-compose.v2-embedded.yml'
+          ? v2ComposeContent
+          : `${name}\n`
     );
-    expect(cliOutput).toContain('v1.14.13 has 9/9 checked assets');
-    writeFileSync(releaseJsonPath, JSON.stringify({ ...maintPublished, make_latest: 'true' }));
+  }
+  return directory;
+};
+const v2Release = ({ assets, overrides = {} }) => ({
+  tag_name: v2Tag,
+  draft: false,
+  prerelease: true,
+  immutable: true,
+  published_at: '2026-11-06T00:00:00Z',
+  body: '# v2 Beta\n',
+  assets: assets.map(publishedAsset),
+  ...overrides,
+});
+
+describe('v2 beta published release verification', () => {
+  const checksummedFixture = () => {
+    const assetsDir = makeV2ReleaseFixture();
+    const assets = buildExpectedReleaseAssets(assetsDir, v2Tag, { dryRun: true, allowV2Beta: true });
+    writeFileSync(
+      path.join(assetsDir, 'checksums.txt'),
+      assets
+        .filter(({ name }) => name !== 'checksums.txt')
+        .map(
+          ({ filePath, digest }) =>
+            `${digest.slice(7)}  ${path.relative(assetsDir, filePath).replaceAll('\\', '/')}\n`
+        )
+        .join('')
+    );
+    return assetsDir;
+  };
+
+  it('verifies seven local assets and all six checksums in both dry-run and real-publish modes', () => {
+    const assetsDir = checksummedFixture();
+    expect(verifyLocalReleaseAssets({ tag: v2Tag, assetsDir, dryRun: true, allowV2Beta: true }))
+      .toMatchObject({ mode: 'assets', expectedAssets: 7, complete: true });
+    expect(verifyLocalReleaseAssets({ tag: v2Tag, assetsDir, dryRun: false, allowV2Beta: true }))
+      .toMatchObject({ mode: 'assets', expectedAssets: 7, complete: true });
+    expect(() => verifyLocalReleaseAssets({ tag: v2Tag, assetsDir })).toThrow(/fail-closed/);
     expect(() =>
-      execFileSync(
-        'node',
-        [
-          path.join(repoRoot, 'bin/release/verify-published-release.mjs'),
-          '--mode',
-          'metadata',
-          '--tag',
-          maintTag,
-          '--body-path',
-          bodyPath,
-          '--release-json',
-          releaseJsonPath,
-          '--prerelease',
-          'false',
-          '--maintenance',
-          'true',
-        ],
-        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+      verifyLocalReleaseAssets({
+        tag: v2Tag,
+        assetsDir,
+        dryRun: false,
+        allowV2Beta: true,
+        allowEphemeralSlotKey: true,
+      })
+    ).toThrow(/requires dryRun === true/);
+    writeFileSync(path.join(assetsDir, 'management.html'), 'changed panel bytes');
+    expect(() => verifyLocalReleaseAssets({ tag: v2Tag, assetsDir, dryRun: true, allowV2Beta: true })).toThrow(/checksums/);
+  });
+
+  it.each(['duplicate', 'missing', 'extra', 'invalid'])('requires an exact checksum list: %s', (change) => {
+    const assetsDir = checksummedFixture();
+    const checksumPath = path.join(assetsDir, 'checksums.txt');
+    const lines = readFileSync(checksumPath, 'utf8').trimEnd().split('\n');
+    if (change === 'duplicate') lines.push(lines[0]);
+    if (change === 'missing') lines.pop();
+    if (change === 'extra') lines.push(`${'a'.repeat(64)}  stable-version.txt`);
+    if (change === 'invalid') lines[0] = `${'a'.repeat(64)}  ../management.html`;
+    writeFileSync(checksumPath, lines.join('\n') + '\n');
+    expect(() => verifyLocalReleaseAssets({ tag: v2Tag, assetsDir, dryRun: true, allowV2Beta: true })).toThrow(/checksums/);
+  });
+
+  it('rejects checksum entries whose relative path disagrees with the discovered asset path', () => {
+    // (a) Root asset management.html erroneously given a native/ prefix.
+    const rootWithNativePrefix = checksummedFixture();
+    const checksumPathA = path.join(rootWithNativePrefix, 'checksums.txt');
+    writeFileSync(
+      checksumPathA,
+      readFileSync(checksumPathA, 'utf8').replace('  management.html\n', '  native/management.html\n')
+    );
+    expect(() =>
+      verifyLocalReleaseAssets({
+        tag: v2Tag,
+        assetsDir: rootWithNativePrefix,
+        dryRun: true,
+        allowV2Beta: true,
+      })
+    ).toThrow(/checksums/);
+
+    // (b1) Native asset in native/ subdirectory missing the native/ prefix in checksums.txt.
+    const nativeMissingPrefix = checksummedFixture();
+    const nativeFilename = `cpamp-native-v2_${v2Tag}_linux_amd64.tar.gz`;
+    const checksumPathB1 = path.join(nativeMissingPrefix, 'checksums.txt');
+    writeFileSync(
+      checksumPathB1,
+      readFileSync(checksumPathB1, 'utf8').replace(
+        `  native/${nativeFilename}\n`,
+        `  ${nativeFilename}\n`
       )
-    ).toThrow();
-  });
-
-  // This matrix starts 22 Node processes; allow for startup cost on shared CI workers.
-  it('fails closed when published maintenance latest-release state is missing or malformed', () => {
-    const maintTag = 'v1.14.13';
-    const fixtureDir = makeReleaseFixture(maintTag);
-    const assets = buildExpectedReleaseAssets(fixtureDir, maintTag);
-    const maintPublished = makePublishedRelease({
-      assets,
-      overrides: { id: 11413, tag_name: maintTag, prerelease: false },
-    });
-    const maintDraft = makeDraftRelease({
-      assets,
-      overrides: { id: 11413, tag_name: maintTag, prerelease: false },
-    });
-    const v2Latest = { id: 20000, tag_name: 'v2.0.0' };
-
-    for (const omittedLatest of [null, undefined, v2Latest]) {
-      expect(() =>
-        verifyPublishedRelease({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          assets,
-          maintenance: true,
-          latestRelease: omittedLatest,
-        })
-      ).toThrow(
-        'Published maintenance release verification requires --expected-latest-state (present or absent)'
-      );
-
-      expect(() =>
-        verifyPublishedReleaseMetadata({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          maintenance: true,
-          latestRelease: omittedLatest,
-        })
-      ).toThrow(
-        'Published maintenance release verification requires --expected-latest-state (present or absent)'
-      );
-    }
-
-    for (const omittedLatest of [null, undefined]) {
-      expect(
-        verifyPublishedRelease({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          assets,
-          maintenance: true,
-          latestRelease: omittedLatest,
-          allowNoLatestRelease: true,
-        })
-      ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
-
-      expect(
-        verifyPublishedReleaseMetadata({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          maintenance: true,
-          latestRelease: omittedLatest,
-          allowNoLatestRelease: true,
-        })
-      ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
-    }
-
-    expect(
-      verifyDraftRelease({
-        release: maintDraft,
-        tag: maintTag,
-        prerelease: false,
-        body: '# Release\n',
-        assets,
-        maintenance: true,
-        latestRelease: null,
-        allowNoLatestRelease: false,
-      })
-    ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
-
-    expect(
-      verifyPublishedRelease({
-        release: makePublishedRelease({
-          assets,
-          overrides: { tag_name: maintTag, prerelease: false },
-        }),
-        tag: maintTag,
-        prerelease: false,
-        body: '# Release\n',
-        assets,
-        maintenance: true,
-        latestRelease: v2Latest,
-        expectedLatestState: 'present',
-        expectedLatestTag: v2Latest.tag_name,
-        expectedLatestId: v2Latest.id,
-      })
-    ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
-
-    for (const [matchingLatest, label] of [
-      [{ id: 20000, tag_name: maintTag }, 'matching tag_name'],
-      [{ id: 11413, tag_name: 'v2.0.0' }, 'matching id'],
-    ]) {
-      expect(() =>
-        verifyPublishedRelease({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          assets,
-          maintenance: true,
-          latestRelease: matchingLatest,
-          expectedLatestState: 'present',
-          expectedLatestTag: v2Latest.tag_name,
-          expectedLatestId: v2Latest.id,
-        })
-      ).toThrow('must not become GitHub Latest');
-
-      expect(
-        () =>
-          verifyPublishedReleaseMetadata({
-            release: maintPublished,
-            tag: maintTag,
-            prerelease: false,
-            body: '# Release\n',
-            maintenance: true,
-            latestRelease: matchingLatest,
-            expectedLatestState: 'present',
-            expectedLatestTag: v2Latest.tag_name,
-            expectedLatestId: v2Latest.id,
-          }),
-        label
-      ).toThrow('must not become GitHub Latest');
-    }
-
-    const malformedPayloads = [
-      {},
-      [],
-      'error',
-      42,
-      true,
-      { message: 'API rate limit exceeded' },
-      { tag_name: '' },
-      { tag_name: '   ', id: 20000 },
-      { tag_name: 'v2.0.0' },
-      { tag_name: 'v2.0.0', id: '20000' },
-      { tag_name: 'v2.0.0', id: 20000.5 },
-      { id: 20000 },
-    ];
-    for (const badLatest of malformedPayloads) {
-      expect(() =>
-        verifyPublishedRelease({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          assets,
-          maintenance: true,
-          latestRelease: badLatest,
-          allowNoLatestRelease: true,
-        })
-      ).toThrow('GitHub Latest Release response must');
-
-      expect(() =>
-        verifyPublishedReleaseMetadata({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          maintenance: true,
-          latestRelease: badLatest,
-          expectedLatestState: 'present',
-          expectedLatestTag: v2Latest.tag_name,
-          expectedLatestId: v2Latest.id,
-        })
-      ).toThrow('GitHub Latest Release response must');
-
-      expect(() =>
-        verifyDraftRelease({
-          release: maintDraft,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          assets,
-          maintenance: true,
-          latestRelease: badLatest,
-        })
-      ).toThrow('GitHub Latest Release response must');
-    }
-
-    const cliTempDir = mkdtempSync(path.join(tmpdir(), 'cpamp-verify-latest-cli-'));
-    temporaryDirectories.push(cliTempDir);
-    const bodyPath = path.join(cliTempDir, 'body.md');
-    const releaseJsonPath = path.join(cliTempDir, 'release.json');
-    const draftJsonPath = path.join(cliTempDir, 'draft.json');
-    const latestJsonPath = path.join(cliTempDir, 'latest.json');
-    writeFileSync(bodyPath, '# Release\n');
-    writeFileSync(releaseJsonPath, JSON.stringify(maintPublished));
-    writeFileSync(draftJsonPath, JSON.stringify(maintDraft));
-
-    const runCli = (args) =>
-      execFileSync('node', [path.join(repoRoot, 'bin/release/verify-published-release.mjs'), ...args], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-
-    expect(() =>
-      runCli([
-        '--tag',
-        maintTag,
-        '--assets-dir',
-        fixtureDir,
-        '--body-path',
-        bodyPath,
-        '--release-json',
-        releaseJsonPath,
-        '--prerelease',
-        'false',
-        '--maintenance',
-        'true',
-        '--allow-missing-assets',
-        'false',
-      ])
-    ).toThrow();
-
-    expect(() =>
-      runCli([
-        '--mode',
-        'metadata',
-        '--tag',
-        maintTag,
-        '--body-path',
-        bodyPath,
-        '--release-json',
-        releaseJsonPath,
-        '--prerelease',
-        'false',
-        '--maintenance',
-        'true',
-      ])
-    ).toThrow();
-
-    expect(
-      runCli([
-        '--tag',
-        maintTag,
-        '--assets-dir',
-        fixtureDir,
-        '--body-path',
-        bodyPath,
-        '--release-json',
-        releaseJsonPath,
-        '--prerelease',
-        'false',
-        '--maintenance',
-        '--allow-no-latest-release',
-        '--allow-missing-assets',
-        'false',
-      ])
-    ).toContain('v1.14.13 has 9/9 checked assets');
-
-    expect(
-      runCli([
-        '--mode',
-        'metadata',
-        '--tag',
-        maintTag,
-        '--body-path',
-        bodyPath,
-        '--release-json',
-        releaseJsonPath,
-        '--prerelease',
-        'false',
-        '--maintenance',
-        'true',
-        '--allow-no-latest-release',
-        'true',
-      ])
-    ).toContain('v1.14.13 has 9/9 checked assets');
-
-    expect(
-      runCli([
-        '--mode',
-        'draft',
-        '--tag',
-        maintTag,
-        '--assets-dir',
-        fixtureDir,
-        '--body-path',
-        bodyPath,
-        '--release-json',
-        draftJsonPath,
-        '--prerelease',
-        'false',
-        '--maintenance',
-        'true',
-        '--allow-missing-assets',
-        'false',
-      ])
-    ).toContain('v1.14.13 has 9/9 checked assets');
-
-    for (const badPayload of [...malformedPayloads, null, { id: 20000, tag_name: maintTag }, { id: 11413, tag_name: 'v2.0.0' }]) {
-      writeFileSync(latestJsonPath, JSON.stringify(badPayload));
-      expect(() =>
-        runCli([
-          '--tag',
-          maintTag,
-          '--assets-dir',
-          fixtureDir,
-          '--body-path',
-          bodyPath,
-          '--release-json',
-          releaseJsonPath,
-          '--latest-release-json',
-          latestJsonPath,
-          '--prerelease',
-          'false',
-          '--maintenance',
-          'true',
-          '--allow-no-latest-release',
-          'true',
-          '--allow-missing-assets',
-          'false',
-        ])
-      ).toThrow();
-    }
-
-    for (const badFlagArgs of [
-      ['--allow-no-latest-release', 'false'],
-      ['--allow-no-latest-release', 'invalid'],
-    ]) {
-      expect(() =>
-        runCli([
-          '--tag',
-          maintTag,
-          '--assets-dir',
-          fixtureDir,
-          '--body-path',
-          bodyPath,
-          '--release-json',
-          releaseJsonPath,
-          '--prerelease',
-          'false',
-          '--maintenance',
-          'true',
-          ...badFlagArgs,
-          '--allow-missing-assets',
-          'false',
-        ])
-      ).toThrow();
-    }
-  }, 15_000);
-
-  it('preserves frozen GitHub Latest identity and fails closed on disappearance or drift (T03, T04)', () => {
-    const maintTag = 'v1.14.13';
-    const fixtureDir = makeReleaseFixture(maintTag);
-    const assets = buildExpectedReleaseAssets(fixtureDir, maintTag);
-    const maintPublished = makePublishedRelease({
-      assets,
-      overrides: { id: 11413, tag_name: maintTag, prerelease: false },
-    });
-    const maintDraft = makeDraftRelease({
-      assets,
-      overrides: { id: 11413, tag_name: maintTag, prerelease: false },
-    });
-    const frozenLatest = { id: 100, tag_name: 'v2.0.0' };
-
-    // Exact frozen Latest preservation passes across artifact and metadata modes.
-    expect(
-      verifyPublishedRelease({
-        release: maintPublished,
-        tag: maintTag,
-        prerelease: false,
-        body: '# Release\n',
-        assets,
-        maintenance: true,
-        latestRelease: frozenLatest,
-        expectedLatestTag: 'v2.0.0',
-        expectedLatestId: 100,
-      })
-    ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
-
-    expect(
-      verifyPublishedReleaseMetadata({
-        release: maintPublished,
-        tag: maintTag,
-        prerelease: false,
-        body: '# Release\n',
-        maintenance: true,
-        latestRelease: frozenLatest,
-        expectedLatestTag: 'v2.0.0',
-        expectedLatestId: 100,
-      })
-    ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
-
-    // Draft release still validates expectedLatest option integrity without requiring live Latest.
-    expect(
-      verifyDraftRelease({
-        release: maintDraft,
-        tag: maintTag,
-        prerelease: false,
-        body: '# Release\n',
-        assets,
-        maintenance: true,
-        latestRelease: null,
-        expectedLatestTag: 'v2.0.0',
-        expectedLatestId: 100,
-      })
-    ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
-
-    // T03: Pre-run Latest existed -> Latest disappears (null/undefined) -> fail closed.
-    for (const missingLatest of [null, undefined]) {
-      expect(() =>
-        verifyPublishedRelease({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          assets,
-          maintenance: true,
-          latestRelease: missingLatest,
-          expectedLatestTag: 'v2.0.0',
-          expectedLatestId: 100,
-        })
-      ).toThrow('GitHub Latest Release disappeared during maintenance release v1.14.13');
-
-      expect(() =>
-        verifyPublishedReleaseMetadata({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          maintenance: true,
-          latestRelease: missingLatest,
-          expectedLatestTag: 'v2.0.0',
-          expectedLatestId: 100,
-        })
-      ).toThrow('GitHub Latest Release disappeared during maintenance release v1.14.13');
-    }
-
-    // T04: Pre-run Latest existed (v2.0.0, id=100) -> Latest drifts to another release -> fail closed.
-    for (const driftedLatest of [
-      { id: 90, tag_name: 'v1.14.12' },
-      { id: 101, tag_name: 'v2.0.0' },
-      { id: 100, tag_name: 'v2.0.1' },
-    ]) {
-      expect(() =>
-        verifyPublishedRelease({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          assets,
-          maintenance: true,
-          latestRelease: driftedLatest,
-          expectedLatestTag: 'v2.0.0',
-          expectedLatestId: 100,
-        })
-      ).toThrow('GitHub Latest Release drifted during maintenance release v1.14.13');
-
-      expect(() =>
-        verifyPublishedReleaseMetadata({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          maintenance: true,
-          latestRelease: driftedLatest,
-          expectedLatestTag: 'v2.0.0',
-          expectedLatestId: 100,
-        })
-      ).toThrow('GitHub Latest Release drifted during maintenance release v1.14.13');
-    }
-
-    // Non-promotion invariant always applies even if expectedLatestTag/Id were misconfigured.
-    expect(() =>
-      verifyPublishedRelease({
-        release: maintPublished,
-        tag: maintTag,
-        prerelease: false,
-        body: '# Release\n',
-        assets,
-        maintenance: true,
-        latestRelease: { id: 11413, tag_name: maintTag },
-        expectedLatestTag: maintTag,
-        expectedLatestId: 11413,
-      })
-    ).toThrow('Expected GitHub Latest must not match maintenance release');
-
-    expect(() =>
-      verifyPublishedRelease({
-        release: maintPublished,
-        tag: maintTag,
-        prerelease: false,
-        body: '# Release\n',
-        assets,
-        maintenance: true,
-        latestRelease: { id: 11413, tag_name: maintTag },
-        expectedLatestTag: 'v2.0.0',
-        expectedLatestId: 100,
-      })
-    ).toThrow('must not become GitHub Latest');
-
-    // Option pairing, type validation, and mutual exclusion with allowNoLatestRelease.
-    for (const [badOptions, expectedMessage] of [
-      [{ expectedLatestTag: 'v2.0.0' }, 'must be provided together'],
-      [{ expectedLatestId: 100 }, 'must be provided together'],
-      [{ expectedLatestTag: '', expectedLatestId: 100 }, 'must be a non-empty string'],
-      [{ expectedLatestTag: '   ', expectedLatestId: 100 }, 'must be a non-empty string'],
-      [{ expectedLatestTag: 'v2.0.0\nfoo', expectedLatestId: 100 }, 'must not contain newlines'],
-      [{ expectedLatestTag: 'v2.0.0', expectedLatestId: 0 }, 'must be a positive integer'],
-      [{ expectedLatestTag: 'v2.0.0', expectedLatestId: -1 }, 'must be a positive integer'],
-      [{ expectedLatestTag: 'v2.0.0', expectedLatestId: 100.5 }, 'must be a positive integer'],
-      [{ expectedLatestTag: 'v2.0.0', expectedLatestId: '100' }, 'must be a positive integer'],
-      [
-        { expectedLatestTag: 'v2.0.0', expectedLatestId: 100, allowNoLatestRelease: true },
-        'cannot be combined with --allow-no-latest-release',
-      ],
-    ]) {
-      expect(() =>
-        verifyPublishedRelease({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          assets,
-          maintenance: true,
-          latestRelease: frozenLatest,
-          ...badOptions,
-        })
-      ).toThrow(expectedMessage);
-    }
-
-    // validateLatestReleasePayload enforces positive integer id and non-empty tag_name.
-    expect(validateLatestReleasePayload({ id: 100, tag_name: 'v2.0.0' })).toEqual({
-      id: 100,
-      tag: 'v2.0.0',
-    });
-    for (const badLatest of [
-      null,
-      [],
-      { id: 0, tag_name: 'v2.0.0' },
-      { id: -10, tag_name: 'v2.0.0' },
-      { id: '100', tag_name: 'v2.0.0' },
-      { id: 100, tag_name: '' },
-    ]) {
-      expect(() => validateLatestReleasePayload(badLatest)).toThrow(
-        'GitHub Latest Release response must'
-      );
-    }
-
-    // CLI verification for --expected-latest-tag and --expected-latest-id.
-    const cliTempDir = mkdtempSync(path.join(tmpdir(), 'cpamp-expected-latest-cli-'));
-    temporaryDirectories.push(cliTempDir);
-    const bodyPath = path.join(cliTempDir, 'body.md');
-    const releaseJsonPath = path.join(cliTempDir, 'release.json');
-    const latestJsonPath = path.join(cliTempDir, 'latest.json');
-    writeFileSync(bodyPath, '# Release\n');
-    writeFileSync(releaseJsonPath, JSON.stringify(maintPublished));
-    writeFileSync(latestJsonPath, JSON.stringify(frozenLatest));
-
-    const runCli = (args) =>
-      execFileSync(
-        'node',
-        [path.join(repoRoot, 'bin/release/verify-published-release.mjs'), ...args],
-        {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-        }
-      );
-
-    expect(
-      runCli([
-        '--tag',
-        maintTag,
-        '--assets-dir',
-        fixtureDir,
-        '--body-path',
-        bodyPath,
-        '--release-json',
-        releaseJsonPath,
-        '--latest-release-json',
-        latestJsonPath,
-        '--expected-latest-tag',
-        'v2.0.0',
-        '--expected-latest-id',
-        '100',
-        '--prerelease',
-        'false',
-        '--maintenance',
-        'true',
-        '--allow-missing-assets',
-        'false',
-      ])
-    ).toContain('v1.14.13 has 9/9 checked assets');
-
-    // CLI T03: missing latest JSON with expected latest fails closed.
-    expect(() =>
-      runCli([
-        '--mode',
-        'metadata',
-        '--tag',
-        maintTag,
-        '--body-path',
-        bodyPath,
-        '--release-json',
-        releaseJsonPath,
-        '--expected-latest-tag',
-        'v2.0.0',
-        '--expected-latest-id',
-        '100',
-        '--prerelease',
-        'false',
-        '--maintenance',
-        'true',
-      ])
-    ).toThrow();
-
-    // CLI T04: drifted latest JSON fails closed.
-    writeFileSync(latestJsonPath, JSON.stringify({ id: 90, tag_name: 'v1.14.12' }));
-    expect(() =>
-      runCli([
-        '--mode',
-        'metadata',
-        '--tag',
-        maintTag,
-        '--body-path',
-        bodyPath,
-        '--release-json',
-        releaseJsonPath,
-        '--latest-release-json',
-        latestJsonPath,
-        '--expected-latest-tag',
-        'v2.0.0',
-        '--expected-latest-id',
-        '100',
-        '--prerelease',
-        'false',
-        '--maintenance',
-        'true',
-      ])
-    ).toThrow();
-
-    // CLI rejects unpaired, malformed, or conflicting expected-latest flags.
-    writeFileSync(latestJsonPath, JSON.stringify(frozenLatest));
-    for (const badCliArgs of [
-      ['--expected-latest-tag', 'v2.0.0'],
-      ['--expected-latest-id', '100'],
-      ['--expected-latest-tag', '', '--expected-latest-id', '100'],
-      ['--expected-latest-tag', 'v2.0.0', '--expected-latest-id', '0'],
-      ['--expected-latest-tag', 'v2.0.0', '--expected-latest-id', '-5'],
-      ['--expected-latest-tag', 'v2.0.0', '--expected-latest-id', '0100'],
-      ['--expected-latest-tag', 'v2.0.0', '--expected-latest-id', 'abc'],
-      [
-        '--expected-latest-tag',
-        'v2.0.0',
-        '--expected-latest-id',
-        '100',
-        '--allow-no-latest-release',
-      ],
-    ]) {
-      expect(() =>
-        runCli([
-          '--mode',
-          'metadata',
-          '--tag',
-          maintTag,
-          '--body-path',
-          bodyPath,
-          '--release-json',
-          releaseJsonPath,
-          '--latest-release-json',
-          latestJsonPath,
-          '--prerelease',
-          'false',
-          '--maintenance',
-          'true',
-          ...badCliArgs,
-        ])
-      ).toThrow();
-    }
-  });
-
-  it('detects published v2 stable releases for the post-GA fence (T01, T08)', () => {
-    expect(isV2StableTag('v2.0.0')).toBe(true);
-    expect(isV2StableTag('v2.1.3')).toBe(true);
-    expect(isV2StableTag('v2.0.0-beta.5')).toBe(false);
-    expect(isV2StableTag('v2.0.0-rc.1')).toBe(false);
-    expect(isV2StableTag('v1.14.12')).toBe(false);
-    expect(isV2StableTag('v2.00.0')).toBe(false);
-
-    // T08: Pre-GA releases (v1 stable, v2 prereleases, v2 draft, untagged draft) pass cleanly.
-    const preGaReleases = [
-      { id: 1, tag_name: 'v1.14.12', draft: false, prerelease: false },
-      { id: 2, tag_name: 'v2.0.0-beta.5', draft: false, prerelease: true },
-      { id: 3, tag_name: 'v2.0.0-rc.1', draft: false, prerelease: false },
-      { id: 4, tag_name: 'v2.0.0', draft: true, prerelease: false },
-      { id: 5, tag_name: 'v2.0.0', draft: false, prerelease: true },
-      { id: 6, tag_name: '', draft: true, prerelease: false },
-    ];
-    expect(findPublishedV2StableRelease(preGaReleases)).toBeNull();
-    expect(assertNoPublishedV2StableRelease(preGaReleases, { context: 'main-recovery' })).toEqual({
-      publishedV2StableFound: false,
-      inspectedReleases: 6,
-    });
-    expect(assertNoPublishedV2StableRelease(preGaReleases, { context: 'missing-latest' })).toEqual({
-      publishedV2StableFound: false,
-      inspectedReleases: 6,
-    });
-
-    // T01: Published non-draft non-prerelease v2.x.y blocks main recovery and missing-latest.
-    const postGaReleases = [
-      ...preGaReleases,
-      { id: 200, tag_name: 'v2.0.0', draft: false, prerelease: false },
-    ];
-    expect(findPublishedV2StableRelease(postGaReleases)).toMatchObject({
-      id: 200,
-      tag_name: 'v2.0.0',
-    });
-    expect(() =>
-      assertNoPublishedV2StableRelease(postGaReleases, { context: 'main-recovery' })
-    ).toThrow(
-      'Post-GA v1 recovery on refs/heads/main is blocked once a v2 stable release is published; use refs/heads/maint/1.14 for v1.14.z maintenance recovery.'
     );
     expect(() =>
-      assertNoPublishedV2StableRelease(postGaReleases, { context: 'missing-latest' })
-    ).toThrow(
-      'GitHub /releases/latest returned 404 while published v2 stable release v2.0.0 exists'
+      verifyLocalReleaseAssets({
+        tag: v2Tag,
+        assetsDir: nativeMissingPrefix,
+        dryRun: true,
+        allowV2Beta: true,
+      })
+    ).toThrow(/checksums/);
+
+    // (b2) Native asset placed at root directory but listed with native/ prefix in checksums.txt.
+    const nativeAtRootWithPrefix = checksummedFixture();
+    const stagedNativePath = path.join(nativeAtRootWithPrefix, 'native', nativeFilename);
+    writeFileSync(
+      path.join(nativeAtRootWithPrefix, nativeFilename),
+      readFileSync(stagedNativePath)
     );
-
-    // Fail closed on malformed releases payloads and invalid context.
-    for (const badPayload of [
-      null,
-      {},
-      'invalid',
-      [null],
-      [{ tag_name: 'v2.0.0', draft: 'false', prerelease: false }],
-      [{ tag_name: 'v2.0.0', draft: false }],
-      [{ tag_name: '', draft: false, prerelease: false }],
-      [{ tag_name: 123, draft: false, prerelease: false }],
-    ]) {
-      expect(() => findPublishedV2StableRelease(badPayload)).toThrow();
-    }
+    rmSync(stagedNativePath);
     expect(() =>
-      assertNoPublishedV2StableRelease(preGaReleases, { context: 'unknown' })
-    ).toThrow('--context must be main-recovery or missing-latest');
-
-    // CLI --mode check-no-v2-stable verification.
-    const cliTempDir = mkdtempSync(path.join(tmpdir(), 'cpamp-v2-fence-cli-'));
-    temporaryDirectories.push(cliTempDir);
-    const releasesJsonPath = path.join(cliTempDir, 'releases.json');
-    const runCli = (args) =>
-      execFileSync(
-        'node',
-        [path.join(repoRoot, 'bin/release/verify-published-release.mjs'), ...args],
-        {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-        }
-      );
-
-    writeFileSync(releasesJsonPath, JSON.stringify(preGaReleases));
-    expect(
-      runCli([
-        '--mode',
-        'check-no-v2-stable',
-        '--releases-json',
-        releasesJsonPath,
-        '--stable-version-absent',
-        '--release-catalog-absent',
-        '--withdrawn-absent',
-        '--context',
-        'main-recovery',
-      ])
-    ).toContain('No v2 GA evidence found');
-
-    writeFileSync(releasesJsonPath, JSON.stringify(postGaReleases));
-    expect(() =>
-      runCli([
-        '--mode',
-        'check-no-v2-stable',
-        '--releases-json',
-        releasesJsonPath,
-        '--stable-version-absent',
-        '--release-catalog-absent',
-        '--withdrawn-absent',
-        '--context',
-        'main-recovery',
-      ])
-    ).toThrow();
-    expect(() =>
-      runCli([
-        '--mode',
-        'check-no-v2-stable',
-        '--releases-json',
-        releasesJsonPath,
-        '--stable-version-absent',
-        '--release-catalog-absent',
-        '--withdrawn-absent',
-        '--context',
-        'missing-latest',
-      ])
-    ).toThrow();
+      verifyLocalReleaseAssets({
+        tag: v2Tag,
+        assetsDir: nativeAtRootWithPrefix,
+        dryRun: true,
+        allowV2Beta: true,
+      })
+    ).toThrow(/checksums/);
   });
 
-  it('enforces explicit expectedLatestState (present | absent) and fails closed on absent -> present (P2-01)', () => {
-    const maintTag = 'v1.14.13';
-    const fixtureDir = makeReleaseFixture(maintTag);
-    const assets = buildExpectedReleaseAssets(fixtureDir, maintTag);
-    const maintPublished = makePublishedRelease({
-      assets,
-      overrides: { id: 11413, tag_name: maintTag, prerelease: false },
-    });
-
-    for (const omittedLatest of [null, undefined]) {
-      expect(
-        verifyPublishedRelease({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          assets,
-          maintenance: true,
-          latestRelease: omittedLatest,
-          expectedLatestState: 'absent',
-        })
-      ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
-
-      expect(
-        verifyPublishedReleaseMetadata({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          maintenance: true,
-          latestRelease: omittedLatest,
-          expectedLatestState: 'absent',
-        })
-      ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
+  it.each([['--dry-run', '--allow-v2-beta'], ['--dry-run', 'true', '--allow-v2-beta', 'true']])(
+    'accepts bare and valued boolean flags for local assets: %j', (...flags) => {
+      const result = execFileSync(process.execPath, [
+        fileURLToPath(new URL('../bin/release/verify-published-release.mjs', import.meta.url)),
+        '--tag', v2Tag, '--mode', 'assets', '--assets-dir', checksummedFixture(), ...flags,
+      ], { encoding: 'utf8' });
+      expect(JSON.parse(result)).toMatchObject({ mode: 'assets', complete: true, expectedAssets: 7 });
     }
+  );
 
-    // Absent -> present (including another non-maintenance release!) must fail closed.
-    for (const unexpectedLatest of [
-      { id: 200, tag_name: 'v2.0.0' },
-      { id: 90, tag_name: 'v1.14.12' },
-      { id: 11413, tag_name: maintTag },
-    ]) {
-      expect(() =>
-        verifyPublishedRelease({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          assets,
-          maintenance: true,
-          latestRelease: unexpectedLatest,
-          expectedLatestState: 'absent',
-        })
-      ).toThrow('GitHub Latest release transitioned from absent to present');
-
-      expect(() =>
-        verifyPublishedReleaseMetadata({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          maintenance: true,
-          latestRelease: unexpectedLatest,
-          expectedLatestState: 'absent',
-        })
-      ).toThrow('GitHub Latest release transitioned from absent to present');
-
-      expect(() =>
-        verifyPublishedRelease({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          assets,
-          maintenance: true,
-          latestRelease: unexpectedLatest,
-          allowNoLatestRelease: true,
-        })
-      ).toThrow('GitHub Latest release transitioned from absent to present');
-    }
-
-    // Option validation for expectedLatestState.
-    for (const [badOptions, expectedMessage] of [
-      [{ expectedLatestState: '' }, '--expected-latest-state must be present or absent'],
-      [{ expectedLatestState: 'unknown' }, '--expected-latest-state must be present or absent'],
-      [
-        { expectedLatestState: 'present' },
-        '--expected-latest-state present requires --expected-latest-tag and --expected-latest-id',
-      ],
-      [
-        {
-          expectedLatestState: 'present',
-          expectedLatestTag: 'v2.0.0',
-          expectedLatestId: 100,
-          allowNoLatestRelease: true,
-        },
-        'cannot be combined with --allow-no-latest-release',
-      ],
-      [
-        {
-          expectedLatestState: 'absent',
-          expectedLatestTag: 'v2.0.0',
-          expectedLatestId: 100,
-        },
-        '--expected-latest-state absent cannot be combined with --expected-latest-tag or --expected-latest-id',
-      ],
-    ]) {
-      expect(() =>
-        verifyPublishedRelease({
-          release: maintPublished,
-          tag: maintTag,
-          prerelease: false,
-          body: '# Release\n',
-          assets,
-          maintenance: true,
-          latestRelease: null,
-          ...badOptions,
-        })
-      ).toThrow(expectedMessage);
-    }
-
-    // CLI verification for --expected-latest-state absent & absent -> present rejection.
-    const cliTempDir = mkdtempSync(path.join(tmpdir(), 'cpamp-expected-state-cli-'));
-    temporaryDirectories.push(cliTempDir);
-    const bodyPath = path.join(cliTempDir, 'body.md');
-    const releaseJsonPath = path.join(cliTempDir, 'release.json');
-    const latestJsonPath = path.join(cliTempDir, 'latest.json');
-    writeFileSync(bodyPath, '# Release\n');
-    writeFileSync(releaseJsonPath, JSON.stringify(maintPublished));
-
-    const runCli = (args) =>
-      execFileSync(
-        'node',
-        [path.join(repoRoot, 'bin/release/verify-published-release.mjs'), ...args],
-        {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-        }
-      );
-
-    expect(
-      runCli([
-        '--tag',
-        maintTag,
-        '--assets-dir',
-        fixtureDir,
-        '--body-path',
-        bodyPath,
-        '--release-json',
-        releaseJsonPath,
-        '--expected-latest-state',
-        'absent',
-        '--prerelease',
-        'false',
-        '--maintenance',
-        'true',
-        '--allow-missing-assets',
-        'false',
-      ])
-    ).toContain('v1.14.13 has 9/9 checked assets');
-
-    writeFileSync(latestJsonPath, JSON.stringify({ id: 200, tag_name: 'v2.0.0' }));
-    expect(() =>
-      runCli([
-        '--mode',
-        'metadata',
-        '--tag',
-        maintTag,
-        '--body-path',
-        bodyPath,
-        '--release-json',
-        releaseJsonPath,
-        '--latest-release-json',
-        latestJsonPath,
-        '--expected-latest-state',
-        'absent',
-        '--prerelease',
-        'false',
-        '--maintenance',
-        'true',
-      ])
-    ).toThrow('GitHub Latest release transitioned from absent to present');
-
-    // Omitting --expected-latest-state fails closed even when --latest-release-json is supplied.
-    expect(() =>
-      runCli([
-        '--mode',
-        'metadata',
-        '--tag',
-        maintTag,
-        '--body-path',
-        bodyPath,
-        '--release-json',
-        releaseJsonPath,
-        '--latest-release-json',
-        latestJsonPath,
-        '--prerelease',
-        'false',
-        '--maintenance',
-        'true',
-      ])
-    ).toThrow('Published maintenance release verification requires --expected-latest-state');
-
-    for (const badStateArgs of [
-      ['--expected-latest-state', ''],
-      ['--expected-latest-state', 'other'],
-      ['--expected-latest-state', 'present'],
-      [
-        '--expected-latest-state',
-        'absent',
-        '--expected-latest-tag',
-        'v2.0.0',
-        '--expected-latest-id',
-        '200',
-      ],
-    ]) {
-      expect(() =>
-        runCli([
-          '--mode',
-          'metadata',
-          '--tag',
-          maintTag,
-          '--body-path',
-          bodyPath,
-          '--release-json',
-          releaseJsonPath,
-          '--prerelease',
-          'false',
-          '--maintenance',
-          'true',
-          ...badStateArgs,
-        ])
-      ).toThrow();
-    }
-  });
-
-  it('evaluates the unified 4-source GA fence and fails closed on omitted or malformed inputs (P1-01)', () => {
-    const preGaReleases = [
-      { id: 1, tag_name: 'v1.14.12', draft: false, prerelease: false },
-      { id: 2, tag_name: 'v2.0.0-beta.5', draft: false, prerelease: true },
-      { id: 3, tag_name: 'v2.0.0', draft: true, prerelease: false },
+  it('writes --result-path in --mode assets and validates flat downloaded release bundles', () => {
+    const flatDir = mkdtempSync(path.join(tmpdir(), 'cpamp-flat-v2-bundle-'));
+    temporaryDirectories.push(flatDir);
+    const sourceDir = makeV2ReleaseFixture();
+    const nativeNames = [
+      `cpamp-native-v2_${v2Tag}_linux_amd64.tar.gz`,
+      `cpamp-native-v2_${v2Tag}_linux_arm64.tar.gz`,
     ];
+    const assetNames = [
+      ...nativeNames,
+      'management.html',
+      'docker-compose.v2-embedded.yml',
+      'embedded-release-pairing.json',
+      'release-info.json',
+    ];
+    const checksumLines = [];
+    for (const name of assetNames) {
+      const src = nativeNames.includes(name)
+        ? path.join(sourceDir, 'native', name)
+        : path.join(sourceDir, name);
+      const bytes = readFileSync(src);
+      writeFileSync(path.join(flatDir, name), bytes);
+      checksumLines.push(`${createHash('sha256').update(bytes).digest('hex')}  ${name}\n`);
+    }
+    writeFileSync(path.join(flatDir, 'checksums.txt'), checksumLines.join(''));
+    const reportPath = path.join(flatDir, '..', `report-${Date.now()}.json`);
+    try {
+      const stdout = execFileSync(
+        process.execPath,
+        [
+          fileURLToPath(new URL('../bin/release/verify-published-release.mjs', import.meta.url)),
+          '--tag',
+          v2Tag,
+          '--mode',
+          'assets',
+          '--assets-dir',
+          flatDir,
+          '--dry-run',
+          '--allow-v2-beta',
+          '--result-path',
+          reportPath,
+        ],
+        { encoding: 'utf8' }
+      );
+      const parsedStdout = JSON.parse(stdout);
+      const parsedReport = JSON.parse(readFileSync(reportPath, 'utf8'));
+      expect(parsedReport).toEqual(parsedStdout);
+      expect(parsedReport).toMatchObject({ mode: 'assets', complete: true, expectedAssets: 7 });
+      // Every checksum line uses flat published basename (no native/ prefix)
+      for (const line of readFileSync(path.join(flatDir, 'checksums.txt'), 'utf8').trimEnd().split('\n')) {
+        expect(line).not.toContain('native/');
+      }
+    } finally {
+      rmSync(reportPath, { force: true });
+    }
+  });
 
-    // Clean pre-GA state with prerelease / draft v2 entries passes across all 4 sources.
+  it('accepts the exact v2 asset set published as a GitHub Prerelease', () => {
+    const assets = buildExpectedReleaseAssets(makeV2ReleaseFixture(), v2Tag, {
+      dryRun: true,
+      allowV2Beta: true,
+    });
+    expect(assets.map(({ name }) => name)).toEqual(
+      expectedReleaseAssetNames(v2Tag, { dryRun: true, allowV2Beta: true })
+    );
+    expect(assets).toHaveLength(7);
+    expect(assets.map(({ name }) => name)).toContain('docker-compose.v2-embedded.yml');
+    expect(assets.map(({ name }) => name)).toContain(
+      `cpamp-native-v2_${v2Tag}_linux_amd64.tar.gz`
+    );
+    expect(assets.map(({ name }) => name)).toContain(
+      `cpamp-native-v2_${v2Tag}_linux_arm64.tar.gz`
+    );
+    expect(() =>
+      verifyPublishedRelease({
+        release: v2Release({ assets }),
+        tag: v2Tag,
+        prerelease: true,
+        body: '# v2 Beta\n',
+        assets,
+      })
+    ).toThrow(/fail-closed/);
     expect(
-      evaluateV2GaFence({
-        releases: preGaReleases,
-        stableVersion: 'v1.14.12\n',
-        releaseCatalog: {
-          'v1.14.12': { info: { release: { version: 'v1.14.12' } } },
-          'v2.0.0-beta.5': { info: { release: { version: 'v2.0.0-beta.5' } } },
-        },
-        withdrawn: ['v1.14.11', 'v2.0.0-beta.4'],
+      verifyPublishedRelease({
+        release: v2Release({ assets }),
+        tag: v2Tag,
+        prerelease: true,
+        body: '# v2 Beta\n',
+        assets,
+        dryRun: true,
+        allowV2Beta: true,
       })
     ).toEqual({
-      gaDetected: false,
-      evidences: [],
-      inspectedReleases: 3,
+      expectedAssets: 7,
+      publishedAssets: 7,
+      missingAssets: [],
+      complete: true,
+      immutable: true,
+    });
+  });
+
+  it('requires a Prerelease that never becomes GitHub Latest', () => {
+    const assets = buildExpectedReleaseAssets(makeV2ReleaseFixture(), v2Tag, {
+      dryRun: true,
+      allowV2Beta: true,
+    });
+    const verify = (release, prerelease) =>
+      verifyPublishedRelease({
+        release,
+        tag: v2Tag,
+        prerelease,
+        body: '# v2 Beta\n',
+        assets,
+        dryRun: true,
+        allowV2Beta: true,
+      });
+    expect(() => verify(v2Release({ assets, overrides: { prerelease: false } }), false)).toThrow(
+      /GitHub Prerelease/
+    );
+    expect(() => verify(v2Release({ assets, overrides: { make_latest: 'true' } }), true)).toThrow(
+      /must not be made Latest/
+    );
+  });
+
+  it('rejects stable-version.txt and 1.x or cross-platform native packages', () => {
+    const directory = makeV2ReleaseFixture();
+    writeFileSync(path.join(directory, 'stable-version.txt'), 'v1.14.10\n');
+    expect(() =>
+      buildExpectedReleaseAssets(directory, v2Tag, { dryRun: true, allowV2Beta: true })
+    ).toThrow(/unexpected assets: stable-version.txt/);
+
+    const legacy = makeV2ReleaseFixture();
+    writeFileSync(
+      path.join(legacy, 'native', `cpa-manager-plus_${v2Tag}_darwin_arm64.tar.gz`),
+      'x\n'
+    );
+    expect(() =>
+      buildExpectedReleaseAssets(legacy, v2Tag, { dryRun: true, allowV2Beta: true })
+    ).toThrow(/unexpected assets/);
+
+    const crossPlatform = makeV2ReleaseFixture();
+    writeFileSync(
+      path.join(crossPlatform, 'native', `cpamp-native-v2_${v2Tag}_linux_386.tar.gz`),
+      'x\n'
+    );
+    expect(() =>
+      buildExpectedReleaseAssets(crossPlatform, v2Tag, { dryRun: true, allowV2Beta: true })
+    ).toThrow(/unexpected assets/);
+  });
+
+  it('rejects a schema_version 1 release-info.json inside the v2 asset set', () => {
+    const directory = makeV2ReleaseFixture();
+    writeFileSync(
+      path.join(directory, 'release-info.json'),
+      JSON.stringify(
+        generateReleaseInfo(
+          'v1.14.10',
+          'a'.repeat(40),
+          '<!-- cpamp-update\n' +
+            JSON.stringify({
+              summary: { zh: '更新', en: 'Update' },
+              update: {
+                breaking: false,
+                migration_required: false,
+                minimum_direct_upgrade_version: null,
+                upgrade_guide_url:
+                  'https://github.com/seakee/CPA-Manager-Plus/releases/tag/v1.14.10',
+              },
+              compatibility: { minimum_cpa_version: null },
+            }) +
+            '\n-->'
+        )
+      )
+    );
+    expect(() =>
+      buildExpectedReleaseAssets(directory, v2Tag, { dryRun: true, allowV2Beta: true })
+    ).toThrow(/schema_version 2/);
+  });
+
+  it('requires management.html and the embedded compose asset', () => {
+    for (const missing of [
+      'management.html',
+      'docker-compose.v2-embedded.yml',
+      'embedded-release-pairing.json',
+    ]) {
+      const directory = makeV2ReleaseFixture();
+      rmSync(path.join(directory, missing));
+      expect(() =>
+        buildExpectedReleaseAssets(directory, v2Tag, { dryRun: true, allowV2Beta: true })
+      ).toThrow(new RegExp(`Missing expected v2 release asset: ${missing.replaceAll('.', '\\.')}`));
+    }
+  });
+
+  it('rejects a tampered compose file or pairing record', () => {
+    const composeDir = makeV2ReleaseFixture();
+    writeFileSync(path.join(composeDir, 'docker-compose.v2-embedded.yml'), 'services: {}\n');
+    expect(() =>
+      buildExpectedReleaseAssets(composeDir, v2Tag, { dryRun: true, allowV2Beta: true })
+    ).toThrow(/compose asset digest does not match release info/);
+
+    const pairingDir = makeV2ReleaseFixture();
+    const tamperedPairing = v2PairingRecord();
+    tamperedPairing.fullweb.manifest_sha256 = `sha256:${'9'.repeat(64)}`;
+    writeFileSync(
+      path.join(pairingDir, 'embedded-release-pairing.json'),
+      JSON.stringify(tamperedPairing)
+    );
+    expect(() =>
+      buildExpectedReleaseAssets(pairingDir, v2Tag, { dryRun: true, allowV2Beta: true })
+    ).toThrow(/Full Web digest does not match release info/);
+
+    const imageDir = makeV2ReleaseFixture();
+    const renamedImage = v2PairingRecord();
+    renamedImage.images.slim.manifest_digest = `sha256:${'c'.repeat(64)}`;
+    renamedImage.images.slim.image_ref = `seakee/cpamp:2.0.0-beta.1@${renamedImage.images.slim.manifest_digest}`;
+    writeFileSync(
+      path.join(imageDir, 'embedded-release-pairing.json'),
+      JSON.stringify(renamedImage)
+    );
+    expect(() =>
+      buildExpectedReleaseAssets(imageDir, v2Tag, { dryRun: true, allowV2Beta: true })
+    ).toThrow(/slim digest does not match release info/);
+  });
+
+  it('ignores release-notes.md like 1.x but rejects unexpected subdirectories', () => {
+    const directory = makeV2ReleaseFixture();
+    writeFileSync(path.join(directory, 'release-notes.md'), '# reviewed notes\n');
+    expect(
+      buildExpectedReleaseAssets(directory, v2Tag, { dryRun: true, allowV2Beta: true }).map(
+        ({ name }) => name
+      )
+    ).toEqual(expectedReleaseAssetNames(v2Tag, { dryRun: true, allowV2Beta: true }));
+
+    const nested = makeV2ReleaseFixture();
+    mkdirSync(path.join(nested, 'extra'));
+    expect(() =>
+      buildExpectedReleaseAssets(nested, v2Tag, { dryRun: true, allowV2Beta: true })
+    ).toThrow(/Unexpected v2 release asset directory: extra/);
+  });
+
+  it('requires --allow-v2-beta on the verification CLI and supports both dry-run and real v2 Beta modes', () => {
+    const assetsDir = makeV2ReleaseFixture();
+    const assets = buildExpectedReleaseAssets(assetsDir, v2Tag, {
+      dryRun: false,
+      allowV2Beta: true,
+    });
+    const directory = mkdtempSync(path.join(tmpdir(), 'cpamp-v2-cli-'));
+    temporaryDirectories.push(directory);
+    const releaseJson = path.join(directory, 'release.json');
+    writeFileSync(releaseJson, JSON.stringify(v2Release({ assets })));
+    const bodyPath = path.join(directory, 'body.md');
+    writeFileSync(bodyPath, '# v2 Beta\n');
+    const script = fileURLToPath(
+      new URL('../bin/release/verify-published-release.mjs', import.meta.url)
+    );
+    const baseArgs = [
+      script,
+      '--tag',
+      v2Tag,
+      '--release-json',
+      releaseJson,
+      '--body-path',
+      bodyPath,
+      '--prerelease',
+      'true',
+      '--mode',
+      'metadata',
+    ];
+    const env = { ...process.env };
+    delete env.DRY_RUN;
+
+    expect(() =>
+      execFileSync(process.execPath, baseArgs, {
+        env,
+        stdio: 'pipe',
+      })
+    ).toThrow(/v2 release verification is fail-closed/);
+
+    // Live v2 Stable CLI verification requires --allow-v2-beta and supports two-phase make_latest checks.
+    const stableRelease = v2Release({
+      assets: expectedReleaseAssetNames('v2.0.0', { allowV2Beta: true, dryRun: false }).map(
+        (name) => ({
+          name,
+          state: 'uploaded',
+          size: 16,
+          digest: `sha256:${'a'.repeat(64)}`,
+        })
+      ),
+      overrides: { id: 200, tag_name: 'v2.0.0', prerelease: false, body: '# v2 Stable\n' },
+    });
+    const stableReleaseJson = path.join(directory, 'stable-release.json');
+    writeFileSync(stableReleaseJson, JSON.stringify(stableRelease));
+    const stableBodyPath = path.join(directory, 'stable-body.md');
+    writeFileSync(stableBodyPath, '# v2 Stable\n');
+    const v1LatestJson = path.join(directory, 'v1-latest.json');
+    writeFileSync(
+      v1LatestJson,
+      JSON.stringify({ id: 114, tag_name: 'v1.14.10', draft: false, prerelease: false })
+    );
+    const v2LatestJson = path.join(directory, 'v2-latest.json');
+    writeFileSync(
+      v2LatestJson,
+      JSON.stringify({ id: 200, tag_name: 'v2.0.0', draft: false, prerelease: false })
+    );
+    // Unqualified v2 Stable stays fail-closed.
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [script, '--tag', 'v2.0.0', '--release-json', stableReleaseJson, '--body-path', stableBodyPath, '--prerelease', 'false', '--mode', 'metadata'],
+        { env, stdio: 'pipe' }
+      )
+    ).toThrow(/--allow-v2-beta is required/);
+    // Phase 1 (--expected-make-latest false): succeeds while Latest is still v1.14.10, fails if Latest already moved.
+    const stablePhase1 = execFileSync(
+      process.execPath,
+      [
+        script,
+        '--tag',
+        'v2.0.0',
+        '--release-json',
+        stableReleaseJson,
+        '--latest-release-json',
+        v1LatestJson,
+        '--body-path',
+        stableBodyPath,
+        '--prerelease',
+        'false',
+        '--expected-make-latest',
+        'false',
+        '--mode',
+        'metadata',
+        '--allow-v2-beta',
+        'true',
+      ],
+      { env, stdio: 'pipe' }
+    ).toString();
+    expect(stablePhase1).toContain('9/9');
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [
+          script,
+          '--tag',
+          'v2.0.0',
+          '--release-json',
+          stableReleaseJson,
+          '--latest-release-json',
+          v2LatestJson,
+          '--body-path',
+          stableBodyPath,
+          '--prerelease',
+          'false',
+          '--expected-make-latest',
+          'false',
+          '--mode',
+          'metadata',
+          '--allow-v2-beta',
+          'true',
+        ],
+        { env, stdio: 'pipe' }
+      )
+    ).toThrow(/must not be GitHub Latest before Phase 2 promotion/);
+    // Phase 2 (--expected-make-latest true): succeeds when Latest matches v2.0.0, fails when Latest is still v1.14.10.
+    const stablePhase2 = execFileSync(
+      process.execPath,
+      [
+        script,
+        '--tag',
+        'v2.0.0',
+        '--release-json',
+        stableReleaseJson,
+        '--latest-release-json',
+        v2LatestJson,
+        '--body-path',
+        stableBodyPath,
+        '--prerelease',
+        'false',
+        '--expected-make-latest',
+        'true',
+        '--mode',
+        'metadata',
+        '--allow-v2-beta',
+        'true',
+      ],
+      { env, stdio: 'pipe' }
+    ).toString();
+    expect(stablePhase2).toContain('9/9');
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [
+          script,
+          '--tag',
+          'v2.0.0',
+          '--release-json',
+          stableReleaseJson,
+          '--latest-release-json',
+          v1LatestJson,
+          '--body-path',
+          stableBodyPath,
+          '--prerelease',
+          'false',
+          '--expected-make-latest',
+          'true',
+          '--mode',
+          'metadata',
+          '--allow-v2-beta',
+          'true',
+        ],
+        { env, stdio: 'pipe' }
+      )
+    ).toThrow(/GitHub Latest did not advance to v2 Stable v2\.0\.0/);
+
+    // Live RC verification passes with --allow-v2-beta for metadata and draft modes.
+    const rcRelease = v2Release({
+      assets: expectedReleaseAssetNames('v2.0.0-rc.1', { allowV2Beta: true, dryRun: false }).map(
+        (name) => ({
+          name,
+          state: 'uploaded',
+          size: 16,
+          digest: `sha256:${'a'.repeat(64)}`,
+        })
+      ),
+      overrides: { tag_name: 'v2.0.0-rc.1', body: '# v2 RC\n' },
+    });
+    const rcReleaseJson = path.join(directory, 'rc-release.json');
+    writeFileSync(rcReleaseJson, JSON.stringify(rcRelease));
+    const rcBodyPath = path.join(directory, 'rc-body.md');
+    writeFileSync(rcBodyPath, '# v2 RC\n');
+    const rcMetadata = execFileSync(
+      process.execPath,
+      [
+        script,
+        '--tag',
+        'v2.0.0-rc.1',
+        '--release-json',
+        rcReleaseJson,
+        '--body-path',
+        rcBodyPath,
+        '--prerelease',
+        'true',
+        '--mode',
+        'metadata',
+        '--allow-v2-beta',
+        'true',
+      ],
+      { env, stdio: 'pipe' }
+    ).toString();
+    expect(rcMetadata).toContain('9/9');
+    // Live RC verification without --allow-v2-beta stays fail-closed.
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [
+          script,
+          '--tag',
+          'v2.0.0-rc.1',
+          '--release-json',
+          rcReleaseJson,
+          '--body-path',
+          rcBodyPath,
+          '--prerelease',
+          'true',
+          '--mode',
+          'metadata',
+        ],
+        { env, stdio: 'pipe' }
+      )
+    ).toThrow(/--allow-v2-beta is required/);
+
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [...baseArgs, '--allow-v2-beta', 'true', '--allow-ephemeral-slot-key'],
+        { env, stdio: 'pipe' }
+      )
+    ).toThrow(/--allow-ephemeral-slot-key requires --dry-run/);
+
+
+    // Inherited DRY_RUN=true in env must never authorize --allow-ephemeral-slot-key without explicit CLI --dry-run.
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [...baseArgs, '--allow-v2-beta', 'true', '--allow-ephemeral-slot-key'],
+        { env: { ...env, DRY_RUN: 'true' }, stdio: 'pipe' }
+      )
+    ).toThrow(/--allow-ephemeral-slot-key requires --dry-run/);
+    const liveMetadataStdout = execFileSync(
+      process.execPath,
+      [...baseArgs, '--allow-v2-beta', 'true'],
+      { env, stdio: 'pipe' }
+    ).toString();
+    expect(liveMetadataStdout).toContain('7/7');
+
+    const livePublishedStdout = execFileSync(
+      process.execPath,
+      [
+        script,
+        '--tag',
+        v2Tag,
+        '--assets-dir',
+        assetsDir,
+        '--release-json',
+        releaseJson,
+        '--body-path',
+        bodyPath,
+        '--prerelease',
+        'true',
+        '--mode',
+        'published',
+        '--allow-v2-beta',
+        'true',
+      ],
+      { env, stdio: 'pipe' }
+    ).toString();
+    expect(livePublishedStdout).toContain('7/7');
+
+    const dryRunStdout = execFileSync(
+      process.execPath,
+      [...baseArgs, '--allow-v2-beta', 'true', '--dry-run', 'true'],
+      { env, stdio: 'pipe' }
+    ).toString();
+    expect(dryRunStdout).toContain('7/7');
+  });
+
+  it('never reports an incomplete or mutated v2 asset set as complete', () => {
+    const assets = buildExpectedReleaseAssets(makeV2ReleaseFixture(), v2Tag, {
+      dryRun: true,
+      allowV2Beta: true,
+    });
+    const base = {
+      tag: v2Tag,
+      prerelease: true,
+      body: '# v2 Beta\n',
+      dryRun: true,
+      allowV2Beta: true,
+    };
+    expect(verifyPublishedRelease({ ...base, release: v2Release({ assets }), assets })).toEqual({
+      expectedAssets: 7,
+      publishedAssets: 7,
+      missingAssets: [],
+      complete: true,
+      immutable: true,
+    });
+    const native = assets.find(({ name }) => name.includes('_linux_amd64'));
+    const extra = { name: 'stable-version.txt', size: 3, digest: `sha256:${'a'.repeat(64)}` };
+    const cases = [
+      { expected: [], published: [], error: /asset set mismatch/ },
+      {
+        expected: assets.filter(({ name }) => name !== 'docker-compose.v2-embedded.yml'),
+        published: assets.filter(({ name }) => name !== 'docker-compose.v2-embedded.yml'),
+        error: /asset set mismatch/,
+      },
+      {
+        expected: assets,
+        published: assets.filter(({ name }) => name !== 'management.html'),
+        error: /asset set mismatch/,
+      },
+      { expected: [...assets, native], published: [...assets, native], error: /duplicate/i },
+      { expected: [...assets, extra], published: [...assets, extra], error: /stable-version\.txt/ },
+    ];
+    for (const { expected, published, error } of cases)
+      expect(() =>
+        verifyPublishedRelease({
+          ...base,
+          release: v2Release({ assets: published }),
+          assets: expected,
+        })
+      ).toThrow(error);
+  });
+
+  it('rejects the missing-asset relaxation for v2 releases and drafts', () => {
+    const assets = buildExpectedReleaseAssets(makeV2ReleaseFixture(), v2Tag, {
+      dryRun: true,
+      allowV2Beta: true,
+    });
+    const partial = assets.filter(({ name }) => name !== 'management.html');
+    const common = {
+      tag: v2Tag,
+      prerelease: true,
+      body: '# v2 Beta\n',
+      assets,
+      allowMissingAssets: true,
+      allowV2Beta: true,
+      dryRun: true,
+    };
+    expect(() =>
+      verifyPublishedRelease({
+        ...common,
+        release: v2Release({ assets: partial, overrides: { immutable: false } }),
+      })
+    ).toThrow(/does not allow missing assets/);
+    expect(() =>
+      verifyDraftRelease({
+        ...common,
+        release: v2Release({
+          assets: partial,
+          overrides: { draft: true, published_at: null, immutable: false },
+        }),
+      })
+    ).toThrow(/does not allow missing assets/);
+  });
+
+  it('limits the v2 dry-run side effect to the local --result-path report', () => {
+    const assetsDir = makeV2ReleaseFixture();
+    const metadataDir = mkdtempSync(path.join(tmpdir(), 'cpamp-v2-cli-'));
+    temporaryDirectories.push(metadataDir);
+    const assets = buildExpectedReleaseAssets(assetsDir, v2Tag, {
+      dryRun: true,
+      allowV2Beta: true,
+    });
+    const releaseJson = path.join(metadataDir, 'github-release.json');
+    writeFileSync(releaseJson, JSON.stringify(v2Release({ assets })));
+    const bodyPath = path.join(metadataDir, 'body.md');
+    writeFileSync(bodyPath, '# v2 Beta\n');
+    const resultPath = path.join(metadataDir, 'result.json');
+    const script = fileURLToPath(
+      new URL('../bin/release/verify-published-release.mjs', import.meta.url)
+    );
+    const env = { ...process.env };
+    delete env.DRY_RUN;
+    const args = [
+      script,
+      '--tag',
+      v2Tag,
+      '--release-json',
+      releaseJson,
+      '--body-path',
+      bodyPath,
+      '--prerelease',
+      'true',
+      '--mode',
+      'artifact',
+      '--assets-dir',
+      assetsDir,
+      '--allow-v2-beta',
+      'true',
+      '--dry-run',
+      'true',
+    ];
+
+    // The only write is the local diagnostic report; no remote call exists in
+    // this verifier, and the report is explicitly part of the dry-run contract.
+    const stdout = execFileSync(process.execPath, [...args, '--result-path', resultPath], {
+      env,
+      stdio: 'pipe',
+    }).toString();
+    expect(stdout).toContain('7/7');
+    expect(JSON.parse(readFileSync(resultPath, 'utf8'))).toMatchObject({
+      expectedAssets: 7,
+      publishedAssets: 7,
+      complete: true,
     });
 
-    // Each of the 4 durable GA evidences independently blocks both contexts.
-    const cases = [
-      {
-        label: 'published v2.0.0 release',
-        input: {
-          releases: [...preGaReleases, { id: 200, tag_name: 'v2.0.0', draft: false, prerelease: false }],
-          stableVersion: null,
-          releaseCatalog: null,
-          withdrawn: null,
-        },
-        source: 'github-release',
-      },
-      {
-        label: 'update-channel stable-version.txt=v2.0.0',
-        input: {
-          releases: preGaReleases,
-          stableVersion: 'v2.0.0\n',
-          releaseCatalog: null,
-          withdrawn: null,
-        },
-        source: 'update-channel:stable-version.txt',
-      },
-      {
-        label: 'update-channel release-catalog.json v2.0.0',
-        input: {
-          releases: preGaReleases,
-          stableVersion: null,
-          releaseCatalog: { 'v2.0.0': {} },
-          withdrawn: null,
-        },
-        source: 'update-channel:release-catalog.json',
-      },
-      {
-        label: 'update-channel withdrawn.json v2.0.0',
-        input: {
-          releases: preGaReleases,
-          stableVersion: null,
-          releaseCatalog: null,
-          withdrawn: ['v2.0.0'],
-        },
-        source: 'update-channel:withdrawn.json',
-      },
-    ];
-    for (const testCase of cases) {
-      const evaluation = evaluateV2GaFence(testCase.input);
-      expect(evaluation.gaDetected, testCase.label).toBe(true);
-      expect(evaluation.evidences, testCase.label).toEqual([
-        { source: testCase.source, tag: 'v2.0.0' },
-      ]);
-      for (const context of ['main-recovery', 'missing-latest']) {
-        expect(() => assertNoV2GaEvidence({ ...testCase.input, context }), testCase.label).toThrow();
+    // The 1.x resume relaxation is never a v2 authorization.
+    expect(() =>
+      execFileSync(process.execPath, [...args, '--allow-missing-assets', 'true'], {
+        env,
+        stdio: 'pipe',
+      })
+    ).toThrow(/does not allow missing assets/);
+  });
+
+  const buildSignedSlotBytes = (
+    targetTag,
+    platform = 'linux/amd64',
+    keyPair = generateSlotKeypair('cpamp-dry-run-2026')
+  ) => {
+    const stageRoot = mkdtempSync(path.join(tmpdir(), 'cpamp-pubstate-stage-'));
+    temporaryDirectories.push(stageRoot);
+    const writeMember = (rel, body, mode = 0o644) => {
+      const full = path.join(stageRoot, rel);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, body);
+      chmodSync(full, mode);
+    };
+    writeMember('bin/cpamp-launcher', '#!/bin/sh\necho launcher\n', 0o755);
+    writeMember('bin/cpamp-runtime-supervisor', '#!/bin/sh\necho supervisor\n', 0o755);
+    writeMember('bin/cpamp', '#!/bin/sh\necho manager\n', 0o755);
+    writeMember('bin/cpamp-ingress', '#!/bin/sh\necho ingress\n', 0o755);
+    writeMember(
+      'share/cpamp/release/base-abi.json',
+      JSON.stringify({ schema_version: 1, base_epoch: 1, platform }) + '\n',
+      0o444
+    );
+    writeMember('share/cpamp/release/fullweb-manifest.json', '{"schemaVersion":1}\n', 0o444);
+    writeMember('share/cpamp/release/public-api-transport-contract.json', '{"schemaVersion":1}\n', 0o444);
+    writeMember('share/cpamp/runtime/cpa-artifact.json', '{"schemaVersion":1}\n', 0o444);
+    writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
+    writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
+    writeCompliantSlotLicenses(writeMember);
+    const outDir = mkdtempSync(path.join(tmpdir(), `cpamp-slot-out-${targetTag}-`));
+    temporaryDirectories.push(outDir);
+    const pkg = packageSlotArchive({
+      root: stageRoot,
+      version: targetTag,
+      sourceCommit: v2SourceCommit,
+      platform,
+      keyId: 'cpamp-dry-run-2026',
+      privateKey: keyPair.privateKeyPem,
+      publicKeyHex: keyPair.publicKeyHex,
+      out: outDir,
+    });
+    return { bytes: readFileSync(pkg.archivePath), publicKeyHex: keyPair.publicKeyHex, archivePath: pkg.archivePath };
+  };
+
+  const makeV2TagFixture = (targetTag, { includeSlot = true, tamperSlotInInfo = false } = {}) => {
+    const directory = mkdtempSync(path.join(tmpdir(), `cpamp-${targetTag}-`));
+    temporaryDirectories.push(directory);
+    const nativeDirectory = path.join(directory, 'native');
+    mkdirSync(nativeDirectory);
+    const pairing = v2PairingRecord();
+    pairing.version = targetTag;
+    for (const role of ['slim', 'full']) {
+      pairing.images[role].tag = v2DockerRoleTag(targetTag, role);
+      pairing.images[role].image_ref =
+        `${pairing.images[role].repository}:${pairing.images[role].tag}@${pairing.images[role].manifest_digest}`;
+    }
+    const slotKeyPair = generateSlotKeypair('cpamp-dry-run-2026');
+    const slotFixtures = includeSlot
+      ? {
+          amd64: {
+            name: v2SlotArchiveName(targetTag, 'amd64'),
+            platform: 'linux/amd64',
+            ...buildSignedSlotBytes(targetTag, 'linux/amd64', slotKeyPair),
+          },
+          arm64: {
+            name: v2SlotArchiveName(targetTag, 'arm64'),
+            platform: 'linux/arm64',
+            ...buildSignedSlotBytes(targetTag, 'linux/arm64', slotKeyPair),
+          },
+        }
+      : null;
+    const slotName = v2SlotArchiveName(targetTag, 'amd64');
+    const slotInfo = slotFixtures
+      ? {
+          assets: ['amd64', 'arm64'].map((arch, index) => ({
+            name: slotFixtures[arch].name,
+            platform: slotFixtures[arch].platform,
+            sha256:
+              tamperSlotInInfo && index === 0
+                ? `sha256:${'f'.repeat(64)}`
+                : `sha256:${createHash('sha256').update(slotFixtures[arch].bytes).digest('hex')}`,
+            size: slotFixtures[arch].bytes.length,
+            min_base_epoch: 1,
+            schema_generation: 1,
+          })),
+        }
+      : undefined;
+    const info = generateReleaseInfo(targetTag, v2SourceCommit, v2Notes(), {
+      dryRun: true,
+      allowV2Beta: true,
+      pairing,
+      ...(slotInfo ? { slot: slotInfo } : {}),
+    });
+    const writtenFiles = [];
+    const recordAsset = (filePath, contents) => {
+      writeFileSync(filePath, contents);
+      writtenFiles.push({ filePath, contents });
+    };
+    recordAsset(path.join(directory, 'release-info.json'), JSON.stringify(info, null, 2));
+    for (const name of expectedReleaseAssetNames(targetTag, { dryRun: true, allowV2Beta: true })) {
+      if (name === 'release-info.json' || name === 'checksums.txt') continue;
+      const assetPath = [
+        'management.html',
+        'docker-compose.v2-embedded.yml',
+        'embedded-release-pairing.json',
+      ].includes(name)
+        ? path.join(directory, name)
+        : path.join(nativeDirectory, name);
+      const slotMatch = slotFixtures
+        ? Object.values(slotFixtures).find((entry) => entry.name === name)
+        : null;
+      const body =
+        name === 'embedded-release-pairing.json'
+          ? JSON.stringify(pairing)
+          : name === 'docker-compose.v2-embedded.yml'
+            ? v2ComposeContent
+            : slotMatch
+              ? slotMatch.bytes
+              : `${name}\n`;
+      recordAsset(assetPath, body);
+    }
+    if (slotFixtures && targetTag === v2Tag) {
+      for (const entry of Object.values(slotFixtures)) {
+        recordAsset(path.join(nativeDirectory, entry.name), entry.bytes);
       }
     }
+    writeFileSync(
+      path.join(directory, 'checksums.txt'),
+      writtenFiles
+        .map(
+          ({ filePath, contents }) =>
+            `${createHash('sha256').update(contents).digest('hex')}  ${path
+              .relative(directory, filePath)
+              .replaceAll('\\', '/')}\n`
+        )
+        .join('')
+    );
+    return {
+      directory,
+      slotName,
+      slotPublicKeyHex: slotFixtures ? slotKeyPair.publicKeyHex : undefined,
+      slotArchivePath: slotFixtures?.amd64.archivePath,
+    };
+  };
 
-    // Omitted (undefined) or malformed inputs fail closed.
-    for (const badInput of [
-      { releases: preGaReleases, stableVersion: undefined, releaseCatalog: null, withdrawn: null },
-      { releases: preGaReleases, stableVersion: null, releaseCatalog: undefined, withdrawn: null },
-      { releases: preGaReleases, stableVersion: null, releaseCatalog: null, withdrawn: undefined },
-      { releases: preGaReleases, stableVersion: 'invalid\n', releaseCatalog: null, withdrawn: null },
-      { releases: preGaReleases, stableVersion: '', releaseCatalog: null, withdrawn: null },
-      { releases: preGaReleases, stableVersion: 'v2.0.0-beta.1\n', releaseCatalog: null, withdrawn: null },
-      { releases: preGaReleases, stableVersion: null, releaseCatalog: [], withdrawn: null },
-      { releases: preGaReleases, stableVersion: null, releaseCatalog: { 'v2.0.0': 'bad' }, withdrawn: null },
-      { releases: preGaReleases, stableVersion: null, releaseCatalog: null, withdrawn: {} },
-      { releases: preGaReleases, stableVersion: null, releaseCatalog: null, withdrawn: [123] },
-      { releases: preGaReleases, stableVersion: null, releaseCatalog: null, withdrawn: [''] },
-    ]) {
-      expect(() => evaluateV2GaFence(badInput)).toThrow();
-    }
-
-    // CLI --mode check-no-v2-stable: all 4 sources, missing-flag rejection, JSON null rejection.
-    const cliTempDir = mkdtempSync(path.join(tmpdir(), 'cpamp-4source-cli-'));
-    temporaryDirectories.push(cliTempDir);
-    const releasesPath = path.join(cliTempDir, 'releases.json');
-    const stablePath = path.join(cliTempDir, 'stable-version.txt');
-    const catalogPath = path.join(cliTempDir, 'release-catalog.json');
-    const withdrawnPath = path.join(cliTempDir, 'withdrawn.json');
-    writeFileSync(releasesPath, JSON.stringify(preGaReleases));
-    writeFileSync(stablePath, 'v1.14.12\n');
-    writeFileSync(catalogPath, JSON.stringify({ 'v2.0.0-beta.5': {} }));
-    writeFileSync(withdrawnPath, JSON.stringify(['v2.0.0-beta.4']));
-
-    const runCli = (args) =>
-      execFileSync(
-        'node',
-        [path.join(repoRoot, 'bin/release/verify-published-release.mjs'), ...args],
-        {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-        }
-      );
-
+  it('verifies v2.0.0-beta.2 nine-asset dual-arch releases including distribution.slot binding', () => {
+    const beta2Tag = 'v2.0.0-beta.2';
+    const { directory, slotName, slotPublicKeyHex, slotArchivePath } = makeV2TagFixture(beta2Tag, { includeSlot: true });
+    expect(() =>
+      verifyLocalReleaseAssets({
+        tag: beta2Tag,
+        assetsDir: directory,
+        dryRun: true,
+        allowV2Beta: true,
+        allowEphemeralSlotKey: true,
+      })
+    ).toThrow(/Ephemeral slot key verification requires --slot-public-key/);
     expect(
-      runCli([
-        '--mode',
-        'check-no-v2-stable',
-        '--releases-json',
-        releasesPath,
-        '--stable-version-file',
-        stablePath,
-        '--release-catalog-json',
-        catalogPath,
-        '--withdrawn-json',
-        withdrawnPath,
-      ])
-    ).toContain('No v2 GA evidence found');
+      verifyLocalReleaseAssets({
+        tag: beta2Tag,
+        assetsDir: directory,
+        dryRun: true,
+        allowV2Beta: true,
+        allowEphemeralSlotKey: true,
+        slotPublicKeyHex,
+      })
+    ).toMatchObject({ mode: 'assets', expectedAssets: 9, complete: true });
 
-    // Omitting any of the 3 channel inputs without -absent, or combining -file and -absent, fails closed.
-    for (const badCliArgs of [
-      ['--releases-json', releasesPath, '--release-catalog-absent', '--withdrawn-absent'],
-      ['--releases-json', releasesPath, '--stable-version-absent', '--withdrawn-absent'],
-      ['--releases-json', releasesPath, '--stable-version-absent', '--release-catalog-absent'],
-      [
-        '--releases-json',
-        releasesPath,
-        '--stable-version-file',
-        stablePath,
-        '--stable-version-absent',
-        '--release-catalog-absent',
-        '--withdrawn-absent',
-      ],
-      [
-        '--releases-json',
-        releasesPath,
-        '--stable-version-absent',
-        'false',
-        '--release-catalog-absent',
-        '--withdrawn-absent',
-      ],
-    ]) {
-      expect(() => runCli(['--mode', 'check-no-v2-stable', ...badCliArgs])).toThrow();
+    const assets = buildExpectedReleaseAssets(directory, beta2Tag, {
+      dryRun: true,
+      allowV2Beta: true,
+      allowEphemeralSlotKey: true,
+      slotPublicKeyHex,
+    });
+    const release = v2Release({
+      assets,
+      overrides: { tag_name: beta2Tag },
+    });
+    expect(
+      verifyPublishedRelease({
+        release,
+        tag: beta2Tag,
+        prerelease: true,
+        body: '# v2 Beta\n',
+        assets,
+        allowV2Beta: true,
+        dryRun: true,
+      })
+    ).toMatchObject({ expectedAssets: 9, publishedAssets: 9, complete: true });
+    expect(
+      verifyPublishedReleaseMetadata({
+        release,
+        tag: beta2Tag,
+        prerelease: true,
+        body: '# v2 Beta\n',
+        allowV2Beta: true,
+        dryRun: true,
+      })
+    ).toMatchObject({ expectedAssets: 9, publishedAssets: 9, complete: true });
+
+    // Reject tampered slot digest in release-info.json
+    const { directory: badDigestDir, slotPublicKeyHex: badDigestPubKey } = makeV2TagFixture(beta2Tag, {
+      includeSlot: true,
+      tamperSlotInInfo: true,
+    });
+    expect(() =>
+      buildExpectedReleaseAssets(badDigestDir, beta2Tag, {
+        dryRun: true,
+        allowV2Beta: true,
+        allowEphemeralSlotKey: true,
+        slotPublicKeyHex: badDigestPubKey,
+      })
+    ).toThrow(/slot asset digest does not match/);
+    // Reject bit-flipped Ed25519 signature in ephemeral cpamp-dry-run-2026 slot archive
+    const bitFlipExtractDir = mkdtempSync(path.join(tmpdir(), 'cpamp-pubstate-bitflip-'));
+    temporaryDirectories.push(bitFlipExtractDir);
+    execFileSync('tar', ['-xzf', slotArchivePath, '-C', bitFlipExtractDir]);
+    const bitFlipSigPath = path.join(bitFlipExtractDir, 'slot-manifest.json.sig');
+    chmodSync(bitFlipSigPath, 0o644);
+    const bitFlipSigObj = JSON.parse(readFileSync(bitFlipSigPath, 'utf8'));
+    const bitFlipSigBytes = Buffer.from(bitFlipSigObj.signature, 'base64');
+    bitFlipSigBytes[0] ^= 0x01;
+    bitFlipSigObj.signature = bitFlipSigBytes.toString('base64');
+    writeFileSync(bitFlipSigPath, JSON.stringify(bitFlipSigObj, null, 2) + '\n');
+    chmodSync(bitFlipSigPath, 0o444);
+    const bitFlipArchiveDir = mkdtempSync(path.join(tmpdir(), 'cpamp-pubstate-bitflip-out-'));
+    temporaryDirectories.push(bitFlipArchiveDir);
+    const bitFlipArchivePath = path.join(bitFlipArchiveDir, slotName);
+    execFileSync('tar', ['-czf', bitFlipArchivePath, '-C', bitFlipExtractDir, '.']);
+    execFileSync('chmod', ['-R', 'u+rwX', bitFlipExtractDir]);
+    const bitFlipBytes = readFileSync(bitFlipArchivePath);
+    const bitFlipInfo = JSON.parse(readFileSync(path.join(directory, 'release-info.json'), 'utf8'));
+    bitFlipInfo.distribution.slot.assets[0].sha256 = `sha256:${createHash('sha256').update(bitFlipBytes).digest('hex')}`;
+    bitFlipInfo.distribution.slot.assets[0].size = bitFlipBytes.length;
+    const bitFlipDir = mkdtempSync(path.join(tmpdir(), 'cpamp-pubstate-bitflip-dir-'));
+    temporaryDirectories.push(bitFlipDir);
+    execFileSync('cp', ['-R', `${directory}/.`, bitFlipDir]);
+    writeFileSync(path.join(bitFlipDir, 'release-info.json'), JSON.stringify(bitFlipInfo, null, 2));
+    writeFileSync(path.join(bitFlipDir, 'native', slotName), bitFlipBytes);
+    const bitFlipChecksums = readFileSync(path.join(bitFlipDir, 'checksums.txt'), 'utf8')
+      .trimEnd()
+      .split('\n')
+      .map((line) => {
+        const rel = line.slice(66);
+        const abs = path.join(bitFlipDir, rel);
+        return `${createHash('sha256').update(readFileSync(abs)).digest('hex')}  ${rel}\n`;
+      })
+      .join('');
+    writeFileSync(path.join(bitFlipDir, 'checksums.txt'), bitFlipChecksums);
+    expect(() =>
+      verifyLocalReleaseAssets({
+        tag: beta2Tag,
+        assetsDir: bitFlipDir,
+        dryRun: true,
+        allowV2Beta: true,
+        allowEphemeralSlotKey: true,
+        slotPublicKeyHex,
+      })
+    ).toThrow(/signature verification failed/);
+
+    // Reject missing slot asset on disk in beta.2
+    rmSync(path.join(directory, 'native', slotName));
+    expect(() =>
+      buildExpectedReleaseAssets(directory, beta2Tag, {
+        dryRun: true,
+        allowV2Beta: true,
+        allowEphemeralSlotKey: true,
+        slotPublicKeyHex,
+      })
+    ).toThrow(/Missing expected v2 release asset/);
+
+    // Modifying 1 byte inside bin/cpamp without re-signing slot-manifest.json
+    // must fail verifyLocalReleaseAssets even when release-info.json & checksums.txt match the re-gzipped archive
+    const modTar = Buffer.from(gunzipSync(readFileSync(slotArchivePath)));
+    let offset = 0;
+    let flipped = false;
+    while (offset + 512 <= modTar.length) {
+      const hdr = modTar.subarray(offset, offset + 512);
+      if (hdr.every((b) => b === 0)) break;
+      const name = hdr.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+      const size = Number.parseInt(hdr.subarray(124, 136).toString('utf8').replace(/\0.*$/, '').trim() || '0', 8);
+      const dataStart = offset + 512;
+      if (name === 'bin/cpamp') {
+        modTar[dataStart] ^= 0x01;
+        flipped = true;
+        break;
+      }
+      offset = dataStart + Math.ceil(size / 512) * 512;
+    }
+    expect(flipped).toBe(true);
+    const modBytes = gzipSync(modTar);
+    const modDir = mkdtempSync(path.join(tmpdir(), 'cpamp-pubstate-modbyte-dir-'));
+    temporaryDirectories.push(modDir);
+    execFileSync('cp', ['-R', `${directory}/.`, modDir]);
+    const modInfo = JSON.parse(readFileSync(path.join(modDir, 'release-info.json'), 'utf8'));
+    modInfo.distribution.slot.assets[0].sha256 = `sha256:${createHash('sha256').update(modBytes).digest('hex')}`;
+    modInfo.distribution.slot.assets[0].size = modBytes.length;
+    writeFileSync(path.join(modDir, 'release-info.json'), JSON.stringify(modInfo, null, 2));
+    writeFileSync(path.join(modDir, 'native', slotName), modBytes);
+    const modChecksums = readFileSync(path.join(modDir, 'checksums.txt'), 'utf8')
+      .trimEnd()
+      .split('\n')
+      .map((line) => {
+        const rel = line.slice(66);
+        const abs = path.join(modDir, rel);
+        return `${createHash('sha256').update(readFileSync(abs)).digest('hex')}  ${rel}\n`;
+      })
+      .join('');
+    writeFileSync(path.join(modDir, 'checksums.txt'), modChecksums);
+    expect(() =>
+      verifyLocalReleaseAssets({
+        tag: beta2Tag,
+        assetsDir: modDir,
+        dryRun: true,
+        allowV2Beta: true,
+        allowEphemeralSlotKey: true,
+        slotPublicKeyHex,
+      })
+    ).toThrow(/sha256 mismatch/);
+  });
+
+  it('accepts optional 9-asset dual-arch slot publication for v2.0.0-beta.1 and rejects half-wired slot state', () => {
+    const { directory, slotName, slotPublicKeyHex } = makeV2TagFixture(v2Tag, { includeSlot: true });
+    expect(
+      verifyLocalReleaseAssets({
+        tag: v2Tag,
+        assetsDir: directory,
+        dryRun: true,
+        allowV2Beta: true,
+        allowEphemeralSlotKey: true,
+        slotPublicKeyHex,
+      })
+    ).toMatchObject({ mode: 'assets', expectedAssets: 9, complete: true });
+    const assets = buildExpectedReleaseAssets(directory, v2Tag, {
+      dryRun: true,
+      allowV2Beta: true,
+      allowEphemeralSlotKey: true,
+      slotPublicKeyHex,
+    });
+    expect(
+      verifyPublishedReleaseMetadata({
+        release: v2Release({ assets }),
+        tag: v2Tag,
+        prerelease: true,
+        body: '# v2 Beta\n',
+        allowV2Beta: true,
+        dryRun: true,
+      })
+    ).toMatchObject({ expectedAssets: 9, publishedAssets: 9, complete: true });
+
+    // Half-wired: single slot file or both slot files on disk when release-info.json omits distribution.slot
+    const sevenFileDir = makeV2ReleaseFixture();
+    writeFileSync(path.join(sevenFileDir, 'native', slotName), 'extra-slot\n');
+    expect(() =>
+      buildExpectedReleaseAssets(sevenFileDir, v2Tag, { dryRun: true, allowV2Beta: true })
+    ).toThrow(/Missing expected v2 release asset/);
+    writeFileSync(
+      path.join(sevenFileDir, 'native', v2SlotArchiveName(v2Tag, 'arm64')),
+      'extra-slot-arm64\n'
+    );
+    expect(() =>
+      buildExpectedReleaseAssets(sevenFileDir, v2Tag, { dryRun: true, allowV2Beta: true })
+    ).toThrow(/lacks distribution\.slot/);
+  });
+
+  it('enforces RC prerelease/non-Latest and Stable non-prerelease + two-phase make_latest contracts across live and dry-run modes', () => {
+    // Live RC and Stable asset naming are unlocked through explicit allowV2Beta;
+    // allowV2ChannelDryRun without dryRun and non-canonical alpha stay fail-closed.
+    for (const tag of ['v2.0.0-rc.1', 'v2.0.0']) {
+      expect(
+        expectedReleaseAssetNames(tag, {
+          allowV2Beta: true,
+          dryRun: false,
+          nativePlatforms: v2NativePlatforms,
+        })
+      ).toHaveLength(13);
+    }
+    expect(() =>
+      expectedReleaseAssetNames('v2.0.0-alpha.1', {
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/only v2\.x\.y-beta\.N, v2\.x\.y-rc\.N, and v2\.x\.y are enabled/);
+    expect(() =>
+      expectedReleaseAssetNames('v2.0.0', {
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: false,
+      })
+    ).toThrow(/allowV2ChannelDryRun requires dryRun === true/);
+    for (const tag of ['v2.0.0-rc.1', 'v2.0.0']) {
+      const names = expectedReleaseAssetNames(tag, {
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: true,
+        nativePlatforms: v2NativePlatforms,
+      });
+      expect(names).toHaveLength(13); // 6 MWN native + 2 slot + management.html + compose + pairing + release-info + checksums
     }
 
-    // Literal JSON null or malformed files fail closed in CLI.
-    writeFileSync(catalogPath, 'null');
-    expect(() =>
-      runCli([
-        '--mode',
-        'check-no-v2-stable',
-        '--releases-json',
-        releasesPath,
-        '--stable-version-absent',
-        '--release-catalog-json',
-        catalogPath,
-        '--withdrawn-absent',
-      ])
-    ).toThrow();
-    writeFileSync(catalogPath, '{invalid');
-    expect(() =>
-      runCli([
-        '--mode',
-        'check-no-v2-stable',
-        '--releases-json',
-        releasesPath,
-        '--stable-version-absent',
-        '--release-catalog-json',
-        catalogPath,
-        '--withdrawn-absent',
-      ])
-    ).toThrow();
-    writeFileSync(catalogPath, JSON.stringify({ 'v2.0.0': {} }));
-    expect(() =>
-      runCli([
-        '--mode',
-        'check-no-v2-stable',
-        '--releases-json',
-        releasesPath,
-        '--stable-version-absent',
-        '--release-catalog-json',
-        catalogPath,
-        '--withdrawn-absent',
-      ])
-    ).toThrow();
+    const makeMinimalRelease = (tag, prerelease, makeLatest = false) => ({
+      tag_name: tag,
+      draft: false,
+      published_at: '2026-12-14T00:00:00Z',
+      prerelease,
+      make_latest: makeLatest,
+      body: `# ${tag}\n`,
+      assets: expectedReleaseAssetNames(tag, {
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: true,
+        nativePlatforms: v2NativePlatforms,
+      }).map((name) => ({
+        name,
+        state: 'uploaded',
+        size: 16,
+        digest: `sha256:${'a'.repeat(64)}`,
+      })),
+    });
 
-    writeFileSync(withdrawnPath, 'null');
+    // RC dry-run: must be prerelease and never Latest.
+    expect(
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0-rc.1', true, false),
+        tag: 'v2.0.0-rc.1',
+        prerelease: true,
+        body: '# v2.0.0-rc.1\n',
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: true,
+      })
+    ).toMatchObject({ expectedAssets: 13, complete: true });
     expect(() =>
-      runCli([
-        '--mode',
-        'check-no-v2-stable',
-        '--releases-json',
-        releasesPath,
-        '--stable-version-absent',
-        '--release-catalog-absent',
-        '--withdrawn-json',
-        withdrawnPath,
-      ])
-    ).toThrow();
-    writeFileSync(withdrawnPath, JSON.stringify(['v2.0.0']));
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0-rc.1', true, 'true'),
+        tag: 'v2.0.0-rc.1',
+        prerelease: true,
+        body: '# v2.0.0-rc.1\n',
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: true,
+      })
+    ).toThrow(/must not be made Latest/);
+    // GA-02 negative: RC live verification also enforces prerelease/non-Latest in both
+    // the draft and publish metadata phases.
+    expect(
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0-rc.1', true, false),
+        tag: 'v2.0.0-rc.1',
+        prerelease: true,
+        body: '# v2.0.0-rc.1\n',
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toMatchObject({ expectedAssets: 13, complete: true });
     expect(() =>
-      runCli([
-        '--mode',
-        'check-no-v2-stable',
-        '--releases-json',
-        releasesPath,
-        '--stable-version-absent',
-        '--release-catalog-absent',
-        '--withdrawn-json',
-        withdrawnPath,
-      ])
-    ).toThrow();
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0-rc.1', true, 'true'),
+        tag: 'v2.0.0-rc.1',
+        prerelease: true,
+        body: '# v2.0.0-rc.1\n',
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/must not be made Latest/);
+    expect(() =>
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0-rc.1', false, false),
+        tag: 'v2.0.0-rc.1',
+        prerelease: false,
+        body: '# v2.0.0-rc.1\n',
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/must be published as a GitHub Prerelease/);
+    // Draft phase: must be a draft, prerelease, and never Latest.
+    const rcAssets = expectedReleaseAssetNames('v2.0.0-rc.1', {
+      allowV2Beta: true,
+      nativePlatforms: v2NativePlatforms,
+    }).map((name) => ({
+      name,
+      state: 'uploaded',
+      size: 16,
+      digest: `sha256:${'a'.repeat(64)}`,
+    }));
+    expect(() =>
+      verifyDraftRelease({
+        release: makeMinimalRelease('v2.0.0-rc.1', true, false),
+        tag: 'v2.0.0-rc.1',
+        prerelease: true,
+        body: '# v2.0.0-rc.1\n',
+        assets: rcAssets,
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/draft mismatch/);
+    expect(() =>
+      verifyDraftRelease({
+        release: {
+          ...makeDraftRelease({ assets: rcAssets }),
+          tag_name: 'v2.0.0-rc.1',
+          body: '# v2.0.0-rc.1\n',
+          make_latest: 'true',
+        },
+        tag: 'v2.0.0-rc.1',
+        prerelease: true,
+        body: '# v2.0.0-rc.1\n',
+        assets: rcAssets,
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/must not be made Latest/);
+    expect(
+      verifyDraftRelease({
+        release: {
+          ...makeDraftRelease({ assets: rcAssets }),
+          tag_name: 'v2.0.0-rc.1',
+          body: '# v2.0.0-rc.1\n',
+        },
+        tag: 'v2.0.0-rc.1',
+        prerelease: true,
+        body: '# v2.0.0-rc.1\n',
+        assets: rcAssets,
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toMatchObject({ expectedAssets: 13, complete: true });
 
-    writeFileSync(stablePath, 'v2.0.0\n');
+    // Stable live + dry-run: must NOT be prerelease, enforces two-phase make_latest,
+    // and rejects allowV2ChannelDryRun without dryRun.
+    expect(
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0', false, 'false'),
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        expectedMakeLatest: false,
+        latestRelease: { id: 114, tag_name: 'v1.14.10', draft: false, prerelease: false },
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toMatchObject({ expectedAssets: 13, complete: true });
     expect(() =>
-      runCli([
-        '--mode',
-        'check-no-v2-stable',
-        '--releases-json',
-        releasesPath,
-        '--stable-version-file',
-        stablePath,
-        '--release-catalog-absent',
-        '--withdrawn-absent',
-      ])
-    ).toThrow();
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0', false, 'true'),
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        expectedMakeLatest: false,
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/must not be made Latest during Phase 1/);
+    const promotedRelease = { ...makeMinimalRelease('v2.0.0', false, null), id: 200 };
+    delete promotedRelease.make_latest;
+    expect(
+      verifyPublishedReleaseMetadata({
+        release: promotedRelease,
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        expectedMakeLatest: true,
+        latestRelease: { id: 200, tag_name: 'v2.0.0', draft: false, prerelease: false },
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toMatchObject({ expectedAssets: 13, complete: true });
+    expect(() =>
+      verifyPublishedReleaseMetadata({
+        release: promotedRelease,
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        expectedMakeLatest: true,
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/requires latestRelease or release\.make_latest=true/);
+    expect(() =>
+      verifyPublishedReleaseMetadata({
+        release: { ...makeMinimalRelease('v2.0.0', false, false), id: 200 },
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        expectedMakeLatest: true,
+        latestRelease: { id: 200, tag_name: 'v2.0.0', draft: false, prerelease: false },
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/was not promoted to GitHub Latest/);
+    expect(() =>
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0', true, false),
+        tag: 'v2.0.0',
+        prerelease: true,
+        body: '# v2.0.0\n',
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/must not be published as a GitHub Prerelease/);
+    // Draft v2 Stable must have prerelease: false and never make_latest: true.
+    const stableAssets = expectedReleaseAssetNames('v2.0.0', {
+      allowV2Beta: true,
+      nativePlatforms: v2NativePlatforms,
+    }).map((name) => ({
+      name,
+      state: 'uploaded',
+      size: 16,
+      digest: `sha256:${'a'.repeat(64)}`,
+    }));
+    expect(
+      verifyDraftRelease({
+        release: {
+          ...makeDraftRelease({ assets: stableAssets }),
+          tag_name: 'v2.0.0',
+          prerelease: false,
+          body: '# v2.0.0\n',
+        },
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        assets: stableAssets,
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toMatchObject({ expectedAssets: 13, complete: true });
+    expect(() =>
+      verifyDraftRelease({
+        release: {
+          ...makeDraftRelease({ assets: stableAssets }),
+          tag_name: 'v2.0.0',
+          prerelease: false,
+          make_latest: 'true',
+          body: '# v2.0.0\n',
+        },
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        assets: stableAssets,
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/Draft GitHub Release v2\.0\.0 must not be made Latest/);
+    // allowV2ChannelDryRun without dryRun stays fail-closed.
+    expect(() =>
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0', false, 'false'),
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: false,
+      })
+    ).toThrow(/allowV2ChannelDryRun requires dryRun === true/);
+    // Unqualified live v2 Stable stays fail-closed through the M3 gate.
+    expect(() =>
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0', false, 'false'),
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        allowV2Beta: false,
+        dryRun: false,
+      })
+    ).toThrow(/Gate M3|fail-closed/);
   });
 });

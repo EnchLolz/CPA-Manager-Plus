@@ -1,0 +1,10 @@
+Third-Party Provider Trademark Notice
+
+Provider names, logos, and brand icons bundled under apps/web/src/assets/icons/
+(including Claude, Codex, DeepSeek, Devin, Gemini, GLM, Grok, iFlow, Kimi, Meta,
+MiniMax, OpenAI, Qwen, Vertex, and related marks) are trademarks or registered
+trademarks of their respective owners.
+
+They are included solely for nominative identification of supported upstream
+providers in the CPA Manager Plus user interface and do not imply sponsorship,
+affiliation, or endorsement by any trademark owner.

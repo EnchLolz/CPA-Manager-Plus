@@ -22,6 +22,7 @@ type CPAMock struct {
 	server *httptest.Server
 
 	ManagementKey          string
+	ClientAPIKeys          []string
 	UsageStatisticsEnabled bool
 	RetentionSeconds       int
 	ProxyURL               string
@@ -34,6 +35,7 @@ func NewCPAMock(t testing.TB) *CPAMock {
 	t.Helper()
 	mock := &CPAMock{
 		ManagementKey:    "management-key",
+		ClientAPIKeys:    []string{"test-client-key"},
 		RetentionSeconds: 60,
 	}
 	mock.server = httptest.NewServer(http.HandlerFunc(mock.ServeHTTP))
@@ -89,16 +91,86 @@ func (m *CPAMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"debug": false,
 			"raw":   map[string]any{},
 		})
-	case r.URL.Path == "/v0/management/config" && r.Method == http.MethodGet:
+	case (r.URL.Path == "/v0/management/config" || r.URL.Path == "/v8/management/config") && r.Method == http.MethodGet:
 		if !m.hasManagementAuth(r) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
+		m.mu.Lock()
+		usageEnabled := m.UsageStatisticsEnabled
+		retentionSeconds := m.RetentionSeconds
+		proxyURL := m.ProxyURL
+		clientKeys := append([]string(nil), m.ClientAPIKeys...)
+		if clientKeys == nil {
+			clientKeys = []string{}
+		}
+		m.mu.Unlock()
+		if r.URL.Path == "/v8/management/config" {
+			writeJSON(w, map[string]any{
+				"config-version": 8,
+				"server":         map[string]any{"port": 8317},
+				"requests":       map[string]any{"proxy-url": proxyURL},
+				"access":         map[string]any{"api-keys": clientKeys},
+				"oauth":          map[string]any{"auth-dir": "auths"},
+				"observability": map[string]any{"usage": map[string]any{
+					"usage-statistics-enabled":            usageEnabled,
+					"redis-usage-queue-retention-seconds": retentionSeconds,
+				}},
+			})
+			return
+		}
 		writeJSON(w, map[string]any{
-			"usage-statistics-enabled":            m.UsageStatisticsEnabled,
-			"redis-usage-queue-retention-seconds": m.RetentionSeconds,
-			"proxy-url":                           m.ProxyURL,
+			"usage-statistics-enabled":            usageEnabled,
+			"redis-usage-queue-retention-seconds": retentionSeconds,
+			"proxy-url":                           proxyURL,
 		})
+	case r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled" && (r.Method == http.MethodGet || r.Method == http.MethodPut || r.Method == http.MethodPatch):
+		if !m.hasManagementAuth(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodGet {
+			var value bool
+			if err := json.Unmarshal(body, &value); err != nil {
+				http.Error(w, "invalid boolean body", http.StatusBadRequest)
+				return
+			}
+			m.mu.Lock()
+			m.UsageStatisticsEnabled = value
+			m.mu.Unlock()
+		}
+		m.mu.Lock()
+		usageEnabled := m.UsageStatisticsEnabled
+		m.mu.Unlock()
+		if r.Method == http.MethodGet {
+			writeJSON(w, usageEnabled)
+			return
+		}
+		writeJSON(w, map[string]any{"status": "ok", "config-version": 8, "server-id": "test-server"})
+	case r.URL.Path == "/v8/management/config/access/api-keys" && r.Method == http.MethodGet:
+		if !m.hasManagementAuth(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		m.mu.Lock()
+		clientKeys := append([]string(nil), m.ClientAPIKeys...)
+		if clientKeys == nil {
+			clientKeys = []string{}
+		}
+		m.mu.Unlock()
+		writeJSON(w, clientKeys)
+	case r.URL.Path == "/v0/management/api-keys" && r.Method == http.MethodGet:
+		if !m.hasManagementAuth(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		m.mu.Lock()
+		clientKeys := append([]string(nil), m.ClientAPIKeys...)
+		if clientKeys == nil {
+			clientKeys = []string{}
+		}
+		m.mu.Unlock()
+		writeJSON(w, map[string]any{"api-keys": clientKeys})
 	case r.URL.Path == "/v0/management/usage-statistics-enabled" && r.Method == http.MethodPut:
 		if !m.hasManagementAuth(r) {
 			http.Error(w, "forbidden", http.StatusForbidden)
@@ -112,12 +184,18 @@ func (m *CPAMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.UsageStatisticsEnabled = payload.Value
 		m.mu.Unlock()
 		writeJSON(w, map[string]any{"ok": true})
-	case r.URL.Path == "/v0/management/usage-queue" && r.Method == http.MethodGet:
+	case (r.URL.Path == "/v0/management/usage-queue" || r.URL.Path == "/v8/management/observability/usage/queue") && r.Method == http.MethodGet:
 		if !m.hasManagementAuth(r) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
 		writeJSON(w, []string{})
+	case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
+		if !m.hasManagementAuth(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		writeJSON(w, map[string]any{"files": []map[string]any{}})
 	case strings.HasPrefix(r.URL.Path, "/v0/management/"):
 		if !m.hasManagementAuth(r) {
 			http.Error(w, "forbidden", http.StatusForbidden)

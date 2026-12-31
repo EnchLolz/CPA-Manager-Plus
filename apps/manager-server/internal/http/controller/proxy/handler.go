@@ -15,8 +15,7 @@ type Handler struct {
 
 var errNonCanonicalProxyRequestPath = errors.New("proxy request path must be canonical")
 
-func rejectNonCanonical(w http.ResponseWriter, r *http.Request) {
-	proxysvc.CloseUnreadRequestBody(w, r)
+func rejectNonCanonical(w http.ResponseWriter) {
 	if w != nil {
 		w.Header().Set("Cache-Control", "no-store")
 	}
@@ -24,13 +23,12 @@ func rejectNonCanonical(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) Management(w http.ResponseWriter, r *http.Request) {
-	if !proxysvc.IsCanonicalProxyRequest(r) {
-		rejectNonCanonical(w, r)
+	if !proxysvc.IsCanonicalProxyRequest(r) || proxysvc.IsCPAPluginResourcePath(r.URL.Path) {
+		rejectNonCanonical(w)
 		return
 	}
 	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
 	if err != nil {
-		proxysvc.CloseUnreadRequestBody(w, r)
 		response.Error(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -43,7 +41,6 @@ func (h *Handler) Management(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !proxysvc.IsCPAPluginManagementPath(r.URL.Path) {
-		proxysvc.CloseUnreadRequestBody(w, r)
 		response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
 		return
 	}
@@ -52,36 +49,133 @@ func (h *Handler) Management(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) ModelList(w http.ResponseWriter, r *http.Request) {
 	if !proxysvc.IsCanonicalProxyRequest(r) {
-		rejectNonCanonical(w, r)
+		rejectNonCanonical(w)
 		return
 	}
 	h.App.ProxyService.ProxyModelList(w, r, response.Error, response.MethodNotAllowed)
 }
 
-// V8APIKeysConfig forwards CPA v8 API-key group reads for verified admins only.
+// V8APIKeysConfig forwards CPA v8 API-key group reads (root and whitelisted
+// families) and family PUT writes for verified admins only.
 // Callers' own credentials are never passed through to the v8 management API.
 func (h *Handler) V8APIKeysConfig(w http.ResponseWriter, r *http.Request) {
-	if !proxysvc.IsCanonicalProxyRequest(r) || !proxysvc.IsCPAV8APIKeysConfigPath(r.URL.Path) {
-		rejectNonCanonical(w, r)
+	if !proxysvc.IsCanonicalV8APIKeysConfigRequest(r) {
+		rejectNonCanonical(w)
 		return
 	}
 	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
 	if err != nil {
-		proxysvc.CloseUnreadRequestBody(w, r)
 		response.Error(w, http.StatusInternalServerError, err)
 		return
 	}
 	if !ok {
-		proxysvc.CloseUnreadRequestBody(w, r)
 		response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
 		return
 	}
 	h.App.ProxyService.ProxyV8APIKeysConfig(w, r, response.Error, response.MethodNotAllowed)
 }
 
+// V8ModelsRefresh triggers CPA v8 upstream model synchronization for verified
+// admins only, substituting the saved CPA management key upstream.
+func (h *Handler) V8ModelsRefresh(w http.ResponseWriter, r *http.Request) {
+	if !proxysvc.IsCanonicalV8ModelsRefreshRequest(r) {
+		rejectNonCanonical(w)
+		return
+	}
+	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
+		return
+	}
+	h.App.ProxyService.ProxyV8ModelsRefresh(w, r, response.Error, response.MethodNotAllowed)
+}
+
+// V8OAuth forwards the four whitelisted CPA v8 OAuth SIWC management routes for
+// verified admins only, substituting the saved CPA management key upstream.
+func (h *Handler) V8OAuth(w http.ResponseWriter, r *http.Request) {
+	if !proxysvc.IsCanonicalV8OAuthRequest(r) {
+		rejectNonCanonical(w)
+		return
+	}
+	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
+		return
+	}
+	h.App.ProxyService.ProxyV8OAuth(w, r, response.Error, response.MethodNotAllowed)
+}
+
+// V8PluginQuota forwards CPA v8 plugin quota reads and fetches
+// (`GET` / `POST /v8/management/plugins/<id>/quota`) for verified admins only,
+// substituting the saved CPA management key upstream.
+func (h *Handler) V8PluginQuota(w http.ResponseWriter, r *http.Request) {
+	if !proxysvc.IsCanonicalV8PluginQuotaRequest(r) {
+		rejectNonCanonical(w)
+		return
+	}
+	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
+		return
+	}
+	h.App.ProxyService.ProxyV8PluginQuota(w, r, response.Error, response.MethodNotAllowed)
+}
+
+// V8PluginRoute forwards CPA v8 scoped plugin management routes
+// (`/v8/management/plugin-routes/<id>/<subpath>`) for verified admins only,
+// substituting the saved CPA management key upstream.
+func (h *Handler) V8PluginRoute(w http.ResponseWriter, r *http.Request) {
+	if !proxysvc.IsCanonicalV8PluginRouteRequest(r) {
+		rejectNonCanonical(w)
+		return
+	}
+	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
+		return
+	}
+	h.App.ProxyService.ProxyV8PluginRoute(w, r, response.Error, response.MethodNotAllowed)
+}
+
+// V8Management forwards explicitly whitelisted canonical CPA v8 management
+// endpoints for verified admins only, substituting the saved CPA management
+// key upstream and enforcing single-writer fences.
+func (h *Handler) V8Management(w http.ResponseWriter, r *http.Request) {
+	if !proxysvc.IsCanonicalV8ManagementRequest(r) {
+		rejectNonCanonical(w)
+		return
+	}
+	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
+		return
+	}
+	h.App.ProxyService.ProxyV8Management(w, r, response.Error, response.MethodNotAllowed)
+}
+
 func (h *Handler) CPAResource(w http.ResponseWriter, r *http.Request) {
-	if !proxysvc.IsCanonicalProxyRequest(r) || !proxysvc.IsCPAPluginResourcePath(r.URL.Path) {
-		rejectNonCanonical(w, r)
+	if !proxysvc.IsCanonicalPluginResourceRequest(r) {
+		rejectNonCanonical(w)
 		return
 	}
 	switch r.Method {
@@ -92,14 +186,12 @@ func (h *Handler) CPAResource(w http.ResponseWriter, r *http.Request) {
 		http.MethodPatch,
 		http.MethodDelete:
 	default:
-		proxysvc.CloseUnreadRequestBody(w, r)
 		response.MethodNotAllowed(w)
 		return
 	}
 
 	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
 	if err != nil {
-		proxysvc.CloseUnreadRequestBody(w, r)
 		response.Error(w, http.StatusInternalServerError, err)
 		return
 	}

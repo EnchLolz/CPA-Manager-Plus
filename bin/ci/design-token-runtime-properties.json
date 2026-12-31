@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "properties": {
+    "--cell-intensity": "features/dashboard/components/TrafficOverviewCard.tsx: health cell inline style",
+    "--config-control-bar-height": "features/config/ConfigPage.tsx: sticky control bar height via setProperty",
+    "--content-center-x": "components/layout/MainLayout.tsx: content centre via setProperty",
+    "--metric-color": "features/usage-analytics/UsageAnalyticsPage.tsx: metric chip inline style",
+    "--page-floating-dock-height": "components/common/FloatingActionDock.tsx: floating dock height via setProperty",
+    "--rank-color": "features/dashboard/components/TrafficOverviewCard.tsx, features/usage-analytics/UsageAnalyticsPage.tsx: rank bar inline style",
+    "--rank-share": "features/dashboard/components/TrafficOverviewCard.tsx, features/usage-analytics/UsageAnalyticsPage.tsx: rank bar inline style",
+    "--secondary-shell-floating-action-height": "components/common/SecondaryScreenShell.tsx: floating action height via setProperty",
+    "--share": "features/dashboard/components/UsageMetricsCard.tsx: rank bar inline style"
+  }
+}

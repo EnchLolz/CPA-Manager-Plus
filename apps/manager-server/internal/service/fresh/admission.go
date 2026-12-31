@@ -1,0 +1,512 @@
+package fresh
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
+)
+
+type OpenOptions struct {
+	Initialize bool
+	AdminKey   string
+	DataKey    string
+	// Hook is an isolated acceptance-test seam, never a configurable runtime state.
+	Hook func(string) error
+}
+
+// AlreadyCompleteError reports that the Fresh installation has already reached
+// product completion and therefore needs no Bootstrap handoff.
+type AlreadyCompleteError struct {
+	ControlBasePath string
+}
+
+func (e AlreadyCompleteError) Error() string {
+	return "fresh installation is already complete"
+}
+
+// RoutingCommittedError reports that the initial Console route is already
+// active and setup continues on that route with the administrator key.
+type RoutingCommittedError struct {
+	ControlBasePath string
+}
+
+func (e RoutingCommittedError) Error() string {
+	return "initial console route is already committed"
+}
+
+// ErrStoreLockedInProgress reports that a running Manager holds the Fresh store
+// lock while installation is still unfinished.
+var ErrStoreLockedInProgress = errors.New("fresh store lock is held by a running manager")
+
+// ClassifyInitializeRefusal inspects a locked Fresh store strictly read-only
+// after proving that its ownership marker carries valid Fresh provenance. Any
+// non-Fresh, unreadable or mismatched source returns ok == false so callers
+// keep the generic host-ownership refusal. On Windows, a held LockFileEx lock
+// on byte [0, 1) prevents cross-handle reads of .manager.lock, so ObserveFreshReceipt
+// returns an error and ClassifyInitializeRefusal fails closed (ok == false).
+func ClassifyInitializeRefusal(ctx context.Context, databasePath string, openErr error) (error, bool) {
+	if !errors.Is(openErr, processlock.ErrLocked) {
+		return nil, false
+	}
+	receipt, err := processlock.ObserveFreshReceipt(databasePath)
+	if err != nil || receipt == nil {
+		return nil, false
+	}
+	var pending *bootstrap.FreshIdentity
+	if receipt.IsPending() {
+		pending = &receipt.Identity
+	}
+	info, statErr := processlock.InspectSourceFile(receipt.Identity.DatabasePath)
+	if statErr != nil {
+		if pending != nil && os.IsNotExist(statErr) {
+			return ErrStoreLockedInProgress, true
+		}
+		return nil, false
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil, false
+	}
+	record, err := inspectCheckpoint(ctx, receipt.Identity.DatabasePath, pending, false)
+	if err != nil {
+		return nil, false
+	}
+	if !record.Operation.Identity.Valid() {
+		if pending != nil {
+			return ErrStoreLockedInProgress, true
+		}
+		return nil, false
+	}
+	if record.Operation.Identity != receipt.Identity || record.Operation.Validate() != nil {
+		return nil, false
+	}
+	if record.Operation.ProductComplete {
+		return AlreadyCompleteError{ControlBasePath: record.Operation.Routing.Target}, true
+	}
+	if record.Operation.Routing.Committed {
+		return RoutingCommittedError{ControlBasePath: record.Operation.Routing.Target}, true
+	}
+	return ErrStoreLockedInProgress, true
+}
+
+type Opened struct {
+	Admission *legacypreflight.Admission
+	DB        *sql.DB
+	Protector *security.Protector
+	Record    freshstore.Record
+
+	closeMu       sync.Mutex
+	closing       bool
+	closed        bool
+	closeDone     chan struct{}
+	closeErr      error
+	beforeClose   []func()
+	waitDBClosed  func()
+	afterDBClosed func()
+}
+
+// BeforeClose registers a teardown hook that Close runs in LIFO order before
+// closing DB and releasing the process admission lock. Hooks registered while
+// Close is still draining hooks execute in the same Close cycle; hooks
+// registered after hook drain finishes are ignored.
+func (o *Opened) BeforeClose(fn func()) {
+	if o == nil || fn == nil {
+		return
+	}
+	o.closeMu.Lock()
+	if !o.closed {
+		o.beforeClose = append(o.beforeClose, fn)
+	}
+	o.closeMu.Unlock()
+}
+
+func (o *Opened) Close() error {
+	if o == nil {
+		return nil
+	}
+	o.closeMu.Lock()
+	if o.closing {
+		done := o.closeDone
+		o.closeMu.Unlock()
+		<-done
+		return o.closeErr
+	}
+	o.closing = true
+	done := make(chan struct{})
+	o.closeDone = done
+	o.closeMu.Unlock()
+
+	defer close(done)
+	for {
+		o.closeMu.Lock()
+		n := len(o.beforeClose)
+		if n == 0 {
+			o.closed = true
+			o.beforeClose = nil
+			o.closeMu.Unlock()
+			break
+		}
+		fn := o.beforeClose[n-1]
+		o.beforeClose = o.beforeClose[:n-1]
+		o.closeMu.Unlock()
+		fn()
+	}
+	var err error
+	if o.DB != nil {
+		err = o.DB.Close()
+		if o.afterDBClosed != nil {
+			o.afterDBClosed()
+		}
+		if o.waitDBClosed != nil {
+			o.waitDBClosed()
+		} else {
+			waitForClosedDBConnections(o.DB)
+		}
+	}
+	o.closeErr = errors.Join(err, o.Admission.Close())
+	return o.closeErr
+}
+
+// waitForClosedDBConnections is a fallback for manually constructed Opened
+// values in tests that did not open o.DB via sqlite.OpenTracked; it never
+// returns while OpenConnections > 0.
+func waitForClosedDBConnections(db *sql.DB) {
+	for db != nil && db.Stats().OpenConnections > 0 {
+		runtime.Gosched()
+	}
+}
+
+func checkpoint(opts OpenOptions, name string) error {
+	if opts.Hook != nil {
+		return opts.Hook(name)
+	}
+	return nil
+}
+
+// Open enters the actual Manager store while retaining the original fence.
+// No DB, data key or checkpoint can be created before the pending receipt sync.
+func Open(ctx context.Context, paths sqlite.InspectionPaths, opts OpenOptions) (opened *Opened, err error) {
+	fileBackedKey := strings.TrimSpace(opts.DataKey) == ""
+	admission, err := legacypreflight.AdmitStartup(ctx, paths, legacypreflight.Options{Initialize: opts.Initialize, FreshAdmission: true, DataKey: opts.DataKey})
+	if err != nil {
+		return nil, err
+	}
+	o := &Opened{Admission: admission}
+	defer func() {
+		if err != nil {
+			_ = o.Close()
+		}
+	}()
+	paths.Database = admission.DatabasePath()
+	pending := admission.PendingFresh
+	markerIdentity, err := admission.FreshIdentity()
+	if err != nil {
+		return nil, err
+	}
+	var prior freshstore.Record
+	// Existing DB state is inspected before writable Open/Migrate. A retained
+	// ordinary marker alone never admits an unknown native-v2 installation.
+	if info, e := processlock.InspectSourceFile(paths.Database); e == nil {
+		if info.Size() == 0 {
+			return nil, freshstore.ErrNotFresh
+		}
+		if markerIdentity == nil && pending == nil {
+			if admission.Report.Observed.FreshOwnershipCheckpointPresent {
+				return nil, freshstore.ErrConflict
+			}
+			return nil, freshstore.ErrNotFresh
+		}
+		if fn := beforeInspectCheckpoint.Load(); fn != nil && *fn != nil {
+			(*fn)(paths.Database)
+		}
+		prior, err = inspectCheckpointWithWitness(ctx, paths.Database, pendingIdentity(pending), true, admission.ValidatedWALWitness())
+		if err != nil {
+			return nil, err
+		}
+		if prior.Operation.Identity.Valid() && (markerIdentity == nil || *markerIdentity != prior.Operation.Identity) {
+			return nil, freshstore.ErrConflict
+		}
+		if prior.Operation.Identity.Valid() && opts.AdminKey != "" && (prior.Admin == nil || !security.VerifyAdminKey(*prior.Admin, opts.AdminKey)) {
+			return nil, freshstore.ErrConflict
+		}
+		if fileBackedKey {
+			if _, e = os.Stat(paths.DataKey); e != nil {
+				return nil, errors.New("Fresh data key unavailable")
+			}
+		}
+	} else if !os.IsNotExist(e) {
+		return nil, e
+	} else if pending == nil {
+		return nil, freshstore.ErrNotFresh
+	}
+	if pending != nil {
+		if err = checkpoint(opts, "pending-receipt"); err != nil {
+			return nil, err
+		}
+	}
+	if pending == nil && !prior.Operation.Identity.Valid() {
+		return nil, freshstore.ErrNotFresh
+	}
+	key, _, err := security.LoadOrCreateDataKey(opts.DataKey, paths.DataKey)
+	if err != nil {
+		return nil, err
+	}
+	if err = checkpoint(opts, "data-key-loaded"); err != nil {
+		return nil, err
+	}
+	if fileBackedKey {
+		f, e := os.OpenFile(paths.DataKey, os.O_RDWR, 0)
+		if e != nil {
+			return nil, e
+		}
+		err = f.Sync()
+		_ = f.Close()
+		if err != nil {
+			return nil, err
+		}
+		// Windows does not support fsync on an opened directory. The key
+		// file itself is already synced above; retain directory-entry fsync
+		// on platforms that support it.
+		if runtime.GOOS != "windows" {
+			dir, e := os.Open(filepath.Dir(paths.DataKey))
+			if e != nil {
+				return nil, e
+			}
+			e = dir.Sync()
+			_ = dir.Close()
+			if e != nil {
+				return nil, e
+			}
+		}
+	}
+	if err = checkpoint(opts, "data-key"); err != nil {
+		return nil, err
+	}
+	o.Protector, err = security.NewProtector(key)
+	if err != nil {
+		return nil, err
+	}
+	if err = verifyFreshSealedSecrets(o.Protector, prior); err != nil {
+		return nil, err
+	}
+	o.DB, o.waitDBClosed, err = sqlite.OpenTracked(paths.Database)
+	if err != nil {
+		return nil, err
+	}
+	admission.RetainMarker()
+	if err = checkpoint(opts, "schema"); err != nil {
+		return nil, err
+	}
+	st := freshstore.New(o.DB)
+	if prior.Operation.Identity.Valid() {
+		o.Record, err = st.Load(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if opts.AdminKey != "" && (o.Record.Admin == nil || !security.VerifyAdminKey(*o.Record.Admin, opts.AdminKey)) {
+			return nil, freshstore.ErrConflict
+		}
+	} else {
+		if pending == nil {
+			return nil, freshstore.ErrNotFresh
+		}
+		var admin *model.AdminCredential
+		if opts.AdminKey != "" {
+			if err = security.ValidateFreshAdminKey(opts.AdminKey); err != nil {
+				return nil, err
+			}
+			value, e := security.NewAdminCredential(opts.AdminKey, "host")
+			if e != nil {
+				return nil, e
+			}
+			admin = &value
+		}
+		o.Record, err = st.Create(ctx, pending.Identity, admin)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err = verifyFreshSealedSecrets(o.Protector, o.Record); err != nil {
+		return nil, err
+	}
+	if err = checkpoint(opts, "checkpoint"); err != nil {
+		return nil, err
+	}
+	if pending != nil {
+		if o.Record.Operation.Identity != pending.Identity {
+			return nil, freshstore.ErrConflict
+		}
+		// Checkpoint the initial Fresh ownership record into the main database
+		// before finalizing the receipt so future WAL restarts can prove Fresh
+		// provenance from the main file without opening WAL in-place first.
+		_, _ = o.DB.ExecContext(ctx, "pragma wal_checkpoint(passive)")
+		if err = admission.FinalizeFreshAdmission(o.Record.Operation.Identity); err != nil {
+			return nil, err
+		}
+	}
+	return o, nil
+}
+
+func verifyFreshSealedSecrets(protector *security.Protector, record freshstore.Record) error {
+	if record.Connection != nil {
+		if _, err := protector.UnprotectString(record.Connection.ManagementKey); err != nil {
+			return errors.New("Fresh connection secret unavailable")
+		}
+	}
+	if record.AdoptionCiphertext != "" {
+		if _, err := protector.UnprotectString(record.AdoptionCiphertext); err != nil {
+			return errors.New("Fresh adoption snapshot unavailable")
+		}
+	}
+	return nil
+}
+
+func pendingIdentity(r *processlock.FreshReceipt) *bootstrap.FreshIdentity {
+	if r != nil {
+		return &r.Identity
+	}
+	return nil
+}
+
+// Unexported test seams invoked in Open around inspectCheckpointWithWitness.
+// Production leaves them nil.
+var (
+	beforeInspectCheckpoint        atomic.Pointer[func(string)]
+	beforeCheckpointPostCloseCheck atomic.Pointer[func(string)]
+)
+
+func inspectCheckpoint(ctx context.Context, path string, pending *bootstrap.FreshIdentity, validateWAL bool) (record freshstore.Record, err error) {
+	return inspectCheckpointWithWitness(ctx, path, pending, validateWAL, nil)
+}
+
+func inspectCheckpointWithWitness(ctx context.Context, path string, pending *bootstrap.FreshIdentity, validateWAL bool, walWitness *sqlite.ValidatedWALWitness) (record freshstore.Record, err error) {
+	if _, err := processlock.InspectDatabaseFile(path); err != nil {
+		return freshstore.Record{}, err
+	}
+	var walNonEmpty bool
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		info, sideErr := processlock.InspectSourceFile(path + suffix)
+		if os.IsNotExist(sideErr) {
+			continue
+		}
+		if sideErr != nil {
+			return freshstore.Record{}, sideErr
+		}
+		if suffix == "-journal" && info.Size() > 0 {
+			return freshstore.Record{}, errors.New("Fresh database has a pending rollback journal")
+		}
+		if suffix == "-wal" && info.Size() > 0 {
+			walNonEmpty = true
+		}
+	}
+	if walWitness != nil && !walNonEmpty {
+		return freshstore.Record{}, errors.New("Fresh database WAL disappeared after startup admission")
+	}
+	var activeWitness *sqlite.ValidatedWALWitness
+	if validateWAL && walNonEmpty {
+		if walWitness != nil && walWitness.MatchesPaths(path) {
+			activeWitness = walWitness
+		} else {
+			minted, walErr := sqlite.ValidateWALHeaderWithWitness(path)
+			if walErr != nil {
+				return freshstore.Record{}, walErr
+			}
+			if walWitness != nil {
+				return freshstore.Record{}, errors.New("Fresh database changed after startup admission")
+			}
+			activeWitness = minted
+		}
+	}
+	if err := sqlite.PlatformVFSReady(); err != nil {
+		return freshstore.Record{}, err
+	}
+	db, err := sql.Open("sqlite", checkpointDataSourceName(path))
+	if err != nil {
+		return freshstore.Record{}, err
+	}
+	closed := false
+	closeDB := func() error {
+		if closed {
+			return nil
+		}
+		closed = true
+		return db.Close()
+	}
+	defer func() {
+		if closeErr := closeDB(); closeErr != nil && err == nil {
+			record = freshstore.Record{}
+			err = closeErr
+		}
+	}()
+	db.SetMaxOpenConns(1)
+	var exists int
+	if err = db.QueryRowContext(ctx, "select count(*) from sqlite_master where type='table' and name='settings'").Scan(&exists); err != nil {
+		return freshstore.Record{}, err
+	}
+	if exists == 0 {
+		return freshstore.Record{}, freshstore.ErrNotFresh
+	}
+	v, err := freshstore.New(db).Load(ctx)
+	if err == nil {
+		if v.Operation.Identity.DatabasePath != path || pending != nil && v.Operation.Identity != *pending {
+			return freshstore.Record{}, freshstore.ErrConflict
+		}
+		if err = closeDB(); err != nil {
+			return freshstore.Record{}, err
+		}
+		if fn := beforeCheckpointPostCloseCheck.Load(); fn != nil && *fn != nil {
+			(*fn)(path)
+		}
+		if validateWAL && walNonEmpty && activeWitness != nil && !activeWitness.MatchesPaths(path) {
+			return freshstore.Record{}, errors.New("Fresh database changed during checkpoint inspection")
+		}
+		return v, nil
+	}
+	if pending == nil {
+		return freshstore.Record{}, freshstore.ErrNotFresh
+	}
+	// A checkpoint-less schema is resumable only with the original pending
+	// receipt and no existing product/admin/runtime/history state whatsoever.
+	if err = freshstore.ValidatePristine(ctx, db); err != nil {
+		return freshstore.Record{}, err
+	}
+	if err = closeDB(); err != nil {
+		return freshstore.Record{}, err
+	}
+	if fn := beforeCheckpointPostCloseCheck.Load(); fn != nil && *fn != nil {
+		(*fn)(path)
+	}
+	if validateWAL && walNonEmpty && activeWitness != nil && !activeWitness.MatchesPaths(path) {
+		return freshstore.Record{}, errors.New("Fresh database changed during checkpoint inspection")
+	}
+	return freshstore.Record{}, nil
+}
+
+func checkpointDataSourceName(path string) string {
+	// Keep a Windows drive in the local file path, matching sqlite's URI handling.
+	uriPath := filepath.ToSlash(path)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	u := url.URL{Scheme: "file", Path: uriPath}
+	q := u.Query()
+	q.Set("mode", "ro")
+	q.Add("_pragma", "query_only(1)")
+	q.Add("_pragma", "busy_timeout(2000)")
+	u.RawQuery = q.Encode()
+	return u.String()
+}

@@ -2,9 +2,11 @@ import { authFilesApi, type AuthFilesApiRequestScope } from '@/services/api/auth
 import { createScopedApiRequestConfig } from '@/services/api/client';
 import type { TFunction } from 'i18next';
 import { getApiCallErrorMessage } from '@/services/api/apiCall';
+import { createConnectionFingerprint } from '@/utils/connectionFingerprint';
 import type { AuthFileItem, Config, QuotaModelScope } from '@/types';
 import {
   CODEX_INSPECTION_AUTO_ACTION_MODES,
+  CODEX_INSPECTION_QUOTA_WINDOW_MODES,
   CODEX_INSPECTION_SETTINGS_STORAGE_KEY,
   DEFAULT_CODEX_INSPECTION_SETTINGS,
   clearCodexInspectionConfigurableSettings,
@@ -12,6 +14,7 @@ import {
   mergeXaiInferenceUserAgent,
   normalizeAutoActionMode,
   normalizeConfigurableSettings,
+  normalizeQuotaWindowMode,
   readConfigurableSettingsFromConfig,
   readString,
   saveCodexInspectionConfigurableSettings,
@@ -43,6 +46,8 @@ import {
 
 export {
   CODEX_INSPECTION_AUTO_ACTION_MODES,
+  CODEX_INSPECTION_QUOTA_WINDOW_MODES,
+  normalizeQuotaWindowMode,
   CODEX_INSPECTION_SETTINGS_STORAGE_KEY,
   DEFAULT_CODEX_INSPECTION_SETTINGS,
   clearCodexInspectionConfigurableSettings,
@@ -76,6 +81,7 @@ export type CodexInspectionExecutionAction = Extract<
 export type CodexInspectionExecutionStatus = 'success' | 'failed' | 'skipped' | 'needs_review';
 export type CodexInspectionProgressStatus = 'idle' | 'running' | 'paused' | 'stopped' | 'completed';
 export type CodexInspectionAutoActionMode = 'none' | 'enable' | 'disable' | 'delete';
+export type CodexInspectionQuotaWindowMode = 'either' | 'five_hour' | 'long';
 export type CodexInspectionStoredActionFilter =
   | 'all'
   | 'delete'
@@ -110,6 +116,7 @@ export interface CodexInspectionSettings {
   xaiInferenceModel: string;
   xaiInferencePrompt: string;
   usedPercentThreshold: number;
+  quotaWindowMode: CodexInspectionQuotaWindowMode;
   sampleSize: number;
 }
 
@@ -126,6 +133,7 @@ export interface CodexInspectionConfigurableSettings {
   xaiInferenceModel: string;
   xaiInferencePrompt: string;
   usedPercentThreshold: number;
+  quotaWindowMode: CodexInspectionQuotaWindowMode;
   sampleSize: number;
   autoActionMode: CodexInspectionAutoActionMode;
   autoRecoverEnabled: boolean;
@@ -243,10 +251,19 @@ export interface CodexInspectionExecutionResult {
   refreshError: string;
 }
 
+export type CodexInspectionLogMessageParam = string | number | { key: string };
+
 export interface CodexInspectionStoredLogEntry {
   id: string;
   level: CodexInspectionLogLevel;
   message: string;
+  /**
+   * Locale-independent template. A stored log outlives the render that created
+   * it, so the display text is translated when it is shown instead of when it
+   * was written; `message` remains the fallback for entries without a key.
+   */
+  messageKey?: string;
+  messageParams?: Record<string, CodexInspectionLogMessageParam>;
   timestamp: number;
   detail?: CodexInspectionLogDetail;
 }
@@ -300,26 +317,7 @@ export class CodexInspectionStoppedError extends Error {
   }
 }
 
-export const createCodexInspectionConnectionFingerprint = (
-  apiBase: string,
-  managementKey: string
-) => {
-  const normalizedApiBase = readString(apiBase).replace(/\/+$/, '');
-  const normalizedManagementKey = readString(managementKey);
-  if (!normalizedApiBase || !normalizedManagementKey) return null;
-
-  const input = `${normalizedApiBase}\u0000${normalizedManagementKey}`;
-  let hashA = 0x811c9dc5;
-  let hashB = 0x9e3779b9;
-
-  for (let index = 0; index < input.length; index += 1) {
-    const code = input.charCodeAt(index);
-    hashA = Math.imul(hashA ^ code, 0x01000193);
-    hashB = Math.imul(hashB ^ code, 0x85ebca6b);
-  }
-
-  return `v1:${(hashA >>> 0).toString(36)}${(hashB >>> 0).toString(36)}`;
-};
+export const createCodexInspectionConnectionFingerprint = createConnectionFingerprint;
 
 const createDeferred = (): CodexInspectionSessionPromiseState => {
   let resolve: ((value: CodexInspectionRunResult) => void) | null = null;
@@ -396,6 +394,7 @@ export const resolveCodexInspectionSettings = (
     xaiInferenceModel: configurable.xaiInferenceModel,
     xaiInferencePrompt: configurable.xaiInferencePrompt,
     usedPercentThreshold: configurable.usedPercentThreshold,
+    quotaWindowMode: configurable.quotaWindowMode,
     sampleSize: configurable.sampleSize,
   };
 };

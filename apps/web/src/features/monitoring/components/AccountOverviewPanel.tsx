@@ -1,7 +1,8 @@
 import { Fragment, type ReactNode } from 'react';
 import type { TFunction } from 'i18next';
+import { Button } from '@/components/ui/Button';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
-import { Input } from '@/components/ui/Input';
+import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
 import { Select, type SelectOption } from '@/components/ui/Select';
 import {
   IconChevronDown,
@@ -11,8 +12,6 @@ import {
   IconEyeOff,
   IconInfo,
   IconMoreVertical,
-  IconRefreshCw,
-  IconSearch,
 } from '@/components/ui/icons';
 import {
   AccountExpandedDetails,
@@ -59,7 +58,6 @@ type AccountOverviewPanelProps = {
   embedded?: boolean;
   mode: MonitoringAccountOverviewMode;
   accountDisplayMode: AccountDisplayMode;
-  searchInput: string;
   columns: AccountOverviewColumn[];
   rows: MonitoringAccountRow[];
   pagination: PaginationState<MonitoringAccountRow>;
@@ -76,12 +74,9 @@ type AccountOverviewPanelProps = {
   accountOverviewScopeText: string;
   hasPrices: boolean;
   pricingUnavailable?: boolean;
-  overallLoading: boolean;
   locale: string;
   emptyState: ReactNode;
   t: TFunction;
-  onSearchChange: (value: string) => void;
-  onRefreshAll: () => void | Promise<void>;
   onAccountSortKeyChange: (key: AccountSortKey) => void;
   onModeChange: (mode: MonitoringAccountOverviewMode) => void;
   onAccountDisplayModeChange: (mode: AccountDisplayMode) => void;
@@ -97,13 +92,9 @@ export type AccountOverviewPanelActionsProps = Pick<
   AccountOverviewPanelProps,
   | 'mode'
   | 'accountDisplayMode'
-  | 'searchInput'
   | 'accountSort'
   | 'accountSortOptions'
-  | 'overallLoading'
   | 't'
-  | 'onSearchChange'
-  | 'onRefreshAll'
   | 'onAccountSortKeyChange'
   | 'onModeChange'
   | 'onAccountDisplayModeChange'
@@ -143,13 +134,9 @@ function AccountColumnLabel({ column, t }: { column: AccountOverviewColumn; t: T
 export function AccountOverviewPanelActions({
   mode,
   accountDisplayMode,
-  searchInput,
   accountSort,
   accountSortOptions,
-  overallLoading,
   t,
-  onSearchChange,
-  onRefreshAll,
   onAccountSortKeyChange,
   onModeChange,
   onAccountDisplayModeChange,
@@ -166,37 +153,12 @@ export function AccountOverviewPanelActions({
   return (
     <div className={styles.accountOverviewHeaderActions}>
       <div className={styles.accountOverviewToolbarRow}>
-        <div className={styles.accountOverviewSearchWrap}>
-          <Input
-            value={searchInput}
-            onChange={(event) => onSearchChange(event.target.value)}
-            placeholder={t('monitoring.account_overview_search_placeholder')}
-            className={styles.accountOverviewSearchInput}
-            rightElement={<IconSearch size={16} />}
-            aria-label={t('monitoring.account_overview_search_placeholder')}
-          />
-        </div>
-        <button
-          type="button"
-          className={styles.accountOverviewToolButton}
-          onClick={() => void onRefreshAll()}
-          disabled={overallLoading}
-        >
-          <IconRefreshCw
-            size={15}
-            className={overallLoading ? styles.refreshIconSpinning : styles.refreshIcon}
-          />
-          <span>{t('common.refresh')}</span>
-        </button>
-        <button
-          type="button"
-          className={[
-            styles.accountOverviewToolButton,
-            accountDisplayMode === 'full' ? styles.accountDisplayModeButtonActive : '',
-          ]
-            .filter(Boolean)
-            .join(' ')}
+        <Button
+          variant="secondary"
+          size="sm"
+          className={accountDisplayMode === 'full' ? styles.accountDisplayModeButtonActive : ''}
           onClick={() => onAccountDisplayModeChange(nextAccountDisplayMode)}
+          aria-pressed={accountDisplayMode === 'full'}
           title={accountDisplayHint}
           aria-label={accountDisplayHint}
         >
@@ -208,35 +170,44 @@ export function AccountOverviewPanelActions({
                 : 'monitoring.account_overview_account_display_full'
             )}
           </span>
-        </button>
-        <div className={styles.accountOverviewSortBar}>
-          <Select
-            className={styles.accountOverviewSortSelect}
-            triggerClassName={styles.accountOverviewSortSelectTrigger}
-            value={accountSort.key}
-            options={accountSortOptions}
-            onChange={(value) => onAccountSortKeyChange(value as AccountSortKey)}
-            ariaLabel={t('monitoring.account_overview_sort_label')}
-            fullWidth={false}
-          />
-        </div>
+        </Button>
+        {mode === 'card' ? (
+          <div className={styles.accountOverviewSortBar}>
+            <Select
+              className={styles.accountOverviewSortSelect}
+              triggerClassName={styles.accountOverviewSortSelectTrigger}
+              value={accountSort.key}
+              options={accountSortOptions}
+              onChange={(value) => onAccountSortKeyChange(value as AccountSortKey)}
+              ariaLabel={t('monitoring.account_overview_sort_label')}
+              fullWidth={false}
+            />
+          </div>
+        ) : null}
 
-        <div className={`${styles.segmentedControl} ${styles.accountOverviewModeToggle}`}>
-          <button
-            type="button"
-            className={`${styles.segmentButton} ${mode === 'table' ? styles.segmentButtonActive : ''}`}
-            onClick={() => onModeChange('table')}
-          >
-            {t('monitoring.account_overview_view_mode_table')}
-          </button>
-          <button
-            type="button"
-            className={`${styles.segmentButton} ${mode === 'card' ? styles.segmentButtonActive : ''}`}
-            onClick={() => onModeChange('card')}
-          >
-            {t('monitoring.account_overview_view_mode_card')}
-          </button>
-        </div>
+        <SegmentedTabs<MonitoringAccountOverviewMode>
+          variant="joined"
+          roleMode="group"
+          responsiveFullWidth={false}
+          className={styles.accountOverviewModeToggle}
+          ariaLabel={t('monitoring.account_overview_view_mode_label', {
+            defaultValue: '视图模式',
+          })}
+          activeTab={mode}
+          onChange={onModeChange}
+          items={[
+            {
+              id: 'table',
+              label: t('monitoring.account_overview_view_mode_table'),
+              ariaLabel: t('monitoring.account_overview_view_mode_table'),
+            },
+            {
+              id: 'card',
+              label: t('monitoring.account_overview_view_mode_card'),
+              ariaLabel: t('monitoring.account_overview_view_mode_card'),
+            },
+          ]}
+        />
       </div>
     </div>
   );
@@ -246,7 +217,6 @@ export function AccountOverviewPanel({
   embedded = false,
   mode,
   accountDisplayMode,
-  searchInput,
   columns,
   rows,
   pagination,
@@ -263,12 +233,9 @@ export function AccountOverviewPanel({
   accountOverviewScopeText,
   hasPrices,
   pricingUnavailable = false,
-  overallLoading,
   locale,
   emptyState,
   t,
-  onSearchChange,
-  onRefreshAll,
   onAccountSortKeyChange,
   onModeChange,
   onAccountDisplayModeChange,
@@ -283,13 +250,9 @@ export function AccountOverviewPanel({
     <AccountOverviewPanelActions
       mode={mode}
       accountDisplayMode={accountDisplayMode}
-      searchInput={searchInput}
       accountSort={accountSort}
       accountSortOptions={accountSortOptions}
-      overallLoading={overallLoading}
       t={t}
-      onSearchChange={onSearchChange}
-      onRefreshAll={onRefreshAll}
       onAccountSortKeyChange={onAccountSortKeyChange}
       onModeChange={onModeChange}
       onAccountDisplayModeChange={onAccountDisplayModeChange}

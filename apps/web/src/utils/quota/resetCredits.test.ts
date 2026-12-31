@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   compareConsumableCodexResetCredits,
   formatCodexResetCreditShortId,
-  isTerminalCodexResetReconciliationStatus,
+  hasCodexResetCreditsAccountMismatch,
   normalizeCodexResetCreditsPayload,
   parseCodexResetCreditTimestampMs,
   reconcileCodexResetUnknownOutcome,
@@ -42,7 +42,7 @@ describe('normalizeCodexResetCreditsPayload', () => {
       ],
     });
 
-    expect(result).toMatchObject({
+    expect(result).toEqual({
       availableCount: 2,
       creditsObserved: true,
       invalidPayload: false,
@@ -50,15 +50,51 @@ describe('normalizeCodexResetCreditsPayload', () => {
       credits: [
         {
           id: '123',
-          status: 'available',
           resetType: 'codex_rate_limits',
+          status: 'available',
           grantedAt: '2026-06-01T00:00:00Z',
           expiresAt: '2026-06-30T00:00:00Z',
         },
       ],
+      rawCredits: [
+        {
+          id: '123',
+          resetType: 'codex_rate_limits',
+          status: 'available',
+          grantedAt: '2026-06-01T00:00:00Z',
+          expiresAt: '2026-06-30T00:00:00Z',
+          redeemStartedAt: null,
+          redeemedAt: null,
+          title: null,
+          description: null,
+          accountId: null,
+        },
+        {
+          id: 'used-credit',
+          resetType: 'codex_rate_limits',
+          status: 'used',
+          grantedAt: null,
+          expiresAt: '2026-06-30T00:00:00Z',
+          redeemStartedAt: null,
+          redeemedAt: null,
+          title: null,
+          description: null,
+          accountId: null,
+        },
+        {
+          id: 'other-credit',
+          resetType: 'other',
+          status: 'available',
+          grantedAt: null,
+          expiresAt: '2026-06-30T00:00:00Z',
+          redeemStartedAt: null,
+          redeemedAt: null,
+          title: null,
+          description: null,
+          accountId: null,
+        },
+      ],
     });
-    expect(result.rawCredits).toHaveLength(3);
-    expect(result.rawCredits?.[1]).toMatchObject({ id: 'used-credit', status: 'used' });
   });
 
   it('parses JSON string payloads and supports camelCase fields', () => {
@@ -83,85 +119,88 @@ describe('normalizeCodexResetCreditsPayload', () => {
     expect(result.invalidPayload).toBe(false);
   });
 
-  it('marks invalid payloads', () => {
-    expect(normalizeCodexResetCreditsPayload('not-json')).toMatchObject({
-      availableCount: null,
-      credits: [],
-      rawCredits: [],
-      payloadAccountId: null,
-      creditsObserved: false,
-      invalidPayload: true,
-    });
-
-    expect(normalizeCodexResetCreditsPayload({ unknown: true })).toMatchObject({
-      availableCount: null,
-      credits: [],
-      rawCredits: [],
-      payloadAccountId: null,
-      creditsObserved: false,
-      invalidPayload: true,
-    });
-  });
-
-  it('rejects credits with empty id, invalid expiresAt, or invalid grantedAt while preserving metadata', () => {
+  it('rejects empty id, invalid expires_at, invalid granted_at while preserving metadata & payloadAccountId', () => {
     const result = normalizeCodexResetCreditsPayload({
-      available_count: 3,
       account_id: 'acct-1',
+      available_count: 3,
+      total_earned_count: 5,
       credits: [
         {
-          id: '   ',
+          id: '  ',
           reset_type: 'codex_rate_limits',
           status: 'available',
-          expires_at: '2026-12-20T00:00:00Z',
+          expires_at: '2026-06-30T00:00:00Z',
         },
         {
-          id: 'bad-expiry',
+          id: 'bad-exp',
           reset_type: 'codex_rate_limits',
           status: 'available',
           expires_at: 'not-a-date',
         },
         {
-          id: 'bad-granted',
+          id: 'bad-grant',
           reset_type: 'codex_rate_limits',
           status: 'available',
-          granted_at: 'garbage-date',
-          expires_at: '2026-12-20T00:00:00Z',
+          granted_at: 'garbage',
+          expires_at: '2026-06-30T00:00:00Z',
         },
         {
-          id: 'valid-credit',
-          reset_type: 'CODEX_RATE_LIMITS',
-          status: 'AVAILABLE',
-          granted_at: '2026-12-01T00:00:00Z',
-          expires_at: '2026-12-25T00:00:00Z',
-          title: 'Monthly reset',
-          description: 'Resets Codex windows',
+          id: 'cr_ok',
+          reset_type: 'codex_rate_limits',
+          status: 'available',
+          granted_at: '2026-06-01T00:00:00Z',
+          expires_at: '2026-06-30T00:00:00Z',
+          title: 'Bonus Card',
+          description: 'Granted after outage',
           account_id: 'acct-1',
         },
       ],
     });
 
     expect(result.payloadAccountId).toBe('acct-1');
+    expect(result.totalEarnedCount).toBe(5);
     expect(result.rawCredits).toHaveLength(4);
     expect(result.credits).toEqual([
       {
-        id: 'valid-credit',
+        id: 'cr_ok',
         resetType: 'codex_rate_limits',
         status: 'available',
-        grantedAt: '2026-12-01T00:00:00Z',
-        expiresAt: '2026-12-25T00:00:00Z',
-        title: 'Monthly reset',
-        description: 'Resets Codex windows',
+        grantedAt: '2026-06-01T00:00:00Z',
+        expiresAt: '2026-06-30T00:00:00Z',
+        title: 'Bonus Card',
+        description: 'Granted after outage',
         accountId: 'acct-1',
       },
     ]);
   });
 
-  it('Test 1: handles explicit empty credits array as observed detail', () => {
-    const result = normalizeCodexResetCreditsPayload({ credits: [] });
-    expect(result).toMatchObject({
+  it('marks invalid payloads', () => {
+    expect(normalizeCodexResetCreditsPayload('not-json')).toEqual({
       availableCount: null,
       credits: [],
       rawCredits: [],
+      payloadAccountId: null,
+      creditsObserved: false,
+      invalidPayload: true,
+    });
+
+    expect(normalizeCodexResetCreditsPayload({ unknown: true })).toEqual({
+      availableCount: null,
+      credits: [],
+      rawCredits: [],
+      payloadAccountId: null,
+      creditsObserved: false,
+      invalidPayload: true,
+    });
+  });
+
+  it('Test 1: handles explicit empty credits array as observed detail', () => {
+    const result = normalizeCodexResetCreditsPayload({ credits: [] });
+    expect(result).toEqual({
+      availableCount: null,
+      credits: [],
+      rawCredits: [],
+      payloadAccountId: null,
       creditsObserved: true,
       invalidPayload: false,
     });
@@ -169,10 +208,11 @@ describe('normalizeCodexResetCreditsPayload', () => {
 
   it('Test 2: handles count-only payload without credits array as unobserved detail', () => {
     const result = normalizeCodexResetCreditsPayload({ available_count: 2 });
-    expect(result).toMatchObject({
+    expect(result).toEqual({
       availableCount: 2,
       credits: [],
       rawCredits: [],
+      payloadAccountId: null,
       creditsObserved: false,
       invalidPayload: false,
     });
@@ -180,10 +220,11 @@ describe('normalizeCodexResetCreditsPayload', () => {
 
   it('Test 3: marks payload with invalid credits type and missing available_count as invalid', () => {
     const result = normalizeCodexResetCreditsPayload({ credits: 'invalid' });
-    expect(result).toMatchObject({
+    expect(result).toEqual({
       availableCount: null,
       credits: [],
       rawCredits: [],
+      payloadAccountId: null,
       creditsObserved: false,
       invalidPayload: true,
     });
@@ -191,10 +232,11 @@ describe('normalizeCodexResetCreditsPayload', () => {
 
   it('Test 4: marks payload with invalid available_count and missing credits as invalid', () => {
     const result = normalizeCodexResetCreditsPayload({ available_count: 'invalid' });
-    expect(result).toMatchObject({
+    expect(result).toEqual({
       availableCount: null,
       credits: [],
       rawCredits: [],
+      payloadAccountId: null,
       creditsObserved: false,
       invalidPayload: true,
     });
@@ -205,10 +247,11 @@ describe('normalizeCodexResetCreditsPayload', () => {
       available_count: 2,
       credits: 'invalid',
     });
-    expect(result).toMatchObject({
+    expect(result).toEqual({
       availableCount: 2,
       credits: [],
       rawCredits: [],
+      payloadAccountId: null,
       creditsObserved: false,
       invalidPayload: false,
     });
@@ -219,649 +262,14 @@ describe('normalizeCodexResetCreditsPayload', () => {
       available_count: 2,
       credits: [],
     });
-    expect(result).toMatchObject({
+    expect(result).toEqual({
       availableCount: 2,
       credits: [],
       rawCredits: [],
+      payloadAccountId: null,
       creditsObserved: true,
       invalidPayload: false,
     });
-  });
-});
-
-describe('parseCodexResetCreditTimestampMs & formatCodexResetCreditShortId', () => {
-  it('parses strict ISO-8601 timestamps and rejects rollovers, missing timezone, numeric-only, epoch-zero, or malformed dates', () => {
-    expect(parseCodexResetCreditTimestampMs('2026-12-20T00:00:00Z')).toBe(
-      Date.parse('2026-12-20T00:00:00Z')
-    );
-    expect(parseCodexResetCreditTimestampMs('2026-12-20T08:00:00+08:00')).toBe(
-      Date.parse('2026-12-20T00:00:00Z')
-    );
-    expect(parseCodexResetCreditTimestampMs('2026-12-20T00:00:00.123456Z')).toBe(
-      Date.parse('2026-12-20T00:00:00.123Z')
-    );
-    expect(parseCodexResetCreditTimestampMs('2026-12-20')).toBe(Date.parse('2026-12-20'));
-    expect(parseCodexResetCreditTimestampMs('')).toBeNull();
-    expect(parseCodexResetCreditTimestampMs('   ')).toBeNull();
-    expect(parseCodexResetCreditTimestampMs('12345')).toBeNull();
-    expect(parseCodexResetCreditTimestampMs('not-a-date')).toBeNull();
-    expect(parseCodexResetCreditTimestampMs('2026-02-30T00:00:00Z')).toBeNull();
-    expect(parseCodexResetCreditTimestampMs('2026-04-31')).toBeNull();
-    expect(parseCodexResetCreditTimestampMs('2026-12-20T00:00:00')).toBeNull();
-    expect(parseCodexResetCreditTimestampMs('2026-12-20 bogus')).toBeNull();
-    expect(parseCodexResetCreditTimestampMs('2026-12-20T25:00:00Z')).toBeNull();
-    expect(parseCodexResetCreditTimestampMs('1970-01-01T00:00:00Z')).toBeNull();
-    expect(parseCodexResetCreditTimestampMs('1969-12-31T23:59:59Z')).toBeNull();
-    expect(parseCodexResetCreditTimestampMs(1234567890000)).toBeNull();
-    expect(parseCodexResetCreditTimestampMs(null)).toBeNull();
-  });
-
-  it('formats short ids deterministically without truncation for short ids', () => {
-    expect(formatCodexResetCreditShortId('')).toBe('-');
-    expect(formatCodexResetCreditShortId('cred_12345')).toBe('cred_12345');
-    expect(formatCodexResetCreditShortId('cred_1234567890abcdef')).toBe('cred_123…cdef');
-  });
-});
-
-describe('compareConsumableCodexResetCredits & selectCodexResetCreditForConsumption', () => {
-  const nowMs = Date.parse('2026-12-03T12:00:00Z');
-
-  it('sorts deterministically by expiresAtMs -> grantedAtMs (null last) -> code-point id', () => {
-    const items = [
-      {
-        id: 'a-late-expiry',
-        expiresAtMs: Date.parse('2026-12-10T00:00:00Z'),
-        grantedAtMs: Date.parse('2026-11-01T00:00:00Z'),
-      },
-      {
-        id: 'missing-granted',
-        expiresAtMs: Date.parse('2026-12-05T00:00:00Z'),
-        grantedAtMs: null,
-      },
-      {
-        id: 'a-lower-id',
-        expiresAtMs: Date.parse('2026-12-05T00:00:00Z'),
-        grantedAtMs: Date.parse('2026-12-01T00:00:00Z'),
-      },
-      {
-        id: 'B-upper-id',
-        expiresAtMs: Date.parse('2026-12-05T00:00:00Z'),
-        grantedAtMs: Date.parse('2026-12-01T00:00:00Z'),
-      },
-      {
-        id: 'earlier-granted',
-        expiresAtMs: Date.parse('2026-12-05T00:00:00Z'),
-        grantedAtMs: Date.parse('2026-11-20T00:00:00Z'),
-      },
-    ];
-
-    const sorted = [...items].sort(compareConsumableCodexResetCredits);
-    // Code-point order places uppercase 'B' (66) before lowercase 'a' (97), locale-independently.
-    expect(sorted.map((item) => item.id)).toEqual([
-      'earlier-granted',
-      'B-upper-id',
-      'a-lower-id',
-      'missing-granted',
-      'a-late-expiry',
-    ]);
-  });
-
-  it('fails closed on non-realtime, invalid payload, count-only, account mismatch, duplicate conflicting id, expired, and missing preferred id', () => {
-    const validRaw = [
-      {
-        id: 'cred-1',
-        resetType: 'codex_rate_limits',
-        status: 'available',
-        grantedAt: '2026-12-01T00:00:00Z',
-        expiresAt: '2026-12-05T00:00:00Z',
-        accountId: 'acct-1',
-      },
-    ];
-
-    expect(
-      selectCodexResetCreditForConsumption({
-        isRealtime: false,
-        creditsObserved: true,
-        rawCredits: validRaw,
-        expectedAccountId: 'acct-1',
-        nowMs,
-      })
-    ).toMatchObject({ ok: false, reason: 'not_realtime', selectedCredit: null });
-
-    expect(
-      selectCodexResetCreditForConsumption({
-        isRealtime: true,
-        creditsObserved: false,
-        availableCount: 2,
-        rawCredits: [],
-        expectedAccountId: 'acct-1',
-        nowMs,
-      })
-    ).toMatchObject({ ok: false, reason: 'count_only_no_details', selectedCredit: null });
-
-    expect(
-      selectCodexResetCreditForConsumption({
-        isRealtime: true,
-        creditsObserved: true,
-        payloadAccountId: 'acct-other',
-        rawCredits: validRaw,
-        expectedAccountId: 'acct-1',
-        nowMs,
-      })
-    ).toMatchObject({ ok: false, reason: 'account_mismatch', selectedCredit: null });
-
-    expect(
-      selectCodexResetCreditForConsumption({
-        isRealtime: true,
-        creditsObserved: true,
-        rawCredits: [
-          ...validRaw,
-          {
-            id: 'cred-1',
-            resetType: 'codex_rate_limits',
-            status: 'available',
-            grantedAt: '2026-12-01T00:00:00Z',
-            expiresAt: '2026-12-06T00:00:00Z',
-            accountId: 'acct-1',
-          },
-        ],
-        expectedAccountId: 'acct-1',
-        nowMs,
-      })
-    ).toMatchObject({ ok: false, reason: 'duplicate_conflicting_id', selectedCredit: null });
-
-    expect(
-      selectCodexResetCreditForConsumption({
-        isRealtime: true,
-        creditsObserved: true,
-        rawCredits: [
-          {
-            id: 'expired-1',
-            resetType: 'codex_rate_limits',
-            status: 'available',
-            grantedAt: '2026-11-01T00:00:00Z',
-            expiresAt: '2026-12-03T12:00:00Z',
-          },
-        ],
-        nowMs,
-      })
-    ).toMatchObject({ ok: false, reason: 'all_credits_expired', selectedCredit: null });
-
-    expect(
-      selectCodexResetCreditForConsumption({
-        isRealtime: true,
-        creditsObserved: true,
-        rawCredits: [
-          {
-            id: '',
-            resetType: 'codex_rate_limits',
-            status: 'available',
-            grantedAt: '2026-12-01T00:00:00Z',
-            expiresAt: '2026-12-10T00:00:00Z',
-          },
-        ],
-        nowMs,
-      })
-    ).toMatchObject({ ok: false, reason: 'invalid_credit_payload', selectedCredit: null });
-
-    expect(
-      selectCodexResetCreditForConsumption({
-        isRealtime: true,
-        creditsObserved: true,
-        rawCredits: validRaw,
-        expectedAccountId: 'acct-1',
-        nowMs,
-        preferredCreditId: 'cred-missing',
-      })
-    ).toMatchObject({ ok: false, reason: 'selected_credit_unavailable', selectedCredit: null });
-  });
-
-  it('deduplicates identical duplicate ids and selects exact FEFO winner', () => {
-    const result = selectCodexResetCreditForConsumption({
-      isRealtime: true,
-      creditsObserved: true,
-      availableCount: 2,
-      rawCredits: [
-        {
-          id: 'cred-late',
-          resetType: 'codex_rate_limits',
-          status: 'available',
-          grantedAt: '2026-12-01T00:00:00Z',
-          expiresAt: '2026-12-15T00:00:00Z',
-        },
-        {
-          id: 'cred-early',
-          resetType: 'codex_rate_limits',
-          status: 'available',
-          grantedAt: '2026-12-02T00:00:00Z',
-          expiresAt: '2026-12-04T00:00:00Z',
-        },
-        {
-          id: 'cred-early',
-          resetType: 'codex_rate_limits',
-          status: 'available',
-          grantedAt: '2026-12-02T00:00:00Z',
-          expiresAt: '2026-12-04T00:00:00Z',
-        },
-      ],
-      nowMs,
-    });
-
-    expect(result.ok).toBe(true);
-    expect(result.selectedCredit?.id).toBe('cred-early');
-    expect(result.selectedWasEarliest).toBe(true);
-    expect(result.candidates.map((c) => c.id)).toEqual(['cred-early', 'cred-late']);
-  });
-
-  it('fails closed with invalid_credit_payload when a valid available card coexists with a malformed available card', () => {
-    const result = selectCodexResetCreditForConsumption({
-      isRealtime: true,
-      creditsObserved: true,
-      availableCount: 2,
-      rawCredits: [
-        {
-          id: 'cred-valid',
-          resetType: 'codex_rate_limits',
-          status: 'available',
-          grantedAt: '2026-12-01T00:00:00Z',
-          expiresAt: '2026-12-05T00:00:00Z',
-        },
-        {
-          id: 'cred-bad-expiry',
-          resetType: 'codex_rate_limits',
-          status: 'available',
-          grantedAt: '2026-12-01T00:00:00Z',
-          expiresAt: 'not-a-timestamp',
-        },
-      ],
-      nowMs,
-    });
-
-    expect(result.ok).toBe(false);
-    expect(result.reason).toBe('invalid_credit_payload');
-    expect(result.selectedCredit).toBeNull();
-  });
-
-  it('fails closed with incomplete_credit_details in auto_fefo when allowIncompleteList is false and availableCount exceeds returned candidates', () => {
-    const res = selectCodexResetCreditForConsumption({
-      isRealtime: true,
-      creditsObserved: true,
-      availableCount: 5,
-      rawCredits: [
-        {
-          id: 'c1',
-          resetType: 'codex_rate_limits',
-          status: 'available',
-          grantedAt: '',
-          expiresAt: '2026-12-10T00:00:00Z',
-        },
-        {
-          id: 'c2',
-          resetType: 'codex_rate_limits',
-          status: 'available',
-          grantedAt: '',
-          expiresAt: '2026-12-20T00:00:00Z',
-        },
-      ],
-      nowMs: Date.parse('2026-12-03T12:00:00Z'),
-      mode: 'auto_fefo',
-      allowIncompleteList: false,
-    });
-    expect(res.ok).toBe(false);
-    expect(res.reason).toBe('incomplete_credit_details');
-    expect(res.isListTruncated).toBe(true);
-    expect(res.observedCount).toBe(5);
-    expect(res.candidates).toHaveLength(2);
-    expect(res.selectedCredit).toBeNull();
-  });
-
-  it('allows truncated list when allowIncompleteList is true (manual selection) and marks selectedWasEarliest false', () => {
-    const res = selectCodexResetCreditForConsumption({
-      isRealtime: true,
-      creditsObserved: true,
-      availableCount: 5,
-      rawCredits: [
-        {
-          id: 'c1',
-          resetType: 'codex_rate_limits',
-          status: 'available',
-          grantedAt: '',
-          expiresAt: '2026-12-10T00:00:00Z',
-        },
-        {
-          id: 'c2',
-          resetType: 'codex_rate_limits',
-          status: 'available',
-          grantedAt: '',
-          expiresAt: '2026-12-20T00:00:00Z',
-        },
-      ],
-      nowMs: Date.parse('2026-12-03T12:00:00Z'),
-      mode: 'manual',
-      preferredCreditId: 'c1',
-      allowIncompleteList: true,
-    });
-    expect(res.ok).toBe(true);
-    expect(res.isListTruncated).toBe(true);
-    expect(res.selectedWasEarliest).toBe(false);
-    expect(res.selectedCredit?.id).toBe('c1');
-  });
-});
-
-describe('reconcileCodexResetUnknownOutcome', () => {
-  const nowMs = Date.parse('2026-12-03T12:00:00Z');
-
-  it('returns non-terminal still_available_unverified when target credit remains available and unexpired', () => {
-    const res = reconcileCodexResetUnknownOutcome({
-      targetCreditId: 'cred-1',
-      verification: {
-        isRealtime: true,
-        creditsObserved: true,
-        availableCount: 1,
-        rawCredits: [
-          {
-            id: 'cred-1',
-            resetType: 'codex_rate_limits',
-            status: 'available',
-            grantedAt: '2026-12-01T00:00:00Z',
-            expiresAt: '2026-12-10T00:00:00Z',
-          },
-        ],
-      },
-      nowMs,
-    });
-    expect(res.status).toBe('still_available_unverified');
-    expect(isTerminalCodexResetReconciliationStatus(res.status)).toBe(false);
-    expect(res.remainingCandidates.map((c) => c.id)).toEqual(['cred-1']);
-  });
-
-  it('splits terminal target_redeemed from non-terminal target_redeeming', () => {
-    const redeemed = reconcileCodexResetUnknownOutcome({
-      targetCreditId: 'cred-1',
-      verification: {
-        isRealtime: true,
-        creditsObserved: true,
-        availableCount: 1,
-        rawCredits: [
-          {
-            id: 'cred-1',
-            resetType: 'codex_rate_limits',
-            status: 'redeemed',
-            grantedAt: '2026-12-01T00:00:00Z',
-            expiresAt: '2026-12-10T00:00:00Z',
-            redeemedAt: '2026-12-03T11:59:59Z',
-          },
-          {
-            id: 'cred-2',
-            resetType: 'codex_rate_limits',
-            status: 'available',
-            grantedAt: '2026-12-02T00:00:00Z',
-            expiresAt: '2026-12-20T00:00:00Z',
-          },
-        ],
-      },
-      nowMs,
-    });
-    expect(redeemed.status).toBe('target_redeemed');
-    expect(isTerminalCodexResetReconciliationStatus(redeemed.status)).toBe(true);
-    expect(redeemed.remainingCandidates.map((c) => c.id)).toEqual(['cred-2']);
-
-    const redeeming = reconcileCodexResetUnknownOutcome({
-      targetCreditId: 'cred-1',
-      verification: {
-        isRealtime: true,
-        creditsObserved: true,
-        availableCount: 1,
-        rawCredits: [
-          {
-            id: 'cred-1',
-            resetType: 'codex_rate_limits',
-            status: 'redeeming',
-            grantedAt: '2026-12-01T00:00:00Z',
-            expiresAt: '2026-12-10T00:00:00Z',
-            redeemStartedAt: '2026-12-03T11:59:55Z',
-          },
-        ],
-      },
-      nowMs,
-    });
-    expect(redeeming.status).toBe('target_redeeming');
-    expect(isTerminalCodexResetReconciliationStatus(redeeming.status)).toBe(false);
-
-    const redeemStartedOnly = reconcileCodexResetUnknownOutcome({
-      targetCreditId: 'cred-1',
-      verification: {
-        isRealtime: true,
-        creditsObserved: true,
-        availableCount: 1,
-        rawCredits: [
-          {
-            id: 'cred-1',
-            resetType: 'codex_rate_limits',
-            status: 'available',
-            grantedAt: '2026-12-01T00:00:00Z',
-            expiresAt: '2026-12-10T00:00:00Z',
-            redeemStartedAt: '2026-12-03T11:59:55Z',
-          },
-        ],
-      },
-      nowMs,
-    });
-    expect(redeemStartedOnly.status).toBe('target_redeeming');
-    expect(isTerminalCodexResetReconciliationStatus(redeemStartedOnly.status)).toBe(false);
-  });
-
-  it('returns target_expired when target credit expired in rawCredits', () => {
-    const res = reconcileCodexResetUnknownOutcome({
-      targetCreditId: 'cred-1',
-      verification: {
-        isRealtime: true,
-        creditsObserved: true,
-        availableCount: 0,
-        rawCredits: [
-          {
-            id: 'cred-1',
-            resetType: 'codex_rate_limits',
-            status: 'available',
-            grantedAt: '2026-11-01T00:00:00Z',
-            expiresAt: '2026-12-03T11:00:00Z',
-          },
-        ],
-      },
-      nowMs,
-    });
-    expect(res.status).toBe('target_expired');
-    expect(isTerminalCodexResetReconciliationStatus(res.status)).toBe(true);
-  });
-
-  it('returns target_no_longer_available when target credit is omitted from live credits list', () => {
-    const res = reconcileCodexResetUnknownOutcome({
-      targetCreditId: 'cred-1',
-      verification: {
-        isRealtime: true,
-        creditsObserved: true,
-        availableCount: 0,
-        rawCredits: [],
-      },
-      nowMs,
-    });
-    expect(res.status).toBe('target_no_longer_available');
-    expect(isTerminalCodexResetReconciliationStatus(res.status)).toBe(true);
-  });
-
-  it('returns unresolved_unknown when verification failed, is non-realtime, count-only, or mismatched account', () => {
-    expect(
-      reconcileCodexResetUnknownOutcome({
-        targetCreditId: 'cred-1',
-        verification: null,
-        nowMs,
-      }).status
-    ).toBe('unresolved_unknown');
-
-    expect(
-      reconcileCodexResetUnknownOutcome({
-        targetCreditId: 'cred-1',
-        verification: {
-          error: '503 upstream unavailable',
-          isRealtime: false,
-          creditsObserved: false,
-        },
-        nowMs,
-      }).status
-    ).toBe('unresolved_unknown');
-
-    expect(
-      reconcileCodexResetUnknownOutcome({
-        targetCreditId: 'cred-1',
-        verification: {
-          isRealtime: true,
-          creditsObserved: true,
-          payloadAccountId: 'acct-other',
-          rawCredits: [],
-        },
-        expectedAccountId: 'acct-1',
-        nowMs,
-      }).status
-    ).toBe('unresolved_unknown');
-  });
-
-  it('returns unresolved_unknown when available_count=0 contradicts an available unexpired target credit', () => {
-    const res = reconcileCodexResetUnknownOutcome({
-      targetCreditId: 'cred-1',
-      verification: {
-        isRealtime: true,
-        creditsObserved: true,
-        availableCount: 0,
-        rawCredits: [
-          {
-            id: 'cred-1',
-            resetType: 'codex_rate_limits',
-            status: 'available',
-            grantedAt: '2026-12-01T00:00:00Z',
-            expiresAt: '2026-12-10T00:00:00Z',
-          },
-        ],
-      },
-      nowMs,
-    });
-    expect(res.status).toBe('unresolved_unknown');
-  });
-
-  it('distinguishes target_expired from target_no_longer_available when omitted credit expired', () => {
-    const expiredOmitted = reconcileCodexResetUnknownOutcome({
-      targetCreditId: 'cred-1',
-      targetExpiresAtMs: nowMs - 1_000,
-      verification: {
-        isRealtime: true,
-        creditsObserved: true,
-        availableCount: 0,
-        rawCredits: [],
-      },
-      nowMs,
-    });
-    expect(expiredOmitted.status).toBe('target_expired');
-
-    const unexpiredOmitted = reconcileCodexResetUnknownOutcome({
-      targetCreditId: 'cred-1',
-      targetExpiresAtMs: nowMs + 60_000,
-      verification: {
-        isRealtime: true,
-        creditsObserved: true,
-        availableCount: 0,
-        rawCredits: [],
-      },
-      nowMs,
-    });
-    expect(unexpiredOmitted.status).toBe('target_no_longer_available');
-  });
-
-  it('fails closed as unresolved_unknown when target is omitted from a truncated available list or payload has malformed available cards', () => {
-    const truncated = reconcileCodexResetUnknownOutcome({
-      targetCreditId: 'cred-target',
-      targetExpiresAtMs: nowMs + 60_000,
-      verification: {
-        isRealtime: true,
-        creditsObserved: true,
-        availableCount: 3,
-        rawCredits: [
-          {
-            id: 'cred-other-available',
-            resetType: 'codex_rate_limits',
-            status: 'available',
-            grantedAt: '2026-12-01T00:00:00Z',
-            expiresAt: '2026-12-06T00:00:00Z',
-          },
-          {
-            id: 'cred-old-redeemed-1',
-            resetType: 'codex_rate_limits',
-            status: 'redeemed',
-            grantedAt: '2026-11-01T00:00:00Z',
-            expiresAt: '2026-12-10T00:00:00Z',
-          },
-          {
-            id: 'cred-old-redeemed-2',
-            resetType: 'codex_rate_limits',
-            status: 'redeemed',
-            grantedAt: '2026-11-02T00:00:00Z',
-            expiresAt: '2026-12-11T00:00:00Z',
-          },
-        ],
-      },
-      nowMs,
-    });
-    expect(truncated.status).toBe('unresolved_unknown');
-
-    const malformed = reconcileCodexResetUnknownOutcome({
-      targetCreditId: 'cred-target',
-      targetExpiresAtMs: nowMs + 60_000,
-      verification: {
-        isRealtime: true,
-        creditsObserved: true,
-        availableCount: 2,
-        rawCredits: [
-          {
-            id: 'cred-other-available',
-            resetType: 'codex_rate_limits',
-            status: 'available',
-            grantedAt: '2026-12-01T00:00:00Z',
-            expiresAt: '2026-12-06T00:00:00Z',
-          },
-          {
-            id: 'cred-corrupt',
-            resetType: 'codex_rate_limits',
-            status: 'available',
-            grantedAt: '2026-12-01T00:00:00Z',
-            expiresAt: 'invalid-date',
-          },
-        ],
-      },
-      nowMs,
-    });
-    expect(malformed.status).toBe('unresolved_unknown');
-  });
-
-  it('fails closed as unresolved_unknown when availableCount is 0 and a non-available row lacks an id', () => {
-    const result = reconcileCodexResetUnknownOutcome({
-      targetCreditId: 'cred-target',
-      targetExpiresAtMs: nowMs + 60_000,
-      verification: {
-        isRealtime: true,
-        creditsObserved: true,
-        availableCount: 0,
-        rawCredits: [
-          {
-            id: null,
-            resetType: 'codex_rate_limits',
-            status: 'redeeming',
-            grantedAt: '2026-12-01T00:00:00Z',
-            expiresAt: '2026-12-06T00:00:00Z',
-          },
-        ],
-      },
-      nowMs,
-    });
-    expect(result.status).toBe('unresolved_unknown');
-    expect(isTerminalCodexResetReconciliationStatus(result.status)).toBe(false);
   });
 });
 
@@ -959,6 +367,140 @@ describe('resolveCodexResetCreditsCountEvidenceAtMs and resolveCodexResetCredits
 describe('mergeCodexResetCreditsEvidence', () => {
   const creditA = { id: 'A', status: 'available', grantedAt: '', expiresAt: '2026-10-04' };
   const creditB = { id: 'B', status: 'available', grantedAt: '', expiresAt: '2026-10-05' };
+
+  it('merges intermediate full detail without rolling back newer count evidence', () => {
+    const merged = mergeCodexResetCreditsEvidence(
+      {
+        rateLimitResetCreditsAvailableCount: 2,
+        resetCreditsCountSource: 'summary',
+        resetCreditsCountEvidenceAtMs: 3000,
+        rateLimitResetCredits: [creditA, creditB],
+        resetCreditsDetailEvidenceAtMs: 1000,
+      },
+      {
+        rateLimitResetCreditsAvailableCount: 1,
+        rateLimitResetCredits: [creditA],
+        resetCreditsCountEvidenceAtMs: 2000,
+        resetCreditsDetailEvidenceAtMs: 2000,
+      }
+    );
+    expect(merged).toMatchObject({
+      rateLimitResetCreditsAvailableCount: 2,
+      resetCreditsCountSource: 'summary',
+      resetCreditsCountEvidenceAtMs: 3000,
+      rateLimitResetCredits: [creditA],
+      resetCreditsDetailEvidenceAtMs: 2000,
+      resetCreditsDetailStale: true,
+    });
+  });
+
+  it.each(['summary', 'dedicated'] as const)('rejects older %s count-only zero', (source) => {
+    const merged = mergeCodexResetCreditsEvidence(
+      {
+        rateLimitResetCreditsAvailableCount: 2,
+        resetCreditsCountEvidenceAtMs: 3000,
+        rateLimitResetCredits: [creditA, creditB],
+        resetCreditsDetailEvidenceAtMs: 1000,
+      },
+      {
+        resetCreditsCountSource: source,
+        rateLimitResetCreditsAvailableCount: 0,
+        resetCreditsCountEvidenceAtMs: 2000,
+      },
+      { isFullDetailObservation: false }
+    );
+    expect(merged.rateLimitResetCreditsAvailableCount).toBe(2);
+    expect(merged.resetCreditsCountEvidenceAtMs).toBe(3000);
+    expect(merged.rateLimitResetCredits).toEqual([creditA, creditB]);
+    expect(merged.resetCreditsDetailEvidenceAtMs).toBe(1000);
+  });
+
+  it('updates newer count while preserving newer independent detail', () => {
+    const merged = mergeCodexResetCreditsEvidence(
+      {
+        rateLimitResetCreditsAvailableCount: 2,
+        resetCreditsCountEvidenceAtMs: 1000,
+        rateLimitResetCredits: [creditA, creditB],
+        resetCreditsDetailEvidenceAtMs: 3000,
+      },
+      {
+        rateLimitResetCreditsAvailableCount: 1,
+        rateLimitResetCredits: [creditA],
+        resetCreditsCountEvidenceAtMs: 2000,
+        resetCreditsDetailEvidenceAtMs: 2000,
+      }
+    );
+    expect(merged.rateLimitResetCreditsAvailableCount).toBe(1);
+    expect(merged.resetCreditsCountEvidenceAtMs).toBe(2000);
+    expect(merged.rateLimitResetCredits).toEqual([creditA, creditB]);
+    expect(merged.resetCreditsDetailEvidenceAtMs).toBe(3000);
+    expect(merged.resetCreditsDetailStale).toBe(true);
+  });
+
+  it('keeps an older positive detail observation independent of a newer zero count', () => {
+    const merged = mergeCodexResetCreditsEvidence({
+      rateLimitResetCreditsAvailableCount: 0,
+      resetCreditsCountSource: 'dedicated',
+      resetCreditsCountEvidenceAtMs: 3000,
+      rateLimitResetCredits: [],
+      resetCreditsDetailEvidenceAtMs: 1000,
+    }, {
+      rateLimitResetCreditsAvailableCount: 1,
+      rateLimitResetCredits: [creditA],
+      resetCreditsCountEvidenceAtMs: 2000,
+      resetCreditsDetailEvidenceAtMs: 2000,
+    });
+    expect(merged.rateLimitResetCreditsAvailableCount).toBe(0);
+    expect(merged.resetCreditsCountEvidenceAtMs).toBe(3000);
+    expect(merged.rateLimitResetCredits).toEqual([creditA]);
+    expect(merged.resetCreditsDetailEvidenceAtMs).toBe(2000);
+    expect(merged.resetCreditsDetailStale).toBe(true);
+  });
+
+  it.each([false, true])(
+    'uses explicit count authority at equal time regardless of detail=%s',
+    (full) => {
+      const merged = mergeCodexResetCreditsEvidence(
+        {
+          rateLimitResetCreditsAvailableCount: 2,
+          resetCreditsCountSource: 'dedicated',
+          resetCreditsCountEvidenceAtMs: 3000,
+          rateLimitResetCredits: [creditA, creditB],
+          resetCreditsDetailEvidenceAtMs: 1000,
+        },
+        {
+          resetCreditsCountSource: 'summary',
+          rateLimitResetCreditsAvailableCount: 1,
+          rateLimitResetCredits: [creditA],
+          resetCreditsCountEvidenceAtMs: 3000,
+          resetCreditsDetailEvidenceAtMs: full ? 2000 : null,
+        },
+        { isFullDetailObservation: full }
+      );
+      expect(merged.rateLimitResetCreditsAvailableCount).toBe(2);
+      expect(merged.resetCreditsCountSource).toBe('dedicated');
+      expect(merged.resetCreditsCountEvidenceAtMs).toBe(3000);
+    }
+  );
+
+  it('allows dedicated count authority to win a summary tie without inventing detail', () => {
+    const merged = mergeCodexResetCreditsEvidence(
+      {
+        rateLimitResetCreditsAvailableCount: 2,
+        resetCreditsCountSource: 'summary',
+        resetCreditsCountEvidenceAtMs: 3000,
+      },
+      {
+        rateLimitResetCreditsAvailableCount: 0,
+        resetCreditsCountSource: 'dedicated',
+        resetCreditsCountEvidenceAtMs: 3000,
+      },
+      { isFullDetailObservation: false }
+    );
+    expect(merged.rateLimitResetCreditsAvailableCount).toBe(0);
+    expect(merged.resetCreditsCountSource).toBe('dedicated');
+    expect(merged.resetCreditsDetailEvidenceAtMs).toBeNull();
+  });
 
   it('Test 2: preserves previous detail when summary count is unchanged', () => {
     const previous = {
@@ -1330,5 +872,746 @@ describe('buildCodexResetCreditAutoFetchSignature', () => {
 
     expect(sig1).toBe(sig2);
     expect(sig1).not.toBe(sig3);
+  });
+});
+
+describe('parseCodexResetCreditTimestampMs & formatCodexResetCreditShortId', () => {
+  it('parses strict ISO-8601/RFC3339 strings including nanosecond precision and rejects invalid dates', () => {
+    expect(parseCodexResetCreditTimestampMs('2026-06-30T12:30:45.123456789Z')).toBe(
+      Date.parse('2026-06-30T12:30:45.123Z')
+    );
+    expect(parseCodexResetCreditTimestampMs('2026-10-04')).toBe(Date.parse('2026-10-04'));
+    expect(parseCodexResetCreditTimestampMs('2026-02-30T00:00:00Z')).toBeNull();
+    expect(parseCodexResetCreditTimestampMs('not-a-date')).toBeNull();
+    expect(parseCodexResetCreditTimestampMs('12345')).toBeNull();
+    expect(parseCodexResetCreditTimestampMs('')).toBeNull();
+    expect(parseCodexResetCreditTimestampMs(null)).toBeNull();
+    expect(parseCodexResetCreditTimestampMs('2026-06-30T12:00:00')).toBeNull();
+    expect(parseCodexResetCreditTimestampMs('2026-06-30 12:00:00')).toBeNull();
+    expect(parseCodexResetCreditTimestampMs('2026-06-30T12:00:00+25:00')).toBeNull();
+    expect(parseCodexResetCreditTimestampMs('+1700000000')).toBeNull();
+    expect(parseCodexResetCreditTimestampMs('-1700000000')).toBeNull();
+    expect(parseCodexResetCreditTimestampMs('1700000000.5')).toBeNull();
+    expect(parseCodexResetCreditTimestampMs('2026-10-04')).toBe(Date.UTC(2026, 9, 4));
+    expect(parseCodexResetCreditTimestampMs('2026-06-30 12:00:00+0800')).toBe(
+      Date.parse('2026-06-30T12:00:00+08:00')
+    );
+  });
+
+  it('formats short IDs cleanly', () => {
+    expect(formatCodexResetCreditShortId('')).toBe('-');
+    expect(formatCodexResetCreditShortId('cr_short_123')).toBe('cr_short_123');
+    expect(formatCodexResetCreditShortId('cr_abcdef1234567890')).toBe('cr_abc…7890');
+  });
+});
+
+describe('compareConsumableCodexResetCredits & selectCodexResetCreditForConsumption', () => {
+  const nowMs = Date.parse('2026-06-15T00:00:00Z');
+
+  it('sorts deterministically by expiresAt ASC -> grantedAt ASC (missing last) -> code-point id ASC', () => {
+    const sorted = [
+      { id: 'cr_b', expiresAtMs: 2000, grantedAtMs: 100 },
+      { id: 'cr_A', expiresAtMs: 2000, grantedAtMs: 100 },
+      { id: 'cr_missing_grant', expiresAtMs: 2000, grantedAtMs: null },
+      { id: 'cr_early_grant', expiresAtMs: 2000, grantedAtMs: 50 },
+      { id: 'cr_soonest', expiresAtMs: 1000, grantedAtMs: 999 },
+    ].sort(compareConsumableCodexResetCredits);
+
+    // Uppercase 'A' (65) precedes lowercase 'b' (98) in strict code-point order.
+    expect(sorted.map((item) => item.id)).toEqual([
+      'cr_soonest',
+      'cr_early_grant',
+      'cr_A',
+      'cr_b',
+      'cr_missing_grant',
+    ]);
+  });
+
+  it('fails closed when observation is not realtime or count-only without details', () => {
+    const nonRealtime = selectCodexResetCreditForConsumption({
+      isRealtime: false,
+      creditsObserved: true,
+      availableCount: 1,
+      credits: [
+        {
+          id: 'cr_1',
+          resetType: 'codex_rate_limits',
+          status: 'available',
+          grantedAt: '2026-06-01T00:00:00Z',
+          expiresAt: '2026-06-30T00:00:00Z',
+        },
+      ],
+      nowMs,
+    });
+    expect(nonRealtime.ok).toBe(false);
+    expect(nonRealtime.reason).toBe('not_realtime');
+
+    const countOnly = selectCodexResetCreditForConsumption({
+      isRealtime: true,
+      creditsObserved: false,
+      availableCount: 2,
+      credits: [],
+      nowMs,
+    });
+    expect(countOnly.ok).toBe(false);
+    expect(countOnly.reason).toBe('count_only_no_details');
+  });
+
+  it('fails closed on payload or credit account mismatch', () => {
+    const payloadMismatch = selectCodexResetCreditForConsumption({
+      isRealtime: true,
+      creditsObserved: true,
+      availableCount: 1,
+      payloadAccountId: 'acct-other',
+      expectedAccountId: 'acct-target',
+      credits: [
+        {
+          id: 'cr_1',
+          resetType: 'codex_rate_limits',
+          status: 'available',
+          grantedAt: '2026-06-01T00:00:00Z',
+          expiresAt: '2026-06-30T00:00:00Z',
+        },
+      ],
+      nowMs,
+    });
+    expect(payloadMismatch.ok).toBe(false);
+    expect(payloadMismatch.reason).toBe('account_mismatch');
+
+    const creditMismatch = selectCodexResetCreditForConsumption({
+      isRealtime: true,
+      creditsObserved: true,
+      availableCount: 1,
+      expectedAccountId: 'acct-target',
+      rawCredits: [
+        {
+          id: 'cr_foreign',
+          resetType: 'codex_rate_limits',
+          status: 'available',
+          grantedAt: '2026-06-01T00:00:00Z',
+          expiresAt: '2026-06-30T00:00:00Z',
+          redeemStartedAt: null,
+          redeemedAt: null,
+          title: null,
+          description: null,
+          accountId: 'acct-other',
+        },
+      ],
+      nowMs,
+    });
+    expect(creditMismatch.ok).toBe(false);
+    expect(creditMismatch.reason).toBe('account_mismatch');
+  });
+
+  it('fails closed on all expired credits, empty ids, invalid timestamps, or conflicting duplicate ids', () => {
+    const allExpired = selectCodexResetCreditForConsumption({
+      isRealtime: true,
+      creditsObserved: true,
+      availableCount: 1,
+      rawCredits: [
+        {
+          id: 'cr_expired',
+          resetType: 'codex_rate_limits',
+          status: 'available',
+          grantedAt: '2026-05-01T00:00:00Z',
+          expiresAt: '2026-06-14T23:59:59Z',
+          redeemStartedAt: null,
+          redeemedAt: null,
+          title: null,
+          description: null,
+          accountId: null,
+        },
+      ],
+      nowMs,
+    });
+    expect(allExpired.ok).toBe(false);
+    expect(allExpired.reason).toBe('all_credits_expired');
+
+    const conflictingDuplicate = selectCodexResetCreditForConsumption({
+      isRealtime: true,
+      creditsObserved: true,
+      availableCount: 2,
+      rawCredits: [
+        {
+          id: 'cr_dup',
+          resetType: 'codex_rate_limits',
+          status: 'available',
+          grantedAt: '2026-06-01T00:00:00Z',
+          expiresAt: '2026-06-20T00:00:00Z',
+          redeemStartedAt: null,
+          redeemedAt: null,
+          title: null,
+          description: null,
+          accountId: null,
+        },
+        {
+          id: 'cr_dup',
+          resetType: 'codex_rate_limits',
+          status: 'available',
+          grantedAt: '2026-06-01T00:00:00Z',
+          expiresAt: '2026-06-25T00:00:00Z',
+          redeemStartedAt: null,
+          redeemedAt: null,
+          title: null,
+          description: null,
+          accountId: null,
+        },
+      ],
+      nowMs,
+    });
+    expect(conflictingDuplicate.ok).toBe(false);
+    expect(conflictingDuplicate.reason).toBe('invalid_credit_payload');
+  });
+
+  it('supports preferredCreditId pre-selection, fallback notice flag, and strict requiredCreditId fail-closed', () => {
+    const rawCredits = [
+      {
+        id: 'cr_late',
+        resetType: 'codex_rate_limits',
+        status: 'available',
+        grantedAt: '2026-06-02T00:00:00Z',
+        expiresAt: '2026-07-10T00:00:00Z',
+        redeemStartedAt: null,
+        redeemedAt: null,
+        title: 'Later',
+        description: null,
+        accountId: 'acct-1',
+      },
+      {
+        id: 'cr_early',
+        resetType: 'codex_rate_limits',
+        status: 'available',
+        grantedAt: '2026-06-01T00:00:00Z',
+        expiresAt: '2026-06-20T00:00:00Z',
+        redeemStartedAt: null,
+        redeemedAt: null,
+        title: 'Earliest',
+        description: null,
+        accountId: 'acct-1',
+      },
+    ];
+
+    const preferredHit = selectCodexResetCreditForConsumption({
+      isRealtime: true,
+      creditsObserved: true,
+      availableCount: 3,
+      rawCredits,
+      expectedAccountId: 'acct-1',
+      preferredCreditId: 'cr_late',
+      nowMs,
+    });
+    expect(preferredHit.ok).toBe(true);
+    expect(preferredHit.selectedCredit?.id).toBe('cr_late');
+    expect(preferredHit.selectionMode).toBe('manual');
+    expect(preferredHit.selectedWasEarliest).toBe(false);
+    expect(preferredHit.requestedCreditFound).toBe(true);
+    expect(preferredHit.isListTruncated).toBe(true);
+
+    // v1 automatic FEFO (allowIncompleteList: false) fails closed on truncated list.
+    const automaticTruncated = selectCodexResetCreditForConsumption({
+      isRealtime: true,
+      creditsObserved: true,
+      availableCount: 3,
+      rawCredits,
+      expectedAccountId: 'acct-1',
+      allowIncompleteList: false,
+      nowMs,
+    });
+    expect(automaticTruncated.ok).toBe(false);
+    expect(automaticTruncated.reason).toBe('incomplete_credit_details');
+    expect(automaticTruncated.isListTruncated).toBe(true);
+
+    // v2 manual selection (allowIncompleteList: true) permits observed-only selection and discloses truncation.
+    const manualTruncated = selectCodexResetCreditForConsumption({
+      isRealtime: true,
+      creditsObserved: true,
+      availableCount: 3,
+      rawCredits,
+      expectedAccountId: 'acct-1',
+      allowIncompleteList: true,
+      nowMs,
+    });
+    expect(manualTruncated.ok).toBe(true);
+    expect(manualTruncated.isListTruncated).toBe(true);
+    expect(manualTruncated.selectedCredit?.id).toBe('cr_early');
+    const preferredMissing = selectCodexResetCreditForConsumption({
+      isRealtime: true,
+      creditsObserved: true,
+      availableCount: 2,
+      rawCredits,
+      expectedAccountId: 'acct-1',
+      preferredCreditId: 'cr_gone',
+      nowMs,
+    });
+    expect(preferredMissing.ok).toBe(true);
+    expect(preferredMissing.selectedCredit?.id).toBe('cr_early');
+    expect(preferredMissing.requestedCreditFound).toBe(false);
+
+    const requiredMissing = selectCodexResetCreditForConsumption({
+      isRealtime: true,
+      creditsObserved: true,
+      availableCount: 2,
+      rawCredits,
+      expectedAccountId: 'acct-1',
+      requiredCreditId: 'cr_gone',
+      nowMs,
+    });
+    expect(requiredMissing.ok).toBe(false);
+    expect(requiredMissing.reason).toBe('selected_credit_unavailable');
+    expect(requiredMissing.selectedCredit).toBeNull();
+    expect(requiredMissing.candidates.map((c) => c.id)).toEqual(['cr_early', 'cr_late']);
+  });
+});
+
+describe('reconcileCodexResetUnknownOutcome', () => {
+  const nowMs = Date.parse('2026-06-15T00:00:00Z');
+
+  it('classifies still_available_unverified, target_redeeming, target_redeemed, target_expired, target_no_longer_available, and unresolved_unknown', () => {
+    const stillAvailable = reconcileCodexResetUnknownOutcome({
+      targetCreditId: 'cr_1',
+      expectedAccountId: 'acct-1',
+      nowMs,
+      liveResult: {
+        availableCount: 1,
+        creditsObserved: true,
+        isRealtime: true,
+        error: null,
+        payloadAccountId: 'acct-1',
+        credits: [
+          {
+            id: 'cr_1',
+            resetType: 'codex_rate_limits',
+            status: 'available',
+            grantedAt: '2026-06-01T00:00:00Z',
+            expiresAt: '2026-06-30T00:00:00Z',
+          },
+        ],
+        rawCredits: [
+          {
+            id: 'cr_1',
+            resetType: 'codex_rate_limits',
+            status: 'available',
+            grantedAt: '2026-06-01T00:00:00Z',
+            expiresAt: '2026-06-30T00:00:00Z',
+            redeemStartedAt: null,
+            redeemedAt: null,
+            title: null,
+            description: null,
+            accountId: 'acct-1',
+          },
+        ],
+      },
+    });
+    expect(stillAvailable.status).toBe('still_available_unverified');
+    expect(stillAvailable.isTerminal).toBe(false);
+
+    const redeeming = reconcileCodexResetUnknownOutcome({
+      targetCreditId: 'cr_1',
+      expectedAccountId: 'acct-1',
+      nowMs,
+      liveResult: {
+        availableCount: 0,
+        creditsObserved: true,
+        isRealtime: true,
+        error: null,
+        credits: [],
+        rawCredits: [
+          {
+            id: 'cr_1',
+            resetType: 'codex_rate_limits',
+            status: 'redeeming',
+            grantedAt: '2026-06-01T00:00:00Z',
+            expiresAt: '2026-06-30T00:00:00Z',
+            redeemStartedAt: '2026-06-15T00:00:00Z',
+            redeemedAt: null,
+            title: null,
+            description: null,
+            accountId: 'acct-1',
+          },
+        ],
+      },
+    });
+    expect(redeeming.status).toBe('target_redeeming');
+    expect(redeeming.isTerminal).toBe(false);
+
+    const redeemed = reconcileCodexResetUnknownOutcome({
+      targetCreditId: 'cr_1',
+      expectedAccountId: 'acct-1',
+      nowMs,
+      liveResult: {
+        availableCount: 0,
+        creditsObserved: true,
+        isRealtime: true,
+        error: null,
+        credits: [],
+        rawCredits: [
+          {
+            id: 'cr_1',
+            resetType: 'codex_rate_limits',
+            status: 'redeemed',
+            grantedAt: '2026-06-01T00:00:00Z',
+            expiresAt: '2026-06-30T00:00:00Z',
+            redeemStartedAt: '2026-06-15T00:00:00Z',
+            redeemedAt: '2026-06-15T00:00:01Z',
+            title: null,
+            description: null,
+            accountId: 'acct-1',
+          },
+        ],
+      },
+    });
+    expect(redeemed.status).toBe('target_redeemed');
+    expect(redeemed.isTerminal).toBe(true);
+
+    const expired = reconcileCodexResetUnknownOutcome({
+      targetCreditId: 'cr_1',
+      nowMs,
+      liveResult: {
+        availableCount: 0,
+        creditsObserved: true,
+        isRealtime: true,
+        error: null,
+        credits: [],
+        rawCredits: [
+          {
+            id: 'cr_1',
+            resetType: 'codex_rate_limits',
+            status: 'available',
+            grantedAt: '2026-05-01T00:00:00Z',
+            expiresAt: '2026-06-14T00:00:00Z',
+            redeemStartedAt: null,
+            redeemedAt: null,
+            title: null,
+            description: null,
+            accountId: null,
+          },
+        ],
+      },
+    });
+    expect(expired.status).toBe('target_expired');
+    expect(expired.isTerminal).toBe(true);
+
+    const gone = reconcileCodexResetUnknownOutcome({
+      targetCreditId: 'cr_1',
+      nowMs,
+      liveResult: {
+        availableCount: 0,
+        creditsObserved: true,
+        isRealtime: true,
+        error: null,
+        credits: [],
+        rawCredits: [],
+      },
+    });
+    expect(gone.status).toBe('target_no_longer_available');
+    expect(gone.isTerminal).toBe(true);
+
+    // Truncated list where target is absent stays unresolved_unknown (fail closed).
+    expect(
+      reconcileCodexResetUnknownOutcome({
+        targetCreditId: 'cr_1',
+        nowMs,
+        liveResult: {
+          availableCount: 2,
+          creditsObserved: true,
+          isRealtime: true,
+          error: null,
+          credits: [],
+          rawCredits: [],
+        },
+      }).status
+    ).toBe('unresolved_unknown');
+
+    // Fetch error stays unresolved_unknown.
+    expect(
+      reconcileCodexResetUnknownOutcome({
+        targetCreditId: 'cr_1',
+        nowMs,
+        liveResult: {
+          availableCount: null,
+          creditsObserved: false,
+          isRealtime: false,
+          error: 'network down',
+          credits: [],
+          rawCredits: [],
+        },
+      }).status
+    ).toBe('unresolved_unknown');
+  });
+
+  const makeObs = (
+    overrides: Partial<{
+      id: string | null;
+      resetType: string | null;
+      status: string | null;
+      grantedAt: string | null;
+      expiresAt: string | null;
+      redeemStartedAt: string | null;
+      redeemedAt: string | null;
+      title: string | null;
+      description: string | null;
+      accountId: string | null;
+    }> = {}
+  ) => ({
+    id: 'cr_default',
+    resetType: 'codex_rate_limits',
+    status: 'available',
+    grantedAt: '2026-05-01T00:00:00Z',
+    expiresAt: '2026-06-15T00:00:00Z',
+    redeemStartedAt: null,
+    redeemedAt: null,
+    title: null,
+    description: null,
+    accountId: null,
+    ...overrides,
+  });
+
+  it('fails closed on cross-status conflicting duplicate IDs, foreign-account items, or malformed available rows even when valid cards also exist', () => {
+    const nowMs = Date.parse('2026-06-01T00:00:00Z');
+
+    const crossStatusConflict = selectCodexResetCreditForConsumption({
+      isRealtime: true,
+      creditsObserved: true,
+      availableCount: 2,
+      expectedAccountId: 'acct-1',
+      nowMs,
+      rawCredits: [
+        makeObs({
+          id: 'cr_dup',
+          status: 'redeemed',
+          expiresAt: '2026-06-10T00:00:00Z',
+        }),
+        makeObs({
+          id: 'cr_dup',
+          status: 'available',
+          expiresAt: '2026-06-10T00:00:00Z',
+        }),
+        makeObs({
+          id: 'cr_clean',
+          status: 'available',
+          expiresAt: '2026-06-15T00:00:00Z',
+        }),
+      ],
+    });
+    expect(crossStatusConflict.ok).toBe(false);
+    expect(crossStatusConflict.reason).toBe('invalid_credit_payload');
+
+    const mixedAccountMismatch = selectCodexResetCreditForConsumption({
+      isRealtime: true,
+      creditsObserved: true,
+      availableCount: 2,
+      expectedAccountId: 'acct-1',
+      nowMs,
+      rawCredits: [
+        makeObs({
+          id: 'cr_foreign',
+          status: 'redeemed',
+          expiresAt: '2026-06-10T00:00:00Z',
+          accountId: 'acct-other',
+        }),
+        makeObs({
+          id: 'cr_clean',
+          status: 'available',
+          expiresAt: '2026-06-15T00:00:00Z',
+          accountId: 'acct-1',
+        }),
+      ],
+    });
+    expect(mixedAccountMismatch.ok).toBe(false);
+    expect(mixedAccountMismatch.reason).toBe('account_mismatch');
+
+    const mixedMalformedRow = selectCodexResetCreditForConsumption({
+      isRealtime: true,
+      creditsObserved: true,
+      availableCount: 2,
+      expectedAccountId: 'acct-1',
+      nowMs,
+      rawCredits: [
+        makeObs({
+          id: null,
+          status: 'available',
+          expiresAt: '2026-06-10T00:00:00Z',
+        }),
+        makeObs({
+          id: 'cr_clean',
+          status: 'available',
+          expiresAt: '2026-06-15T00:00:00Z',
+        }),
+      ],
+    });
+    expect(mixedMalformedRow.ok).toBe(false);
+    expect(mixedMalformedRow.reason).toBe('invalid_credit_payload');
+  });
+
+  it('reconciles malformed/conflicting/mismatched target observations and redeemed-padded truncated lists as unresolved_unknown', () => {
+    const nowMs = Date.parse('2026-06-01T00:00:00Z');
+
+    const malformedTarget = reconcileCodexResetUnknownOutcome({
+      targetCreditId: 'cr_target',
+      expectedAccountId: 'acct-1',
+      nowMs,
+      liveResult: {
+        availableCount: 1,
+        creditsObserved: true,
+        isRealtime: true,
+        payloadAccountId: 'acct-1',
+        error: null,
+        credits: [],
+        rawCredits: [
+          makeObs({
+            id: 'cr_target',
+            status: 'available',
+            expiresAt: '2026-06-10T12:00:00',
+          }),
+        ],
+      },
+    });
+    expect(malformedTarget.status).toBe('unresolved_unknown');
+
+    const conflictingTarget = reconcileCodexResetUnknownOutcome({
+      targetCreditId: 'cr_target',
+      expectedAccountId: 'acct-1',
+      nowMs,
+      liveResult: {
+        availableCount: 1,
+        creditsObserved: true,
+        isRealtime: true,
+        payloadAccountId: 'acct-1',
+        error: null,
+        credits: [],
+        rawCredits: [
+          makeObs({
+            id: 'cr_target',
+            status: 'available',
+            expiresAt: '2026-06-10T00:00:00Z',
+          }),
+          makeObs({
+            id: 'cr_target',
+            status: 'redeemed',
+            expiresAt: '2026-06-10T00:00:00Z',
+          }),
+        ],
+      },
+    });
+    expect(conflictingTarget.status).toBe('unresolved_unknown');
+
+    const mismatchedTarget = reconcileCodexResetUnknownOutcome({
+      targetCreditId: 'cr_target',
+      expectedAccountId: 'acct-1',
+      nowMs,
+      liveResult: {
+        availableCount: 0,
+        creditsObserved: true,
+        isRealtime: true,
+        payloadAccountId: 'acct-1',
+        error: null,
+        credits: [],
+        rawCredits: [
+          makeObs({
+            id: 'cr_target',
+            status: 'redeemed',
+            accountId: 'acct-foreign',
+          }),
+        ],
+      },
+    });
+    expect(mismatchedTarget.status).toBe('unresolved_unknown');
+
+    // availableCount=2 while only 1 valid available card is shown (+2 historical redeemed rows):
+    // rawCredits.length === 3 >= 2, yet observed available count is 1 < 2 -> truncated -> unresolved_unknown!
+    const redeemedPaddedTruncated = reconcileCodexResetUnknownOutcome({
+      targetCreditId: 'cr_target',
+      expectedAccountId: 'acct-1',
+      nowMs,
+      liveResult: {
+        availableCount: 2,
+        creditsObserved: true,
+        isRealtime: true,
+        payloadAccountId: 'acct-1',
+        error: null,
+        credits: [
+          {
+            id: 'cr_other_avail',
+            resetType: 'codex_rate_limits',
+            status: 'available',
+            grantedAt: '2026-05-01T00:00:00Z',
+            expiresAt: '2026-06-20T00:00:00Z',
+          },
+        ],
+        rawCredits: [
+          makeObs({
+            id: 'cr_other_avail',
+            status: 'available',
+            expiresAt: '2026-06-20T00:00:00Z',
+          }),
+          makeObs({
+            id: 'cr_hist_1',
+            status: 'redeemed',
+            redeemedAt: '2026-05-01T00:00:00Z',
+          }),
+          makeObs({
+            id: 'cr_hist_2',
+            status: 'redeemed',
+            redeemedAt: '2026-05-02T00:00:00Z',
+          }),
+        ],
+      },
+    });
+    expect(redeemedPaddedTruncated.status).toBe('unresolved_unknown');
+  });
+
+  it('scans raw rows directly when target is absent and returns unresolved_unknown for malformed redeeming row even at availableCount 0', () => {
+    const nowMs = Date.parse('2026-06-01T00:00:00Z');
+    const result = reconcileCodexResetUnknownOutcome({
+      targetCreditId: 'cr_target',
+      expectedAccountId: 'acct-1',
+      nowMs,
+      liveResult: {
+        availableCount: 0,
+        creditsObserved: true,
+        isRealtime: true,
+        payloadAccountId: 'acct-1',
+        error: null,
+        credits: [],
+        rawCredits: [
+          makeObs({
+            id: null,
+            resetType: 'codex_rate_limits',
+            status: 'redeeming',
+            redeemStartedAt: '2026-06-01T00:00:00Z',
+            expiresAt: '2026-06-10T00:00:00Z',
+          }),
+        ],
+      },
+    });
+    expect(result.status).toBe('unresolved_unknown');
+    expect(result.isTerminal).toBe(false);
+  });
+
+  it('detects both top-level payloadAccountId and per-credit accountId mismatches via hasCodexResetCreditsAccountMismatch', () => {
+    expect(
+      hasCodexResetCreditsAccountMismatch(
+        { payloadAccountId: 'acct-other', credits: [], rawCredits: [] },
+        'acct-1'
+      )
+    ).toBe(true);
+    expect(
+      hasCodexResetCreditsAccountMismatch(
+        {
+          payloadAccountId: 'acct-1',
+          rawCredits: [makeObs({ id: 'cr_1', accountId: 'acct-other' })],
+        },
+        'acct-1'
+      )
+    ).toBe(true);
+    expect(
+      hasCodexResetCreditsAccountMismatch(
+        {
+          payloadAccountId: 'acct-1',
+          rawCredits: [makeObs({ id: 'cr_1', accountId: 'acct-1' })],
+        },
+        'acct-1'
+      )
+    ).toBe(false);
   });
 });

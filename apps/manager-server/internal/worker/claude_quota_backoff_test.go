@@ -19,7 +19,7 @@ func TestClaudeQuotaBackoffSurvivesRestartWithoutBlockingHealthyAccounts(t *test
 	base := now
 	calls := map[string]int{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/auth-files" {
+		if r.URL.Path == "/v8/management/credentials" {
 			_, _ = w.Write([]byte(`{"files":[{"name":"limited.json","provider":"claude","auth_index":"limited"},{"name":"healthy.json","provider":"claude","auth_index":"healthy"}]}`))
 			return
 		}
@@ -92,7 +92,7 @@ func TestClaudeQuotaRejectedSignInIsDeferredAndReported(t *testing.T) {
 	status := map[string]int{"expired": 401, "flaky": 500}
 	calls := map[string]int{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/auth-files" {
+		if r.URL.Path == "/v8/management/credentials" {
 			_, _ = w.Write([]byte(`{"files":[{"name":"expired.json","provider":"claude","auth_index":"expired"},{"name":"flaky.json","provider":"claude","auth_index":"flaky"}]}`))
 			return
 		}
@@ -164,7 +164,7 @@ func TestClaudeQuotaPollsAgainRightAfterANewSignIn(t *testing.T) {
 	base := time.Now().UTC().Truncate(time.Second)
 	now, refreshed, signedIn, calls := base, base.Add(-72*time.Hour), false, 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/auth-files" {
+		if r.URL.Path == "/v8/management/credentials" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"files": []map[string]any{{
 				"name": "a.json", "provider": "claude", "auth_index": "a", "last_refresh": refreshed.Format(time.RFC3339),
 			}}})

@@ -26,7 +26,7 @@ const (
 // the full projection table. Live raw rows supply the rest of the edge.
 func RetainedEdgeSource(fromMS, toMS int64) string {
 	columns := []string{
-		"timestamp_ms", "model", "requested_model", "resolved_model", "service_tier", "failed",
+		"timestamp_ms", "model", "requested_model", "resolved_model", "response_model", "service_tier", "failed", "fail_code", "client_category",
 		"input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens", "cache_tokens",
 		"cache_read_tokens", "cache_creation_tokens", "normalized_total_input_tokens", "total_tokens", "latency_ms",
 		"provider", "auth_index", "source", "source_hash", "account_snapshot", "auth_label_snapshot",
@@ -182,10 +182,10 @@ func UpsertEventIDs(ctx context.Context, tx *sql.Tx, eventIDs []int64, nowMS int
 func upsertEvents(ctx context.Context, tx *sql.Tx, whereClause string, whereArgs []any, nowMS int64) error {
 	query := fmt.Sprintf(`insert into %s (
 		event_id, timestamp_ms, search_text, account_key, provider, executor_type, model,
-		requested_model, analytics_model, resolved_model, auth_index, source, source_hash, api_key_hash,
+		requested_model, analytics_model, resolved_model, response_model, auth_index, source, source_hash, api_key_hash,
 		account_snapshot, auth_label_snapshot, auth_file_snapshot,
 		auth_provider_snapshot, auth_account_id_snapshot, auth_project_id_snapshot, reasoning_effort,
-		service_tier, failed, latency_ms, input_tokens, output_tokens,
+		service_tier, failed, fail_code, client_category, latency_ms, input_tokens, output_tokens,
 		reasoning_tokens, cached_tokens, cache_tokens, cache_read_tokens,
 		cache_creation_tokens, normalized_total_input_tokens, total_tokens,
 		header_quota_plan_type, header_error_kind, header_error_code,
@@ -202,6 +202,7 @@ func upsertEvents(ctx context.Context, tx *sql.Tx, whereClause string, whereArgs
 		coalesce(nullif(requested_model, ''), model, ''),
 		%s,
 		coalesce(resolved_model, ''),
+		coalesce(response_model, ''),
 		coalesce(auth_index, ''),
 		coalesce(source, ''),
 		coalesce(source_hash, ''),
@@ -215,6 +216,8 @@ func upsertEvents(ctx context.Context, tx *sql.Tx, whereClause string, whereArgs
 		coalesce(reasoning_effort, ''),
 		coalesce(service_tier, ''),
 		coalesce(failed, 0),
+		coalesce(fail_code, ''),
+		coalesce(client_category, ''),
 		latency_ms,
 		coalesce(input_tokens, 0),
 		coalesce(output_tokens, 0),
@@ -242,6 +245,7 @@ func upsertEvents(ctx context.Context, tx *sql.Tx, whereClause string, whereArgs
 		requested_model = excluded.requested_model,
 		analytics_model = excluded.analytics_model,
 		resolved_model = excluded.resolved_model,
+		response_model = excluded.response_model,
 		auth_index = excluded.auth_index,
 		source = excluded.source,
 		source_hash = excluded.source_hash,
@@ -255,6 +259,8 @@ func upsertEvents(ctx context.Context, tx *sql.Tx, whereClause string, whereArgs
 		reasoning_effort = excluded.reasoning_effort,
 		service_tier = excluded.service_tier,
 		failed = excluded.failed,
+		fail_code = excluded.fail_code,
+		client_category = excluded.client_category,
 		latency_ms = excluded.latency_ms,
 		input_tokens = excluded.input_tokens,
 		output_tokens = excluded.output_tokens,

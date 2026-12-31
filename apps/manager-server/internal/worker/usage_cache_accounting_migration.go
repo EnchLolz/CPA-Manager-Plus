@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
@@ -20,16 +21,18 @@ const (
 // committed bounded batches, so a restart resumes from the last successful
 // batch.
 type UsageCacheAccountingMigrationWorker struct {
-	store        *store.Store
-	batchSize    int
-	delay        time.Duration
-	retryDelay   time.Duration
-	onCompletion func()
-	start        sync.Once
-	logStarted   sync.Once
-	completion   sync.Once
-	lastStatus   string
-	clearedRows  int64
+	store                *store.Store
+	batchSize            int
+	delay                time.Duration
+	retryDelay           time.Duration
+	onCompletion         func()
+	onDerivedInvalidated func()
+	ranMigrationBatch    bool
+	logStarted           sync.Once
+	completion           sync.Once
+	lastStatus           string
+	clearedRows          int64
+	lifecycle            workerLifecycle
 }
 
 func NewUsageCacheAccountingMigrationWorker(st *store.Store, onCompletion func()) *UsageCacheAccountingMigrationWorker {
@@ -42,13 +45,30 @@ func NewUsageCacheAccountingMigrationWorker(st *store.Store, onCompletion func()
 	}
 }
 
+// SetDerivedInvalidatedCallback registers an optional callback that only runs
+// upon completion when this worker executed migration work and invalidated
+// derived rollup/aggregate state during the current process run.
+func (w *UsageCacheAccountingMigrationWorker) SetDerivedInvalidatedCallback(fn func()) {
+	if w == nil {
+		return
+	}
+	w.lifecycle.mu.Lock()
+	w.onDerivedInvalidated = fn
+	w.lifecycle.mu.Unlock()
+}
+
 func (w *UsageCacheAccountingMigrationWorker) Start(ctx context.Context) {
 	if w == nil || w.store == nil {
 		return
 	}
-	w.start.Do(func() {
-		go w.run(ctx)
-	})
+	w.lifecycle.goRun(ctx, func() { w.run(ctx) })
+}
+
+func (w *UsageCacheAccountingMigrationWorker) Wait() {
+	if w == nil {
+		return
+	}
+	w.lifecycle.wait()
 }
 
 func (w *UsageCacheAccountingMigrationWorker) run(ctx context.Context) {
@@ -56,26 +76,50 @@ func (w *UsageCacheAccountingMigrationWorker) run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-
-		state, err := w.store.DiscoverUsageCacheAccounting(ctx)
-		if err != nil {
-			w.recordFailure(ctx, err)
-			if !waitFor(ctx, w.retryDelay) {
+		done, blocked := middleware.BeginBackgroundMutation()
+		if blocked {
+			pauseDelay := min(w.retryDelay, 200*time.Millisecond)
+			if pauseDelay <= 0 {
+				pauseDelay = 50 * time.Millisecond
+			}
+			if !waitFor(ctx, pauseDelay) {
 				return
 			}
 			continue
 		}
-		if state.Status == "completed" {
-			w.complete(state)
+
+		var (
+			state  store.DataMigrationState
+			result store.DataMigrationBatchResult
+			err    error
+		)
+		doneAll, retryAfterDelay := func() (bool, bool) {
+			defer done()
+			state, err = w.store.DiscoverUsageCacheAccounting(ctx)
+			if err != nil {
+				w.recordFailure(ctx, err)
+				return false, true
+			}
+			if state.Status == "completed" {
+				w.complete(state)
+				return true, false
+			}
+			w.logStarted.Do(func() {
+				log.Printf("usage cache accounting migration started: last_event_id=%d target_event_id=%d batch_size=%d", state.LastEventID, state.TargetEventID, w.batchSize)
+			})
+
+			result, err = w.store.RunUsageCacheAccountingBatch(ctx, w.batchSize)
+			if err != nil {
+				w.recordFailure(ctx, err)
+				return false, true
+			}
+			w.ranMigrationBatch = true
+			return false, false
+		}()
+		if doneAll {
 			return
 		}
-		w.logStarted.Do(func() {
-			log.Printf("usage cache accounting migration started: last_event_id=%d target_event_id=%d batch_size=%d", state.LastEventID, state.TargetEventID, w.batchSize)
-		})
-
-		result, err := w.store.RunUsageCacheAccountingBatch(ctx, w.batchSize)
-		if err != nil {
-			w.recordFailure(ctx, err)
+		if retryAfterDelay {
 			if !waitFor(ctx, w.retryDelay) {
 				return
 			}
@@ -115,6 +159,14 @@ func (w *UsageCacheAccountingMigrationWorker) logProgress(result store.DataMigra
 func (w *UsageCacheAccountingMigrationWorker) complete(state store.DataMigrationState) {
 	w.completion.Do(func() {
 		log.Printf("usage cache accounting migration completed: processed=%d changed=%d", state.ProcessedRows, state.ChangedRows)
+		if w.ranMigrationBatch && state.ChangedRows > 0 {
+			w.lifecycle.mu.Lock()
+			onDerivedInvalidated := w.onDerivedInvalidated
+			w.lifecycle.mu.Unlock()
+			if onDerivedInvalidated != nil {
+				onDerivedInvalidated()
+			}
+		}
 		if w.onCompletion != nil {
 			w.onCompletion()
 		}

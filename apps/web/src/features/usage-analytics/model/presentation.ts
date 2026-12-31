@@ -1,0 +1,708 @@
+import type { TFunction } from 'i18next';
+import type {
+  MetricSummaryCardAccent,
+  MetricSummaryCardIcon,
+  MetricSummaryCardProps,
+  MetricSummaryCardTone,
+} from '@/components/common/MetricSummaryCard';
+import { computeRowCacheHitRate } from './adapters';
+import { formatUsageUsd } from './cubePivot';
+import {
+  UNAVAILABLE_COST_DISPLAY,
+  USAGE_MODEL_LONG_TAIL_SHARE,
+  USAGE_MODEL_TOP_SHARE_THRESHOLD,
+  USAGE_SUCCESS_RATE_WATCH_THRESHOLD,
+  computeCacheHitRate,
+  formatCostMetricValue,
+  formatMetricValue,
+  getUsageCacheTokens,
+} from './filters';
+import type { UsageRankRow, UsageSummaryDelta, UsageSummaryMetrics, UsageTimelinePoint } from './types';
+
+export type UsageSummaryCardIcon = MetricSummaryCardIcon;
+
+export type UsageSummaryCardAccent = MetricSummaryCardAccent;
+
+export type UsageSummaryCardTone = MetricSummaryCardTone;
+
+export type UsageSummaryCard = MetricSummaryCardProps & {
+  showModelPriceAttention?: boolean;
+};
+
+type CommonSummaryContext = {
+  locale: string;
+  pricingUnavailable?: boolean;
+  t: TFunction;
+};
+
+type OverviewSummaryCardsInput = CommonSummaryContext & {
+  anomalyCount: number;
+  reasoningTokens: number;
+  summary: UsageSummaryMetrics;
+  summaryDelta: UsageSummaryDelta;
+};
+
+type TrendSummaryCardsInput = CommonSummaryContext & {
+  summaryDelta: UsageSummaryDelta;
+  timeline: UsageTimelinePoint[];
+};
+
+type EntitySummaryCardsInput = CommonSummaryContext & {
+  activeCount: number;
+  activeLabel: string;
+  activeMeta: string;
+  activeIcon: UsageSummaryCardIcon;
+  activeAccent: UsageSummaryCardAccent;
+  anomalyCount?: number;
+  anomalyLabel?: string;
+  summary: UsageSummaryMetrics;
+};
+
+type ModelSummaryCardsInput = CommonSummaryContext & {
+  modelRows: UsageRankRow[];
+  summary: UsageSummaryMetrics;
+};
+
+type ApiKeySummaryCardsInput = CommonSummaryContext & {
+  apiKeyRows: UsageRankRow[];
+  keyAnomalyCount: number;
+  summary: UsageSummaryMetrics;
+};
+
+type HeatmapSummaryCardsInput = CommonSummaryContext & {
+  summary: UsageSummaryMetrics;
+};
+
+type CredentialDetailCardsInput = CommonSummaryContext & {
+  row: UsageRankRow;
+};
+
+const formatCompactNumber = (value: number) => {
+  if (!Number.isFinite(value)) return '0';
+  if (Math.abs(value) >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}B`;
+  if (Math.abs(value) >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (Math.abs(value) >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
+  return String(Math.round(value));
+};
+
+const formatFullNumber = (value: number, locale: string) =>
+  new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(
+    Number.isFinite(value) ? value : 0
+  );
+
+const formatPercent = (value: number) =>
+  `${((Number.isFinite(value) ? value : 0) * 100).toFixed(1)}%`;
+
+const formatDelta = (value: number) => {
+  const sign = value > 0 ? '+' : '';
+  return `${sign}${(value * 100).toFixed(1)}%`;
+};
+
+const formatSecondValue = (seconds: number) => {
+  const fixed = seconds < 10 ? seconds.toFixed(2) : seconds.toFixed(1);
+  return fixed.replace(/\.0+$/, '').replace(/(\.\d*[1-9])0$/, '$1');
+};
+
+export const formatUsageDurationMs = (value: number | null | undefined) => {
+  if (value === null || value === undefined) return '-';
+
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) return '-';
+  if (parsed < 1000) return `${Math.round(parsed)}ms`;
+
+  return `${formatSecondValue(parsed / 1000)}s`;
+};
+
+const getMaxTimelinePoint = (
+  timeline: UsageTimelinePoint[],
+  valueOf: (point: UsageTimelinePoint) => number
+) =>
+  timeline.reduce<UsageTimelinePoint | null>((current, point) => {
+    if (!current) return point;
+    return valueOf(point) > valueOf(current) ? point : current;
+  }, null);
+
+const getMaxTimelineMs = (
+  timeline: UsageTimelinePoint[],
+  valueOf: (point: UsageTimelinePoint) => number | null
+) =>
+  timeline.reduce<number | null>((current, point) => {
+    const value = valueOf(point);
+    if (value === null || !Number.isFinite(value)) return current;
+    return current === null || value > current ? value : current;
+  }, null);
+
+const deltaMeta = (
+  summaryDelta: UsageSummaryDelta,
+  key: 'estimatedCost' | 'requestCount' | 'totalTokens',
+  t: TFunction,
+  fallback: string
+) =>
+  summaryDelta.hasComparison
+    ? `${formatDelta(summaryDelta[key])} ${t('usage_analytics.summary_vs_previous')}`
+    : fallback;
+
+export const buildUsageOverviewSummaryCards = ({
+  anomalyCount,
+  locale,
+  pricingUnavailable = false,
+  reasoningTokens,
+  summary,
+  summaryDelta,
+  t,
+}: OverviewSummaryCardsInput): UsageSummaryCard[] => {
+  const cacheTokens = getUsageCacheTokens(summary);
+  const totalTokens = Math.max(summary.totalTokens, 0);
+  const p95LatencyLabel =
+    summary.p95LatencyMs === null && summary.p95TtftMs !== null
+      ? t('usage_analytics.metric_p95_ttft')
+      : t('usage_analytics.metric_p95_latency');
+  const p95LatencyValue = summary.p95LatencyMs ?? summary.p95TtftMs;
+
+  return [
+    {
+      accent: 'blue',
+      fullLabel: t('usage_analytics.metric_request_count'),
+      icon: 'calls',
+      label: t('usage_analytics.metric_request_count'),
+      meta: deltaMeta(summaryDelta, 'requestCount', t, t('usage_analytics.summary_meta')),
+      value: formatMetricValue('requestCount', summary.requestCount),
+      valueTitle: formatFullNumber(summary.requestCount, locale),
+    },
+    {
+      accent: 'green',
+      fullLabel: t('usage_analytics.success_rate'),
+      icon: 'success',
+      label: t('usage_analytics.success_rate'),
+      meta: `${p95LatencyLabel} ${formatUsageDurationMs(p95LatencyValue)}`,
+      tone: summary.successRate >= 0.95 ? 'good' : summary.successRate >= 0.85 ? 'warn' : 'bad',
+      value: formatPercent(summary.successRate),
+    },
+    {
+      accent: 'red',
+      fullLabel: t('usage_analytics.metric_failure_count'),
+      icon: 'failure',
+      label: t('usage_analytics.metric_failure_count'),
+      meta: `${anomalyCount} ${t('usage_analytics.anomaly_points_title')}`,
+      tone: summary.failureCount > 0 ? 'bad' : 'good',
+      value: formatMetricValue('requestCount', summary.failureCount),
+      valueTitle: formatFullNumber(summary.failureCount, locale),
+    },
+    {
+      accent: 'amber',
+      fullLabel: t('usage_analytics.metric_estimated_cost'),
+      icon: 'cost',
+      label: t('usage_analytics.metric_estimated_cost'),
+      meta: pricingUnavailable
+        ? t('usage_analytics.pricing_unavailable_short')
+        : deltaMeta(summaryDelta, 'estimatedCost', t, t('usage_analytics.summary_cost_meta')),
+      value: formatCostMetricValue(summary.estimatedCost, pricingUnavailable),
+      valueTitle: pricingUnavailable
+        ? t('usage_analytics.pricing_unavailable_short')
+        : formatMetricValue('estimatedCost', summary.estimatedCost),
+      showModelPriceAttention: !pricingUnavailable,
+    },
+    {
+      accent: 'teal',
+      fullLabel: t('usage_analytics.metric_total_tokens'),
+      icon: 'tokens',
+      label: t('usage_analytics.metric_total_tokens'),
+      meta: `${t('usage_analytics.metric_reasoning_tokens')} ${formatCompactNumber(reasoningTokens)}`,
+      value: formatMetricValue('totalTokens', summary.totalTokens),
+      valueTitle: formatFullNumber(summary.totalTokens, locale),
+      variant: 'secondary',
+    },
+    {
+      accent: 'cyan',
+      fullLabel: t('usage_analytics.metric_input_tokens'),
+      icon: 'input',
+      label: t('usage_analytics.metric_input_tokens'),
+      meta: `${t('usage_analytics.share')} ${formatPercent(
+        totalTokens > 0 ? summary.inputTokens / totalTokens : 0
+      )}`,
+      value: formatMetricValue('totalTokens', summary.inputTokens),
+      valueTitle: formatFullNumber(summary.inputTokens, locale),
+      variant: 'secondary',
+    },
+    {
+      accent: 'blue',
+      fullLabel: t('usage_analytics.metric_output_tokens'),
+      icon: 'output',
+      label: t('usage_analytics.metric_output_tokens'),
+      meta: `${t('usage_analytics.share')} ${formatPercent(
+        totalTokens > 0 ? summary.outputTokens / totalTokens : 0
+      )}`,
+      value: formatMetricValue('totalTokens', summary.outputTokens),
+      valueTitle: formatFullNumber(summary.outputTokens, locale),
+      variant: 'secondary',
+    },
+    {
+      accent: 'teal',
+      fullLabel: t('usage_analytics.metric_cached_tokens'),
+      icon: 'cache',
+      label: t('usage_analytics.metric_cached_tokens'),
+      meta: `${t('usage_analytics.cache_read_rate')} ${formatPercent(computeCacheHitRate(summary))}`,
+      value: formatMetricValue('totalTokens', cacheTokens),
+      valueTitle: formatFullNumber(cacheTokens, locale),
+      variant: 'secondary',
+    },
+  ];
+};
+
+export const buildUsageTrendSummaryCards = ({
+  locale,
+  pricingUnavailable = false,
+  summaryDelta,
+  timeline,
+  t,
+}: TrendSummaryCardsInput): UsageSummaryCard[] => {
+  const peakRequestPoint = getMaxTimelinePoint(timeline, (point) => point.requestCount);
+  const peakFailurePoint = getMaxTimelinePoint(timeline, (point) => point.failureRate);
+  const peakP95Ms = getMaxTimelineMs(timeline, (point) => point.p95LatencyMs);
+  const averageBucketRequests =
+    timeline.length > 0
+      ? timeline.reduce((sum, point) => sum + point.requestCount, 0) / timeline.length
+      : 0;
+
+  return [
+    {
+      accent: 'blue',
+      icon: 'latency',
+      label: t('usage_analytics.trend_peak_request_bucket'),
+      meta: peakRequestPoint
+        ? `${formatCompactNumber(peakRequestPoint.requestCount)} ${t('usage_analytics.metric_request_count')}`
+        : '-',
+      value: peakRequestPoint?.label ?? '-',
+      valueTitle: peakRequestPoint
+        ? formatFullNumber(peakRequestPoint.requestCount, locale)
+        : undefined,
+    },
+    {
+      accent: 'blue',
+      icon: 'calls',
+      label: t('usage_analytics.trend_average_bucket_requests'),
+      meta: t('usage_analytics.summary_meta'),
+      value: formatCompactNumber(averageBucketRequests),
+    },
+    {
+      accent: 'blue',
+      icon: 'trend',
+      label: t('usage_analytics.trend_request_change'),
+      meta: t('usage_analytics.summary_vs_previous'),
+      value: summaryDelta.hasComparison ? formatDelta(summaryDelta.requestCount) : '-',
+    },
+    {
+      accent: 'teal',
+      icon: 'tokens',
+      label: t('usage_analytics.trend_token_change'),
+      meta: t('usage_analytics.summary_vs_previous'),
+      value: summaryDelta.hasComparison ? formatDelta(summaryDelta.totalTokens) : '-',
+    },
+    {
+      accent: 'amber',
+      icon: 'cost',
+      label: t('usage_analytics.trend_cost_change'),
+      meta: pricingUnavailable
+        ? t('usage_analytics.pricing_unavailable_short')
+        : t('usage_analytics.summary_vs_previous'),
+      value: pricingUnavailable
+        ? UNAVAILABLE_COST_DISPLAY
+        : summaryDelta.hasComparison
+          ? formatDelta(summaryDelta.estimatedCost)
+          : '-',
+      showModelPriceAttention: !pricingUnavailable,
+    },
+    {
+      accent: 'red',
+      icon: 'failure',
+      label: t('usage_analytics.trend_failure_peak'),
+      meta: peakFailurePoint?.label ?? '-',
+      tone: peakFailurePoint && peakFailurePoint.failureRate > 0 ? 'bad' : 'good',
+      value: peakFailurePoint ? formatPercent(peakFailurePoint.failureRate) : '-',
+    },
+    {
+      accent: 'amber',
+      icon: 'latency',
+      label: t('usage_analytics.trend_p95_peak'),
+      meta: t('usage_analytics.metric_p95_latency'),
+      value: formatUsageDurationMs(peakP95Ms),
+    },
+  ];
+};
+
+export const buildUsageEntitySummaryCards = ({
+  activeAccent,
+  activeCount,
+  activeIcon,
+  activeLabel,
+  activeMeta,
+  anomalyCount,
+  anomalyLabel,
+  locale,
+  pricingUnavailable = false,
+  summary,
+  t,
+}: EntitySummaryCardsInput): UsageSummaryCard[] => [
+  {
+    accent: activeAccent,
+    icon: activeIcon,
+    label: activeLabel,
+    meta: activeMeta,
+    value: formatCompactNumber(activeCount),
+    valueTitle: formatFullNumber(activeCount, locale),
+  },
+  {
+    accent: 'blue',
+    icon: 'calls',
+    label: t('usage_analytics.metric_request_count'),
+    meta: t('usage_analytics.summary_meta'),
+    value: formatMetricValue('requestCount', summary.requestCount),
+    valueTitle: formatFullNumber(summary.requestCount, locale),
+  },
+  {
+    accent: 'teal',
+    icon: 'tokens',
+    label: t('usage_analytics.metric_total_tokens'),
+    meta: t('usage_analytics.summary_meta'),
+    value: formatMetricValue('totalTokens', summary.totalTokens),
+    valueTitle: formatFullNumber(summary.totalTokens, locale),
+  },
+  {
+    accent: 'amber',
+    icon: 'cost',
+    label: t('usage_analytics.metric_estimated_cost'),
+    meta: pricingUnavailable
+      ? t('usage_analytics.pricing_unavailable_short')
+      : t('usage_analytics.summary_cost_meta'),
+    value: formatCostMetricValue(summary.estimatedCost, pricingUnavailable),
+    showModelPriceAttention: !pricingUnavailable,
+  },
+  {
+    accent: anomalyCount === undefined ? 'amber' : 'red',
+    icon: anomalyCount === undefined ? 'cost' : 'anomaly',
+    label:
+      anomalyCount === undefined
+        ? t('usage_analytics.metric_average_cost_per_call')
+        : (anomalyLabel ?? t('usage_analytics.anomaly_points_title')),
+    meta:
+      anomalyCount === undefined && pricingUnavailable
+        ? t('usage_analytics.pricing_unavailable_short')
+        : t('usage_analytics.summary_meta'),
+    tone: anomalyCount && anomalyCount > 0 ? 'bad' : undefined,
+    value:
+      anomalyCount === undefined
+        ? formatCostMetricValue(summary.averageCostPerCall, pricingUnavailable)
+        : formatCompactNumber(anomalyCount),
+  },
+];
+
+export const buildUsageModelSummaryCards = ({
+  locale,
+  modelRows,
+  pricingUnavailable = false,
+  summary,
+  t,
+}: ModelSummaryCardsInput): UsageSummaryCard[] => {
+  const topModel = modelRows[0];
+  const costedModelCount = modelRows.filter((row) => row.estimatedCost > 0).length;
+  const lowestSuccessModel = modelRows
+    .filter((row) => row.requestCount > 0)
+    .reduce<UsageRankRow | null>(
+      (current, row) => (!current || row.successRate < current.successRate ? row : current),
+      null
+    );
+  const longTailShare = modelRows
+    .filter((row) => row.share < USAGE_MODEL_LONG_TAIL_SHARE)
+    .reduce((sum, row) => sum + row.share, 0);
+  return [
+    {
+      accent: 'teal',
+      icon: 'model',
+      label: t('usage_analytics.active_models'),
+      meta: t('usage_analytics.summary_meta'),
+      value: formatCompactNumber(modelRows.length),
+      valueTitle: formatFullNumber(modelRows.length, locale),
+    },
+    {
+      accent: 'amber',
+      icon: 'cost',
+      label: t('usage_analytics.model_top_cost_share'),
+      meta: pricingUnavailable
+        ? t('usage_analytics.pricing_unavailable_short')
+        : topModel
+          ? topModel.label
+          : t('usage_analytics.summary_meta'),
+      tone:
+        !pricingUnavailable &&
+        topModel &&
+        costedModelCount >= 2 &&
+        topModel.share >= USAGE_MODEL_TOP_SHARE_THRESHOLD
+          ? 'warn'
+          : undefined,
+      value: pricingUnavailable
+        ? UNAVAILABLE_COST_DISPLAY
+        : topModel
+          ? formatPercent(topModel.share)
+          : '-',
+    },
+    {
+      accent: 'red',
+      icon: 'failure',
+      label: t('usage_analytics.model_lowest_success'),
+      meta: lowestSuccessModel ? lowestSuccessModel.label : t('usage_analytics.summary_meta'),
+      tone: lowestSuccessModel
+        ? lowestSuccessModel.successRate < USAGE_SUCCESS_RATE_WATCH_THRESHOLD
+          ? 'bad'
+          : 'good'
+        : undefined,
+      value: lowestSuccessModel ? formatPercent(lowestSuccessModel.successRate) : '-',
+    },
+    {
+      accent: 'blue',
+      icon: 'trend',
+      label: t('usage_analytics.model_long_tail_share'),
+      meta: pricingUnavailable
+        ? t('usage_analytics.pricing_unavailable_short')
+        : t('usage_analytics.model_long_tail_meta'),
+      value: pricingUnavailable ? UNAVAILABLE_COST_DISPLAY : formatPercent(longTailShare),
+    },
+    {
+      accent: 'amber',
+      icon: 'cost',
+      label: t('usage_analytics.metric_estimated_cost'),
+      meta: pricingUnavailable
+        ? t('usage_analytics.pricing_unavailable_short')
+        : t('usage_analytics.summary_cost_meta'),
+      value: formatCostMetricValue(summary.estimatedCost, pricingUnavailable),
+      showModelPriceAttention: !pricingUnavailable,
+    },
+  ];
+};
+
+export const buildUsageApiKeySummaryCards = ({
+  apiKeyRows,
+  keyAnomalyCount,
+  locale,
+  pricingUnavailable = false,
+  summary,
+  t,
+}: ApiKeySummaryCardsInput): UsageSummaryCard[] => {
+  const topKey = apiKeyRows[0];
+  const costedKeyCount = apiKeyRows.filter((row) => row.estimatedCost > 0).length;
+  const lowestSuccessKey = apiKeyRows
+    .filter((row) => row.requestCount > 0)
+    .reduce<UsageRankRow | null>(
+      (current, row) => (!current || row.successRate < current.successRate ? row : current),
+      null
+    );
+  return [
+    {
+      accent: 'blue',
+      icon: 'key',
+      label: t('usage_analytics.active_api_keys'),
+      meta: t('usage_analytics.summary_meta'),
+      value: formatCompactNumber(apiKeyRows.length),
+      valueTitle: formatFullNumber(apiKeyRows.length, locale),
+    },
+    {
+      accent: 'amber',
+      icon: 'cost',
+      label: t('usage_analytics.api_key_top_cost_share'),
+      meta: pricingUnavailable
+        ? t('usage_analytics.pricing_unavailable_short')
+        : topKey
+          ? topKey.label
+          : t('usage_analytics.summary_meta'),
+      tone:
+        !pricingUnavailable &&
+        topKey &&
+        costedKeyCount >= 2 &&
+        topKey.share >= USAGE_MODEL_TOP_SHARE_THRESHOLD
+          ? 'warn'
+          : undefined,
+      value: pricingUnavailable
+        ? UNAVAILABLE_COST_DISPLAY
+        : topKey
+          ? formatPercent(topKey.share)
+          : '-',
+    },
+    {
+      accent: 'red',
+      icon: 'failure',
+      label: t('usage_analytics.api_key_lowest_success'),
+      meta: lowestSuccessKey ? lowestSuccessKey.label : t('usage_analytics.summary_meta'),
+      tone: lowestSuccessKey
+        ? lowestSuccessKey.successRate < USAGE_SUCCESS_RATE_WATCH_THRESHOLD
+          ? 'bad'
+          : 'good'
+        : undefined,
+      value: lowestSuccessKey ? formatPercent(lowestSuccessKey.successRate) : '-',
+    },
+    {
+      accent: 'cyan',
+      icon: 'cost',
+      label: t('usage_analytics.metric_average_cost_per_call'),
+      meta: pricingUnavailable
+        ? t('usage_analytics.pricing_unavailable_short')
+        : t('usage_analytics.summary_cost_meta'),
+      value: formatCostMetricValue(summary.averageCostPerCall, pricingUnavailable),
+      showModelPriceAttention: !pricingUnavailable,
+    },
+    {
+      accent: 'red',
+      icon: 'anomaly',
+      label: t('usage_analytics.anomaly_keys'),
+      meta: t('usage_analytics.summary_meta'),
+      tone: keyAnomalyCount > 0 ? 'bad' : undefined,
+      value: formatCompactNumber(keyAnomalyCount),
+    },
+  ];
+};
+
+export const buildUsageHeatmapSummaryCards = ({
+  locale,
+  pricingUnavailable = false,
+  summary,
+  t,
+}: HeatmapSummaryCardsInput): UsageSummaryCard[] => [
+  {
+    accent: 'blue',
+    icon: 'calls',
+    label: t('usage_analytics.metric_request_count'),
+    meta: t('usage_analytics.summary_meta'),
+    value: formatMetricValue('requestCount', summary.requestCount),
+    valueTitle: formatFullNumber(summary.requestCount, locale),
+  },
+  {
+    accent: 'teal',
+    icon: 'tokens',
+    label: t('usage_analytics.metric_total_tokens'),
+    meta: t('usage_analytics.summary_meta'),
+    value: formatMetricValue('totalTokens', summary.totalTokens),
+    valueTitle: formatFullNumber(summary.totalTokens, locale),
+  },
+  {
+    accent: 'amber',
+    icon: 'cost',
+    label: t('usage_analytics.metric_estimated_cost'),
+    meta: pricingUnavailable
+      ? t('usage_analytics.pricing_unavailable_short')
+      : t('usage_analytics.summary_cost_meta'),
+    value: pricingUnavailable ? UNAVAILABLE_COST_DISPLAY : formatUsageUsd(summary.estimatedCost),
+    showModelPriceAttention: !pricingUnavailable,
+  },
+  {
+    accent: 'red',
+    icon: 'failure',
+    label: t('usage_analytics.failure_rate'),
+    meta: `${t('usage_analytics.metric_failure_count')} ${formatCompactNumber(summary.failureCount)}`,
+    tone: summary.failureCount > 0 ? 'bad' : 'good',
+    value: formatPercent(
+      summary.requestCount > 0 ? summary.failureCount / summary.requestCount : 0
+    ),
+  },
+];
+
+export const buildCredentialDetailCards = ({
+  locale,
+  pricingUnavailable = false,
+  row,
+  t,
+}: CredentialDetailCardsInput): UsageSummaryCard[] => {
+  const averageCost = row.requestCount > 0 ? row.estimatedCost / row.requestCount : 0;
+  const averageTokens = row.requestCount > 0 ? row.totalTokens / row.requestCount : 0;
+  const failureRate = row.requestCount > 0 ? row.failureCount / row.requestCount : 0;
+  const cacheRate = computeRowCacheHitRate(row);
+  const lastSeenLabel = row.lastSeenMs
+    ? new Intl.DateTimeFormat(locale, {
+        day: '2-digit',
+        hour: '2-digit',
+        hour12: false,
+        minute: '2-digit',
+        month: '2-digit',
+      }).format(new Date(row.lastSeenMs))
+    : '-';
+
+  return [
+    {
+      accent: 'blue',
+      icon: 'calls',
+      label: t('usage_analytics.metric_request_count'),
+      meta: `${t('usage_analytics.metric_total_tokens')} ${formatCompactNumber(row.totalTokens)}`,
+      value: formatCompactNumber(row.requestCount),
+      valueTitle: formatFullNumber(row.requestCount, locale),
+    },
+    {
+      accent: 'amber',
+      icon: 'cost',
+      label: t('usage_analytics.average_cost'),
+      meta: `${t('usage_analytics.metric_estimated_cost')} ${formatCostMetricValue(
+        row.estimatedCost,
+        pricingUnavailable
+      )}`,
+      value: formatCostMetricValue(averageCost, pricingUnavailable),
+      showModelPriceAttention: !pricingUnavailable,
+    },
+    {
+      accent: 'teal',
+      icon: 'tokens',
+      label: t('usage_analytics.average_tokens_per_request'),
+      meta: `${t('usage_analytics.cache_read_rate')} ${formatPercent(cacheRate)}`,
+      value: formatCompactNumber(averageTokens),
+      valueTitle: formatFullNumber(averageTokens, locale),
+    },
+    {
+      accent: 'cyan',
+      icon: 'cache',
+      label: t('usage_analytics.cache_read_rate'),
+      meta: `${t('usage_analytics.metric_cached_tokens')} ${formatCompactNumber(getUsageCacheTokens(row))}`,
+      value: formatPercent(cacheRate),
+    },
+    {
+      accent: 'green',
+      icon: 'success',
+      label: t('usage_analytics.success_rate'),
+      meta: `${t('usage_analytics.metric_failure_count')} ${formatCompactNumber(row.failureCount)}`,
+      tone:
+        row.requestCount > 0 && row.successRate < USAGE_SUCCESS_RATE_WATCH_THRESHOLD
+          ? 'bad'
+          : 'good',
+      value: formatPercent(row.successRate),
+    },
+    {
+      accent: 'red',
+      icon: 'failure',
+      label: t('usage_analytics.metric_failure_count'),
+      meta: `${t('usage_analytics.failure_rate')} ${formatPercent(failureRate)}`,
+      tone: row.failureCount > 0 ? 'bad' : 'good',
+      value: formatCompactNumber(row.failureCount),
+    },
+    {
+      accent: 'blue',
+      icon: 'latency',
+      label: t('usage_analytics.metric_average_latency'),
+      meta:
+        row.averageLatencyMs === null || row.averageLatencyMs === undefined
+          ? t('usage_analytics.summary_meta')
+          : t('usage_analytics.summary_meta'),
+      value: formatUsageDurationMs(row.averageLatencyMs),
+    },
+    {
+      accent: 'cyan',
+      icon: 'trend',
+      label: t('usage_analytics.credential_last_seen'),
+      meta: t('usage_analytics.credential_last_seen_meta'),
+      value: lastSeenLabel,
+      valueTitle: row.lastSeenMs
+        ? new Intl.DateTimeFormat(locale, {
+            day: '2-digit',
+            hour: '2-digit',
+            hour12: false,
+            minute: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+          }).format(new Date(row.lastSeenMs))
+        : '-',
+    },
+  ];
+};

@@ -18,6 +18,7 @@ type ModelTokens struct {
 	ContextThresholdTokens  int64
 	InputTokens             int64
 	OutputTokens            int64
+	ReasoningTokens         int64
 	CachedTokens            int64
 	CacheReadTokens         int64
 	CacheCreationTokens     int64
@@ -51,10 +52,15 @@ func costForPriceWithLegacyLongContext(modelName string, tokens ModelTokens, pri
 	if isGPT56Model(modelName) {
 		price = enrichGPT56BasePrice(modelName, price)
 	}
+	billableReasoningTokens := int64(0)
+	if isGeminiModel(modelName) {
+		billableReasoningTokens = maxInt64(tokens.ReasoningTokens, 0)
+	}
 	if effectivePrice, ok := activeContextPrice(tokens, price); ok {
 		return costForSegment(
 			maxInt64(tokens.InputTokens, 0),
 			maxInt64(tokens.OutputTokens, 0),
+			billableReasoningTokens,
 			maxInt64(tokens.CachedTokens, 0),
 			maxInt64(tokens.CacheReadTokens, 0),
 			maxInt64(tokens.CacheCreationTokens, 0),
@@ -69,6 +75,7 @@ func costForPriceWithLegacyLongContext(modelName string, tokens ModelTokens, pri
 	return costForSegment(
 		maxInt64(tokens.InputTokens, 0),
 		maxInt64(tokens.OutputTokens, 0),
+		billableReasoningTokens,
 		maxInt64(tokens.CachedTokens, 0),
 		maxInt64(tokens.CacheReadTokens, 0),
 		maxInt64(tokens.CacheCreationTokens, 0),
@@ -94,6 +101,7 @@ func costForLongContextModel(tokens ModelTokens, price model.ModelPrice) float64
 	shortCost := costForSegment(
 		inputTokens-longInputTokens,
 		outputTokens-longOutputTokens,
+		0,
 		cachedTokens-longCachedTokens,
 		cacheReadTokens-longCacheReadTokens,
 		cacheCreationTokens-longCacheCreationTokens,
@@ -104,6 +112,7 @@ func costForLongContextModel(tokens ModelTokens, price model.ModelPrice) float64
 	longCost := costForSegment(
 		longInputTokens,
 		longOutputTokens,
+		0,
 		longCachedTokens,
 		longCacheReadTokens,
 		longCacheCreationTokens,
@@ -117,6 +126,7 @@ func costForLongContextModel(tokens ModelTokens, price model.ModelPrice) float64
 func costForSegment(
 	inputTokens int64,
 	outputTokens int64,
+	reasoningTokens int64,
 	cachedTokens int64,
 	cacheReadTokens int64,
 	cacheCreationTokens int64,
@@ -139,7 +149,7 @@ func costForSegment(
 		float64(cachedTokens)*price.Cache*inputMultiplier/PerMillion +
 		float64(cacheReadTokens)*cacheReadPrice*inputMultiplier/PerMillion +
 		float64(cacheCreationTokens)*cacheCreationPrice*inputMultiplier/PerMillion +
-		float64(outputTokens)*price.Completion*outputMultiplier/PerMillion
+		float64(outputTokens+reasoningTokens)*price.Completion*outputMultiplier/PerMillion
 }
 
 // ServiceTierMultiplier returns the OpenAI Priority processing multiplier for
@@ -187,6 +197,14 @@ func CostForModelWithServiceTier(modelName string, serviceTier string, tokens Mo
 // Callers should pass resolved/upstream model first, followed by the requested
 // display model or alias as a price fallback.
 func CostForModelCandidatesWithServiceTier(modelNames []string, serviceTier string, tokens ModelTokens, prices map[string]model.ModelPrice) float64 {
+	cost, _ := CostForModelCandidatesWithServiceTierMatched(modelNames, serviceTier, tokens, prices)
+	return cost
+}
+
+// CostForModelCandidatesWithServiceTierMatched computes the cost like
+// CostForModelCandidatesWithServiceTier and reports whether any candidate or
+// built-in model price matched.
+func CostForModelCandidatesWithServiceTierMatched(modelNames []string, serviceTier string, tokens ModelTokens, prices map[string]model.ModelPrice) (float64, bool) {
 	seen := map[string]bool{}
 	candidates := make([]string, 0, len(modelNames))
 	for _, modelName := range modelNames {
@@ -203,7 +221,7 @@ func CostForModelCandidatesWithServiceTier(modelNames []string, serviceTier stri
 	}
 	if pricingModel := strings.TrimSpace(tokens.PricingModel); pricingModel != "" {
 		if price, ok := prices[pricingModel]; ok {
-			return costForPriceWithServiceTier(behaviorModel, serviceTier, tokens, price)
+			return costForPriceWithServiceTier(behaviorModel, serviceTier, tokens, price), true
 		}
 	}
 	for _, modelName := range candidates {
@@ -211,16 +229,16 @@ func CostForModelCandidatesWithServiceTier(modelNames []string, serviceTier stri
 		if !ok {
 			continue
 		}
-		return costForPriceWithServiceTier(behaviorModel, serviceTier, tokens, price)
+		return costForPriceWithServiceTier(behaviorModel, serviceTier, tokens, price), true
 	}
 	for _, modelName := range candidates {
 		price, ok := officialGPT56Price(modelName)
 		if !ok {
 			continue
 		}
-		return costForPriceWithServiceTier(behaviorModel, serviceTier, tokens, price)
+		return costForPriceWithServiceTier(behaviorModel, serviceTier, tokens, price), true
 	}
-	return 0
+	return 0, false
 }
 
 // SumCost folds CostForModel over a slice of (model, tokens) tuples.
@@ -259,6 +277,11 @@ func isModelFamily(modelName string, family string) bool {
 
 func isGPT56Model(modelName string) bool {
 	return isModelFamily(modelName, "gpt-5.6")
+}
+
+func isGeminiModel(modelName string) bool {
+	slug := normalizedModelSlug(modelName)
+	return strings.HasPrefix(slug, "gemini") || strings.Contains(slug, "gemini-")
 }
 
 func supportsLongContextPremium(modelName string) bool {

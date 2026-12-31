@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "runId": "cpamp-fresh-adoption-resource-network-arm64-686e9a7ebd18",
+  "caseRef": "fresh-network-client-api-keys-read",
+  "platform": "linux/arm64",
+  "sourceClass": "network_existing",
+  "consumerImplementationSha256": "1049afe0e9bd10af803d6525cfb60e62c8e9403a036b780191eaf19b39438874",
+  "readVerified": true,
+  "clientKeyCount": 133,
+  "resourceCounts": {
+    "client-api-keys": 133,
+    "cpa-auth-files": 2,
+    "cpa-config-routing": 23,
+    "provider-state-api-keys": 5
+  },
+  "managementGeneration": "v8"
+}

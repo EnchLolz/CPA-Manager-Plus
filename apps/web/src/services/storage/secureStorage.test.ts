@@ -1,131 +1,142 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-type StorageLike = {
-  getItem: (key: string) => string | null;
-  setItem: (key: string, value: string) => void;
-  removeItem: (key: string) => void;
-  clear: () => void;
-};
-
-const createMemoryStorage = (): StorageLike => {
-  const store = new Map<string, string>();
-  return {
-    getItem: (key) => (store.has(key) ? (store.get(key) as string) : null),
-    setItem: (key, value) => {
-      store.set(key, value);
-    },
-    removeItem: (key) => {
-      store.delete(key);
-    },
-    clear: () => {
-      store.clear();
-    },
-  };
-};
-
-describe('secureStorage / obfuscatedStorage', () => {
-  let storage: StorageLike;
+describe('legacy plaintext storage migration', () => {
+  let values: Map<string, string>;
+  let write: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
     vi.resetModules();
-    storage = createMemoryStorage();
-    vi.stubGlobal('localStorage', storage);
-    vi.stubGlobal('window', {
-      location: {
-        host: 'localhost:8317',
-      },
+    values = new Map();
+    write = vi.fn((key: string, value: string) => values.set(key, value));
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: write,
+      removeItem: (key: string) => values.delete(key),
+      clear: () => values.clear(),
     });
+    vi.stubGlobal('window', { location: { host: 'cpa.local:8317' } });
     vi.stubGlobal('navigator', {
-      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/120.0.0.0',
     });
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
-  it('writes new items using enc::v2:: prefix and reads them back correctly', async () => {
-    const { obfuscatedStorage } = await import('./secureStorage');
-
-    obfuscatedStorage.setItem('test-key', { user: 'admin', quota: 100 });
-    const raw = storage.getItem('test-key');
-
-    expect(raw).toBeTruthy();
-    expect(raw!.startsWith('enc::v2::')).toBe(true);
-
-    const retrieved = obfuscatedStorage.getItem<{ user: string; quota: number }>('test-key');
-    expect(retrieved).toEqual({ user: 'admin', quota: 100 });
-  });
-
-  it('reads historical enc::v1:: items without corrupting them', async () => {
-    // Manually place a v1 ciphertext
-    // Key derived with salt + host + ua
-    // Placed directly in raw storage
-    const v1Raw =
+  it('preserves historical v1 bytes and decoded values without writes', async () => {
+    const ciphertext =
       'enc::v1::GE4IXRkwDgscD1tSAVkDFVhaRllKEksPGhEEQUlMXENWRUleDhEPTwsKDgQCTnNWSBVGbxsfGhhBAEtYR14NQygYTlFWTEIfB1VHZA0GAAhFIxUKQSNxXQ==';
-    storage.setItem('legacy-key', v1Raw);
-
-    // With matching UA and host (configured in beforeEach):
-    // Host in fixture was cpa.local:8317
-    vi.stubGlobal('window', {
-      location: { host: 'cpa.local:8317' },
-    });
-    vi.stubGlobal('navigator', {
-      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/120.0.0.0',
-    });
-    vi.resetModules();
-    const { obfuscatedStorage: reloadedStorage } = await import('./secureStorage');
-
-    const result = reloadedStorage.getItem<{ apiBase: string; managementKey: string }>('legacy-key');
-    expect(result).toEqual({
+    values.set('legacy', ciphertext);
+    const { obfuscatedStorage } = await import('./secureStorage');
+    obfuscatedStorage.migratePlaintextKeys(['legacy', 'legacy']);
+    obfuscatedStorage.migratePlaintextKeys(['legacy']);
+    expect(values.get('legacy')).toBe(ciphertext);
+    expect(write).not.toHaveBeenCalled();
+    expect(obfuscatedStorage.getItem('legacy')).toEqual({
       apiBase: 'http://cpa.local:8317',
       managementKey: 'test-admin-key-888-long-credential',
     });
   });
 
-  describe('migratePlaintextKeys', () => {
-    it('does not double-obfuscate enc::v2:: values', async () => {
-      const { obfuscatedStorage } = await import('./secureStorage');
-
-      obfuscatedStorage.setItem('apiBase', 'http://cpa.local:8317');
-      const rawBefore = storage.getItem('apiBase');
-      expect(rawBefore!.startsWith('enc::v2::')).toBe(true);
-
-      obfuscatedStorage.migratePlaintextKeys(['apiBase']);
-      const rawAfter = storage.getItem('apiBase');
-
-      // Byte-for-byte identical, never double-obfuscated
-      expect(rawAfter).toBe(rawBefore);
-    });
-
-    it('does not rewrite existing enc::v1:: values during plaintext migration', async () => {
-      const { obfuscatedStorage } = await import('./secureStorage');
-
-      const v1Value = 'enc::v1::some-existing-v1-ciphertext';
-      storage.setItem('managementKey', v1Value);
-
-      obfuscatedStorage.migratePlaintextKeys(['managementKey']);
-      const rawAfter = storage.getItem('managementKey');
-
-      expect(rawAfter).toBe(v1Value);
-    });
-
-    it('migrates unencrypted plaintext keys to enc::v2::', async () => {
-      const { obfuscatedStorage } = await import('./secureStorage');
-
-      storage.setItem('plainKey', JSON.stringify({ token: 'abc' }));
-      obfuscatedStorage.migratePlaintextKeys(['plainKey']);
-
-      const raw = storage.getItem('plainKey');
-      expect(raw!.startsWith('enc::v2::')).toBe(true);
-
-      const parsed = obfuscatedStorage.getItem<{ token: string }>('plainKey');
-      expect(parsed).toEqual({ token: 'abc' });
-    });
+  it('preserves all v2 session keys through repeated migration and module reload with another UA', async () => {
+    const { obfuscateData } = await import('@/utils/encryption');
+    const decoded = {
+      apiBase: 'http://cpa.local:8317',
+      apiUrl: 'http://fallback.local:8317',
+      managementKey: 'FAKE-management-key',
+    };
+    for (const [key, value] of Object.entries(decoded)) {
+      values.set(key, obfuscateData(JSON.stringify(value)));
+    }
+    const originals = new Map(values);
+    const { obfuscatedStorage } = await import('./secureStorage');
+    obfuscatedStorage.migratePlaintextKeys([...Object.keys(decoded), 'managementKey']);
+    vi.resetModules();
+    vi.stubGlobal('navigator', { userAgent: 'Firefox/130.0' });
+    const { obfuscatedStorage: reloaded } = await import('./secureStorage');
+    reloaded.migratePlaintextKeys(Object.keys(decoded));
+    expect(values).toEqual(originals);
+    expect(write).not.toHaveBeenCalled();
+    for (const [key, value] of Object.entries(decoded)) {
+      expect(reloaded.getItem(key)).toBe(value);
+    }
   });
 
-  it('exposes secureStorage alias pointing to obfuscatedStorage', async () => {
-    const { secureStorage, obfuscatedStorage } = await import('./secureStorage');
+  it.each([
+    ['bare string', 'FAKE-plain-key', 'FAKE-plain-key'],
+    ['JSON string', '"http://cpa.local:8317"', 'http://cpa.local:8317'],
+    ['object', '{"enabled":true,"count":2}', { enabled: true, count: 2 }],
+    ['false', 'false', false],
+    ['zero', '0', 0],
+  ])('migrates %s once and remains idempotent', async (_name, raw, expected) => {
+    values.set('legacy', raw as string);
+    const { obfuscatedStorage } = await import('./secureStorage');
+    obfuscatedStorage.migratePlaintextKeys(['legacy', 'legacy']);
+    const migrated = values.get('legacy');
+    expect(migrated).toMatch(/^enc::v2::/);
+    expect(obfuscatedStorage.getItem('legacy')).toEqual(expected);
+    obfuscatedStorage.migratePlaintextKeys(['legacy']);
+    expect(values.get('legacy')).toBe(migrated);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not write absent, empty, unrelated, or recognized malformed values', async () => {
+    values.set('empty', '');
+    values.set('unrelated', 'keep-me');
+    values.set('bad-v1', 'enc::v1::%%%');
+    values.set('bad-v2', 'enc::v2::%%%');
+    const originals = new Map(values);
+    const { obfuscatedStorage } = await import('./secureStorage');
+    obfuscatedStorage.migratePlaintextKeys(['absent', 'empty', 'bad-v1', 'bad-v2']);
+    expect(values).toEqual(originals);
+    expect(write).not.toHaveBeenCalled();
+    // Format recognition does not establish that malformed data is usable or authenticated.
+  });
+
+  it('retains the storage alias and the existing option semantics', async () => {
+    const { obfuscatedStorage, secureStorage } = await import('./secureStorage');
     expect(secureStorage).toBe(obfuscatedStorage);
+    secureStorage.setItem('plain', false, { encrypt: false });
+    expect(values.get('plain')).toBe('false');
+    expect(secureStorage.getItem('plain', { encrypt: false })).toBe(false);
+    secureStorage.setItem('encoded', 'FAKE-key', { encrypt: true });
+    expect(values.get('encoded')).toMatch(/^enc::v2::/);
+    expect(secureStorage.getItem('encoded', { encrypt: true })).toBe('FAKE-key');
+  });
+
+  it('reads historical CPAMP |v2| enc::v2:: values and migrates them in-place to CPAMC enc::v2:: format', async () => {
+    const host = 'cpa.local:8317';
+    const payload = { state: { apiBase: `http://${host}`, managementKey: 'secret-key' }, version: 0 };
+    const rawJson = JSON.stringify(payload);
+    const legacyKeyBytes = new TextEncoder().encode(`cli-proxy-api-webui::secure-storage|v2|${host}`);
+    const rawBytes = new TextEncoder().encode(rawJson);
+    const legacyCiphertext =
+      'enc::v2::' +
+      btoa(String.fromCharCode(...rawBytes.map((byte, idx) => byte ^ legacyKeyBytes[idx % legacyKeyBytes.length])));
+
+    // Dynamic import required after vi.resetModules() + stubbed localStorage.
+    const { obfuscateData, deobfuscateData } = await import('@/utils/encryption');
+    const currentCiphertext = obfuscateData(JSON.stringify({ apiBase: `http://${host}` }));
+    values.set('cli-proxy-auth', legacyCiphertext);
+    values.set('already-cpamc', currentCiphertext);
+    values.set('bad-v2', 'enc::v2::%%%');
+
+    // Dynamic import required after vi.resetModules() + stubbed localStorage.
+    const { obfuscatedStorage } = await import('./secureStorage');
+    // Transparent fallback read before migration.
+    expect(obfuscatedStorage.getItem('cli-proxy-auth')).toEqual(payload);
+
+    obfuscatedStorage.migrateLegacyCPAMPV2Keys(['cli-proxy-auth', 'already-cpamc', 'bad-v2', 'missing']);
+    // Second pass is idempotent.
+    obfuscatedStorage.migrateLegacyCPAMPV2Keys(['cli-proxy-auth', 'already-cpamc']);
+
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(values.get('already-cpamc')).toBe(currentCiphertext);
+    expect(values.get('bad-v2')).toBe('enc::v2::%%%');
+    const migrated = values.get('cli-proxy-auth')!;
+    expect(migrated).not.toBe(legacyCiphertext);
+    expect(JSON.parse(deobfuscateData(migrated))).toEqual(payload);
   });
 });

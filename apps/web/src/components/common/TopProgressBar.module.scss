@@ -1,0 +1,43 @@
+.progressBar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--primary-color) 12%, transparent);
+}
+
+.bar {
+  display: block;
+  width: 38%;
+  height: 100%;
+  border-radius: var(--app-radius-pill);
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--primary-color) 50%, transparent),
+    var(--primary-color),
+    var(--color-primary)
+  );
+  animation: topProgressSlide 1.1s ease-in-out infinite;
+}
+
+@keyframes topProgressSlide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bar {
+    width: 100%;
+    transform: none;
+    animation: none;
+    opacity: 0.9;
+  }
+}

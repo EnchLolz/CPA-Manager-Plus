@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"strconv"
 	"strings"
@@ -16,18 +17,22 @@ import (
 
 const (
 	callerAuthMaxFailures         = 3
-	callerAuthFailureWindow       = 3*time.Hour + 15*time.Minute
+	callerAuthBlockDuration       = 3*time.Hour + 15*time.Minute
 	maxAuthFileFieldsRequestBytes = int64(10 * 1024 * 1024)
 )
 
 var (
-	errUnexpectedUpstreamInformationalResponse = errors.New("unexpected upstream informational response")
-	errUnsupportedAuthFileContentEncoding      = errors.New("unsupported auth file content encoding")
+	errUpstreamInformationalStatus = errors.New("upstream returned unexpected informational status")
+	errCallerAuthThrottled         = errors.New("too many failed plugin management authentication attempts")
+	errUnsupportedContentEncoding  = errors.New("unsupported Content-Encoding on guarded mutation request")
 )
 
 // noInformationalResponseWriter buffers response headers until a final (>= 200)
-// status is committed, silently dropping 1xx informational responses without
-// clearing outer headers or exposing Hijack/Unwrap for protocol switching.
+// status code is written, dropping any 1xx informational responses (such as
+// 100/102/103 emitted via httputil.ReverseProxy's Got1xxResponse hook) without
+// mutating or clearing headers already staged on dst. It intentionally does not
+// implement http.Hijacker or Unwrap so protocol upgrades cannot hijack the
+// downstream connection.
 type noInformationalResponseWriter struct {
 	dst       http.ResponseWriter
 	staged    http.Header
@@ -48,33 +53,17 @@ func (w *noInformationalResponseWriter) Header() http.Header {
 	return w.staged
 }
 
-func (w *noInformationalResponseWriter) WriteHeader(statusCode int) {
-	if statusCode >= 100 && statusCode < 200 {
-		clear(w.staged)
-		return
-	}
+func (w *noInformationalResponseWriter) WriteHeader(code int) {
 	if w.committed {
 		return
 	}
-	w.committed = true
-	dstHeader := w.dst.Header()
-	for key, values := range w.staged {
-		if strings.EqualFold(key, "Vary") {
-			for _, value := range values {
-				if !headerContainsValue(dstHeader.Values("Vary"), value) {
-					dstHeader.Add("Vary", value)
-				}
-			}
-			continue
-		}
-		if values == nil {
-			dstHeader[key] = nil
-			continue
-		}
-		dstHeader[key] = append([]string(nil), values...)
+	if code >= 100 && code < 200 {
+		clear(w.staged)
+		return
 	}
-	clear(w.staged)
-	w.dst.WriteHeader(statusCode)
+	mergeStagedResponseHeaders(w.dst.Header(), w.staged)
+	w.committed = true
+	w.dst.WriteHeader(code)
 }
 
 func (w *noInformationalResponseWriter) Write(p []byte) (int, error) {
@@ -103,99 +92,119 @@ func (w *noInformationalResponseWriter) EnableFullDuplex() error {
 	return http.NewResponseController(w.dst).EnableFullDuplex()
 }
 
-func headerContainsValue(existing []string, candidate string) bool {
-	trimmedCandidate := strings.TrimSpace(candidate)
-	for _, value := range existing {
-		if strings.EqualFold(strings.TrimSpace(value), trimmedCandidate) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasHeaderCaseInsensitive(header http.Header, name string) bool {
-	for key := range header {
-		if strings.EqualFold(key, name) {
-			return true
-		}
-	}
-	return false
-}
-
-// sanitizeInboundProxyRequest clears inbound Te headers and Trailers on a
-// shallow copy before httputil.ReverseProxy inspects the original request
-// headers (avoiding stdlib Te: trailers re-propagation).
-func sanitizeInboundProxyRequest(r *http.Request) *http.Request {
-	if r == nil {
-		return nil
-	}
-	if !hasHeaderCaseInsensitive(r.Header, "Te") && len(r.Trailer) == 0 {
-		return r
-	}
-	cloned := *r
-	cloned.Header = r.Header.Clone()
-	deleteHeaderCaseInsensitive(cloned.Header, "Te")
-	cloned.Trailer = nil
-	return &cloned
-}
-
-func stripUpstreamCORSHeaders(header http.Header) {
-	if header == nil {
+func mergeStagedResponseHeaders(dst, staged http.Header) {
+	if dst == nil || len(staged) == 0 {
 		return
 	}
-	for _, name := range []string{
-		"Access-Control-Allow-Origin",
-		"Access-Control-Allow-Credentials",
-		"Access-Control-Allow-Headers",
-		"Access-Control-Allow-Methods",
-		"Access-Control-Expose-Headers",
-		"Access-Control-Max-Age",
-	} {
-		deleteHeaderCaseInsensitive(header, name)
+	seenVary := make(map[string]struct{})
+	for _, raw := range dst.Values("Vary") {
+		for _, part := range strings.Split(raw, ",") {
+			token := strings.ToLower(strings.TrimSpace(part))
+			if token != "" {
+				seenVary[token] = struct{}{}
+			}
+		}
+	}
+	for k, vals := range staged {
+		if strings.EqualFold(k, "Vary") {
+			for _, raw := range vals {
+				var kept []string
+				for _, part := range strings.Split(raw, ",") {
+					trimmed := strings.TrimSpace(part)
+					if trimmed == "" {
+						continue
+					}
+					lower := strings.ToLower(trimmed)
+					if _, exists := seenVary[lower]; exists {
+						continue
+					}
+					seenVary[lower] = struct{}{}
+					kept = append(kept, trimmed)
+				}
+				if len(kept) > 0 {
+					dst.Add("Vary", strings.Join(kept, ", "))
+				}
+			}
+			continue
+		}
+		dst[k] = append([]string(nil), vals...)
 	}
 }
 
 type trailerClearingBody struct {
 	io.ReadCloser
-	response *http.Response
+	res *http.Response
 }
 
 func (b *trailerClearingBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	if err != nil && b.response != nil {
-		b.response.Trailer = nil
+	if err != nil && b.res != nil {
+		b.res.Trailer = nil
 	}
 	return n, err
 }
 
 func (b *trailerClearingBody) Close() error {
 	err := b.ReadCloser.Close()
-	if b.response != nil {
-		b.response.Trailer = nil
+	if b.res != nil {
+		b.res.Trailer = nil
 	}
 	return err
 }
 
-func clearUpstreamResponseTrailers(response *http.Response) {
+func clearResponseTrailers(response *http.Response) {
 	if response == nil {
 		return
 	}
-	deleteHeaderCaseInsensitive(response.Header, "Trailer")
-	deleteHeaderCaseInsensitive(response.Header, "X-Robots-Tag")
+	deleteProxyHeaderCaseInsensitive(response.Header, "Trailer")
+	deleteProxyHeaderCaseInsensitive(response.Header, "X-Robots-Tag")
 	response.Trailer = nil
 	if response.Body != nil {
-		if _, alreadyWrapped := response.Body.(*trailerClearingBody); !alreadyWrapped {
-			response.Body = &trailerClearingBody{
-				ReadCloser: response.Body,
-				response:   response,
-			}
+		response.Body = &trailerClearingBody{
+			ReadCloser: response.Body,
+			res:        response,
 		}
 	}
 }
 
-// callerAuthGuard serializes caller-authenticated plugin management requests
-// whose credential differs from the saved CPA management key and enforces a
-// local failure cap strictly below CPA's per-IP lockout threshold.
+// stripInboundTeForReverseProxy removes any inbound Te header on a cloned
+// request so httputil.ReverseProxy in Director mode does not re-advertise
+// "Te: trailers" to the upstream server.
+func stripInboundTeForReverseProxy(r *http.Request) *http.Request {
+	if r == nil || r.Header == nil {
+		return r
+	}
+	hasTe := false
+	for k := range r.Header {
+		if strings.EqualFold(k, "Te") {
+			hasTe = true
+			break
+		}
+	}
+	if !hasTe {
+		return r
+	}
+	cloned := r.Clone(r.Context())
+	deleteProxyHeaderCaseInsensitive(cloned.Header, "Te")
+	return cloned
+}
+
+// closeUnreadBodyOnReject instructs the server not to keep reading an unread
+// request body after an early local rejection. HTTP/1.x responses add
+// Connection: close; HTTP/2 streams rely on the expired read deadline alone.
+func closeUnreadBodyOnReject(w http.ResponseWriter, r *http.Request) {
+	if w == nil || r == nil || r.Body == nil || r.Body == http.NoBody {
+		return
+	}
+	if !r.ProtoAtLeast(2, 0) {
+		w.Header().Set("Connection", "close")
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0))
+}
+
+// callerAuthGuard serializes and bounds unverified caller-auth plugin
+// management attempts so repeated invalid credentials fail closed locally
+// before triggering upstream loopback authentication lockouts.
 type callerAuthGuard struct {
 	inFlightMu  sync.Mutex
 	stateMu     sync.Mutex
@@ -210,7 +219,6 @@ func (g *callerAuthGuard) currentTime() time.Time {
 	}
 	return time.Now()
 }
-
 func (g *callerAuthGuard) isBlocked(now time.Time) bool {
 	if g == nil {
 		return false
@@ -236,7 +244,7 @@ func (g *callerAuthGuard) recordOutcome(statusCode int, now time.Time) {
 			g.failures = 0
 		}
 		g.failures++
-		g.windowUntil = now.Add(callerAuthFailureWindow)
+		g.windowUntil = now.Add(callerAuthBlockDuration)
 		return
 	}
 	if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
@@ -255,84 +263,17 @@ func (g *callerAuthGuard) reset() {
 	g.stateMu.Unlock()
 }
 
-func headerTokenListedInConnection(header http.Header, name string) bool {
-	for _, rawConnection := range headerValuesCaseInsensitive(header, "Connection") {
-		for _, token := range strings.Split(rawConnection, ",") {
-			if strings.EqualFold(strings.TrimSpace(token), name) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func firstHeaderValueCaseInsensitive(header http.Header, canonicalName string) string {
-	if len(header) == 0 {
-		return ""
-	}
-	if vals, ok := header[canonicalName]; ok && len(vals) > 0 {
-		return vals[0]
-	}
-	for _, raw := range headerValuesCaseInsensitive(header, canonicalName) {
-		if raw != "" {
-			return raw
-		}
-	}
-	return ""
-}
-
-func extractCallerManagementKey(header http.Header) string {
-	if len(header) == 0 {
-		return ""
-	}
-	if !headerTokenListedInConnection(header, "Authorization") {
-		if raw := firstHeaderValueCaseInsensitive(header, "Authorization"); raw != "" {
-			trimmed := strings.TrimSpace(raw)
-			if trimmed != "" {
-				parts := strings.SplitN(trimmed, " ", 2)
-				if strings.EqualFold(parts[0], "bearer") {
-					if len(parts) == 2 {
-						return strings.TrimSpace(parts[1])
-					}
-					return ""
-				}
-				return trimmed
-			}
-		}
-	}
-	if !headerTokenListedInConnection(header, "X-Management-Key") {
-		if raw := firstHeaderValueCaseInsensitive(header, "X-Management-Key"); raw != "" {
-			return strings.TrimSpace(raw)
-		}
-	}
-	return ""
-}
-
-func matchesSavedManagementKey(callerKey, savedKey string) bool {
-	if callerKey == "" || savedKey == "" {
+func headerNominatedByConnection(header http.Header, name string) bool {
+	if header == nil {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(callerKey), []byte(savedKey)) == 1
-}
-
-func hasUnsupportedContentEncoding(header http.Header) bool {
-	if len(header) == 0 {
-		return false
-	}
-	for key, values := range header {
-		if !strings.EqualFold(key, "Content-Encoding") {
+	for k, vals := range header {
+		if !strings.EqualFold(k, "Connection") {
 			continue
 		}
-		if len(values) == 0 {
-			return true
-		}
-		for _, raw := range values {
-			if strings.TrimSpace(raw) == "" {
-				return true
-			}
-			for _, token := range strings.Split(raw, ",") {
-				trimmed := strings.TrimSpace(token)
-				if trimmed == "" || !strings.EqualFold(trimmed, "identity") {
+		for _, value := range vals {
+			for _, rawToken := range strings.Split(value, ",") {
+				if strings.EqualFold(strings.TrimSpace(rawToken), name) {
 					return true
 				}
 			}
@@ -341,76 +282,148 @@ func hasUnsupportedContentEncoding(header http.Header) bool {
 	return false
 }
 
-func parseAuthFileFieldsRequest(raw []byte) (selector string, touchesDisabled bool, err error) {
+func extractCallerManagementToken(header http.Header) string {
+	if header == nil {
+		return ""
+	}
+	var provided string
+	if !headerNominatedByConnection(header, "Authorization") {
+		if ah := strings.TrimSpace(header.Get("Authorization")); ah != "" {
+			if strings.EqualFold(ah, "bearer") {
+				provided = ""
+			} else if len(ah) > len("bearer") && strings.EqualFold(ah[:len("bearer")], "bearer") && (ah[len("bearer")] == ' ' || ah[len("bearer")] == '\t') {
+				provided = strings.TrimSpace(ah[len("bearer")+1:])
+			} else {
+				provided = ah
+			}
+		}
+	}
+	if provided == "" && !headerNominatedByConnection(header, "X-Management-Key") {
+		provided = strings.TrimSpace(header.Get("X-Management-Key"))
+	}
+	return provided
+}
+
+func callerTokenMatchesSavedKey(token, savedKey string) bool {
+	if token == "" || savedKey == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(savedKey)) == 1
+}
+
+func hasUnsupportedContentEncoding(header http.Header) bool {
+	if header == nil {
+		return false
+	}
+	for k, vals := range header {
+		if !strings.EqualFold(k, "Content-Encoding") {
+			continue
+		}
+		if len(vals) == 0 {
+			return true
+		}
+		for _, raw := range vals {
+			for _, part := range strings.Split(raw, ",") {
+				token := strings.TrimSpace(part)
+				if token == "" || !strings.EqualFold(token, "identity") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isValidUTF8(raw []byte) bool {
+	return utf8.Valid(raw)
+}
+
+func isGlobalAuthFileWriteRoute(method, requestPath string) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	switch strings.ToLower(strings.TrimRight(requestPath, "/")) {
+	case "/v0/management/auth-files/refresh",
+		"/v0/management/vertex/import",
+		"/v0/management/oauth-callback",
+		cpaV8OAuthSIWCBindPath,
+		cpaV8OAuthCallbackPath,
+		cpaV8OAuthImportPath,
+		cpaV8CredentialsRefreshPath:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseStrictAuthFileFieldsPayload(raw []byte) (string, bool, error) {
 	if !utf8.Valid(raw) {
-		return "", false, errors.New("invalid auth file fields request body")
+		return "", false, errors.New("invalid auth file fields mutation body")
 	}
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return "", false, errors.New("auth file fields mutation body is required")
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", false, errors.New("invalid auth file fields mutation body")
 	}
-	if trimmed[0] != '{' {
-		return "", false, errors.New("invalid auth file fields request body")
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return "", false, errors.New("invalid auth file fields mutation body")
 	}
-	decoder := json.NewDecoder(bytes.NewReader(trimmed))
-	tok, err := decoder.Token()
-	if err != nil {
-		return "", false, errors.New("invalid auth file fields request body")
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return "", false, errors.New("invalid auth file fields request body")
-	}
-
-	sawName := false
-	for decoder.More() {
-		keyTok, err := decoder.Token()
+	seenKeys := make(map[string]struct{})
+	var (
+		hasExactName    bool
+		rawName         json.RawMessage
+		touchesDisabled bool
+	)
+	for dec.More() {
+		keyTok, err := dec.Token()
 		if err != nil {
-			return "", false, errors.New("invalid auth file fields request body")
+			return "", false, errors.New("invalid auth file fields mutation body")
 		}
 		key, ok := keyTok.(string)
 		if !ok {
-			return "", false, errors.New("invalid auth file fields request body")
+			return "", false, errors.New("invalid auth file fields mutation body")
 		}
-		var rawValue json.RawMessage
-		if err := decoder.Decode(&rawValue); err != nil {
-			return "", false, errors.New("invalid auth file fields request body")
+		if _, dup := seenKeys[key]; dup {
+			return "", false, errors.New("duplicate field in auth file fields mutation")
 		}
-		if strings.EqualFold(key, "name") {
-			if key != "name" {
-				return "", false, errors.New("auth file fields selector key must be exact name")
-			}
-			if sawName {
-				return "", false, errors.New("duplicate auth file fields selector")
-			}
-			sawName = true
-			valTrimmed := bytes.TrimSpace(rawValue)
-			if len(valTrimmed) == 0 || valTrimmed[0] != '"' {
-				return "", false, errors.New("auth file fields selector must be a string")
-			}
-			var nameValue string
-			if err := json.Unmarshal(valTrimmed, &nameValue); err != nil {
-				return "", false, errors.New("auth file fields selector must be a string")
-			}
-			selector = strings.TrimSpace(nameValue)
-			continue
+		seenKeys[key] = struct{}{}
+
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return "", false, errors.New("invalid auth file fields mutation body")
 		}
-		root := strings.TrimSpace(strings.Split(key, ".")[0])
-		if strings.EqualFold(root, "disabled") {
+		if key == "name" {
+			hasExactName = true
+			rawName = val
+		} else if strings.EqualFold(key, "name") {
+			return "", false, errors.New("ambiguous name field in auth file fields mutation")
+		}
+		firstSegment := strings.TrimSpace(strings.Split(key, ".")[0])
+		if strings.EqualFold(firstSegment, "disabled") {
 			touchesDisabled = true
 		}
 	}
-
-	endTok, err := decoder.Token()
-	if err != nil {
-		return "", false, errors.New("invalid auth file fields request body")
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return "", false, errors.New("invalid auth file fields mutation body")
 	}
-	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
-		return "", false, errors.New("invalid auth file fields request body")
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return "", false, errors.New("invalid auth file fields mutation body")
 	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return "", false, errors.New("unexpected trailing JSON token")
+	if !hasExactName {
+		return "", false, errors.New("auth file fields selector is required")
 	}
-	if !sawName || selector == "" {
+	trimmedName := bytes.TrimSpace(rawName)
+	if len(trimmedName) == 0 || trimmedName[0] != '"' {
+		return "", false, errors.New("auth file fields selector is required")
+	}
+	var nameValue string
+	if err := json.Unmarshal(trimmedName, &nameValue); err != nil {
+		return "", false, errors.New("auth file fields selector is required")
+	}
+	selector := strings.TrimSpace(nameValue)
+	if selector == "" {
 		return "", false, errors.New("auth file fields selector is required")
 	}
 	return selector, touchesDisabled, nil
@@ -427,146 +440,61 @@ type authFileDisabledFingerprint struct {
 	entries        []authFileDisabledEntry
 }
 
-func parseCredentialDisabledValue(raw json.RawMessage) (bool, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return false, false
+func extractAuthFileWriteUploadPayload(r *http.Request) ([]byte, bool) {
+	if r == nil || r.Body == nil {
+		return nil, false
 	}
-	if bytes.Equal(trimmed, []byte("null")) {
-		return false, true
-	}
-	var value any
-	decoder := json.NewDecoder(bytes.NewReader(trimmed))
-	decoder.UseNumber()
-	if err := decoder.Decode(&value); err != nil {
-		return false, false
-	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return false, false
-	}
-	switch typed := value.(type) {
-	case bool:
-		return typed, true
-	case string:
-		s := strings.TrimSpace(typed)
-		if s == "" {
-			return false, false
-		}
-		parsed, err := strconv.ParseBool(s)
-		if err != nil {
-			return false, false
-		}
-		return parsed, true
-	default:
-		return false, false
-	}
-}
-
-func parseAuthFileObjectDisabled(raw []byte) (authFileDisabledEntry, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return authFileDisabledEntry{}, false
-	}
-	decoder := json.NewDecoder(bytes.NewReader(trimmed))
-	tok, err := decoder.Token()
+	raw, err := readAndRestoreRequestBody(r, maxAuthFileMutationRequestBytes)
 	if err != nil {
-		return authFileDisabledEntry{}, false
+		return nil, false
 	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return authFileDisabledEntry{}, false
+	isMultipart, boundary, err := classifyAuthFileUpload(r)
+	if err != nil {
+		return nil, false
 	}
-
-	var entry authFileDisabledEntry
-	sawDisabled := false
-	sawAuthIndex := false
-	for decoder.More() {
-		keyTok, err := decoder.Token()
+	if !isMultipart {
+		return raw, true
+	}
+	reader := multipart.NewReader(bytes.NewReader(raw), boundary)
+	var (
+		fileCount int
+		uploaded  []byte
+	)
+	for {
+		part, err := reader.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
 		if err != nil {
-			return authFileDisabledEntry{}, false
+			return nil, false
 		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return authFileDisabledEntry{}, false
-		}
-		var rawValue json.RawMessage
-		if err := decoder.Decode(&rawValue); err != nil {
-			return authFileDisabledEntry{}, false
-		}
-		if strings.EqualFold(key, "disabled") {
-			if sawDisabled {
-				return authFileDisabledEntry{}, false
+		if part.FileName() != "" {
+			if part.FormName() == "" {
+				_ = part.Close()
+				return nil, false
 			}
-			sawDisabled = true
-			disabled, valid := parseCredentialDisabledValue(rawValue)
-			if !valid {
-				return authFileDisabledEntry{}, false
+			fileCount++
+			if fileCount > 1 {
+				_ = part.Close()
+				return nil, false
 			}
-			entry.disabled = disabled
+			partBytes, readErr := io.ReadAll(io.LimitReader(part, maxAuthFileMutationRequestBytes+1))
+			_ = part.Close()
+			if readErr != nil || int64(len(partBytes)) > maxAuthFileMutationRequestBytes {
+				return nil, false
+			}
+			uploaded = partBytes
 			continue
 		}
-		if strings.EqualFold(key, "auth_index") {
-			if sawAuthIndex {
-				return authFileDisabledEntry{}, false
-			}
-			sawAuthIndex = true
-			entry.authIndex = normalizeJSONScalarString(rawValue)
-		}
+		_ = part.Close()
 	}
-
-	endTok, err := decoder.Token()
-	if err != nil {
-		return authFileDisabledEntry{}, false
+	if fileCount != 1 {
+		return nil, false
 	}
-	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
-		return authFileDisabledEntry{}, false
-	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return authFileDisabledEntry{}, false
-	}
-	return entry, true
+	return uploaded, true
 }
 
-func parseAuthFileDisabledFingerprint(raw []byte) (authFileDisabledFingerprint, bool) {
-	if !utf8.Valid(raw) {
-		return authFileDisabledFingerprint{}, false
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return authFileDisabledFingerprint{}, false
-	}
-	switch trimmed[0] {
-	case '{':
-		entry, ok := parseAuthFileObjectDisabled(trimmed)
-		if !ok {
-			return authFileDisabledFingerprint{}, false
-		}
-		return authFileDisabledFingerprint{
-			isArray:        false,
-			objectDisabled: entry.disabled,
-		}, true
-	case '[':
-		var rawElems []json.RawMessage
-		if err := decodeStrictSingleJSON(trimmed, &rawElems); err != nil {
-			return authFileDisabledFingerprint{}, false
-		}
-		entries := make([]authFileDisabledEntry, 0, len(rawElems))
-		for _, elem := range rawElems {
-			entry, ok := parseAuthFileObjectDisabled(elem)
-			if !ok {
-				return authFileDisabledFingerprint{}, false
-			}
-			entries = append(entries, entry)
-		}
-		return authFileDisabledFingerprint{
-			isArray: true,
-			entries: entries,
-		}, true
-	default:
-		return authFileDisabledFingerprint{}, false
-	}
-}
-
-func authFileDisabledFingerprintEqual(current, uploaded []byte) bool {
+func authFileDisabledFingerprintsMatch(current, uploaded []byte) bool {
 	curFP, curOK := parseAuthFileDisabledFingerprint(current)
 	upFP, upOK := parseAuthFileDisabledFingerprint(uploaded)
 	if !curOK || !upOK || curFP.isArray != upFP.isArray {
@@ -612,4 +540,147 @@ func indexAuthFileDisabledEntries(entries []authFileDisabledEntry) (map[string]b
 		indexed[entry.authIndex] = entry.disabled
 	}
 	return indexed, true
+}
+
+func parseAuthFileDisabledFingerprint(raw []byte) (authFileDisabledFingerprint, bool) {
+	if !utf8.Valid(raw) {
+		return authFileDisabledFingerprint{}, false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return authFileDisabledFingerprint{}, false
+	}
+	switch trimmed[0] {
+	case '{':
+		entry, ok := parseAuthFileObjectDisabled(trimmed)
+		if !ok {
+			return authFileDisabledFingerprint{}, false
+		}
+		return authFileDisabledFingerprint{
+			isArray:        false,
+			objectDisabled: entry.disabled,
+		}, true
+	case '[':
+		var rawElems []json.RawMessage
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(&rawElems); err != nil {
+			return authFileDisabledFingerprint{}, false
+		}
+		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+			return authFileDisabledFingerprint{}, false
+		}
+		entries := make([]authFileDisabledEntry, 0, len(rawElems))
+		for _, elem := range rawElems {
+			entry, ok := parseAuthFileObjectDisabled(elem)
+			if !ok {
+				return authFileDisabledFingerprint{}, false
+			}
+			entries = append(entries, entry)
+		}
+		return authFileDisabledFingerprint{
+			isArray: true,
+			entries: entries,
+		}, true
+	default:
+		return authFileDisabledFingerprint{}, false
+	}
+}
+
+func parseAuthFileObjectDisabled(raw []byte) (authFileDisabledEntry, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return authFileDisabledEntry{}, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := decoder.Token()
+	if err != nil {
+		return authFileDisabledEntry{}, false
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return authFileDisabledEntry{}, false
+	}
+
+	var entry authFileDisabledEntry
+	sawDisabled := false
+	sawAuthIndex := false
+	for decoder.More() {
+		keyTok, err := decoder.Token()
+		if err != nil {
+			return authFileDisabledEntry{}, false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return authFileDisabledEntry{}, false
+		}
+		var rawValue json.RawMessage
+		if err := decoder.Decode(&rawValue); err != nil {
+			return authFileDisabledEntry{}, false
+		}
+		if strings.EqualFold(strings.TrimSpace(key), "disabled") {
+			if sawDisabled {
+				return authFileDisabledEntry{}, false
+			}
+			sawDisabled = true
+			disabled, valid := parseCredentialDisabledValue(rawValue)
+			if !valid {
+				return authFileDisabledEntry{}, false
+			}
+			entry.disabled = disabled
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(key), "auth_index") {
+			if sawAuthIndex {
+				return authFileDisabledEntry{}, false
+			}
+			sawAuthIndex = true
+			entry.authIndex = normalizeJSONScalarString(rawValue)
+		}
+	}
+
+	endTok, err := decoder.Token()
+	if err != nil {
+		return authFileDisabledEntry{}, false
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return authFileDisabledEntry{}, false
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return authFileDisabledEntry{}, false
+	}
+	return entry, true
+}
+
+func parseCredentialDisabledValue(raw json.RawMessage) (bool, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false, false
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return false, true
+	}
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
+		return false, false
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return false, false
+	}
+	switch typed := value.(type) {
+	case bool:
+		return typed, true
+	case string:
+		s := strings.TrimSpace(typed)
+		if s == "" {
+			return false, false
+		}
+		parsed, err := strconv.ParseBool(s)
+		if err != nil {
+			return false, false
+		}
+		return parsed, true
+	default:
+		return false, false
+	}
 }

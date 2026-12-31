@@ -493,9 +493,9 @@ const XAI_DIAGNOSTIC_COOKIE_HEADER_PATTERN =
 const XAI_DIAGNOSTIC_KV_PATTERN =
   /(^|[^A-Za-z0-9_-])(["']?)((?:[a-z0-9]+[-_])?credential|access_token|accesstoken|refresh_token|refreshtoken|id_token|idtoken|session_token|sessiontoken|auth_token|authtoken|management_key|managementkey|client_secret|clientsecret|private_key|privatekey|x-api-key|x_api_key|xapikey|api-key|api_key|apikey|password|passwd|secret|session|token)\2(\s*[:=]\s*)(\[redacted\]|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,&;'"}\]]+)/gi;
 const XAI_BEARER_SECRET_PATTERN =
-  /\bBearer\s*[:=]?\s*(?:"[A-Za-z0-9._~+/:=%-]+(?:"|$)|'[A-Za-z0-9._~+/:=%-]+(?:'|$)|[A-Za-z0-9._~+/:=%-]+)/gi;
+  /\bBearer\s*[:=]?\s*(?:\\?"[A-Za-z0-9._~+/:=%-]+(?:\\?"|$)|\\?'[A-Za-z0-9._~+/:=%-]+(?:\\?'|$)|[A-Za-z0-9._~+/:=%-]+)/gi;
 const XAI_BASIC_SECRET_PATTERN =
-  /\bBasic\s*[:=]?\s*(?:"[A-Za-z0-9+/=]{8,}(?:"|$)|'[A-Za-z0-9+/=]{8,}(?:'|$)|[A-Za-z0-9+/=]{8,})/gi;
+  /\bBasic\s*[:=]?\s*(?:\\?"[A-Za-z0-9+/=]{8,}(?:\\?"|$)|\\?'[A-Za-z0-9+/=]{8,}(?:\\?'|$)|[A-Za-z0-9+/=]{8,})/gi;
 const XAI_JWT_SECRET_PATTERN = /eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g;
 const XAI_SK_SECRET_PATTERN = /\bsk-[A-Za-z0-9][A-Za-z0-9_-]*/gi;
 const XAI_KEY_SECRET_PATTERN = /\bxai-[A-Za-z0-9_-]{12,}/gi;

@@ -1,0 +1,23 @@
+🚀 <b>CPAMP v2.0.0-beta.5 发布</b>
+
+✨ <b>本次主要更新</b>
+• <b>通用插件凭据配额支持（CPA v8）</b>：账号列表、详情与监控中心现已原生支持自定义插件声明的凭据配额能力，兼容百分比额度窗口（含自定义标签与 <code>0%</code> 有效窗口）和非百分比摘要指标，并持久化配额快照。
+• <b>新增离线只读导出受管 CPA 管理密钥命令</b>：新增 <code>cpamp export-cpa-management-key (--output PATH | --stdout)</code>，用于容灾备份、排障、迁移或退出受管模式；无 HTTP 接口与界面暴露，全程只读隔离并以私有权限防覆盖写入。
+• <b>大体积用量库性能与稳定性全面升级</b>：24 小时监控摘要与按时区活跃天数下沉至数据库加速聚合；归档分批清理改为索引驱动，大幅缩短大库清理与写锁耗时；模型价格重建减锁并支持从保留历史恢复，修改未用模型价格直接原地更新免全量重算；价格覆盖不完整时核心统计优雅降级不再报 500，并新增 <code>repair-usage-hourly-identity</code> 按小时定向修复能力；修复跨提供商 Top 模型归因偏差与缓存迁移后的部分归档校验失败。
+• <b>品牌图标全面刷新</b>：同步换装精修版 CPAMP Logo、深浅色界面品牌素材与浏览器 Favicon。
+
+🔄 <b>升级与注意事项</b>
+• <code>v2.0.0-beta.1</code> 至 <code>beta.4</code> 用户可直接在后台 <b>「系统更新」</b> 一键签名自更新（或拉取 <code>2.0.0-beta.5-full</code> / <code>2.0.0-beta.5</code> 镜像、执行 <code>cpampctl upgrade</code>）；内置官方 CPA 保持 <code>v8.1.12</code>。
+• 1.x 生产稳定通道与 <code>seakee/cpa-manager-plus:latest</code> 完全不受影响。
+
+🙏 <b>致谢</b>
+• <a href="https://github.com/jerryhu1234">@jerryhu1234</a> — 提出自定义插件凭据配额需求（#931）
+• <a href="https://github.com/arkthinker">@arkthinker</a> — 指出大库归档分批删除全量扫描瓶颈并提供优化线索（#1239）
+• <a href="https://github.com/HuiCheng">@HuiCheng</a> · <a href="https://github.com/YiHui-Liu">@YiHui-Liu</a> · <a href="https://github.com/junxin367">@junxin367</a> · <a href="https://github.com/shiyebushihua">@shiyebushihua</a> · <a href="https://github.com/caoshuisi">@caoshuisi</a> · <a href="https://github.com/Janenesome">@Janenesome</a> · <a href="https://github.com/piqiuni">@piqiuni</a> — 提供大库查询、归档、定价同步与统计归因诊断反馈
+
+💬 <b>欢迎体验与反馈</b>
+• 问题与建议：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a>
+• Telegram 群：<a href="https://t.me/cpa_mp">https://t.me/cpa_mp</a>
+• QQ 群：<a href="https://qm.qq.com/q/p75iBd47Xc">https://qm.qq.com/q/p75iBd47Xc</a>
+
+📖 <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.5/docs/release-notes/v2.0.0-beta.5-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.5/docs/release-notes/v2.0.0-beta.5-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.5/docs/release-notes/v2.0.0-beta.5-ja.md">日本語</a> · <a href="https://cpamp-docs.seakee.dev/next/operations/update.html">v2 更新指南</a> · <a href="https://cpamp-docs.seakee.dev/next/manual/usage-analytics.html">大库与用量指南</a> · <a href="https://cpamp-docs.seakee.dev/next/">v2 文档</a>

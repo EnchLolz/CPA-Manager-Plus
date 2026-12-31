@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -80,6 +81,7 @@ func TestRunRestoreRejectsCorruptSnapshotBeforeChangingData(t *testing.T) {
 	if _, err := os.Stat(snapshotDir); err != nil {
 		t.Fatalf("snapshot was not retained: %v", err)
 	}
+	requireNoRestoreTempFiles(t, dataDir)
 }
 
 func TestRunCreateRejectsActiveManager(t *testing.T) {
@@ -129,6 +131,65 @@ func TestRunCreateCleansIncompleteSnapshot(t *testing.T) {
 	matches, err := filepath.Glob(filepath.Join(dataDir, ".cpamp-manager-snapshot-tmp-*"))
 	if err != nil || len(matches) != 0 {
 		t.Fatalf("temporary snapshots=%v err=%v", matches, err)
+	}
+}
+
+func TestRunCreateRequiresDirectorySync(t *testing.T) {
+	for _, barrier := range []string{"staging", "publish_parent", "new_parent_ancestor"} {
+		t.Run(barrier, func(t *testing.T) {
+			dataDir := t.TempDir()
+			dbPath := filepath.Join(dataDir, "usage.sqlite")
+			dataKeyPath := filepath.Join(dataDir, "data.key")
+			parent := filepath.Join(dataDir, "new", "backups")
+			snapshotDir := filepath.Join(parent, ".cpamp-manager-snapshot-test")
+			writeTestFile(t, dbPath, "database", 0o600)
+			writeTestFile(t, dataKeyPath, "key", 0o600)
+
+			injected := errors.New("injected directory sync error")
+			previous := syncDirectoryFn
+			t.Cleanup(func() { syncDirectoryFn = previous })
+			syncDirectoryFn = func(dir string) error {
+				switch {
+				case barrier == "staging" && strings.HasPrefix(filepath.Base(dir), ".cpamp-manager-snapshot-tmp-"):
+					requireTestFile(t, filepath.Join(dir, "database"), "database")
+					if _, err := os.Stat(filepath.Join(dir, "manifest.json")); err != nil {
+						t.Fatalf("manifest not ready at staging sync: %v", err)
+					}
+					if _, err := os.Lstat(snapshotDir); !os.IsNotExist(err) {
+						t.Fatalf("snapshot published before staging sync: %v", err)
+					}
+					return injected
+				case barrier == "publish_parent" && dir == parent,
+					barrier == "new_parent_ancestor" && dir == dataDir:
+					requireTestFile(t, filepath.Join(snapshotDir, "database"), "database")
+					return injected
+				default:
+					return previous(dir)
+				}
+			}
+
+			var stdout, stderr bytes.Buffer
+			err := Run(context.Background(), snapshotArgs("create", dbPath, dataKeyPath, snapshotDir), &stdout, &stderr)
+			if !errors.Is(err, injected) || stdout.Len() != 0 {
+				t.Fatalf("create sync failure: err=%v stdout=%q", err, stdout.String())
+			}
+			if _, err := os.Lstat(snapshotDir); !os.IsNotExist(err) {
+				t.Fatalf("incomplete snapshot still published: %v", err)
+			}
+			matches, err := filepath.Glob(filepath.Join(parent, ".cpamp-manager-snapshot-tmp-*"))
+			if err != nil || len(matches) != 0 {
+				t.Fatalf("temporary snapshots=%v err=%v", matches, err)
+			}
+		})
+	}
+}
+
+func TestSyncDirectoryReportsOpenFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory fsync is not used on Windows")
+	}
+	if err := syncDirectory(filepath.Join(t.TempDir(), "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected directory open error, got %v", err)
 	}
 }
 
@@ -211,6 +272,77 @@ func TestRunRestoreMidCommitFailureRestoresMissingSidecarState(t *testing.T) {
 	requireNoRestoreTempFiles(t, dataDir)
 }
 
+func TestRunRestoreSyncFailureRollsBackWholeFileSet(t *testing.T) {
+	for _, rollbackSyncFails := range []bool{false, true} {
+		name := "rollback_synced"
+		if rollbackSyncFails {
+			name = "rollback_sync_failed"
+		}
+		t.Run(name, func(t *testing.T) {
+			dataDir, keyDir := t.TempDir(), t.TempDir()
+			dbDir, err := filepath.EvalSymlinks(dataDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dbPath := filepath.Join(dataDir, "usage.sqlite")
+			dataKeyPath := filepath.Join(keyDir, "data.key")
+			snapshotDir := filepath.Join(dataDir, ".cpamp-manager-snapshot-test")
+			writeTestFile(t, dbPath, "database-before", 0o600)
+			writeTestFile(t, dbPath+"-shm", "shm-before", 0o600)
+			writeTestFile(t, dataKeyPath, "key-before", 0o600)
+			runSnapshotCommand(t, "create", dbPath, dataKeyPath, snapshotDir)
+
+			if err := os.Remove(dbPath + "-shm"); err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, dbPath, "database-after", 0o600)
+			writeTestFile(t, dbPath+"-journal", "journal-after", 0o600)
+			writeTestFile(t, dataKeyPath, "key-after", 0o600)
+			injected := errors.New("injected restore sync error")
+			rollbackSyncErr := errors.New("injected rollback sync error")
+			previousSync, previousRemove := syncDirectoryFn, removeFn
+			t.Cleanup(func() { syncDirectoryFn, removeFn = previousSync, previousRemove })
+			calls := make(map[string]int)
+			syncDirectoryFn = func(dir string) error {
+				calls[dir]++
+				if dir == keyDir {
+					if calls[dir] == 1 {
+						requireTestFile(t, dbPath, "database-before")
+						requireTestFile(t, dataKeyPath, "key-before")
+						return injected
+					}
+					requireTestFile(t, dbPath, "database-after")
+					requireTestFile(t, dataKeyPath, "key-after")
+					if rollbackSyncFails {
+						return rollbackSyncErr
+					}
+				}
+				return previousSync(dir)
+			}
+			removeFn = func(path string) error {
+				t.Errorf("committed cleanup ran before durability was confirmed: %s", path)
+				return previousRemove(path)
+			}
+
+			var stdout, stderr bytes.Buffer
+			err = Run(context.Background(), snapshotArgs("restore", dbPath, dataKeyPath, snapshotDir), &stdout, &stderr)
+			if !errors.Is(err, injected) || errors.Is(err, rollbackSyncErr) != rollbackSyncFails || stdout.Len() != 0 {
+				t.Fatalf("restore sync failure: err=%v stdout=%q", err, stdout.String())
+			}
+			if calls[dbDir] != 2 || calls[keyDir] != 2 {
+				t.Fatalf("expected one sync per affected directory in each phase, got %v", calls)
+			}
+			if _, err := os.Stat(dbPath + "-shm"); !os.IsNotExist(err) {
+				t.Fatalf("shm was not rolled back to missing: %v", err)
+			}
+			requireTestFile(t, dbPath+"-journal", "journal-after")
+			requireTestFile(t, filepath.Join(snapshotDir, "database"), "database-before")
+			requireNoRestoreTempFiles(t, dataDir)
+			requireNoRestoreTempFiles(t, keyDir)
+		})
+	}
+}
+
 func TestRunRestoreCleanupFailureKeepsCommittedFileSetAndRetainsArtifact(t *testing.T) {
 	dataDir := t.TempDir()
 	dbPath := filepath.Join(dataDir, "usage.sqlite")
@@ -252,6 +384,34 @@ func TestRunRestoreCleanupFailureKeepsCommittedFileSetAndRetainsArtifact(t *test
 	if err != nil || len(matches) == 0 {
 		t.Fatalf("rollback cleanup artifacts were not retained: matches=%v err=%v", matches, err)
 	}
+}
+
+func TestRunRestoreSyncsDirectoryForRemovalOnly(t *testing.T) {
+	dataDir, keyDir := t.TempDir(), t.TempDir()
+	dbPath := filepath.Join(dataDir, "usage.sqlite")
+	dataKeyPath := filepath.Join(keyDir, "data.key")
+	snapshotDir := filepath.Join(dataDir, ".cpamp-manager-snapshot-test")
+	writeTestFile(t, dbPath, "database", 0o600)
+	runSnapshotCommand(t, "create", dbPath, dataKeyPath, snapshotDir)
+	writeTestFile(t, dataKeyPath, "post-snapshot-key", 0o600)
+
+	previous := syncDirectoryFn
+	t.Cleanup(func() { syncDirectoryFn = previous })
+	keyDirSynced := false
+	syncDirectoryFn = func(dir string) error {
+		if dir == keyDir {
+			keyDirSynced = true
+			if _, err := os.Stat(dataKeyPath); !os.IsNotExist(err) {
+				t.Fatalf("post-snapshot key still exists at sync: %v", err)
+			}
+		}
+		return previous(dir)
+	}
+	runSnapshotCommand(t, "restore", dbPath, dataKeyPath, snapshotDir)
+	if !keyDirSynced {
+		t.Fatal("restore did not sync directory containing the removed key")
+	}
+	requireNoRestoreTempFiles(t, keyDir)
 }
 
 func TestRunRestoreRejectsSymlinkedTargetBeforeStaging(t *testing.T) {

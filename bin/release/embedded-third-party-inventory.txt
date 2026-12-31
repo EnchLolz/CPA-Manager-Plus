@@ -1,0 +1,151 @@
+{
+  "basePackageEvidence": {
+    "alpine": "exact installed APK package versions and SPDX license expressions; available original notices",
+    "debian": "exact installed dpkg package versions and original copyright files"
+  },
+  "collectionPolicy": "collect-third-party-licenses.py; originals and SHA256 inventories required at image build",
+  "goModules": {
+    "ingress": [],
+    "manager": [
+      {
+        "name": "github.com/dustin/go-humanize",
+        "version": "v1.0.1"
+      },
+      {
+        "name": "github.com/google/uuid",
+        "version": "v1.6.0"
+      },
+      {
+        "name": "github.com/mattn/go-isatty",
+        "version": "v0.0.20"
+      },
+      {
+        "name": "github.com/ncruces/go-strftime",
+        "version": "v1.0.0"
+      },
+      {
+        "name": "github.com/remyoudompheng/bigfft",
+        "version": "v0.0.0-20230129092748-24d4a6f8daec"
+      },
+      {
+        "name": "golang.org/x/exp",
+        "version": "v0.0.0-20251023183803-a4bb9ffd2546"
+      },
+      {
+        "name": "golang.org/x/sys",
+        "version": "v0.44.0"
+      },
+      {
+        "name": "gopkg.in/yaml.v3",
+        "version": "v3.0.1"
+      },
+      {
+        "name": "modernc.org/libc",
+        "version": "v1.67.6"
+      },
+      {
+        "name": "modernc.org/mathutil",
+        "version": "v1.7.1"
+      },
+      {
+        "name": "modernc.org/memory",
+        "version": "v1.11.0"
+      },
+      {
+        "name": "modernc.org/sqlite",
+        "version": "v1.46.1"
+      }
+    ],
+    "runtime-supervisor": [
+      {
+        "name": "github.com/dustin/go-humanize",
+        "version": "v1.0.1"
+      },
+      {
+        "name": "github.com/google/uuid",
+        "version": "v1.6.0"
+      },
+      {
+        "name": "github.com/mattn/go-isatty",
+        "version": "v0.0.20"
+      },
+      {
+        "name": "github.com/ncruces/go-strftime",
+        "version": "v1.0.0"
+      },
+      {
+        "name": "github.com/remyoudompheng/bigfft",
+        "version": "v0.0.0-20230129092748-24d4a6f8daec"
+      },
+      {
+        "name": "golang.org/x/exp",
+        "version": "v0.0.0-20251023183803-a4bb9ffd2546"
+      },
+      {
+        "name": "golang.org/x/sys",
+        "version": "v0.44.0"
+      },
+      {
+        "name": "gopkg.in/yaml.v3",
+        "version": "v3.0.1"
+      },
+      {
+        "name": "modernc.org/libc",
+        "version": "v1.67.6"
+      },
+      {
+        "name": "modernc.org/mathutil",
+        "version": "v1.7.1"
+      },
+      {
+        "name": "modernc.org/memory",
+        "version": "v1.11.0"
+      },
+      {
+        "name": "modernc.org/sqlite",
+        "version": "v1.46.1"
+      }
+    ]
+  },
+  "inputs": {
+    "apps/ingress/go.mod": "sha256:b273795263591b166441aaf1de1a94af434f4ad3f4ae31418d59b2d57dc74667",
+    "apps/manager-server/go.mod": "sha256:2ee4695e6870d7b8268abc169fcd47143d9ef5e7755d9aaa9f71e9ba94a3473f",
+    "apps/manager-server/go.sum": "sha256:5e4167f8c1008dfa3925975b218562277120fe05cebbdad6c06f91271c206f03",
+    "apps/runtime-supervisor/go.mod": "sha256:e9964d490a7f8625e6ab2ded61df8244cf579156b21794351bc6896eafe5bcf7",
+    "apps/runtime-supervisor/go.sum": "sha256:5e4167f8c1008dfa3925975b218562277120fe05cebbdad6c06f91271c206f03",
+    "apps/web/package.json": "sha256:e3aed2f0f6788963f2486d6c5d8711cec7c8114585a9e50b5dab902ddee1bda8",
+    "bin/release/third-party-license-sources/manifest.json": "sha256:1af0999bce00c22cfa2b9e689176a62c82bcf1af3d57035778d3da46a6a51eaa",
+    "package-lock.json": "sha256:232bb62185aea2ab90c7048e1e0d272a3c396bfdfd632ce0855da94c84ff4fd6"
+  },
+  "schemaVersion": 1,
+  "status": "SOURCE_MANIFESTS_VERIFIED",
+  "webBundledSources": [
+    {
+      "name": "lobehub/lobe-icons",
+      "version": "c8ae5438"
+    },
+    {
+      "name": "lucide-icons/lucide",
+      "version": "e715245d"
+    },
+    {
+      "name": "router-for-me/Cli-Proxy-API-Management-Center",
+      "version": "3b886e47"
+    }
+  ],
+  "webDependencies": {
+    "@codemirror/lang-yaml": "^6.1.2",
+    "@codemirror/merge": "^6.12.0",
+    "@uiw/react-codemirror": "^4.25.3",
+    "axios": "^1.23.0",
+    "echarts": "^6.1.0",
+    "i18next": "^26.7.2",
+    "motion": "^12.34.3",
+    "react": "^19.2.1",
+    "react-dom": "^19.2.1",
+    "react-i18next": "^17.0.8",
+    "react-router-dom": "^7.18.7",
+    "yaml": "^2.8.2",
+    "zustand": "^5.0.9"
+  }
+}

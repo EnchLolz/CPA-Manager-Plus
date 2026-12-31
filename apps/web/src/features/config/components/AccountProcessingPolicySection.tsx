@@ -1,9 +1,18 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { Button } from '@/components/ui/Button';
 import { IconRefreshCw } from '@/components/ui/icons';
 import { Modal } from '@/components/ui/Modal';
+import { ConfigSectionSkeleton } from '@/components/ui/Skeleton';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
   buildAccountProcessingPolicyViewModel,
@@ -17,9 +26,38 @@ import {
   type AccountProcessingPolicy,
   type AccountProcessingPolicyPatch,
 } from '@/services/api/usageService';
+import {
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  invalidateSwr,
+  readSwrSnapshot,
+  trackSwrActivity,
+  writeSwrSnapshot,
+} from '@/services/cache/swrCache';
 import { useAuthStore, useNotificationStore } from '@/stores';
 import styles from './AccountProcessingPolicySection.module.scss';
 
+const ACCOUNT_POLICY_SWR_PREFIX = 'account-processing-policy';
+
+function isPolicyAuthError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as {
+    kind?: unknown;
+    status?: unknown;
+    response?: { status?: unknown };
+  };
+  const status =
+    typeof candidate.status === 'number'
+      ? candidate.status
+      : typeof candidate.response?.status === 'number'
+        ? candidate.response.status
+        : undefined;
+  if (status === 401 || status === 403 || candidate.kind === 'authentication') {
+    return true;
+  }
+  const code = getUsageServiceErrorCode(error);
+  return code === 'unauthorized' || code === 'invalid_admin_key';
+}
 const patchKeyByCapability: Record<AccountPolicyCapabilityKey, keyof AccountProcessingPolicyPatch> =
   {
     providerQuotaCooldown: 'codexQuotaCooldownEnabled',
@@ -34,24 +72,45 @@ const toneClassByStatus: Record<AccountPolicyViewItem['statusTone'], string> = {
   locked: styles.statusLocked,
 };
 
-export function AccountProcessingPolicySection() {
+export function AccountProcessingPolicySection({ headerExtra }: { headerExtra?: ReactNode } = {}) {
   const connectionScope = useAuthStore((state) =>
     JSON.stringify([state.apiBase, state.managementKey])
   );
   const { managerServiceBase } = usePanelFeatureAvailability();
-  return <AccountProcessingPolicyContent key={`${connectionScope}:${managerServiceBase}`} />;
+
+  return (
+    <AccountProcessingPolicyContent
+      key={`${connectionScope}:${managerServiceBase}`}
+      headerExtra={headerExtra}
+    />
+  );
 }
 
-function AccountProcessingPolicyContent() {
+function AccountProcessingPolicyContent({ headerExtra }: { headerExtra?: ReactNode }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
   const { showNotification } = useNotificationStore();
   const featureAvailability = usePanelFeatureAvailability();
   const managerServiceBase = featureAvailability.managerServiceBase;
+  const canLoad = Boolean(managerServiceBase && managementKey);
+  const swrScopeKey = useMemo(
+    () => buildSwrScopeKey([apiBase, managementKey, managerServiceBase]),
+    [apiBase, managementKey, managerServiceBase]
+  );
+  const policyQueryKey = useMemo(
+    () => [ACCOUNT_POLICY_SWR_PREFIX, managerServiceBase] as const,
+    [managerServiceBase]
+  );
+  const initialSnapshot = canLoad
+    ? readSwrSnapshot<AccountProcessingPolicy>(swrScopeKey, policyQueryKey)
+    : null;
 
-  const [status, setStatus] = useState<AccountProcessingPolicy | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [status, setStatus] = useState<AccountProcessingPolicy | null>(
+    () => initialSnapshot?.data ?? null
+  );
+  const [loading, setLoading] = useState(() => canLoad && !initialSnapshot);
   const [savingKey, setSavingKey] = useState<AccountPolicyCapabilityKey | null>(null);
   const [loadError, setLoadError] = useState('');
   const [saveError, setSaveError] = useState<{
@@ -60,34 +119,51 @@ function AccountProcessingPolicyContent() {
   } | null>(null);
   const [confirmAutoDisableOpen, setConfirmAutoDisableOpen] = useState(false);
 
-  const load = useCallback(async () => {
-    const requestId = ++requestIdRef.current;
-    if (!managerServiceBase || !managementKey) return;
-    setLoading(true);
-    setLoadError('');
-    setSaveError(null);
-    try {
-      const data = await usageServiceApi.getAccountProcessingPolicy(
-        managerServiceBase,
-        managementKey
-      );
-      if (requestId !== requestIdRef.current) return;
-      setStatus(data);
-    } catch (err) {
-      if (requestId !== requestIdRef.current) return;
-      const message = err instanceof Error ? err.message : String(err || 'request failed');
-      setLoadError(message);
-      showNotification(
-        t('accountPolicy.load_failed', { message, defaultValue: `Load failed: ${message}` }),
-        'error'
-      );
-    } finally {
-      if (requestId === requestIdRef.current) setLoading(false);
-    }
-  }, [managerServiceBase, managementKey, showNotification, t]);
-
+  const statusRef = useRef(status);
+  statusRef.current = status;
   const requestIdRef = useRef(0);
   const scopeActiveRef = useRef(false);
+
+  const load = useCallback(
+    async (options?: { explicitRefresh?: boolean }) => {
+      const requestId = ++requestIdRef.current;
+      if (!managerServiceBase || !managementKey) return;
+      const explicitRefresh = options?.explicitRefresh === true;
+      if (explicitRefresh) {
+        invalidateSwr(ACCOUNT_POLICY_SWR_PREFIX, swrScopeKey);
+      }
+      const cached = readSwrSnapshot<AccountProcessingPolicy>(swrScopeKey, policyQueryKey);
+      if (explicitRefresh || (!cached && !statusRef.current)) {
+        setLoading(true);
+      }
+      setLoadError('');
+      setSaveError(null);
+      const swrWriteToken = captureSwrWriteToken(swrScopeKey, policyQueryKey);
+      try {
+        const data = await trackSwrActivity(
+          usageServiceApi.getAccountProcessingPolicy(managerServiceBase, managementKey)
+        );
+        if (requestId !== requestIdRef.current) return;
+        writeSwrSnapshot(swrScopeKey, policyQueryKey, data, swrWriteToken);
+        setStatus(data);
+      } catch (err) {
+        if (requestId !== requestIdRef.current) return;
+        if (isPolicyAuthError(err)) {
+          invalidateSwr(ACCOUNT_POLICY_SWR_PREFIX, swrScopeKey);
+        }
+        const message = err instanceof Error ? err.message : String(err || 'request failed');
+        setLoadError(message);
+        showNotification(
+          t('accountPolicy.load_failed', { message, defaultValue: `Load failed: ${message}` }),
+          'error'
+        );
+      } finally {
+        if (requestId === requestIdRef.current) setLoading(false);
+      }
+    },
+    [managerServiceBase, managementKey, policyQueryKey, showNotification, swrScopeKey, t]
+  );
+
   useLayoutEffect(() => {
     scopeActiveRef.current = true;
     return () => {
@@ -114,6 +190,7 @@ function AccountProcessingPolicyContent() {
           patch
         );
         if (!scopeActiveRef.current) return;
+        writeSwrSnapshot(swrScopeKey, policyQueryKey, data);
         setStatus(data);
         showNotification(
           t('accountPolicy.save_success', { defaultValue: 'Account processing policy updated.' }),
@@ -121,6 +198,9 @@ function AccountProcessingPolicyContent() {
         );
       } catch (err) {
         if (!scopeActiveRef.current) return;
+        if (isPolicyAuthError(err)) {
+          invalidateSwr(ACCOUNT_POLICY_SWR_PREFIX, swrScopeKey);
+        }
         const code = getUsageServiceErrorCode(err);
         const message =
           code === 'account_processing_policy_env_locked'
@@ -140,7 +220,7 @@ function AccountProcessingPolicyContent() {
         if (scopeActiveRef.current) setSavingKey(null);
       }
     },
-    [managerServiceBase, managementKey, showNotification, t]
+    [managerServiceBase, managementKey, policyQueryKey, showNotification, swrScopeKey, t]
   );
 
   const updateCapability = useCallback(
@@ -201,6 +281,7 @@ function AccountProcessingPolicyContent() {
               : t('accountPolicy.authIssueAutoDisable_dependency_note')}
           </p>
         ) : null}
+        <p className={styles.cardDescription}>{t(item.descriptionKey)}</p>
 
         <details className={styles.advancedInfo}>
           <summary className={styles.advancedSummary}>
@@ -209,7 +290,6 @@ function AccountProcessingPolicyContent() {
             })}
           </summary>
           <div className={styles.advancedBody}>
-            <p className={styles.cardDescription}>{t(item.descriptionKey)}</p>
             <ul className={styles.behaviorList}>
               {behavior.map((line: string, idx: number) => (
                 <li key={`${item.key}-behavior-${idx}`}>{line}</li>
@@ -275,21 +355,32 @@ function AccountProcessingPolicyContent() {
             })}
           </p>
         </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={() => void load()}
-          disabled={loading || savingKey !== null}
-        >
-          <IconRefreshCw size={14} />
-          {t('accountPolicy.refresh', { defaultValue: 'Refresh' })}
-        </Button>
+        <div className={styles.sectionHeaderActions}>
+          {headerExtra}
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => load({ explicitRefresh: true })}
+            disabled={loading || savingKey !== null}
+          >
+            <IconRefreshCw size={14} />
+            {t('accountPolicy.refresh', { defaultValue: 'Refresh' })}
+          </Button>
+        </div>
       </div>
-
       {loadError && !status ? (
         <div className={styles.errorState}>
           <strong>{t('accountPolicy.load_failed_title', { defaultValue: 'Load failed' })}</strong>
           <span>{loadError}</span>
+        </div>
+      ) : !status && loading ? (
+        <div className={styles.loadingPlaceholder} data-testid="account-policy-skeleton">
+          <ConfigSectionSkeleton
+            sections={2}
+            rowsPerSection={2}
+            testId="account-policy-loading-skeleton"
+            label={t('common.loading')}
+          />
         </div>
       ) : (
         <>
@@ -310,9 +401,11 @@ function AccountProcessingPolicyContent() {
           <div className={styles.groups}>
             {groups.map((group) => (
               <section className={styles.group} key={group.key}>
-                <header className={styles.groupHeader}>
-                  <h4>{t(group.titleKey)}</h4>
-                </header>
+                {group.items.length > 1 ? (
+                  <header className={styles.groupHeader}>
+                    <h4>{t(group.titleKey)}</h4>
+                  </header>
+                ) : null}
                 <div className={styles.cards}>{group.items.map(renderCapabilityCard)}</div>
               </section>
             ))}

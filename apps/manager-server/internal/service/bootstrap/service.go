@@ -2,10 +2,14 @@ package bootstrap
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
@@ -31,16 +35,46 @@ const currentConnectionStorageMigrationVersion = 2
 
 func Run(ctx context.Context, cfg config.Config, st *store.Store, dataKeyCreated bool) (Result, error) {
 	result := Result{DataKeyCreated: dataKeyCreated}
+	if _, err := st.FreshStore().Load(ctx); err == nil {
+		return Result{}, errors.New("Fresh ownership requires the bounded Fresh service")
+	}
 
 	historical, err := st.HasHistoricalData(ctx)
 	if err != nil {
 		return Result{}, err
 	}
 	result.HasHistoricalData = historical
+	// An empty/native schema is not permission to initialize product authority.
+	// Keep this historical compatibility path isolated from the Fresh host path.
+	_, managerFound, err := st.LoadManagerConfig(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	_, setupFound, err := st.LoadSetup(ctx)
+	if err != nil {
+		return Result{}, err
+	}
 
 	previousState, stateFound, err := st.LoadBootstrapState(ctx)
 	if err != nil {
 		return Result{}, err
+	}
+	if !historical && !managerFound && !setupFound && !stateFound {
+		return Result{}, errors.New("Fresh initialization requires the host-controlled initialize command")
+	}
+	if middleware.IsProcessStartupWriteFreezeActive() {
+		if stateFound {
+			result.MigratedLegacy = previousState.MigratedLegacy
+			result.State = previousState
+		} else {
+			result.State = store.BootstrapState{
+				Version:           1,
+				Status:            bootstrapStatus(historical || managerFound || setupFound, historical),
+				AdminReady:        true,
+				HasHistoricalData: historical,
+			}
+		}
+		return result, nil
 	}
 	connectionStorageMigrationVersion := 0
 	if stateFound {
@@ -64,6 +98,9 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, dataKeyCreated
 		connectionStorageMigrationVersion = currentConnectionStorageMigrationVersion
 	} else {
 		result.MigratedLegacy = previousState.MigratedLegacy
+	}
+	if _, err := initializeEmbeddedRuntimeDesiredState(ctx, cfg, st); err != nil {
+		return Result{}, fmt.Errorf("initialize embedded Runtime desired state: %w", err)
 	}
 
 	projectInitialized, err := projectInitialized(ctx, cfg, st)
@@ -99,6 +136,52 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, dataKeyCreated
 	result.AdminCreated = adminCreated
 	result.GeneratedAdminKey = generatedAdminKey
 	return result, nil
+}
+
+func initializeEmbeddedRuntimeDesiredState(
+	ctx context.Context,
+	cfg config.Config,
+	st *store.Store,
+) (bool, error) {
+	if !cfg.EmbeddedRuntimeConfigured() {
+		return false, nil
+	}
+	// Only legacy startup may infer ownership from local runtime configuration.
+	// Canonical routing owns validation of upgrade rows (including corrupt
+	// evidence); only its Managed destination path may seed desired state.
+	var hasUpgrade bool
+	if err := st.SQLDB().QueryRowContext(ctx, `select exists(select 1 from upgrade_operations where id = 1)`).Scan(&hasUpgrade); err != nil || hasUpgrade {
+		return false, err
+	}
+	if _, found, err := st.LoadEmbeddedRuntimeDesiredState(ctx); err != nil || found {
+		return false, err
+	}
+	// A complete environment-provided CPA connection is existing external
+	// authority even when the legacy settings rows are absent.
+	if strings.TrimSpace(cfg.CPAUpstreamURL) != "" && strings.TrimSpace(cfg.ManagementKey) != "" {
+		return false, nil
+	}
+	managerCfg, managerOK, err := st.LoadManagerConfig(ctx)
+	if err != nil {
+		return false, err
+	}
+	setup, setupOK, err := st.LoadSetup(ctx)
+	if err != nil {
+		return false, err
+	}
+	resolution, err := managerconfig.ResolveLegacyConnectionAuthority(managerCfg, managerOK, setup, setupOK)
+	if err != nil {
+		// Ambiguous historical authority is never a reason to adopt Embedded
+		// lifecycle ownership.
+		return false, nil
+	}
+	if resolution.Authority != managerconfig.LegacyConnectionAuthorityNone {
+		return false, nil
+	}
+	if _, err := st.SetEmbeddedRuntimeDesiredLifecycle(ctx, model.EmbeddedRuntimeDesiredRunning); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func ensureAdminCredential(ctx context.Context, cfg config.Config, st *store.Store) (bool, string, error) {

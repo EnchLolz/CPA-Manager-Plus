@@ -8,11 +8,13 @@ import { Input } from '@/components/ui/Input';
 import { HeaderInputList } from '@/components/ui/HeaderInputList';
 import { ModelInputList } from '@/components/ui/ModelInputList';
 import { Modal } from '@/components/ui/Modal';
+import { hasOpenDrawer, hasOpenModal } from '@/components/ui/overlayEscapeStack';
 import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { CoolingPolicySelect } from '@/components/providers/CoolingPolicySelect';
 import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
+import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { modelsApi, providersApi } from '@/services/api';
 import { useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
 import {
@@ -28,7 +30,7 @@ import {
   areModelEntriesEqual,
   areStringArraysEqual,
 } from '@/utils/compare';
-import { modelDisplayLabel, type ModelInfo } from '@/utils/models';
+import type { ModelInfo } from '@/utils/models';
 import { entriesToModels, modelsToEntries } from '@/components/ui/modelInputListUtils';
 import { excludedModelsToText, parseExcludedModels } from '@/components/providers/utils';
 import { CredentialWeightInput, type GeminiFormState } from '@/components/providers';
@@ -43,7 +45,14 @@ import styles from './AiProvidersPage.module.scss';
 
 type LocationState = { fromAiProviders?: boolean } | null;
 
+// The discovery reset runs on every Base URL keystroke (discoveryScope contains
+// the field). Reusing one empty array keeps a reset that changes nothing from
+// becoming a state change: each one keeps React's commit chain alive, and after
+// ~50 the next update is aborted with "Maximum update depth exceeded".
+const EMPTY_DISCOVERED_MODELS: ModelInfo[] = [];
+
 const buildEmptyForm = (): GeminiFormState => ({
+  name: '',
   apiKey: '',
   priority: undefined,
   weight: undefined,
@@ -76,6 +85,7 @@ const normalizeModelEntries = (entries: Array<{ name: string; alias: string }>) 
   }, []);
 
 type GeminiFormBaseline = {
+  name: string;
   apiKey: string;
   authIndex: string;
   priority: number | null;
@@ -90,6 +100,7 @@ type GeminiFormBaseline = {
 };
 
 const buildGeminiBaseline = (form: GeminiFormState): GeminiFormBaseline => ({
+  name: String(form.name ?? '').trim(),
   apiKey: String(form.apiKey ?? '').trim(),
   authIndex: normalizeAuthIndex(form.authIndex) ?? '',
   priority:
@@ -116,11 +127,14 @@ export function AiProvidersGeminiEditPage() {
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const disableControls = connectionStatus !== 'connected';
 
+  const config = useConfigStore((state) => state.config);
   const fetchConfig = useConfigStore((state) => state.fetchConfig);
   const updateConfigValue = useConfigStore((state) => state.updateConfigValue);
   const clearCache = useConfigStore((state) => state.clearCache);
+  const tRef = useRef(t);
+  tRef.current = t;
 
-  const [configs, setConfigs] = useState<GeminiKeyConfig[]>([]);
+  const [configs, setConfigs] = useState<GeminiKeyConfig[]>(() => config?.geminiApiKeys ?? []);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -163,24 +177,34 @@ export function AiProvidersGeminiEditPage() {
     navigate('/ai-providers', { replace: true });
   }, [location.state, navigate]);
 
+  const pageTransitionLayer = usePageTransitionLayer();
+  const isCurrentLayer = pageTransitionLayer ? pageTransitionLayer.isCurrentLayer : true;
   const swipeRef = useEdgeSwipeBack({ onBack: handleBack });
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        handleBack();
+      if (
+        !isCurrentLayer ||
+        event.key !== 'Escape' ||
+        event.defaultPrevented ||
+        hasOpenModal() ||
+        hasOpenDrawer()
+      ) {
+        return;
       }
+      event.preventDefault();
+      handleBack();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleBack]);
+  }, [handleBack, isCurrentLayer]);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError('');
 
-    fetchConfig('gemini-api-key')
+    fetchConfig('gemini-api-key', true)
       .then((value) => {
         if (cancelled) return;
         setConfigs(Array.isArray(value) ? (value as GeminiKeyConfig[]) : []);
@@ -188,7 +212,7 @@ export function AiProvidersGeminiEditPage() {
       .catch((err: unknown) => {
         if (cancelled) return;
         const message = err instanceof Error ? err.message : '';
-        setError(message || t('notification.refresh_failed'));
+        setError(message || tRef.current('notification.refresh_failed'));
       })
       .finally(() => {
         if (cancelled) return;
@@ -198,8 +222,7 @@ export function AiProvidersGeminiEditPage() {
     return () => {
       cancelled = true;
     };
-  }, [fetchConfig, t]);
-
+  }, [fetchConfig]);
   useEffect(() => {
     if (loading) return;
 
@@ -207,6 +230,7 @@ export function AiProvidersGeminiEditPage() {
       const { headers, models, ...rest } = initialData;
       const nextForm: GeminiFormState = {
         ...rest,
+        name: rest.name ?? '',
         disableCooling: coolingPolicyFromOverride(initialData.disableCooling),
         headers: headersToEntries(headers),
         modelEntries: modelsToEntries(models).map((entry) => ({
@@ -252,9 +276,9 @@ export function AiProvidersGeminiEditPage() {
     if (!filter) return discoveredModels;
     return discoveredModels.filter((model) => {
       const name = (model.name || '').toLowerCase();
-      const label = modelDisplayLabel(model).toLowerCase();
+      const alias = (model.alias || '').toLowerCase();
       const description = (model.description || '').toLowerCase();
-      return name.includes(filter) || label.includes(filter) || description.includes(filter);
+      return name.includes(filter) || alias.includes(filter) || description.includes(filter);
     });
   }, [discoveredModels, modelDiscoverySearch]);
   const configuredModelNames = useMemo(
@@ -333,7 +357,7 @@ export function AiProvidersGeminiEditPage() {
   activeDiscoveryScopeRef.current = discoveryScope;
   useLayoutEffect(() => {
     modelDiscoveryRequestIdRef.current += 1;
-    setDiscoveredModels([]);
+    setDiscoveredModels((prev) => (prev.length === 0 ? prev : EMPTY_DISCOVERED_MODELS));
     setModelsLoaded(false);
     setModelDiscoveryError('');
     setModelDiscoveryFetching(false);
@@ -431,6 +455,9 @@ export function AiProvidersGeminiEditPage() {
   ]);
 
   useEffect(() => {
+    // This effect reruns whenever discovery results are replaced, so it must
+    // return the previous selection when nothing changed: writing back
+    // unconditionally would add a state change to every reset.
     const availableNames = new Set(
       discoveredModels.map((model) => stripGeminiModelResourceName(model.name).trim())
     );
@@ -496,6 +523,7 @@ export function AiProvidersGeminiEditPage() {
     [baseline.excludedModels, normalizedExcludedModels]
   );
   const isDirty =
+    baseline.name !== String(form.name ?? '').trim() ||
     baseline.apiKey !== form.apiKey.trim() ||
     baseline.authIndex !== (normalizeAuthIndex(form.authIndex) ?? '') ||
     baseline.priority !== normalizedPriority ||
@@ -509,8 +537,10 @@ export function AiProvidersGeminiEditPage() {
     isExcludedModelsDirty;
   const canGuard = !loading && !saving && !invalidIndexParam && !invalidIndex;
 
-  const { allowNextNavigation } = useUnsavedChangesGuard({
-    enabled: canGuard,
+  const { allowNextNavigation, blocker: unsavedChangesBlocker } = useUnsavedChangesGuard({
+    // Registering a blocker at all makes react-router warn on manual
+    // address-bar edits, so a clean editor registers none.
+    enabled: canGuard && isDirty,
     shouldBlock: ({ currentLocation, nextLocation }) =>
       isDirty && currentLocation.pathname !== nextLocation.pathname,
     dialog: {
@@ -533,7 +563,11 @@ export function AiProvidersGeminiEditPage() {
         name: stripGeminiModelResourceName(entry.name),
       }));
 
+      const existingConfig = editIndex !== null ? configs[editIndex] : undefined;
+      const v8Source = existingConfig?.v8Source ?? form.v8Source;
       const payload: GeminiKeyConfig = {
+        ...(v8Source ? { v8Source } : {}),
+        name: form.name?.trim() || undefined,
         apiKey: form.apiKey.trim(),
         priority: form.priority !== undefined ? Math.trunc(form.priority) : undefined,
         weight: normalizeCredentialWeight(form.weight),
@@ -594,7 +628,9 @@ export function AiProvidersGeminiEditPage() {
     !disableControls && !saving && !modelDiscoveryFetching && modelDiscoverySelected.size > 0;
 
   return (
-    <SecondaryScreenShell
+    <>
+      {unsavedChangesBlocker}
+      <SecondaryScreenShell
       ref={swipeRef}
       contentClassName={layoutStyles.content}
       title={title}
@@ -633,6 +669,15 @@ export function AiProvidersGeminiEditPage() {
           <div className="hint">{t('common.invalid_provider_index')}</div>
         ) : (
           <>
+            <Input
+              label={t('ai_providers.name_label', { defaultValue: '名称 / 别名' })}
+              placeholder={t('ai_providers.name_placeholder_optional', {
+                defaultValue: '可选，如主力池（留空自动生成）',
+              })}
+              value={form.name ?? ''}
+              onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
+              disabled={disableControls || saving}
+            />
             <Input
               label={t('ai_providers.gemini_add_modal_key_label')}
               placeholder={t('ai_providers.gemini_add_modal_key_placeholder')}
@@ -874,7 +919,6 @@ export function AiProvidersGeminiEditPage() {
                     {discoveredModelsFiltered.map((model) => {
                       const normalizedName = stripGeminiModelResourceName(model.name).trim();
                       const checked = modelDiscoverySelected.has(normalizedName);
-                      const discoveryLabel = modelDisplayLabel(model);
                       const alreadyConfigured = configuredModelNames.has(
                         normalizedName.toLowerCase()
                       );
@@ -896,9 +940,9 @@ export function AiProvidersGeminiEditPage() {
                               <div className={styles.modelDiscoveryName}>
                                 <div className={styles.modelDiscoveryNameText}>
                                   {model.name}
-                                  {discoveryLabel && (
+                                  {model.alias && (
                                     <span className={styles.modelDiscoveryAlias}>
-                                      {discoveryLabel}
+                                      {model.alias}
                                     </span>
                                   )}
                                 </div>
@@ -923,6 +967,7 @@ export function AiProvidersGeminiEditPage() {
           </>
         )}
       </Card>
-    </SecondaryScreenShell>
+      </SecondaryScreenShell>
+    </>
   );
 }

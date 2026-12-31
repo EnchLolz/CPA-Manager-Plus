@@ -33,9 +33,9 @@ func TestClaudeQuotaPollingRoutesByAccountAndPersistsWithoutBrowser(t *testing.T
 			t.Error("missing CPA authentication")
 		}
 		switch r.URL.Path {
-		case "/v0/management/auth-files":
+		case "/v8/management/credentials":
 			_, _ = w.Write([]byte(`{"files":[{"name":"personal.json","provider":"claude","auth_index":"personal"},{"name":"org.json","provider":"claude","auth_index":"org"},{"name":"other.json","provider":"codex","auth_index":"other"}]}`))
-		case "/v0/management/api-call":
+		case "/v8/management/requests/api-call":
 			calls++
 			var request struct {
 				AuthIndex string            `json:"authIndex"`
@@ -150,7 +150,7 @@ func TestClaudeQuotaRetiresWindowsTheProviderDrops(t *testing.T) {
 	activeFiveHour := `{"five_hour":{"utilization":40,"resets_at":"2026-10-30T14:00:00Z"},"seven_day":{"utilization":10,"resets_at":"2026-11-05T20:00:00Z"}}`
 	payloads := map[string]string{"max": activeFiveHour, "team": activeFiveHour}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/auth-files" {
+		if r.URL.Path == "/v8/management/credentials" {
 			_, _ = w.Write([]byte(`{"files":[{"name":"max.json","provider":"claude","auth_index":"max"},{"name":"team.json","provider":"claude","auth_index":"team"}]}`))
 			return
 		}

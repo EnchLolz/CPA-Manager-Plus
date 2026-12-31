@@ -1,0 +1,445 @@
+{
+  "schemaVersion": 2,
+  "managementGeneration": "v8",
+  "implementationSha256": "e75c08cc155b5edd529ee8c51929b5af3d1245bb31af430e41fe7b63bae33758",
+  "platforms": {
+    "linux/amd64": {
+      "archiveSha256": "bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77",
+      "binarySha256": "1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c",
+      "artifactId": "sha256:1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c",
+      "consumers": [
+        {
+          "strategy": "new_managed",
+          "sourceClass": "",
+          "status": "accepted",
+          "evidence": [
+            {
+              "profile": "CPA8-MGMT-MIN-r1",
+              "manifestSha256": "39661a409ce20ff2acc5a29ad0b7cca8777392261a7de6f6d4a32117c0075af4",
+              "reportSha256": "f0cd9b0bb95ed280c5baa49ace638ed10aa6d27a78eeb518af8ecd0b6c0b7422",
+              "implementationHead": "727e04f922a0aed0693f57ae37e621cf0dada646",
+              "caseRefs": [
+                "AQ02-M01-bearer",
+                "AQ02-M11-root"
+              ]
+            }
+          ],
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
+          "limitations": [
+            "management_generation_v8",
+            "exact_cpa_v8_artifact_identity",
+            "gateway_pending"
+          ],
+          "invalidatedBy": [
+            "artifact",
+            "manifest",
+            "report",
+            "implementation",
+            "profile",
+            "config",
+            "mode"
+          ],
+          "applicability": {
+            "target": "exact_cpa_v8_artifact",
+            "sourceTransport": "none",
+            "destinationTransport": "manager_runtime_private_v1",
+            "config": "cpa_v8",
+            "mode": "fresh_new_managed"
+          }
+        },
+        {
+          "strategy": "connect_external",
+          "sourceClass": "",
+          "status": "accepted",
+          "evidence": [
+            {
+              "profile": "CPA8-EXTERNAL-SAFETY-r1",
+              "manifestSha256": "6e149c534777cfc046523bb443aa7b9e764d0f80cd34a84bbd1d7cf0599c9584",
+              "reportSha256": "f49295d9e69d5ba0f54595a3a8d799b3cd1a2270eca484bdd7451a6bad4431fb",
+              "implementationHead": "727e04f922a0aed0693f57ae37e621cf0dada646",
+              "caseRefs": [
+                "AQ03-E01-real-auth",
+                "AQ03-E01-real-config"
+              ]
+            }
+          ],
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
+          "limitations": [
+            "management_generation_v8",
+            "read_only_bounded_safe_read",
+            "direct_transport_no_proxy_no_redirect",
+            "gateway_pending"
+          ],
+          "invalidatedBy": [
+            "artifact",
+            "manifest",
+            "report",
+            "implementation",
+            "profile",
+            "config",
+            "mode"
+          ],
+          "applicability": {
+            "target": "bounded_v8_management_surface",
+            "sourceTransport": "bounded_v8_direct_safe_read",
+            "destinationTransport": "external_connection",
+            "config": "cpa_v8",
+            "mode": "fresh_connect_external"
+          }
+        },
+        {
+          "strategy": "adopt_existing",
+          "sourceClass": "network_existing",
+          "status": "accepted",
+          "evidence": [
+            {
+              "profile": "CPA8-EXTERNAL-SAFETY-r1",
+              "manifestSha256": "6e149c534777cfc046523bb443aa7b9e764d0f80cd34a84bbd1d7cf0599c9584",
+              "reportSha256": "f49295d9e69d5ba0f54595a3a8d799b3cd1a2270eca484bdd7451a6bad4431fb",
+              "implementationHead": "727e04f922a0aed0693f57ae37e621cf0dada646",
+              "caseRefs": [
+                "AQ03-E01-real-auth",
+                "AQ03-E01-real-config"
+              ]
+            },
+            {
+              "profile": "CPA8-STAGE-r1",
+              "manifestSha256": "cb2fcee3a832be7be2bddd3d9b22f0fb81d64e886b88b8735aba9d785663fdc2",
+              "reportSha256": "00bbadd0fb7a6da324e024f0642859625b8d4d9f73b980aa5dd56d1b3acfbfbd",
+              "implementationHead": "727e04f922a0aed0693f57ae37e621cf0dada646",
+              "caseRefs": [
+                "AQ04-S02-legacy",
+                "AQ04-S05-v8"
+              ]
+            }
+          ],
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
+          "limitations": [
+            "management_generation_v8",
+            "read_only_bounded_safe_read",
+            "direct_transport_no_proxy_no_redirect",
+            "source_preserved",
+            "gateway_pending"
+          ],
+          "invalidatedBy": [
+            "artifact",
+            "manifest",
+            "report",
+            "implementation",
+            "profile",
+            "config",
+            "mode"
+          ],
+          "adoptionEvidence": {
+            "profile": "CPA8-ADOPT-RESOURCE-r1",
+            "manifestSha256": "3fc5d5e8612596c44e9047bd4e6cf3a44f27169bed57b16976520053d17b2be5",
+            "reportSha256": "cadb9d245c4192a9d0a7e0d2606c956d2b38b3417285b46c36da5aa00f6462a2",
+            "implementationHead": "426e5633d73f4c08a8539246a4e9abe2284a9714",
+            "readCaseRef": "fresh-network-client-api-keys-read",
+            "replayCaseRef": "fresh-network-client-api-keys-replay",
+            "verifyCaseRef": "fresh-network-client-api-keys-verify"
+          },
+          "applicability": {
+            "target": "manager_owned_exact_v8_destination",
+            "sourceTransport": "bounded_v8_direct_safe_read",
+            "destinationTransport": "manager_runtime_private_v1",
+            "config": "cpa_v8",
+            "mode": "fresh_adopt_network_existing"
+          }
+        },
+        {
+          "strategy": "adopt_existing",
+          "sourceClass": "legacy_managed",
+          "status": "accepted",
+          "evidence": [
+            {
+              "profile": "CPA8-EXTERNAL-SAFETY-r1",
+              "manifestSha256": "6e149c534777cfc046523bb443aa7b9e764d0f80cd34a84bbd1d7cf0599c9584",
+              "reportSha256": "f49295d9e69d5ba0f54595a3a8d799b3cd1a2270eca484bdd7451a6bad4431fb",
+              "implementationHead": "727e04f922a0aed0693f57ae37e621cf0dada646",
+              "caseRefs": [
+                "AQ03-E01-real-auth",
+                "AQ03-E01-real-config"
+              ]
+            },
+            {
+              "profile": "CPA8-STAGE-r1",
+              "manifestSha256": "cb2fcee3a832be7be2bddd3d9b22f0fb81d64e886b88b8735aba9d785663fdc2",
+              "reportSha256": "00bbadd0fb7a6da324e024f0642859625b8d4d9f73b980aa5dd56d1b3acfbfbd",
+              "implementationHead": "727e04f922a0aed0693f57ae37e621cf0dada646",
+              "caseRefs": [
+                "AQ04-S02-legacy",
+                "AQ04-S05-v8"
+              ]
+            }
+          ],
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
+          "limitations": [
+            "management_generation_v8",
+            "read_only_bounded_safe_read",
+            "direct_transport_no_proxy_no_redirect",
+            "client_api_keys_only",
+            "legacy_source_profile_cpa_v8_1_29",
+            "source_preserved",
+            "gateway_pending"
+          ],
+          "invalidatedBy": [
+            "artifact",
+            "manifest",
+            "report",
+            "implementation",
+            "profile",
+            "config",
+            "mode"
+          ],
+          "adoptionEvidence": {
+            "profile": "CPA8-ADOPT-RESOURCE-r1",
+            "manifestSha256": "a0ebc55a4336fa91bf7528f09c647f9b9000a88c7fbd775824ba3e7a97a37829",
+            "reportSha256": "70b06973d75b1b2c62f185dadecd6365dffb606848fa8c846d3ddb554ebe2951",
+            "implementationHead": "426e5633d73f4c08a8539246a4e9abe2284a9714",
+            "readCaseRef": "fresh-legacy-client-api-keys-read",
+            "replayCaseRef": "fresh-legacy-client-api-keys-replay",
+            "verifyCaseRef": "fresh-legacy-client-api-keys-verify"
+          },
+          "legacyTransition": {
+            "profile": "CPA8-STAGE-r1",
+            "caseRef": "fresh-legacy-managed-stage-v8-r1",
+            "manifestSha256": "b40f651cb3f7058446845a8cf4644e7b2bf5e8bf3391171e3033fce6e01d3532",
+            "reportSha256": "ae5deafdd05e9eec165f31e9a0207f4899f33ef8941f0726a6bf1b8430623cd9",
+            "implementationHead": "426e5633d73f4c08a8539246a4e9abe2284a9714",
+            "evidenceSha256": "43349a13e6e83aed8d05fe32b4da207652edd236ea22fc243a80b07ec9383346",
+            "legacyVersion": "v8.1.29",
+            "legacyArchiveSha256": "bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77",
+            "legacyBinarySha256": "1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c"
+          },
+          "applicability": {
+            "target": "manager_owned_exact_v8_destination",
+            "sourceTransport": "pinned_legacy_cpa_v8_1_29_direct_safe_read",
+            "destinationTransport": "manager_runtime_private_v1",
+            "config": "cpa_v8_1_29_source_to_cpa_v8_destination",
+            "mode": "fresh_adopt_legacy_managed"
+          }
+        }
+      ]
+    },
+    "linux/arm64": {
+      "archiveSha256": "2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9",
+      "binarySha256": "27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f",
+      "artifactId": "sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f",
+      "consumers": [
+        {
+          "strategy": "new_managed",
+          "sourceClass": "",
+          "status": "accepted",
+          "evidence": [
+            {
+              "profile": "CPA8-MGMT-MIN-r1",
+              "manifestSha256": "213b589437c7095f14f98a25119f9267aa6db7a4984e011b7c07c3d399d04266",
+              "reportSha256": "932e6aae06d663af2c1123658c9d158033cb5ce21257acbe8ea3d70f3bd51b04",
+              "implementationHead": "727e04f922a0aed0693f57ae37e621cf0dada646",
+              "caseRefs": [
+                "AQ02-M01-bearer",
+                "AQ02-M11-root"
+              ]
+            }
+          ],
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
+          "limitations": [
+            "management_generation_v8",
+            "exact_cpa_v8_artifact_identity",
+            "gateway_pending"
+          ],
+          "invalidatedBy": [
+            "artifact",
+            "manifest",
+            "report",
+            "implementation",
+            "profile",
+            "config",
+            "mode"
+          ],
+          "applicability": {
+            "target": "exact_cpa_v8_artifact",
+            "sourceTransport": "none",
+            "destinationTransport": "manager_runtime_private_v1",
+            "config": "cpa_v8",
+            "mode": "fresh_new_managed"
+          }
+        },
+        {
+          "strategy": "connect_external",
+          "sourceClass": "",
+          "status": "accepted",
+          "evidence": [
+            {
+              "profile": "CPA8-EXTERNAL-SAFETY-r1",
+              "manifestSha256": "386f7fddb7de154c7ce1199366bef8b2232516f9fdcb6fb3d1827e84d1930e18",
+              "reportSha256": "4de866f7035f0c7c4831b84317979c92738902babc02bffa2b10955f25d1f8d4",
+              "implementationHead": "727e04f922a0aed0693f57ae37e621cf0dada646",
+              "caseRefs": [
+                "AQ03-E01-real-auth",
+                "AQ03-E01-real-config"
+              ]
+            }
+          ],
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
+          "limitations": [
+            "management_generation_v8",
+            "read_only_bounded_safe_read",
+            "direct_transport_no_proxy_no_redirect",
+            "gateway_pending"
+          ],
+          "invalidatedBy": [
+            "artifact",
+            "manifest",
+            "report",
+            "implementation",
+            "profile",
+            "config",
+            "mode"
+          ],
+          "applicability": {
+            "target": "bounded_v8_management_surface",
+            "sourceTransport": "bounded_v8_direct_safe_read",
+            "destinationTransport": "external_connection",
+            "config": "cpa_v8",
+            "mode": "fresh_connect_external"
+          }
+        },
+        {
+          "strategy": "adopt_existing",
+          "sourceClass": "network_existing",
+          "status": "accepted",
+          "evidence": [
+            {
+              "profile": "CPA8-EXTERNAL-SAFETY-r1",
+              "manifestSha256": "386f7fddb7de154c7ce1199366bef8b2232516f9fdcb6fb3d1827e84d1930e18",
+              "reportSha256": "4de866f7035f0c7c4831b84317979c92738902babc02bffa2b10955f25d1f8d4",
+              "implementationHead": "727e04f922a0aed0693f57ae37e621cf0dada646",
+              "caseRefs": [
+                "AQ03-E01-real-auth",
+                "AQ03-E01-real-config"
+              ]
+            },
+            {
+              "profile": "CPA8-STAGE-r1",
+              "manifestSha256": "bc2f1c33806f85dc72acbfd87f706ca707c801428bafa3a4ad30ca732fb719dd",
+              "reportSha256": "29e3a52bc0cc04917c0fb92d0919c9a414d924de81a772971928f2c63802ab2f",
+              "implementationHead": "727e04f922a0aed0693f57ae37e621cf0dada646",
+              "caseRefs": [
+                "AQ04-S02-legacy",
+                "AQ04-S05-v8"
+              ]
+            }
+          ],
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
+          "limitations": [
+            "management_generation_v8",
+            "read_only_bounded_safe_read",
+            "direct_transport_no_proxy_no_redirect",
+            "source_preserved",
+            "gateway_pending"
+          ],
+          "invalidatedBy": [
+            "artifact",
+            "manifest",
+            "report",
+            "implementation",
+            "profile",
+            "config",
+            "mode"
+          ],
+          "adoptionEvidence": {
+            "profile": "CPA8-ADOPT-RESOURCE-r1",
+            "manifestSha256": "0316c8b53795747cb3064754581e0dd54c5e2774fef56e299fdd5a9b909880a0",
+            "reportSha256": "47e6b12a7d76a87a2a65d73425416a9b46476bc414351a40a2c6f8795cdde50c",
+            "implementationHead": "426e5633d73f4c08a8539246a4e9abe2284a9714",
+            "readCaseRef": "fresh-network-client-api-keys-read",
+            "replayCaseRef": "fresh-network-client-api-keys-replay",
+            "verifyCaseRef": "fresh-network-client-api-keys-verify"
+          },
+          "applicability": {
+            "target": "manager_owned_exact_v8_destination",
+            "sourceTransport": "bounded_v8_direct_safe_read",
+            "destinationTransport": "manager_runtime_private_v1",
+            "config": "cpa_v8",
+            "mode": "fresh_adopt_network_existing"
+          }
+        },
+        {
+          "strategy": "adopt_existing",
+          "sourceClass": "legacy_managed",
+          "status": "accepted",
+          "evidence": [
+            {
+              "profile": "CPA8-EXTERNAL-SAFETY-r1",
+              "manifestSha256": "386f7fddb7de154c7ce1199366bef8b2232516f9fdcb6fb3d1827e84d1930e18",
+              "reportSha256": "4de866f7035f0c7c4831b84317979c92738902babc02bffa2b10955f25d1f8d4",
+              "implementationHead": "727e04f922a0aed0693f57ae37e621cf0dada646",
+              "caseRefs": [
+                "AQ03-E01-real-auth",
+                "AQ03-E01-real-config"
+              ]
+            },
+            {
+              "profile": "CPA8-STAGE-r1",
+              "manifestSha256": "bc2f1c33806f85dc72acbfd87f706ca707c801428bafa3a4ad30ca732fb719dd",
+              "reportSha256": "29e3a52bc0cc04917c0fb92d0919c9a414d924de81a772971928f2c63802ab2f",
+              "implementationHead": "727e04f922a0aed0693f57ae37e621cf0dada646",
+              "caseRefs": [
+                "AQ04-S02-legacy",
+                "AQ04-S05-v8"
+              ]
+            }
+          ],
+          "acceptanceSha256": "e168a9eaf511b7499c073a86e898e8f78dbcd32c1beb2511f0a45a5cb5adac74",
+          "limitations": [
+            "management_generation_v8",
+            "read_only_bounded_safe_read",
+            "direct_transport_no_proxy_no_redirect",
+            "client_api_keys_only",
+            "legacy_source_profile_cpa_v8_1_29",
+            "source_preserved",
+            "gateway_pending"
+          ],
+          "invalidatedBy": [
+            "artifact",
+            "manifest",
+            "report",
+            "implementation",
+            "profile",
+            "config",
+            "mode"
+          ],
+          "adoptionEvidence": {
+            "profile": "CPA8-ADOPT-RESOURCE-r1",
+            "manifestSha256": "58e697b05913d60d001f1c733df941dab3004318f66216b834c557496f3284ab",
+            "reportSha256": "80eb96074e9cc17bfaf055a542fc1e6acc5783f921301f540e5531e5ad9623f3",
+            "implementationHead": "426e5633d73f4c08a8539246a4e9abe2284a9714",
+            "readCaseRef": "fresh-legacy-client-api-keys-read",
+            "replayCaseRef": "fresh-legacy-client-api-keys-replay",
+            "verifyCaseRef": "fresh-legacy-client-api-keys-verify"
+          },
+          "legacyTransition": {
+            "profile": "CPA8-STAGE-r1",
+            "caseRef": "fresh-legacy-managed-stage-v8-r1",
+            "manifestSha256": "528dc18a5759796419a35d49498635798a818be8f44c6808bde385212b2e2ac1",
+            "reportSha256": "5d3860b2a16c54417a2900b41aea0dd94b722df1d211b2a0a5c9459286b1a69a",
+            "implementationHead": "426e5633d73f4c08a8539246a4e9abe2284a9714",
+            "evidenceSha256": "a2371650baeb866617ef4a047d89265c9dc74e23b6459bd913cd4efa57ffac4d",
+            "legacyVersion": "v8.1.29",
+            "legacyArchiveSha256": "2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9",
+            "legacyBinarySha256": "27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f"
+          },
+          "applicability": {
+            "target": "manager_owned_exact_v8_destination",
+            "sourceTransport": "pinned_legacy_cpa_v8_1_29_direct_safe_read",
+            "destinationTransport": "manager_runtime_private_v1",
+            "config": "cpa_v8_1_29_source_to_cpa_v8_destination",
+            "mode": "fresh_adopt_legacy_managed"
+          }
+        }
+      ]
+    }
+  }
+}

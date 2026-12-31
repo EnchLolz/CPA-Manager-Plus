@@ -1,7 +1,10 @@
 import { useCallback, useState } from 'react';
 import type { TFunction } from 'i18next';
 import { Button } from '@/components/ui/Button';
-import type { MonitoringAnalyticsCoverage } from '@/services/api/usageService';
+import type {
+  MonitoringAnalyticsCoverage,
+  MonitoringAnalyticsCoverageIncompleteDay,
+} from '@/services/api/usageService';
 import styles from './UsageCoverageWarning.module.scss';
 
 export const USAGE_COVERAGE_WARNING_DISMISSED_KEY = 'usage.coverage_warning_dismissed';
@@ -51,18 +54,29 @@ export function UsageCoverageWarning({
     (total, range) => total + range.raw_deleted_event_count,
     0
   );
+  const primaryIncompleteDays = coverage?.incomplete_days ?? [];
+  const primaryIncomplete = Boolean(coverage?.incomplete) || primaryIncompleteDays.length > 0;
+  const comparisonIncompleteDays = coverage?.comparison_incomplete_days ?? [];
+  const comparisonIncomplete =
+    Boolean(coverage?.comparison_incomplete) || comparisonIncompleteDays.length > 0;
+  const auxiliaryIncompleteRanges = (coverage?.auxiliary_ranges ?? []).filter(
+    (range) => Boolean(range.incomplete) || (range.incomplete_days?.length ?? 0) > 0
+  );
+  const hasIncompleteDays =
+    primaryIncomplete || comparisonIncomplete || auxiliaryIncompleteRanges.length > 0;
   const pricingUnavailable = Boolean(coverage?.pricing_unavailable);
   const comparisonPricingUnavailable = Boolean(coverage?.comparison_pricing_unavailable);
   const showDeletedBanner =
     !dismissed && Boolean(coverage) && currentDeleted + comparisonDeleted + auxiliaryDeleted > 0;
+  const showIncompleteBanner = Boolean(coverage && hasIncompleteDays);
   const showPricingBanner = Boolean(
     coverage && (pricingUnavailable || comparisonPricingUnavailable)
   );
-  if (!showDeletedBanner && !showPricingBanner) {
+  if (!showDeletedBanner && !showIncompleteBanner && !showPricingBanner) {
     return null;
   }
 
-  const hasLimitations = (coverage?.fidelity_limitations?.length ?? 0) > 0;
+  const hasLimitations = (coverage?.fidelity_limitations?.length ?? 0) > 0 || hasIncompleteDays;
   const deletedBanner =
     showDeletedBanner && coverage ? (
       <section
@@ -181,18 +195,94 @@ export function UsageCoverageWarning({
       </section>
     ) : null;
 
-  if (deletedBanner && pricingBanner) {
-    return (
-      <>
-        {deletedBanner}
-        {pricingBanner}
-      </>
-    );
+  const primaryIncompleteSummary = primaryIncomplete
+    ? formatIncompleteDaysSummary(primaryIncompleteDays)
+    : '';
+  const comparisonIncompleteSummary = comparisonIncomplete
+    ? formatIncompleteDaysSummary(comparisonIncompleteDays)
+    : '';
+  const incompleteBanner =
+    showIncompleteBanner && coverage ? (
+      <section
+        className={styles.notice}
+        role="status"
+        aria-live="polite"
+        data-coverage-mode={coverage.mode}
+        data-incomplete-days="true"
+      >
+        <div className={styles.body}>
+          <strong>{t('monitoring.coverage_incomplete_title')}</strong>
+          {primaryIncomplete ? (
+            <>
+              <span>{t('monitoring.coverage_incomplete_current')}</span>
+              {primaryIncompleteSummary ? (
+                <span>
+                  {t('monitoring.coverage_incomplete_days', { days: primaryIncompleteSummary })}
+                </span>
+              ) : null}
+            </>
+          ) : null}
+          {comparisonIncomplete ? (
+            <>
+              <span>{t('monitoring.coverage_incomplete_comparison')}</span>
+              {comparisonIncompleteSummary ? (
+                <span>
+                  {t('monitoring.coverage_incomplete_days', { days: comparisonIncompleteSummary })}
+                </span>
+              ) : null}
+            </>
+          ) : null}
+          {auxiliaryIncompleteRanges.map((range) => {
+            const translationKey =
+              range.scope === 'rolling_30m'
+                ? 'monitoring.coverage_incomplete_rolling'
+                : range.scope === 'drilldown_preview'
+                  ? 'monitoring.coverage_incomplete_drilldown'
+                  : 'monitoring.coverage_incomplete_auxiliary';
+            const rangeDaysSummary = formatIncompleteDaysSummary(range.incomplete_days ?? []);
+            return (
+              <span key={`incomplete:${range.scope}:${range.from_ms}:${range.to_ms}`}>
+                {t(translationKey)}
+                {rangeDaysSummary
+                  ? ` (${t('monitoring.coverage_incomplete_days', { days: rangeDaysSummary })})`
+                  : ''}
+              </span>
+            );
+          })}
+          <span>{t('monitoring.coverage_incomplete_lower_bound')}</span>
+        </div>
+      </section>
+    ) : null;
+
+  const banners = [deletedBanner, incompleteBanner, pricingBanner].filter(Boolean);
+  if (banners.length === 1) {
+    return banners[0];
   }
-  return deletedBanner ?? pricingBanner;
+  return (
+    <>
+      {deletedBanner}
+      {incompleteBanner}
+      {pricingBanner}
+    </>
+  );
 }
 
 const MAX_DIAGNOSTIC_DETAIL_LENGTH = 160;
+const MAX_INCOMPLETE_DAYS_DISPLAY = 5;
+
+function formatIncompleteDaysSummary(days: MonitoringAnalyticsCoverageIncompleteDay[]): string {
+  const uniqueDays = Array.from(
+    new Set(days.map((entry) => entry.day.trim()).filter(Boolean))
+  ).sort();
+  if (uniqueDays.length === 0) {
+    return '';
+  }
+  if (uniqueDays.length <= MAX_INCOMPLETE_DAYS_DISPLAY) {
+    return uniqueDays.join(', ');
+  }
+  const remaining = uniqueDays.length - MAX_INCOMPLETE_DAYS_DISPLAY;
+  return `${uniqueDays.slice(0, MAX_INCOMPLETE_DAYS_DISPLAY).join(', ')} (+${remaining})`;
+}
 
 function truncateDiagnosticDetail(
   value: string,

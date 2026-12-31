@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { MonitoringAnalyticsEventRow } from '@/services/api/usageService';
+import type { MonitoringAnalyticsEventRow, MonitoringAnalyticsResponse, MonitoringLineageScopeAliases } from '@/services/api/usageService';
 import type { AuthFileItem } from '@/types/authFile';
 import type { CredentialInfo } from '@/types/sourceInfo';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
 import { collectUsageDetailsWithEndpoint, normalizeAuthIndex } from '@/utils/usage';
-import { readString } from '../model/base';
-import { buildApiKeyDisplayMap } from '../model/apiKeys';
-import { buildMonitoringAuthMetaMap } from '../model/authMeta';
+import {
+  buildApiKeyDisplayMap,
+  buildMonitoringAuthMetaMap,
+  loadMonitoringMetaPayload,
+  readString,
+  useMonitoringAnalytics,
+} from '@/entities/monitoring';
 import { getRangeBounds, shouldUseHourlyTimeline } from '../model/range';
 import {
   buildChannelRows,
@@ -57,13 +61,18 @@ import type {
   MonitoringChannelMeta,
   MonitoringFilterOptions,
   MonitoringMetadata,
+  MonitoringMetaPayload,
   UseMonitoringDataParams,
   UseMonitoringDataReturn,
 } from '../model/types';
-import type { MonitoringMetaPayload } from '../model/types';
-import { loadMonitoringMetaPayload } from '../services/monitoringMetaService';
-import { useMonitoringAnalytics } from './useMonitoringAnalytics';
-
+import {
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  readSwrSnapshot,
+  trackSwrActivity,
+  writeSwrSnapshot,
+  type SwrWriteToken,
+} from '@/services/cache/swrCache';
 export type {
   MonitoringAccountModelSpendRow,
   MonitoringAccountRow,
@@ -90,8 +99,7 @@ export type {
   UseMonitoringDataParams,
   UseMonitoringDataReturn,
 } from '../model/types';
-export { buildApiKeyDisplayMap } from '../model/apiKeys';
-export { buildMonitoringAuthMetaMap } from '../model/authMeta';
+export { buildApiKeyDisplayMap, buildMonitoringAuthMetaMap } from '@/entities/monitoring';
 export { getRangeBounds } from '../model/range';
 export {
   buildAccountRows,
@@ -102,10 +110,14 @@ export {
   buildRealtimeMonitorRows,
 } from '../model/rowBuilders';
 
+const MONITORING_META_SWR_QUERY_KEY = ['monitoring-meta'] as const;
+
 const MONITORING_EVENTS_PAGE_LIMIT = 500;
 export const MONITORING_EVENTS_RETENTION_LIMIT = 2_000;
 const MONITORING_PRESENTATION_CACHE_LIMIT = 4;
 const EMPTY_MONITORING_ANALYTICS_EVENT_ROWS: MonitoringAnalyticsEventRow[] = [];
+const EMPTY_AUTH_FILES: AuthFileItem[] = [];
+const EMPTY_CHANNELS: MonitoringChannelMeta[] = [];
 
 interface MonitoringEventsPageState {
   scopeKey: string;
@@ -115,12 +127,27 @@ interface MonitoringEventsPageState {
   hasMore: boolean;
   loadingMore: boolean;
   lastPageKey: string;
+  lineageSignature: string | null;
+  discardedResponse: MonitoringAnalyticsResponse | null;
 }
+
+interface MonitoringMetaState {
+  scopeKey: string | null;
+  authFiles: AuthFileItem[];
+  authFilesLoaded: boolean;
+  channels: MonitoringChannelMeta[];
+  channelsLoaded: boolean;
+  loading: boolean;
+  error: string;
+}
+
+const isCompleteMonitoringMeta = (
+  payload: MonitoringMetaPayload | null | undefined
+): payload is MonitoringMetaPayload => Boolean(payload?.authFilesLoaded && payload?.channelsLoaded);
 
 export type MonitoringPresentationSnapshot = Pick<
   UseMonitoringDataReturn,
   | 'summary'
-  | 'coverage'
   | 'timeline'
   | 'timelineGranularity'
   | 'hourlyDistribution'
@@ -139,6 +166,7 @@ export type MonitoringPresentationSnapshot = Pick<
   | 'eventsRetentionLimited'
   | 'eventsTotalCount'
   | 'eventsLoadedCount'
+  | 'coverage'
   | 'lastRefreshedAt'
 >;
 
@@ -161,7 +189,16 @@ const createEventsPageState = (scopeKey = ''): MonitoringEventsPageState => ({
   hasMore: false,
   loadingMore: false,
   lastPageKey: '',
+  lineageSignature: null,
+  discardedResponse: null,
 });
+
+const lineageScopeSignature = (aliases: MonitoringLineageScopeAliases | undefined) =>
+  JSON.stringify([
+    [...new Set((aliases?.auth_files ?? []).map((value) => value.trim().toLowerCase()).filter(Boolean))].sort(),
+    [...new Set((aliases?.auth_indices ?? []).map((value) => value.trim().toLowerCase()).filter(Boolean))].sort(),
+    aliases?.revision ?? '',
+  ]);
 
 const buildEventsPageKey = (
   scopeKey: string,
@@ -218,20 +255,6 @@ export const mergeMonitoringEventsPageItems = (
     0,
     MONITORING_EVENTS_RETENTION_LIMIT
   );
-};
-
-export const resetMonitoringEventsPageCursor = (
-  state: MonitoringEventsPageState
-): MonitoringEventsPageState => {
-  if (state.beforeMs === null && state.beforeId === null && !state.loadingMore) {
-    return state;
-  }
-  return {
-    ...state,
-    beforeMs: null,
-    beforeId: null,
-    loadingMore: false,
-  };
 };
 
 export const withoutMonitoringSnapshotEvents = (
@@ -316,11 +339,33 @@ export const resolveMonitoringPresentationSnapshot = ({
     };
   }
 
-  const snapshot = cachedSnapshots.get(scopeKey) ?? lastStableSnapshot;
+  const cached = cachedSnapshots.get(scopeKey);
+  if (cached) {
+    const resolvedCached =
+      cached.filteredRows.length === 0 &&
+      cached.eventsTotalCount === 0 &&
+      lastStableSnapshot &&
+      lastStableSnapshot.filteredRows.length > 0
+        ? {
+            ...cached,
+            filteredRows: lastStableSnapshot.filteredRows,
+            eventsHasMore: lastStableSnapshot.eventsHasMore,
+            eventsLoadingMore: lastStableSnapshot.eventsLoadingMore,
+            eventsRetentionLimited: lastStableSnapshot.eventsRetentionLimited,
+            eventsTotalCount: lastStableSnapshot.eventsTotalCount,
+            eventsLoadedCount: lastStableSnapshot.eventsLoadedCount,
+          }
+        : cached;
+    return {
+      snapshot: resolvedCached,
+      hasPresentationSnapshot: true,
+      usingSnapshotFallback: true,
+    };
+  }
   return {
-    snapshot: snapshot ?? computedSnapshot,
-    hasPresentationSnapshot: Boolean(snapshot),
-    usingSnapshotFallback: Boolean(snapshot),
+    snapshot: lastStableSnapshot ?? computedSnapshot,
+    hasPresentationSnapshot: Boolean(lastStableSnapshot),
+    usingSnapshotFallback: Boolean(lastStableSnapshot),
   };
 };
 
@@ -335,22 +380,44 @@ export function useMonitoringData({
   searchQuery,
   searchApiKeyHash,
   scopeFilters,
-  activeDataTab = 'accounts',
+  activeDataTab = 'realtime',
+  language,
+  suspendAnalytics = false,
+  paused = false,
 }: UseMonitoringDataParams): UseMonitoringDataReturn {
-  const connectionScopeKeyRef = useRef<string | null>(connectionScopeKey ?? null);
-  const authFilesLoadedRef = useRef(false);
-  const channelsLoadedRef = useRef(false);
+  const currentScopeKey = connectionScopeKey ?? null;
+  const metaSwrScopeKey = useMemo(
+    () => buildSwrScopeKey([currentScopeKey ?? '']),
+    [currentScopeKey]
+  );
+  const scopeFallbackMeta = useMemo<MonitoringMetaState>(() => {
+    const snapshot = readSwrSnapshot<MonitoringMetaPayload>(
+      metaSwrScopeKey,
+      MONITORING_META_SWR_QUERY_KEY
+    );
+    const hasCompleteSnapshot = isCompleteMonitoringMeta(snapshot?.data);
+    return {
+      scopeKey: currentScopeKey,
+      authFiles: snapshot?.data.authFiles ?? EMPTY_AUTH_FILES,
+      authFilesLoaded: Boolean(snapshot?.data.authFilesLoaded),
+      channels: snapshot?.data.channels ?? EMPTY_CHANNELS,
+      channelsLoaded: Boolean(snapshot?.data.channelsLoaded),
+      loading: !hasCompleteSnapshot,
+      error: snapshot?.data.error ?? '',
+    };
+  }, [currentScopeKey, metaSwrScopeKey]);
+  const connectionScopeKeyRef = useRef<string | null>(currentScopeKey);
+  const prevConnectionScopeKeyRef = useRef<string | null>(currentScopeKey);
+  const [metaState, setMetaState] = useState<MonitoringMetaState>(() => scopeFallbackMeta);
+  if (metaState.scopeKey !== currentScopeKey) {
+    setMetaState(scopeFallbackMeta);
+  }
+  const effectiveMeta = metaState.scopeKey === currentScopeKey ? metaState : scopeFallbackMeta;
+  const metaStateRef = useRef<MonitoringMetaState>(effectiveMeta);
   useLayoutEffect(() => {
-    connectionScopeKeyRef.current = connectionScopeKey ?? null;
-    authFilesLoadedRef.current = false;
-    channelsLoadedRef.current = false;
-  }, [connectionScopeKey]);
-  const [authFiles, setAuthFiles] = useState<AuthFileItem[]>([]);
-  const [authFilesLoaded, setAuthFilesLoaded] = useState(false);
-  const [channels, setChannels] = useState<MonitoringChannelMeta[]>([]);
-  const [channelsLoaded, setChannelsLoaded] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+    metaStateRef.current = effectiveMeta;
+  }, [effectiveMeta]);
+  const { authFiles, authFilesLoaded, channels, channelsLoaded, loading, error } = effectiveMeta;
   const [analyticsNowMs, setAnalyticsNowMs] = useState(() => Date.now());
   const [eventsPageState, setEventsPageState] = useState<MonitoringEventsPageState>(() =>
     createEventsPageState()
@@ -362,6 +429,15 @@ export function useMonitoringData({
     }));
   const metaRequestGenerationRef = useRef(0);
 
+  useLayoutEffect(() => {
+    if (prevConnectionScopeKeyRef.current === currentScopeKey) {
+      return;
+    }
+    prevConnectionScopeKeyRef.current = currentScopeKey;
+    connectionScopeKeyRef.current = currentScopeKey;
+    metaRequestGenerationRef.current += 1;
+  }, [currentScopeKey]);
+
   const analyticsBounds = useMemo(() => {
     const bounds = getRangeBounds(timeRange, analyticsNowMs, customTimeRange);
     if (!bounds) return null;
@@ -371,18 +447,101 @@ export function useMonitoringData({
     };
   }, [analyticsNowMs, customTimeRange, timeRange]);
 
+  const applyMetaPayload = useCallback(
+    (
+      payload: MonitoringMetaPayload,
+      requestScopeKey: string | null,
+      swrScopeKey: string,
+      swrWriteToken?: SwrWriteToken
+    ) => {
+      const previous = metaStateRef.current;
+      const snapshot =
+        previous.scopeKey === requestScopeKey
+          ? null
+          : readSwrSnapshot<MonitoringMetaPayload>(swrScopeKey, MONITORING_META_SWR_QUERY_KEY);
+      const baseline: MonitoringMetaState =
+        previous.scopeKey === requestScopeKey
+          ? previous
+          : {
+              scopeKey: requestScopeKey,
+              authFiles: snapshot?.data.authFiles ?? EMPTY_AUTH_FILES,
+              authFilesLoaded: Boolean(snapshot?.data.authFilesLoaded),
+              channels: snapshot?.data.channels ?? EMPTY_CHANNELS,
+              channelsLoaded: Boolean(snapshot?.data.channelsLoaded),
+              loading: !isCompleteMonitoringMeta(snapshot?.data),
+              error: snapshot?.data.error ?? '',
+            };
+      // A refresh that has not loaded one side yet must not blank the rows an
+      // earlier successful response already provides.
+      const replaceAuthFiles = payload.authFilesLoaded || !baseline.authFilesLoaded;
+      const replaceChannels = payload.channelsLoaded || !baseline.channelsLoaded;
+      const nextAuthFiles = replaceAuthFiles ? payload.authFiles : baseline.authFiles;
+      const nextChannels = replaceChannels ? payload.channels : baseline.channels;
+      const nextAuthFilesLoaded = baseline.authFilesLoaded || payload.authFilesLoaded;
+      const nextChannelsLoaded = baseline.channelsLoaded || payload.channelsLoaded;
+      const nextMeta: MonitoringMetaState = {
+        scopeKey: requestScopeKey,
+        authFiles: nextAuthFiles,
+        authFilesLoaded: nextAuthFilesLoaded,
+        channels: nextChannels,
+        channelsLoaded: nextChannelsLoaded,
+        loading: false,
+        error: payload.error,
+      };
+
+      metaStateRef.current = nextMeta;
+      setMetaState(nextMeta);
+
+      if (
+        payload.authFilesLoaded &&
+        payload.channelsLoaded &&
+        nextMeta.authFilesLoaded &&
+        nextMeta.channelsLoaded
+      ) {
+        writeSwrSnapshot<MonitoringMetaPayload>(
+          swrScopeKey,
+          MONITORING_META_SWR_QUERY_KEY,
+          {
+            authFiles: nextMeta.authFiles,
+            authFilesLoaded: nextMeta.authFilesLoaded,
+            channels: nextMeta.channels,
+            channelsLoaded: nextMeta.channelsLoaded,
+            error: nextMeta.error,
+          },
+          swrWriteToken
+        );
+      }
+    },
+    []
+  );
+
   const refreshMeta = useCallback(
     async (showLoading: boolean = true): Promise<MonitoringMetaPayload | null> => {
-      const requestScopeKey = connectionScopeKey ?? null;
+      const requestScopeKey = currentScopeKey;
       if (connectionScopeKeyRef.current !== requestScopeKey) return null;
       const requestGeneration = ++metaRequestGenerationRef.current;
 
       if (showLoading) {
-        setLoading(true);
-        setError('');
+        const previous = metaStateRef.current;
+        const nextLoadingMeta: MonitoringMetaState = {
+          ...(previous.scopeKey === requestScopeKey
+            ? previous
+            : {
+                scopeKey: requestScopeKey,
+                authFiles: EMPTY_AUTH_FILES,
+                authFilesLoaded: false,
+                channels: EMPTY_CHANNELS,
+                channelsLoaded: false,
+              }),
+          loading: true,
+          error: '',
+        };
+        metaStateRef.current = nextLoadingMeta;
+        setMetaState(nextLoadingMeta);
       }
 
-      const payload = await loadMonitoringMetaPayload(config);
+      const swrWriteToken = captureSwrWriteToken(metaSwrScopeKey, MONITORING_META_SWR_QUERY_KEY);
+      const payload = await trackSwrActivity(loadMonitoringMetaPayload(config));
       if (
         connectionScopeKeyRef.current !== requestScopeKey ||
         metaRequestGenerationRef.current !== requestGeneration
@@ -390,16 +549,7 @@ export function useMonitoringData({
         return null;
       }
 
-      const replaceAuthFiles = payload.authFilesLoaded || !authFilesLoadedRef.current;
-      const replaceChannels = payload.channelsLoaded || !channelsLoadedRef.current;
-      if (replaceAuthFiles) setAuthFiles(payload.authFiles);
-      if (replaceChannels) setChannels(payload.channels);
-      if (payload.authFilesLoaded) authFilesLoadedRef.current = true;
-      if (payload.channelsLoaded) channelsLoadedRef.current = true;
-      setAuthFilesLoaded(authFilesLoadedRef.current);
-      setChannelsLoaded(channelsLoadedRef.current);
-      setError(payload.error);
-      setLoading(false);
+      applyMetaPayload(payload, requestScopeKey, metaSwrScopeKey, swrWriteToken);
       setEventsPageState((previous) =>
         previous.beforeMs === null && previous.beforeId === null && !previous.loadingMore
           ? previous
@@ -408,15 +558,57 @@ export function useMonitoringData({
       setAnalyticsNowMs(Date.now());
       return payload;
     },
-    [config, connectionScopeKey]
+    [applyMetaPayload, config, currentScopeKey, metaSwrScopeKey]
   );
 
   useEffect(() => {
+    const requestScopeKey = currentScopeKey;
+    const snapshot = readSwrSnapshot<MonitoringMetaPayload>(
+      metaSwrScopeKey,
+      MONITORING_META_SWR_QUERY_KEY
+    );
     let cancelled = false;
-    const requestScopeKey = connectionScopeKey ?? null;
     const requestGeneration = ++metaRequestGenerationRef.current;
 
-    loadMonitoringMetaPayload(config).then((payload) => {
+    if (snapshot && !snapshot.isStale && isCompleteMonitoringMeta(snapshot.data)) {
+      const snapshotData = snapshot.data;
+      void Promise.resolve().then(() => {
+        if (
+          cancelled ||
+          connectionScopeKeyRef.current !== requestScopeKey ||
+          metaRequestGenerationRef.current !== requestGeneration
+        ) {
+          return;
+        }
+        setMetaState((previous) => {
+          if (
+            previous.scopeKey === requestScopeKey &&
+            previous.authFilesLoaded &&
+            previous.channelsLoaded &&
+            !previous.loading &&
+            previous.authFiles === snapshotData.authFiles &&
+            previous.channels === snapshotData.channels
+          ) {
+            return previous;
+          }
+          return {
+            scopeKey: requestScopeKey,
+            authFiles: snapshotData.authFiles,
+            authFilesLoaded: snapshotData.authFilesLoaded,
+            channels: snapshotData.channels,
+            channelsLoaded: snapshotData.channelsLoaded,
+            loading: false,
+            error: '',
+          };
+        });
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const swrWriteToken = captureSwrWriteToken(metaSwrScopeKey, MONITORING_META_SWR_QUERY_KEY);
+    trackSwrActivity(loadMonitoringMetaPayload(config)).then((payload) => {
       if (
         cancelled ||
         connectionScopeKeyRef.current !== requestScopeKey ||
@@ -424,20 +616,13 @@ export function useMonitoringData({
       ) {
         return;
       }
-      setAuthFiles(payload.authFiles);
-      authFilesLoadedRef.current = payload.authFilesLoaded;
-      setAuthFilesLoaded(payload.authFilesLoaded);
-      setChannels(payload.channels);
-      channelsLoadedRef.current = payload.channelsLoaded;
-      setChannelsLoaded(payload.channelsLoaded);
-      setError(payload.error);
-      setLoading(false);
+      applyMetaPayload(payload, requestScopeKey, metaSwrScopeKey, swrWriteToken);
     });
 
     return () => {
       cancelled = true;
     };
-  }, [config, connectionScopeKey]);
+  }, [applyMetaPayload, config, currentScopeKey, metaSwrScopeKey]);
 
   const authMetaMap = useMemo(() => buildMonitoringAuthMetaMap(authFiles), [authFiles]);
 
@@ -471,6 +656,7 @@ export function useMonitoringData({
     () =>
       buildSourceInfoMap({
         geminiApiKeys: config?.geminiApiKeys || [],
+        interactionsApiKeys: config?.interactionsApiKeys || [],
         claudeApiKeys: config?.claudeApiKeys || [],
         codexApiKeys: config?.codexApiKeys || [],
         xaiApiKeys: config?.xaiApiKeys || [],
@@ -492,8 +678,8 @@ export function useMonitoringData({
   }, [channels]);
 
   const apiKeyDisplayMap = useMemo(() => {
-    return buildApiKeyDisplayMap(config?.apiKeys || [], apiKeyAliases || []);
-  }, [apiKeyAliases, config?.apiKeys]);
+    return buildApiKeyDisplayMap(config?.apiKeys || [], apiKeyAliases || [], language);
+  }, [apiKeyAliases, config?.apiKeys, language]);
 
   const analyticsFilters = useMemo(
     () => buildAnalyticsFilters(scopeFilters, authMetaMap, channels),
@@ -555,8 +741,8 @@ export function useMonitoringData({
   );
 
   const analytics = useMonitoringAnalytics({
-    fromMs: analyticsBounds?.startMs,
-    toMs: analyticsBounds?.endMs,
+    fromMs: suspendAnalytics ? undefined : analyticsBounds?.startMs,
+    toMs: suspendAnalytics ? undefined : analyticsBounds?.endMs,
     nowMs: analyticsNowMs,
     dataScopeKey: analyticsScopeKey,
     searchQuery,
@@ -564,6 +750,8 @@ export function useMonitoringData({
     filters: analyticsFilters,
     include: analyticsInclude,
     throttleMs: 1_000,
+    paused,
+    resumeRevalidateMode: 'manual',
   });
   const filterSelectorsInclude = useMemo(() => buildMonitoringFilterSelectorsInclude(), []);
   const filterSelectorsScopeKey = useMemo(
@@ -577,50 +765,71 @@ export function useMonitoringData({
     [analyticsBounds, searchApiKeyHash, searchQuery, timeRange]
   );
   const filterSelectorsAnalytics = useMonitoringAnalytics({
-    fromMs: analyticsBounds?.startMs,
-    toMs: analyticsBounds?.endMs,
+    fromMs: suspendAnalytics ? undefined : analyticsBounds?.startMs,
+    toMs: suspendAnalytics ? undefined : analyticsBounds?.endMs,
     nowMs: analyticsNowMs,
     dataScopeKey: filterSelectorsScopeKey,
     searchQuery,
     searchApiKeyHash,
     include: filterSelectorsInclude,
     throttleMs: 1_000,
+    paused,
+    resumeRevalidateMode: 'manual',
   });
+  const refreshMainAnalytics = analytics.refresh;
+  const refreshFilterSelectorsAnalytics = filterSelectorsAnalytics.refresh;
+  const refreshInvalidatedAnalytics = useCallback(async () => {
+    // Ignore age on warm re-entry, but bypass the throttle for explicitly invalidated data.
+    const options = { skipIfFresh: true, staleTimeMs: Number.POSITIVE_INFINITY, force: true };
+    await Promise.all([refreshMainAnalytics(options), refreshFilterSelectorsAnalytics(options)]);
+  }, [refreshFilterSelectorsAnalytics, refreshMainAnalytics]);
   const analyticsData = analytics.data;
   const currentAnalyticsData = analytics.dataStale ? null : analyticsData;
   const currentFilterSelectorsData = filterSelectorsAnalytics.dataStale
     ? null
     : filterSelectorsAnalytics.data;
+  const currentLineageSignature = currentAnalyticsData?.events
+    ? lineageScopeSignature(currentAnalyticsData.lineage_scope_aliases)
+    : null;
+  const lineageChanged = currentLineageSignature !== null &&
+    activeEventsPageState.lineageSignature !== null &&
+    currentLineageSignature !== activeEventsPageState.lineageSignature;
+  const awaitingFirstPage = activeEventsPageState.discardedResponse !== null &&
+    analyticsData === activeEventsPageState.discardedResponse;
   const displayEventItems = useMemo(
     () =>
       resolveMonitoringDisplayEventItems({
         analyticsData,
-        currentPageItems: currentAnalyticsData?.events?.items ?? null,
-        eventsPageItems: eventItems,
+        currentPageItems: awaitingFirstPage || (lineageChanged && requestedEventsBeforeMs !== null)
+          ? null
+          : (currentAnalyticsData?.events?.items ?? null),
+        eventsPageItems: lineageChanged ? EMPTY_MONITORING_ANALYTICS_EVENT_ROWS : eventItems,
         eventsBeforeMs: requestedEventsBeforeMs,
-        dataStale: analytics.dataStale,
+        dataStale: awaitingFirstPage ? false : analytics.dataStale,
       }),
     [
       analytics.dataStale,
+      awaitingFirstPage,
       analyticsData,
       currentAnalyticsData?.events?.items,
       eventItems,
+      lineageChanged,
       requestedEventsBeforeMs,
     ]
   );
   const eventsLoadedCount = displayEventItems.length;
-  const displayEventsTotalCount = currentAnalyticsData?.events?.total_count ?? eventsLoadedCount;
+  const displayEventsTotalCount = awaitingFirstPage ? 0 : (currentAnalyticsData?.events?.total_count ?? eventsLoadedCount);
   const eventsRetentionLimited =
     eventsLoadedCount >= MONITORING_EVENTS_RETENTION_LIMIT &&
     (Boolean(currentAnalyticsData?.events?.has_more) ||
       eventsHasMore ||
       displayEventsTotalCount > MONITORING_EVENTS_RETENTION_LIMIT);
   const displayEventsHasMore =
-    !eventsRetentionLimited && (currentAnalyticsData?.events?.has_more ?? eventsHasMore);
+    !awaitingFirstPage && !eventsRetentionLimited && (currentAnalyticsData?.events?.has_more ?? eventsHasMore);
 
   useEffect(() => {
     const page = currentAnalyticsData?.events;
-    if (!page) return;
+    if (!page || awaitingFirstPage) return;
     const requestBeforeMs = requestedEventsBeforeMs;
     const requestBeforeId = requestedEventsBeforeId;
     const pageKey = buildEventsPageKey(
@@ -635,8 +844,12 @@ export function useMonitoringData({
       setEventsPageState((previous) => {
         const base =
           previous.scopeKey === eventsScopeKey ? previous : createEventsPageState(eventsScopeKey);
-        if (base.lastPageKey === pageKey) return base;
-        const items = mergeMonitoringEventsPageItems(base.items, page.items, requestBeforeMs);
+        if (lineageChanged && requestBeforeMs !== null) {
+          return { ...createEventsPageState(eventsScopeKey), discardedResponse: currentAnalyticsData };
+        }
+        const matchingBase = lineageChanged ? createEventsPageState(eventsScopeKey) : base;
+        if (matchingBase.lastPageKey === pageKey) return matchingBase;
+        const items = mergeMonitoringEventsPageItems(matchingBase.items, page.items, requestBeforeMs);
         return {
           scopeKey: eventsScopeKey,
           beforeMs: requestBeforeMs,
@@ -645,6 +858,8 @@ export function useMonitoringData({
           hasMore: page.has_more && items.length < MONITORING_EVENTS_RETENTION_LIMIT,
           loadingMore: false,
           lastPageKey: pageKey,
+          discardedResponse: null,
+          lineageSignature: currentLineageSignature,
         };
       });
     });
@@ -652,6 +867,9 @@ export function useMonitoringData({
       cancelled = true;
     };
   }, [
+    awaitingFirstPage,
+    currentLineageSignature,
+    lineageChanged,
     currentAnalyticsData?.events,
     eventsScopeKey,
     requestedEventsBeforeId,
@@ -672,19 +890,6 @@ export function useMonitoringData({
       };
     }
   }, [analytics.error]);
-
-  useEffect(() => {
-    if (activeDataTab !== 'realtime') {
-      let cancelled = false;
-      queueMicrotask(() => {
-        if (cancelled) return;
-        setEventsPageState((previous) => resetMonitoringEventsPageCursor(previous));
-      });
-      return () => {
-        cancelled = true;
-      };
-    }
-  }, [activeDataTab]);
 
   const loadMoreEvents = useCallback(() => {
     if (
@@ -746,8 +951,9 @@ export function useMonitoringData({
     [allRows, customTimeRange, searchApiKeyHash, searchQuery, timeRange]
   );
   const filteredRows = useMemo(
-    () => buildScopeFilteredRows(rangeFilteredRows, scopeFilters),
-    [rangeFilteredRows, scopeFilters]
+    () =>
+      buildScopeFilteredRows(rangeFilteredRows, scopeFilters, currentAnalyticsData?.lineage_scope_aliases),
+    [rangeFilteredRows, scopeFilters, currentAnalyticsData?.lineage_scope_aliases]
   );
   const statsRows = useMemo(() => filteredRows.filter(shouldIncludeInStats), [filteredRows]);
 
@@ -843,10 +1049,19 @@ export function useMonitoringData({
             authMetaMap,
             authFileMap,
             sourceInfoMap,
-            channelByAuthIndex
+            channelByAuthIndex,
+            apiKeyDisplayMap
           )
         : buildFailureRows(statsRows),
-    [currentAnalyticsData, authFileMap, authMetaMap, channelByAuthIndex, sourceInfoMap, statsRows]
+    [
+      apiKeyDisplayMap,
+      authFileMap,
+      authMetaMap,
+      channelByAuthIndex,
+      currentAnalyticsData,
+      sourceInfoMap,
+      statsRows,
+    ]
   );
   const accountRows = useMemo(
     () =>
@@ -903,7 +1118,9 @@ export function useMonitoringData({
       channels: uniqueOptionValues(rangeFilteredRows.map((row) => row.channel)),
       headerTraceIds: uniqueOptionValues(rangeFilteredRows.map((row) => row.headerTraceId)),
     };
-  }, [apiKeyDisplayMap, rangeFilteredRows]);
+  },
+    [apiKeyDisplayMap, rangeFilteredRows]
+  );
   const analyticsFilterOptions =
     currentFilterSelectorsData?.filter_options ?? currentAnalyticsData?.filter_options;
   const filterOptions = useMemo(() => {
@@ -968,7 +1185,6 @@ export function useMonitoringData({
   const computedPresentationSnapshot = useMemo<MonitoringPresentationSnapshot>(
     () => ({
       summary,
-      coverage: currentAnalyticsData?.coverage,
       timeline: timelineData.points,
       timelineGranularity: timelineData.granularity,
       hourlyDistribution,
@@ -987,6 +1203,7 @@ export function useMonitoringData({
       eventsRetentionLimited,
       eventsTotalCount: displayEventsTotalCount,
       eventsLoadedCount,
+      coverage: currentAnalyticsData?.coverage,
       lastRefreshedAt: analytics.lastRefreshedAt,
     }),
     [
@@ -1039,7 +1256,7 @@ export function useMonitoringData({
         }
         return {
           cachedSnapshots,
-          lastStableSnapshot: cachedSnapshot,
+          lastStableSnapshot: computedPresentationSnapshot,
         };
       });
     });
@@ -1096,7 +1313,6 @@ export function useMonitoringData({
     channels,
     channelsLoaded,
     summary: presentationSnapshot.summary,
-    coverage: presentationSnapshot.coverage,
     metadata,
     statusChips,
     timeline: presentationSnapshot.timeline,
@@ -1110,6 +1326,7 @@ export function useMonitoringData({
     recentFailures: presentationSnapshot.recentFailures,
     accountRows: presentationSnapshot.accountRows,
     apiKeyRows: presentationSnapshot.apiKeyRows,
+    apiKeyDisplayMap,
     filterOptions: presentationSnapshot.filterOptions,
     filteredRows: presentationSnapshot.filteredRows,
     eventsHasMore: presentationSnapshot.eventsHasMore,
@@ -1117,10 +1334,14 @@ export function useMonitoringData({
     eventsRetentionLimited: presentationSnapshot.eventsRetentionLimited,
     eventsTotalCount: presentationSnapshot.eventsTotalCount,
     eventsLoadedCount: presentationSnapshot.eventsLoadedCount,
+    coverage: presentationSnapshot.coverage,
     lastRefreshedAt: presentationSnapshot.lastRefreshedAt,
     isTransitioningScope: analytics.dataStale,
+    analyticsInvalidated: Boolean(analytics.invalidated),
+    analyticsError: analytics.error,
     hasPresentationSnapshot: presentationResolution.hasPresentationSnapshot,
     refreshMeta,
+    refreshInvalidatedAnalytics,
     loadMoreEvents,
   };
 }

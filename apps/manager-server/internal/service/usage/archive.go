@@ -16,6 +16,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ const (
 	defaultArchiveSegmentEventLimit = 10_000
 	defaultArchiveSegmentByteLimit  = 64 * 1024 * 1024
 	defaultArchiveDeleteBatchSize   = 1_000
+	defaultArchiveDeleteBatchPause  = 75 * time.Millisecond
 	archiveReadinessBackfillBatch   = 1_000
 	maxArchiveRecordBytes           = usageparser.MaxJSONLRecordBytes
 	maxArchiveSegmentBytes          = 64 * 1024 * 1024
@@ -40,19 +42,20 @@ const (
 )
 
 var (
-	ErrArchiveUnavailable           = errors.New("usage archive is not configured")
-	ErrArchiveInvalidRequest        = errors.New("invalid usage archive request")
-	ErrArchiveDeleteUnavailable     = errors.New("usage archive delete requires permanent hourly aggregate reads")
-	ErrArchiveInvalidID             = errors.New("invalid usage archive run id")
-	ErrArchiveNotFound              = usagearchive.ErrNotFound
-	ErrArchiveNoEvents              = usagearchive.ErrNoEvents
-	ErrArchiveInvalidState          = usagearchive.ErrInvalidState
-	ErrArchiveCancelUnsafe          = usagearchive.ErrCancelUnsafe
-	ErrArchiveCancelPublished       = usagearchive.ErrCancelPublished
-	ErrArchiveCancelCleanupFailed   = errors.New("usage archive cancel cleanup failed")
-	ErrArchiveMaintenanceLocked     = usagearchive.ErrMaintenanceLocked
-	ErrArchiveCoverageIncomplete    = usagearchive.ErrCoverageIncomplete
-	ErrArchiveUnrestorableEventHash = usagearchive.ErrUnrestorableEventHash
+	ErrArchiveUnavailable               = errors.New("usage archive is not configured")
+	ErrArchiveInvalidRequest            = errors.New("invalid usage archive request")
+	ErrArchiveDeleteUnavailable         = errors.New("usage archive delete requires permanent hourly aggregate reads")
+	ErrArchiveInvalidID                 = errors.New("invalid usage archive run id")
+	ErrArchiveNotFound                  = usagearchive.ErrNotFound
+	ErrArchiveNoEvents                  = usagearchive.ErrNoEvents
+	ErrArchiveInvalidState              = usagearchive.ErrInvalidState
+	ErrArchiveCancelUnsafe              = usagearchive.ErrCancelUnsafe
+	ErrArchiveCancelPublished           = usagearchive.ErrCancelPublished
+	ErrArchiveCancelCleanupFailed       = errors.New("usage archive cancel cleanup failed")
+	ErrArchiveMaintenanceLocked         = usagearchive.ErrMaintenanceLocked
+	ErrArchiveCoverageIncomplete        = usagearchive.ErrCoverageIncomplete
+	ErrArchiveUnrestorableEventHash     = usagearchive.ErrUnrestorableEventHash
+	ErrArchiveHistoricalBackfillPending = usagearchive.ErrHistoricalBackfillPending
 )
 
 type ArchiveConfig struct {
@@ -229,13 +232,14 @@ type ArchiveManifestSegment struct {
 	ContentSHA256     string `json:"content_sha256"`
 	EventHashDigest   string `json:"event_hash_digest"`
 }
-
 type archiveManager struct {
-	store     *store.Store
-	config    ArchiveConfig
-	configErr error
-	mu        sync.Mutex
-	testHook  func(string) error
+	store            *store.Store
+	config           ArchiveConfig
+	configErr        error
+	deleteBatchPause time.Duration
+	deleteBatchWait  func(context.Context, time.Duration) error
+	mu               sync.Mutex
+	testHook         func(string) error
 }
 
 type archiveRecordEnvelope struct {
@@ -275,7 +279,7 @@ func newArchiveManager(st *store.Store, config ArchiveConfig) *archiveManager {
 		config.DeleteBatchSize = defaultArchiveDeleteBatchSize
 	}
 	directory := strings.TrimSpace(config.Directory)
-	manager := &archiveManager{store: st, config: config}
+	manager := &archiveManager{store: st, config: config, deleteBatchPause: defaultArchiveDeleteBatchPause}
 	if directory == "" {
 		manager.configErr = ErrArchiveUnavailable
 		return manager
@@ -1075,9 +1079,10 @@ func (m *archiveManager) deleteLocked(ctx context.Context, runID string) (Archiv
 	if err := m.callTestHook("cleanup_revalidation_started"); err != nil {
 		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusDeleting, err)
 	}
-	if err := m.verifyManifest(ctx, run, status.Segments, func(completed, total int64) {
+	prepareFiles, err := m.prepareDeleteFiles(ctx, run, status.Segments, func(completed, total int64) {
 		m.reportProgress(ctx, activeRunID, usagearchive.StatusDeleting, usagearchive.ProgressCleanupRevalidating, completed, total, "segments")
-	}); err != nil {
+	})
+	if err != nil {
 		return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusDeleting,
 			fmt.Errorf("revalidate usage archive before raw cleanup: %w", err))
 	}
@@ -1089,7 +1094,7 @@ func (m *archiveManager) deleteLocked(ctx context.Context, runID string) (Archiv
 		if err := ctx.Err(); err != nil {
 			return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusDeleting, err)
 		}
-		result, err := m.store.UsageArchives.DeleteBatch(ctx, activeRunID, m.config.DeleteBatchSize, time.Now().UnixMilli())
+		result, err := m.store.UsageArchives.DeleteBatch(ctx, activeRunID, m.config.DeleteBatchSize, time.Now().UnixMilli(), prepareFiles)
 		if err != nil {
 			return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusDeleting, err)
 		}
@@ -1097,6 +1102,15 @@ func (m *archiveManager) deleteLocked(ctx context.Context, runID string) (Archiv
 		if !result.Completed {
 			if err := m.callTestHook("delete_batch_committed"); err != nil {
 				return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusDeleting, err)
+			}
+			if m.deleteBatchPause > 0 {
+				waitFn := m.deleteBatchWait
+				if waitFn == nil {
+					waitFn = waitArchiveDeleteBatchPause
+				}
+				if err := waitFn(ctx, m.deleteBatchPause); err != nil {
+					return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusDeleting, err)
+				}
 			}
 		}
 		if result.Completed {
@@ -1108,6 +1122,17 @@ func (m *archiveManager) deleteLocked(ctx context.Context, runID string) (Archiv
 		return ArchiveStatus{}, err
 	}
 	return ArchiveStatus{Run: run, Segments: segments}, nil
+}
+
+func waitArchiveDeleteBatchPause(ctx context.Context, pause time.Duration) error {
+	timer := time.NewTimer(pause)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (m *archiveManager) recordFailure(ctx context.Context, runID, resumeStatus string, failure error) error {
@@ -1225,7 +1250,7 @@ func (m *archiveManager) buildManifest(ctx context.Context, run store.UsageArchi
 		if segment.Sequence != index+1 || (index > 0 && segment.FirstEventID <= previousLastEventID) {
 			return ArchiveManifest{}, fmt.Errorf("%w: archive segment ordering is invalid at sequence %d", ErrArchiveCoverageIncomplete, segment.Sequence)
 		}
-		inspection, err := m.inspectSegment(segment, overallDigest, false)
+		inspection, err := m.inspectSegment(ctx, segment, overallDigest, false)
 		if err != nil {
 			return ArchiveManifest{}, err
 		}
@@ -1308,10 +1333,120 @@ func (m *archiveManager) writeManifest(runID string, manifest ArchiveManifest) (
 	return relativeName, hex.EncodeToString(digest[:]), nil
 }
 
-func (m *archiveManager) verifyManifest(ctx context.Context, run store.UsageArchiveRun, segments []store.UsageArchiveSegment, progress ...archiveSegmentProgressFunc) error {
-	if len(segments) == 0 {
-		return fmt.Errorf("%w: archive has no segments", ErrArchiveCoverageIncomplete)
+type archiveFileVersion struct {
+	name        string
+	info        os.FileInfo
+	changeStamp string
+}
+
+func (m *archiveManager) archiveFileVersion(name string) (archiveFileVersion, error) {
+	path, err := m.resolveArchivePath(name)
+	if err != nil {
+		return archiveFileVersion{}, err
 	}
+	file, info, err := openPrivateRegularFile(m.config.Directory, path)
+	if err != nil {
+		return archiveFileVersion{}, err
+	}
+	defer file.Close()
+	stamp, err := archiveFileChangeStamp(file, info)
+	if err != nil {
+		return archiveFileVersion{}, err
+	}
+	return archiveFileVersion{name: name, info: info, changeStamp: stamp}, nil
+}
+
+// Fully verify once per delete/resume invocation, outside SQLite. Reuse this
+// in-memory witness only while archive evidence and every file version match.
+// A failure, restart or new invocation always requires fresh content verification.
+func (m *archiveManager) prepareDeleteFiles(ctx context.Context, run store.UsageArchiveRun, segments []store.UsageArchiveSegment, progress ...archiveSegmentProgressFunc) (usagearchive.DeleteFileVerifier, error) {
+	segments = slices.Clone(segments)
+	versions := make([]archiveFileVersion, 0, len(segments)+1)
+	names := make([]string, 0, len(segments)+1)
+	names = append(names, run.ManifestFile)
+	for _, segment := range segments {
+		names = append(names, segment.FileName)
+	}
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		version, err := m.archiveFileVersion(name)
+		if err != nil {
+			return nil, err
+		}
+		versions = append(versions, version)
+	}
+	check := func(ctx context.Context) error {
+		for _, verified := range versions {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			current, err := m.archiveFileVersion(verified.name)
+			if err != nil {
+				return err
+			}
+			if !os.SameFile(verified.info, current.info) || verified.info.Size() != current.info.Size() ||
+				verified.info.Mode() != current.info.Mode() || !verified.info.ModTime().Equal(current.info.ModTime()) ||
+				verified.changeStamp != current.changeStamp {
+				return fmt.Errorf("%w: archive file changed after content verification", ErrArchiveCoverageIncomplete)
+			}
+		}
+		return nil
+	}
+	if err := m.verifyManifest(ctx, run, segments, progress...); err != nil {
+		return nil, err
+	}
+	if err := check(ctx); err != nil {
+		return nil, err
+	}
+	verifiedRun := deleteFileWitnessRun(run)
+	return func(ctx context.Context, current store.UsageArchiveRun, currentSegments []store.UsageArchiveSegment) (usagearchive.DeleteFileCheck, error) {
+		if verifiedRun != deleteFileWitnessRun(current) || !slices.Equal(segments, currentSegments) {
+			return nil, fmt.Errorf("%w: archive evidence changed after content verification", ErrArchiveCoverageIncomplete)
+		}
+		if err := m.callTestHook("delete_batch_files_check_started"); err != nil {
+			return nil, err
+		}
+		if err := check(ctx); err != nil {
+			return nil, err
+		}
+		if err := m.callTestHook("delete_batch_files_checked"); err != nil {
+			return nil, err
+		}
+		return check, nil
+	}, nil
+}
+
+// Only per-batch deletion progress and telemetry may advance under this witness.
+// All archive, verification, authorization and schema evidence remains bound.
+// The repository independently checks the exact deletion checkpoint inside each tx.
+func deleteFileWitnessRun(run store.UsageArchiveRun) store.UsageArchiveRun {
+	run.LastDeletedEventID, run.DeletedEventCount = 0, 0
+	run.UpdatedAtMS = 0
+	run.ProgressPhase, run.ProgressUnit, run.LastError = "", "", ""
+	run.ProgressCurrent, run.ProgressTotal, run.ProgressUpdatedAtMS = 0, 0, 0
+	return run
+}
+
+func (m *archiveManager) verifyManifest(ctx context.Context, run store.UsageArchiveRun, segments []store.UsageArchiveSegment, progress ...archiveSegmentProgressFunc) error {
+	return m.verifyManifestFiles(ctx, run, segments, true, progress...)
+}
+
+// ValidatePublishedArchiveFiles reads published evidence without a Store, worker,
+// lifecycle transition or filesystem writes. The caller owns lifecycle admission;
+// a valid payload establishes neither source provenance nor historical coverage.
+func ValidatePublishedArchiveFiles(ctx context.Context, directory string, run usagearchive.Run, segments []usagearchive.Segment) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Deliberately bypass the active manager constructor and service/job setup.
+	// Only the maintained file reader is used; no writable dependency is supplied.
+	reader := archiveManager{config: ArchiveConfig{Directory: directory}}
+	return reader.verifyManifestFiles(ctx, run, segments, false)
+}
+
+func (m *archiveManager) verifyManifestFiles(ctx context.Context, run store.UsageArchiveRun, segments []store.UsageArchiveSegment, notify bool, progress ...archiveSegmentProgressFunc) error {
 	manifestPath, err := m.resolveArchivePath(run.ManifestFile)
 	if err != nil {
 		return err
@@ -1324,7 +1459,7 @@ func (m *archiveManager) verifyManifest(ctx context.Context, run store.UsageArch
 	if info.Size() <= 0 || info.Size() > maxArchiveManifestBytes {
 		return fmt.Errorf("usage archive manifest size %d is invalid", info.Size())
 	}
-	payload, err := io.ReadAll(io.LimitReader(file, maxArchiveManifestBytes+1))
+	payload, err := io.ReadAll(io.LimitReader(&contextReader{ctx: ctx, reader: file}, maxArchiveManifestBytes+1))
 	if err != nil {
 		return fmt.Errorf("read usage archive manifest: %w", err)
 	}
@@ -1353,26 +1488,38 @@ func (m *archiveManager) verifyManifest(ctx context.Context, run store.UsageArch
 	}
 	if manifest.SchemaVersion != run.SchemaVersion || manifest.Format != run.Format || manifest.RunID != run.ID || manifest.Mode != run.Mode ||
 		manifest.CutoffTimestampMS != run.CutoffTimestampMS || manifest.TargetEventID != run.TargetEventID ||
-		manifest.FirstEventID != segments[0].FirstEventID || manifest.LastEventID != segments[len(segments)-1].LastEventID ||
 		manifest.EventCount != run.EventCount || manifest.UncompressedBytes != run.ArchivedUncompressedBytes ||
 		manifest.CompressedBytes != run.ArchivedCompressedBytes || manifest.EventHashDigest != run.ArchiveDigest ||
-		manifest.GeneratedAtMS != run.ArchivedAtMS || len(manifest.Segments) != len(segments) {
+		manifest.GeneratedAtMS != run.ArchivedAtMS {
 		return errors.New("usage archive manifest does not match run metadata")
+	}
+	if len(segments) == 0 {
+		// A cancelled snapshot may retain a manifest after segment rows have
+		// been abandoned. Decode the present manifest, but do not invent DB
+		// segment evidence or promote this snapshot to a complete publication.
+		if run.Status == usagearchive.StatusCancelled {
+			return nil
+		}
+		return fmt.Errorf("%w: archive has no segments", ErrArchiveCoverageIncomplete)
+	}
+	if manifest.FirstEventID != segments[0].FirstEventID || manifest.LastEventID != segments[len(segments)-1].LastEventID || len(manifest.Segments) != len(segments) {
+		return errors.New("usage archive manifest does not match segment metadata")
 	}
 	overallDigest := sha256.New()
 	var previousLastEventID int64
 	var minTimestampMS, maxTimestampMS int64
+	var eventCount, uncompressedBytes, compressedBytes int64
 	for index, segment := range segments {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if segment.Sequence != index+1 || (index > 0 && segment.FirstEventID <= previousLastEventID) {
+		if segment.RunID != run.ID || segment.Sequence != index+1 || (index > 0 && segment.FirstEventID <= previousLastEventID) {
 			return fmt.Errorf("usage archive segment ordering is invalid at sequence %d", segment.Sequence)
 		}
 		if manifest.Segments[index] != manifestSegment(segment) {
 			return fmt.Errorf("usage archive manifest segment %d does not match repository metadata", segment.Sequence)
 		}
-		inspection, err := m.inspectSegment(segment, overallDigest, true)
+		inspection, err := m.inspectSegment(ctx, segment, overallDigest, true)
 		if err != nil {
 			return err
 		}
@@ -1386,12 +1533,21 @@ func (m *archiveManager) verifyManifest(ctx context.Context, run store.UsageArch
 		minTimestampMS = min(minTimestampMS, inspection.MinTimestampMS)
 		maxTimestampMS = max(maxTimestampMS, inspection.MaxTimestampMS)
 		previousLastEventID = segment.LastEventID
+		eventCount += inspection.EventCount
+		uncompressedBytes += inspection.UncompressedBytes
+		compressedBytes += inspection.CompressedBytes
 		if len(progress) > 0 && progress[0] != nil {
 			progress[0](int64(index+1), int64(len(segments)))
 		}
-		if err := m.callTestHook("verification_segment_inspected"); err != nil {
-			return err
+		if notify {
+			if err := m.callTestHook("verification_segment_inspected"); err != nil {
+				return err
+			}
 		}
+	}
+	if manifest.EventCount != eventCount || run.ArchivedEventCount != eventCount || run.LastArchivedEventID != previousLastEventID ||
+		manifest.UncompressedBytes != uncompressedBytes || manifest.CompressedBytes != compressedBytes {
+		return errors.New("usage archive manifest totals do not match segments")
 	}
 	if manifest.MinTimestampMS != minTimestampMS || manifest.MaxTimestampMS != maxTimestampMS {
 		return errors.New("usage archive manifest time range does not match segments")
@@ -1402,7 +1558,7 @@ func (m *archiveManager) verifyManifest(ctx context.Context, run store.UsageArch
 	return nil
 }
 
-func (m *archiveManager) inspectSegment(segment store.UsageArchiveSegment, overallDigest hash.Hash, requireRestorableEventHash bool) (archiveFileInspection, error) {
+func (m *archiveManager) inspectSegment(ctx context.Context, segment store.UsageArchiveSegment, overallDigest hash.Hash, requireRestorableEventHash bool) (archiveFileInspection, error) {
 	path, err := m.resolveArchivePath(segment.FileName)
 	if err != nil {
 		return archiveFileInspection{}, err
@@ -1413,7 +1569,10 @@ func (m *archiveManager) inspectSegment(segment store.UsageArchiveSegment, overa
 	}
 	defer file.Close()
 	contentDigest := sha256.New()
-	copied, copyErr := io.Copy(contentDigest, file)
+	if err := m.callTestHook("archive_segment_content_inspection_started"); err != nil {
+		return archiveFileInspection{}, err
+	}
+	copied, copyErr := io.Copy(contentDigest, &contextReader{ctx: ctx, reader: file})
 	if copyErr != nil {
 		return archiveFileInspection{}, copyErr
 	}
@@ -1423,7 +1582,7 @@ func (m *archiveManager) inspectSegment(segment store.UsageArchiveSegment, overa
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return archiveFileInspection{}, err
 	}
-	zipper, err := gzip.NewReader(file)
+	zipper, err := gzip.NewReader(&contextReader{ctx: ctx, reader: file})
 	if err != nil {
 		return archiveFileInspection{}, fmt.Errorf("open usage archive segment %d: %w", segment.Sequence, err)
 	}
@@ -1436,6 +1595,9 @@ func (m *archiveManager) inspectSegment(segment store.UsageArchiveSegment, overa
 		ContentSHA256:   hex.EncodeToString(contentDigest.Sum(nil)),
 	}
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return archiveFileInspection{}, err
+		}
 		payload := scanner.Bytes()
 		if len(payload) == 0 {
 			return archiveFileInspection{}, fmt.Errorf("usage archive segment %d contains an empty record", segment.Sequence)

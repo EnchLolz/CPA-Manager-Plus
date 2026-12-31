@@ -4,7 +4,6 @@ import {
   ANTIGRAVITY_CONFIG,
   CLAUDE_CONFIG,
   CODEX_CONFIG,
-  DEVIN_CONFIG,
   KIMI_CONFIG,
   XAI_CONFIG,
 } from '@/components/quota';
@@ -12,17 +11,18 @@ import {
   fetchAntigravityQuota,
   fetchClaudeQuota,
   fetchCodexQuota,
-  fetchDevinQuota,
   fetchKimiQuota,
   fetchXaiQuota,
+  parseGenericQuotaResponse,
 } from '@/utils/quota';
 import zhCN from '@/i18n/locales/zh-CN.json';
 import zhTW from '@/i18n/locales/zh-TW.json';
 import type {
   AntigravityQuotaState,
+  AuthFileItem,
   ClaudeQuotaState,
   CodexQuotaState,
-  DevinQuotaState,
+  XaiBillingSummary,
 } from '@/types';
 import { getQuotaCredentialStoreKey } from '@/utils/quota/credentialScope';
 import type { MonitoringAccountQuotaTarget } from '@/features/monitoring/accountOverviewQuotaTargets';
@@ -39,6 +39,7 @@ import {
   buildAccountOptions,
   buildAccountOverviewColumns,
   buildPrimarySummaryCards,
+  getAccountQuotaProviderLabel,
   buildAccountQuotaEntryFromProviderState,
   buildCachedAccountQuotaEntry,
   buildApiKeyOptionsFromRows,
@@ -64,7 +65,6 @@ vi.mock('@/utils/quota', async (importOriginal) => {
     fetchAntigravityQuota: vi.fn(),
     fetchClaudeQuota: vi.fn(),
     fetchCodexQuota: vi.fn(),
-    fetchDevinQuota: vi.fn(),
     fetchKimiQuota: vi.fn(),
     fetchXaiQuota: vi.fn(),
   };
@@ -84,11 +84,6 @@ const t = ((key: string, options?: Record<string, unknown>) => {
     'plans.codex.free': 'Free',
     'codex_quota.monthly_window': 'Monthly limit',
     'codex_quota.window_usage_duration': '{{used}} / {{total}} used',
-    'devin_quota.title': 'Devin Quota',
-    'devin_quota.daily': 'Daily limit',
-    'devin_quota.weekly': 'Weekly limit',
-    'devin_quota.plan_label': 'Plan',
-    'devin_quota.empty_data': 'No Devin quota data',
     'kimi_quota.title': 'Kimi Quota',
     'kimi_quota.empty_data': 'No Kimi quota data',
     'xai_quota.title': 'xAI Quota',
@@ -138,6 +133,8 @@ const createTarget = (
 ): MonitoringAccountQuotaTarget => ({
   key: overrides.key ?? 'claude::1::auth.json',
   provider: overrides.provider ?? 'claude',
+  ...(overrides.pluginId ? { pluginId: overrides.pluginId } : {}),
+  ...(overrides.quotaProvider ? { quotaProvider: overrides.quotaProvider } : {}),
   authIndex: overrides.authIndex ?? '1',
   authLabel: overrides.authLabel ?? 'Auth',
   fileName: overrides.fileName ?? 'auth.json',
@@ -154,7 +151,7 @@ const buildEntryFromMockedProviderFetch = async (
   target: MonitoringAccountQuotaTarget,
   translate: TFunction
 ): Promise<AccountQuotaEntry> => {
-  let entry: AccountQuotaEntry | null;
+  let entry: AccountQuotaEntry | null = null;
   switch (target.provider) {
     case 'antigravity': {
       const data = await fetchAntigravityQuota(target.file, translate);
@@ -179,15 +176,6 @@ const buildEntryFromMockedProviderFetch = async (
       entry = buildAccountQuotaEntryFromProviderState(
         target,
         CODEX_CONFIG.buildSuccessState(data, target.file),
-        translate
-      );
-      break;
-    }
-    case 'devin': {
-      const data = await fetchDevinQuota(target.file, translate);
-      entry = buildAccountQuotaEntryFromProviderState(
-        target,
-        DEVIN_CONFIG.buildSuccessState(data, target.file),
         translate
       );
       break;
@@ -219,43 +207,8 @@ const emptyQuotaStores = (): MonitoringQuotaStores => ({
   antigravityQuota: {},
   claudeQuota: {},
   codexQuota: {},
-  devinQuota: {},
   kimiQuota: {},
   xaiQuota: {},
-});
-
-const devinState = (
-  file: MonitoringAccountQuotaTarget['file'],
-  dailyPercent: number,
-  weeklyPercent: number,
-  fetchedAtMs = 1_000,
-  overrides: Partial<DevinQuotaState> = {}
-): DevinQuotaState => ({
-  status: 'success',
-  authFileKey: getQuotaCredentialStoreKey(file),
-  authFileName: file.name,
-  authIndex: String(file.authIndex ?? file['auth_index'] ?? ''),
-  authFileIdentityVerified: true,
-  fetchedAtMs,
-  windows: [
-    {
-      id: 'daily',
-      remainingPercent: dailyPercent,
-      resetAtMs: 1_700_000_100 * 1000,
-      periodHours: 24,
-    },
-    {
-      id: 'weekly',
-      remainingPercent: weeklyPercent,
-      resetAtMs: 1_700_000_200 * 1000,
-      periodHours: 168,
-    },
-  ],
-  observedAtMs: fetchedAtMs,
-  plan: 'Devin Pro',
-  planStartMs: Date.parse('2026-09-01T00:00:00Z'),
-  planEndMs: Date.parse('2026-10-01T00:00:00Z'),
-  ...overrides,
 });
 
 const codexState = (
@@ -357,7 +310,11 @@ const createAccountRow = (
   ...overrides,
 });
 
-const createApiKeyRow = (apiKeyHash: string, label: string): MonitoringApiKeyRow => ({
+const createApiKeyRow = (
+  apiKeyHash: string,
+  label: string,
+  overrides: Partial<MonitoringApiKeyRow> = {}
+): MonitoringApiKeyRow => ({
   id: apiKeyHash,
   apiKeyHash,
   apiKeyLabel: label,
@@ -380,6 +337,7 @@ const createApiKeyRow = (apiKeyHash: string, label: string): MonitoringApiKeyRow
   averageLatencyMs: null,
   lastSeenAt: 1,
   models: [],
+  ...overrides,
 });
 
 describe('monitoringCenterPageModel filter options', () => {
@@ -434,6 +392,20 @@ describe('monitoringCenterPageModel filter options', () => {
     });
     expect(state.customStartInput).toBeTruthy();
     expect(state.customEndInput).toBeTruthy();
+  });
+
+  it('keeps sub-minute drilldown ranges valid after minute-precision formatting', () => {
+    const fromMs = new Date(2026, 7, 28, 10, 5, 10, 0).getTime();
+    const toMs = new Date(2026, 7, 28, 10, 5, 50, 0).getTime();
+    const state = buildMonitoringInitialStateFromQuery(
+      `?from_ms=${fromMs}&to_ms=${toMs}`,
+      getDefaultMonitoringCenterUiState()
+    );
+    expect(state.timeRange).toBe('custom');
+    expect(state.customStartInput).toBe('2026-08-28T10:05');
+    expect(new Date(state.customEndInput).getTime()).toBeGreaterThan(
+      new Date(state.customStartInput).getTime()
+    );
   });
 
   it('keeps alternate candidates when a dynamic filter already has a selected value', () => {
@@ -503,6 +475,139 @@ describe('monitoringCenterPageModel filter options', () => {
       { value: 'auth:codex-auth', label: 'same@example.com / Codex' },
     ]);
   });
+  it('formats apiKey options with displayName and resolves apiKeyDisplayMap fallback for selected zero-traffic key', () => {
+    const displayMap = new Map([
+      [
+        'hash-selected',
+        {
+          label: 'Production',
+          masked: 'cpamp_sk_…2f85',
+          displayName: 'Production (cpamp_sk_…2f85)',
+          apiKeyId: 'key_prod',
+          maskedPreview: 'cpamp_sk_…2f85',
+        },
+      ],
+    ]);
+    const options = buildApiKeyOptionsFromRows(
+      [
+        createApiKeyRow('hash-revoked', 'Old Key', {
+          apiKeyMasked: 'cpamp_sk_…old1',
+          apiKeyDisplayName: 'Old Key (cpamp_sk_…old1) · Revoked',
+          apiKeyIsRevoked: true,
+        }),
+      ],
+      'hash-selected',
+      t,
+      displayMap
+    );
+    expect(options).toEqual([
+      { value: 'all', label: 'monitoring.filter_all_api_keys' },
+      { value: 'hash-revoked', label: 'Old Key (cpamp_sk_…old1) · Revoked' },
+      { value: 'hash-selected', label: 'Production (cpamp_sk_…2f85)' },
+    ]);
+
+    const initialFromApiKeyId = buildMonitoringInitialStateFromQuery(
+      '?apiKeyId=key_prod',
+      {
+        ...getDefaultMonitoringCenterUiState(),
+        selectedApiKeyHash: 'stale-hash',
+        activeDataTab: 'accounts',
+      }
+    );
+    expect(initialFromApiKeyId.selectedApiKeyHash).toBe('all');
+    expect(initialFromApiKeyId.activeDataTab).toBe('realtime');
+
+    const initialFromTabAndAccount = buildMonitoringInitialStateFromQuery(
+      '?tab=accounts&account=acct-1&channel=ch-1',
+      {
+        ...getDefaultMonitoringCenterUiState(),
+        activeDataTab: 'realtime',
+      }
+    );
+    expect(initialFromTabAndAccount.activeDataTab).toBe('accounts');
+    expect(initialFromTabAndAccount.selectedAccount).toBe('acct-1');
+    expect(initialFromTabAndAccount.selectedChannel).toBe('ch-1');
+
+    const initialFromProviderUnknown = buildMonitoringInitialStateFromQuery(
+      '?from_ms=1700000000000&to_ms=1700003600000&provider=unknown',
+      getDefaultMonitoringCenterUiState()
+    );
+    expect(initialFromProviderUnknown.selectedProvider).toBe('unknown');
+    expect(initialFromProviderUnknown.activeDataTab).toBe('realtime');
+  });
+
+  it('parses repeated api_key_hashes, keeps legacy single-key compatibility, and preserves multi-selected options', () => {
+    const previousState = {
+      ...getDefaultMonitoringCenterUiState(),
+      selectedApiKeyHash: 'hash-old-a',
+      selectedApiKeyHashes: ['hash-old-a', 'hash-old-b'],
+    };
+    const multiState = buildMonitoringInitialStateFromQuery(
+      '?api_key_hashes=HASH-A&api_key_hashes=hash-b&api_key_hashes=hash-a&model=gpt-4o',
+      previousState
+    );
+    expect(multiState.selectedApiKeyHash).toBe('hash-a');
+    expect(multiState.selectedApiKeyHashes).toEqual(['hash-a', 'hash-b']);
+    expect(multiState.selectedModel).toBe('gpt-4o');
+    expect(multiState.activeDataTab).toBe('realtime');
+
+    const clearedState = buildMonitoringInitialStateFromQuery('?api_key_hashes=', previousState);
+    expect(clearedState.selectedApiKeyHash).toBe('all');
+    expect(clearedState.selectedApiKeyHashes).toBeUndefined();
+
+    for (const legacyKey of ['api_key_hash', 'apiKey']) {
+      const legacyState = buildMonitoringInitialStateFromQuery(
+        `?${legacyKey}=hash-legacy`,
+        previousState
+      );
+      expect(legacyState.selectedApiKeyHash).toBe('hash-legacy');
+      expect(legacyState.selectedApiKeyHashes).toBeUndefined();
+    }
+
+    const sentinelState = buildMonitoringInitialStateFromQuery(
+      '?api_key_hashes=hash-a&api_key_hashes=__no_matching_api_key_id__',
+      previousState
+    );
+    expect(sentinelState.selectedApiKeyHash).toBe('__no_matching_api_key_id__');
+    expect(sentinelState.selectedApiKeyHashes).toBeUndefined();
+
+    const displayMap = new Map([
+      [
+        'hash-zero-a',
+        {
+          label: 'Zero A',
+          masked: 'cpamp_sk_…000a',
+          displayName: 'Zero A (cpamp_sk_…000a)',
+          apiKeyId: 'key_a',
+          maskedPreview: 'cpamp_sk_…000a',
+        },
+      ],
+      [
+        'hash-zero-b',
+        {
+          label: 'Zero B',
+          masked: 'cpamp_sk_…000b',
+          displayName: 'Zero B (cpamp_sk_…000b)',
+          apiKeyId: 'key_b',
+          maskedPreview: 'cpamp_sk_…000b',
+        },
+      ],
+    ]);
+    const options = buildApiKeyOptionsFromRows(
+      [createApiKeyRow('hash-active', 'Active Key')],
+      'hash-zero-a',
+      t,
+      displayMap,
+      undefined,
+      ['hash-zero-a', 'hash-zero-b']
+    );
+    expect(options).toEqual([
+      { value: 'all', label: 'monitoring.filter_all_api_keys' },
+      { value: 'hash-active', label: 'Active Key' },
+      { value: 'hash-zero-a', label: 'Zero A (cpamp_sk_…000a)' },
+      { value: 'hash-zero-b', label: 'Zero B (cpamp_sk_…000b)' },
+    ]);
+  });
 });
 
 describe('monitoringCenterPageModel account quota', () => {
@@ -510,7 +615,6 @@ describe('monitoringCenterPageModel account quota', () => {
     vi.mocked(fetchAntigravityQuota).mockReset();
     vi.mocked(fetchClaudeQuota).mockReset();
     vi.mocked(fetchCodexQuota).mockReset();
-    vi.mocked(fetchDevinQuota).mockReset();
     vi.mocked(fetchKimiQuota).mockReset();
     vi.mocked(fetchXaiQuota).mockReset();
   });
@@ -1875,6 +1979,83 @@ describe('monitoringCenterPageModel account quota', () => {
     });
   });
 
+  it.each([
+    { limit: 0, usedPercent: null, hasMonthly: false },
+    { limit: null, usedPercent: null, hasMonthly: false },
+    { limit: NaN, usedPercent: NaN, hasMonthly: false },
+    { limit: 0, usedPercent: 0, hasMonthly: true },
+    { limit: 100, usedPercent: null, hasMonthly: true },
+  ])(
+    'uses actual monthly evidence instead of zero/missing limits ($limit, $usedPercent)',
+    ({ limit, usedPercent, hasMonthly }) => {
+      const billing: XaiBillingSummary = {
+        periodType: 'weekly',
+        usagePercent: 0,
+        productUsage: [],
+        monthlyLimitCents: limit,
+        usedCents: null,
+        includedUsedCents: null,
+        onDemandCapCents: null,
+        onDemandUsedCents: null,
+        onDemandUsedPercent: null,
+        usedPercent,
+      };
+      const target = createTarget({ provider: 'xai', fileName: 'xai-observed.json' });
+      const entry = buildAccountQuotaEntryFromProviderState(
+        target,
+        XAI_CONFIG.buildSuccessState(billing, target.file),
+        t
+      );
+      expect(entry?.windows?.map((window) => window.id)).toEqual(
+        hasMonthly ? ['weekly-limit', 'monthly-limit'] : ['weekly-limit']
+      );
+      if (usedPercent === 0)
+        expect(
+          entry?.windows?.find((window) => window.id === 'monthly-limit')?.remainingPercent
+        ).toBe(100);
+    }
+  );
+
+  it('shows a weekly period with only a valid period start and leaves reset unknown', () => {
+    const billing: XaiBillingSummary = {
+      periodType: 'weekly',
+      usagePercent: null,
+      periodStart: '2026-07-01T00:00:00Z',
+      productUsage: [],
+      monthlyLimitCents: 0,
+      usedCents: null,
+      includedUsedCents: null,
+      onDemandCapCents: null,
+      onDemandUsedCents: null,
+      onDemandUsedPercent: null,
+      billingPeriodEnd: '2026-08-01T00:00:00Z',
+      usedPercent: null,
+    };
+    const target = createTarget({ provider: 'xai', fileName: 'xai-start-only.json' });
+    const entry = buildAccountQuotaEntryFromProviderState(
+      target,
+      XAI_CONFIG.buildSuccessState(billing, target.file),
+      t
+    );
+    expect(entry?.windows).toHaveLength(1);
+    expect(entry?.windows?.[0]).toMatchObject({
+      id: 'weekly-limit',
+      remainingPercent: null,
+      resetLabel: '-',
+      resetAtMs: null,
+      resetAccuracy: 'unknown',
+    });
+    const invalid = buildAccountQuotaEntryFromProviderState(
+      target,
+      XAI_CONFIG.buildSuccessState(
+        { ...billing, periodStart: 'invalid', usagePercent: NaN },
+        target.file
+      ),
+      t
+    );
+    expect(invalid?.windows).toEqual([]);
+  });
+
   it('maps xAI weekly and product usage into account quota entries', async () => {
     vi.mocked(fetchXaiQuota).mockResolvedValue({
       periodType: 'weekly',
@@ -2045,62 +2226,6 @@ describe('monitoringCenterPageModel account quota', () => {
     expect(entry.windows).toEqual([]);
   });
 
-  it('creates weekly quota window with unknown usage label when usagePercent is null but boundary exists', async () => {
-    vi.mocked(fetchXaiQuota).mockResolvedValue({
-      periodType: 'weekly',
-      usagePercent: null,
-      periodStart: '2026-08-13T00:00:00Z',
-      periodEnd: '2026-08-20T00:00:00Z',
-      productUsage: [],
-      monthlyLimitCents: 0,
-      usedCents: 0,
-      includedUsedCents: 0,
-      onDemandCapCents: 0,
-      onDemandUsedCents: 0,
-      onDemandUsedPercent: null,
-      billingPeriodEnd: '2026-09-01T00:00:00Z',
-      usedPercent: null,
-    });
-
-    const entry = await buildEntryFromMockedProviderFetch(
-      createTarget({ provider: 'xai', authIndex: '3', fileName: 'xai.json' }),
-      t
-    );
-
-    expect(entry.windows).toHaveLength(1);
-    expect(entry.windows?.[0]).toMatchObject({
-      id: 'weekly-limit',
-      label: 'Weekly limit',
-      remainingPercent: null,
-      resetAtMs: Date.parse('2026-08-20T00:00:00Z'),
-      resetAccuracy: 'exact',
-      usageLabel: 'Used --',
-    });
-  });
-
-  it('does not synthesize monthly credits when monthlyLimitCents is 0 and usedPercent is null', async () => {
-    vi.mocked(fetchXaiQuota).mockResolvedValue({
-      periodType: 'monthly',
-      usagePercent: null,
-      productUsage: [],
-      monthlyLimitCents: 0,
-      usedCents: 0,
-      includedUsedCents: 0,
-      onDemandCapCents: 0,
-      onDemandUsedCents: 0,
-      onDemandUsedPercent: null,
-      billingPeriodEnd: '2026-09-01T00:00:00Z',
-      usedPercent: null,
-    });
-
-    const entry = await buildEntryFromMockedProviderFetch(
-      createTarget({ provider: 'xai', authIndex: '3', fileName: 'xai.json' }),
-      t
-    );
-
-    expect(entry.windows).toEqual([]);
-  });
-
   it('maps official API health without synthesizing quota windows', async () => {
     vi.mocked(fetchXaiQuota).mockResolvedValue({
       periodType: 'unknown',
@@ -2175,127 +2300,227 @@ describe('monitoringCenterPageModel account quota', () => {
     expect(metaLabels.join(' ')).not.toContain('HTTP 200');
   });
 
-  it('maps Devin daily and weekly quota windows with plan into account quota entries', async () => {
-    vi.mocked(fetchDevinQuota).mockResolvedValue({
-      windows: [
-        {
-          id: 'daily',
-          remainingPercent: 75,
-          resetAtMs: 1_700_000_100 * 1000,
-          periodHours: 24,
-        },
-        {
-          id: 'weekly',
-          remainingPercent: 40,
-          resetAtMs: 1_700_000_200 * 1000,
-          periodHours: 168,
-        },
-      ],
-      observedAtMs: 1_000,
-      plan: 'Team',
-      planStartMs: Date.parse('2026-09-01T00:00:00Z'),
-      planEndMs: Date.parse('2026-10-01T00:00:00Z'),
+  it('maps generic plugin quota targets and cached buckets/summary metrics', () => {
+    const pluginFile = {
+      name: 'acme.json',
+      type: 'acme-ai',
+      auth_index: 'auth-acme-1',
+      supports_quota: true,
+      quota_provider: 'acme-ai',
+      quota_plugin_id: 'acme-quota',
+    };
+    const target = createTarget({
+      provider: 'generic',
+      pluginId: 'acme-quota',
+      quotaProvider: 'acme-ai',
+      authIndex: 'auth-acme-1',
+      fileName: 'acme.json',
+      file: pluginFile,
     });
-
-    const entry = await buildEntryFromMockedProviderFetch(
-      createTarget({
-        key: 'devin::1::devin.json',
-        provider: 'devin',
-        authIndex: '1',
-        fileName: 'devin.json',
-        file: {
-          name: 'devin.json',
-          type: 'devin',
-          provider: 'devin',
-          authIndex: '1',
+    const entry = buildCachedAccountQuotaEntry(
+      target,
+      {
+        antigravityQuota: {},
+        claudeQuota: {},
+        codexQuota: {},
+        kimiQuota: {},
+        xaiQuota: {},
+        genericQuota: {
+          [getQuotaCredentialStoreKey(pluginFile)]: {
+            authFileKey: getQuotaCredentialStoreKey(pluginFile),
+            authFileName: pluginFile.name,
+            authIndex: 'auth-acme-1',
+            status: 'success',
+            pluginId: 'acme-quota',
+            provider: 'acme-ai',
+            fetchedAtMs: Date.parse('2026-12-08T10:00:00Z'),
+            subscription: { plan: 'pro', tierName: 'Pro', tierId: 'pro-1' },
+            groups: [
+              {
+                displayName: 'Chat',
+                buckets: [
+                  {
+                    window: '5h',
+                    remainingFraction: 0.8,
+                    resetTime: '2026-12-08T15:00:00Z',
+                    description: '5-hour rolling',
+                  },
+                ],
+              },
+            ],
+            summary: [
+              {
+                key: 'balance',
+                label: 'Balance',
+                value: 12.5,
+                format: 'currency',
+                currency: 'USD',
+              },
+            ],
+          },
         },
-      }),
+      },
       t
     );
 
-    expect(entry).toMatchObject({
-      provider: 'devin',
-      providerLabel: 'Devin Quota',
-      metaLabels: ['Devin Quota', 'Plan: Team'],
-      windows: [
+    expect(entry).not.toBeNull();
+    expect(entry?.providerLabel).toBe('acme-ai');
+    expect(entry?.planType).toBe('Pro');
+    expect(entry?.windows).toHaveLength(2);
+    expect(entry?.windows[0]).toMatchObject({
+      label: 'Chat 5h',
+      remainingPercent: 80,
+      usageLabel: '5-hour rolling',
+    });
+    expect(entry?.windows[1]).toMatchObject({
+      label: 'Balance',
+      remainingPercent: null,
+    });
+    expect(entry?.windows[1]?.usageLabel).toMatch(/12\.50/);
+  });
+
+  it('assigns order-independent ids to distinguishable duplicate generic buckets and summary metrics', () => {
+    const pluginFile: AuthFileItem = {
+      name: 'dup.json',
+      type: 'acme-ai',
+      provider: 'acme-ai',
+      auth_index: 'acme-dup',
+      supports_quota: true,
+      quota_provider: 'acme-ai',
+      quota_plugin_id: 'acme-quota',
+    };
+    const target = {
+      key: 'row-dup',
+      provider: 'generic' as const,
+      credentialProvider: 'acme-ai',
+      pluginId: 'acme-quota',
+      quotaProvider: 'acme-ai',
+      authIndex: 'acme-dup',
+      authLabel: 'dup@example.com',
+      fileName: 'dup.json',
+      file: pluginFile,
+      accountId: null,
+      planType: null,
+    };
+    const bucketA = { window: '5h', remainingFraction: 0.8, description: 'Fast tier' };
+    const bucketB = { window: '5h', remainingFraction: 0.3, description: 'Slow tier' };
+    const metricA = { key: 'balance', label: 'Balance', value: 10, currency: 'USD' };
+    const metricB = { key: 'balance', label: 'Balance', value: 25, currency: 'EUR' };
+    const storeKey = getQuotaCredentialStoreKey(pluginFile);
+    const buildEntry = (buckets: typeof bucketA[], summary: typeof metricA[]) =>
+      buildCachedAccountQuotaEntry(
+        target,
         {
-          id: 'daily',
-          label: 'Daily limit',
-          remainingPercent: 75,
-          resetAtMs: 1_700_000_100 * 1000,
-          resetAccuracy: 'exact',
+          antigravityQuota: {},
+          claudeQuota: {},
+          codexQuota: {},
+          kimiQuota: {},
+          xaiQuota: {},
+          genericQuota: {
+            [storeKey]: {
+              status: 'success',
+              pluginId: 'acme-quota',
+              provider: 'acme-ai',
+              authFileKey: storeKey,
+              authFileName: pluginFile.name,
+              authIndex: 'acme-dup',
+              authFileIdentityVerified: true,
+              fetchedAtMs: 1_773_000_000_000,
+              groups: [{ displayName: 'Chat', buckets }],
+              summary,
+            },
+          },
         },
-        {
-          id: 'weekly',
-          label: 'Weekly limit',
-          remainingPercent: 40,
-          resetAtMs: 1_700_000_200 * 1000,
-          resetAccuracy: 'exact',
-        },
-      ],
+        t
+      );
+
+    const forward = buildEntry([bucketA, bucketB], [metricA, metricB]);
+    const reversed = buildEntry([bucketB, bucketA], [metricB, metricA]);
+    expect(forward?.windows).toHaveLength(4);
+    expect(reversed?.windows).toHaveLength(4);
+    const byDescForward = new Map(forward?.windows.map((w) => [w.usageLabel, w.id]));
+    const byDescReversed = new Map(reversed?.windows.map((w) => [w.usageLabel, w.id]));
+    expect(byDescForward.get('Fast tier')).toBeDefined();
+    expect(byDescForward.get('Slow tier')).toBeDefined();
+    expect(byDescForward.get('Fast tier')).toBe(byDescReversed.get('Fast tier'));
+    expect(byDescForward.get('Slow tier')).toBe(byDescReversed.get('Slow tier'));
+    expect(byDescForward.get('Fast tier')).not.toBe(byDescForward.get('Slow tier'));
+    const summaryForward = forward?.windows.filter((w) => w.remainingPercent === null) ?? [];
+    const summaryReversed = reversed?.windows.filter((w) => w.remainingPercent === null) ?? [];
+    const summaryByLabelForward = new Map(summaryForward.map((w) => [w.usageLabel, w.id]));
+    const summaryByLabelReversed = new Map(summaryReversed.map((w) => [w.usageLabel, w.id]));
+    expect(summaryByLabelForward.size).toBe(2);
+    summaryByLabelForward.forEach((id, usageLabel) => {
+      expect(summaryByLabelReversed.get(usageLabel)).toBe(id);
     });
   });
 
-  it('reads cached Devin quota from stores without fetching', () => {
-    const file = {
-      name: 'devin-cached.json',
-      type: 'devin',
-      provider: 'devin',
-      authIndex: '1',
+  it('preserves HEAD duplicate key ranking through parseGenericQuotaResponse while sanitizing monitoring usageLabel', () => {
+    const resetIso = '2026-12-08T15:00:00Z';
+    const pluginFile: AuthFileItem = {
+      name: 'acme-newline.json',
+      type: 'acme-ai',
+      provider: 'acme-ai',
+      auth_index: 'acme-newline',
+      email: 'newline@example.com',
+      supports_quota: true,
+      quota_provider: 'acme-ai',
+      quota_plugin_id: 'acme-quota',
     };
-    const target = createTarget({
-      key: 'devin::1::devin-cached.json',
-      provider: 'devin',
-      authIndex: '1',
-      fileName: file.name,
-      file,
-    });
-    const stores = emptyQuotaStores();
-    stores.devinQuota[getQuotaCredentialStoreKey(file)] = devinState(file, 90, 60, 2_500);
-
-    const entry = buildCachedAccountQuotaEntry(target, stores, t);
-
-    expect(fetchDevinQuota).not.toHaveBeenCalled();
-    expect(entry).toMatchObject({
-      key: target.key,
-      provider: 'devin',
-      fetchedAtMs: 2_500,
-      windows: [
-        { id: 'daily', remainingPercent: 90 },
-        { id: 'weekly', remainingPercent: 60 },
+    const storeKey = getQuotaCredentialStoreKey(pluginFile);
+    const parsed = parseGenericQuotaResponse({
+      groups: [
+        {
+          displayName: 'Chat',
+          buckets: [
+            { window: '5h', remainingFraction: 0.5, resetTime: resetIso, description: 'A\nB' },
+            { window: '5h', remainingFraction: 0.5, resetTime: resetIso, description: 'A Z' },
+          ],
+        },
       ],
     });
-  });
-
-  it('handles Devin empty_data state gracefully in cached account quota entries', () => {
-    const file = {
-      name: 'devin-empty.json',
-      type: 'devin',
-      provider: 'devin',
-      authIndex: '1',
+    expect(parsed.ok).toBe(true);
+    const target: MonitoringAccountQuotaTarget = {
+      key: 'row-newline',
+      provider: 'generic',
+      credentialProvider: 'acme-ai',
+      pluginId: 'acme-quota',
+      quotaProvider: 'acme-ai',
+      authIndex: 'acme-newline',
+      authLabel: 'newline@example.com',
+      fileName: 'acme-newline.json',
+      file: pluginFile,
+      accountId: null,
+      planType: null,
     };
-    const target = createTarget({
-      key: 'devin::1::devin-empty.json',
-      provider: 'devin',
-      authIndex: '1',
-      fileName: file.name,
-      file,
-    });
-    const stores = emptyQuotaStores();
-    stores.devinQuota[getQuotaCredentialStoreKey(file)] = devinState(file, 0, 0, 1_000, {
-      status: 'success',
-      windows: [],
-      plan: null,
-    });
-
-    const entry = buildCachedAccountQuotaEntry(target, stores, t);
-
-    expect(entry).toMatchObject({
-      key: target.key,
-      provider: 'devin',
-      windows: [],
-      emptyMessage: 'No Devin quota data',
-    });
+    const entry = buildCachedAccountQuotaEntry(
+      target,
+      {
+        antigravityQuota: {},
+        claudeQuota: {},
+        codexQuota: {},
+        kimiQuota: {},
+        xaiQuota: {},
+        genericQuota: {
+          [storeKey]: {
+            status: 'success',
+            pluginId: 'acme-quota',
+            provider: 'acme-ai',
+            authFileKey: storeKey,
+            authFileName: pluginFile.name,
+            authIndex: 'acme-newline',
+            authFileIdentityVerified: true,
+            fetchedAtMs: 1_773_000_000_000,
+            groups: parsed.data.groups,
+            summary: parsed.data.summary,
+          },
+        },
+      },
+      t
+    );
+    const byLabel = new Map((entry?.windows ?? []).map((w) => [w.usageLabel, w.id]));
+    expect(byLabel.get('A Z')).toBe('generic:bucket:Chat:5h');
+    expect(byLabel.get('A B')).toBe('generic:bucket:Chat:5h#2');
   });
 });
 
@@ -2346,5 +2571,109 @@ describe('monitoringCenterPageModel pricing unavailability', () => {
     const columns = buildAccountOverviewColumns(t, true);
     const costColumn = columns.find((col) => col.key === 'estimated-cost');
     expect(costColumn?.sortKey).toBeUndefined();
+  });
+});
+
+describe('monitoringCenterPageModel plugin provider label resolution', () => {
+  it('resolves localized plugin display name for generic providers while keeping fallback and built-in precedence', () => {
+    const pluginCatalog = {
+      pluginsEnabled: true,
+      plugins: [
+        {
+          id: 'acme-plugin',
+          path: 'plugins/acme',
+          configured: true,
+          registered: true,
+          enabled: true,
+          effectiveEnabled: true,
+          supportsOAuth: false,
+          logo: '',
+          configFields: [],
+          menus: [],
+          metadata: null,
+          quotaProvider: 'acme-ai',
+        },
+      ],
+      manifestsByPluginId: {
+        'acme-plugin': {
+          schemaVersion: 1 as const,
+          providers: {
+            'acme-ai': {
+              locales: {
+                en: { name: 'Acme Cloud AI' },
+                'zh-CN': { name: 'Acme 云端 AI' },
+              },
+            },
+          },
+        },
+      },
+    };
+
+    expect(
+      getAccountQuotaProviderLabel('generic', t, 'acme-ai', {
+        pluginCatalog,
+        locale: 'en',
+      })
+    ).toBe('Acme Cloud AI');
+
+    expect(
+      getAccountQuotaProviderLabel('generic', t, 'acme-ai', {
+        pluginCatalog,
+        locale: 'zh-CN',
+      })
+    ).toBe('Acme 云端 AI');
+
+    expect(
+      getAccountQuotaProviderLabel('generic', t, 'unknown-provider', {
+        pluginCatalog,
+        locale: 'en',
+      })
+    ).toBe('unknown-provider');
+
+    expect(getAccountQuotaProviderLabel('codex', t, 'acme-ai', { pluginCatalog })).toBe(
+      'Codex Quota'
+    );
+  });
+});
+
+describe('monitoringCenterPageModel analytics drilldown isolation', () => {
+  it('resets omitted scope fields when a Usage Analytics drilldown query arrives instead of inheriting saved filters', () => {
+    const savedState = {
+      ...getDefaultMonitoringCenterUiState(),
+      selectedStatus: 'failed' as const,
+      selectedModel: 'claude-3-7',
+      selectedProvider: 'anthropic',
+      selectedAccount: 'acct-saved',
+      selectedChannel: 'channel-saved',
+      selectedApiKeyHash: 'saved-hash',
+      selectedHeaderTraceId: 'trace-saved',
+      searchInput: 'saved-search',
+      activeDataTab: 'accounts' as const,
+    };
+
+    const fromRangeDrilldown = buildMonitoringInitialStateFromQuery(
+      '?from_ms=1780000000000&to_ms=1780003600000&model=gpt-4o',
+      savedState
+    );
+    expect(fromRangeDrilldown.timeRange).toBe('custom');
+    expect(fromRangeDrilldown.selectedModel).toBe('gpt-4o');
+    expect(fromRangeDrilldown.selectedStatus).toBe('all');
+    expect(fromRangeDrilldown.selectedProvider).toBe('all');
+    expect(fromRangeDrilldown.selectedAccount).toBe('all');
+    expect(fromRangeDrilldown.selectedChannel).toBe('all');
+    expect(fromRangeDrilldown.selectedApiKeyHash).toBe('all');
+    expect(fromRangeDrilldown.selectedHeaderTraceId).toBe('all');
+    expect(fromRangeDrilldown.searchInput).toBe('');
+    expect(fromRangeDrilldown.activeDataTab).toBe('realtime');
+
+    const fromSourceMarkerDrilldown = buildMonitoringInitialStateFromQuery(
+      '?source=usage-analytics&provider=openai',
+      savedState
+    );
+    expect(fromSourceMarkerDrilldown.selectedProvider).toBe('openai');
+    expect(fromSourceMarkerDrilldown.selectedModel).toBe('all');
+    expect(fromSourceMarkerDrilldown.selectedStatus).toBe('all');
+    expect(fromSourceMarkerDrilldown.selectedAccount).toBe('all');
+    expect(fromSourceMarkerDrilldown.searchInput).toBe('');
   });
 });

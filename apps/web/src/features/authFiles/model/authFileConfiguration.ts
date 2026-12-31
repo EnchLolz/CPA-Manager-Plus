@@ -5,12 +5,17 @@ import {
   type AuthFileItem,
   type CoolingPolicy,
 } from '@/types';
-import type { AuthFileFieldsPatch } from '@/services/api/authFiles';
+import type { AuthFileFieldsPatch, AuthFileModelAliasEntry } from '@/services/api/authFiles';
 import {
+  isAuthFileSiwcBound,
   normalizeExcludedModels,
   normalizeProviderKey,
   parseDisableCoolingValue,
+  readAuthFileUseSiwc,
   readAuthFileWebsockets,
+  supportsAuthFileSiwc,
+  supportsAuthFileWebsockets,
+  type AuthFileSiwcCapabilityOptions,
 } from '@/features/authFiles/constants';
 import {
   readAuthFileStatusAccountId,
@@ -29,6 +34,16 @@ export const AUTH_FILE_WEIGHT_MAX = 1_000_000;
 
 export type XaiRoutingMode = 'grok-build' | 'official-api';
 
+export type AuthFileModelAliasDraft = {
+  name: string;
+  alias: string;
+  displayName: string;
+  fork: boolean;
+  forceMapping: boolean;
+  openapi?: boolean;
+  rowKey?: string;
+};
+
 export type AuthFileConfigurationDraft = {
   prefix: string;
   proxyUrl: string;
@@ -37,9 +52,11 @@ export type AuthFileConfigurationDraft = {
   note: string;
   headersText: string;
   excludedModelsText: string;
+  modelAliases: AuthFileModelAliasDraft[];
   disableCooling: CoolingPolicy;
   requestRetry: string;
   websockets: boolean;
+  useSiwc: boolean;
   xaiRoutingMode: XaiRoutingMode;
   baseUrl: string;
   cloakMode: string;
@@ -58,7 +75,10 @@ export type AuthFileConfigurationErrorKey =
   | 'accounts.config_error_weight_range'
   | 'accounts.config_error_request_retry_integer'
   | 'accounts.config_error_xai_base_url'
-  | 'accounts.config_error_cloak_mode';
+  | 'accounts.config_error_cloak_mode'
+  | 'accounts.config_error_model_alias_incomplete'
+  | 'accounts.config_error_model_alias_identity'
+  | 'accounts.config_error_model_alias_duplicate_alias';
 
 export type AuthFileConfigurationErrors = Partial<
   Record<keyof AuthFileConfigurationDraft, AuthFileConfigurationErrorKey>
@@ -66,6 +86,8 @@ export type AuthFileConfigurationErrors = Partial<
 
 export type AuthFileConfigurationCapabilities = {
   websockets: boolean;
+  supportsSiwc: boolean;
+  canEnableSiwc: boolean;
   xaiRouting: boolean;
   claudeCloak: boolean;
 };
@@ -291,11 +313,16 @@ const recordMatchesFileIdentity = (
 };
 
 export const getAuthFileConfigurationCapabilities = (
-  provider: string
+  provider: string,
+  options?: AuthFileSiwcCapabilityOptions
 ): AuthFileConfigurationCapabilities => {
   const providerKey = normalizeProviderKey(provider);
+  const supportsSiwc = supportsAuthFileSiwc(providerKey, options);
+  const siwcBound = isAuthFileSiwcBound(options);
   return {
-    websockets: providerKey === 'codex' || providerKey === 'xai',
+    websockets: supportsAuthFileWebsockets(providerKey),
+    supportsSiwc,
+    canEnableSiwc: supportsSiwc && siwcBound,
     xaiRouting: providerKey === 'xai',
     claudeCloak: providerKey === 'claude',
   };
@@ -349,6 +376,173 @@ export const parseAuthFileConfigurationSource = (
   return { record: { ...selected.record }, providerKey, recordIndex: selected.index };
 };
 
+
+const MODEL_ALIAS_FIELD_NAMES = ['model_aliases', 'model-aliases', 'models'] as const;
+
+const parseModelAliasArray = (value: unknown): unknown[] => {
+  if (Array.isArray(value)) return value;
+  if (typeof value !== 'string') return [];
+  const trimmed = value.trim();
+  if (!trimmed) return [];
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+const readModelAliasDisplayName = (entry: Record<string, unknown>): string =>
+  String(entry['display-name'] ?? entry.displayName ?? entry.display_name ?? '').trim();
+
+const readModelAliasForceMapping = (entry: Record<string, unknown>): boolean =>
+  entry['force-mapping'] === true || entry.forceMapping === true || entry.force_mapping === true;
+
+let nextModelAliasRowKey = 0;
+const createModelAliasRowKey = (): string => {
+  nextModelAliasRowKey += 1;
+  return `model-alias-row-${nextModelAliasRowKey}`;
+};
+
+export const createEmptyModelAliasDraft = (): AuthFileModelAliasDraft => ({
+  name: '',
+  alias: '',
+  displayName: '',
+  fork: false,
+  forceMapping: false,
+  rowKey: createModelAliasRowKey(),
+});
+
+const isEditableModelAliasEntry = (entry: Record<string, unknown>): boolean => {
+  const name = String(entry.name ?? '').trim();
+  const alias = String(entry.alias ?? '').trim();
+  return Boolean(name && alias && name.toLowerCase() !== alias.toLowerCase());
+};
+
+export const readAuthFileModelAliases = (
+  record: Record<string, unknown>
+): AuthFileModelAliasDraft[] => {
+  const seenAliases = new Set<string>();
+  const result: AuthFileModelAliasDraft[] = [];
+  for (const key of MODEL_ALIAS_FIELD_NAMES) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+    parseModelAliasArray(record[key]).forEach((item) => {
+      if (!isRecordObject(item) || !isEditableModelAliasEntry(item)) return;
+      const name = String(item.name ?? '').trim();
+      const alias = String(item.alias ?? '').trim();
+      const aliasKey = alias.toLowerCase();
+      if (seenAliases.has(aliasKey)) return;
+      seenAliases.add(aliasKey);
+      const openapi = typeof item.openapi === 'boolean' ? item.openapi : undefined;
+      result.push({
+        name,
+        alias,
+        displayName: readModelAliasDisplayName(item),
+        fork: item.fork === true,
+        forceMapping: readModelAliasForceMapping(item),
+        ...(openapi !== undefined ? { openapi } : {}),
+        rowKey: createModelAliasRowKey(),
+      });
+    });
+  }
+  return result;
+};
+
+const PRESERVED_ALIAS_CONTAINER_KEYS = ['model_aliases', 'model-aliases'] as const;
+
+export const readPreservedOpenApiModelEntries = (
+  record: Record<string, unknown>
+): AuthFileModelAliasEntry[] => {
+  const seen = new Set<string>();
+  const result: AuthFileModelAliasEntry[] = [];
+  for (const key of PRESERVED_ALIAS_CONTAINER_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+    parseModelAliasArray(record[key]).forEach((item) => {
+      if (!isRecordObject(item) || isEditableModelAliasEntry(item)) return;
+      if (typeof item.openapi !== 'boolean') return;
+      const name = String(item.name ?? '').trim();
+      const alias = String(item.alias ?? '').trim();
+      if (!name) return;
+      const dedupKey = `${name.toLowerCase()}::${alias.toLowerCase()}`;
+      if (seen.has(dedupKey)) return;
+      seen.add(dedupKey);
+      result.push({ ...item, name } as AuthFileModelAliasEntry);
+    });
+  }
+  return result;
+};
+
+const normalizeModelAliasDrafts = (
+  entries: AuthFileModelAliasDraft[]
+): { entries: AuthFileModelAliasEntry[]; error?: AuthFileConfigurationErrorKey } => {
+  const result: AuthFileModelAliasEntry[] = [];
+  const seenAliases = new Set<string>();
+  for (const item of entries) {
+    const name = String(item.name ?? '').trim();
+    const alias = String(item.alias ?? '').trim();
+    const displayName = String(item.displayName ?? '').trim();
+    const openapi = typeof item.openapi === 'boolean' ? item.openapi : undefined;
+    if (
+      !name &&
+      !alias &&
+      !displayName &&
+      item.fork !== true &&
+      item.forceMapping !== true &&
+      openapi === undefined
+    ) {
+      continue;
+    }
+    if (!name || !alias) {
+      return { entries: [], error: 'accounts.config_error_model_alias_incomplete' };
+    }
+    if (name.toLowerCase() === alias.toLowerCase()) {
+      return { entries: [], error: 'accounts.config_error_model_alias_identity' };
+    }
+    const aliasKey = alias.toLowerCase();
+    if (seenAliases.has(aliasKey)) {
+      return { entries: [], error: 'accounts.config_error_model_alias_duplicate_alias' };
+    }
+    seenAliases.add(aliasKey);
+    const normalized: AuthFileModelAliasEntry = { name, alias };
+    if (displayName) normalized['display-name'] = displayName;
+    if (item.fork === true) normalized.fork = true;
+    if (item.forceMapping === true) normalized['force-mapping'] = true;
+    if (openapi !== undefined) normalized.openapi = openapi;
+    result.push(normalized);
+  }
+  return { entries: result };
+};
+
+const modelAliasEntriesEqual = (
+  left: AuthFileModelAliasEntry[],
+  right: AuthFileModelAliasEntry[]
+): boolean => {
+  if (left.length !== right.length) return false;
+  return left.every((entry, index) => JSON.stringify(entry) === JSON.stringify(right[index]));
+};
+
+type ModelsPartition = {
+  hasAliasEntries: boolean;
+  remainingNonAlias: unknown[];
+};
+
+const partitionModelsEntries = (record: Record<string, unknown>): ModelsPartition => {
+  if (!Object.prototype.hasOwnProperty.call(record, 'models')) {
+    return { hasAliasEntries: false, remainingNonAlias: [] };
+  }
+  const items = parseModelAliasArray(record.models);
+  let hasAliasEntries = false;
+  const remainingNonAlias: unknown[] = [];
+  items.forEach((item) => {
+    if (!isRecordObject(item) || !isEditableModelAliasEntry(item)) {
+      remainingNonAlias.push(item);
+      return;
+    }
+    hasAliasEntries = true;
+  });
+  return { hasAliasEntries, remainingNonAlias };
+};
+
 export const buildAuthFileConfigurationDraft = (
   record: Record<string, unknown>,
   provider: string
@@ -372,11 +566,13 @@ export const buildAuthFileConfigurationDraft = (
     note: readTrimmedString(record.note),
     headersText: Object.keys(headers).length > 0 ? JSON.stringify(headers, null, 2) : '',
     excludedModelsText: excludedModels.join('\n'),
+    modelAliases: readAuthFileModelAliases(record),
     disableCooling: coolingPolicyFromOverride(readCredentialCoolingOverride(record)),
     requestRetry: readIntegerText(
       record.request_retry ?? record['request-retry'] ?? record.requestRetry
     ),
     websockets: readAuthFileWebsockets(record),
+    useSiwc: supportsAuthFileSiwc(providerKey) ? readAuthFileUseSiwc(record) : false,
     xaiRoutingMode: usingApi ? 'official-api' : 'grok-build',
     baseUrl:
       providerKey === 'xai' && usingApi
@@ -401,7 +597,20 @@ export const buildAuthFileConfigurationDraft = (
 export const authFileConfigurationDraftsEqual = (
   left: AuthFileConfigurationDraft,
   right: AuthFileConfigurationDraft
-): boolean => JSON.stringify(left) === JSON.stringify(right);
+): boolean => {
+  const normalize = (draft: AuthFileConfigurationDraft) => ({
+    ...draft,
+    modelAliases: draft.modelAliases.map((entry) => ({
+      name: entry.name,
+      alias: entry.alias,
+      displayName: entry.displayName,
+      fork: entry.fork,
+      forceMapping: entry.forceMapping,
+      ...(entry.openapi !== undefined ? { openapi: entry.openapi } : {}),
+    })),
+  });
+  return JSON.stringify(normalize(left)) === JSON.stringify(normalize(right));
+};
 
 type AuthFileLegacyAlias =
   | 'proxyUrl'
@@ -412,6 +621,8 @@ type AuthFileLegacyAlias =
   | 'using-api'
   | 'excludedModels'
   | 'excluded_models'
+  | 'model-aliases'
+  | 'models'
   | 'disableCooling'
   | 'disable-cooling'
   | 'request-retry'
@@ -443,12 +654,12 @@ export const buildAuthFileConfigurationPatch = (
   record: Record<string, unknown>,
   provider: string,
   originalDraft: AuthFileConfigurationDraft,
-  draft: AuthFileConfigurationDraft
+  draft: AuthFileConfigurationDraft,
+  file?: AuthFileItem | null
 ): AuthFileConfigurationPatchResult => {
   const patch: AuthFileFieldsPatch = {};
   const errors: AuthFileConfigurationErrors = {};
-  const capabilities = getAuthFileConfigurationCapabilities(provider);
-
+  const capabilities = getAuthFileConfigurationCapabilities(provider, { file, record });
   const originalPrefix = originalDraft.prefix.trim();
   const nextPrefix = draft.prefix.trim();
   if (nextPrefix !== originalPrefix) patch.prefix = nextPrefix;
@@ -510,6 +721,26 @@ export const buildAuthFileConfigurationPatch = (
     tombstoneLegacyAliases(patch, record, ['excludedModels', 'excluded_models']);
   }
 
+  const originalModelAliases = normalizeModelAliasDrafts(originalDraft.modelAliases ?? []);
+  const nextModelAliases = normalizeModelAliasDrafts(draft.modelAliases ?? []);
+  if (nextModelAliases.error) {
+    errors.modelAliases = nextModelAliases.error;
+  } else if (
+    originalModelAliases.error ||
+    !modelAliasEntriesEqual(originalModelAliases.entries, nextModelAliases.entries)
+  ) {
+    const preservedOpenApi = readPreservedOpenApiModelEntries(record);
+    patch.model_aliases = [...nextModelAliases.entries, ...preservedOpenApi];
+    tombstoneLegacyAliases(patch, record, ['model-aliases']);
+    const modelsPartition = partitionModelsEntries(record);
+    if (modelsPartition.hasAliasEntries) {
+      patch.models =
+        modelsPartition.remainingNonAlias.length > 0
+          ? modelsPartition.remainingNonAlias
+          : null;
+    }
+  }
+
   if (draft.disableCooling !== originalDraft.disableCooling) {
     patch.disable_cooling = coolingPolicyToOverride(draft.disableCooling);
     tombstoneLegacyAliases(patch, record, ['disableCooling', 'disable-cooling']);
@@ -533,6 +764,16 @@ export const buildAuthFileConfigurationPatch = (
 
   if (capabilities.websockets && draft.websockets !== originalDraft.websockets) {
     patch.websockets = draft.websockets;
+  }
+
+  if (supportsAuthFileSiwc(provider) && draft.useSiwc !== originalDraft.useSiwc) {
+    if (draft.useSiwc) {
+      if (capabilities.canEnableSiwc) {
+        patch.use_siwc = true;
+      }
+    } else {
+      patch.use_siwc = false;
+    }
   }
 
   if (capabilities.xaiRouting) {

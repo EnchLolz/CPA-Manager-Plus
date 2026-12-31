@@ -1,21 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import {
-  applyAccountPinnedOrder,
-  readAccountPinnedKeys,
-  toggleAccountPinnedKey,
-  writeAccountPinnedKeys,
-} from './accountPinnedRows';
+import { describe, expect, it } from 'vitest';
+import { applyAccountPinnedOrder, toggleAccountPinnedKey } from './accountPinnedRows';
 
-const createMemoryStorage = () => {
-  const values = new Map<string, string>();
-  return {
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => void values.set(key, value),
-    removeItem: (key: string) => void values.delete(key),
-  };
-};
-
-const originalWindow = (globalThis as { window?: unknown }).window;
 const rows = (...keys: string[]) => keys.map((selectionKey) => ({ selectionKey }));
 const keysOf = (items: { selectionKey: string }[]) => items.map((item) => item.selectionKey);
 
@@ -35,30 +20,11 @@ describe('applyAccountPinnedOrder', () => {
     expect(pinned).toEqual(['x', 'y']);
     expect(toggleAccountPinnedKey(pinned, 'x')).toEqual(['y']);
   });
-});
 
-describe('account pinned keys storage', () => {
-  let storage = createMemoryStorage();
-
-  beforeEach(() => {
-    storage = createMemoryStorage();
-    (globalThis as { window?: unknown }).window = { localStorage: storage };
-  });
-
-  afterEach(() => {
-    if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
-    else (globalThis as { window?: unknown }).window = originalWindow;
-  });
-
-  it('round-trips pin order', () => {
-    writeAccountPinnedKeys(['b', 'a']);
-    expect(readAccountPinnedKeys()).toEqual(['b', 'a']);
-  });
-
-  it('drops invalid and duplicate entries from stored data', () => {
-    storage.setItem('cpa_manager_accounts_pinned_v1', JSON.stringify(['a', 1, '', 'a', 'b']));
-    expect(readAccountPinnedKeys()).toEqual(['a', 'b']);
-    storage.setItem('cpa_manager_accounts_pinned_v1', '{broken');
-    expect(readAccountPinnedKeys()).toEqual([]);
+  it('leaves the incoming row order untouched when nothing is pinned', () => {
+    const original = rows('c', 'a', 'b');
+    const ordered = applyAccountPinnedOrder(original, []);
+    expect(keysOf(ordered)).toEqual(['c', 'a', 'b']);
+    expect(ordered).not.toBe(original);
   });
 });

@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
 import axios from 'axios';
+import { describe, expect, it, vi } from 'vitest';
 import { usageServiceApi, type ModelPriceSyncResponse } from '@/services/api/usageService';
 import { resolveModelPriceSyncNotification } from './modelPriceSyncFeedback';
 
@@ -101,7 +101,43 @@ describe('modelPriceSyncFeedback', () => {
   });
 });
 
-describe('usageServiceApi.syncModelPrices serialization', () => {
+describe('usageServiceApi model price runtime and sync serialization', () => {
+  it('requests runtime models with auth headers and optional abort signal', async () => {
+    const controller = new AbortController();
+    const getSpy = vi.spyOn(axios, 'get').mockResolvedValueOnce({
+      data: {
+        models: ['gpt-5.5'],
+        unpricedModels: ['gpt-5.5'],
+        count: 1,
+        unpricedCount: 1,
+      },
+    });
+
+    const response = await usageServiceApi.getModelPriceRuntimeModels(
+      'http://localhost:18317',
+      'test-key',
+      controller.signal
+    );
+
+    expect(getSpy).toHaveBeenCalledWith(
+      'http://localhost:18317/v0/management/model-prices/runtime-models',
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Authorization: 'Bearer test-key',
+        }),
+        signal: controller.signal,
+      })
+    );
+    expect(response).toEqual({
+      models: ['gpt-5.5'],
+      unpricedModels: ['gpt-5.5'],
+      count: 1,
+      unpricedCount: 1,
+    });
+
+    getSpy.mockRestore();
+  });
+
   it('sends includeRuntimeModels and models array in request payload', async () => {
     const postSpy = vi.spyOn(axios, 'post').mockResolvedValueOnce({
       data: {

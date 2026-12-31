@@ -2,12 +2,11 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { TFunction } from 'i18next';
 import { describe, expect, it, vi } from 'vitest';
 import type { AccountDisplayMode } from '@/features/monitoring/accountOverviewState';
+import enLocale from '@/i18n/locales/en.json';
+import ruLocale from '@/i18n/locales/ru.json';
+import zhCNLocale from '@/i18n/locales/zh-CN.json';
+import zhTWLocale from '@/i18n/locales/zh-TW.json';
 import type { MonitoringEventRow } from '@/features/monitoring/hooks/useMonitoringData';
-import { buildUsageDetailsFromAnalyticsEvents } from '@/features/monitoring/model/analyticsAdapters';
-import { buildEventRows } from '@/features/monitoring/model/eventRows';
-import { buildRealtimeLogRows } from '@/features/monitoring/model/monitoringCenterPageModel';
-import { collectUsageDetailsWithEndpoint } from '@/utils/usage';
-import type { MonitoringAnalyticsEventRow } from '@/services/api/usageService';
 import styles from '../MonitoringCenterPage.module.scss';
 import { RealtimeEventsPanel } from './RealtimeEventsPanel';
 
@@ -15,8 +14,8 @@ const t = ((key: string, options?: Record<string, unknown>) => {
   const messages: Record<string, string> = {
     'common.loading': 'Loading',
     'common.copy': 'Copy',
-    'common.yes': 'Yes (i18n)',
-    'common.no': 'No (i18n)',
+    'common.yes': 'Yes',
+    'common.no': 'No',
     'monitoring.account_overview_account_display_masked': 'Masked',
     'monitoring.account_overview_account_display_full': 'Full',
     'monitoring.account_overview_show_full_accounts_hint': 'Show full accounts',
@@ -27,8 +26,6 @@ const t = ((key: string, options?: Record<string, unknown>) => {
     'monitoring.column_model': 'Model',
     'monitoring.column_output_tps': 'TPS',
     'monitoring.column_source_api_key': 'Source / API Key',
-    'monitoring.column_success_rate': 'Success',
-    'monitoring.column_success_rate_short': 'Success Rate',
     'monitoring.column_time': 'Time',
     'monitoring.column_type': 'Type',
     'monitoring.elapsed_short': 'Elapsed',
@@ -52,6 +49,8 @@ const t = ((key: string, options?: Record<string, unknown>) => {
     'monitoring.realtime_usage_cached_label': 'Cached',
     'monitoring.realtime_usage_cache_read_label': 'Cache Read',
     'monitoring.realtime_usage_cache_creation_label': 'Cache Creation',
+    'monitoring.realtime_cache_hit_label': 'Hit',
+    'monitoring.realtime_cache_write_label': 'Write',
     'monitoring.load_more_events': 'Load more',
     'monitoring.log_rows': 'Rows',
     'monitoring.no_more_events': 'No more events',
@@ -62,14 +61,14 @@ const t = ((key: string, options?: Record<string, unknown>) => {
     'monitoring.realtime_reasoning_label': 'Reasoning',
     'monitoring.realtime_service_label': 'Service',
     'monitoring.recent_failures': 'Failures',
-    'monitoring.recent_status': 'Recent',
-    'monitoring.recent_status_short': 'Recent Status',
     'monitoring.realtime_api_key_hash': 'API Key hash',
     'monitoring.realtime_api_key_label': 'API Key',
     'monitoring.realtime_api_key_masked': 'Masked key',
     'monitoring.request_status': 'Status',
     'monitoring.result_failed': 'Failed',
     'monitoring.result_success': 'Success',
+    'monitoring.response_model': 'Response model',
+    'monitoring.model_mismatch': 'Model mismatch',
     'monitoring.provider_usage_xai_exhausted': 'xAI included free usage exhausted',
     'monitoring.provider_usage_remaining': 'Remaining',
     'monitoring.provider_usage_overage': 'Overage',
@@ -80,20 +79,21 @@ const t = ((key: string, options?: Record<string, unknown>) => {
     'monitoring.provider_rate_limit_tokens': 'Tokens',
     'monitoring.provider_data_policy': 'Data policy',
     'monitoring.provider_zero_retention': 'Zero retention',
+    'monitoring.header_quota': 'Header Quota',
+    'monitoring.header_recover_at': 'recovers',
+    'monitoring.header_claude_quota_5h': '5h',
+    'monitoring.header_claude_quota_7d': '7d',
+    'monitoring.header_claude_quota_status': 'Status',
+    'monitoring.header_claude_quota_claim': 'Claim',
+    'monitoring.header_claude_quota_overage': 'Overage',
     'monitoring.service_tier_short': 'Tier',
     'monitoring.request_service_tier_short': 'Requested tier',
     'monitoring.response_service_tier_short': 'Reported tier',
     'monitoring.this_call_cost': 'Cost',
     'monitoring.this_call_usage': 'Usage',
+    'monitoring.this_call_cache_rate': 'This Call Cache Rate',
+    'monitoring.this_call_cache_rate_short': 'Cache Rate',
     'monitoring.ttft_short': 'TTFT',
-    'monitoring.model_mismatch': 'Model mismatch',
-    'monitoring.requested_model': 'Requested model',
-    'monitoring.resolved_model': 'Routed model',
-    'monitoring.response_model': 'Response model',
-    'monitoring.session_id': 'Session ID (i18n)',
-    'monitoring.parent_session_id': 'Parent session ID (i18n)',
-    'monitoring.generate': 'Generate (i18n)',
-    'monitoring.stream': 'Stream (i18n)',
   };
   let message = messages[key] ?? key;
   if (options) {
@@ -106,13 +106,6 @@ const t = ((key: string, options?: Record<string, unknown>) => {
 
 const noop = vi.fn();
 
-type PanelRow = MonitoringEventRow & {
-  requestCount: number;
-  successRate: number;
-  streamKey: string;
-  recentPattern: boolean[];
-};
-
 type PanelOverrides = {
   accountDisplayMode?: AccountDisplayMode;
   eventsHasMore?: boolean;
@@ -124,7 +117,7 @@ type PanelOverrides = {
   pricingUnavailable?: boolean;
 };
 
-const baseRow = (overrides: Partial<PanelRow> = {}): PanelRow => ({
+const baseRow = (overrides: Partial<MonitoringEventRow> = {}): MonitoringEventRow => ({
   id: 'row-1',
   timestamp: '2026-04-25T00:00:00Z',
   timestampMs: Date.UTC(2026, 3, 25, 12, 34, 56),
@@ -167,14 +160,10 @@ const baseRow = (overrides: Partial<PanelRow> = {}): PanelRow => ({
   totalCost: 0,
   taskKey: 'task-1',
   searchText: '',
-  requestCount: 1,
-  successRate: 1,
-  streamKey: 'stream-1',
-  recentPattern: [true],
   ...overrides,
 });
 
-const renderPanel = (row: PanelRow, overrides: PanelOverrides = {}) =>
+const renderPanel = (row: MonitoringEventRow, overrides: PanelOverrides = {}) =>
   renderToStaticMarkup(
     <RealtimeEventsPanel
       embedded
@@ -226,7 +215,6 @@ describe('RealtimeEventsPanel', () => {
     const markup = renderPanel(
       baseRow({
         failed: true,
-        successRate: 0,
         executorType: 'codex',
         reasoningEffort: 'medium',
         serviceTier: 'priority',
@@ -246,10 +234,15 @@ describe('RealtimeEventsPanel', () => {
     expect(markup).toContain(styles.realtimeTpsColumn);
     expect(markup).toContain(styles.realtimeLatencyColumn);
     expect(markup).toContain(styles.realtimeTimeColumn);
-    expect(markup.match(new RegExp(styles.realtimeCenteredColumn, 'g'))).toHaveLength(8);
+    expect(markup.match(new RegExp(styles.realtimeCenteredColumn, 'g'))).toHaveLength(2);
+    expect(markup.match(new RegExp(styles.realtimeUsageColumn, 'g'))).toHaveLength(2);
+    expect(markup.match(new RegExp(styles.realtimeCacheRateColumn, 'g'))).toHaveLength(2);
+    expect(markup.match(new RegExp(styles.realtimeCostColumn, 'g'))).toHaveLength(2);
     expect(markup.match(new RegExp(styles.realtimeSettingsColumn, 'g'))).toHaveLength(2);
-    expect(markup).toContain('>Recent Status</th>');
-    expect(markup).toContain('>Success Rate</th>');
+    expect(markup).not.toContain('>Success Rate</th>');
+    expect(markup).not.toContain('>Calls</th>');
+    expect(markup.indexOf('>Usage</th>')).toBeLessThan(markup.indexOf('>Cache Rate</th>'));
+    expect(markup.indexOf('>Cache Rate</th>')).toBeLessThan(markup.indexOf('>Cost</th>'));
     expect(markup).toContain('Source / API Key');
     expect(markup).not.toContain('>Executor: codex<');
     expect(markup).not.toContain('Executor: codex');
@@ -292,6 +285,7 @@ describe('RealtimeEventsPanel', () => {
     expect(markup).toContain('aria-label="HTTP 429 · rate limit exceeded"');
     expect(markup).toContain('aria-label="Copy"');
     expect(markup).toContain('HTTP 429');
+    expect(markup).toContain(`<span class="${styles.realtimeStatusCode}">HTTP 429</span>`);
     expect(markup).toContain('rate limit exceeded');
   });
 
@@ -300,7 +294,6 @@ describe('RealtimeEventsPanel', () => {
       baseRow({
         provider: 'xai',
         failed: true,
-        successRate: 0,
         failStatusCode: 429,
         failSummary: '{"code":"subscription:free-usage-exhausted"}',
         responseMetadata: {
@@ -365,7 +358,7 @@ describe('RealtimeEventsPanel', () => {
     const markup = renderPanel(baseRow({ reasoningTokens: 0 }));
 
     expect(markup).toContain('<colgroup>');
-    expect(markup.match(/<col\b/g)).toHaveLength(12);
+    expect(markup.match(/<col\b/g)).toHaveLength(10);
     expect(
       markup.match(new RegExp(`class="[^"]*${styles.realtimeSettingValue}[^"]*">-</span>`, 'g'))
     ).toHaveLength(2);
@@ -419,7 +412,7 @@ describe('RealtimeEventsPanel', () => {
       'claude-opus-4-6-thinking-with-a-very-long-provider-routing-suffix-for-realtime-monitoring';
     const markup = renderPanel(baseRow({ model: longModel, resolvedModel: longModel }));
 
-    expect(markup).toContain(`title="Requested model: ${longModel}"`);
+    expect(markup).toContain(`title="${longModel}"`);
     expect(markup).toContain(longModel);
     expect(markup).toMatch(/class="[^"]*realtimeModelCell[^"]*"/);
     expect(markup).toMatch(/class="[^"]*realtimeModelText[^"]*"/);
@@ -435,10 +428,10 @@ describe('RealtimeEventsPanel', () => {
     );
 
     expect(markup).toContain(
-      'title="Requested model: deepseek-v4-flash(max)\nRouted model: resolved-deepseek-v4-flash"'
+      'title="deepseek-v4-flash(max)\nresolved-deepseek-v4-flash"'
     );
     expect(markup.indexOf('>deepseek-v4-flash(max)</span>')).toBeLessThan(
-      markup.indexOf('>→ resolved-deepseek-v4-flash</small>')
+      markup.indexOf('>resolved-deepseek-v4-flash</small>')
     );
     expect(markup).not.toContain('>deepseek-v4-flash</span>');
   });
@@ -453,327 +446,79 @@ describe('RealtimeEventsPanel', () => {
       })
     );
 
-    expect(markup).toContain(`title="Requested model: ${model}"`);
+    expect(markup).toContain(`title="${model}"`);
     expect(markup).toContain(`>${model}</span>`);
-    expect(markup).not.toContain('realtimeModelRoutedText');
+    expect(markup).not.toContain(`>${model}</small>`);
   });
 
-  describe('model column presentation states (Section 31 & Case A-D)', () => {
-    it('State 1 / Case A: requested == resolved == response', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'gpt-4o',
-          requestedModel: 'gpt-4o',
-          resolvedModel: 'gpt-4o',
-          responseModel: 'gpt-4o',
-        })
-      );
-      expect(markup).toContain('title="Requested model: gpt-4o"');
-      expect(markup).toContain('>gpt-4o</span>');
-      expect(markup).not.toContain('realtimeModelRoutedText');
-      expect(markup).not.toContain('realtimeModelResponseLine');
-      expect(markup).not.toContain('realtimeModelMismatchBadge');
-      expect(markup).not.toContain('Model mismatch');
-    });
+  it('shows a mismatch when the upstream response is a different model', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gpt-4o',
+        requestedModel: 'gpt-4o',
+        resolvedModel: 'gpt-4o-2024-08-06',
+        responseModel: 'gpt-4o-mini',
+        reasoningEffort: 'high',
+      })
+    );
 
-    it('State 2: requested and resolved model differ, responseModel empty', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'gpt-4o',
-          requestedModel: 'gpt-4o',
-          resolvedModel: 'gpt-4o-2024-08-06',
-        })
-      );
-      expect(markup).toContain('title="Requested model: gpt-4o\nRouted model: gpt-4o-2024-08-06"');
-      expect(markup).toContain('>gpt-4o</span>');
-      expect(markup).toContain('>→ gpt-4o-2024-08-06</small>');
-      expect(markup).not.toContain('realtimeModelResponseLine');
-      expect(markup).not.toContain('realtimeModelMismatchBadge');
-    });
-
-    it('State 3 / Case C: all three models differ (requested != resolved != response)', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'gpt-4o',
-          requestedModel: 'gpt-4o',
-          resolvedModel: 'gpt-4o-2024-08-06',
-          responseModel: 'gpt-4o-mini',
-        })
-      );
-      expect(markup).toContain(
-        'title="Requested model: gpt-4o\nRouted model: gpt-4o-2024-08-06\nResponse model: gpt-4o-mini\nModel mismatch"'
-      );
-      expect(markup).toContain('>gpt-4o</span>');
-      expect(markup).toContain('>→ gpt-4o-2024-08-06</small>');
-      expect(markup).toContain('>↳ gpt-4o-mini</small>');
-      expect(markup).toContain('realtimeModelMismatchBadge');
-      expect(markup).toContain('Model mismatch');
-    });
-
-    it('State 4: requested == resolved, but responseModel differs (mismatch without routed line)', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'claude-3-5-sonnet',
-          requestedModel: 'claude-3-5-sonnet',
-          resolvedModel: 'claude-3-5-sonnet',
-          responseModel: 'claude-3-haiku',
-        })
-      );
-      expect(markup).toContain(
-        'title="Requested model: claude-3-5-sonnet\nResponse model: claude-3-haiku\nModel mismatch"'
-      );
-      expect(markup).toContain('>claude-3-5-sonnet</span>');
-      expect(markup).not.toContain('realtimeModelRoutedText');
-      expect(markup).toContain('>↳ claude-3-haiku</small>');
-      expect(markup).toContain('realtimeModelMismatchBadge');
-    });
-
-    it('State 5 / Case B: requested != resolved, but responseModel matches resolved (no mismatch)', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'gpt-4o',
-          requestedModel: 'gpt-4o',
-          resolvedModel: 'gpt-4o-2024-08-06',
-          responseModel: 'gpt-4o-2024-08-06',
-        })
-      );
-      expect(markup).toContain('title="Requested model: gpt-4o\nRouted model: gpt-4o-2024-08-06"');
-      expect(markup).toContain('>gpt-4o</span>');
-      expect(markup).toContain('>→ gpt-4o-2024-08-06</small>');
-      expect(markup).not.toContain('realtimeModelResponseLine');
-      expect(markup).not.toContain('realtimeModelMismatchBadge');
-      expect(markup).not.toContain('Model mismatch');
-    });
-
-    it('State 6: requested == responseModel != resolved (resolved diverted, response reverted)', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'gpt-4o',
-          requestedModel: 'gpt-4o',
-          resolvedModel: 'gpt-4o-azure',
-          responseModel: 'gpt-4o',
-        })
-      );
-      expect(markup).toContain(
-        'title="Requested model: gpt-4o\nRouted model: gpt-4o-azure\nResponse model: gpt-4o\nModel mismatch"'
-      );
-      expect(markup).toContain('>gpt-4o</span>');
-      expect(markup).toContain('>→ gpt-4o-azure</small>');
-      expect(markup).toContain('>↳ gpt-4o</small>');
-      expect(markup).toContain('realtimeModelMismatchBadge');
-    });
-
-    it('State 7: failed request orthogonal styling with model mismatch badge', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'deepseek-chat',
-          requestedModel: 'deepseek-chat',
-          resolvedModel: 'deepseek-v3',
-          responseModel: 'deepseek-v2.5',
-          failed: true,
-        })
-      );
-      expect(markup).toContain('logRowFailed');
-      expect(markup).toContain('realtimeModelMismatchBadge');
-      expect(markup).toContain('>↳ deepseek-v2.5</small>');
-      expect(markup).toContain(
-        'title="Requested model: deepseek-chat\nRouted model: deepseek-v3\nResponse model: deepseek-v2.5\nModel mismatch"'
-      );
-    });
-
-    it('State 8: legacy payload with missing responseModel degrades cleanly', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'gpt-3.5-turbo',
-          requestedModel: 'gpt-3.5-turbo',
-          resolvedModel: 'gpt-3.5-turbo-0125',
-          responseModel: undefined,
-        })
-      );
-      expect(markup).toContain('title="Requested model: gpt-3.5-turbo\nRouted model: gpt-3.5-turbo-0125"');
-      expect(markup).toContain('>gpt-3.5-turbo</span>');
-      expect(markup).toContain('>→ gpt-3.5-turbo-0125</small>');
-      expect(markup).not.toContain('realtimeModelResponseLine');
-      expect(markup).not.toContain('realtimeModelMismatchBadge');
-    });
-
-    it('Case D: resolved is empty and response is present (diagnostic response in tooltip, no mismatch)', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'gpt-5.6-sol',
-          requestedModel: 'gpt-5.6-sol',
-          resolvedModel: '',
-          responseModel: 'gpt-5.6-sol',
-        })
-      );
-      expect(markup).toContain('title="Requested model: gpt-5.6-sol\nResponse model: gpt-5.6-sol"');
-      expect(markup).toContain('>gpt-5.6-sol</span>');
-      expect(markup).not.toContain('realtimeModelRoutedText');
-      expect(markup).not.toContain('realtimeModelResponseLine');
-      expect(markup).not.toContain('realtimeModelMismatchBadge');
-      expect(markup).not.toContain('Model mismatch');
-    });
+    expect(markup).toContain('↳ gpt-4o-mini');
+    expect(markup).toContain('Model mismatch');
+    expect(markup).toContain('Response model: gpt-4o-mini');
   });
 
-  describe('effort-suffixed Antigravity response-model equivalence (#1343)', () => {
-    it('does not flag a response base model when the resolved suffix matches Antigravity reasoning effort', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'gemini-4-neon-high',
-          requestedModel: 'gemini-4-neon-high',
-          resolvedModel: 'gemini-4-neon-high',
-          responseModel: 'gemini-4-neon',
-          reasoningEffort: 'high',
-          executorType: 'AntigravityExecutor',
-        })
-      );
-
-      expect(markup).toContain(
-        'title="Requested model: gemini-4-neon-high\nResponse model: gemini-4-neon"'
-      );
-      expect(markup).not.toContain('realtimeModelResponseLine');
-      expect(markup).not.toContain('realtimeModelMismatchBadge');
-      expect(markup).not.toContain('↳ gemini-4-neon');
-      expect(markup).not.toContain('Model mismatch');
-    });
-
-    it.each(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])(
-      'supports known Antigravity effort suffix %s with case/whitespace normalization',
-      (effort) => {
-        const markup = renderPanel(
-          baseRow({
-            model: `gemini-4-neon-${effort}`,
-            requestedModel: `gemini-4-neon-${effort}`,
-            resolvedModel: `gemini-4-neon-${effort}`,
-            responseModel: 'gemini-4-neon',
-            reasoningEffort: ` ${effort.toUpperCase()} `,
-            executorType: ' ANTIGRAVITYEXECUTOR ',
-          })
-        );
-
-        expect(markup).toContain('Response model: gemini-4-neon');
-        expect(markup).not.toContain('realtimeModelMismatchBadge');
-        expect(markup).not.toContain('Model mismatch');
-      }
+  it('does not flag a response base model when the resolved suffix matches reasoning effort', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gemini-4-neon-high',
+        requestedModel: 'gemini-4-neon-high',
+        resolvedModel: 'gemini-4-neon-high',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'high',
+        executorType: 'AntigravityExecutor',
+      })
     );
 
-    it('compares the response against the resolved model, not the requested alias', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'custom-alias',
-          requestedModel: 'custom-alias',
-          resolvedModel: 'gemini-4-neon-high',
-          responseModel: 'gemini-4-neon',
-          reasoningEffort: 'high',
-          executorType: 'AntigravityExecutor',
-        })
-      );
+    expect(markup).toContain('Response model: gemini-4-neon');
+    expect(markup).not.toContain('realtimeModelMismatchBadge');
+    expect(markup).not.toContain('Model mismatch');
+  });
 
-      expect(markup).toContain(
-        'title="Requested model: custom-alias\nRouted model: gemini-4-neon-high\nResponse model: gemini-4-neon"'
-      );
-      expect(markup).toContain('>custom-alias</span>');
-      expect(markup).toContain('>→ gemini-4-neon-high</small>');
-      expect(markup).not.toContain('realtimeModelMismatchBadge');
-      expect(markup).not.toContain('Model mismatch');
-    });
-
-    it('still flags a mismatch when only the requested alias has the effort suffix, not resolvedModel', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'gemini-4-neon-high',
-          requestedModel: 'gemini-4-neon-high',
-          resolvedModel: 'gemini-4-other',
-          responseModel: 'gemini-4-neon',
-          reasoningEffort: 'high',
-          executorType: 'AntigravityExecutor',
-        })
-      );
-
-      expect(markup).toContain('↳ gemini-4-neon');
-      expect(markup).toContain('realtimeModelMismatchBadge');
-      expect(markup).toContain('Model mismatch');
-    });
-
-    it('still flags true upstream model substitutions even on Antigravity with reasoning effort', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'gpt-4o',
-          requestedModel: 'gpt-4o',
-          resolvedModel: 'gpt-4o-2024-08-06',
-          responseModel: 'gpt-4o-mini',
-          reasoningEffort: 'high',
-          executorType: 'AntigravityExecutor',
-        })
-      );
-
-      expect(markup).toContain('↳ gpt-4o-mini');
-      expect(markup).toContain('realtimeModelMismatchBadge');
-      expect(markup).toContain('Model mismatch');
-      expect(markup).toContain('Response model: gpt-4o-mini');
-    });
-
-    it('still flags a different base model even when resolvedModel ends with the matching effort suffix', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'gemini-4-hydrogen-high',
-          requestedModel: 'gemini-4-hydrogen-high',
-          resolvedModel: 'gemini-4-hydrogen-high',
-          responseModel: 'gemini-4-neon',
-          reasoningEffort: 'high',
-          executorType: 'AntigravityExecutor',
-        })
-      );
-
-      expect(markup).toContain('↳ gemini-4-neon');
-      expect(markup).toContain('realtimeModelMismatchBadge');
-      expect(markup).toContain('Model mismatch');
-    });
-
-    it('still flags an effort-looking suffix when the reported reasoning effort does not match', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'gemini-4-neon-high',
-          requestedModel: 'gemini-4-neon-high',
-          resolvedModel: 'gemini-4-neon-high',
-          responseModel: 'gemini-4-neon',
-          reasoningEffort: 'medium',
-          executorType: 'AntigravityExecutor',
-        })
-      );
-
-      expect(markup).toContain('↳ gemini-4-neon');
-      expect(markup).toContain('realtimeModelMismatchBadge');
-      expect(markup).toContain('Model mismatch');
-    });
-
-    it.each([undefined, '', '   '])(
-      'still flags a mismatch when reasoning effort is missing (%j)',
-      (reasoningEffort) => {
-        const markup = renderPanel(
-          baseRow({
-            model: 'gemini-4-neon-high',
-            requestedModel: 'gemini-4-neon-high',
-            resolvedModel: 'gemini-4-neon-high',
-            responseModel: 'gemini-4-neon',
-            reasoningEffort,
-            executorType: 'AntigravityExecutor',
-          })
-        );
-
-        expect(markup).toContain('↳ gemini-4-neon');
-        expect(markup).toContain('realtimeModelMismatchBadge');
-        expect(markup).toContain('Model mismatch');
-      }
+  it('still flags an effort-looking suffix when the reported effort does not match', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gemini-4-neon-high',
+        requestedModel: 'gemini-4-neon-high',
+        resolvedModel: 'gemini-4-neon-high',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'medium',
+        executorType: 'AntigravityExecutor',
+      })
     );
 
-    it.each([
-      'GeminiExecutor',
-      'NotAntigravityExecutor',
-      'AntigravityExecutorProxy',
-      '',
-      undefined,
-    ])('does not apply effort equivalence for non-Antigravity executor %j', (executorType) => {
+    expect(markup).toContain('↳ gemini-4-neon');
+    expect(markup).toContain('Model mismatch');
+  });
+
+  it('does not apply effort equivalence outside the Antigravity executor', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gemini-4-neon-high',
+        requestedModel: 'gemini-4-neon-high',
+        resolvedModel: 'gemini-4-neon-high',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'high',
+        executorType: 'GeminiExecutor',
+      })
+    );
+
+    expect(markup).toContain('↳ gemini-4-neon');
+    expect(markup).toContain('Model mismatch');
+  });
+
+  it.each(['NotAntigravityExecutor', 'AntigravityExecutorProxy', ''])(
+    'does not suppress mismatches for unrecognized executor %s',
+    (executorType) => {
       const markup = renderPanel(
         baseRow({
           model: 'gemini-4-neon-high',
@@ -784,163 +529,40 @@ describe('RealtimeEventsPanel', () => {
           executorType,
         })
       );
-
-      expect(markup).toContain('↳ gemini-4-neon');
-      expect(markup).toContain('realtimeModelMismatchBadge');
       expect(markup).toContain('Model mismatch');
-    });
+    }
+  );
 
-    it('does not treat non-effort variant suffixes as response-model equivalence', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'gemini-4-neon-tiered',
-          requestedModel: 'gemini-4-neon-tiered',
-          resolvedModel: 'gemini-4-neon-tiered',
-          responseModel: 'gemini-4-neon',
-          reasoningEffort: 'high',
-          executorType: 'AntigravityExecutor',
-        })
-      );
-
-      expect(markup).toContain('↳ gemini-4-neon');
-      expect(markup).toContain('realtimeModelMismatchBadge');
-      expect(markup).toContain('Model mismatch');
-    });
-
-    it('does not treat unknown effort values as valid response-model suffixes', () => {
-      const markup = renderPanel(
-        baseRow({
-          model: 'gemini-4-neon-turbo',
-          requestedModel: 'gemini-4-neon-turbo',
-          resolvedModel: 'gemini-4-neon-turbo',
-          responseModel: 'gemini-4-neon',
-          reasoningEffort: 'turbo',
-          executorType: 'AntigravityExecutor',
-        })
-      );
-
-      expect(markup).toContain('↳ gemini-4-neon');
-      expect(markup).toContain('realtimeModelMismatchBadge');
-      expect(markup).toContain('Model mismatch');
-    });
-
-    it('preserves all four monitoring fields end-to-end from analytics events through buildRealtimeLogRows into the panel', () => {
-      const analyticsEvent: MonitoringAnalyticsEventRow = {
-        event_hash: 'event-antigravity-effort',
-        timestamp_ms: Date.UTC(2026, 11, 12, 1, 2, 3),
-        model: 'gemini-4-neon-high',
-        requested_model: 'gemini-4-neon-high',
-        resolved_model: 'gemini-4-neon-high',
-        response_model: 'gemini-4-neon',
-        reasoning_effort: 'high',
-        executor_type: 'AntigravityExecutor',
-        endpoint: 'POST /v1/chat/completions',
-        method: 'POST',
-        path: '/v1/chat/completions',
-        auth_index: 'auth-ag-1',
-        source: 'ag@example.com',
-        source_hash: 'hash-ag',
-        api_key_hash: '',
-        account_snapshot: 'ag@example.com',
-        auth_label_snapshot: 'ag-label',
-        auth_provider_snapshot: 'antigravity',
-        input_tokens: 100,
-        output_tokens: 50,
-        cached_tokens: 0,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
-        reasoning_tokens: 20,
-        total_tokens: 170,
-        latency_ms: 420,
-        failed: false,
-      };
-
-      const details = buildUsageDetailsFromAnalyticsEvents([analyticsEvent]);
-      const rows = buildEventRows(
-        details,
-        new Map(),
-        new Map(),
-        { byAuthIndex: new Map(), bySource: new Map(), byIdentityKey: new Map() },
-        new Map(),
-        {},
-        new Map()
-      );
-      const [realtimeRow] = buildRealtimeLogRows(rows);
-
-      expect(realtimeRow).toMatchObject({
+  it('compares the response against the resolved model, not the requested alias', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'custom-alias',
+        requestedModel: 'custom-alias',
         resolvedModel: 'gemini-4-neon-high',
         responseModel: 'gemini-4-neon',
         reasoningEffort: 'high',
         executorType: 'AntigravityExecutor',
-      });
+      })
+    );
+    expect(markup).toContain('custom-alias');
+    expect(markup).toContain('Response model: gemini-4-neon');
+    expect(markup).not.toContain('Model mismatch');
+  });
 
-      const markup = renderPanel(realtimeRow);
-
-      expect(markup).toContain(
-        'title="Requested model: gemini-4-neon-high\nResponse model: gemini-4-neon"'
-      );
-      expect(markup).not.toContain('realtimeModelMismatchBadge');
-      expect(markup).not.toContain('Model mismatch');
-    });
-
-    it('preserves all four monitoring fields through collectUsageDetailsWithEndpoint and buildRealtimeLogRows into the panel', () => {
-      const usagePayload = {
-        apis: {
-          'POST /v1/chat/completions': {
-            models: {
-              'gemini-4-neon-high': {
-                details: [
-                  {
-                    timestamp: '2026-12-12T01:02:03.000Z',
-                    source: 'ag@example.com',
-                    auth_index: 'auth-ag-1',
-                    requested_model: 'gemini-4-neon-high',
-                    resolved_model: 'gemini-4-neon-high',
-                    response_model: 'gemini-4-neon',
-                    reasoning_effort: 'high',
-                    executor_type: 'AntigravityExecutor',
-                    tokens: {
-                      input_tokens: 100,
-                      output_tokens: 50,
-                      reasoning_tokens: 20,
-                      total_tokens: 170,
-                    },
-                    failed: false,
-                  },
-                ],
-              },
-            },
-          },
-        },
-      };
-
-      const details = collectUsageDetailsWithEndpoint(usagePayload);
-      const rows = buildEventRows(
-        details,
-        new Map(),
-        new Map(),
-        { byAuthIndex: new Map(), bySource: new Map(), byIdentityKey: new Map() },
-        new Map(),
-        {},
-        new Map()
-      );
-      const [realtimeRow] = buildRealtimeLogRows(rows);
-
-      expect(realtimeRow).toMatchObject({
-        resolvedModel: 'gemini-4-neon-high',
+  it('does not treat non-effort variant suffixes as response-model equivalence', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gemini-4-neon-tiered',
+        requestedModel: 'gemini-4-neon-tiered',
+        resolvedModel: 'gemini-4-neon-tiered',
         responseModel: 'gemini-4-neon',
         reasoningEffort: 'high',
         executorType: 'AntigravityExecutor',
-      });
+      })
+    );
 
-      const markup = renderPanel(realtimeRow);
-
-      expect(markup).toContain(
-        'title="Requested model: gemini-4-neon-high\nResponse model: gemini-4-neon"'
-      );
-      expect(markup).not.toContain('realtimeModelMismatchBadge');
-      expect(markup).not.toContain('Model mismatch');
-    });
+    expect(markup).toContain('↳ gemini-4-neon');
+    expect(markup).toContain('Model mismatch');
   });
 
   it('switches realtime source labels between masked and full display', () => {
@@ -958,11 +580,32 @@ describe('RealtimeEventsPanel', () => {
     const fullMarkup = renderPanel(row, { accountDisplayMode: 'full' });
 
     expect(maskedMarkup).toContain('>ver***@example.com</span>');
-    expect(maskedMarkup).toContain(
-      'title="ver***@example.com · Provider: openai · very-long-user@example.com'
-    );
+    expect(maskedMarkup).toContain('title="ver***@example.com · Provider: openai');
+    expect(maskedMarkup).not.toContain('very-long-user@example.com');
     expect(fullMarkup).toContain('>very-long-user@example.com</span>');
     expect(fullMarkup).toContain('title="very-long-user@example.com · Provider: openai');
+  });
+
+  it('does not expose raw source identity when masked projections are missing', () => {
+    const row = baseRow({
+      source: 'private-source@example.com',
+      sourceMasked: '-',
+      account: 'private-account@example.com',
+      accountMasked: '',
+      authLabel: 'private-auth@example.com',
+      channel: 'openai',
+      channelHost: '-',
+      provider: 'openai',
+    });
+    const maskedMarkup = renderPanel(row);
+    const fullMarkup = renderPanel(row, { accountDisplayMode: 'full' });
+
+    for (const value of ['private-source@example.com', 'private-account@example.com', 'private-auth@example.com']) {
+      expect(maskedMarkup).not.toContain(value);
+    }
+    expect(maskedMarkup).toContain('>openai</span>');
+    expect(fullMarkup).toContain('private-source@example.com');
+    expect(fullMarkup).toContain('private-account@example.com');
   });
 
   it('switches the primary source text instead of adding an account metadata line', () => {
@@ -1006,26 +649,6 @@ describe('RealtimeEventsPanel', () => {
       'Forwarded chain (unverified): 203.0.113.5, 198.51.100.8'
     );
     expect(fullMarkup).toContain('User-Agent: test-client/1.0');
-  });
-
-  it('formats request metadata fields using i18n translation functions in full mode', () => {
-    const row = baseRow({
-      clientIp: '192.0.2.10',
-      sessionId: 'sess-98765',
-      parentSessionId: 'parent-sess-43210',
-      generate: true,
-      stream: false,
-    });
-    const maskedMarkup = renderPanel(row);
-    const fullMarkup = renderPanel(row, { accountDisplayMode: 'full' });
-
-    expect(maskedMarkup).not.toContain('sess-98765');
-    expect(maskedMarkup).not.toContain('parent-sess-43210');
-
-    expect(fullMarkup).toContain('Session ID (i18n): sess-98765');
-    expect(fullMarkup).toContain('Parent session ID (i18n): parent-sess-43210');
-    expect(fullMarkup).toContain('Generate (i18n): Yes (i18n)');
-    expect(fullMarkup).toContain('Stream (i18n): No (i18n)');
   });
 
   it('renders a ttft placeholder when ttft is missing', () => {
@@ -1104,14 +727,15 @@ describe('RealtimeEventsPanel', () => {
     expect(markup).not.toContain('Loaded 8000 of 8000');
   });
 
-  it('shows the all-loaded summary without a load-more action once fully loaded', () => {
+  it('renders a single pagination footer without a duplicate all-loaded banner once fully loaded', () => {
     const markup = renderPanel(baseRow(), {
       eventsHasMore: false,
       eventsLoadedCount: 8000,
       eventsTotalCount: 8000,
     });
 
-    expect(markup).toContain('All 8000 events loaded');
+    expect(markup).toContain('monitoring.pagination_info');
+    expect(markup).not.toContain('All 8000 events loaded');
     expect(markup).not.toContain('Load more');
   });
 
@@ -1138,6 +762,160 @@ describe('RealtimeEventsPanel', () => {
     expect(markup).toContain('Load more');
   });
 
+  it('does not render an inline HTTP status code when a failed row has none', () => {
+    const markup = renderPanel(
+      baseRow({
+        failed: true,
+        failStatusCode: null,
+        failSummary: 'upstream connection reset',
+      })
+    );
+
+    expect(markup).toContain('Failed');
+    expect(markup).toContain('upstream connection reset');
+    expect(markup).not.toContain(styles.realtimeStatusCode);
+  });
+
+  it('renders direction-1 cache hit rate with write-only note and structured hover card details', () => {
+    const hitAndWriteMarkup = renderPanel(
+      baseRow({
+        inputTokens: 152_600,
+        cachedTokens: 0,
+        cacheReadTokens: 151_000,
+        cacheCreationTokens: 1_000,
+      })
+    );
+
+    expect(hitAndWriteMarkup).toMatch(
+      new RegExp(`class="[^"]*${styles.realtimeCacheRateValue}[^"]*${styles.goodText}[^"]*">99\\.0%<`)
+    );
+    expect(hitAndWriteMarkup).toContain(styles.realtimeCacheRateInteractive);
+    expect(hitAndWriteMarkup).not.toContain(styles.realtimeCacheRateWriteNote);
+    expect(hitAndWriteMarkup).toContain('cache-rate-tooltip-row-1');
+    expect(hitAndWriteMarkup).toContain(
+      'aria-label="This Call Cache Rate: 99.0%, Hit: 151.0K, Write: 1.0K, Input: 152.6K"'
+    );
+    expect(hitAndWriteMarkup).toContain(
+      `<span class="${styles.realtimeUsageTooltipLabel}">Hit</span><span class="${styles.realtimeUsageTooltipValue}">151.0K</span>`
+    );
+    expect(hitAndWriteMarkup).toContain(
+      `<span class="${styles.realtimeUsageTooltipLabel}">Write</span><span class="${styles.realtimeUsageTooltipValue}">1.0K</span>`
+    );
+
+    const legacyPlusReadMarkup = renderPanel(
+      baseRow({
+        inputTokens: 1_000,
+        cachedTokens: 500,
+        cacheReadTokens: 300,
+        cacheCreationTokens: 0,
+      })
+    );
+    expect(legacyPlusReadMarkup).toMatch(
+      new RegExp(`class="[^"]*${styles.realtimeCacheRateValue}[^"]*${styles.goodText}[^"]*">80\\.0%<`)
+    );
+    expect(legacyPlusReadMarkup).not.toContain(styles.realtimeCacheRateWriteNote);
+    expect(legacyPlusReadMarkup).toContain(
+      `<span class="${styles.realtimeUsageTooltipLabel}">Hit</span><span class="${styles.realtimeUsageTooltipValue}">800</span>`
+    );
+
+    const mediumMarkup = renderPanel(
+      baseRow({
+        inputTokens: 1_000,
+        cachedTokens: 500,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+      })
+    );
+    expect(mediumMarkup).toContain(`<span class="${styles.realtimeCacheRateValue}">50.0%</span>`);
+    expect(mediumMarkup).not.toContain(styles.realtimeCacheRateWriteNote);
+
+    const writeOnlyMarkup = renderPanel(
+      baseRow({
+        inputTokens: 68_000,
+        cachedTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 64_000,
+      })
+    );
+    expect(writeOnlyMarkup).toMatch(
+      new RegExp(
+        `class="[^"]*${styles.realtimeCacheRateValue}[^"]*${styles.realtimeCacheRateMuted}[^"]*">0\\.0%<`
+      )
+    );
+    expect(writeOnlyMarkup).not.toContain(`realtimeCacheRateValue ${styles.badText}`);
+    expect(writeOnlyMarkup).toContain(
+      `<span class="${styles.realtimeCacheRateWriteNote}">Write 64.0K</span>`
+    );
+    expect(writeOnlyMarkup).toContain(
+      'aria-label="This Call Cache Rate: 0.0%, Hit: 0, Write: 64.0K, Input: 68.0K"'
+    );
+
+    const uncachedMarkup = renderPanel(
+      baseRow({
+        inputTokens: 1_200,
+        cachedTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+      })
+    );
+    expect(uncachedMarkup).toMatch(
+      new RegExp(
+        `class="[^"]*${styles.realtimeCacheRateValue}[^"]*${styles.realtimeCacheRateMuted}[^"]*">0\\.0%<`
+      )
+    );
+    expect(uncachedMarkup).not.toContain(styles.realtimeCacheRateWriteNote);
+    expect(uncachedMarkup).toContain(
+      'aria-label="This Call Cache Rate: 0.0%, Hit: 0, Write: 0, Input: 1.2K"'
+    );
+
+    const zeroInputMarkup = renderPanel(
+      baseRow({
+        failed: true,
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        totalTokens: 0,
+      })
+    );
+    expect(zeroInputMarkup).toMatch(
+      new RegExp(
+        `class="[^"]*${styles.realtimeCacheRateValue}[^"]*${styles.realtimeCacheRateMuted}[^"]*">--<`
+      )
+    );
+    expect(zeroInputMarkup).not.toContain(styles.realtimeCacheRateInteractive);
+    expect(zeroInputMarkup).not.toContain('cache-rate-tooltip-row-1');
+    expect(zeroInputMarkup).toContain('aria-label="This Call Cache Rate: --"');
+  });
+
+  it('defines realtime cache rate and hit/write labels across all four locales', () => {
+    const keys = [
+      'this_call_cache_rate',
+      'this_call_cache_rate_short',
+      'realtime_cache_hit_label',
+      'realtime_cache_write_label',
+    ] as const;
+
+    for (const locale of [enLocale, zhCNLocale, zhTWLocale, ruLocale]) {
+      const monitoring = locale.monitoring as Record<string, unknown>;
+      for (const key of keys) {
+        const value = monitoring[key];
+        expect(typeof value === 'string' && value.trim().length > 0).toBe(true);
+      }
+    }
+  });
+
+  it('renders unavailable cost marker instead of client-side cost when pricingUnavailable is true', () => {
+    const markup = renderPanel(baseRow({ totalCost: 0.456 }), {
+      hasPrices: true,
+      pricingUnavailable: true,
+    });
+
+    expect(markup).toContain('title="usage_analytics.pricing_unavailable_short">—<');
+    expect(markup).not.toContain('$0.456');
+  });
+
   it('does not display opaque source identity as primary title when readable metadata is available (#781)', () => {
     const validHash = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
     const markup = renderPanel(
@@ -1159,13 +937,124 @@ describe('RealtimeEventsPanel', () => {
     expect(markup).not.toContain('<span>k:');
   });
 
-  it('renders unavailable cost marker instead of client-side cost when pricingUnavailable is true', () => {
-    const markup = renderPanel(baseRow({ totalCost: 0.456 }), {
-      hasPrices: true,
-      pricingUnavailable: true,
-    });
+  it('renders a clickable verification link in the failure tooltip for Antigravity 403 VALIDATION_REQUIRED errors', () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=abc123';
+    const markup = renderPanel(
+      baseRow({
+        provider: 'antigravity',
+        failed: true,
+        failStatusCode: 403,
+        failSummary: JSON.stringify({
+          error: {
+            code: 403,
+            message: 'Verify your account to continue.',
+            details: [
+              {
+                reason: 'VALIDATION_REQUIRED',
+                metadata: { validation_url: verifyUrl },
+              },
+            ],
+          },
+        }),
+      })
+    );
 
-    expect(markup).toContain('title="usage_analytics.pricing_unavailable_short">—<');
-    expect(markup).not.toContain('$0.456');
+    expect(markup).toContain('data-error-action-link="validation"');
+    expect(markup).toContain('target="_blank"');
+    expect(markup).toContain('rel="noopener noreferrer"');
+    expect(markup).toContain(
+      'href="https://accounts.google.com/signin/continue?sarp=1&amp;scc=1&amp;plt=abc123"'
+    );
+
+    const untrustedMarkup = renderPanel(
+      baseRow({
+        provider: 'antigravity',
+        failed: true,
+        failStatusCode: 403,
+        failSummary: JSON.stringify({
+          error: {
+            details: [
+              {
+                reason: 'VALIDATION_REQUIRED',
+                metadata: { validation_url: 'https://accounts.google.com.evil.example/verify' },
+              },
+            ],
+          },
+        }),
+      })
+    );
+    expect(untrustedMarkup).not.toContain('data-error-action-link=');
+  });
+
+  it('defines Antigravity error action link labels across all four locales', () => {
+    const keys = [
+      'verify_account',
+      'open_verification_link',
+      'open_appeal_link',
+    ] as const;
+
+    for (const locale of [enLocale, zhCNLocale, zhTWLocale, ruLocale]) {
+      const antigravityQuota = locale.antigravity_quota as Record<string, unknown>;
+      for (const key of keys) {
+        const value = antigravityQuota[key];
+        expect(typeof value === 'string' && value.trim().length > 0).toBe(true);
+      }
+    }
+  });
+
+  it('omits trailing masked suffix from API Key line when a distinct key name is present', () => {
+    const markup = renderPanel(
+      baseRow({
+        apiKeyHash: 'aabbccddeeff0011',
+        apiKeyLabel: 'OMP',
+        apiKeyMasked: '…i671',
+        apiKeyDisplayName: 'OMP (…i671)',
+      })
+    );
+
+    expect(markup).toContain('>API Key: OMP</small>');
+    expect(markup).not.toContain('API Key: OMP (…i671)');
+    expect(markup).toContain('Masked key: …i671');
+  });
+
+  it('renders compact read-only Claude header quota diagnostics on successful and failed Claude events', () => {
+    const claudeMetadata = {
+      claude_quota: {
+        five_hour: {
+          used_percent: 28,
+          reset_at_ms: 1_794_542_400_000,
+          status: 'allowed',
+        },
+        seven_day: {
+          used_percent: 32,
+          reset_at_ms: 1_794_654_000_000,
+          status: 'allowed_warning',
+        },
+        representative_claim: 'five_hour',
+      },
+    };
+
+    const okMarkup = renderPanel(
+      baseRow({
+        provider: 'claude',
+        failed: false,
+        responseMetadata: claudeMetadata,
+      })
+    );
+    expect(okMarkup).toContain('data-claude-quota-diagnostics="true"');
+    expect(okMarkup).toContain('>5h 28% (allowed)');
+    expect(okMarkup).toContain('7d 32% (allowed_warning)');
+
+    const failedMarkup = renderPanel(
+      baseRow({
+        provider: 'claude',
+        failed: true,
+        failStatusCode: 429,
+        responseMetadata: claudeMetadata,
+      })
+    );
+    expect(failedMarkup).toContain('data-claude-quota-diagnostics="true"');
+    expect(failedMarkup).toContain('>5h 28% (allowed)');
+    expect(failedMarkup).toContain('Claim: five_hour');
   });
 });

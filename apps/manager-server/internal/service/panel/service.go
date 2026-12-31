@@ -1,86 +1,54 @@
 package panel
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
+	"io"
 	"io/fs"
 	"mime"
 	"net/http"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
-	"time"
 )
 
 const (
-	embeddedPanelPath          = "web/management.html"
-	embeddedFaviconPath        = "web/favicon.ico"
-	embeddedAppleTouchIconPath = "web/apple-touch-icon.png"
-	noIndexRobotsTag           = "noindex, nofollow, noarchive, nosnippet"
+	embeddedPanelPath = "web/management.html"
+	noIndexRobotsTag  = "noindex, nofollow, noarchive, nosnippet"
 )
 
 type Service struct {
-	PanelPath string
-	Embedded  fs.FS
+	PanelPath                 string
+	Embedded                  fs.FS
+	EdgeAuthSameOriginCookies bool
 
 	embeddedData        []byte
 	embeddedErr         error
-	embeddedETag        string
 	embeddedContentType string
-
-	faviconData []byte
-	faviconErr  error
-	faviconETag string
-
-	appleTouchIconData []byte
-	appleTouchIconErr  error
-	appleTouchIconETag string
 }
 
 func New(panelPath string, embedded fs.FS) *Service {
+	return NewWithEdgeAuth(panelPath, embedded, false)
+}
+
+func NewWithEdgeAuth(panelPath string, embedded fs.FS, edgeAuthSameOriginCookies bool) *Service {
 	s := &Service{
-		PanelPath:           panelPath,
-		Embedded:            embedded,
-		embeddedContentType: htmlContentType(),
+		PanelPath:                 panelPath,
+		Embedded:                  embedded,
+		EdgeAuthSameOriginCookies: edgeAuthSameOriginCookies,
+		embeddedContentType:       htmlContentType(),
 	}
 	if embedded == nil {
 		s.embeddedErr = fs.ErrNotExist
-		s.faviconErr = fs.ErrNotExist
-		s.appleTouchIconErr = fs.ErrNotExist
 		return s
 	}
 	s.embeddedData, s.embeddedErr = fs.ReadFile(embedded, embeddedPanelPath)
-	if s.embeddedErr == nil {
-		sum := sha256.Sum256(s.embeddedData)
-		s.embeddedETag = `"` + hex.EncodeToString(sum[:16]) + `"`
-	}
-
-	s.faviconData, s.faviconErr = fs.ReadFile(embedded, embeddedFaviconPath)
-	if s.faviconErr == nil {
-		sum := sha256.Sum256(s.faviconData)
-		s.faviconETag = `"` + hex.EncodeToString(sum[:16]) + `"`
-	}
-
-	s.appleTouchIconData, s.appleTouchIconErr = fs.ReadFile(embedded, embeddedAppleTouchIconPath)
-	if s.appleTouchIconErr == nil {
-		sum := sha256.Sum256(s.appleTouchIconData)
-		s.appleTouchIconETag = `"` + hex.EncodeToString(sum[:16]) + `"`
-	}
 	return s
 }
 
 func (s *Service) ServeManagementHTML(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) {
-	w.Header().Set("X-Robots-Tag", noIndexRobotsTag)
 	if s.PanelPath != "" {
-		if file, err := os.Open(s.PanelPath); err == nil {
-			defer file.Close()
-			info, statErr := file.Stat()
-			if statErr != nil {
-				writeError(w, http.StatusInternalServerError, statErr)
-				return
-			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			http.ServeContent(w, r, "management.html", info.ModTime(), file)
+		if document, err := s.readPanelFile(); err == nil {
+			s.serveDocument(w, r, document, "text/html; charset=utf-8")
 			return
 		}
 	}
@@ -88,48 +56,56 @@ func (s *Service) ServeManagementHTML(w http.ResponseWriter, r *http.Request, wr
 		writeError(w, http.StatusInternalServerError, s.embeddedErr)
 		return
 	}
-	// The embedded panel is fixed for the process lifetime and has no real file
-	// modification time, so a content hash is the only stable validator here.
-	w.Header().Set("Content-Type", s.embeddedContentType)
-	w.Header().Set("ETag", s.embeddedETag)
-	w.Header().Set("Cache-Control", "no-cache")
-	http.ServeContent(w, r, "management.html", time.Time{}, bytes.NewReader(s.embeddedData))
+	s.serveDocument(w, r, s.embeddedData, s.embeddedContentType)
 }
 
-func (s *Service) ServeFavicon(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) {
-	s.serveEmbeddedAsset(w, r, "favicon.ico", "image/x-icon", "favicon", s.faviconData, s.faviconErr, s.faviconETag, writeError)
-}
-
-func (s *Service) ServeAppleTouchIcon(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) {
-	s.serveEmbeddedAsset(w, r, "apple-touch-icon.png", "image/png", "apple-touch-icon", s.appleTouchIconData, s.appleTouchIconErr, s.appleTouchIconETag, writeError)
-}
-
-func (s *Service) serveEmbeddedAsset(
-	w http.ResponseWriter,
-	r *http.Request,
-	name string,
-	contentType string,
-	assetMarker string,
-	data []byte,
-	readErr error,
-	etag string,
-	writeError func(http.ResponseWriter, int, error),
-) {
-	w.Header().Set("X-Robots-Tag", noIndexRobotsTag)
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
-		return
+// readPanelFile loads an operator-supplied panel document. It is read per
+// request, because a file may be replaced on disk while the process runs, and
+// because the nonce is per response regardless.
+func (s *Service) readPanelFile() ([]byte, error) {
+	file, err := os.Open(s.PanelPath)
+	if err != nil {
+		return nil, err
 	}
-	if readErr != nil {
-		writeError(w, http.StatusInternalServerError, readErr)
-		return
+	defer file.Close()
+	return io.ReadAll(file)
+}
+
+// serveDocument serves the legacy admin document under a per-response nonce CSP.
+//
+// The page holds admin authority, so it gets the same treatment as the Full Web
+// Console document: every script element is stamped with a fresh nonce, and a
+// document that cannot be stamped is served with `script-src 'none'` so it
+// degrades into a page that runs nothing rather than one that runs unconfined
+// script.
+//
+// It is served `no-store` with no validator, and that is deliberate. The body
+// carries the nonce its policy names, so a body is only ever valid together with
+// the exact response that delivered it. A 304 revalidation would send a fresh
+// nonce header against the browser's stored body, which still holds the previous
+// nonce, and every script element would be blocked - a blank admin page. There
+// is no validator to revalidate against at all; a cache may keep the document
+// only for the request that fetched it.
+func (s *Service) serveDocument(w http.ResponseWriter, r *http.Request, document []byte, contentType string) {
+	if contentType == "" {
+		contentType = "text/html; charset=utf-8"
 	}
 	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("X-CPAMP-Asset", assetMarker)
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "no-cache")
-	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "same-origin")
+	w.Header().Set("X-Robots-Tag", noIndexRobotsTag)
+	document = applyEdgeAuthSameOriginCookiesMeta(document, s.EdgeAuthSameOriginCookies)
+	stamped, policy := applyLegacyPanelCSP(document)
+	w.Header().Set("Content-Security-Policy", policy)
+	// Serve the stamped body directly. http.ServeContent would add a
+	// Last-Modified of its own and answer conditional requests with 304.
+	w.Header().Set("Content-Length", strconv.Itoa(len(stamped)))
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(stamped)
 }
 
 func htmlContentType() string {
@@ -141,4 +117,40 @@ func htmlContentType() string {
 		contentType += "; charset=utf-8"
 	}
 	return contentType
+}
+
+var (
+	panelEdgeAuthMetaTagLiteral = []byte(`<meta name="cpamp-edge-auth-same-origin-cookies" content="true">`)
+	panelEdgeAuthMetaTagPattern = regexp.MustCompile(`(?is)<meta\b[^>]*\bname\s*=\s*(?:"cpamp-edge-auth-same-origin-cookies"|'cpamp-edge-auth-same-origin-cookies'|cpamp-edge-auth-same-origin-cookies)[^>]*>`)
+	panelHeadCloseTagPattern    = regexp.MustCompile(`(?i)</head\s*>`)
+	panelHeadOpenTagPattern     = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
+	panelHTMLOpenTagPattern     = regexp.MustCompile(`(?i)<html(?:\s[^>]*)?>`)
+)
+
+func applyEdgeAuthSameOriginCookiesMeta(document []byte, enabled bool) []byte {
+	if !enabled {
+		if !panelEdgeAuthMetaTagPattern.Match(document) {
+			return document
+		}
+		return panelEdgeAuthMetaTagPattern.ReplaceAll(document, nil)
+	}
+	cleaned := panelEdgeAuthMetaTagPattern.ReplaceAll(document, nil)
+	if loc := panelHeadCloseTagPattern.FindIndex(cleaned); loc != nil {
+		return insertMetaBytesAt(cleaned, loc[0], panelEdgeAuthMetaTagLiteral)
+	}
+	if loc := panelHeadOpenTagPattern.FindIndex(cleaned); loc != nil {
+		return insertMetaBytesAt(cleaned, loc[1], panelEdgeAuthMetaTagLiteral)
+	}
+	if loc := panelHTMLOpenTagPattern.FindIndex(cleaned); loc != nil {
+		return insertMetaBytesAt(cleaned, loc[1], panelEdgeAuthMetaTagLiteral)
+	}
+	return insertMetaBytesAt(cleaned, 0, panelEdgeAuthMetaTagLiteral)
+}
+
+func insertMetaBytesAt(src []byte, index int, inserted []byte) []byte {
+	out := make([]byte, 0, len(src)+len(inserted))
+	out = append(out, src[:index]...)
+	out = append(out, inserted...)
+	out = append(out, src[index:]...)
+	return out
 }

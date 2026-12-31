@@ -1,5 +1,6 @@
 import type { TFunction } from 'i18next';
-import type { CodexQuotaState } from '@/types';
+import type { CodexQuotaState, GenericQuotaState } from '@/types';
+import { resolveGenericQuotaPlanType } from '@/utils/quota/genericQuota';
 import { normalizeStringValue, parseIdTokenPayload } from '@/utils/quota/parsers';
 import { parseTimestampMs } from '@/utils/timestamp';
 import { getPlanPresentation, resolveAuthFilePlanType, type PlanPresentation } from '@/utils/plans';
@@ -98,12 +99,18 @@ export const resolveCodexSubscriptionUntilMs = (
 export const buildAccountSubscriptionPresentation = (input: {
   row: Pick<AccountRow, 'provider' | 'planType' | 'raw'>;
   codexQuota?: CodexQuotaState | null;
+  genericQuota?: GenericQuotaState | null;
+  snapshotPlanType?: string | null;
   t?: TFunction;
   nowMs?: number;
 }): AccountSubscriptionPresentation => {
-  const { row, codexQuota, t, nowMs = Date.now() } = input;
+  const { row, codexQuota, genericQuota, snapshotPlanType, t, nowMs = Date.now() } = input;
   const effectivePlanType = normalizeStringValue(
-    codexQuota?.planType ?? row.planType ?? resolveAuthFilePlanType(row.raw)
+    codexQuota?.planType ??
+      resolveGenericQuotaPlanType(genericQuota?.subscription) ??
+      row.planType ??
+      snapshotPlanType ??
+      resolveAuthFilePlanType(row.raw)
   );
   const planPresentation = getPlanPresentation({
     provider: row.provider,

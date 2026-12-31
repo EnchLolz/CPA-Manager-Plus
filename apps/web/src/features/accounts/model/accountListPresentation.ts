@@ -906,7 +906,16 @@ const resolveHealthStatus = (
   }
 
   if (quotaCooldown) {
-    const windowKind = resolveCodexLimitKind(codexStatus) ?? resolveEffectiveQuotaWindowLimitKind();
+    const cooldownWindowKind =
+      quotaCooldown.windowKind === 'five_hour' ||
+      quotaCooldown.windowKind === 'weekly' ||
+      quotaCooldown.windowKind === 'monthly'
+        ? quotaCooldown.windowKind
+        : null;
+    const windowKind =
+      resolveCodexLimitKind(codexStatus) ??
+      cooldownWindowKind ??
+      resolveEffectiveQuotaWindowLimitKind();
     if (windowKind && windowKind !== 'unknown') {
       const reset = getResetForLimitKind(windowKind, codexStatus, quotaWindows, {
         resetLabel: row.quota.resetLabel,
@@ -1025,18 +1034,6 @@ const resolveHealthStatus = (
     };
   }
 
-  if (row.quota.status === 'exhausted' || row.quota.remainingPercent === 0) {
-    return {
-      status: 'limited',
-      tooltipKey: 'accounts.health_tip_limited',
-      tooltipParams: {
-        detail: getFirstDetail(row.quota.rateLimitReachedType, row.quota.resetLabel),
-      },
-      reasonKey: getLimitedReasonKey(row, null, true),
-      reasonTone: 'warning',
-    };
-  }
-
   if (row.disabled || row.quota.status === 'disabled') {
     return {
       status: 'disabled',
@@ -1046,6 +1043,18 @@ const resolveHealthStatus = (
       },
       reasonKey: 'accounts.health_reason_disabled',
       reasonTone: 'muted',
+    };
+  }
+
+  if (row.quota.status === 'exhausted' || row.quota.remainingPercent === 0) {
+    return {
+      status: 'limited',
+      tooltipKey: 'accounts.health_tip_limited',
+      tooltipParams: {
+        detail: getFirstDetail(row.quota.rateLimitReachedType, row.quota.resetLabel),
+      },
+      reasonKey: getLimitedReasonKey(row, null, true),
+      reasonTone: 'warning',
     };
   }
 
@@ -1285,11 +1294,14 @@ export const buildAccountListItem = (
   });
   // Informational windows may be displayed without becoming health evidence.
   const observedXaiWindow =
-    row.provider === 'xai' && row.quota.status === 'unknown' &&
-    !isConfirmedPaidXaiPlan(row.planType) && row.quota.remainingPercent === null
+    row.provider === 'xai' &&
+    row.quota.status === 'unknown' &&
+    !isConfirmedPaidXaiPlan(row.planType) &&
+    row.quota.remainingPercent === null
       ? quotaWindows
-          .filter((window) =>
-            typeof window.remainingPercent === 'number' && Number.isFinite(window.remainingPercent)
+          .filter(
+            (window) =>
+              typeof window.remainingPercent === 'number' && Number.isFinite(window.remainingPercent)
           )
           .sort((a, b) => a.remainingPercent! - b.remainingPercent!)[0]
       : undefined;

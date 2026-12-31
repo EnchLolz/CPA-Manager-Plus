@@ -1,206 +1,50 @@
-import axios, { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import axios, { AxiosError, AxiosHeaders } from 'axios';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { getUsageServiceErrorCode, usageServiceApi } from './usageService';
 
-vi.mock('@/features/demo/demoMode', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/features/demo/demoMode')>()),
-  isDemoMode: () => false,
-}));
-
-import {
-  getUsageServiceErrorCode,
-  usageServiceApi,
-  type UsageMaintenanceStatus,
-} from './usageService';
-
-const head = vi.spyOn(axios, 'head');
-const get = vi.spyOn(axios, 'get');
-const post = vi.spyOn(axios, 'post');
-const responseWithStatus = (status: number): AxiosResponse => ({
-  data: undefined,
-  status,
-  statusText: '',
-  headers: {},
-  config: { headers: new AxiosHeaders() },
-});
-
-beforeEach(() => {
-  head.mockReset();
-  get.mockReset();
-  post.mockReset();
-});
-
-describe('usage maintenance capability probe', () => {
-  it('accepts the authenticated 204 capability response', async () => {
-    const signal = new AbortController().signal;
-    head.mockResolvedValue(responseWithStatus(204));
-
-    await usageServiceApi.probeUsageMaintenance('http://manager.local:18317/', 'admin-key', signal);
-
-    expect(head).toHaveBeenCalledWith(
-      'http://manager.local:18317/v0/management/usage/maintenance',
-      expect.objectContaining({
-        headers: { Authorization: 'Bearer admin-key' },
-        signal,
-      })
-    );
+describe('usageService archive and structured error extraction', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
-  it('accepts a 200 response when a reverse proxy normalizes the HEAD request', async () => {
-    head.mockResolvedValue(responseWithStatus(200));
+  it.each(['archiving', 'verifying', 'deleting'] as const)(
+    'resumes an archive with %s in the query and no request body',
+    async (stage) => {
+      const signal = new AbortController().signal;
+      const post = vi.spyOn(axios, 'post').mockResolvedValueOnce({ data: {} });
 
-    await expect(
-      usageServiceApi.probeUsageMaintenance('http://manager.local:18317', 'admin-key')
-    ).resolves.toBeUndefined();
-  });
-
-  it('uses the authenticated archive and maintenance endpoints with cancellation support', async () => {
-    const signal = new AbortController().signal;
-    post.mockResolvedValue(responseWithStatus(200));
-    get.mockResolvedValue(responseWithStatus(200));
-
-    await usageServiceApi.previewUsageArchive(
-      'http://manager.local:18317/',
-      1_700_000_000_000,
-      'admin-key',
-      signal
-    );
-    await usageServiceApi.createUsageArchive(
-      'http://manager.local:18317/',
-      1_700_000_000_000,
-      'admin-key',
-      signal
-    );
-    await usageServiceApi.listUsageArchives('http://manager.local:18317/', 'admin-key', 25, signal);
-    await usageServiceApi.getUsageArchive(
-      'http://manager.local:18317/',
-      'run/id',
-      'admin-key',
-      signal
-    );
-    await usageServiceApi.getUsageMaintenance('http://manager.local:18317/', 'admin-key', signal);
-
-    expect(post).toHaveBeenNthCalledWith(
-      1,
-      'http://manager.local:18317/v0/management/usage/archives/preview',
-      { cutoff_timestamp_ms: 1_700_000_000_000 },
-      expect.objectContaining({
-        timeout: 0,
-        headers: { Authorization: 'Bearer admin-key' },
+      await usageServiceApi.resumeArchive(
+        'http://manager.local:18317',
+        'admin-key',
+        'archive/id',
+        false,
         signal,
-      })
-    );
-    expect(post).toHaveBeenNthCalledWith(
-      2,
-      'http://manager.local:18317/v0/management/usage/archives',
-      { cutoff_timestamp_ms: 1_700_000_000_000 },
-      expect.objectContaining({
-        timeout: 0,
-        headers: { Authorization: 'Bearer admin-key' },
-        signal,
-      })
-    );
-    expect(get).toHaveBeenNthCalledWith(
-      1,
-      'http://manager.local:18317/v0/management/usage/archives',
-      expect.objectContaining({
-        headers: { Authorization: 'Bearer admin-key' },
-        params: { limit: 25 },
-        signal,
-      })
-    );
-    expect(get).toHaveBeenNthCalledWith(
-      2,
-      'http://manager.local:18317/v0/management/usage/archives/run%2Fid',
-      expect.objectContaining({
-        headers: { Authorization: 'Bearer admin-key' },
-        signal,
-      })
-    );
-    expect(get).toHaveBeenNthCalledWith(
-      3,
-      'http://manager.local:18317/v0/management/usage/maintenance',
-      expect.objectContaining({
-        headers: { Authorization: 'Bearer admin-key' },
-        signal,
-      })
-    );
-  });
+        stage
+      );
 
-  it('returns the optional raw event time range from maintenance status', async () => {
-    const data = {
-      raw_event_count: 2,
-      raw_min_timestamp_ms: 1_000,
-      raw_max_timestamp_ms: 2_000,
-      raw_archived_event_count: 1,
-      raw_deleted_event_count: 0,
-      migration: {
-        name: 'usage_cache_accounting_v2',
-        status: 'completed',
-        last_event_id: 2,
-        target_event_id: 2,
-        processed_rows: 2,
-        changed_rows: 0,
-        updated_at_ms: 2_000,
-      },
-      hourly_aggregate: {
-        name: 'hourly_core',
-        schema_version: 1,
-        status: 'ready',
-        coverage_event_id: 2,
-        target_event_id: 2,
-        updated_at_ms: 2_000,
-      },
-      readiness: {
-        migration_ready: true,
-        hourly_aggregate_ready: true,
-        archive_delete_enabled: true,
-      },
-      migration_coverage: {
-        status: 'completed',
-        watermark_event_id: 2,
-        target_event_id: 2,
-        complete: true,
-      },
-      hourly_aggregate_coverage: {
-        status: 'ready',
-        watermark_event_id: 2,
-        target_event_id: 2,
-        complete: true,
-      },
-      storage: {
-        page_size: 4_096,
-        page_count: 10,
-        freelist_count: 0,
-        reclaimable_bytes: 0,
-        database_bytes: 40_960,
-        wal_bytes: 0,
-        shm_bytes: 0,
-        total_bytes: 40_960,
-      },
-      compact_requires_stopped_server: true,
-    } satisfies UsageMaintenanceStatus;
-    get.mockResolvedValue({ ...responseWithStatus(200), data });
-
-    await expect(
-      usageServiceApi.getUsageMaintenance('http://manager.local:18317', 'admin-key')
-    ).resolves.toEqual(data);
-  });
-
-  it('preserves stable archive error codes for UI handling', () => {
-    for (const code of [
-      'usage_archive_invalid_id',
-      'usage_archive_invalid_request',
-      'usage_archive_request_too_large',
-      'usage_archive_no_events',
-      'usage_archive_maintenance_locked',
-      'usage_archive_invalid_state',
-      'usage_archive_coverage_incomplete',
-      'usage_archive_delete_unavailable',
-      'usage_archive_not_found',
-      'usage_archive_unavailable',
-    ]) {
-      expect(getUsageServiceErrorCode({ code })).toBe(code);
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(post).toHaveBeenCalledWith(
+        'http://manager.local:18317/v0/management/usage/archives/archive%2Fid/resume',
+        undefined,
+        expect.objectContaining({
+          params: { wait: false, expected_stage: stage },
+          signal,
+        })
+      );
     }
+  );
+
+  it('omits expected_stage when no stage is supplied and preserves the default wait', async () => {
+    const post = vi.spyOn(axios, 'post').mockResolvedValueOnce({ data: {} });
+
+    await usageServiceApi.resumeArchive('http://manager.local:18317', 'admin-key', 'archive-id');
+
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post).toHaveBeenCalledWith(
+      'http://manager.local:18317/v0/management/usage/archives/archive-id/resume',
+      undefined,
+      expect.objectContaining({ params: { wait: true } })
+    );
   });
 
   it('extracts model_price_structure_locked_by_usage_archive across direct, wrapped, and stringified 409 payloads', async () => {
@@ -236,7 +80,7 @@ describe('usage maintenance capability probe', () => {
         })
       )
     ).toBe(lockedCode);
-
+    const post = vi.spyOn(axios, 'post');
     post.mockRejectedValueOnce(axios409);
     await expect(
       usageServiceApi.syncModelPrices('http://manager.local:18317', 'admin-key', ['gpt-5'])
@@ -245,9 +89,32 @@ describe('usage maintenance capability probe', () => {
       status: 409,
       code: lockedCode,
     });
+
+    const stringifiedAxios409 = new AxiosError(
+      'Request failed with status code 409',
+      'ERR_BAD_REQUEST',
+      undefined,
+      undefined,
+      {
+        data: JSON.stringify({ error: 'structure locked from raw json', code: lockedCode }),
+        status: 409,
+        statusText: 'Conflict',
+        headers: {},
+        config: { headers: new AxiosHeaders() },
+      }
+    );
+    post.mockRejectedValueOnce(stringifiedAxios409);
+    await expect(
+      usageServiceApi.syncModelPrices('http://manager.local:18317', 'admin-key', ['gpt-5'])
+    ).rejects.toMatchObject({
+      name: 'UsageServiceApiError',
+      status: 409,
+      code: lockedCode,
+      message: 'structure locked from raw json',
+    });
   });
 
-  it('does not misclassify CPA ApiError HTTP 401 as invalid_admin_key while preserving UsageServiceApiError status fallback', () => {
+  it('does not misclassify CPA ApiError HTTP 401/405/412 while preserving UsageServiceApiError and Fresh HTTP 428 fallbacks', () => {
     const cpaUnauthorizedError = Object.assign(new Error('invalid management key'), {
       name: 'ApiError',
       status: 401,
@@ -256,11 +123,31 @@ describe('usage maintenance capability probe', () => {
     });
     expect(getUsageServiceErrorCode(cpaUnauthorizedError)).toBe('');
 
+    const cpaMethodNotAllowedError = Object.assign(new Error('method not allowed'), {
+      name: 'ApiError',
+      status: 405,
+    });
+    expect(getUsageServiceErrorCode(cpaMethodNotAllowedError)).toBe('');
+
+    const cpaPreconditionFailedError = Object.assign(new Error('ETag mismatch'), {
+      name: 'ApiError',
+      status: 412,
+    });
+    expect(getUsageServiceErrorCode(cpaPreconditionFailedError)).toBe('');
+
     const usageServiceUnauthorizedError = Object.assign(new Error('unauthorized'), {
       name: 'UsageServiceApiError',
       status: 401,
     });
     expect(getUsageServiceErrorCode(usageServiceUnauthorizedError)).toBe('invalid_admin_key');
+
+    const usageServicePreconditionError = Object.assign(new Error('not configured'), {
+      name: 'UsageServiceApiError',
+      status: 412,
+    });
+    expect(getUsageServiceErrorCode(usageServicePreconditionError)).toBe(
+      'usage_service_not_configured'
+    );
 
     const apiErrorWithUsageServicePayload = Object.assign(new Error('invalid admin key'), {
       name: 'ApiError',
@@ -269,105 +156,24 @@ describe('usage maintenance capability probe', () => {
       data: { code: 'invalid_admin_key' },
     });
     expect(getUsageServiceErrorCode(apiErrorWithUsageServicePayload)).toBe('invalid_admin_key');
-  });
 
-  it('keeps long-running archive actions unbounded while forwarding cancellation', async () => {
-    const signal = new AbortController().signal;
-    post.mockResolvedValue(responseWithStatus(200));
-
-    await usageServiceApi.resumeUsageArchive(
-      'http://manager.local:18317',
-      'run/id',
-      'admin-key',
-      signal,
-      'archiving'
+    const freshPreconditionRequiredApiError = Object.assign(
+      new Error('usage service is not configured'),
+      {
+        name: 'ApiError',
+        status: 428,
+      }
     );
-    await usageServiceApi.verifyUsageArchive(
-      'http://manager.local:18317',
-      'run/id',
-      'admin-key',
-      signal
-    );
-    await usageServiceApi.deleteUsageArchive(
-      'http://manager.local:18317',
-      'run/id',
-      'admin-key',
-      signal
+    expect(getUsageServiceErrorCode(freshPreconditionRequiredApiError)).toBe(
+      'usage_service_not_configured'
     );
 
-    for (const [index, action] of ['resume', 'verify', 'delete'].entries()) {
-      expect(post).toHaveBeenNthCalledWith(
-        index + 1,
-        `http://manager.local:18317/v0/management/usage/archives/run%2Fid/${action}`,
-        undefined,
-        expect.objectContaining({
-          timeout: 0,
-          headers: { Authorization: 'Bearer admin-key' },
-          signal,
-        })
-      );
-    }
-    expect(post.mock.calls[0][2]).toEqual(
-      expect.objectContaining({ params: { expected_stage: 'archiving' } })
+    const barePreconditionRequiredError = Object.assign(
+      new Error('usage service is not configured'),
+      { status: 428 }
     );
-  });
-
-  it('forwards archive filters, cursors, and background execution options', async () => {
-    const signal = new AbortController().signal;
-    get.mockResolvedValue(responseWithStatus(200));
-    post.mockResolvedValue(responseWithStatus(202));
-
-    await usageServiceApi.listUsageArchives(
-      'http://manager.local:18317',
-      'admin-key',
-      { status: 'failed', mode: 'manual', limit: 15, cursor: 'next-page' },
-      signal
-    );
-    await usageServiceApi.resumeUsageArchive(
-      'http://manager.local:18317',
-      'run/id',
-      'admin-key',
-      signal,
-      'verifying',
-      { background: true }
-    );
-
-    expect(get).toHaveBeenCalledWith(
-      'http://manager.local:18317/v0/management/usage/archives',
-      expect.objectContaining({
-        headers: { Authorization: 'Bearer admin-key' },
-        params: { status: 'failed', mode: 'manual', limit: 15, cursor: 'next-page' },
-        signal,
-      })
-    );
-    expect(post).toHaveBeenCalledWith(
-      'http://manager.local:18317/v0/management/usage/archives/run%2Fid/resume',
-      undefined,
-      expect.objectContaining({
-        params: { expected_stage: 'verifying', background: true },
-        signal,
-      })
-    );
-  });
-
-  it('lists resumable import sessions with capabilities and pagination filters', async () => {
-    const signal = new AbortController().signal;
-    get.mockResolvedValue(responseWithStatus(200));
-
-    await usageServiceApi.listUsageImportSessions(
-      'http://manager.local:18317',
-      'management-key',
-      { status: 'uploading', limit: 10, cursor: 'next-import-page' },
-      signal
-    );
-
-    expect(get).toHaveBeenCalledWith(
-      'http://manager.local:18317/v0/management/usage/import-sessions',
-      expect.objectContaining({
-        headers: { Authorization: 'Bearer management-key' },
-        params: { status: 'uploading', limit: 10, cursor: 'next-import-page' },
-        signal,
-      })
+    expect(getUsageServiceErrorCode(barePreconditionRequiredError)).toBe(
+      'usage_service_not_configured'
     );
   });
 });

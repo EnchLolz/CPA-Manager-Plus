@@ -43,7 +43,6 @@ import {
   PayloadFilterRulesEditor,
   PayloadRulesEditor,
   PluginStoreAuthEditor,
-  StringListEditor,
 } from './VisualConfigEditorBlocks';
 import type { ApiKeyMutation } from './ApiKeysCardEditor';
 import styles from './VisualConfigEditor.module.scss';
@@ -427,6 +426,7 @@ export function VisualConfigEditor({
       floatingElement.style.removeProperty('max-height');
       floatingElement.style.removeProperty('opacity');
       floatingElement.style.removeProperty('pointer-events');
+      floatingElement.style.removeProperty('clip-path');
     };
 
     if (!shouldRenderFloatingSidebar || !anchorElement || !workspaceElement) {
@@ -436,8 +436,8 @@ export function VisualConfigEditor({
 
     /* ---- Cache header height – recomputed only on resize ---- */
     const computeHeaderHeight = () => {
-      const header = document.querySelector('.main-header') as HTMLElement | null;
-      if (header) return header.getBoundingClientRect().height;
+      const header = document.querySelector('.main-header');
+      if (header instanceof HTMLElement) return header.getBoundingClientRect().height;
 
       const raw = getComputedStyle(document.documentElement).getPropertyValue('--header-height');
       const parsed = Number.parseFloat(raw);
@@ -445,36 +445,94 @@ export function VisualConfigEditor({
     };
     let headerHeight = computeHeaderHeight();
 
-    /* ---- Cache content scroller – resolved once ---- */
-    const contentScroller = document.querySelector('.content') as HTMLElement | null;
+    /* ---- Cache content scroller and enclosing editor container – resolved once ---- */
+    const contentScroller = document.querySelector('.content');
+    const editorContainer =
+      workspaceElement.parentElement?.parentElement ?? workspaceElement.parentElement;
+    const stickyControlBar = (() => {
+      const shell = editorContainer?.parentElement;
+      const fromShell =
+        shell && typeof shell.querySelector === 'function'
+          ? shell.querySelector('[data-testid="config-control-bar"]')
+          : null;
+      if (fromShell instanceof HTMLElement) return fromShell;
+      const fromDoc =
+        typeof document.querySelector === 'function'
+          ? document.querySelector('[data-testid="config-control-bar"]')
+          : null;
+      return fromDoc instanceof HTMLElement ? fromDoc : null;
+    })();
+
+    const computeStickyCeiling = () => {
+      if (!stickyControlBar) return headerHeight;
+      const barStyle =
+        typeof getComputedStyle === 'function' ? getComputedStyle(stickyControlBar) : null;
+      if (barStyle && barStyle.position && barStyle.position !== 'sticky') {
+        return headerHeight;
+      }
+      const rect = stickyControlBar.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0 || rect.bottom <= headerHeight) {
+        return headerHeight;
+      }
+      return Math.max(headerHeight, rect.bottom);
+    };
 
     /* ---- Cache floating height from previous frame ---- */
     let cachedFloatingHeight = floatingElement.getBoundingClientRect().height || 200;
 
     let frameId = 0;
 
+    const computeBannerBottom = (workspaceTop: number, baseTop: number) => {
+      if (!editorContainer) return baseTop;
+      let clearanceTop = baseTop;
+      for (const child of Array.from(editorContainer.children)) {
+        if (!(child instanceof HTMLElement) || !child.classList.contains('error-box')) continue;
+        const rect = child.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) continue;
+        if (rect.top <= workspaceTop + 1 && rect.bottom > baseTop) {
+          clearanceTop = Math.max(clearanceTop, rect.bottom + 8);
+        }
+      }
+      return clearanceTop;
+    };
+
     const updateFloatingPosition = () => {
       frameId = 0;
 
       const anchorRect = anchorElement.getBoundingClientRect();
       const workspaceRect = workspaceElement.getBoundingClientRect();
-      const stickyTop = headerHeight + 4;
+      const stickyCeiling = computeStickyCeiling();
+      const baseStickyTop = stickyCeiling > headerHeight ? stickyCeiling + 12 : headerHeight + 4;
+      const stickyTop = computeBannerBottom(workspaceRect.top, baseStickyTop);
       const viewportPadding = 16;
-      const maxTop = workspaceRect.bottom - cachedFloatingHeight;
+      const availableRailHeight = Math.max(window.innerHeight - stickyTop - viewportPadding, 160);
+      const naturalRailHeight =
+        floatingElement.scrollHeight > 0 ? floatingElement.scrollHeight : cachedFloatingHeight;
+      const fittedRailHeight = Math.min(naturalRailHeight, availableRailHeight);
+      const maxTop = workspaceRect.bottom - fittedRailHeight;
       const unclampedTop = Math.min(Math.max(anchorRect.top, stickyTop), maxTop);
-      const top = Math.max(unclampedTop, viewportPadding);
+      // Like a native sticky element, the rail must leave the viewport when
+      // its own workspace ends. Clamping it to the viewport would overlap
+      // subsequent sections on the same configuration page.
+      const top = Math.min(Math.max(unclampedTop, viewportPadding), maxTop);
       const left = Math.max(anchorRect.left, viewportPadding);
       const width = Math.max(
         Math.min(anchorRect.width, window.innerWidth - left - viewportPadding),
         220
       );
-      const maxHeight = Math.max(window.innerHeight - top - viewportPadding, 160);
+      const maxHeight = Math.min(
+        Math.max(window.innerHeight - top - viewportPadding, 160),
+        availableRailHeight
+      );
       const isVisible =
         workspaceRect.bottom > stickyTop + 24 && anchorRect.top < window.innerHeight;
 
       floatingElement.style.transform = `translate3d(${left}px, ${top}px, 0)`;
       floatingElement.style.width = `${width}px`;
       floatingElement.style.maxHeight = `${maxHeight}px`;
+      // This rail is portaled above the app stacking context. Clip the part
+      // leaving its workspace so it cannot cover the global header or sticky control bar.
+      floatingElement.style.clipPath = `inset(${Math.max(stickyCeiling - top, 0)}px 0 0 0)`;
       floatingElement.style.opacity = isVisible ? '1' : '0';
       floatingElement.style.pointerEvents = isVisible ? 'auto' : 'none';
     };
@@ -494,19 +552,35 @@ export function VisualConfigEditor({
 
     window.addEventListener('resize', handleResize);
     window.addEventListener('scroll', requestPositionUpdate, { passive: true });
-    contentScroller?.addEventListener('scroll', requestPositionUpdate, { passive: true });
+    if (contentScroller instanceof HTMLElement) {
+      contentScroller.addEventListener('scroll', requestPositionUpdate, { passive: true });
+    }
 
     const resizeObserver =
       typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(requestPositionUpdate);
     resizeObserver?.observe(anchorElement);
     resizeObserver?.observe(workspaceElement);
+    if (editorContainer) {
+      resizeObserver?.observe(editorContainer);
+    }
+    if (stickyControlBar) {
+      resizeObserver?.observe(stickyControlBar);
+    }
 
+    const mutationObserver =
+      typeof MutationObserver === 'undefined' ? null : new MutationObserver(requestPositionUpdate);
+    if (editorContainer) {
+      mutationObserver?.observe(editorContainer, { childList: true });
+    }
     return () => {
       if (frameId) cancelAnimationFrame(frameId);
+      mutationObserver?.disconnect();
       resizeObserver?.disconnect();
       window.removeEventListener('resize', handleResize);
       window.removeEventListener('scroll', requestPositionUpdate);
-      contentScroller?.removeEventListener('scroll', requestPositionUpdate);
+      if (contentScroller instanceof HTMLElement) {
+        contentScroller.removeEventListener('scroll', requestPositionUpdate);
+      }
       clearFloatingStyles();
     };
   }, [shouldRenderFloatingSidebar]);
@@ -712,7 +786,7 @@ export function VisualConfigEditor({
                     )}
                     value={values.rmSecretKey}
                     onChange={(e) => {
-                      if (values.rmSecretKeyAction !== 'replace') return;
+                      if (disabled || values.rmSecretKeyAction !== 'replace') return;
                       onChange({ rmSecretKey: e.target.value });
                     }}
                     hint={t(
@@ -967,34 +1041,6 @@ export function VisualConfigEditor({
                   error={redisUsageQueueRetentionError}
                 />
               </SectionGrid>
-
-              <SectionSubsection
-                title={t('config_management.visual.sections.system.devin_title')}
-                description={t(
-                  'config_management.visual.sections.system.devin_sensitive_words_desc'
-                )}
-              >
-                <FieldShell
-                  label={t(
-                    'config_management.visual.sections.system.devin_sensitive_words_label'
-                  )}
-                  hint={t(
-                    'config_management.visual.sections.system.devin_sensitive_words_hint'
-                  )}
-                >
-                  <StringListEditor
-                    value={values.devinSensitiveWords}
-                    disabled={disabled}
-                    placeholder={t(
-                      'config_management.visual.sections.system.devin_sensitive_words_placeholder'
-                    )}
-                    inputAriaLabel={t(
-                      'config_management.visual.sections.system.devin_sensitive_words_label'
-                    )}
-                    onChange={(devinSensitiveWords) => onChange({ devinSensitiveWords })}
-                  />
-                </FieldShell>
-              </SectionSubsection>
             </SectionStack>
           </ConfigSection>
 

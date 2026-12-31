@@ -4,22 +4,38 @@
   gap: $spacing-sm;
   min-width: 0;
   padding: 13px;
-  border: 1px solid var(--color-border, var(--gray-200));
-  border-radius: $radius-md;
-  background: var(--color-surface, var(--bg-primary, #fff));
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-md);
+  background: var(--bg-primary);
 }
 
-.standardCard {
+.card[data-quota-stale] {
+  .remaining {
+    color: var(--text-secondary);
+  }
+
+  .bar {
+    filter: grayscale(1);
+  }
 }
 
-.modelCard {
+.history {
+  summary {
+    cursor: pointer;
+    color: var(--primary-text);
+    font-size: 12px;
+  }
+
+  .compareColumns {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
+  }
 }
 
 .otherCard {
   background: color-mix(
     in srgb,
-    var(--color-surface-muted, var(--gray-50)) 36%,
-    var(--color-surface, #fff)
+    var(--app-surface-muted) 36%,
+    var(--bg-primary)
   );
 }
 
@@ -46,17 +62,17 @@
   flex: 0 0 30px;
   width: 30px;
   height: 30px;
-  border-radius: $radius-md;
+  border-radius: var(--app-radius-sm);
   background: color-mix(in srgb, var(--color-primary) 10%, transparent);
-  color: var(--color-primary, var(--primary-color, #1677ff));
+  color: var(--primary-text);
 
   &[data-quota-window-icon='payg'],
   &[data-quota-window-icon='billing'] {
-    color: var(--color-warning, var(--warning-color, #f59e0b));
+    color: var(--status-display-warning);
   }
 
   &[data-quota-window-icon='product'] {
-    color: var(--color-success, var(--success-color, #16a34a));
+    color: var(--status-display-success);
   }
 
   &[data-quota-window-icon='model'] {
@@ -65,7 +81,7 @@
   }
 
   &[data-quota-window-icon='unknown'] {
-    color: var(--gray-500);
+    color: var(--text-secondary);
   }
 }
 
@@ -76,22 +92,14 @@
   min-width: 0;
 }
 
-.groupLabel {
-  overflow: hidden;
-  color: var(--color-text-tertiary, var(--gray-500));
-  font-size: 11px;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 .titleLabel {
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
-  color: var(--color-text, var(--gray-900));
+  color: var(--text-primary);
   font-size: 14px;
-  font-weight: 750;
+  font-weight: 700;
   line-height: 18px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -100,13 +108,14 @@
 .titleRow {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: $spacing-xs;
   min-width: 0;
 }
 
 .subtitle {
   overflow: hidden;
-  color: var(--color-text-secondary, var(--gray-600));
+  color: var(--text-secondary);
   font-size: 10px;
   line-height: 14px;
   text-overflow: ellipsis;
@@ -129,10 +138,10 @@
   max-width: min(180px, 100%);
   padding: 0 8px;
   overflow: hidden;
-  border: 1px solid var(--color-border, var(--gray-200));
-  border-radius: 5px;
-  background: var(--color-surface-muted, var(--gray-50));
-  color: var(--color-text-secondary, var(--gray-600));
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-xs);
+  background: var(--app-surface-muted);
+  color: var(--text-secondary);
   font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -142,7 +151,7 @@
   display: flex;
   align-items: baseline;
   gap: 5px;
-  color: var(--color-primary, var(--primary-color, #1677ff));
+  color: var(--primary-text);
   white-space: nowrap;
 
   span {
@@ -151,7 +160,7 @@
 
   strong {
     font-size: 22px;
-    font-weight: 760;
+    font-weight: 700;
     line-height: 24px;
     font-variant-numeric: tabular-nums;
   }
@@ -167,17 +176,18 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 12px;
-  color: var(--color-text-secondary, var(--gray-600));
+  color: var(--text-secondary);
   font-size: 11px;
 }
 
 .amountLabel {
-  color: var(--color-text, var(--gray-900));
+  color: var(--text-primary);
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .metaEmpty {
-  color: var(--gray-500);
+  color: var(--text-secondary);
   font-style: italic;
 }
 
@@ -196,16 +206,16 @@
   min-width: 0;
   min-height: 204px;
   padding: $spacing-sm;
-  border: 1px solid var(--color-border, var(--gray-200));
-  border-radius: $radius-md;
-  background: var(--color-surface, #fff);
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-sm);
+  background: var(--bg-primary);
 }
 
 .compareColumnPrediction {
   background: color-mix(
     in srgb,
-    var(--color-primary, var(--primary-color, #1677ff)) 5%,
-    var(--color-surface, #fff)
+    var(--primary-color) 5%,
+    var(--bg-primary)
   );
 }
 
@@ -214,14 +224,14 @@
   align-items: center;
   gap: 5px;
   min-width: 0;
-  color: var(--color-text, var(--gray-900));
+  color: var(--text-primary);
   font-size: 12px;
-  font-weight: 750;
+  font-weight: 700;
   line-height: 18px;
 
   svg {
     flex: 0 0 auto;
-    color: var(--color-primary, var(--primary-color, #1677ff));
+    color: var(--primary-text);
   }
 }
 
@@ -229,11 +239,10 @@
   min-height: 17px;
   margin-top: 2px;
   overflow: hidden;
-  color: var(--color-text-tertiary, var(--gray-500));
+  color: var(--text-secondary);
   font-size: 9px;
   line-height: 14px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .compareList {
@@ -265,13 +274,13 @@
 .rowIconBlue {
   border-color: color-mix(in srgb, var(--data-blue-base) 34%, transparent);
   background: var(--data-blue-light-9);
-  color: var(--data-blue-base);
+  color: var(--primary-text);
 }
 
 .rowIconGreen {
   border-color: color-mix(in srgb, var(--data-green-base) 34%, transparent);
   background: var(--data-green-light-9);
-  color: var(--data-green-base);
+  color: var(--status-display-success);
 }
 
 .rowIconTeal {
@@ -283,7 +292,7 @@
 .rowIconAmber {
   border-color: color-mix(in srgb, var(--data-amber-base) 34%, transparent);
   background: var(--data-amber-light-9);
-  color: var(--data-amber-base);
+  color: var(--status-display-warning);
 }
 
 .metricLabel,
@@ -295,11 +304,11 @@
 }
 
 .metricLabel {
-  color: var(--color-text-secondary, var(--gray-600));
+  color: var(--text-secondary);
 }
 
 .metricValue {
-  color: var(--color-text, var(--gray-900));
+  color: var(--text-primary);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   text-align: right;
@@ -311,7 +320,7 @@
   flex: 1 1 auto;
   min-width: 0;
   padding: 10px 2px;
-  color: var(--color-text-tertiary, var(--gray-500));
+  color: var(--text-secondary);
   font-size: 10px;
   line-height: 1.45;
 }
@@ -321,8 +330,8 @@
   margin-top: $spacing-xs;
   padding-top: $spacing-sm;
   border-top: 1px dashed
-    color-mix(in srgb, var(--color-primary) 24%, var(--color-border, var(--gray-200)));
-  color: var(--color-text-tertiary, var(--gray-500));
+    color-mix(in srgb, var(--color-primary) 24%, var(--border-color));
+  color: var(--text-secondary);
   font-size: 10px;
   line-height: 15px;
   text-align: center;
@@ -331,7 +340,7 @@
 .modelEmptyUsage {
   margin-top: $spacing-xs;
   padding: 7px 2px;
-  color: var(--color-text-tertiary, var(--gray-500));
+  color: var(--text-secondary);
   font-size: 10px;
   line-height: 15px;
 }
@@ -343,12 +352,12 @@
   margin-top: $spacing-xs;
   padding: $spacing-sm $spacing-md;
   border: 1px solid var(--color-warning-light-5);
-  border-radius: $radius-md;
+  border-radius: var(--app-radius-sm);
   background: var(--color-warning-light-9);
 
   strong {
     display: block;
-    color: var(--color-text, var(--gray-900));
+    color: var(--text-primary);
     font-size: 11px;
     line-height: 15px;
   }
@@ -369,7 +378,7 @@
   width: 18px;
   height: 18px;
   border-radius: 50%;
-  background: var(--color-warning);
+  background: var(--warning-color);
   color: var(--primary-contrast);
 }
 
@@ -379,7 +388,7 @@
   gap: $spacing-xs;
   margin-top: 1px;
   padding-top: $spacing-sm;
-  color: var(--color-text-tertiary, var(--gray-500));
+  color: var(--text-secondary);
   font-size: 10px;
 }
 
@@ -400,7 +409,7 @@
 }
 
 .sourceMetaSyncLabel {
-  color: var(--color-text-tertiary, var(--gray-500));
+  color: var(--text-secondary);
 }
 
 .sourceMetaWarnings {
@@ -408,14 +417,14 @@
   flex-wrap: wrap;
   gap: $spacing-xs $spacing-md;
   padding-top: $spacing-xs;
-  border-top: 1px dashed var(--color-border, var(--gray-200));
+  border-top: 1px dashed var(--border-color);
 }
 
 .sourceMetaWarn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  color: var(--color-warning);
+  color: var(--warning-color);
 }
 
 .compactCard {
@@ -436,7 +445,7 @@
 }
 
 .compactLabel {
-  color: var(--color-text, var(--gray-900));
+  color: var(--text-primary);
   font-weight: 600;
 }
 
@@ -445,13 +454,13 @@
 }
 
 .compactValue {
-  color: var(--color-text, var(--gray-900));
+  color: var(--text-primary);
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
 .compactReset {
-  color: var(--color-text-secondary, var(--gray-600));
+  color: var(--text-secondary);
   font-size: 11px;
   text-align: right;
 }
@@ -482,6 +491,15 @@
     white-space: normal;
   }
 
+  .remaining {
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 2px;
+    max-width: 90px;
+    white-space: normal;
+    text-align: right;
+  }
+
   .remaining strong {
     font-size: 19px;
   }
@@ -492,7 +510,7 @@
   }
 
   .compareColumn {
-    min-height: 212px;
+    min-height: auto;
     padding: $spacing-sm;
   }
 

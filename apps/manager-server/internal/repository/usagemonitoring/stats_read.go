@@ -296,6 +296,7 @@ func mergeStoredAccountStats(
 		sum(case when failed = 1 then calls else 0 end),
 		sum(input_tokens),
 		sum(output_tokens),
+		sum(reasoning_tokens),
 		sum(cached_tokens),
 		sum(cache_read_tokens),
 		sum(cache_creation_tokens),
@@ -339,7 +340,7 @@ func mergeProjectedAccountStats(
 		`p.timestamp_ms, p.account_snapshot, p.auth_label_snapshot, p.provider,
 		p.auth_provider_snapshot, p.auth_account_id_snapshot, p.auth_index, p.source, p.source_hash,
 		p.requested_model as model, p.analytics_model, p.resolved_model, p.service_tier, p.failed,
-		p.normalized_total_input_tokens, p.output_tokens, p.cached_tokens,
+		p.normalized_total_input_tokens, p.output_tokens, p.reasoning_tokens, p.cached_tokens,
 		p.cache_tokens, p.cache_read_tokens, p.cache_creation_tokens,
 		p.total_tokens, p.latency_ms`,
 		`e.timestamp_ms, coalesce(e.account_snapshot, ''), coalesce(e.auth_label_snapshot, ''),
@@ -350,7 +351,7 @@ func mergeProjectedAccountStats(
 		coalesce(e.resolved_model, ''), coalesce(e.service_tier, ''),
 		coalesce(e.failed, 0),
 		coalesce(e.normalized_total_input_tokens, e.input_tokens, 0),
-		coalesce(e.output_tokens, 0), coalesce(e.cached_tokens, 0),
+		coalesce(e.output_tokens, 0), coalesce(e.reasoning_tokens, 0), coalesce(e.cached_tokens, 0),
 		coalesce(e.cache_tokens, 0), coalesce(e.cache_read_tokens, 0),
 		coalesce(e.cache_creation_tokens, 0), coalesce(e.total_tokens, 0),
 		e.latency_ms`,
@@ -384,6 +385,7 @@ func mergeProjectedAccountStats(
 		coalesce(sum(case when failed = 1 then 1 else 0 end), 0),
 		coalesce(sum(normalized_input_tokens_value), 0),
 		coalesce(sum(output_tokens), 0),
+		coalesce(sum(reasoning_tokens), 0),
 		coalesce(sum(compatible_cached_tokens_value), 0),
 		coalesce(sum(cache_read_tokens), 0),
 		coalesce(sum(cache_creation_tokens), 0),
@@ -438,6 +440,7 @@ func mergeStoredAPIKeyStats(
 		sum(case when failed = 1 then calls else 0 end),
 		sum(input_tokens),
 		sum(output_tokens),
+		sum(reasoning_tokens),
 		sum(cached_tokens),
 		sum(cache_read_tokens),
 		sum(cache_creation_tokens),
@@ -482,7 +485,7 @@ func mergeProjectedAPIKeyStats(
 		`p.timestamp_ms, p.api_key_hash, p.account_snapshot, p.auth_label_snapshot,
 		p.provider, p.auth_provider_snapshot, p.auth_account_id_snapshot, p.auth_index, p.source,
 		p.source_hash, p.requested_model as model, p.analytics_model, p.resolved_model, p.service_tier, p.failed,
-		p.normalized_total_input_tokens, p.output_tokens, p.cached_tokens,
+		p.normalized_total_input_tokens, p.output_tokens, p.reasoning_tokens, p.cached_tokens,
 		p.cache_tokens, p.cache_read_tokens, p.cache_creation_tokens,
 		p.total_tokens, p.latency_ms`,
 		`e.timestamp_ms, coalesce(e.api_key_hash, ''), coalesce(e.account_snapshot, ''),
@@ -492,7 +495,7 @@ func mergeProjectedAPIKeyStats(
 		`+usageidentity.SQLEffectiveRequestedModelExpression("e.model", "e.requested_model")+`, `+usageidentity.SQLRequestAnalyticsModelExpression("e.model", "e.requested_model")+`, coalesce(e.resolved_model, ''),
 		coalesce(e.service_tier, ''), coalesce(e.failed, 0),
 		coalesce(e.normalized_total_input_tokens, e.input_tokens, 0),
-		coalesce(e.output_tokens, 0), coalesce(e.cached_tokens, 0),
+		coalesce(e.output_tokens, 0), coalesce(e.reasoning_tokens, 0), coalesce(e.cached_tokens, 0),
 		coalesce(e.cache_tokens, 0), coalesce(e.cache_read_tokens, 0),
 		coalesce(e.cache_creation_tokens, 0), coalesce(e.total_tokens, 0),
 		e.latency_ms`,
@@ -522,6 +525,7 @@ func mergeProjectedAPIKeyStats(
 		coalesce(sum(case when failed = 1 then 1 else 0 end), 0),
 		coalesce(sum(normalized_input_tokens_value), 0),
 		coalesce(sum(output_tokens), 0),
+		coalesce(sum(reasoning_tokens), 0),
 		coalesce(sum(compatible_cached_tokens_value), 0),
 		coalesce(sum(cache_read_tokens), 0),
 		coalesce(sum(cache_creation_tokens), 0),
@@ -577,6 +581,7 @@ func scanAccountStats(rows *sql.Rows, grouped map[accountStatKey]*accountStatAcc
 			&row.FailureCalls,
 			&row.InputTokens,
 			&row.OutputTokens,
+			&row.ReasoningTokens,
 			&row.CachedTokens,
 			&row.CacheReadTokens,
 			&row.CacheCreationTokens,
@@ -621,6 +626,7 @@ func scanAPIKeyStats(rows *sql.Rows, grouped map[apiKeyStatKey]*apiKeyStatAccumu
 			&row.FailureCalls,
 			&row.InputTokens,
 			&row.OutputTokens,
+			&row.ReasoningTokens,
 			&row.CachedTokens,
 			&row.CacheReadTokens,
 			&row.CacheCreationTokens,
@@ -706,6 +712,7 @@ func mergeAccountValues(target *AccountModelStat, row AccountModelStat) {
 	target.FailureCalls += row.FailureCalls
 	target.InputTokens += row.InputTokens
 	target.OutputTokens += row.OutputTokens
+	target.ReasoningTokens += row.ReasoningTokens
 	target.CachedTokens += row.CachedTokens
 	target.CacheReadTokens += row.CacheReadTokens
 	target.CacheCreationTokens += row.CacheCreationTokens
@@ -734,6 +741,7 @@ func mergeAPIKeyValues(target *APIKeyModelStat, row APIKeyModelStat) {
 	target.FailureCalls += row.FailureCalls
 	target.InputTokens += row.InputTokens
 	target.OutputTokens += row.OutputTokens
+	target.ReasoningTokens += row.ReasoningTokens
 	target.CachedTokens += row.CachedTokens
 	target.CacheReadTokens += row.CacheReadTokens
 	target.CacheCreationTokens += row.CacheCreationTokens

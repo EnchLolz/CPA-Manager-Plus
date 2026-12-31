@@ -26,6 +26,7 @@ export interface AuthPoolCleanConfig {
   xaiInferenceModel?: string;
   xaiInferencePrompt?: string;
   usedPercentThreshold?: number;
+  quotaWindowMode?: string;
   sampleSize?: number;
 }
 
@@ -40,21 +41,27 @@ export interface Config {
   requestLog?: boolean;
   loggingToFile?: boolean;
   logsMaxTotalSizeMb?: number;
+  errorLogsMaxFiles?: number;
+  pprofEnable?: boolean;
+  pprofAddr?: string;
   pluginsEnabled?: boolean;
   wsAuth?: boolean;
   forceModelPrefix?: boolean;
   routingStrategy?: string;
+  disableCooling?: boolean;
   apiKeys?: string[];
   geminiApiKeys?: GeminiKeyConfig[];
   interactionsApiKeys?: GeminiKeyConfig[];
   codexApiKeys?: ProviderKeyConfig[];
   xaiApiKeys?: ProviderKeyConfig[];
-  metaApiKeys?: ProviderKeyConfig[];
   claudeApiKeys?: ProviderKeyConfig[];
   vertexApiKeys?: ProviderKeyConfig[];
+  metaApiKeys?: ProviderKeyConfig[];
   openaiCompatibility?: OpenAIProviderConfig[];
   oauthExcludedModels?: Record<string, string[]>;
   raw?: Record<string, unknown>;
+  v8Supported?: boolean;
+  v8Etag?: string;
 }
 
 export type RawConfigSection =
@@ -67,6 +74,7 @@ export type RawConfigSection =
   | 'request-log'
   | 'logging-to-file'
   | 'logs-max-total-size-mb'
+  | 'error-logs-max-files'
   | 'plugins'
   | 'ws-auth'
   | 'force-model-prefix'
@@ -76,9 +84,9 @@ export type RawConfigSection =
   | 'interactions-api-key'
   | 'codex-api-key'
   | 'xai-api-key'
-  | 'meta-api-key'
   | 'claude-api-key'
   | 'vertex-api-key'
+  | 'meta-api-key'
   | 'openai-compatibility'
   | 'oauth-excluded-models';
 

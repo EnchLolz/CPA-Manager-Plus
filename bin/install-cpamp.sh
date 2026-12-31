@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo="seakee/CPA-Manager-Plus"
+repo="cpamp-hq/cpamp"
 default_cpamp_image="seakee/cpa-manager-plus:latest"
 default_cpa_image="eceasy/cli-proxy-api:latest"
 default_install_dir="${HOME:-.}/cpa-manager-plus"
@@ -1224,10 +1224,10 @@ resolve_native_runtime_paths() {
 
 reconcile_legacy_native_manager_paths() {
   local canonical_data_dir="$install_dir/data"
-  local canonical_db_path="$canonical_data_dir/usage.sqlite"
-  local canonical_data_key_path="$canonical_data_dir/data.key"
+  local canonical_db_path=""
+  local canonical_data_key_path=""
   local legacy_runtime_data_dir="$native_existing_config_dir/data"
-  local resolved_canonical_key=""
+  local resolved_canonical_data_dir=""
 
   # Condition A: If the currently resolved DB path already exists as any filesystem object (including symlinks/dangling symlinks/directories), do not fallback
   if [ -e "$native_db_path" ] || [ -L "$native_db_path" ]; then
@@ -1254,13 +1254,19 @@ reconcile_legacy_native_manager_paths() {
     return 0
   fi
 
-  # data.key authority: If config.json explicitly declared dataKeyPath, it must resolve to canonical data.key
-  if [ -d "$canonical_data_dir" ]; then
-    resolved_canonical_key="$(cd "$canonical_data_dir" 2>/dev/null && pwd -P)/data.key"
+  # Normalize canonical data dir to a physical absolute path without /./ or /../ segments
+  # so persisted launcher authority passes strict validation on subsequent upgrades.
+  if [ ! -d "$canonical_data_dir" ]; then
+    return 0
   fi
+  resolved_canonical_data_dir="$(cd "$canonical_data_dir" 2>/dev/null && pwd -P)" || return 0
+  canonical_data_dir="$resolved_canonical_data_dir"
+  canonical_db_path="$canonical_data_dir/usage.sqlite"
+  canonical_data_key_path="$canonical_data_dir/data.key"
+
+  # data.key authority: If config.json explicitly declared dataKeyPath, it must resolve to canonical data.key
   if [ "$native_config_data_key_declared" = "1" ]; then
-    if [ "$native_config_data_key_path" != "$canonical_data_key_path" ] &&
-       { [ -z "$resolved_canonical_key" ] || [ "$native_config_data_key_path" != "$resolved_canonical_key" ]; }; then
+    if [ "$native_config_data_key_path" != "$canonical_data_key_path" ]; then
       return 0
     fi
   fi
@@ -2912,7 +2918,7 @@ remote-management:
   allow-remote: true
   disable-control-panel: false
   disable-auto-update-panel: true
-  panel-github-repository: "https://github.com/seakee/CPA-Manager-Plus"
+  panel-github-repository: "https://github.com/cpamp-hq/cpamp"
 
 usage-statistics-enabled: true
 redis-usage-queue-retention-seconds: 60

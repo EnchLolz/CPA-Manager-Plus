@@ -14,8 +14,8 @@ export interface ResolveAcknowledgedPendingModelsParams {
  *   so all pending models are acknowledged.
  *
  * Case B (Discovery failed, fallback to known models succeeded):
- *   Only pending models that were already part of syncModels (saved / usage known models)
- *   actually participated in the fallback sync. Only acknowledge (pendingSnapshot ∩ syncModels).
+ *   Only pending models that were already part of syncModels actually participated
+ *   in the fallback sync. Only acknowledge (pendingSnapshot ∩ syncModels).
  *   Models in (pendingSnapshot - syncModels) were never checked and must remain pending.
  */
 export function resolveAcknowledgedPendingModelsAfterSync({
@@ -23,9 +23,15 @@ export function resolveAcknowledgedPendingModelsAfterSync({
   syncModels,
   runtimeModelDiscoveryError,
 }: ResolveAcknowledgedPendingModelsParams): ModelPriceAttentionSnapshot {
+  const generationField =
+    pendingSnapshot?.scopeGeneration !== undefined
+      ? { scopeGeneration: pendingSnapshot.scopeGeneration }
+      : {};
+
   if (!pendingSnapshot || !pendingSnapshot.models || pendingSnapshot.models.length === 0) {
     return {
       scope: pendingSnapshot?.scope ?? '',
+      ...generationField,
       models: [],
     };
   }
@@ -33,6 +39,7 @@ export function resolveAcknowledgedPendingModelsAfterSync({
   if (!runtimeModelDiscoveryError) {
     return {
       scope: pendingSnapshot.scope,
+      ...generationField,
       models: [...pendingSnapshot.models],
     };
   }
@@ -42,6 +49,7 @@ export function resolveAcknowledgedPendingModelsAfterSync({
 
   return {
     scope: pendingSnapshot.scope,
+    ...generationField,
     models: acknowledgedModels,
   };
 }

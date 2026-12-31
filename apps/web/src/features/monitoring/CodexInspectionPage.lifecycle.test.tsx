@@ -1,8 +1,11 @@
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import type { CodexInspectionLastRunState } from '@/features/monitoring/codexInspection';
 import type { AuthFileItem } from '@/types';
+import { CodexInspectionLogsPanel } from '@/features/monitoring/components/CodexInspectionLogsPanel';
+import { CodexInspectionResultsPanel } from '@/features/monitoring/components/CodexInspectionResultsPanel';
+import { CODEX_INSPECTION_UI_STATE_STORAGE_KEY } from '@/features/monitoring/model/codexInspectionUiState';
 import { CodexInspectionPage } from './CodexInspectionPage';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -126,6 +129,7 @@ const lastRun = (connectionFingerprint: string): CodexInspectionLastRunState => 
       xaiInferenceModel: 'grok-4',
       xaiInferencePrompt: 'ping',
       usedPercentThreshold: 100,
+      quotaWindowMode: 'either',
       sampleSize: 0,
     },
     files: [file(true)],
@@ -460,5 +464,183 @@ describe('CodexInspectionPage connection lifecycle', () => {
     });
 
     act(() => renderer.unmount());
+  });
+
+  describe('CodexInspectionPage UI preference persistence', () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    let store: Map<string, string>;
+
+    beforeEach(() => {
+      store = new Map<string, string>();
+      (globalThis as { window?: unknown }).window = {
+        localStorage: {
+          getItem: (key: string) => (store.has(key) ? (store.get(key) as string) : null),
+          setItem: (key: string, value: string) => {
+            store.set(key, value);
+          },
+          removeItem: (key: string) => {
+            store.delete(key);
+          },
+        },
+      };
+    });
+
+    afterEach(() => {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    });
+
+    it('persists all 5 preferences without a completed run and preserves them across connection switches and run starts', async () => {
+      mocks.loadLastRun.mockReturnValue(null);
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <CodexInspectionPage />
+          </MemoryRouter>
+        );
+        await Promise.resolve();
+      });
+
+      const resultsPanel = renderer.root.findByType(CodexInspectionResultsPanel);
+      const logsPanel = renderer.root.findByType(CodexInspectionLogsPanel);
+
+      await act(async () => {
+        resultsPanel.props.onPageSizeChange(50);
+        resultsPanel.props.onHandlingFilterChange('pending');
+        resultsPanel.props.onActionFilterChange('delete');
+        logsPanel.props.onLevelFilterChange('error');
+        logsPanel.props.onToggleCollapsed();
+        await Promise.resolve();
+      });
+
+      expect(
+        JSON.parse(store.get(CODEX_INSPECTION_UI_STATE_STORAGE_KEY) ?? '{}').local
+      ).toEqual({
+        resultPageSize: 50,
+        handlingFilter: 'pending',
+        logLevelFilter: 'error',
+        logsCollapsed: true,
+        actionFilter: 'delete',
+      });
+
+      // Switching CPA scope must NOT wipe persisted preferences.
+      mocks.authState.apiBase = 'http://cpa-b.local:8317';
+      mocks.authState.managementKey = 'cpa-key-b';
+      await act(async () => {
+        renderer.update(
+          <MemoryRouter>
+            <CodexInspectionPage />
+          </MemoryRouter>
+        );
+        await Promise.resolve();
+      });
+
+      expect(renderer.root.findByType(CodexInspectionResultsPanel).props).toMatchObject({
+        pageSize: 50,
+        handlingFilter: 'pending',
+        actionFilter: 'delete',
+      });
+      expect(renderer.root.findByType(CodexInspectionLogsPanel).props).toMatchObject({
+        levelFilter: 'error',
+        logsCollapsed: true,
+      });
+
+      // Starting a new inspection run must NOT wipe persisted preferences.
+      const runButton = renderer.root
+        .findAllByType('button')
+        .find((button) => textContent(button) === 'monitoring.codex_inspection_run_local');
+      expect(runButton).toBeDefined();
+      await act(async () => {
+        runButton!.props.onClick();
+        await Promise.resolve();
+      });
+
+      expect(renderer.root.findByType(CodexInspectionResultsPanel).props).toMatchObject({
+        pageSize: 50,
+        handlingFilter: 'pending',
+        actionFilter: 'delete',
+      });
+      expect(renderer.root.findByType(CodexInspectionLogsPanel).props).toMatchObject({
+        levelFilter: 'error',
+        logsCollapsed: true,
+      });
+      expect(
+        JSON.parse(store.get(CODEX_INSPECTION_UI_STATE_STORAGE_KEY) ?? '{}').local
+      ).toEqual({
+        resultPageSize: 50,
+        handlingFilter: 'pending',
+        logLevelFilter: 'error',
+        logsCollapsed: true,
+        actionFilter: 'delete',
+      });
+
+      act(() => renderer.unmount());
+    });
+
+    it('falls back to legacy lastRun preferences only when codexInspectionUiState has no local entry', async () => {
+      const fp = fingerprint(mocks.authState.apiBase, mocks.authState.managementKey);
+      mocks.loadLastRun.mockReturnValue({
+        ...lastRun(fp),
+        logsCollapsed: true,
+        actionFilter: 'disable',
+      });
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <CodexInspectionPage />
+          </MemoryRouter>
+        );
+        await Promise.resolve();
+      });
+
+      expect(renderer.root.findByType(CodexInspectionResultsPanel).props.actionFilter).toBe(
+        'disable'
+      );
+      expect(renderer.root.findByType(CodexInspectionLogsPanel).props.logsCollapsed).toBe(true);
+
+      act(() => renderer.unmount());
+
+      // Once the new storage key has a local entry, it takes precedence over legacy lastRun.
+      store.set(
+        CODEX_INSPECTION_UI_STATE_STORAGE_KEY,
+        JSON.stringify({
+          local: {
+            resultPageSize: 100,
+            handlingFilter: 'no_action',
+            logLevelFilter: 'warning',
+            logsCollapsed: false,
+            actionFilter: 'keep',
+          },
+        })
+      );
+
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <CodexInspectionPage />
+          </MemoryRouter>
+        );
+        await Promise.resolve();
+      });
+
+      expect(renderer.root.findByType(CodexInspectionResultsPanel).props).toMatchObject({
+        pageSize: 100,
+        handlingFilter: 'no_action',
+        actionFilter: 'keep',
+      });
+      expect(renderer.root.findByType(CodexInspectionLogsPanel).props).toMatchObject({
+        levelFilter: 'warning',
+        logsCollapsed: false,
+      });
+
+      act(() => renderer.unmount());
+    });
   });
 });

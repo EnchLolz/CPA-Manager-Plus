@@ -1,5 +1,5 @@
 {
-  "name": "cpa-manager-plus",
+  "name": "cpamp",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -11,23 +11,22 @@
   ],
   "overrides": {
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.31"
     },
     "follow-redirects": "1.16.2"
   },
   "scripts": {
     "dev": "npm --workspace apps/web run dev",
-    "dev:demo": "npm --workspace apps/web run dev:demo",
     "build": "npm --workspace apps/web run build",
-    "build:demo": "npm --workspace apps/web run build:demo",
-    "check:demo-isolation": "node bin/release/check-web-demo-isolation.mjs",
-    "check:web-icons": "node bin/release/check-web-icon-assets.mjs",
+    "check:design-tokens": "node bin/ci/check-design-tokens.mjs",
+    "evidence:phase2": "node bin/ci/validate-phase2-evidence.mjs",
     "preview": "npm --workspace apps/web run preview",
-    "preview:demo": "npm --workspace apps/web run preview:demo",
     "release:validate": "node bin/release/validate-release.mjs",
     "test": "npm run test:web && npm run test:repo",
     "test:web": "npm --workspace apps/web run test -- src",
     "test:repo": "vitest run tests/*.test.mjs --exclude tests/nativeControlScripts.test.mjs",
+    "test:upgrade-docker": "node bin/ci/upgrade-docker.mjs",
+    "test:upgrade-cross-uid-docker": "node bin/ci/upgrade-cross-uid-docker.mjs",
     "lint": "npm --workspace apps/web run lint",
     "format": "npm --workspace apps/web run format",
     "type-check": "npm --workspace apps/web run type-check",

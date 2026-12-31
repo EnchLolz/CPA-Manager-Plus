@@ -1,4 +1,4 @@
-import { pluginsApi, pluginStoreApi } from '@/services/api';
+import { pluginsApi, pluginStoreApi, type ApiClientRequestScope } from '@/services/api';
 import type {
   PluginListEntry,
   PluginListResponse,
@@ -24,10 +24,51 @@ export const isPluginStoreInstallSettled = (
   return !plugin.updateAvailable;
 };
 
-const wait = (ms: number) =>
-  new Promise<void>((resolve) => {
-    window.setTimeout(resolve, ms);
+export interface PluginPollingOptions {
+  signal?: AbortSignal;
+  requestScope?: ApiClientRequestScope;
+}
+
+const createAbortError = (reason?: unknown): Error => {
+  if (reason instanceof Error && reason.name === 'AbortError') {
+    return reason;
+  }
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException('The operation was aborted.', 'AbortError');
+  }
+  const error = new Error('The operation was aborted.');
+  error.name = 'AbortError';
+  return error;
+};
+
+export const isPluginPollingAbortError = (error: unknown): boolean =>
+  error !== null &&
+  typeof error === 'object' &&
+  'name' in error &&
+  error.name === 'AbortError';
+
+const throwIfAborted = (signal?: AbortSignal): void => {
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
+};
+
+const wait = (ms: number, signal?: AbortSignal): Promise<void> => {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      globalThis.clearTimeout(timer);
+      reject(createAbortError(signal?.reason));
+    };
+    const timer = globalThis.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
+};
 
 export interface PluginStateWaitResult {
   response: PluginListResponse;
@@ -45,10 +86,15 @@ export async function waitForPluginState(
   id: string,
   predicate: (plugin: PluginListEntry, response: PluginListResponse) => boolean,
   timeoutMs = PLUGIN_STATE_TIMEOUT_MS,
-  intervalMs = PLUGIN_STATE_INTERVAL_MS
+  intervalMs = PLUGIN_STATE_INTERVAL_MS,
+  options?: PluginPollingOptions
 ): Promise<PluginStateWaitResult> {
+  const signal = options?.signal;
+  const requestScope = options?.requestScope;
+  throwIfAborted(signal);
   const deadline = Date.now() + timeoutMs;
-  let latest = await pluginsApi.list();
+  let latest = await pluginsApi.list(requestScope);
+  throwIfAborted(signal);
 
   for (;;) {
     const plugin = latest.plugins.find((item) => item.id === id) ?? null;
@@ -58,8 +104,10 @@ export async function waitForPluginState(
     if (Date.now() >= deadline) {
       return { response: latest, plugin, timedOut: true };
     }
-    await wait(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
-    latest = await pluginsApi.list();
+    await wait(Math.min(intervalMs, Math.max(0, deadline - Date.now())), signal);
+    throwIfAborted(signal);
+    latest = await pluginsApi.list(requestScope);
+    throwIfAborted(signal);
   }
 }
 
@@ -68,10 +116,15 @@ export async function waitForPluginStoreState(
   sourceId: string,
   predicate: (plugin: PluginStoreEntry, response: PluginStoreResponse) => boolean,
   timeoutMs = PLUGIN_STATE_TIMEOUT_MS,
-  intervalMs = PLUGIN_STATE_INTERVAL_MS
+  intervalMs = PLUGIN_STATE_INTERVAL_MS,
+  options?: PluginPollingOptions
 ): Promise<PluginStoreStateWaitResult> {
+  const signal = options?.signal;
+  const requestScope = options?.requestScope;
+  throwIfAborted(signal);
   const deadline = Date.now() + timeoutMs;
-  let latest = await pluginStoreApi.list();
+  let latest = await pluginStoreApi.list(requestScope);
+  throwIfAborted(signal);
 
   for (;;) {
     const plugin =
@@ -83,7 +136,9 @@ export async function waitForPluginStoreState(
     if (Date.now() >= deadline) {
       return { response: latest, plugin, timedOut: true };
     }
-    await wait(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
-    latest = await pluginStoreApi.list();
+    await wait(Math.min(intervalMs, Math.max(0, deadline - Date.now())), signal);
+    throwIfAborted(signal);
+    latest = await pluginStoreApi.list(requestScope);
+    throwIfAborted(signal);
   }
 }

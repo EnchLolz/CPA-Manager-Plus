@@ -22,20 +22,25 @@ const isUnsupportedEndpointError = (error: unknown, includeBadRequest = false): 
   return /(?:404|405|not found|unsupported|unknown channel)/i.test(getErrorMessage(error));
 };
 
+export type ShowModelsOptions = {
+  silent?: boolean;
+};
+
 export type UseAuthFilesModelsResult = {
   modelsModalOpen: boolean;
   modelsLoading: boolean;
   modelsRefreshing: boolean;
+  modelsLoaded: boolean;
   modelsList: AuthFileModelItem[];
   modelDefinitions: AuthFileModelItem[];
   modelDefinitionsLoading: boolean;
   modelDefinitionsError: ModelDefinitionsError;
   modelsFileName: string;
   modelsFileType: string;
-  modelsSelectionKey: string;
+  modelsTargetKey: string;
   modelsError: ModelsError;
-  showModels: (item: AuthFileItem) => Promise<void>;
-  refreshModels: (item?: AuthFileItem) => Promise<void>;
+  showModels: (item: AuthFileItem, options?: ShowModelsOptions) => Promise<void>;
+  refreshModels: (item?: AuthFileItem, options?: ShowModelsOptions) => Promise<void>;
   invalidateModels: (item: AuthFileItem) => void;
   closeModelsModal: () => void;
 };
@@ -50,8 +55,15 @@ type CurrentModelsTarget = {
   item: AuthFileItem;
 };
 
-const getScopedModelsKey = (connectionKey: string, item: AuthFileItem): string =>
-  `${connectionKey}\u0000${getAuthFileSelectionKey(item)}`;
+const getModelsSelector = (item: AuthFileItem) => getAuthFilePatchTarget(item).runtimeId || item.name;
+const getModelsProvider = (item: AuthFileItem) =>
+  normalizeProviderKey(String(item.type ?? item.provider ?? ''));
+
+export const getAuthFileModelsTargetKey = (item: AuthFileItem): string =>
+  JSON.stringify([getAuthFileSelectionKey(item), getModelsProvider(item), getModelsSelector(item)]);
+
+const getScopedModelsKey = (connectionKey: string, item: AuthFileItem) =>
+  `${connectionKey}\u0000${getAuthFileModelsTargetKey(item)}`;
 
 const getScopedDefinitionsKey = (connectionKey: string, channel: string): string =>
   `${connectionKey}\u0000${channel}`;
@@ -68,13 +80,14 @@ export function useAuthFilesModels(
   const [modelsModalOpen, setModelsModalOpen] = useState(false);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsRefreshing, setModelsRefreshing] = useState(false);
+  const [modelsLoaded, setModelsLoaded] = useState(false);
   const [modelsList, setModelsList] = useState<AuthFileModelItem[]>([]);
   const [modelDefinitions, setModelDefinitions] = useState<AuthFileModelItem[]>([]);
   const [modelDefinitionsLoading, setModelDefinitionsLoading] = useState(false);
   const [modelDefinitionsError, setModelDefinitionsError] = useState<ModelDefinitionsError>(null);
   const [modelsFileName, setModelsFileName] = useState('');
   const [modelsFileType, setModelsFileType] = useState('');
-  const [modelsSelectionKey, setModelsSelectionKey] = useState('');
+  const [modelsTargetKey, setModelsTargetKey] = useState('');
   const [modelsConnectionKey, setModelsConnectionKey] = useState(normalizedConnectionKey);
   const [modelsError, setModelsError] = useState<ModelsError>(null);
   const modelsCacheRef = useRef<Map<string, AuthFileModelItem[]>>(new Map());
@@ -86,20 +99,21 @@ export function useAuthFilesModels(
   useEffect(() => {
     let cancelled = false;
     connectionKeyRef.current = normalizedConnectionKey;
-    requestIdRef.current += 1;
+    const resetRequestId = ++requestIdRef.current;
     currentItemRef.current = null;
     queueMicrotask(() => {
-      if (cancelled) return;
+      if (cancelled || requestIdRef.current !== resetRequestId) return;
       setModelsModalOpen(false);
       setModelsLoading(false);
       setModelsRefreshing(false);
+      setModelsLoaded(false);
       setModelsList([]);
       setModelDefinitions([]);
       setModelDefinitionsLoading(false);
       setModelDefinitionsError(null);
       setModelsFileName('');
       setModelsFileType('');
-      setModelsSelectionKey('');
+      setModelsTargetKey('');
       setModelsConnectionKey(normalizedConnectionKey);
       setModelsError(null);
     });
@@ -113,15 +127,13 @@ export function useAuthFilesModels(
   }, []);
 
   const loadModels = useCallback(
-    async (item: AuthFileItem, force: boolean) => {
+    async (item: AuthFileItem, force: boolean, options?: ShowModelsOptions) => {
       const requestId = requestIdRef.current + 1;
       requestIdRef.current = requestId;
       const requestConnectionKey = normalizedConnectionKey;
-      const selectionKey = getAuthFileSelectionKey(item);
       const cacheKey = getScopedModelsKey(requestConnectionKey, item);
-      const patchTarget = getAuthFilePatchTarget(item);
-      const selector = String(patchTarget.runtimeId ?? '').trim() || item.name;
-      const provider = normalizeProviderKey(String(item.type ?? item.provider ?? ''));
+      const selector = getModelsSelector(item);
+      const provider = getModelsProvider(item);
       // CPA runtime identifies Gemini OAuth credentials as `gemini-cli`, while
       // the static model-definition endpoint exposes that catalog as `gemini`.
       const definitionsChannel = provider === 'gemini-cli' ? 'gemini' : provider;
@@ -130,11 +142,12 @@ export function useAuthFilesModels(
         : '';
       currentItemRef.current = { connectionKey: requestConnectionKey, item };
       setModelsConnectionKey(requestConnectionKey);
-      setModelsSelectionKey(selectionKey);
+      setModelsTargetKey(getAuthFileModelsTargetKey(item));
       setModelsFileName(item.name);
       setModelsFileType(provider);
       setModelsError(null);
-      setModelsModalOpen(true);
+      const silent = options?.silent === true;
+      setModelsModalOpen(!silent);
       setModelsRefreshing(force);
 
       const cachedModels = modelsCacheRef.current.get(cacheKey);
@@ -144,10 +157,9 @@ export function useAuthFilesModels(
       const shouldLoadModels = force || staleModelsRef.current.has(cacheKey) || !cachedModels;
       const shouldLoadDefinitions = Boolean(definitionsChannel) && (force || !cachedDefinitions);
 
-      if (cachedModels) setModelsList(cachedModels);
-      else setModelsList([]);
-      if (cachedDefinitions) setModelDefinitions(cachedDefinitions);
-      else setModelDefinitions([]);
+      setModelsList(cachedModels ?? []);
+      setModelsLoaded(cachedModels !== undefined);
+      setModelDefinitions(cachedDefinitions ?? []);
 
       setModelsLoading(shouldLoadModels);
       setModelDefinitionsLoading(shouldLoadDefinitions);
@@ -178,16 +190,19 @@ export function useAuthFilesModels(
         modelsCacheRef.current.set(cacheKey, modelsResult.value);
         staleModelsRef.current.delete(cacheKey);
         setModelsList(modelsResult.value);
+        setModelsLoaded(true);
       } else {
         const errorMessage = getErrorMessage(modelsResult.reason);
         if (isUnsupportedEndpointError(modelsResult.reason)) {
           setModelsError('unsupported');
         } else {
           setModelsError('failed');
-          showNotification(
-            `${t('notification.load_failed')}: ${errorMessage || t('common.unknown_error')}`,
-            'error'
-          );
+          if (!silent) {
+            showNotification(
+              `${t('notification.load_failed')}: ${errorMessage || t('common.unknown_error')}`,
+              'error'
+            );
+          }
         }
       }
 
@@ -202,7 +217,7 @@ export function useAuthFilesModels(
         );
       }
 
-      if (force && modelsRequestSucceeded) {
+      if (force && modelsRequestSucceeded && !silent) {
         if (
           definitionsResult.status === 'rejected' &&
           !isUnsupportedEndpointError(definitionsResult.reason, true)
@@ -227,20 +242,20 @@ export function useAuthFilesModels(
   );
 
   const showModels = useCallback(
-    async (item: AuthFileItem) => {
-      await loadModels(item, false);
+    async (item: AuthFileItem, options?: ShowModelsOptions) => {
+      await loadModels(item, false, options);
     },
     [loadModels]
   );
 
   const refreshModels = useCallback(
-    async (item?: AuthFileItem) => {
+    async (item?: AuthFileItem, options?: ShowModelsOptions) => {
       const currentTarget = currentItemRef.current;
       const target =
         item ??
         (currentTarget?.connectionKey === normalizedConnectionKey ? currentTarget.item : null);
       if (!target) return;
-      await loadModels(target, true);
+      await loadModels(target, true, options);
     },
     [loadModels, normalizedConnectionKey]
   );
@@ -258,13 +273,14 @@ export function useAuthFilesModels(
     modelsModalOpen: hasCurrentConnection && modelsModalOpen,
     modelsLoading: hasCurrentConnection && modelsLoading,
     modelsRefreshing: hasCurrentConnection && modelsRefreshing,
+    modelsLoaded: hasCurrentConnection && modelsLoaded,
     modelsList: hasCurrentConnection ? modelsList : [],
     modelDefinitions: hasCurrentConnection ? modelDefinitions : [],
     modelDefinitionsLoading: hasCurrentConnection && modelDefinitionsLoading,
     modelDefinitionsError: hasCurrentConnection ? modelDefinitionsError : null,
     modelsFileName: hasCurrentConnection ? modelsFileName : '',
     modelsFileType: hasCurrentConnection ? modelsFileType : '',
-    modelsSelectionKey: hasCurrentConnection ? modelsSelectionKey : '',
+    modelsTargetKey: hasCurrentConnection ? modelsTargetKey : '',
     modelsError: hasCurrentConnection ? modelsError : null,
     showModels,
     refreshModels,

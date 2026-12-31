@@ -9,7 +9,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
+	collectorservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	_ "modernc.org/sqlite"
 )
@@ -53,6 +56,9 @@ func TestRunStoresFreshConnectionEncryptedWithoutLeakingSecret(t *testing.T) {
 
 	requireRawSettingEncrypted(t, dbPath, "manager_config_v1")
 	requireRawSettingEncrypted(t, dbPath, "setup")
+	if revision := rawSettingValue(t, dbPath, "cpa_connection_revision_v1"); len(revision) != 32 {
+		t.Fatal("offline import did not commit an opaque revision")
+	}
 	cfg, setup := loadProtectedConnections(t, dbPath, dataKeyPath)
 	if cfg.CPAConnection.CPABaseURL != testCPABaseURL || cfg.CPAConnection.ManagementKey != testCPAManagementKey {
 		t.Fatalf("stored manager config = %#v", cfg.CPAConnection)
@@ -68,6 +74,7 @@ func TestRunIsIdempotentAndPreservesExistingManagerSettings(t *testing.T) {
 	dbPath := filepath.Join(dir, "usage.sqlite")
 	dataKeyPath := filepath.Join(dir, "data.key")
 	runStoreCommand(t, dbPath, dataKeyPath, testCPABaseURL, testCPAManagementKey)
+	beforeRevision := rawSettingValue(t, dbPath, "cpa_connection_revision_v1")
 
 	dataKey, _, err := security.LoadOrCreateDataKey("", dataKeyPath)
 	if err != nil {
@@ -97,6 +104,9 @@ func TestRunIsIdempotentAndPreservesExistingManagerSettings(t *testing.T) {
 	}
 
 	runStoreCommand(t, dbPath, dataKeyPath, testCPABaseURL+"/", testCPAManagementKey)
+	if after := rawSettingValue(t, dbPath, "cpa_connection_revision_v1"); after != beforeRevision {
+		t.Fatal("idempotent offline import after store restart rotated revision")
+	}
 	stored, _ := loadProtectedConnections(t, dbPath, dataKeyPath)
 	if stored.Collector.BatchSize != 321 || stored.Collector.QueryLimit != 65432 {
 		t.Fatalf("customized manager settings were overwritten: %#v", stored.Collector)
@@ -392,6 +402,7 @@ func TestRunRollsBackManagerConfigWhenLegacySetupWriteFails(t *testing.T) {
 	runStoreCommand(t, dbPath, dataKeyPath, testCPABaseURL, testCPAManagementKey)
 	beforeManagerConfig := rawSettingValue(t, dbPath, "manager_config_v1")
 	beforeSetup := rawSettingValue(t, dbPath, "setup")
+	beforeRevision := rawSettingValue(t, dbPath, "cpa_connection_revision_v1")
 	execSQLiteStatements(t, dbPath,
 		`create trigger block_setup_insert before insert on settings
 		 when new.key = 'setup' begin select raise(abort, 'setup write blocked'); end`,
@@ -415,6 +426,9 @@ func TestRunRollsBackManagerConfigWhenLegacySetupWriteFails(t *testing.T) {
 	}
 	if got := rawSettingValue(t, dbPath, "setup"); got != beforeSetup {
 		t.Fatal("setup changed despite transaction rollback")
+	}
+	if got := rawSettingValue(t, dbPath, "cpa_connection_revision_v1"); got != beforeRevision {
+		t.Fatal("revision changed despite offline import rollback")
 	}
 }
 
@@ -1217,6 +1231,85 @@ func TestRunRepairConflictRejectsMissingKeyFileWithoutTouchingState(t *testing.T
 	if got := rawSettingValue(t, dbPath, "setup"); got != beforeSetup {
 		t.Fatal("setup changed despite rejected repair")
 	}
+}
+
+func TestRunPreservesImplicitTLSSkipVerifyOnSetupOnlyAndSparseRows(t *testing.T) {
+	t.Run("setup-only 1.x row with USAGE_RESP_TLS_SKIP_VERIFY=true stays sparse", func(t *testing.T) {
+		clearConnectionEnvironment(t)
+		t.Setenv("USAGE_RESP_TLS_SKIP_VERIFY", "true")
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "usage.sqlite")
+		dataKeyPath := filepath.Join(dir, "data.key")
+
+		legacy, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatalf("open legacy store: %v", err)
+		}
+		if err := legacy.SaveSetup(context.Background(), store.Setup{
+			CPAUpstreamURL: testCPABaseURL,
+			ManagementKey:  testCPAManagementKey,
+			Queue:          "legacy-q",
+			PopSide:        "left",
+		}); err != nil {
+			_ = legacy.Close()
+			t.Fatalf("seed legacy setup: %v", err)
+		}
+		if err := legacy.Close(); err != nil {
+			t.Fatalf("close legacy store: %v", err)
+		}
+
+		runStoreCommand(t, dbPath, dataKeyPath, testCPABaseURL, testCPAManagementKey)
+		raw := rawSettingValue(t, dbPath, "manager_config_v1")
+		if strings.Contains(raw, `"tlsSkipVerify"`) {
+			t.Fatalf("store-cpa-connection materialized tlsSkipVerify on setup-only DB: %s", raw)
+		}
+		stored, _ := loadProtectedConnections(t, dbPath, dataKeyPath)
+		if stored.Collector.TLSSkipVerifyExplicit {
+			t.Fatalf("stored Collector.TLSSkipVerifyExplicit = true, want false: %#v", stored.Collector)
+		}
+		rtCfg := collectorservice.RuntimeConfigFromManagerConfigWithFallback(stored, config.Config{TLSSkipVerify: true})
+		if !rtCfg.TLSSkipVerify || rtCfg.Queue != "legacy-q" {
+			t.Fatalf("RuntimeConfigFromManagerConfigWithFallback = %#v, want TLSSkipVerify=true Queue=legacy-q", rtCfg)
+		}
+	})
+
+	t.Run("sparse manager_config_v1 without tlsSkipVerify stays sparse across handoff", func(t *testing.T) {
+		clearConnectionEnvironment(t)
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "usage.sqlite")
+		dataKeyPath := filepath.Join(dir, "data.key")
+
+		st, err := openProtectedStoreForTest(t, dbPath, dataKeyPath)
+		if err != nil {
+			t.Fatalf("open protected store: %v", err)
+		}
+		queue := "sparse-queue"
+		if _, err := st.PatchManagerCollectorConfig(context.Background(), store.ManagerCollectorPatch{Queue: &queue}); err != nil {
+			_ = st.Close()
+			t.Fatalf("seed sparse manager_config_v1: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("close protected store: %v", err)
+		}
+
+		runStoreCommand(t, dbPath, dataKeyPath, testCPABaseURL, testCPAManagementKey)
+		raw := rawSettingValue(t, dbPath, "manager_config_v1")
+		if strings.Contains(raw, `"tlsSkipVerify"`) {
+			t.Fatalf("store-cpa-connection materialized tlsSkipVerify on sparse row: %s", raw)
+		}
+		reopened, err := openProtectedStoreForTest(t, dbPath, dataKeyPath)
+		if err != nil {
+			t.Fatalf("reopen protected store: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		resolved, _, _, err := managerconfig.New(config.Config{TLSSkipVerify: true}, reopened, nil).ResolveManagerConfigWithSource(context.Background())
+		if err != nil {
+			t.Fatalf("ResolveManagerConfigWithSource: %v", err)
+		}
+		if !resolved.Collector.TLSSkipVerify || resolved.Collector.Queue != "sparse-queue" {
+			t.Fatalf("resolved Collector after sparse handoff = %#v, want TLSSkipVerify=true Queue=sparse-queue", resolved.Collector)
+		}
+	})
 }
 
 func openProtectedStoreForTest(t *testing.T, dbPath string, dataKeyPath string) (*store.Store, error) {

@@ -1,10 +1,10 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { SharedKeysCard } from './SharedKeysCard';
-import { isDemoMode } from '@/features/demo/demoMode';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
 import { usageServiceApi, type ApiKeyAlias } from '@/services/api/usageService';
+import { invalidateApiKeyCaches } from '@/services/cache/swrInvalidation';
 import { useAuthStore, useNotificationStore } from '@/stores';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { copyToClipboard } from '@/utils/clipboard';
@@ -322,6 +322,7 @@ export const ApiKeysCardEditor = memo(function ApiKeysCardEditor({
     );
     setAliasesAvailable(true);
     setApiKeyAliases(Array.isArray(response.items) ? response.items : []);
+    invalidateApiKeyCaches();
   };
 
   const deleteAliasForHash = async (apiKeyHash: string) => {
@@ -334,6 +335,7 @@ export const ApiKeysCardEditor = memo(function ApiKeysCardEditor({
     setApiKeyAliases((previous) =>
       previous.filter((item) => item.apiKeyHash.toLowerCase() !== apiKeyHash.toLowerCase())
     );
+    invalidateApiKeyCaches();
   };
 
   const getAliasErrorMessage = (error: unknown) => {
@@ -842,7 +844,7 @@ export const ApiKeysCardEditor = memo(function ApiKeysCardEditor({
         <div className="hint">{t('config_management.visual.api_keys.alias_unavailable')}</div>
       ) : null}
 
-      {managerHostedPanel && featureAvailability.managerServiceAvailable && !isDemoMode() && (
+      {managerHostedPanel && featureAvailability.managerServiceAvailable && (
         <SharedKeysCard serviceBase={featureAvailability.managerServiceBase} disabled={disabled} />
       )}
       <Modal

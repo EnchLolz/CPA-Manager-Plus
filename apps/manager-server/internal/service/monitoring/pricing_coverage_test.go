@@ -1283,3 +1283,60 @@ func TestAnalyticsStandaloneAccountStatsRetainedEdgeIncompleteFailsClosed(t *tes
 		t.Fatalf("retained_edge_incomplete must fail closed without degradation: accounts=%#v coverage=%#v", got.AccountStats, got.Coverage)
 	}
 }
+
+func TestAnalyticsPricingDegradationPreservesUpgradeIncompleteDayMarks(t *testing.T) {
+	db, sqlDB, fromMS := modelIdentityMismatchFixture(t)
+	ctx := context.Background()
+	hour := time.Hour.Milliseconds()
+
+	if _, err := sqlDB.ExecContext(ctx, `insert into usage_coverage_incomplete_days
+		(day, reason, source, recorded_at_ms) values ('2026-07-02', 'reconcile_mismatch', 'upgrade_reconcile', 1)`); err != nil {
+		t.Fatalf("mark incomplete day: %v", err)
+	}
+
+	req := Request{
+		FromMS:   fromMS,
+		ToMS:     fromMS + hour,
+		NowMS:    fromMS + hour,
+		TimeZone: "UTC",
+		Include: Include{
+			Summary:     true,
+			ModelStats:  true,
+			Granularity: "hour",
+		},
+	}
+
+	healthy, err := New(db, true).Analytics(ctx, req)
+	if err != nil {
+		t.Fatalf("healthy marked-day analytics failed: %v", err)
+	}
+	if healthy.Summary == nil || healthy.Summary.TotalCost <= 0 {
+		t.Fatalf("expected healthy cost on marked day: %#v", healthy.Summary)
+	}
+	if healthy.Coverage == nil || healthy.Coverage.RawComplete || !healthy.Coverage.Incomplete ||
+		len(healthy.Coverage.IncompleteDays) != 1 || healthy.Coverage.IncompleteDays[0].Day != "2026-07-02" ||
+		healthy.Coverage.PricingUnavailable {
+		t.Fatalf("unexpected healthy marked-day coverage: %#v", healthy.Coverage)
+	}
+
+	if _, err := sqlDB.ExecContext(
+		ctx,
+		`update usage_hourly_aggregate_v1 set model = 'gpt-5.6-sol-tw', billing_model = 'gpt-5.6-sol-tw' where bucket_ms = ?`,
+		fromMS,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	degraded, err := New(db, true).Analytics(ctx, req)
+	if err != nil {
+		t.Fatalf("degraded marked-day analytics failed: %v", err)
+	}
+	if degraded.Summary == nil || degraded.Summary.TotalCalls != 1 || degraded.Summary.TotalCost != 0 {
+		t.Fatalf("unexpected degraded marked-day summary: %#v", degraded.Summary)
+	}
+	if degraded.Coverage == nil || degraded.Coverage.RawComplete || !degraded.Coverage.Incomplete ||
+		len(degraded.Coverage.IncompleteDays) != 1 || degraded.Coverage.IncompleteDays[0].Day != "2026-07-02" ||
+		!degraded.Coverage.PricingUnavailable || degraded.Coverage.PricingDegradedReason != "model_identity_mismatch" {
+		t.Fatalf("unexpected degraded marked-day coverage: %#v", degraded.Coverage)
+	}
+}

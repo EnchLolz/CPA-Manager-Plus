@@ -8,21 +8,24 @@ import type { QuotaAccountDisplayMode } from '@/components/quota/quotaDisplay';
 
 export type AccountOperationalFilter = 'all' | 'reauth' | 'cooldown' | 'automation' | 'recovered';
 export type AccountsLayoutMode = 'table' | 'grid';
+export type AccountsOauthViewMode = 'list' | 'diagram';
 
 export interface AccountsWorkspaceUiState {
   search: string;
   providerFilter: string;
   statusFilter: AccountStatusFilter;
-  planFilter: string;
+  planFilter: string[];
   quotaBandFilter: AccountQuotaBand;
   operationalFilter: AccountOperationalFilter;
   accountSort: AccountRowSort;
   pageSize: number;
   accountDisplayMode: QuotaAccountDisplayMode;
   layoutMode: AccountsLayoutMode;
+  oauthViewMode: AccountsOauthViewMode;
 }
 
-const STORAGE_KEY = 'cpa_manager_accounts_workspace_ui_v1';
+const STORAGE_KEY = 'cpamp_accounts_workspace_ui_v1';
+const LEGACY_STORAGE_KEY = 'cpa_manager_accounts_workspace_ui_v1';
 const PAGE_SIZES = new Set([10, 20, 50]);
 const SORT_KEYS = new Set([
   'default',
@@ -45,17 +48,43 @@ export const DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE: AccountsWorkspaceUiState = {
   search: '',
   providerFilter: 'all',
   statusFilter: 'all',
-  planFilter: 'all',
+  planFilter: [],
   quotaBandFilter: 'all',
   operationalFilter: 'all',
   accountSort: { key: 'recent', direction: 'desc' },
   pageSize: 10,
   accountDisplayMode: 'full',
   layoutMode: 'table',
+  oauthViewMode: 'list',
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+export const normalizePlanFilterList = (value: unknown): string[] => {
+  const rawItems: string[] = [];
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string') {
+        rawItems.push(...item.split(','));
+      }
+    }
+  } else if (typeof value === 'string') {
+    rawItems.push(...value.split(','));
+  } else {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of rawItems) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'all' || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+};
 
 export const normalizeAccountsWorkspaceUiState = (value: unknown): AccountsWorkspaceUiState => {
   if (!isRecord(value)) return DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE;
@@ -77,8 +106,7 @@ export const normalizeAccountsWorkspaceUiState = (value: unknown): AccountsWorks
     statusFilter: STATUS_FILTERS.has(String(value.statusFilter) as AccountStatusFilter)
       ? (String(value.statusFilter) as AccountStatusFilter)
       : 'all',
-    planFilter:
-      typeof value.planFilter === 'string' && value.planFilter.trim() ? value.planFilter : 'all',
+    planFilter: normalizePlanFilterList(value.planFilter),
     quotaBandFilter: QUOTA_BANDS.has(String(value.quotaBandFilter))
       ? (String(value.quotaBandFilter) as AccountQuotaBand)
       : 'all',
@@ -89,15 +117,26 @@ export const normalizeAccountsWorkspaceUiState = (value: unknown): AccountsWorks
     pageSize: PAGE_SIZES.has(pageSize) ? pageSize : 10,
     accountDisplayMode: value.accountDisplayMode === 'masked' ? 'masked' : 'full',
     layoutMode: value.layoutMode === 'grid' ? 'grid' : 'table',
+    oauthViewMode: value.oauthViewMode === 'diagram' ? 'diagram' : 'list',
   };
 };
 
+const getStorage = (): Storage | null => {
+  try {
+    if (typeof window === 'undefined') return null;
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+};
+
 export const readAccountsWorkspaceUiState = (): AccountsWorkspaceUiState => {
-  if (typeof window === 'undefined' || !window.localStorage) {
+  const storage = getStorage();
+  if (!storage) {
     return DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE;
   }
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = storage.getItem(STORAGE_KEY) ?? storage.getItem(LEGACY_STORAGE_KEY);
     return raw
       ? normalizeAccountsWorkspaceUiState(JSON.parse(raw) as unknown)
       : DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE;
@@ -107,9 +146,10 @@ export const readAccountsWorkspaceUiState = (): AccountsWorkspaceUiState => {
 };
 
 export const writeAccountsWorkspaceUiState = (state: AccountsWorkspaceUiState): void => {
-  if (typeof window === 'undefined' || !window.localStorage) return;
+  const storage = getStorage();
+  if (!storage) return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    storage.setItem(STORAGE_KEY, JSON.stringify(normalizeAccountsWorkspaceUiState(state)));
   } catch {
     // UI preferences are best-effort only.
   }

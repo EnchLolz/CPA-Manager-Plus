@@ -631,3 +631,40 @@ func BenchmarkCostForModelWithExplicitServiceTier(b *testing.B) {
 		b.Fatal("cost = 0")
 	}
 }
+
+func TestGeminiReasoningTokensBilledAtOutputRate(t *testing.T) {
+	prices := map[string]model.ModelPrice{
+		"gemini-2.5-pro":    {Prompt: 1.25, Completion: 10.0, Cache: 0.3125},
+		"gpt-5.5":           {Prompt: 5.0, Completion: 30.0, Cache: 0.5},
+		"claude-sonnet-4-5": {Prompt: 3.0, Completion: 15.0, CacheRead: 0.3, CacheCreation: 3.75},
+	}
+	geminiCost := CostForModel("gemini-2.5-pro", ModelTokens{
+		InputTokens:     1_000_000,
+		OutputTokens:    500_000,
+		ReasoningTokens: 500_000,
+	}, prices)
+	// 1M * 1.25 + (0.5M + 0.5M) * 10.0 = 11.25
+	if math.Abs(geminiCost-11.25) > 0.000001 {
+		t.Fatalf("gemini cost = %v, want 11.25", geminiCost)
+	}
+
+	gptCost := CostForModel("gpt-5.5", ModelTokens{
+		InputTokens:     1_000_000,
+		OutputTokens:    500_000,
+		ReasoningTokens: 500_000,
+	}, prices)
+	// 1M * 5.0 + 0.5M * 30.0 = 20.0 (reasoning already included in output)
+	if math.Abs(gptCost-20.0) > 0.000001 {
+		t.Fatalf("gpt cost = %v, want 20.0", gptCost)
+	}
+
+	claudeCost := CostForModel("claude-sonnet-4-5", ModelTokens{
+		InputTokens:     1_000_000,
+		OutputTokens:    500_000,
+		ReasoningTokens: 500_000,
+	}, prices)
+	// 1M * 3.0 + 0.5M * 15.0 = 10.5 (reasoning already included in output)
+	if math.Abs(claudeCost-10.5) > 0.000001 {
+		t.Fatalf("claude cost = %v, want 10.5", claudeCost)
+	}
+}

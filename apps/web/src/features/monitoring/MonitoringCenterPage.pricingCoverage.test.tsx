@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { MonitoringAnalyticsCoverage } from '@/services/api/usageService';
 import { MonitoringCenterPage } from './MonitoringCenterPage';
 
 (
@@ -9,7 +10,7 @@ import { MonitoringCenterPage } from './MonitoringCenterPage';
 
 const mocks = vi.hoisted(() => ({
   coverage: {
-    scope: 'time_range' as const,
+    scope: 'time_range',
     mode: 'mixed' as const,
     raw_complete: true,
     core_aggregate_used: true,
@@ -24,7 +25,7 @@ const mocks = vi.hoisted(() => ({
     pricing_affected_from_ms: Date.UTC(2026, 6, 2, 1, 0, 0),
     pricing_affected_to_ms: Date.UTC(2026, 6, 2, 2, 0, 0),
     pricing_affected_models: ['gpt-5.6-sol', 'gpt-5.6-sol-tw'],
-  },
+  } as MonitoringAnalyticsCoverage,
 }));
 
 vi.mock('react-router-dom', () => ({
@@ -32,6 +33,7 @@ vi.mock('react-router-dom', () => ({
     <a href={typeof to === 'string' ? to : ''}>{children}</a>
   ),
   useLocation: () => ({ pathname: '/monitoring', search: '', hash: '', state: null, key: 'test' }),
+  useNavigate: () => vi.fn(),
 }));
 
 vi.mock('react-i18next', () => ({
@@ -45,7 +47,7 @@ vi.mock('react-i18next', () => ({
 vi.mock('@/stores', () => ({
   useAuthStore: (selector: (state: Record<string, unknown>) => unknown) =>
     selector({
-      apiBase: 'http://cpa-a.local:8317',
+      apiBase: '/console/api/v2/cpamp',
       managementKey: 'manager-key-a',
       connectionStatus: 'connected',
     }),
@@ -58,21 +60,27 @@ vi.mock('@/stores', () => ({
       antigravityQuota: {},
       claudeQuota: {},
       codexQuota: {},
-      devinQuota: {},
       kimiQuota: {},
+      genericQuota: {},
       xaiQuota: {},
       setAntigravityQuota: vi.fn(),
       setClaudeQuota: vi.fn(),
       setCodexQuota: vi.fn(),
-      setDevinQuota: vi.fn(),
       setKimiQuota: vi.fn(),
       setXaiQuota: vi.fn(),
+      setGenericQuota: vi.fn(),
     }),
 }));
 
 vi.mock('@/stores/useUsageHeaderSnapshotStore', () => ({
   useUsageHeaderSnapshotStore: (selector: (state: Record<string, unknown>) => unknown) =>
     selector({ items: [], generatedAtMs: 0 }),
+}));
+
+vi.mock('@/stores/useAccountCredentialMutationRevisionStore', () => ({
+  useAccountCredentialMutationRevisionStore: (
+    selector: (state: Record<string, unknown>) => unknown
+  ) => selector({ events: [] }),
 }));
 
 vi.mock('@/features/monitoring/hooks/useHeaderSnapshotsLoader', () => ({
@@ -97,28 +105,46 @@ vi.mock('@/hooks/useRequestMonitoringAvailability', () => ({
   }),
 }));
 
+vi.mock('@/hooks/useRequestMonitoringSwitch', () => ({
+  useRequestMonitoringSwitch: () => ({
+    enabling: false,
+    failed: false,
+    enableRequestMonitoring: vi.fn(async () => true),
+  }),
+}));
+
 vi.mock('@/components/common/PageTransitionLayer', () => ({
   usePageTransitionLayer: () => null,
 }));
 
-vi.mock('@/components/common/useDatabaseMaintenance', () => ({
-  useDatabaseMaintenance: () => ({ status: null }),
-}));
+vi.mock('@/components/common/useDatabaseMaintenance', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    useDatabaseMaintenance: () => ({ status: null }),
+  };
+});
 
-vi.mock('@/features/monitoring/hooks/useUsageData', () => ({
-  useUsageData: () => ({
-    loading: false,
-    error: '',
-    modelPrices: {
-      'gpt-5': { prompt: 10, completion: 20, cache: 1 },
-    },
-    apiKeyAliases: {},
-    loadApiKeyAliases: vi.fn(async () => undefined),
-    exportUsage: vi.fn(),
-    importUsage: vi.fn(),
-    cancelUsageImport: vi.fn(),
-  }),
-}));
+vi.mock('@/entities/monitoring', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/entities/monitoring')>();
+  return {
+    ...actual,
+    useUsageData: () => ({
+      loading: false,
+      error: '',
+      modelPrices: {
+        'gpt-5': { prompt: 10, completion: 20, cache: 1 },
+      },
+      apiKeyAliases: [],
+      apiKeyAliasesLoaded: true,
+      apiKeyAliasesError: false,
+      loadApiKeyAliases: vi.fn(async () => undefined),
+      exportUsage: vi.fn(),
+      importUsage: vi.fn(),
+      cancelUsageImport: vi.fn(),
+    }),
+  };
+});
 
 vi.mock('@/features/monitoring/hooks/useMonitoringData', () => {
   const accountRows = [
@@ -367,5 +393,93 @@ describe('MonitoringCenterPage pricing coverage degradation', () => {
     expect(realtimeText).toContain('—');
     expect(realtimeText).not.toContain('$0.420');
     expect(realtimeText).not.toContain('$0.00');
+  });
+
+  it('renders permanent incomplete-day warning on healthy pricing responses without deletions', async () => {
+    const originalCoverage = mocks.coverage;
+    mocks.coverage = {
+      scope: 'time_range',
+      mode: 'raw',
+      raw_complete: false,
+      core_aggregate_used: false,
+      raw_event_count: 10,
+      raw_deleted_event_count: 0,
+      min_deleted_timestamp_ms: 0,
+      max_deleted_timestamp_ms: 0,
+      fidelity_limitations: [],
+      incomplete: true,
+      incomplete_days: [{ day: '2026-04-02', reason: 'upgrade_partial' }],
+    };
+    try {
+      await act(async () => {
+        renderer = create(<MonitoringCenterPage />);
+      });
+      if (!renderer) throw new Error('renderer not created');
+
+      const text = getText(renderer.root);
+      expect(text).toContain('monitoring.coverage_incomplete_title');
+      expect(text).toContain('monitoring.coverage_incomplete_lower_bound');
+      expect(text).not.toContain('monitoring.pricing_degraded_title');
+      expect(text).not.toContain('monitoring.coverage_warning_title');
+    } finally {
+      mocks.coverage = originalCoverage;
+    }
+  });
+
+  it('uses an isolated monitoring coverage warning dismissal storage key', async () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    const store = new Map<string, string>();
+    store.set('usage.coverage_warning_dismissed', 'true');
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (key: string) => (store.has(key) ? (store.get(key) as string) : null),
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+      },
+    };
+
+    const originalCoverage = mocks.coverage;
+    mocks.coverage = {
+      scope: 'time_range',
+      mode: 'mixed',
+      raw_complete: false,
+      core_aggregate_used: true,
+      raw_event_count: 10,
+      raw_deleted_event_count: 5,
+      min_deleted_timestamp_ms: Date.UTC(2026, 6, 1, 0, 0, 0),
+      max_deleted_timestamp_ms: Date.UTC(2026, 6, 1, 1, 0, 0),
+      fidelity_limitations: [],
+    };
+    try {
+      await act(async () => {
+        renderer = create(<MonitoringCenterPage />);
+      });
+      if (!renderer) throw new Error('renderer not created');
+
+      // Usage Analytics dismissal must NOT hide Monitoring Center's warning.
+      expect(getText(renderer.root)).toContain('monitoring.coverage_warning_title');
+
+      const dismissButton = renderer.root
+        .findAllByType('button')
+        .find((button) => getText(button).includes('monitoring.coverage_warning_dismiss'));
+      expect(dismissButton).toBeDefined();
+      await act(async () => {
+        dismissButton!.props.onClick();
+      });
+
+      expect(store.get('monitoring.coverage_warning_dismissed')).toBe('true');
+      expect(getText(renderer.root)).not.toContain('monitoring.coverage_warning_title');
+    } finally {
+      mocks.coverage = originalCoverage;
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    }
   });
 });

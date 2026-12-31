@@ -15,14 +15,15 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -45,6 +46,11 @@ func newPluginBodyLimitTestServer(t *testing.T) (*Service, *httptest.Server, *at
 	var lastBody atomic.Value
 	var lastInviteOrigin atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"POST","path":"/v0/management/codex-invite/invite"},{"method":"POST","path":"/v0/management/codex-invite/upload"}]}]}`))
+			return
+		}
 		upstreamHits.Add(1)
 		raw, _ := io.ReadAll(r.Body)
 		lastBody.Store(string(raw))
@@ -73,7 +79,8 @@ func newPluginBodyLimitTestServer(t *testing.T) (*Service, *httptest.Server, *at
 	mux.HandleFunc("/v0/management/", func(w http.ResponseWriter, r *http.Request) {
 		svc.ProxyPluginManagementWithCallerAuth(w, r, response.Error)
 	})
-	server := httptest.NewServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(mux))))
+	handler := middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(0, mux))))
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	return svc, server, &upstreamHits, &lastBody, &lastInviteOrigin
 }
@@ -81,24 +88,38 @@ func newPluginBodyLimitTestServer(t *testing.T) (*Service, *httptest.Server, *at
 func TestPluginProxyFastRejectsDeclaredOversizedBodiesWithoutReadingOrForwarding(t *testing.T) {
 	svc, _, upstreamHits, _, _ := newPluginBodyLimitTestServer(t)
 
+	// Missing Fetch Metadata on /v0/resource/plugins/* continues to fail closed at 403 with zero reads.
+	spyNoFetchMeta := &pluginLimitFailOnReadBody{}
+	reqNoFetchMeta := httptest.NewRequest(http.MethodPost, "/v0/resource/plugins/size-probe", spyNoFetchMeta)
+	reqNoFetchMeta.ContentLength = 8 << 20
+	reqNoFetchMeta.Header.Set("Content-Type", "application/json")
+	recNoFetchMeta := httptest.NewRecorder()
+	svc.ProxyPluginResourceWithCallerAuth(recNoFetchMeta, reqNoFetchMeta, response.Error)
+	if recNoFetchMeta.Code != http.StatusForbidden || spyNoFetchMeta.reads.Load() != 0 {
+		t.Fatalf("missing Sec-Fetch-Site = (status=%d, reads=%d), want (403, 0)", recNoFetchMeta.Code, spyNoFetchMeta.reads.Load())
+	}
+
 	cases := []struct {
-		name        string
-		path        string
-		contentType string
-		call        func(w http.ResponseWriter, r *http.Request)
+		name         string
+		path         string
+		contentType  string
+		secFetchSite string
+		call         func(w http.ResponseWriter, r *http.Request)
 	}{
 		{
-			name:        "plugin resource JSON 8MiB Content-Length",
-			path:        "/v0/resource/plugins/size-probe",
-			contentType: "application/json",
+			name:         "plugin resource JSON 8MiB Content-Length with same-origin Fetch Metadata",
+			path:         "/v0/resource/plugins/size-probe",
+			contentType:  "application/json",
+			secFetchSite: "same-origin",
 			call: func(w http.ResponseWriter, r *http.Request) {
 				svc.ProxyPluginResourceWithCallerAuth(w, r, response.Error)
 			},
 		},
 		{
-			name:        "plugin resource binary 8MiB Content-Length",
-			path:        "/v0/resource/plugins/size-probe",
-			contentType: "application/octet-stream",
+			name:         "plugin resource binary 8MiB Content-Length with same-origin Fetch Metadata",
+			path:         "/v0/resource/plugins/size-probe",
+			contentType:  "application/octet-stream",
+			secFetchSite: "same-origin",
 			call: func(w http.ResponseWriter, r *http.Request) {
 				svc.ProxyPluginResourceWithCallerAuth(w, r, response.Error)
 			},
@@ -119,6 +140,9 @@ func TestPluginProxyFastRejectsDeclaredOversizedBodiesWithoutReadingOrForwarding
 			req := httptest.NewRequest(http.MethodPost, tc.path, spy)
 			req.ContentLength = 8 << 20
 			req.Header.Set("Content-Type", tc.contentType)
+			if tc.secFetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+			}
 			rec := httptest.NewRecorder()
 			tc.call(rec, req)
 
@@ -177,14 +201,19 @@ func TestPluginProxyAbortsStalledContentLengthAndChunkedOversizedHTTP11Uploads(t
 	}
 
 	for _, path := range []string{"/v0/resource/plugins/size-probe", "/v0/management/codex-invite/invite"} {
+		extraHeaders := ""
+		if strings.HasPrefix(path, "/v0/resource/plugins/") {
+			extraHeaders = "Sec-Fetch-Site: same-origin\r\n"
+		}
 		stalledPrefix := `{"padding":"` + strings.Repeat("A", 4096)
 		assertPromptAbort(
 			"stalled 8MiB Content-Length on "+path,
 			path,
 			fmt.Sprintf(
-				"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+				"POST %s HTTP/1.1\r\nHost: %s\r\n%sContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
 				path,
 				addr,
+				extraHeaders,
 				8<<20,
 				stalledPrefix,
 			),
@@ -196,9 +225,10 @@ func TestPluginProxyAbortsStalledContentLengthAndChunkedOversizedHTTP11Uploads(t
 			"stalled 256KiB+1 chunked upload on "+path,
 			path,
 			fmt.Sprintf(
-				"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n",
+				"POST %s HTTP/1.1\r\nHost: %s\r\n%sContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n",
 				path,
 				addr,
+				extraHeaders,
 				len(chunkPayload),
 				chunkPayload,
 			),
@@ -219,6 +249,7 @@ func TestPluginProxyPreservesSmallBodiesAndOriginRewritingUnderCap(t *testing.T)
 		t.Fatalf("new resource request: %v", err)
 	}
 	resReq.Header.Set("Content-Type", "application/json")
+	resReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	resReq.Header.Set(codexInviteOriginHeader, "http://client.example:18317")
 	resResp, err := http.DefaultClient.Do(resReq)
 	if err != nil {
@@ -228,8 +259,6 @@ func TestPluginProxyPreservesSmallBodiesAndOriginRewritingUnderCap(t *testing.T)
 	if resResp.StatusCode != http.StatusOK {
 		t.Fatalf("resource status = %d, want 200", resResp.StatusCode)
 	}
-	// Plugin resource routes must pass body through untouched without JSON origin rewriting,
-	// while still rewriting the X-Codex-Invite-Origin request header in Director.
 	if got, _ := lastBody.Load().(string); got != resBody {
 		t.Fatalf("forwarded resource body = %q, want verbatim %q", got, resBody)
 	}
@@ -366,7 +395,7 @@ func TestPluginManagementCallerAuthCapsNonJSONWhileAdminStreamsNonJSONAndHTTP2Re
 		svc.ProxyPluginManagementWithCallerAuth(w, r, response.Error)
 	})
 	var h2Conns atomic.Int32
-	h2Server := httptest.NewUnstartedServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(adminMux))))
+	h2Server := httptest.NewUnstartedServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(0, adminMux)))))
 	h2Server.EnableHTTP2 = true
 	h2Server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
 		if state == http.StateNew {
@@ -426,106 +455,37 @@ func TestPluginManagementCallerAuthCapsNonJSONWhileAdminStreamsNonJSONAndHTTP2Re
 	}
 }
 
-type pluginObservedUpstream struct {
-	body          []byte
-	contentLength int64
-	headerCL      string
-	transferEnc   []string
-	headerTE      string
-	contentType   string
-	trailer       http.Header
-	headerTrailer []string
-	headers       http.Header
+type pluginCapturedUpstreamRequest struct {
+	body             string
+	contentLength    int64
+	transferEncoding []string
+	header           http.Header
 }
 
-type pluginSingleByteReader struct {
-	data []byte
-	off  int
-}
-
-func (r *pluginSingleByteReader) Read(p []byte) (int, error) {
-	if r.off >= len(r.data) {
-		return 0, io.EOF
-	}
-	if len(p) == 0 {
-		return 0, nil
-	}
-	p[0] = r.data[r.off]
-	r.off++
-	if r.off >= len(r.data) {
-		return 1, io.EOF
-	}
-	return 1, nil
-}
-
-func (r *pluginSingleByteReader) Close() error { return nil }
-
-type pluginPeekBudgetReader struct {
-	prefix      []byte
-	prefixOff   int
-	totalServed atomic.Int64
-	maxAllowed  int64
-	totalSize   int64
-}
-
-func (r *pluginPeekBudgetReader) Read(p []byte) (int, error) {
-	served := r.totalServed.Load()
-	if served >= r.totalSize {
-		return 0, io.EOF
-	}
-	if served >= r.maxAllowed {
-		return 0, fmt.Errorf("exceeded peek read budget: served=%d max=%d", served, r.maxAllowed)
-	}
-	if len(p) == 0 {
-		return 0, nil
-	}
-	n := 0
-	if r.prefixOff < len(r.prefix) {
-		n = copy(p, r.prefix[r.prefixOff:])
-		r.prefixOff += n
-	} else {
-		rem := r.totalSize - served
-		if int64(len(p)) < rem {
-			rem = int64(len(p))
-		}
-		for i := int64(0); i < rem; i++ {
-			p[i] = 'X'
-		}
-		n = int(rem)
-	}
-	r.totalServed.Add(int64(n))
-	if r.totalServed.Load() >= r.totalSize {
-		return n, io.EOF
-	}
-	return n, nil
-}
-
-func (r *pluginPeekBudgetReader) Close() error { return nil }
-
-func newPluginDualAuthTestServer(t *testing.T) (*Service, *httptest.Server, string, *atomic.Int32, *atomic.Value) {
+func newPluginAdminAndCallerAuthTestServer(t *testing.T) (*Service, *httptest.Server, string, *atomic.Int32, *atomic.Value) {
 	t.Helper()
 	var upstreamHits atomic.Int32
-	var lastObserved atomic.Value
+	var lastReq atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"POST","path":"/v0/management/codex-invite/invite"},{"method":"POST","path":"/v0/management/codex-invite/upload"}]}]}`))
+			return
+		}
 		upstreamHits.Add(1)
 		raw, _ := io.ReadAll(r.Body)
-		lastObserved.Store(pluginObservedUpstream{
-			body:          raw,
-			contentLength: r.ContentLength,
-			headerCL:      r.Header.Get("Content-Length"),
-			transferEnc:   append([]string(nil), r.TransferEncoding...),
-			headerTE:      r.Header.Get("Transfer-Encoding"),
-			contentType:   r.Header.Get("Content-Type"),
-			trailer:       r.Trailer.Clone(),
-			headerTrailer: append([]string(nil), r.Header.Values("Trailer")...),
-			headers:       r.Header.Clone(),
+		lastReq.Store(pluginCapturedUpstreamRequest{
+			body:             string(raw),
+			contentLength:    r.ContentLength,
+			transferEncoding: append([]string(nil), r.TransferEncoding...),
+			header:           r.Header.Clone(),
 		})
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	t.Cleanup(upstream.Close)
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "plugin-dual-auth.sqlite"))
+	st, err := store.Open(filepath.Join(t.TempDir(), "plugin-admin-caller.sqlite"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -545,114 +505,126 @@ func newPluginDualAuthTestServer(t *testing.T) (*Service, *httptest.Server, stri
 		}
 		svc.ProxyPluginManagementWithCallerAuth(w, r, response.Error)
 	})
-	server := httptest.NewServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(mux))))
+	server := httptest.NewServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(0, mux)))))
 	t.Cleanup(server.Close)
-	return svc, server, upstream.URL, &upstreamHits, &lastObserved
+	return svc, server, upstream.URL, &upstreamHits, &lastReq
 }
 
-func TestPluginManagementRewritesJSONObjectAcrossNonJSONAndOmittedContentTypes(t *testing.T) {
-	_, server, upstreamURL, upstreamHits, lastObserved := newPluginDualAuthTestServer(t)
+type trickleChunkReader struct {
+	chunks [][]byte
+	idx    int
+}
 
-	modes := []struct {
-		name  string
-		admin bool
+func (r *trickleChunkReader) Read(p []byte) (int, error) {
+	if r.idx >= len(r.chunks) {
+		return 0, io.EOF
+	}
+	chunk := r.chunks[r.idx]
+	n := copy(p, chunk)
+	if n < len(chunk) {
+		r.chunks[r.idx] = chunk[n:]
+	} else {
+		r.idx++
+	}
+	return n, nil
+}
+
+func (r *trickleChunkReader) Close() error { return nil }
+
+func TestPluginManagementRewritesNonJSONAndOmittedContentTypeJSONObjectOrigin(t *testing.T) {
+	_, server, upstreamURL, upstreamHits, lastReq := newPluginAdminAndCallerAuthTestServer(t)
+
+	cases := []struct {
+		name        string
+		admin       bool
+		contentType string
 	}{
-		{name: "admin", admin: true},
-		{name: "caller-auth", admin: false},
-	}
-	contentTypes := []string{
-		"text/plain",
-		"text/plain; charset=utf-8",
-		"",
+		{name: "admin text/plain", admin: true, contentType: "text/plain"},
+		{name: "admin omitted Content-Type", admin: true, contentType: ""},
+		{name: "caller-auth text/plain", admin: false, contentType: "text/plain; charset=utf-8"},
+		{name: "caller-auth omitted Content-Type", admin: false, contentType: ""},
 	}
 
-	expectedHits := int32(0)
-	for _, mode := range modes {
-		for _, ct := range contentTypes {
-			t.Run(fmt.Sprintf("%s/ct=%q", mode.name, ct), func(t *testing.T) {
-				req, err := http.NewRequest(
-					http.MethodPost,
-					server.URL+"/v0/management/codex-invite/invite",
-					strings.NewReader(`{"management_origin":"https://untrusted.example","refresh":true}`),
-				)
-				if err != nil {
-					t.Fatalf("new request: %v", err)
-				}
-				if mode.admin {
-					req.Header.Set("X-Admin", "1")
-				}
-				if ct != "" {
-					req.Header.Set("Content-Type", ct)
-				}
-				resp, err := http.DefaultClient.Do(req)
-				if err != nil {
-					t.Fatalf("do request: %v", err)
-				}
-				_, _ = io.Copy(io.Discard, resp.Body)
-				_ = resp.Body.Close()
-				if resp.StatusCode != http.StatusOK {
-					t.Fatalf("status = %d, want 200", resp.StatusCode)
-				}
-				expectedHits++
-				if got := upstreamHits.Load(); got != expectedHits {
-					t.Fatalf("upstreamHits = %d, want %d", got, expectedHits)
-				}
-				obs := lastObserved.Load().(pluginObservedUpstream)
-				var decoded map[string]any
-				if err := json.Unmarshal(obs.body, &decoded); err != nil {
-					t.Fatalf("unmarshal upstream body %q: %v", obs.body, err)
-				}
-				if decoded["management_origin"] != upstreamURL {
-					t.Fatalf("management_origin = %v, want %q", decoded["management_origin"], upstreamURL)
-				}
-				if decoded["refresh"] != true {
-					t.Fatalf("refresh = %v, want true", decoded["refresh"])
-				}
-			})
-		}
-	}
-}
-
-func TestPluginManagementAdminRejectsOversizedNonJSONLabeledJSONObject(t *testing.T) {
-	svc, server, _, upstreamHits, _ := newPluginDualAuthTestServer(t)
-
-	// 1. Declared Content-Length > 256 KiB with leading '{' must reject 413 without reading full body.
-	for _, ct := range []string{"text/plain", ""} {
-		t.Run("declared/"+ct, func(t *testing.T) {
-			budgetBody := &pluginPeekBudgetReader{
-				prefix:     []byte(`{"management_origin":"https://untrusted.example","pad":"`),
-				maxAllowed: 2048,
-				totalSize:  maxPluginManagementOriginBodyBytes + 4096,
-			}
-			req := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", budgetBody)
-			req.ContentLength = maxPluginManagementOriginBodyBytes + 4096
-			if ct != "" {
-				req.Header.Set("Content-Type", ct)
-			}
-			rec := httptest.NewRecorder()
-			svc.ProxyPluginManagement(rec, req, response.Error)
-			if rec.Code != http.StatusRequestEntityTooLarge {
-				t.Fatalf("status = %d, want 413 (body=%s)", rec.Code, rec.Body.String())
-			}
-			if got := budgetBody.totalServed.Load(); got > 2048 {
-				t.Fatalf("served %d bytes before 413, expected bounded peek", got)
-			}
-		})
-	}
-
-	// 2. Streaming chunked > 256 KiB JSON object with non-JSON or omitted Content-Type must reject 413.
-	pad := strings.Repeat("A", int(maxPluginManagementOriginBodyBytes)+64)
-	for _, ct := range []string{"text/plain", ""} {
-		t.Run("chunked/"+ct, func(t *testing.T) {
-			bodyStr := fmt.Sprintf(`{"management_origin":"https://untrusted.example","pad":%q}`, pad)
-			req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", strings.NewReader(bodyStr))
+	var wantHits int32
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"management_origin":"https://untrusted.example","refresh":true}`
+			req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", strings.NewReader(body))
 			if err != nil {
 				t.Fatalf("new request: %v", err)
 			}
-			req.ContentLength = -1
+			if tc.admin {
+				req.Header.Set("X-Admin", "1")
+			}
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			} else {
+				req.Header.Del("Content-Type")
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("do request: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			wantHits++
+			if got := upstreamHits.Load(); got != wantHits {
+				t.Fatalf("upstreamHits = %d, want %d", got, wantHits)
+			}
+			captured, _ := lastReq.Load().(pluginCapturedUpstreamRequest)
+			if strings.Contains(captured.body, "untrusted.example") {
+				t.Fatalf("forwarded body still contains untrusted origin: %q", captured.body)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(captured.body), &decoded); err != nil {
+				t.Fatalf("decode forwarded body: %v (%q)", err, captured.body)
+			}
+			if decoded["management_origin"] != upstreamURL || decoded["refresh"] != true {
+				t.Fatalf("forwarded JSON = %#v, want management_origin=%q and refresh=true", decoded, upstreamURL)
+			}
+		})
+	}
+}
+
+func TestPluginManagementAdminRejectsOversizedNonJSONContentTypeJSONObject(t *testing.T) {
+	svc, server, _, upstreamHits, _ := newPluginAdminAndCallerAuthTestServer(t)
+
+	padding := strings.Repeat("p", int(maxPluginManagementOriginBodyBytes))
+	oversizedJSON := `{"management_origin":"https://untrusted.example","pad":"` + padding + `"}`
+	whitespaceOnly := strings.Repeat(" ", int(maxPluginManagementOriginBodyBytes)+1)
+
+	cases := []struct {
+		name        string
+		contentType string
+		body        string
+		chunked     bool
+	}{
+		{name: "declared Content-Length text/plain JSON", contentType: "text/plain", body: oversizedJSON},
+		{name: "declared Content-Length omitted Content-Type JSON", contentType: "", body: oversizedJSON},
+		{name: "chunked text/plain JSON", contentType: "text/plain", body: oversizedJSON, chunked: true},
+		{name: "chunked omitted Content-Type JSON", contentType: "", body: oversizedJSON, chunked: true},
+		{name: "oversized leading whitespace text/plain", contentType: "text/plain", body: whitespaceOnly},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var reader io.Reader = strings.NewReader(tc.body)
+			if tc.chunked {
+				reader = struct{ io.Reader }{Reader: strings.NewReader(tc.body)}
+			}
+			req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", reader)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
 			req.Header.Set("X-Admin", "1")
-			if ct != "" {
-				req.Header.Set("Content-Type", ct)
+			if tc.chunked {
+				req.ContentLength = -1
+			}
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
 			}
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
@@ -663,174 +635,79 @@ func TestPluginManagementAdminRejectsOversizedNonJSONLabeledJSONObject(t *testin
 			if resp.StatusCode != http.StatusRequestEntityTooLarge {
 				t.Fatalf("status = %d, want 413", resp.StatusCode)
 			}
+			if got := upstreamHits.Load(); got != 0 {
+				t.Fatalf("upstreamHits = %d, want 0", got)
+			}
 		})
 	}
 
-	// 3. Pure leading whitespace exceeding 256 KiB before '{' must reject 413.
-	wsPrefix := strings.Repeat(" ", int(maxPluginManagementOriginBodyBytes)+16) + `{"management_origin":"https://untrusted.example"}`
-	wsReq, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", strings.NewReader(wsPrefix))
-	if err != nil {
-		t.Fatalf("new whitespace request: %v", err)
+	// Fast-reject declared oversized text/plain JSON object after peeking leading '{' without draining full body.
+	target, _ := url.Parse("http://cpa.local:8317")
+	largePrefix := `{"management_origin":"https://untrusted.example"}`
+	trickle := &trickleChunkReader{chunks: [][]byte{[]byte(largePrefix), bytes.Repeat([]byte("z"), 8<<20)}}
+	req := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", trickle)
+	req.ContentLength = 8 << 20
+	req.Header.Set("Content-Type", "text/plain")
+	if err := rewritePluginManagementOriginBody(req, target); !errors.Is(err, errPluginManagementBodyTooLarge) {
+		t.Fatalf("rewritePluginManagementOriginBody() error = %v, want %v", err, errPluginManagementBodyTooLarge)
 	}
-	wsReq.Header.Set("X-Admin", "1")
-	wsResp, err := http.DefaultClient.Do(wsReq)
-	if err != nil {
-		t.Fatalf("do whitespace request: %v", err)
+	if trickle.idx > 1 {
+		t.Fatalf("peeker read chunk index %d, expected fast rejection after first JSON chunk", trickle.idx)
 	}
-	_, _ = io.Copy(io.Discard, wsResp.Body)
-	_ = wsResp.Body.Close()
-	if wsResp.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Fatalf("excess leading whitespace status = %d, want 413", wsResp.StatusCode)
-	}
-
-	if got := upstreamHits.Load(); got != 0 {
-		t.Fatalf("upstreamHits = %d, want 0", got)
-	}
+	_ = svc
 }
 
-func TestPluginManagementAdminStreamsLargeNonJSONUploads(t *testing.T) {
-	_, server, upstreamURL, upstreamHits, lastObserved := newPluginDualAuthTestServer(t)
+func TestPluginManagementAdminStreams512KiBNonJSONUploads(t *testing.T) {
+	_, server, _, upstreamHits, lastReq := newPluginAdminAndCallerAuthTestServer(t)
 
 	const uploadSize = 512 << 10
-	pngPrefix := []byte("\x89PNG\r\n\x1a\n")
-	binaryBody := append(append([]byte(nil), pngPrefix...), bytes.Repeat([]byte("B"), uploadSize-len(pngPrefix))...)
-	multipartBody := append([]byte("------cpampboundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"data.bin\"\r\n\r\n"), bytes.Repeat([]byte("M"), uploadSize-120)...)
-	multipartBody = append(multipartBody, []byte("\r\n------cpampboundary--\r\n")...)
+	buildUpload := func(prefix string, fill byte) string {
+		return prefix + strings.Repeat(string([]byte{fill}), uploadSize-len(prefix))
+	}
 
 	cases := []struct {
-		name          string
-		contentType   string
-		body          []byte
-		chunkedClient bool
-	}{
-		{
-			name:        "512KiB octet-stream",
-			contentType: "application/octet-stream",
-			body:        binaryBody,
-		},
-		{
-			name:        "512KiB multipart form-data",
-			contentType: "multipart/form-data; boundary=----cpampboundary",
-			body:        multipartBody,
-		},
-		{
-			name:          "512KiB chunked octet-stream",
-			contentType:   "application/octet-stream",
-			body:          binaryBody,
-			chunkedClient: true,
-		},
-	}
-
-	for i, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var bodyReader io.Reader = bytes.NewReader(tc.body)
-			if tc.chunkedClient {
-				bodyReader = io.NopCloser(bytes.NewReader(tc.body))
-			}
-			req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/upload", bodyReader)
-			if err != nil {
-				t.Fatalf("new request: %v", err)
-			}
-			if tc.chunkedClient {
-				req.ContentLength = -1
-			}
-			req.Header.Set("X-Admin", "1")
-			req.Header.Set("Content-Type", tc.contentType)
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("do request: %v", err)
-			}
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("status = %d, want 200", resp.StatusCode)
-			}
-			obs := lastObserved.Load().(pluginObservedUpstream)
-			if !bytes.Equal(obs.body, tc.body) {
-				t.Fatalf("forwarded body len = %d, want %d verbatim", len(obs.body), len(tc.body))
-			}
-			if got := upstreamHits.Load(); got != int32(i+1) {
-				t.Fatalf("upstreamHits = %d, want %d", got, i+1)
-			}
-		})
-	}
-
-	// Verify rewritePluginManagementOriginBody only peeks a single chunk and does not buffer 512 KiB.
-	target, err := url.Parse(upstreamURL)
-	if err != nil {
-		t.Fatalf("parse upstream URL: %v", err)
-	}
-	peekSpy := &pluginPeekBudgetReader{
-		prefix:     pngPrefix,
-		maxAllowed: 1024,
-		totalSize:  uploadSize,
-	}
-	peekReq := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/upload", peekSpy)
-	peekReq.ContentLength = uploadSize
-	peekReq.Header.Set("Content-Type", "application/octet-stream")
-	if err := rewritePluginManagementOriginBody(peekReq, target); err != nil {
-		t.Fatalf("rewritePluginManagementOriginBody() error = %v", err)
-	}
-	if got := peekSpy.totalServed.Load(); got > 1024 {
-		t.Fatalf("peek read %d bytes, expected single-chunk peek without buffering", got)
-	}
-	if peekReq.ContentLength != uploadSize {
-		t.Fatalf("ContentLength = %d, want %d preserved", peekReq.ContentLength, uploadSize)
-	}
-	// Allow full body read now that rewritePluginManagementOriginBody has returned.
-	peekSpy.maxAllowed = uploadSize + 1
-	reattached, err := io.ReadAll(peekReq.Body)
-	if err != nil {
-		t.Fatalf("read reattached body: %v", err)
-	}
-	if len(reattached) != uploadSize || !bytes.HasPrefix(reattached, pngPrefix) {
-		t.Fatalf("reattached body len = %d, want %d with PNG header", len(reattached), uploadSize)
-	}
-}
-
-func TestPluginManagementNormalizesBOMAndCaseInsensitiveOriginKey(t *testing.T) {
-	_, server, upstreamURL, upstreamHits, lastObserved := newPluginDualAuthTestServer(t)
-
-	variants := []struct {
 		name        string
-		admin       bool
 		contentType string
 		body        string
+		chunked     bool
 	}{
 		{
-			name:        "admin JSON BOM mixed case",
-			admin:       true,
-			contentType: "application/json",
-			body:        "\xef\xbb\xbf   {\"Management_Origin\":\"https://untrusted.example\",\"keep\":1}",
+			name:        "512 KiB application/octet-stream",
+			contentType: "application/octet-stream",
+			body:        buildUpload("\x89PNG\r\n\x1a\n", 'B'),
 		},
 		{
-			name:        "admin text/plain BOM mixed case",
-			admin:       true,
-			contentType: "text/plain",
-			body:        "\xef\xbb\xbf   {\"Management_Origin\":\"https://untrusted.example\",\"keep\":1}",
+			name:        "512 KiB multipart/form-data",
+			contentType: "multipart/form-data; boundary=cpampboundary",
+			body:        buildUpload("--cpampboundary\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n", 'F'),
 		},
 		{
-			name:        "caller-auth omitted CT whitespace then BOM uppercase",
-			admin:       false,
+			name:        "512 KiB chunked application/octet-stream",
+			contentType: "application/octet-stream",
+			body:        buildUpload("\x89PNG\r\n\x1a\n", 'C'),
+			chunked:     true,
+		},
+		{
+			name:        "512 KiB omitted Content-Type form stream",
 			contentType: "",
-			body:        "  \t\xef\xbb\xbf  {\"MANAGEMENT_ORIGIN\":\"https://untrusted.example\",\"keep\":1}",
-		},
-		{
-			name:        "admin JSON duplicate case-variant keys",
-			admin:       true,
-			contentType: "application/json",
-			body:        `{"management_origin":"https://a.example","Management_Origin":"https://b.example","MANAGEMENT_ORIGIN":"https://c.example","keep":1}`,
+			body:        buildUpload("field=value&data=", 'D'),
 		},
 	}
 
-	for i, tc := range variants {
+	var wantHits int32
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", strings.NewReader(tc.body))
+			var reader io.Reader = strings.NewReader(tc.body)
+			if tc.chunked {
+				reader = struct{ io.Reader }{Reader: strings.NewReader(tc.body)}
+			}
+			req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/upload", reader)
 			if err != nil {
 				t.Fatalf("new request: %v", err)
 			}
-			if tc.admin {
-				req.Header.Set("X-Admin", "1")
+			req.Header.Set("X-Admin", "1")
+			if tc.chunked {
+				req.ContentLength = -1
 			}
 			if tc.contentType != "" {
 				req.Header.Set("Content-Type", tc.contentType)
@@ -844,428 +721,437 @@ func TestPluginManagementNormalizesBOMAndCaseInsensitiveOriginKey(t *testing.T) 
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("status = %d, want 200", resp.StatusCode)
 			}
-			obs := lastObserved.Load().(pluginObservedUpstream)
-			var decoded map[string]any
-			if err := json.Unmarshal(obs.body, &decoded); err != nil {
-				t.Fatalf("unmarshal upstream body %q: %v", obs.body, err)
+			wantHits++
+			if got := upstreamHits.Load(); got != wantHits {
+				t.Fatalf("upstreamHits = %d, want %d", got, wantHits)
 			}
-			if decoded["management_origin"] != upstreamURL {
-				t.Fatalf("management_origin = %v, want %q", decoded["management_origin"], upstreamURL)
-			}
-			for key := range decoded {
-				if key != "management_origin" && strings.EqualFold(key, "management_origin") {
-					t.Fatalf("unexpected non-canonical origin key %q in upstream body %q", key, obs.body)
-				}
-			}
-			if got := upstreamHits.Load(); got != int32(i+1) {
-				t.Fatalf("upstreamHits = %d, want %d", got, i+1)
+			captured, _ := lastReq.Load().(pluginCapturedUpstreamRequest)
+			if len(captured.body) != uploadSize || captured.body != tc.body {
+				t.Fatalf("forwarded upload len = %d, want exact %d", len(captured.body), uploadSize)
 			}
 		})
 	}
-
-	// Verify UTF-8 BOM split across 1-byte reads is still recognized and stripped.
-	target, err := url.Parse(upstreamURL)
-	if err != nil {
-		t.Fatalf("parse upstream URL: %v", err)
-	}
-	splitBody := []byte("\xef\xbb\xbf  {\"Management_Origin\":\"https://untrusted.example\",\"keep\":1}")
-	splitReq := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", &pluginSingleByteReader{data: splitBody})
-	splitReq.ContentLength = int64(len(splitBody))
-	splitReq.Header.Set("Content-Type", "text/plain")
-	if err := rewritePluginManagementOriginBody(splitReq, target); err != nil {
-		t.Fatalf("rewritePluginManagementOriginBody(split BOM) error = %v", err)
-	}
-	rewritten, err := io.ReadAll(splitReq.Body)
-	if err != nil {
-		t.Fatalf("read rewritten split BOM body: %v", err)
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal(rewritten, &decoded); err != nil {
-		t.Fatalf("unmarshal split BOM rewritten body %q: %v", rewritten, err)
-	}
-	if decoded["management_origin"] != upstreamURL {
-		t.Fatalf("split BOM management_origin = %v, want %q", decoded["management_origin"], upstreamURL)
-	}
-	if _, hasMixed := decoded["Management_Origin"]; hasMixed {
-		t.Fatalf("unexpected leftover mixed-case key in %q", rewritten)
-	}
 }
 
-func TestPluginManagementRejectsTrailingTokensAfterJSONObject(t *testing.T) {
-	_, server, _, upstreamHits, _ := newPluginDualAuthTestServer(t)
+func TestPluginManagementRewritesBOMAndCaseInsensitiveOriginKey(t *testing.T) {
+	_, server, upstreamURL, upstreamHits, lastReq := newPluginAdminAndCallerAuthTestServer(t)
 
-	badBodies := []struct {
-		name string
-		body string
+	bomBody := "\xef\xbb\xbf   " + `{"Management_Origin":"https://untrusted.example","refresh":true}`
+	mixedCaseBody := `{"management_origin":"http://client.example","MANAGEMENT_ORIGIN":"https://untrusted.example","refresh":true}`
+
+	cases := []struct {
+		name        string
+		contentType string
+		body        string
 	}{
-		{name: "two objects", body: `{"management_origin":"https://untrusted.example"} {"extra":1}`},
-		{name: "trailing token", body: `{"management_origin":"https://untrusted.example"} trailing`},
-		{name: "second object carries origin", body: `{"refresh":true} {"management_origin":"https://untrusted.example"}`},
-		{name: "incomplete object", body: `{"management_origin":"https://untrusted.example",`},
+		{name: "BOM + uppercase key application/json", contentType: "application/json", body: bomBody},
+		{name: "BOM + uppercase key text/plain", contentType: "text/plain", body: bomBody},
+		{name: "BOM + uppercase key omitted Content-Type", contentType: "", body: bomBody},
+		{name: "mixed duplicate case keys text/plain", contentType: "text/plain", body: mixedCaseBody},
 	}
 
-	for _, admin := range []bool{true, false} {
-		for _, ct := range []string{"application/json", "text/plain", ""} {
-			for _, tc := range badBodies {
-				t.Run(fmt.Sprintf("admin=%t/ct=%q/%s", admin, ct, tc.name), func(t *testing.T) {
-					req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", strings.NewReader(tc.body))
-					if err != nil {
-						t.Fatalf("new request: %v", err)
-					}
-					if admin {
-						req.Header.Set("X-Admin", "1")
-					}
-					if ct != "" {
-						req.Header.Set("Content-Type", ct)
-					}
-					resp, err := http.DefaultClient.Do(req)
-					if err != nil {
-						t.Fatalf("do request: %v", err)
-					}
-					_, _ = io.Copy(io.Discard, resp.Body)
-					_ = resp.Body.Close()
-					if resp.StatusCode != http.StatusBadRequest {
-						t.Fatalf("status = %d, want 400", resp.StatusCode)
-					}
-				})
-			}
-		}
-	}
-
-	if got := upstreamHits.Load(); got != 0 {
-		t.Fatalf("upstreamHits after trailing-token rejections = %d, want 0", got)
-	}
-
-	// Valid trailing JSON whitespace after a single object must succeed and rewrite.
-	okReq, err := http.NewRequest(
-		http.MethodPost,
-		server.URL+"/v0/management/codex-invite/invite",
-		strings.NewReader("{\"management_origin\":\"https://untrusted.example\"} \r\n\t"),
-	)
-	if err != nil {
-		t.Fatalf("new valid trailing whitespace request: %v", err)
-	}
-	okReq.Header.Set("X-Admin", "1")
-	okReq.Header.Set("Content-Type", "application/json")
-	okResp, err := http.DefaultClient.Do(okReq)
-	if err != nil {
-		t.Fatalf("do valid trailing whitespace request: %v", err)
-	}
-	_, _ = io.Copy(io.Discard, okResp.Body)
-	_ = okResp.Body.Close()
-	if okResp.StatusCode != http.StatusOK {
-		t.Fatalf("valid trailing whitespace status = %d, want 200", okResp.StatusCode)
-	}
-}
-
-func TestPluginManagementChunkedRewrittenBodySendsExactContentLength(t *testing.T) {
-	// 1. Direct unit check of restoreRequestBody clearing TransferEncoding and Transfer-Encoding header.
-	unitReq := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", strings.NewReader(`{}`))
-	unitReq.ContentLength = -1
-	unitReq.TransferEncoding = []string{"chunked"}
-	unitReq.Header.Set("Transfer-Encoding", "chunked")
-	rewritten := []byte(`{"management_origin":"http://cpa.local:8317"}`)
-	restoreRequestBody(unitReq, rewritten)
-	if unitReq.TransferEncoding != nil {
-		t.Fatalf("TransferEncoding = %#v, want nil", unitReq.TransferEncoding)
-	}
-	if got := unitReq.Header.Get("Transfer-Encoding"); got != "" {
-		t.Fatalf("Transfer-Encoding header = %q, want empty", got)
-	}
-	if unitReq.ContentLength != int64(len(rewritten)) {
-		t.Fatalf("ContentLength = %d, want %d", unitReq.ContentLength, len(rewritten))
-	}
-	if got := unitReq.Header.Get("Content-Length"); got != strconv.Itoa(len(rewritten)) {
-		t.Fatalf("Content-Length header = %q, want %d", got, len(rewritten))
-	}
-
-	// 2. End-to-end raw HTTP/1.1 Transfer-Encoding: chunked request through ReverseProxy.
-	_, server, upstreamURL, _, lastObserved := newPluginDualAuthTestServer(t)
-	addr := server.Listener.Addr().String()
-
-	for _, ct := range []string{"application/json", "text/plain"} {
-		t.Run("chunked/"+ct, func(t *testing.T) {
-			conn, err := net.Dial("tcp", addr)
+	var wantHits int32
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", strings.NewReader(tc.body))
 			if err != nil {
-				t.Fatalf("dial TCP: %v", err)
+				t.Fatalf("new request: %v", err)
 			}
-			t.Cleanup(func() { _ = conn.Close() })
-
-			rawJSON := `{"Management_Origin":"https://untrusted.example","refresh":true}`
-			rawReq := fmt.Sprintf(
-				"POST /v0/management/codex-invite/invite HTTP/1.1\r\nHost: %s\r\nX-Admin: 1\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n%x\r\n%s\r\n0\r\n\r\n",
-				addr,
-				ct,
-				len(rawJSON),
-				rawJSON,
-			)
-			if _, err := conn.Write([]byte(rawReq)); err != nil {
-				t.Fatalf("write chunked request: %v", err)
+			req.Header.Set("X-Admin", "1")
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
 			}
-			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-			parseReq, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1/v0/management/codex-invite/invite", nil)
-			resp, err := http.ReadResponse(bufio.NewReader(conn), parseReq)
+			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
-				t.Fatalf("ReadResponse: %v", err)
+				t.Fatalf("do request: %v", err)
 			}
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("status = %d, want 200", resp.StatusCode)
 			}
-
-			obs := lastObserved.Load().(pluginObservedUpstream)
-			if len(obs.transferEnc) != 0 || obs.headerTE != "" {
-				t.Fatalf("upstream received chunked Transfer-Encoding (%v, %q), want cleared", obs.transferEnc, obs.headerTE)
+			wantHits++
+			if got := upstreamHits.Load(); got != wantHits {
+				t.Fatalf("upstreamHits = %d, want %d", got, wantHits)
 			}
-			if obs.contentLength != int64(len(obs.body)) {
-				t.Fatalf("upstream ContentLength = %d, want %d", obs.contentLength, len(obs.body))
-			}
-			if obs.headerCL != strconv.Itoa(len(obs.body)) {
-				t.Fatalf("upstream Content-Length header = %q, want %d", obs.headerCL, len(obs.body))
-			}
+			captured, _ := lastReq.Load().(pluginCapturedUpstreamRequest)
 			var decoded map[string]any
-			if err := json.Unmarshal(obs.body, &decoded); err != nil {
-				t.Fatalf("unmarshal upstream body %q: %v", obs.body, err)
+			if err := json.Unmarshal([]byte(captured.body), &decoded); err != nil {
+				t.Fatalf("decode forwarded body: %v (%q)", err, captured.body)
 			}
-			if decoded["management_origin"] != upstreamURL {
-				t.Fatalf("management_origin = %v, want %q", decoded["management_origin"], upstreamURL)
+			for k := range decoded {
+				if strings.EqualFold(k, managementOriginJSONField) && k != managementOriginJSONField {
+					t.Fatalf("leftover non-canonical origin key %q in %q", k, captured.body)
+				}
+			}
+			if decoded[managementOriginJSONField] != upstreamURL || decoded["refresh"] != true {
+				t.Fatalf("forwarded JSON = %#v, want %s=%q", decoded, managementOriginJSONField, upstreamURL)
 			}
 		})
 	}
+
+	// Verify trickle-split UTF-8 BOM + whitespace arrives intact and rewrites cleanly.
+	target, _ := url.Parse("http://cpa.local:8317")
+	trickle := &trickleChunkReader{chunks: [][]byte{
+		{0xef},
+		{0xbb, 0xbf},
+		[]byte("  \t\r\n "),
+		[]byte(`{"Management_Origin":"https://untrusted.example","refresh":true}`),
+	}}
+	req := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", trickle)
+	req.Header.Set("Content-Type", "text/plain")
+	req.ContentLength = -1
+	req.TransferEncoding = []string{"chunked"}
+	if err := rewritePluginManagementOriginBody(req, target); err != nil {
+		t.Fatalf("trickle BOM rewritePluginManagementOriginBody() error = %v", err)
+	}
+	got, _ := io.ReadAll(req.Body)
+	if string(got) != `{"management_origin":"http://cpa.local:8317","refresh":true}` {
+		t.Fatalf("trickle BOM body = %q", got)
+	}
 }
 
-func TestPluginManagementRejectsNonJSONSurroundingWhitespace(t *testing.T) {
-	_, server, upstreamURL, upstreamHits, lastObserved := newPluginDualAuthTestServer(t)
+func TestPluginManagementRejectsTrailingTokensAfterJSONObject(t *testing.T) {
+	_, server, _, upstreamHits, _ := newPluginAdminAndCallerAuthTestServer(t)
 
-	trailingBad := []struct {
-		name string
-		body string
-	}{
-		{name: "trailing form feed", body: "{\"management_origin\":\"https://untrusted.example\"}\f"},
-		{name: "trailing vertical tab", body: "{\"management_origin\":\"https://untrusted.example\"}\v"},
-		{name: "trailing nbsp", body: "{\"management_origin\":\"https://untrusted.example\"}\u00a0"},
-		{name: "trailing nel", body: "{\"management_origin\":\"https://untrusted.example\"}\u0085"},
-		{name: "trailing json ws then form feed", body: "{\"management_origin\":\"https://untrusted.example\"} \r\n\t\f\n"},
-		{name: "trailing utf8 bom", body: "{\"management_origin\":\"https://untrusted.example\"}\xef\xbb\xbf"},
+	bodies := []string{
+		`{"management_origin":"https://untrusted.example"} {"extra":1}`,
+		`{"management_origin":"https://untrusted.example"} trailing`,
+		`{"ok":true} {"management_origin":"https://untrusted.example"}`,
+		"\xef\xbb\xbf   " + `{"management_origin":"https://untrusted.example"} {"extra":1}`,
+		`{"management_origin":"https://untrusted.example",`,
+		`{"management_origin":"https://untrusted.example",}`,
 	}
+	contentTypes := []string{"application/json", "text/plain", ""}
 
 	for _, admin := range []bool{true, false} {
-		for _, ct := range []string{"application/json", "text/plain", ""} {
-			for _, tc := range trailingBad {
-				t.Run(fmt.Sprintf("trailing/admin=%t/ct=%q/%s", admin, ct, tc.name), func(t *testing.T) {
-					req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", strings.NewReader(tc.body))
-					if err != nil {
-						t.Fatalf("new request: %v", err)
-					}
-					if admin {
-						req.Header.Set("X-Admin", "1")
-					}
-					if ct != "" {
-						req.Header.Set("Content-Type", ct)
-					}
-					resp, err := http.DefaultClient.Do(req)
-					if err != nil {
-						t.Fatalf("do request: %v", err)
-					}
-					_, _ = io.Copy(io.Discard, resp.Body)
-					_ = resp.Body.Close()
-					if resp.StatusCode != http.StatusBadRequest {
-						t.Fatalf("status = %d, want 400", resp.StatusCode)
-					}
-				})
-			}
-		}
-	}
-
-	leadingBad := []struct {
-		name string
-		body string
-	}{
-		{name: "leading form feed", body: "\f{\"management_origin\":\"https://untrusted.example\"}"},
-		{name: "leading vertical tab", body: "\v{\"management_origin\":\"https://untrusted.example\"}"},
-		{name: "leading nbsp", body: "\u00a0{\"management_origin\":\"https://untrusted.example\"}"},
-		{name: "leading nel", body: "\u0085{\"management_origin\":\"https://untrusted.example\"}"},
-		{name: "leading bom then form feed", body: "\xef\xbb\xbf\f{\"management_origin\":\"https://untrusted.example\"}"},
-		{name: "leading form feed before bom", body: "  \f  \xef\xbb\xbf  {\"management_origin\":\"https://untrusted.example\"}"},
-		{name: "double bom", body: "\xef\xbb\xbf\xef\xbb\xbf{\"management_origin\":\"https://untrusted.example\"}"},
-		{name: "lone form feed", body: "\f"},
-	}
-
-	for _, admin := range []bool{true, false} {
-		for _, ct := range []string{"application/json", "application/vnd.api+json"} {
-			for _, tc := range leadingBad {
-				t.Run(fmt.Sprintf("leading/admin=%t/ct=%q/%s", admin, ct, tc.name), func(t *testing.T) {
-					req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", strings.NewReader(tc.body))
-					if err != nil {
-						t.Fatalf("new request: %v", err)
-					}
-					if admin {
-						req.Header.Set("X-Admin", "1")
-					}
+		for _, ct := range contentTypes {
+			for _, body := range bodies {
+				req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", strings.NewReader(body))
+				if err != nil {
+					t.Fatalf("new request: %v", err)
+				}
+				if admin {
+					req.Header.Set("X-Admin", "1")
+				}
+				if ct != "" {
 					req.Header.Set("Content-Type", ct)
-					resp, err := http.DefaultClient.Do(req)
-					if err != nil {
-						t.Fatalf("do request: %v", err)
-					}
-					_, _ = io.Copy(io.Discard, resp.Body)
-					_ = resp.Body.Close()
-					if resp.StatusCode != http.StatusBadRequest {
-						t.Fatalf("status = %d, want 400", resp.StatusCode)
-					}
-				})
+				}
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("do request (admin=%v ct=%q): %v", admin, ct, err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusBadRequest {
+					t.Fatalf("trailing token (admin=%v ct=%q body=%q) status = %d, want 400", admin, ct, body, resp.StatusCode)
+				}
 			}
 		}
 	}
 
 	if got := upstreamHits.Load(); got != 0 {
-		t.Fatalf("upstreamHits after non-JSON whitespace rejections = %d, want 0", got)
-	}
-
-	// Valid RFC 8259 JSON whitespace + single UTF-8 BOM surrounding a JSON object must succeed and rewrite.
-	okReq, err := http.NewRequest(
-		http.MethodPost,
-		server.URL+"/v0/management/codex-invite/invite",
-		strings.NewReader(" \t\r\n\xef\xbb\xbf \t\r\n{\"management_origin\":\"https://untrusted.example\",\"ok\":true}\t\r\n "),
-	)
-	if err != nil {
-		t.Fatalf("new valid surrounding json ws request: %v", err)
-	}
-	okReq.Header.Set("X-Admin", "1")
-	okReq.Header.Set("Content-Type", "application/json")
-	okResp, err := http.DefaultClient.Do(okReq)
-	if err != nil {
-		t.Fatalf("do valid surrounding json ws request: %v", err)
-	}
-	_, _ = io.Copy(io.Discard, okResp.Body)
-	_ = okResp.Body.Close()
-	if okResp.StatusCode != http.StatusOK {
-		t.Fatalf("valid surrounding json ws status = %d, want 200", okResp.StatusCode)
-	}
-	obs := lastObserved.Load().(pluginObservedUpstream)
-	var decoded map[string]any
-	if err := json.Unmarshal(obs.body, &decoded); err != nil {
-		t.Fatalf("unmarshal valid body %q: %v", obs.body, err)
-	}
-	if decoded["management_origin"] != upstreamURL {
-		t.Fatalf("management_origin = %v, want %q", decoded["management_origin"], upstreamURL)
+		t.Fatalf("upstreamHits = %d, want 0", got)
 	}
 }
 
-func TestPluginManagementIncrementalPrefixScanOnFragmentedReads(t *testing.T) {
-	target, err := url.Parse("http://cpa.local:8317")
-	if err != nil {
-		t.Fatalf("parse target: %v", err)
+func TestPluginManagementChunkedRewrittenRequestClearsTransferEncodingAndSetsContentLength(t *testing.T) {
+	// 1. Unit verification on restoreRequestBody.
+	unitBody := []byte(`{"management_origin":"http://cpa.local:8317"}`)
+	unitReq := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", strings.NewReader("chunked"))
+	unitReq.ContentLength = -1
+	unitReq.TransferEncoding = []string{"chunked"}
+	unitReq.Header.Set("Transfer-Encoding", "chunked")
+	restoreRequestBody(unitReq, unitBody)
+	if unitReq.TransferEncoding != nil {
+		t.Fatalf("unitReq.TransferEncoding = %v, want nil", unitReq.TransferEncoding)
+	}
+	if got := unitReq.Header.Get("Transfer-Encoding"); got != "" {
+		t.Fatalf("unitReq Transfer-Encoding header = %q, want empty", got)
+	}
+	if unitReq.ContentLength != int64(len(unitBody)) {
+		t.Fatalf("unitReq.ContentLength = %d, want %d", unitReq.ContentLength, len(unitBody))
+	}
+	if got := unitReq.Header.Get("Content-Length"); got != fmt.Sprintf("%d", len(unitBody)) {
+		t.Fatalf("unitReq Content-Length header = %q, want %d", got, len(unitBody))
 	}
 
-	// 1. Direct unit check of trimPluginJSONWhitespaceAndBOM keeping non-JSON whitespace intact.
-	if got := string(trimPluginJSONWhitespaceAndBOM([]byte(" \t\xef\xbb\xbf \r\n{\"a\":1}\t\n "))); got != `{"a":1}` {
-		t.Fatalf("trimPluginJSONWhitespaceAndBOM(valid) = %q", got)
-	}
-	if got := string(trimPluginJSONWhitespaceAndBOM([]byte("\f{\"a\":1}\v\u00a0"))); got != "\f{\"a\":1}\v\u00a0" {
-		t.Fatalf("trimPluginJSONWhitespaceAndBOM(non-json ws) = %q", got)
-	}
-	if got := string(trimPluginJSONWhitespaceAndBOM([]byte("\xef\xbb\xbf\xef\xbb\xbf{\"a\":1}"))); got != "\xef\xbb\xbf{\"a\":1}" {
-		t.Fatalf("trimPluginJSONWhitespaceAndBOM(double bom) = %q", got)
+	// 2. End-to-end HTTP/1.1 Transfer-Encoding: chunked request through reverse proxy.
+	_, server, upstreamURL, upstreamHits, lastReq := newPluginAdminAndCallerAuthTestServer(t)
+
+	cases := []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{
+			name:        "chunked application/json",
+			contentType: "application/json",
+			body:        `{"management_origin":"https://untrusted.example","refresh":true}`,
+		},
+		{
+			name:        "chunked text/plain",
+			contentType: "text/plain",
+			body:        `{"Management_Origin":"https://untrusted.example","refresh":true}`,
+		},
 	}
 
-	// 2. 1-byte fragmented large JSON whitespace prefix + split BOM + JSON object under cap must succeed in O(N).
-	wsPrefix := strings.Repeat(" \t\r\n", 65500) // 262,000 bytes
-	jsonSuffix := "\xef\xbb\xbf  {\"Management_Origin\":\"https://untrusted.example\",\"keep\":1}"
-	underCapData := append([]byte(wsPrefix), jsonSuffix...)
-	if int64(len(underCapData)) > maxPluginManagementOriginBodyBytes {
-		t.Fatalf("test fixture len = %d exceeds cap %d", len(underCapData), maxPluginManagementOriginBodyBytes)
+	var wantHits int32
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(
+				http.MethodPost,
+				server.URL+"/v0/management/codex-invite/invite",
+				struct{ io.Reader }{Reader: strings.NewReader(tc.body)},
+			)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			req.ContentLength = -1
+			req.Header.Set("X-Admin", "1")
+			req.Header.Set("Content-Type", tc.contentType)
+
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("do request: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			wantHits++
+			if got := upstreamHits.Load(); got != wantHits {
+				t.Fatalf("upstreamHits = %d, want %d", got, wantHits)
+			}
+			captured, _ := lastReq.Load().(pluginCapturedUpstreamRequest)
+			if len(captured.transferEncoding) != 0 || len(captured.header.Values("Transfer-Encoding")) != 0 {
+				t.Fatalf("upstream saw Transfer-Encoding (field=%v, header=%v), want cleared",
+					captured.transferEncoding, captured.header.Values("Transfer-Encoding"))
+			}
+			wantLen := int64(len(captured.body))
+			if wantLen == 0 || captured.contentLength != wantLen {
+				t.Fatalf("upstream ContentLength = %d, want %d", captured.contentLength, wantLen)
+			}
+			if gotCL := captured.header.Get("Content-Length"); gotCL != fmt.Sprintf("%d", wantLen) {
+				t.Fatalf("upstream Content-Length header = %q, want %d", gotCL, wantLen)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(captured.body), &decoded); err != nil {
+				t.Fatalf("decode upstream body: %v (%q)", err, captured.body)
+			}
+			if decoded[managementOriginJSONField] != upstreamURL {
+				t.Fatalf("upstream management_origin = %v, want %q", decoded[managementOriginJSONField], upstreamURL)
+			}
+		})
 	}
-	underCapReq := httptest.NewRequest(
-		http.MethodPost,
-		"/v0/management/codex-invite/invite",
-		&pluginSingleByteReader{data: underCapData},
-	)
-	underCapReq.ContentLength = int64(len(underCapData))
-	underCapReq.Header.Set("Content-Type", "text/plain")
-	started := time.Now()
-	if err := rewritePluginManagementOriginBody(underCapReq, target); err != nil {
-		t.Fatalf("rewritePluginManagementOriginBody(fragmented under cap) error = %v", err)
-	}
-	if elapsed := time.Since(started); elapsed > 2*time.Second {
-		t.Fatalf("1-byte fragmented scan took %v, expected O(N) scan", elapsed)
-	}
-	rewritten, err := io.ReadAll(underCapReq.Body)
-	if err != nil {
-		t.Fatalf("read rewritten fragmented body: %v", err)
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal(rewritten, &decoded); err != nil {
-		t.Fatalf("unmarshal rewritten fragmented body %q: %v", rewritten, err)
-	}
-	if decoded["management_origin"] != "http://cpa.local:8317" {
-		t.Fatalf("management_origin = %v, want http://cpa.local:8317", decoded["management_origin"])
+}
+
+func TestTrimPluginJSONWhitespaceAndBOM(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "empty",
+			raw:  "",
+			want: "",
+		},
+		{
+			name: "only RFC 8259 whitespace and single BOM",
+			raw:  " \t\r\n\xef\xbb\xbf\t \r\n",
+			want: "",
+		},
+		{
+			name: "trims RFC 8259 whitespace and single BOM around object",
+			raw:  " \t\r\n\xef\xbb\xbf \t\r\n{\"ok\":true}\r\n\t ",
+			want: `{"ok":true}`,
+		},
+		{
+			name: "strips at most one leading BOM",
+			raw:  "\xef\xbb\xbf \xef\xbb\xbf{\"ok\":true}",
+			want: "\xef\xbb\xbf{\"ok\":true}",
+		},
+		{
+			name: "preserves leading non-JSON whitespace",
+			raw:  "\f{\"ok\":true}",
+			want: "\f{\"ok\":true}",
+		},
+		{
+			name: "preserves leading non-JSON whitespace after BOM",
+			raw:  "\xef\xbb\xbf\v{\"ok\":true}",
+			want: "\v{\"ok\":true}",
+		},
+		{
+			name: "preserves trailing non-JSON whitespace",
+			raw:  "{\"ok\":true}\u00a0 \t",
+			want: "{\"ok\":true}\u00a0",
+		},
+		{
+			name: "preserves surrounding non-JSON whitespace",
+			raw:  " \u0085{\"ok\":true}\x00\n",
+			want: "\u0085{\"ok\":true}\x00",
+		},
 	}
 
-	// 3. 1-byte fragmented pure whitespace prefix exceeding 256 KiB must reject 413 without scanning past cap+1.
-	overCapReader := &pluginSingleByteReader{
-		data: []byte(strings.Repeat(" ", int(maxPluginManagementOriginBodyBytes)+16) + `{"management_origin":"https://untrusted.example"}`),
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := string(trimPluginJSONWhitespaceAndBOM([]byte(tc.raw)))
+			if got != tc.want {
+				t.Fatalf("trimPluginJSONWhitespaceAndBOM(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
 	}
-	overCapReq := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", overCapReader)
-	overCapReq.ContentLength = -1
-	overCapReq.TransferEncoding = []string{"chunked"}
-	overCapReq.Header.Set("Content-Type", "text/plain")
-	if err := rewritePluginManagementOriginBody(overCapReq, target); !errors.Is(err, errPluginManagementBodyTooLarge) {
-		t.Fatalf("rewritePluginManagementOriginBody(fragmented over cap) error = %v, want errPluginManagementBodyTooLarge", err)
-	}
-	if overCapReader.off != int(maxPluginManagementOriginBodyBytes)+1 {
-		t.Fatalf("read %d bytes, want exact cap+1 stop (%d)", overCapReader.off, maxPluginManagementOriginBodyBytes+1)
-	}
+}
 
-	// 4. 1-byte fragmented near-cap whitespace followed by non-JSON stream must stream intact without false 413.
-	nonJSONPrefix := append(bytes.Repeat([]byte(" "), int(maxPluginManagementOriginBodyBytes)-1), 'X', 'Y')
-	nonJSONBody := append(append([]byte(nil), nonJSONPrefix...), bytes.Repeat([]byte("Z"), 64<<10)...)
-	nonJSONReader := &pluginSingleByteReader{data: nonJSONBody}
-	nonJSONReq := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/upload", nonJSONReader)
-	nonJSONReq.ContentLength = int64(len(nonJSONBody))
-	nonJSONReq.Header.Set("Content-Type", "application/octet-stream")
-	if err := rewritePluginManagementOriginBody(nonJSONReq, target); err != nil {
-		t.Fatalf("rewritePluginManagementOriginBody(fragmented near-cap non-JSON) error = %v", err)
-	}
-	if nonJSONReader.off != len(nonJSONPrefix)-1 {
-		t.Fatalf("non-JSON peek consumed %d bytes, want early stop at 'X' (%d)", nonJSONReader.off, len(nonJSONPrefix)-1)
-	}
-	restoredNonJSON, err := io.ReadAll(nonJSONReq.Body)
-	if err != nil {
-		t.Fatalf("read restored near-cap non-JSON body: %v", err)
-	}
-	if !bytes.Equal(restoredNonJSON, nonJSONBody) {
-		t.Fatalf("restored near-cap non-JSON body mismatch (got len=%d, want %d)", len(restoredNonJSON), len(nonJSONBody))
-	}
+func TestPluginManagementRejectsNonJSONWhitespaceAroundJSONObject(t *testing.T) {
+	_, server, upstreamURL, upstreamHits, lastReq := newPluginAdminAndCallerAuthTestServer(t)
 
-	// 5. Split non-BOM 0xef prefixes must decide immediately and preserve full non-JSON stream.
-	for _, prefix := range [][]byte{
-		[]byte("  \xefX"),
-		[]byte("  \xef\xbbX"),
-		[]byte("  \xef"),
-	} {
-		r := &pluginSingleByteReader{data: prefix}
-		req := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/upload", r)
-		req.ContentLength = int64(len(prefix))
-		req.Header.Set("Content-Type", "application/octet-stream")
-		if err := rewritePluginManagementOriginBody(req, target); err != nil {
-			t.Fatalf("rewritePluginManagementOriginBody(prefix %x) error = %v", prefix, err)
+	const originObj = `{"management_origin":"https://untrusted.example"}`
+
+	// 1. Trailing non-JSON whitespace after an object is rejected across JSON, text/plain, and omitted Content-Type.
+	trailingBodies := []struct {
+		name string
+		body string
+	}{
+		{name: "trailing form feed", body: originObj + "\f"},
+		{name: "trailing vertical tab", body: originObj + "\v"},
+		{name: "trailing NBSP", body: originObj + "\u00a0"},
+		{name: "trailing NEL", body: originObj + "\u0085"},
+		{name: "trailing NUL", body: originObj + "\x00"},
+		{name: "BOM plus trailing form feed", body: "\xef\xbb\xbf  " + originObj + "\f"},
+		{name: "BOM plus trailing NBSP", body: "\xef\xbb\xbf\t" + originObj + "\u00a0"},
+	}
+	for _, admin := range []bool{true, false} {
+		for _, ct := range []string{"application/json", "text/plain", ""} {
+			for _, tc := range trailingBodies {
+				req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", strings.NewReader(tc.body))
+				if err != nil {
+					t.Fatalf("new trailing request (%s): %v", tc.name, err)
+				}
+				if admin {
+					req.Header.Set("X-Admin", "1")
+				}
+				if ct != "" {
+					req.Header.Set("Content-Type", ct)
+				}
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("do trailing request (%s, admin=%v, ct=%q): %v", tc.name, admin, ct, err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusBadRequest {
+					t.Fatalf("%s (admin=%v ct=%q) status = %d, want 400", tc.name, admin, ct, resp.StatusCode)
+				}
+			}
 		}
-		got, err := io.ReadAll(req.Body)
+	}
+
+	// 2. Leading or surrounding non-JSON whitespace under JSON Content-Type fails closed at 400.
+	jsonSurroundingBodies := []struct {
+		name string
+		body string
+	}{
+		{name: "leading form feed", body: "\f" + originObj},
+		{name: "leading vertical tab", body: "\v" + originObj},
+		{name: "leading NBSP", body: "\u00a0" + originObj},
+		{name: "leading NEL", body: "\u0085" + originObj},
+		{name: "leading NUL", body: "\x00" + originObj},
+		{name: "surrounding form feed", body: "\f" + originObj + "\f"},
+		{name: "surrounding vertical tab", body: "\v" + originObj + "\v"},
+		{name: "surrounding NBSP", body: "\u00a0" + originObj + "\u00a0"},
+		{name: "BOM then leading form feed", body: "\xef\xbb\xbf\f" + originObj},
+		{name: "double BOM", body: "\xef\xbb\xbf\xef\xbb\xbf" + originObj},
+		{name: "only form feed", body: "\f"},
+		{name: "only NBSP", body: "\u00a0"},
+	}
+	for _, admin := range []bool{true, false} {
+		for _, tc := range jsonSurroundingBodies {
+			req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("new JSON surrounding request (%s): %v", tc.name, err)
+			}
+			if admin {
+				req.Header.Set("X-Admin", "1")
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("do JSON surrounding request (%s, admin=%v): %v", tc.name, admin, err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("%s (admin=%v) status = %d, want 400", tc.name, admin, resp.StatusCode)
+			}
+		}
+	}
+
+	if got := upstreamHits.Load(); got != 0 {
+		t.Fatalf("upstreamHits after invalid whitespace rejections = %d, want 0", got)
+	}
+
+	// 3. Valid RFC 8259 JSON whitespace and single leading BOM continue to rewrite and forward cleanly.
+	validObject := " \t\r\n\xef\xbb\xbf \t\r\n" + `{"management_origin":"https://untrusted.example","refresh":true}` + "\r\n\t "
+	var wantHits int32
+	for _, ct := range []string{"application/json", "text/plain", ""} {
+		req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", strings.NewReader(validObject))
 		if err != nil {
-			t.Fatalf("read restored prefix %x body: %v", prefix, err)
+			t.Fatalf("new valid RFC 8259 request (ct=%q): %v", ct, err)
 		}
-		if !bytes.Equal(got, prefix) {
-			t.Fatalf("restored prefix %x = %x, want verbatim", prefix, got)
+		req.Header.Set("X-Admin", "1")
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
 		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do valid RFC 8259 request (ct=%q): %v", ct, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("valid RFC 8259 request (ct=%q) status = %d, want 200", ct, resp.StatusCode)
+		}
+		wantHits++
+		captured, _ := lastReq.Load().(pluginCapturedUpstreamRequest)
+		var decoded map[string]any
+		if err := json.Unmarshal([]byte(captured.body), &decoded); err != nil {
+			t.Fatalf("decode forwarded body (ct=%q): %v (%q)", ct, err, captured.body)
+		}
+		if decoded[managementOriginJSONField] != upstreamURL || decoded["refresh"] != true {
+			t.Fatalf("forwarded JSON (ct=%q) = %#v, want %s=%q", ct, decoded, managementOriginJSONField, upstreamURL)
+		}
+	}
+
+	// 4. Valid non-object JSON with BOM and RFC 8259 whitespace under application/json continues to pass through.
+	validArrayReq, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", strings.NewReader("\xef\xbb\xbf\t [1,2]\r\n "))
+	if err != nil {
+		t.Fatalf("new valid array request: %v", err)
+	}
+	validArrayReq.Header.Set("X-Admin", "1")
+	validArrayReq.Header.Set("Content-Type", "application/json")
+	validArrayResp, err := http.DefaultClient.Do(validArrayReq)
+	if err != nil {
+		t.Fatalf("do valid array request: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, validArrayResp.Body)
+	_ = validArrayResp.Body.Close()
+	if validArrayResp.StatusCode != http.StatusOK {
+		t.Fatalf("valid array with BOM status = %d, want 200", validArrayResp.StatusCode)
+	}
+	wantHits++
+	if got := upstreamHits.Load(); got != wantHits {
+		t.Fatalf("upstreamHits = %d, want %d", got, wantHits)
 	}
 }
 
-func gzipCompressTestBody(t *testing.T, raw []byte) []byte {
+func gzipCompressForTest(t *testing.T, data []byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
-	if _, err := zw.Write(raw); err != nil {
+	if _, err := zw.Write(data); err != nil {
 		t.Fatalf("gzip write: %v", err)
 	}
 	if err := zw.Close(); err != nil {
@@ -1274,196 +1160,59 @@ func gzipCompressTestBody(t *testing.T, raw []byte) []byte {
 	return buf.Bytes()
 }
 
-func TestPluginManagementEnforcesIdentityContentEncoding(t *testing.T) {
-	// 1. Unit checks for hasUnsupportedPluginContentEncoding across canonical and non-canonical keys.
-	if hasUnsupportedPluginContentEncoding(nil) {
-		t.Fatal("nil header unexpectedly flagged as unsupported Content-Encoding")
-	}
-	if hasUnsupportedPluginContentEncoding(http.Header{"Content-Type": {"application/json"}}) {
-		t.Fatal("header without Content-Encoding unexpectedly flagged as unsupported")
-	}
-	for _, allowed := range []http.Header{
-		{"Content-Encoding": {"identity"}},
-		{"Content-Encoding": {"Identity"}},
-		{"Content-Encoding": {" identity , IDENTITY "}},
-		{"Content-Encoding": {"identity", "IDENTITY"}},
-		{"content-encoding": {"identity"}},
-	} {
-		if hasUnsupportedPluginContentEncoding(allowed) {
-			t.Fatalf("expected allowed Content-Encoding for %v", allowed)
-		}
-	}
-	for _, disallowed := range []http.Header{
-		{"Content-Encoding": {}},
-		{"Content-Encoding": {""}},
-		{"Content-Encoding": {"   "}},
-		{"Content-Encoding": {"gzip"}},
-		{"Content-Encoding": {"deflate"}},
-		{"Content-Encoding": {"br"}},
-		{"Content-Encoding": {"identity, gzip"}},
-		{"Content-Encoding": {"gzip, identity"}},
-		{"Content-Encoding": {"identity, "}},
-		{"Content-Encoding": {", identity"}},
-		{"Content-Encoding": {"identity", ""}},
-		{"content-encoding": {"gzip"}},
-		{"content-encoding": {""}},
-	} {
-		if !hasUnsupportedPluginContentEncoding(disallowed) {
-			t.Fatalf("expected unsupported Content-Encoding for %v", disallowed)
-		}
-	}
+func TestPluginManagementRejectsUnsupportedContentEncodingAndAllowsIdentity(t *testing.T) {
+	svc, server, upstreamURL, upstreamHits, lastReq := newPluginAdminAndCallerAuthTestServer(t)
 
-	// 2. Direct rewritePluginManagementOriginBody rejects non-identity Content-Encoding before body reads.
-	target, err := url.Parse("http://cpa.local:8317")
-	if err != nil {
-		t.Fatalf("parse target: %v", err)
-	}
-	for _, tc := range []struct {
-		name string
-		req  func() (*http.Request, *pluginLimitFailOnReadBody)
+	rawOriginJSON := []byte(`{"management_origin":"http://untrusted.example","refresh":true}`)
+	gzippedOriginJSON := gzipCompressForTest(t, rawOriginJSON)
+
+	rejectCases := []struct {
+		name            string
+		contentType     string
+		contentEncoding string
+		body            []byte
 	}{
 		{
-			name: "non-empty spy body with gzip",
-			req: func() (*http.Request, *pluginLimitFailOnReadBody) {
-				spy := &pluginLimitFailOnReadBody{}
-				r := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", spy)
-				r.ContentLength = 64
-				r.Header.Set("Content-Type", "application/json")
-				r.Header.Set("Content-Encoding", "gzip")
-				return r, spy
-			},
+			name:            "gzip octet-stream compressed json",
+			contentType:     "application/octet-stream",
+			contentEncoding: "gzip",
+			body:            gzippedOriginJSON,
 		},
 		{
-			name: "zero-length request with gzip",
-			req: func() (*http.Request, *pluginLimitFailOnReadBody) {
-				r := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", http.NoBody)
-				r.ContentLength = 0
-				r.Header.Set("Content-Encoding", "gzip")
-				return r, nil
-			},
+			name:            "gzip application/json compressed json",
+			contentType:     "application/json",
+			contentEncoding: "gzip",
+			body:            gzippedOriginJSON,
 		},
 		{
-			name: "empty slice header value",
-			req: func() (*http.Request, *pluginLimitFailOnReadBody) {
-				spy := &pluginLimitFailOnReadBody{}
-				r := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", spy)
-				r.ContentLength = 64
-				r.Header["Content-Encoding"] = []string{}
-				return r, spy
-			},
-		},
-	} {
-		t.Run("direct/"+tc.name, func(t *testing.T) {
-			r, spy := tc.req()
-			if err := rewritePluginManagementOriginBody(r, target); !errors.Is(err, errUnsupportedPluginContentEncoding) {
-				t.Fatalf("error = %v, want errUnsupportedPluginContentEncoding", err)
-			}
-			if spy != nil && spy.reads.Load() != 0 {
-				t.Fatalf("body reads = %d, want 0", spy.reads.Load())
-			}
-		})
-	}
-
-	// 3. End-to-end 415 rejection on both ProxyPluginManagement (admin) and ProxyPluginManagementWithCallerAuth.
-	svc, server, upstreamURL, upstreamHits, lastObserved := newPluginDualAuthTestServer(t)
-	gzippedJSON := gzipCompressTestBody(t, []byte(`{"management_origin":"http://untrusted.example"}`))
-	plainJSON := []byte(`{"management_origin":"http://untrusted.example","refresh":true}`)
-
-	for _, admin := range []bool{true, false} {
-		spy := &pluginLimitFailOnReadBody{}
-		spyReq := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", spy)
-		spyReq.ContentLength = int64(len(gzippedJSON))
-		spyReq.Header.Set("Content-Type", "application/octet-stream")
-		spyReq.Header.Set("Content-Encoding", "gzip")
-		spyRec := httptest.NewRecorder()
-		if admin {
-			svc.ProxyPluginManagement(spyRec, spyReq, response.Error)
-		} else {
-			svc.ProxyPluginManagementWithCallerAuth(spyRec, spyReq, response.Error)
-		}
-		if spyRec.Code != http.StatusUnsupportedMediaType || spy.reads.Load() != 0 {
-			t.Fatalf("admin=%t zero-read 415 = (status=%d, reads=%d), want (415, 0)", admin, spyRec.Code, spy.reads.Load())
-		}
-	}
-	// Plugin resource and management requests reject non-identity or Connection-nominated Content-Encoding with 415 and zero reads.
-	for _, tc := range []struct {
-		name       string
-		connection string
-		encoding   string
-	}{
-		{"gzip", "", "gzip"},
-		{"connection_nominated_alone", "keep-alive, Content-Encoding", ""},
-		{"connection_nominated_with_identity", "Content-Encoding", "identity"},
-	} {
-		resSpy := &pluginLimitFailOnReadBody{}
-		resRejReq := httptest.NewRequest(http.MethodPost, "/v0/resource/plugins/demo/upload", resSpy)
-		resRejReq.ContentLength = int64(len(gzippedJSON))
-		if tc.connection != "" {
-			resRejReq.Header.Set("Connection", tc.connection)
-		}
-		if tc.encoding != "" {
-			resRejReq.Header.Set("Content-Encoding", tc.encoding)
-		}
-		resRejRec := httptest.NewRecorder()
-		svc.ProxyPluginResourceWithCallerAuth(resRejRec, resRejReq, response.Error)
-		if resRejRec.Code != http.StatusUnsupportedMediaType || resSpy.reads.Load() != 0 {
-			t.Fatalf("resource %s zero-read 415 = (status=%d, reads=%d), want (415, 0)", tc.name, resRejRec.Code, resSpy.reads.Load())
-		}
-	}
-
-	rejectedCases := []struct {
-		name        string
-		encoding    string
-		contentType string
-		body        []byte
-	}{
-		{
-			name:        "gzip octet-stream with compressed json",
-			encoding:    "gzip",
-			contentType: "application/octet-stream",
-			body:        gzippedJSON,
+			name:            "deflate application/json",
+			contentType:     "application/json",
+			contentEncoding: "deflate",
+			body:            rawOriginJSON,
 		},
 		{
-			name:        "gzip application/json",
-			encoding:    "gzip",
-			contentType: "application/json",
-			body:        plainJSON,
+			name:            "br application/json",
+			contentType:     "application/json",
+			contentEncoding: "br",
+			body:            rawOriginJSON,
 		},
 		{
-			name:        "deflate application/json",
-			encoding:    "deflate",
-			contentType: "application/json",
-			body:        plainJSON,
+			name:            "identity, gzip application/json",
+			contentType:     "application/json",
+			contentEncoding: "identity, gzip",
+			body:            rawOriginJSON,
 		},
 		{
-			name:        "deflate octet-stream",
-			encoding:    "deflate",
-			contentType: "application/octet-stream",
-			body:        plainJSON,
-		},
-		{
-			name:        "br application/json",
-			encoding:    "br",
-			contentType: "application/json",
-			body:        plainJSON,
-		},
-		{
-			name:        "identity, gzip",
-			encoding:    "identity, gzip",
-			contentType: "application/json",
-			body:        plainJSON,
-		},
-		{
-			name:        "blank Content-Encoding",
-			encoding:    "",
-			contentType: "application/json",
-			body:        plainJSON,
+			name:            "blank Content-Encoding",
+			contentType:     "application/json",
+			contentEncoding: "",
+			body:            rawOriginJSON,
 		},
 	}
 
 	for _, admin := range []bool{true, false} {
-		for _, tc := range rejectedCases {
-			t.Run(fmt.Sprintf("reject/admin=%t/%s", admin, tc.name), func(t *testing.T) {
+		for _, tc := range rejectCases {
+			t.Run(fmt.Sprintf("admin=%v/%s", admin, tc.name), func(t *testing.T) {
 				req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", bytes.NewReader(tc.body))
 				if err != nil {
 					t.Fatalf("new request: %v", err)
@@ -1472,7 +1221,7 @@ func TestPluginManagementEnforcesIdentityContentEncoding(t *testing.T) {
 					req.Header.Set("X-Admin", "1")
 				}
 				req.Header.Set("Content-Type", tc.contentType)
-				req.Header.Set("Content-Encoding", tc.encoding)
+				req.Header.Set("Content-Encoding", tc.contentEncoding)
 				resp, err := http.DefaultClient.Do(req)
 				if err != nil {
 					t.Fatalf("do request: %v", err)
@@ -1486,90 +1235,98 @@ func TestPluginManagementEnforcesIdentityContentEncoding(t *testing.T) {
 		}
 	}
 
-	// Raw HTTP/1.1 TCP check for explicit blank "Content-Encoding: \r\n" header line.
-	addr := server.Listener.Addr().String()
+	// Direct fast-rejection check for non-canonical header key, empty slice, and unread oversized body.
 	for _, admin := range []bool{true, false} {
-		t.Run(fmt.Sprintf("raw-blank-encoding/admin=%t", admin), func(t *testing.T) {
-			conn, err := net.Dial("tcp", addr)
-			if err != nil {
-				t.Fatalf("dial TCP: %v", err)
+		for _, headerKey := range []string{"Content-Encoding", "content-encoding"} {
+			for _, values := range [][]string{{}, {"   "}, {"identity, "}, {"gzip"}} {
+				spy := &pluginLimitFailOnReadBody{}
+				req := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", spy)
+				req.ContentLength = 8 << 20
+				req.Header.Set("Content-Type", "application/json")
+				req.Header[headerKey] = values
+				rec := httptest.NewRecorder()
+				if admin {
+					svc.ProxyPluginManagement(rec, req, response.Error)
+				} else {
+					svc.ProxyPluginManagementWithCallerAuth(rec, req, response.Error)
+				}
+				if rec.Code != http.StatusUnsupportedMediaType || spy.reads.Load() != 0 {
+					t.Fatalf("direct fast-reject (admin=%v key=%q vals=%v) = (status=%d, reads=%d), want (415, 0)",
+						admin, headerKey, values, rec.Code, spy.reads.Load())
+				}
 			}
-			t.Cleanup(func() { _ = conn.Close() })
+		}
+	}
+	// Plugin resource requests reject non-identity or Connection-nominated Content-Encoding with 415 and zero reads (after Fetch Metadata admission).
+	for _, tc := range []struct {
+		name       string
+		connection string
+		encoding   string
+	}{
+		{"gzip", "", "gzip"},
+		{"connection_nominated_alone", "keep-alive, Content-Encoding", ""},
+		{"connection_nominated_with_identity", "Content-Encoding", "identity"},
+	} {
+		resSpy := &pluginLimitFailOnReadBody{}
+		resRejReq := httptest.NewRequest(http.MethodPost, "/v0/resource/plugins/demo/upload", resSpy)
+		resRejReq.ContentLength = 8 << 20
+		resRejReq.Header.Set("Sec-Fetch-Site", "same-origin")
+		if tc.connection != "" {
+			resRejReq.Header.Set("Connection", tc.connection)
+		}
+		if tc.encoding != "" {
+			resRejReq.Header.Set("Content-Encoding", tc.encoding)
+		}
+		resRejRec := httptest.NewRecorder()
+		svc.ProxyPluginResourceWithCallerAuth(resRejRec, resRejReq, response.Error)
+		if resRejRec.Code != http.StatusUnsupportedMediaType || resSpy.reads.Load() != 0 {
+			t.Fatalf("resource %s fast-reject = (status=%d, reads=%d), want (415, 0)", tc.name, resRejRec.Code, resSpy.reads.Load())
+		}
+	}
 
-			adminHdr := ""
-			if admin {
-				adminHdr = "X-Admin: 1\r\n"
-			}
-			rawReq := fmt.Sprintf(
-				"POST /v0/management/codex-invite/invite HTTP/1.1\r\nHost: %s\r\n%sContent-Type: application/json\r\nContent-Encoding: \r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
-				addr,
-				adminHdr,
-				len(plainJSON),
-				plainJSON,
-			)
-			if _, err := conn.Write([]byte(rawReq)); err != nil {
-				t.Fatalf("write raw request: %v", err)
-			}
-			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-			parseReq, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1/v0/management/codex-invite/invite", nil)
-			resp, err := http.ReadResponse(bufio.NewReader(conn), parseReq)
+
+	if got := upstreamHits.Load(); got != 0 {
+		t.Fatalf("upstreamHits after unsupported Content-Encoding rejections = %d, want 0", got)
+	}
+
+	// Content-Encoding: identity (case-insensitive) succeeds and still rewrites management_origin.
+	var wantHits int32
+	for _, admin := range []bool{true, false} {
+		for _, ce := range []string{"identity", "IDENTITY", "identity, identity"} {
+			req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", bytes.NewReader(rawOriginJSON))
 			if err != nil {
-				t.Fatalf("ReadResponse: %v", err)
+				t.Fatalf("new identity request: %v", err)
+			}
+			if admin {
+				req.Header.Set("X-Admin", "1")
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Encoding", ce)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("do identity request (admin=%v ce=%q): %v", admin, ce, err)
 			}
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusUnsupportedMediaType {
-				t.Fatalf("status = %d, want 415", resp.StatusCode)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("identity request (admin=%v ce=%q) status = %d, want 200", admin, ce, resp.StatusCode)
 			}
-		})
-	}
-
-	if got := upstreamHits.Load(); got != 0 {
-		t.Fatalf("upstreamHits after 415 rejections = %d, want 0", got)
-	}
-
-	// 4. Content-Encoding: identity succeeds on both ProxyPluginManagement and ProxyPluginManagementWithCallerAuth and rewrites management_origin.
-	expectedHits := int32(0)
-	for _, admin := range []bool{true, false} {
-		for _, enc := range []string{"identity", "Identity"} {
-			t.Run(fmt.Sprintf("allow/admin=%t/enc=%s", admin, enc), func(t *testing.T) {
-				req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/invite", bytes.NewReader(plainJSON))
-				if err != nil {
-					t.Fatalf("new request: %v", err)
-				}
-				if admin {
-					req.Header.Set("X-Admin", "1")
-				}
-				req.Header.Set("Content-Type", "application/json")
-				req.Header.Set("Content-Encoding", enc)
-				resp, err := http.DefaultClient.Do(req)
-				if err != nil {
-					t.Fatalf("do request: %v", err)
-				}
-				_, _ = io.Copy(io.Discard, resp.Body)
-				_ = resp.Body.Close()
-				if resp.StatusCode != http.StatusOK {
-					t.Fatalf("status = %d, want 200", resp.StatusCode)
-				}
-				expectedHits++
-				if got := upstreamHits.Load(); got != expectedHits {
-					t.Fatalf("upstreamHits = %d, want %d", got, expectedHits)
-				}
-				obs := lastObserved.Load().(pluginObservedUpstream)
-				var decoded map[string]any
-				if err := json.Unmarshal(obs.body, &decoded); err != nil {
-					t.Fatalf("unmarshal upstream body %q: %v", obs.body, err)
-				}
-				if decoded["management_origin"] != upstreamURL {
-					t.Fatalf("management_origin = %v, want %q", decoded["management_origin"], upstreamURL)
-				}
-				if decoded["refresh"] != true {
-					t.Fatalf("refresh = %v, want true", decoded["refresh"])
-				}
-			})
+			wantHits++
+			if got := upstreamHits.Load(); got != wantHits {
+				t.Fatalf("upstreamHits = %d, want %d", got, wantHits)
+			}
+			captured, _ := lastReq.Load().(pluginCapturedUpstreamRequest)
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(captured.body), &decoded); err != nil {
+				t.Fatalf("decode forwarded body: %v (%q)", err, captured.body)
+			}
+			if decoded[managementOriginJSONField] != upstreamURL || decoded["refresh"] != true {
+				t.Fatalf("forwarded JSON = %#v, want %s=%q", decoded, managementOriginJSONField, upstreamURL)
+			}
 		}
 	}
 	resIDReq := httptest.NewRequest(http.MethodPost, "/v0/resource/plugins/demo/upload", bytes.NewReader([]byte("ok")))
+	resIDReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	resIDReq.Header.Set("Content-Encoding", "identity")
 	resIDRec := httptest.NewRecorder()
 	svc.ProxyPluginResourceWithCallerAuth(resIDRec, resIDReq, response.Error)
@@ -1578,128 +1335,176 @@ func TestPluginManagementEnforcesIdentityContentEncoding(t *testing.T) {
 	}
 }
 
-func TestPluginManagementStripsRequestTrailersAcrossHTTP11AndHTTP2(t *testing.T) {
-	// 1. Direct unit checks: restoreRequestBody, EOF non-JSON peek, streaming non-JSON passthrough, and empty body.
-	target, err := url.Parse("http://cpa.local:8317")
-	if err != nil {
-		t.Fatalf("parse target: %v", err)
-	}
+type pluginTrailerCapturedRequest struct {
+	body             string
+	contentLength    int64
+	transferEncoding []string
+	header           http.Header
+	trailer          http.Header
+}
 
-	restoreReq := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", strings.NewReader(`{}`))
-	restoreReq.ContentLength = -1
-	restoreReq.TransferEncoding = []string{"chunked"}
-	restoreReq.Trailer = http.Header{
-		"X-Management-Key":      {"trailer-secret"},
-		"X-Codex-Invite-Origin": {"http://untrusted.example"},
-		"Cookie":                {"session=trailer"},
+type pluginTrailerBodyReader struct {
+	data    []byte
+	offset  int
+	chunk   int
+	trailer http.Header
+	setOnce sync.Once
+}
+
+func (r *pluginTrailerBodyReader) Read(p []byte) (int, error) {
+	if r.offset >= len(r.data) {
+		r.setOnce.Do(func() {
+			r.trailer.Set("X-Management-Key", "trailer-key-secret")
+			r.trailer.Set("X-Codex-Invite-Origin", "https://untrusted.example")
+			r.trailer.Set("Cookie", "session=trailer-cookie")
+		})
+		return 0, io.EOF
 	}
-	restoreReq.Header["transfer-encoding"] = []string{"chunked"}
-	restoreReq.Header["trailer"] = []string{"X-Management-Key, X-Codex-Invite-Origin, Cookie"}
-	restoreReq.Header.Set("Trailer", "X-Management-Key")
-	restoreRequestBody(restoreReq, []byte(`{"ok":true}`))
-	if restoreReq.Trailer != nil {
-		t.Fatalf("restoreRequestBody Trailer = %#v, want nil", restoreReq.Trailer)
+	end := r.offset + r.chunk
+	if end > len(r.data) {
+		end = len(r.data)
 	}
-	if restoreReq.TransferEncoding != nil {
-		t.Fatalf("restoreRequestBody TransferEncoding = %#v, want nil", restoreReq.TransferEncoding)
+	n := copy(p, r.data[r.offset:end])
+	r.offset += n
+	return n, nil
+}
+
+func (r *pluginTrailerBodyReader) Close() error { return nil }
+
+type eofSingleReadBody struct {
+	data   []byte
+	done   bool
+	closed atomic.Bool
+}
+
+func (b *eofSingleReadBody) Read(p []byte) (int, error) {
+	if b.done {
+		return 0, io.EOF
 	}
-	for k := range restoreReq.Header {
+	b.done = true
+	n := copy(p, b.data)
+	return n, io.EOF
+}
+
+func (b *eofSingleReadBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+func TestPluginManagementStripsRequestTrailersAcrossBufferedAndStreamingPaths(t *testing.T) {
+	// 1. Unit verification on restoreRequestBody and streaming !eof passthrough.
+	unitBody := []byte("restored-body")
+	unitReq := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/upload", strings.NewReader("ignored"))
+	unitReq.ContentLength = -1
+	unitReq.TransferEncoding = []string{"chunked"}
+	unitReq.Header["transfer-encoding"] = []string{"chunked"}
+	unitReq.Header["trailer"] = []string{"X-Management-Key"}
+	unitReq.Header["TRAILER"] = []string{"Cookie"}
+	unitReq.Trailer = http.Header{
+		"X-Management-Key":      {"trailer-key-secret"},
+		"X-Codex-Invite-Origin": {"https://untrusted.example"},
+		"Cookie":                {"session=trailer-cookie"},
+	}
+	restoreRequestBody(unitReq, unitBody)
+	if unitReq.Trailer != nil {
+		t.Fatalf("restoreRequestBody Trailer = %v, want nil", unitReq.Trailer)
+	}
+	if unitReq.TransferEncoding != nil {
+		t.Fatalf("restoreRequestBody TransferEncoding = %v, want nil", unitReq.TransferEncoding)
+	}
+	for k := range unitReq.Header {
 		if strings.EqualFold(k, "Trailer") || strings.EqualFold(k, "Transfer-Encoding") {
-			t.Fatalf("restoreRequestBody left header %q present", k)
+			t.Fatalf("restoreRequestBody left header %q", k)
 		}
 	}
 
-	eofNonJSONBody := []byte("  \tP")
-	eofReq := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/upload", &pluginSingleByteReader{data: eofNonJSONBody})
-	eofReq.ContentLength = -1
-	eofReq.TransferEncoding = []string{"chunked"}
-	eofReq.Trailer = http.Header{
-		"X-Management-Key":      {"trailer-secret"},
-		"X-Codex-Invite-Origin": {"http://untrusted.example"},
-		"Cookie":                {"session=trailer"},
-	}
-	eofReq.Header["trailer"] = []string{"X-Management-Key"}
-	eofReq.Header.Set("Content-Type", "application/octet-stream")
-	if err := rewritePluginManagementOriginBody(eofReq, target); err != nil {
-		t.Fatalf("rewritePluginManagementOriginBody(eof non-JSON) error = %v", err)
-	}
-	if eofReq.Trailer != nil || eofReq.TransferEncoding != nil {
-		t.Fatalf("eof non-JSON left Trailer=%#v TransferEncoding=%#v, want nil", eofReq.Trailer, eofReq.TransferEncoding)
-	}
-	for k := range eofReq.Header {
-		if strings.EqualFold(k, "Trailer") || strings.EqualFold(k, "Transfer-Encoding") {
-			t.Fatalf("eof non-JSON left header %q present", k)
-		}
-	}
-	if got, err := io.ReadAll(eofReq.Body); err != nil || !bytes.Equal(got, eofNonJSONBody) {
-		t.Fatalf("eof non-JSON body = (%q, %v), want %q", got, err, eofNonJSONBody)
-	}
-
-	streamBody := append([]byte("BIN"), bytes.Repeat([]byte("S"), 2048)...)
-	streamReq := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/upload", bytes.NewReader(streamBody))
+	target, _ := url.Parse("http://cpa.local:8317")
+	streamReq := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/upload", &trickleChunkReader{
+		chunks: [][]byte{[]byte("stream-head "), []byte("stream-tail")},
+	})
 	streamReq.ContentLength = -1
 	streamReq.TransferEncoding = []string{"chunked"}
+	streamReq.Header.Set("Content-Type", "application/octet-stream")
+	streamReq.Header["trailer"] = []string{"X-Management-Key, X-Codex-Invite-Origin, Cookie"}
 	streamReq.Trailer = http.Header{
 		"X-Management-Key":      nil,
 		"X-Codex-Invite-Origin": nil,
 		"Cookie":                nil,
 	}
-	streamReq.Header["trailer"] = []string{"X-Management-Key, X-Codex-Invite-Origin, Cookie"}
-	streamReq.Header.Set("Content-Type", "application/octet-stream")
 	if err := rewritePluginManagementOriginBody(streamReq, target); err != nil {
-		t.Fatalf("rewritePluginManagementOriginBody(streaming non-JSON) error = %v", err)
+		t.Fatalf("streaming rewritePluginManagementOriginBody() error = %v", err)
 	}
 	if streamReq.Trailer != nil {
-		t.Fatalf("streaming non-JSON Trailer = %#v, want nil", streamReq.Trailer)
+		t.Fatalf("streaming Trailer = %v, want nil", streamReq.Trailer)
 	}
 	for k := range streamReq.Header {
 		if strings.EqualFold(k, "Trailer") {
-			t.Fatalf("streaming non-JSON left header %q present", k)
+			t.Fatalf("streaming left header %q", k)
 		}
 	}
-	if got, err := io.ReadAll(streamReq.Body); err != nil || !bytes.Equal(got, streamBody) {
-		t.Fatalf("streaming non-JSON body len = (%d, %v), want %d", len(got), err, len(streamBody))
+	streamBytes, err := io.ReadAll(streamReq.Body)
+	if err != nil || string(streamBytes) != "stream-head stream-tail" {
+		t.Fatalf("streaming body = (%q, %v), want (%q, nil)", streamBytes, err, "stream-head stream-tail")
 	}
 
-	zeroReq := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", http.NoBody)
-	zeroReq.ContentLength = 0
-	zeroReq.Trailer = http.Header{"X-Management-Key": nil, "Cookie": nil}
-	zeroReq.Header["trailer"] = []string{"X-Management-Key, Cookie"}
-	if err := rewritePluginManagementOriginBody(zeroReq, target); err != nil {
-		t.Fatalf("rewritePluginManagementOriginBody(zero-length) error = %v", err)
+	eofBodyReader := &eofSingleReadBody{data: []byte("   plain-eof")}
+	eofReq := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/upload", eofBodyReader)
+	eofReq.ContentLength = -1
+	eofReq.TransferEncoding = []string{"chunked"}
+	eofReq.Header.Set("Content-Type", "application/octet-stream")
+	eofReq.Header.Set("Transfer-Encoding", "chunked")
+	eofReq.Header["trailer"] = []string{"X-Management-Key, X-Codex-Invite-Origin, Cookie"}
+	eofReq.Trailer = http.Header{
+		"X-Management-Key":      {"trailer-key-secret"},
+		"X-Codex-Invite-Origin": {"https://untrusted.example"},
+		"Cookie":                {"session=trailer-cookie"},
 	}
-	if zeroReq.Trailer != nil {
-		t.Fatalf("zero-length Trailer = %#v, want nil", zeroReq.Trailer)
+	if err := rewritePluginManagementOriginBody(eofReq, target); err != nil {
+		t.Fatalf("eof non-JSON rewritePluginManagementOriginBody() error = %v", err)
 	}
-	for k := range zeroReq.Header {
-		if strings.EqualFold(k, "Trailer") {
-			t.Fatalf("zero-length left header %q present", k)
+	if !eofBodyReader.closed.Load() {
+		t.Fatal("eof non-JSON did not close original body")
+	}
+	if eofReq.Trailer != nil || eofReq.TransferEncoding != nil {
+		t.Fatalf("eof non-JSON (Trailer=%v TransferEncoding=%v), want (nil, nil)", eofReq.Trailer, eofReq.TransferEncoding)
+	}
+	for k := range eofReq.Header {
+		if strings.EqualFold(k, "Trailer") || strings.EqualFold(k, "Transfer-Encoding") {
+			t.Fatalf("eof non-JSON left header %q", k)
 		}
 	}
+	if eofReq.ContentLength != int64(len("   plain-eof")) {
+		t.Fatalf("eof non-JSON ContentLength = %d, want %d", eofReq.ContentLength, len("   plain-eof"))
+	}
+	restoredEOFBytes, err := io.ReadAll(eofReq.Body)
+	if err != nil || string(restoredEOFBytes) != "   plain-eof" {
+		t.Fatalf("eof non-JSON restored body = (%q, %v), want (%q, nil)", restoredEOFBytes, err, "   plain-eof")
+	}
 
-	// 2. End-to-end HTTP/1.1 chunked and HTTP/2 servers verifying trailers never reach upstream.
+	// 2. End-to-end HTTP/1.1 chunked and HTTP/2 upstream verification.
 	var upstreamHits atomic.Int32
-	var lastObserved atomic.Value
+	var lastReq atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"POST","path":"/v0/management/codex-invite/invite"},{"method":"POST","path":"/v0/management/codex-invite/upload"}]}]}`))
+			return
+		}
 		upstreamHits.Add(1)
 		raw, _ := io.ReadAll(r.Body)
-		lastObserved.Store(pluginObservedUpstream{
-			body:          raw,
-			contentLength: r.ContentLength,
-			headerCL:      r.Header.Get("Content-Length"),
-			transferEnc:   append([]string(nil), r.TransferEncoding...),
-			headerTE:      r.Header.Get("Transfer-Encoding"),
-			contentType:   r.Header.Get("Content-Type"),
-			trailer:       r.Trailer.Clone(),
-			headerTrailer: append([]string(nil), r.Header.Values("Trailer")...),
-			headers:       r.Header.Clone(),
+		lastReq.Store(pluginTrailerCapturedRequest{
+			body:             string(raw),
+			contentLength:    r.ContentLength,
+			transferEncoding: append([]string(nil), r.TransferEncoding...),
+			header:           r.Header.Clone(),
+			trailer:          r.Trailer.Clone(),
 		})
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	t.Cleanup(upstream.Close)
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "plugin-trailers.sqlite"))
+	st, err := store.Open(filepath.Join(t.TempDir(), "plugin-trailer.sqlite"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -1711,288 +1516,381 @@ func TestPluginManagementStripsRequestTrailersAcrossHTTP11AndHTTP2(t *testing.T)
 		t.Fatalf("save setup: %v", err)
 	}
 	svc := New(managerconfig.New(config.Config{}, st, nil), st)
-
-	var seenIncomingTrailers atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v0/management/", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := r.Trailer["X-Management-Key"]; ok {
-			seenIncomingTrailers.Add(1)
-		}
 		if r.Header.Get("X-Admin") == "1" {
 			svc.ProxyPluginManagement(w, r, response.Error)
 			return
 		}
 		svc.ProxyPluginManagementWithCallerAuth(w, r, response.Error)
 	})
+	handler := middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(0, mux))))
 
-	h1Server := httptest.NewServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(mux))))
+	h1Server := httptest.NewServer(handler)
 	t.Cleanup(h1Server.Close)
 
-	h2Server := httptest.NewUnstartedServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(mux))))
+	h2Server := httptest.NewUnstartedServer(handler)
 	h2Server.EnableHTTP2 = true
 	h2Server.StartTLS()
 	t.Cleanup(h2Server.Close)
+
 	h2Client := h2Server.Client()
 	if tr, ok := h2Client.Transport.(*http.Transport); ok {
 		tr.ForceAttemptHTTP2 = true
 	}
 
-	assertNoForwardedTrailers := func(t *testing.T, obs pluginObservedUpstream) {
+	assertNoTrailersUpstream := func(t *testing.T, captured pluginTrailerCapturedRequest, expectBuffered bool) {
 		t.Helper()
-		if len(obs.trailer) != 0 {
-			t.Fatalf("upstream received Trailer map = %#v, want empty", obs.trailer)
+		if len(captured.trailer) != 0 {
+			t.Fatalf("upstream received trailers %#v, want empty", captured.trailer)
 		}
-		if len(obs.headerTrailer) != 0 {
-			t.Fatalf("upstream received Trailer header = %#v, want empty", obs.headerTrailer)
+		for k := range captured.header {
+			if strings.EqualFold(k, "Trailer") {
+				t.Fatalf("upstream received Trailer header %q: %v", k, captured.header[k])
+			}
 		}
-		for _, forbidden := range []string{"X-Management-Key", codexInviteOriginHeader, "Cookie", "Trailer"} {
-			if vals := obs.headers.Values(forbidden); len(vals) != 0 {
-				t.Fatalf("upstream received %s = %#v, want absent", forbidden, vals)
+		for _, forbidden := range []string{"X-Management-Key", "X-Codex-Invite-Origin", "Cookie"} {
+			if vals := captured.header.Values(forbidden); len(vals) != 0 {
+				t.Fatalf("upstream received header %s=%v", forbidden, vals)
+			}
+		}
+		if expectBuffered {
+			if len(captured.transferEncoding) != 0 || len(captured.header.Values("Transfer-Encoding")) != 0 {
+				t.Fatalf("buffered upstream saw Transfer-Encoding (field=%v header=%v), want cleared",
+					captured.transferEncoding, captured.header.Values("Transfer-Encoding"))
+			}
+			if captured.contentLength != int64(len(captured.body)) {
+				t.Fatalf("buffered upstream ContentLength = %d, want %d", captured.contentLength, len(captured.body))
 			}
 		}
 	}
 
+	jsonReqBody := `{"management_origin":"https://untrusted.example","refresh":true}`
+	eofNonJSONBody := "plain-eof-non-json-body"
+	streamingNonJSONBody := strings.Repeat("S", 2048)
+
+	// HTTP/1.1 chunked wire requests with Trailer block.
 	h1Addr := h1Server.Listener.Addr().String()
-	h1Cases := []struct {
-		name        string
-		admin       bool
-		contentType string
-		body        []byte
-		expectJSON  bool
-	}{
-		{
-			name:        "admin buffered JSON",
-			admin:       true,
-			contentType: "application/json",
-			body:        []byte(`{"management_origin":"http://untrusted.example","refresh":true}`),
-			expectJSON:  true,
-		},
-		{
-			name:        "caller-auth buffered JSON",
-			admin:       false,
-			contentType: "application/json",
-			body:        []byte(`{"management_origin":"http://untrusted.example","refresh":true}`),
-			expectJSON:  true,
-		},
-		{
-			name:        "admin non-JSON braced object",
-			admin:       true,
-			contentType: "text/plain",
-			body:        []byte(`{"management_origin":"http://untrusted.example","refresh":true}`),
-			expectJSON:  true,
-		},
-		{
-			name:        "admin non-JSON small passthrough",
-			admin:       true,
-			contentType: "application/octet-stream",
-			body:        []byte("PNG-SMALL-TRAILER-CHECK"),
-		},
-		{
-			name:        "admin non-JSON streaming passthrough",
-			admin:       true,
-			contentType: "application/octet-stream",
-			body:        append([]byte("PNG-STREAM-"), bytes.Repeat([]byte("A"), 4096)...),
-		},
-		{
-			name:        "caller-auth non-JSON buffered passthrough",
-			admin:       false,
-			contentType: "application/octet-stream",
-			body:        append([]byte("PNG-CALLER-"), bytes.Repeat([]byte("C"), 2048)...),
-		},
+	sendH1ChunkedWithTrailers := func(t *testing.T, admin bool, contentType string, body string) {
+		t.Helper()
+		conn, err := net.Dial("tcp", h1Addr)
+		if err != nil {
+			t.Fatalf("dial h1 server: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+
+		adminHeader := ""
+		if admin {
+			adminHeader = "X-Admin: 1\r\n"
+		}
+		rawWire := fmt.Sprintf(
+			"POST /v0/management/codex-invite/upload HTTP/1.1\r\nHost: %s\r\n%sContent-Type: %s\r\nTransfer-Encoding: chunked\r\nTrailer: X-Management-Key, X-Codex-Invite-Origin, Cookie\r\nConnection: close\r\n\r\n%x\r\n%s\r\n0\r\nX-Management-Key: trailer-key-secret\r\nX-Codex-Invite-Origin: https://untrusted.example\r\nCookie: session=trailer-cookie\r\n\r\n",
+			h1Addr, adminHeader, contentType, len(body), body,
+		)
+		if _, err := conn.Write([]byte(rawWire)); err != nil {
+			t.Fatalf("write h1 wire request: %v", err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		dummyReq, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1/v0/management/codex-invite/upload", nil)
+		resp, err := http.ReadResponse(bufio.NewReader(conn), dummyReq)
+		if err != nil {
+			t.Fatalf("read h1 response: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("h1 status = %d, want 200", resp.StatusCode)
+		}
 	}
 
-	expectedIncoming := int32(0)
+	h1Cases := []struct {
+		name           string
+		admin          bool
+		contentType    string
+		body           string
+		expectJSON     bool
+		expectBuffered bool
+	}{
+		{name: "h1 buffered json admin", admin: true, contentType: "application/json", body: jsonReqBody, expectJSON: true, expectBuffered: true},
+		{name: "h1 buffered json caller-auth", admin: false, contentType: "application/json", body: jsonReqBody, expectJSON: true, expectBuffered: true},
+		{name: "h1 eof non-json admin", admin: true, contentType: "application/octet-stream", body: eofNonJSONBody, expectBuffered: true},
+		{name: "h1 eof non-json caller-auth", admin: false, contentType: "application/octet-stream", body: eofNonJSONBody, expectBuffered: true},
+		{name: "h1 streaming non-json admin", admin: true, contentType: "application/octet-stream", body: streamingNonJSONBody, expectBuffered: false},
+	}
+	var wantHits int32
 	for _, tc := range h1Cases {
-		t.Run("http11-chunked/"+tc.name, func(t *testing.T) {
-			conn, err := net.Dial("tcp", h1Addr)
-			if err != nil {
-				t.Fatalf("dial TCP: %v", err)
+		t.Run(tc.name, func(t *testing.T) {
+			sendH1ChunkedWithTrailers(t, tc.admin, tc.contentType, tc.body)
+			wantHits++
+			if got := upstreamHits.Load(); got != wantHits {
+				t.Fatalf("upstreamHits = %d, want %d", got, wantHits)
 			}
-			t.Cleanup(func() { _ = conn.Close() })
-
-			adminHdr := ""
-			if tc.admin {
-				adminHdr = "X-Admin: 1\r\n"
-			}
-			path := "/v0/management/codex-invite/upload"
+			captured, _ := lastReq.Load().(pluginTrailerCapturedRequest)
+			assertNoTrailersUpstream(t, captured, tc.expectBuffered)
 			if tc.expectJSON {
-				path = "/v0/management/codex-invite/invite"
-			}
-			rawReq := fmt.Sprintf(
-				"POST %s HTTP/1.1\r\nHost: %s\r\n%sContent-Type: %s\r\nTransfer-Encoding: chunked\r\nTrailer: X-Management-Key, X-Codex-Invite-Origin, Cookie\r\nConnection: close\r\n\r\n%x\r\n%s\r\n0\r\nX-Management-Key: trailer-secret\r\nX-Codex-Invite-Origin: http://untrusted.example\r\nCookie: session=trailer\r\n\r\n",
-				path,
-				h1Addr,
-				adminHdr,
-				tc.contentType,
-				len(tc.body),
-				tc.body,
-			)
-			if _, err := conn.Write([]byte(rawReq)); err != nil {
-				t.Fatalf("write chunked request: %v", err)
-			}
-			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-			parseReq, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1"+path, nil)
-			resp, err := http.ReadResponse(bufio.NewReader(conn), parseReq)
-			if err != nil {
-				t.Fatalf("ReadResponse: %v", err)
-			}
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("status = %d, want 200", resp.StatusCode)
-			}
-			expectedIncoming++
-			if got := seenIncomingTrailers.Load(); got != expectedIncoming {
-				t.Fatalf("seenIncomingTrailers = %d, want %d", got, expectedIncoming)
-			}
-			obs := lastObserved.Load().(pluginObservedUpstream)
-			assertNoForwardedTrailers(t, obs)
-			if tc.expectJSON {
-				if len(obs.transferEnc) != 0 || obs.headerTE != "" {
-					t.Fatalf("upstream received chunked Transfer-Encoding (%v, %q), want cleared", obs.transferEnc, obs.headerTE)
-				}
 				var decoded map[string]any
-				if err := json.Unmarshal(obs.body, &decoded); err != nil {
-					t.Fatalf("unmarshal upstream body %q: %v", obs.body, err)
+				if err := json.Unmarshal([]byte(captured.body), &decoded); err != nil {
+					t.Fatalf("decode upstream JSON: %v (%q)", err, captured.body)
 				}
-				if decoded["management_origin"] != upstream.URL {
-					t.Fatalf("management_origin = %v, want %q", decoded["management_origin"], upstream.URL)
+				if decoded[managementOriginJSONField] != upstream.URL {
+					t.Fatalf("upstream %s = %v, want %q", managementOriginJSONField, decoded[managementOriginJSONField], upstream.URL)
 				}
-			} else if !bytes.Equal(obs.body, tc.body) {
-				t.Fatalf("upstream body len = %d, want %d verbatim", len(obs.body), len(tc.body))
+			} else if captured.body != tc.body {
+				t.Fatalf("upstream body len=%d, want len=%d", len(captured.body), len(tc.body))
 			}
 		})
 	}
 
+	// HTTP/2 requests with trailers across buffered JSON, eof non-JSON, and streaming non-JSON.
 	h2Cases := []struct {
-		name              string
-		admin             bool
-		contentType       string
-		body              []byte
-		unknownContentLen bool
-		expectJSON        bool
+		name           string
+		admin          bool
+		contentType    string
+		body           string
+		chunkSize      int
+		expectJSON     bool
+		expectBuffered bool
 	}{
-		{
-			name:              "admin buffered JSON unknown CL",
-			admin:             true,
-			contentType:       "application/json",
-			body:              []byte(`{"management_origin":"http://untrusted.example","refresh":true}`),
-			unknownContentLen: true,
-			expectJSON:        true,
-		},
-		{
-			name:              "caller-auth buffered JSON declared CL",
-			admin:             false,
-			contentType:       "application/json",
-			body:              []byte(`{"management_origin":"http://untrusted.example","refresh":true}`),
-			unknownContentLen: false,
-			expectJSON:        true,
-		},
-		{
-			name:              "admin non-JSON braced object unknown CL",
-			admin:             true,
-			contentType:       "text/plain",
-			body:              []byte(`{"management_origin":"http://untrusted.example","refresh":true}`),
-			unknownContentLen: true,
-			expectJSON:        true,
-		},
-		{
-			name:              "admin non-JSON small passthrough",
-			admin:             true,
-			contentType:       "application/octet-stream",
-			body:              []byte("H2-SMALL-BINARY"),
-			unknownContentLen: true,
-		},
-		{
-			name:              "admin non-JSON streaming passthrough unknown CL",
-			admin:             true,
-			contentType:       "application/octet-stream",
-			body:              append([]byte("H2-STREAM-"), bytes.Repeat([]byte("H"), 300<<10)...),
-			unknownContentLen: true,
-		},
-		{
-			name:              "admin non-JSON streaming passthrough declared CL",
-			admin:             true,
-			contentType:       "application/octet-stream",
-			body:              append([]byte("H2-DECL-"), bytes.Repeat([]byte("D"), 4096)...),
-			unknownContentLen: false,
-		},
-		{
-			name:              "caller-auth non-JSON buffered passthrough",
-			admin:             false,
-			contentType:       "application/octet-stream",
-			body:              append([]byte("H2-CALLER-"), bytes.Repeat([]byte("K"), 4096)...),
-			unknownContentLen: true,
-		},
-		{
-			name:              "admin zero-length declared CL with trailers",
-			admin:             true,
-			contentType:       "application/octet-stream",
-			body:              nil,
-			unknownContentLen: false,
-		},
+		{name: "h2 buffered json admin", admin: true, contentType: "application/json", body: jsonReqBody, chunkSize: len(jsonReqBody), expectJSON: true, expectBuffered: true},
+		{name: "h2 buffered json caller-auth", admin: false, contentType: "application/json", body: jsonReqBody, chunkSize: len(jsonReqBody), expectJSON: true, expectBuffered: true},
+		{name: "h2 eof whitespace non-json admin", admin: true, contentType: "application/octet-stream", body: "  \t\r\n", chunkSize: 5, expectBuffered: true},
+		{name: "h2 eof non-json caller-auth", admin: false, contentType: "application/octet-stream", body: eofNonJSONBody, chunkSize: len(eofNonJSONBody), expectBuffered: true},
+		{name: "h2 small non-json streaming passthrough admin", admin: true, contentType: "application/octet-stream", body: eofNonJSONBody, chunkSize: len(eofNonJSONBody), expectBuffered: false},
+		{name: "h2 streaming non-json admin", admin: true, contentType: "application/octet-stream", body: streamingNonJSONBody, chunkSize: 1024, expectBuffered: false},
 	}
-
 	for _, tc := range h2Cases {
-		t.Run("http2/"+tc.name, func(t *testing.T) {
-			path := "/v0/management/codex-invite/upload"
-			if tc.expectJSON {
-				path = "/v0/management/codex-invite/invite"
+		t.Run(tc.name, func(t *testing.T) {
+			trailer := http.Header{
+				"X-Management-Key":      nil,
+				"X-Codex-Invite-Origin": nil,
+				"Cookie":                nil,
 			}
-			var bodyReader io.Reader
-			if tc.body != nil {
-				bodyReader = io.NopCloser(bytes.NewReader(tc.body))
-			} else {
-				bodyReader = http.NoBody
+			reader := &pluginTrailerBodyReader{
+				data:    []byte(tc.body),
+				chunk:   tc.chunkSize,
+				trailer: trailer,
 			}
-			req, err := http.NewRequest(http.MethodPost, h2Server.URL+path, bodyReader)
+			req, err := http.NewRequest(http.MethodPost, h2Server.URL+"/v0/management/codex-invite/upload", reader)
 			if err != nil {
-				t.Fatalf("new HTTP/2 request: %v", err)
+				t.Fatalf("new h2 request: %v", err)
 			}
-			if tc.unknownContentLen {
-				req.ContentLength = -1
-			} else {
-				req.ContentLength = int64(len(tc.body))
-			}
+			req.ContentLength = -1
+			req.Trailer = trailer
 			if tc.admin {
 				req.Header.Set("X-Admin", "1")
 			}
 			req.Header.Set("Content-Type", tc.contentType)
-			req.Trailer = http.Header{
-				"X-Management-Key":      {"trailer-secret"},
-				"X-Codex-Invite-Origin": {"http://untrusted.example"},
-				"Cookie":                {"session=trailer"},
-			}
+
 			resp, err := h2Client.Do(req)
 			if err != nil {
-				t.Fatalf("do HTTP/2 request: %v", err)
+				t.Fatalf("do h2 request: %v", err)
 			}
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			if resp.ProtoMajor != 2 || resp.StatusCode != http.StatusOK {
-				t.Fatalf("HTTP/2 response = (HTTP/%d, %d), want (HTTP/2, 200)", resp.ProtoMajor, resp.StatusCode)
+				t.Fatalf("h2 response = (HTTP/%d, %d), want (HTTP/2, 200)", resp.ProtoMajor, resp.StatusCode)
 			}
-			expectedIncoming++
-			if got := seenIncomingTrailers.Load(); got != expectedIncoming {
-				t.Fatalf("seenIncomingTrailers = %d, want %d", got, expectedIncoming)
+			wantHits++
+			if got := upstreamHits.Load(); got != wantHits {
+				t.Fatalf("upstreamHits = %d, want %d", got, wantHits)
 			}
-			obs := lastObserved.Load().(pluginObservedUpstream)
-			assertNoForwardedTrailers(t, obs)
+			captured, _ := lastReq.Load().(pluginTrailerCapturedRequest)
+			assertNoTrailersUpstream(t, captured, tc.expectBuffered)
 			if tc.expectJSON {
 				var decoded map[string]any
-				if err := json.Unmarshal(obs.body, &decoded); err != nil {
-					t.Fatalf("unmarshal upstream body %q: %v", obs.body, err)
+				if err := json.Unmarshal([]byte(captured.body), &decoded); err != nil {
+					t.Fatalf("decode h2 upstream JSON: %v (%q)", err, captured.body)
 				}
-				if decoded["management_origin"] != upstream.URL {
-					t.Fatalf("management_origin = %v, want %q", decoded["management_origin"], upstream.URL)
+				if decoded[managementOriginJSONField] != upstream.URL {
+					t.Fatalf("h2 upstream %s = %v, want %q", managementOriginJSONField, decoded[managementOriginJSONField], upstream.URL)
 				}
-			} else if !bytes.Equal(obs.body, tc.body) {
-				t.Fatalf("upstream body len = %d, want %d verbatim", len(obs.body), len(tc.body))
+			} else if captured.body != tc.body {
+				t.Fatalf("h2 upstream body len=%d, want len=%d", len(captured.body), len(tc.body))
 			}
 		})
 	}
+}
 
-	if got := upstreamHits.Load(); got != int32(len(h1Cases)+len(h2Cases)) {
-		t.Fatalf("upstreamHits = %d, want %d", got, len(h1Cases)+len(h2Cases))
+type stalledSecondReadReader struct {
+	firstChunk        []byte
+	secondChunk       []byte
+	reads             atomic.Int32
+	secondReadEntered chan struct{}
+	releaseSecondRead chan struct{}
+}
+
+func (r *stalledSecondReadReader) Read(p []byte) (int, error) {
+	switch r.reads.Add(1) {
+	case 1:
+		return copy(p, r.firstChunk), nil
+	case 2:
+		close(r.secondReadEntered)
+		<-r.releaseSecondRead
+		return copy(p, r.secondChunk), nil
+	default:
+		return 0, io.EOF
+	}
+}
+
+func (r *stalledSecondReadReader) Close() error { return nil }
+
+func TestPluginManagementNonBOMTwoBytePrefixEntersStreamingPassthroughWithoutBlocking(t *testing.T) {
+	target, _ := url.Parse("http://cpa.local:8317")
+
+	// 1. Unit check: 0xef 0x00 (and whitespace + 0xef 0x00) enters passthrough after Read 1 without calling Read 2.
+	for _, prefix := range [][]byte{{0xef, 0x00}, []byte("  \t\xef\x00")} {
+		reader := &stalledSecondReadReader{
+			firstChunk:        prefix,
+			secondChunk:       []byte("rest-of-stream"),
+			secondReadEntered: make(chan struct{}),
+			releaseSecondRead: make(chan struct{}),
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/upload", reader)
+		req.ContentLength = -1
+		req.TransferEncoding = []string{"chunked"}
+		req.Header.Set("Content-Type", "application/octet-stream")
+
+		done := make(chan error, 1)
+		go func() {
+			done <- rewritePluginManagementOriginBody(req, target)
+		}()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("prefix %x rewritePluginManagementOriginBody() error = %v", prefix, err)
+			}
+		case <-time.After(2 * time.Second):
+			close(reader.releaseSecondRead)
+			t.Fatalf("prefix %x blocked waiting for 3rd byte instead of entering passthrough", prefix)
+		}
+
+		if got := reader.reads.Load(); got != 1 {
+			close(reader.releaseSecondRead)
+			t.Fatalf("prefix %x read count = %d, want 1", prefix, got)
+		}
+		select {
+		case <-reader.secondReadEntered:
+			close(reader.releaseSecondRead)
+			t.Fatalf("prefix %x entered second read before passthrough", prefix)
+		default:
+		}
+
+		close(reader.releaseSecondRead)
+		fullBody, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Fatalf("read restored stream: %v", err)
+		}
+		want := append(append([]byte(nil), prefix...), []byte("rest-of-stream")...)
+		if !bytes.Equal(fullBody, want) {
+			t.Fatalf("streamed body = %x, want %x", fullBody, want)
+		}
+	}
+
+	// 2. End-to-end HTTP streaming check: upstream receives the 2-byte 0xef 0x00 prefix before the client writes the tail.
+	gotPrefix := make(chan struct{})
+	var prefixOnce sync.Once
+	var capturedBody atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"POST","path":"/v0/management/codex-invite/upload"}]}]}`))
+			return
+		}
+		var out bytes.Buffer
+		buf := make([]byte, 64)
+		for {
+			n, err := r.Body.Read(buf)
+			if n > 0 {
+				out.Write(buf[:n])
+				if out.Len() >= 2 {
+					prefixOnce.Do(func() { close(gotPrefix) })
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+		capturedBody.Store(out.Bytes())
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "plugin-two-byte-stream.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.SaveSetup(context.Background(), store.Setup{
+		CPAUpstreamURL: upstream.URL,
+		ManagementKey:  "cpa-secret-key",
+	}); err != nil {
+		t.Fatalf("save setup: %v", err)
+	}
+	svc := New(managerconfig.New(config.Config{}, st, nil), st)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v0/management/", func(w http.ResponseWriter, r *http.Request) {
+		svc.ProxyPluginManagement(w, r, response.Error)
+	})
+	server := httptest.NewServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(0, mux)))))
+	t.Cleanup(server.Close)
+
+	pr, pw := io.Pipe()
+	req, err := http.NewRequest(http.MethodPost, server.URL+"/v0/management/codex-invite/upload", pr)
+	if err != nil {
+		t.Fatalf("new streaming request: %v", err)
+	}
+	req.ContentLength = -1
+	req.Header.Set("Content-Type", "application/octet-stream")
+
+	respCh := make(chan *http.Response, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			errCh <- doErr
+			return
+		}
+		respCh <- resp
+	}()
+
+	if _, err := pw.Write([]byte{0xef, 0x00}); err != nil {
+		t.Fatalf("write 2-byte non-BOM prefix: %v", err)
+	}
+
+	select {
+	case <-gotPrefix:
+	case doErr := <-errCh:
+		t.Fatalf("client Do failed before upstream received prefix: %v", doErr)
+	case <-time.After(3 * time.Second):
+		_ = pw.CloseWithError(errors.New("timeout waiting for streaming passthrough"))
+		t.Fatal("upstream did not receive 0xef 0x00 prefix before 3rd byte was sent")
+	}
+
+	if _, err := pw.Write([]byte("streaming-tail")); err != nil {
+		t.Fatalf("write streaming tail: %v", err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatalf("close pipe writer: %v", err)
+	}
+
+	select {
+	case doErr := <-errCh:
+		t.Fatalf("client Do failed: %v", doErr)
+	case resp := <-respCh:
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streaming response")
+	}
+
+	gotBytes, _ := capturedBody.Load().([]byte)
+	wantBytes := append([]byte{0xef, 0x00}, []byte("streaming-tail")...)
+	if !bytes.Equal(gotBytes, wantBytes) {
+		t.Fatalf("upstream streamed bytes = %x, want %x", gotBytes, wantBytes)
 	}
 }

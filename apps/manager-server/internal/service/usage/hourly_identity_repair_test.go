@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
@@ -91,7 +92,19 @@ func TestServiceRepairHourlyIdentityCoordinatesWithArchiveLockAndRepairs(t *test
 		t.Fatalf("invalid options error = %v, want ErrHourlyIdentityRepairInvalidRequest", invalidErr)
 	}
 
-	// Dry-run succeeds without mutating rows.
+	// While TrialHold is active, apply must fail closed with ErrHourlyIdentityRepairTrialHoldActive
+	// while read-only dry-run remains available.
+	t.Cleanup(func() {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+	})
+	gate := middleware.NewTrialHoldGate(true, "")
+	middleware.SetProcessTrialHoldGate(gate)
+	if _, holdErr := svc.RepairHourlyIdentity(ctx, HourlyIdentityRepairOptions{DryRun: false}); !errors.Is(holdErr, ErrHourlyIdentityRepairTrialHoldActive) {
+		t.Fatalf("trial-held apply error = %v, want ErrHourlyIdentityRepairTrialHoldActive", holdErr)
+	}
+
+	// Dry-run succeeds without mutating rows even during trial hold.
 	dryRes, err := svc.RepairHourlyIdentity(ctx, HourlyIdentityRepairOptions{DryRun: true})
 	if err != nil {
 		t.Fatalf("service dry-run repair: %v", err)
@@ -100,6 +113,8 @@ func TestServiceRepairHourlyIdentityCoordinatesWithArchiveLockAndRepairs(t *test
 		dryRes.Buckets[0].Status != usageaggregate.RepairBucketStatusWouldRepair {
 		t.Fatalf("service dry-run result = %+v", dryRes)
 	}
+	middleware.ReleaseProcessTrialHold()
+	middleware.SetProcessTrialHoldGate(nil)
 
 	// Apply repairs cleanly.
 	applyRes, err := svc.RepairHourlyIdentity(ctx, HourlyIdentityRepairOptions{DryRun: false})

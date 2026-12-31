@@ -820,3 +820,210 @@ func BenchmarkRecentAccountRequestsDenseCredential(b *testing.B) {
 		}
 	}
 }
+
+func TestRecentAccountRequestsSupportsAuthIndexProviderTargets(t *testing.T) {
+	for _, withIndexes := range []bool{true, false} {
+		label := "batched"
+		if withIndexes {
+			label = "indexed"
+		}
+		t.Run(label, func(t *testing.T) {
+			db, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+			if err != nil {
+				t.Fatalf("open database: %v", err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			if !withIndexes {
+				if _, err := db.Exec(`drop index if exists idx_usage_events_latest_request_auth_file;
+					drop index if exists idx_usage_events_latest_request_source;`); err != nil {
+					t.Fatalf("drop latest-request indexes: %v", err)
+				}
+			}
+			repo := New(db)
+			ctx := context.Background()
+			baseMS := int64(1_700_500_000_000)
+
+			claudeOK := latestAccountRequestEvent("claude-ok", baseMS+1_000, "", "a26021ea73d8d103", "Claude Official")
+			claudeOK.AuthType = "api-key"
+			claudeOK.Provider = "claude"
+			claudeOK.AuthProviderSnapshot = "claude"
+
+			claudeFail := latestAccountRequestEvent("claude-fail", baseMS+2_000, "", "a26021ea73d8d103", "Claude Official")
+			claudeFail.AuthType = "api-key"
+			claudeFail.Provider = "claude"
+			claudeFail.AuthProviderSnapshot = "claude"
+			claudeFail.Failed = true
+			claudeFail.FailStatusCode = 429
+			claudeFail.HeaderErrorKind = "rate_limit"
+
+			xaiLegacyProvider := latestAccountRequestEvent("xai-ok", baseMS+3_000, "", "48B81DC22093C613", "xAI Pool")
+			xaiLegacyProvider.AuthType = "api-key"
+			xaiLegacyProvider.Provider = "grok"
+			xaiLegacyProvider.AuthProviderSnapshot = "x-ai"
+
+			otherProviderSameIdx := latestAccountRequestEvent("other-provider", baseMS+4_000, "", "a26021ea73d8d103", "Gemini")
+			otherProviderSameIdx.AuthType = "api-key"
+			otherProviderSameIdx.Provider = "gemini"
+			otherProviderSameIdx.AuthProviderSnapshot = "gemini"
+
+			fileBackedSameIdx := latestAccountRequestEvent("file-backed", baseMS+5_000, "oauth.json", "a26021ea73d8d103", "oauth.json")
+			fileBackedSameIdx.Provider = "claude"
+			fileBackedSameIdx.AuthProviderSnapshot = "claude"
+
+			if _, err := repo.InsertBatch(ctx, []usage.Event{
+				claudeOK,
+				claudeFail,
+				xaiLegacyProvider,
+				otherProviderSameIdx,
+				fileBackedSameIdx,
+			}); err != nil {
+				t.Fatalf("insert events: %v", err)
+			}
+
+			requests, err := repo.RecentAccountRequests(ctx, []LatestAccountRequestQuery{
+				{RequestIndex: 0, AuthIndex: "A26021EA73D8D103", Provider: "claude"},
+				{RequestIndex: 1, AuthIndex: "48b81dc22093c613", Provider: "xai"},
+			}, 10)
+			if err != nil {
+				t.Fatalf("recent account requests: %v", err)
+			}
+			byIndex := make(map[int][]LatestAccountRequest)
+			for _, req := range requests {
+				byIndex[req.RequestIndex] = append(byIndex[req.RequestIndex], req)
+			}
+			if len(byIndex[0]) != 2 || byIndex[0][0].TimestampMS != claudeFail.TimestampMS || !byIndex[0][0].Failed || byIndex[0][1].TimestampMS != claudeOK.TimestampMS {
+				t.Fatalf("claude requests = %#v", byIndex[0])
+			}
+			if len(byIndex[1]) != 1 || byIndex[1][0].TimestampMS != xaiLegacyProvider.TimestampMS {
+				t.Fatalf("xai requests = %#v", byIndex[1])
+			}
+		})
+	}
+}
+
+func TestRecentAccountRequestsScanSQLiteTrimLowerParity(t *testing.T) {
+	ctx := context.Background()
+	runCase := func(t *testing.T, withIndexes bool) map[int][]LatestAccountRequest {
+		t.Helper()
+		db, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatalf("open sqlite db: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		if withIndexes {
+			if err := sqliterepo.RunDerivedStartupMaintenance(ctx, db); err != nil {
+				t.Fatalf("run derived startup maintenance: %v", err)
+			}
+		} else {
+			if _, err := db.Exec(`drop index if exists idx_usage_events_latest_request_auth_file;
+				drop index if exists idx_usage_events_latest_request_source;`); err != nil {
+				t.Fatalf("drop latest-request indexes: %v", err)
+			}
+		}
+		repo := New(db)
+		ready, err := repo.(*repository).latestRequestIndexesReady(ctx)
+		if err != nil {
+			t.Fatalf("check latest request index readiness: %v", err)
+		}
+		if ready != withIndexes {
+			t.Fatalf("latestRequestIndexesReady = %v, want %v", ready, withIndexes)
+		}
+		baseMS := int64(1_798_000_000_000)
+
+		// Tab-wrapped Codex member must NOT match SQL trim(' ') equality in either indexed or scan mode.
+		tabMember := latestAccountRequestEvent("codex-tab-member", baseMS+1_000, "codex.json", "idx-codex", "codex.json")
+		tabMember.Provider = "codex"
+		tabMember.AuthProviderSnapshot = "codex"
+		tabMember.AuthAccountIDSnapshot = "ws-1"
+		tabMember.AccountSnapshot = "\talice@example.com\t"
+
+		// Space-wrapped Codex member DOES match SQL trim(' ') + ASCII lower.
+		spaceMember := latestAccountRequestEvent("codex-space-member", baseMS+2_000, "codex.json", "idx-codex", "codex.json")
+		spaceMember.Provider = "codex"
+		spaceMember.AuthProviderSnapshot = "codex"
+		spaceMember.AuthAccountIDSnapshot = " ws-1 "
+		spaceMember.AccountSnapshot = " ALICE@EXAMPLE.COM "
+
+		// Tab-only auth_account_id_snapshot is nonempty under SQLite trim(' '), so API-key auth_index target must NOT match it.
+		tabAcctID := latestAccountRequestEvent("api-tab-acct", baseMS+3_000, "", "idx-api", "api-key")
+		tabAcctID.Provider = "claude"
+		tabAcctID.AuthProviderSnapshot = "claude"
+		tabAcctID.AuthAccountIDSnapshot = "\t"
+
+		// Space-only auth_account_id_snapshot IS empty under SQLite trim(' '), so API-key auth_index target DOES match it.
+		spaceAcctID := latestAccountRequestEvent("api-space-acct", baseMS+4_000, "", "idx-api", "api-key")
+		spaceAcctID.Provider = "claude"
+		spaceAcctID.AuthProviderSnapshot = "claude"
+		spaceAcctID.AuthAccountIDSnapshot = "   "
+
+		// Timestamp tie + out-of-order insert with distinct diagnostics to verify id desc tie-break.
+		tieA := latestAccountRequestEvent("tie-a", baseMS+5_000, "tie.json", "idx-tie", "tie.json")
+		tieA.Failed = true
+		tieA.FailStatusCode = 502
+		tieB := latestAccountRequestEvent("tie-b", baseMS+5_000, "tie.json", "idx-tie", "tie.json")
+		tieB.Failed = true
+		tieB.FailStatusCode = 429
+		earlier := latestAccountRequestEvent("tie-earlier", baseMS+4_500, "tie.json", "idx-tie", "tie.json")
+		if _, err := repo.InsertBatch(ctx, []usage.Event{
+			tieA, earlier, tabMember, spaceMember, tabAcctID, spaceAcctID, tieB,
+		}); err != nil {
+			t.Fatalf("insert batch: %v", err)
+		}
+		targets := []LatestAccountRequestQuery{
+			{
+				RequestIndex:          0,
+				AuthFileSnapshot:      "codex.json",
+				AuthIndex:             "idx-codex",
+				Provider:              "codex",
+				AuthAccountIDSnapshot: "ws-1",
+				AccountSnapshot:       "alice@example.com",
+			},
+			{
+				RequestIndex: 1,
+				AuthIndex:    "idx-api",
+				Provider:     "claude",
+			},
+			{
+				RequestIndex:     2,
+				AuthFileSnapshot: "tie.json",
+				AuthIndex:        "idx-tie",
+				Provider:         "claude",
+			},
+		}
+		rows, err := repo.RecentAccountRequests(ctx, targets, 2)
+		if err != nil {
+			t.Fatalf("RecentAccountRequests(withIndexes=%v): %v", withIndexes, err)
+		}
+		grouped := make(map[int][]LatestAccountRequest)
+		for _, row := range rows {
+			grouped[row.RequestIndex] = append(grouped[row.RequestIndex], row)
+		}
+		return grouped
+	}
+
+	indexed := runCase(t, true)
+	scanned := runCase(t, false)
+	for _, idx := range []int{0, 1, 2} {
+		if len(indexed[idx]) != len(scanned[idx]) {
+			t.Fatalf("group %d len mismatch: indexed=%#v scanned=%#v", idx, indexed[idx], scanned[idx])
+		}
+		for k := range indexed[idx] {
+			if indexed[idx][k].TimestampMS != scanned[idx][k].TimestampMS ||
+				indexed[idx][k].Failed != scanned[idx][k].Failed ||
+				indexed[idx][k].FailStatusCode != scanned[idx][k].FailStatusCode {
+				t.Fatalf("group %d[%d] mismatch: indexed=%+v scanned=%+v", idx, k, indexed[idx][k], scanned[idx][k])
+			}
+		}
+	}
+	if len(scanned[0]) != 1 || scanned[0][0].TimestampMS != 1_798_000_002_000 {
+		t.Fatalf("expected only space-trimmed codex event, got %#v", scanned[0])
+	}
+	if len(scanned[1]) != 1 || scanned[1][0].TimestampMS != 1_798_000_004_000 {
+		t.Fatalf("expected only space-only auth_account_id api-key event, got %#v", scanned[1])
+	}
+	if len(scanned[2]) != 2 ||
+		scanned[2][0].TimestampMS != 1_798_000_005_000 || !scanned[2][0].FailStatusCode.Valid || scanned[2][0].FailStatusCode.Int64 != 429 ||
+		scanned[2][1].TimestampMS != 1_798_000_005_000 || !scanned[2][1].FailStatusCode.Valid || scanned[2][1].FailStatusCode.Int64 != 502 {
+		t.Fatalf("expected top-2 timestamp tie events ordered by id desc (429 then 502), got %#v", scanned[2])
+	}
+}

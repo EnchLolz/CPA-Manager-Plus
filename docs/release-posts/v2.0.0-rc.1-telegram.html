@@ -1,0 +1,32 @@
+🚀 <b>12 月 19 日 · v2.0.0-rc.1（v2 首个候选版）</b>
+
+✨ <b>更新内容</b>
+
+• 内置官方 CPA 从 <code>v8.1.12</code> 升级至六平台校验基线 <code>v8.1.29</code>，前后端管理请求全面优先使用 CPA v8 管理接口。
+• 外部 CPA 尚未托管的客户端密钥现会自动提醒并支持一键接管，无需重新向客户端分发密钥。
+• 账号详情新增单凭证模型别名查看与编辑，并支持单账号清除代理冷却。
+• 第三方插件支持免记凭证读写配置、账号详情页签与原生 OAuth 接入，重装前增加二次确认且取消不删原插件。
+• 监控中心与用量分析统一今天、昨天、本周、本月与自定义时间筛选。
+• 内置 CPA 补采积压后转为实时订阅、外部 CPA 满足条件可自动升级订阅，并过滤仅通知状态变化的事件。
+• 后台任务错峰调度并支持低配主机自适应内存限制；修复 Full Web 仪表盘密钥数显示为 0、1440px 健康状态标题截断、插件状态文案重复、<code>cpamp access show</code> 缺库引导及 Windows SQLite 并发打开竞态。
+• 规范出站重定向请求头处理与首次启动数据密钥初始化检查，Ingress 控制端口默认仅监听本机回环，并更新前端 <code>vite</code> 依赖锁文件。
+
+⚠️ <b>注意事项</b>
+
+• <b>Beta 与 RC 更新通道均可收到此版本</b>；1.x 生产稳定版与 <code>seakee/cpa-manager-plus:latest</code> 完全不受影响。
+• 升级前请停写并完整备份数据目录、数据库、<code>data.key</code>、配置与认证文件；回退须恢复同一套备份，1.x 用户请按<a href="https://cpamp-docs.seakee.dev/next/">迁移指南</a>操作。
+• 外部 CPA 建议先升级至 <code>v8.1.29+</code>，并填写无需重定向的最终服务地址。
+• RC 仅发布精确镜像标签 <code>2.0.0-rc.1</code> 与 <code>2.0.0-rc.1-full</code>（不更新 <code>:beta</code> / <code>:latest</code>）。
+• 第三方插件与控制台同源运行，请仅安装已确认来源的插件；Ingress 控制端口若监听非回环地址，须在两端配置一致的 <code>CPAMP_INGRESS_CONTROL_TOKEN</code>。
+
+🤝 <b>致谢</b>
+
+• <a href="https://github.com/beimou888">@beimou888</a> - 外部密钥一键接管、单凭证模型别名、单账号清除冷却与统一时间筛选
+• <a href="https://github.com/kitdine">@kitdine</a> - 反馈外部 CPA 现有密钥接入与接管场景（#1432）
+• <a href="https://github.com/ChirmyRam">@ChirmyRam</a> - 提出单凭证模型别名需求（#1411）
+• <a href="https://github.com/onggiabayluon">@onggiabayluon</a> - 提出单账号清除代理冷却建议（#1195）
+
+💬 <b>欢迎体验与反馈</b>
+• 问题与建议：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a> · <a href="https://t.me/cpa_mp">Telegram 群</a> · <a href="https://qm.qq.com/q/p75iBd47Xc">QQ 群</a>
+
+📖 <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.1/docs/release-notes/v2.0.0-rc.1-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.1/docs/release-notes/v2.0.0-rc.1-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.1/docs/release-notes/v2.0.0-rc.1-ja.md">日本語</a> · <a href="https://cpamp-docs.seakee.dev/next/">v2 文档</a>

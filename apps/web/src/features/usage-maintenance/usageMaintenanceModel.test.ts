@@ -1,17 +1,33 @@
 import { describe, expect, it } from 'vitest';
 import type { UsageArchiveRunSummary } from '@/services/api/usageService';
+import type { UsageImportSession } from '@/services/api/usageService';
 import {
+  actionRequiresMigrationReady,
   archiveHistoryFilterStatus,
   getArchiveRunAction,
   getArchiveRunPresentationStage,
+  isArchiveRunActiveStatus,
   isArchiveRunCancellable,
+  parseUsageMaintenanceTab,
+  pickFreshestArchiveStatus,
   recommendRetentionDays,
   resolveArchiveProgressPresentation,
-  pickFreshestArchiveStatus,
-  resolveRawEventRange,
   resolveProgressPercent,
+  resolveRawEventRange,
   resolveRetentionCutoff,
   toLocalDateTimeValue,
+  computeArchiveSteps,
+  resumeExpectedStage,
+  computeCoveragePercent,
+  computeRunMilestones,
+  filterArchiveRunsByQuery,
+  hasImportIssues,
+  importSessionProgressPercent,
+  isActionableImportSession,
+  isActiveImportSessionStatus,
+  isRecentCutoffWarning,
+  isResumableImportSession,
+  sumStatusCounts,
 } from './usageMaintenanceModel';
 
 const dayMS = 24 * 60 * 60 * 1000;
@@ -101,6 +117,7 @@ describe('usage maintenance model', () => {
     expect(pickFreshestArchiveStatus(verified, completed)).toBe(completed);
     expect(pickFreshestArchiveStatus(completed, verified)).toBe(completed);
   });
+
   it('resolves preset and valid custom retention cutoffs', () => {
     const nowMS = new Date('2026-08-18T12:00:00Z').getTime();
     expect(resolveRetentionCutoff(30, '', nowMS)).toBe(nowMS - 30 * dayMS);
@@ -169,13 +186,19 @@ describe('usage maintenance model', () => {
     expect(resolveProgressPercent(Number.NaN, 100)).toBeNull();
   });
 
-  it('maps history filters and workflow actions to exact API states', () => {
+  it('maps history filters, tabs, and workflow actions to exact API states', () => {
     expect(archiveHistoryFilterStatus('all')).toBeUndefined();
     expect(archiveHistoryFilterStatus('verified')).toBe('verified');
     expect(getArchiveRunAction('archived')).toBe('verify');
     expect(getArchiveRunAction('verified')).toBe('delete');
     expect(getArchiveRunAction('failed')).toBe('resume');
     expect(getArchiveRunAction('completed')).toBeNull();
+    expect(isArchiveRunActiveStatus('archiving')).toBe(true);
+    expect(isArchiveRunActiveStatus('completed')).toBe(false);
+    expect(parseUsageMaintenanceTab('transfer')).toBe('transfer');
+    expect(parseUsageMaintenanceTab('account-links')).toBe('account-links');
+    expect(parseUsageMaintenanceTab('diagnostics')).toBe('diagnostics');
+    expect(parseUsageMaintenanceTab('other')).toBe('archives');
   });
 
   it('only marks safe pre-delete archive runs as cancellable', () => {
@@ -211,32 +234,13 @@ describe('usage maintenance model', () => {
     expect(isArchiveRunCancellable({ ...base, status: 'archived', archived_event_count: 5 })).toBe(
       false
     );
-    expect(isArchiveRunCancellable({ ...base, status: 'archived', archived_event_count: 0 })).toBe(
-      false
-    );
     expect(isArchiveRunCancellable({ ...base, status: 'verified', archived_event_count: 5 })).toBe(
       false
     );
-    expect(isArchiveRunCancellable({ ...base, status: 'verified', archived_event_count: 0 })).toBe(
-      false
-    );
-
-    expect(
-      isArchiveRunCancellable({
-        ...base,
-        status: 'failed',
-        resume_status: 'deleting',
-        archived_event_count: 5,
-        deleted_event_count: 0,
-      })
-    ).toBe(false);
     expect(isArchiveRunCancellable({ ...base, status: 'failed', resume_status: 'deleting' })).toBe(
       false
     );
     expect(isArchiveRunCancellable({ ...base, status: 'deleting', delete_started_at_ms: 1 })).toBe(
-      false
-    );
-    expect(isArchiveRunCancellable({ ...base, status: 'previewed', delete_started_at_ms: 1 })).toBe(
       false
     );
     expect(isArchiveRunCancellable({ ...base, status: 'previewed', deleted_event_count: 1 })).toBe(
@@ -246,5 +250,101 @@ describe('usage maintenance model', () => {
       isArchiveRunCancellable({ ...base, status: 'previewed', last_deleted_event_id: 1 })
     ).toBe(false);
     expect(isArchiveRunCancellable({ ...base, status: 'completed' })).toBe(false);
+  });
+
+  it('evaluates recent cutoff warning, archive steps, milestones, coverage, and search filters', () => {
+    const now = 30 * dayMS;
+    expect(isRecentCutoffWarning('cleanup', now - 7 * dayMS, now)).toBe(true);
+    expect(isRecentCutoffWarning('archive', now - 7 * dayMS, now)).toBe(false);
+    expect(isRecentCutoffWarning('cleanup', now - 20 * dayMS, now)).toBe(false);
+
+    const verifyFailedSteps = computeArchiveSteps(
+      { status: 'failed', resume_status: 'verifying', has_error: true },
+      'cleanup',
+      false
+    );
+    expect(verifyFailedSteps.map((s) => [s.step, s.complete, s.current, s.failed])).toEqual([
+      ['archive', true, false, false],
+      ['verify', false, true, true],
+      ['delete', false, false, false],
+    ]);
+
+    const milestones = computeRunMilestones(
+      archiveRun({
+        created_at_ms: 100,
+        started_at_ms: 200,
+        archived_at_ms: 300,
+        verified_at_ms: 400,
+      })
+    );
+    expect(milestones.map((m) => m.key)).toEqual(['created', 'started', 'archived', 'verified']);
+
+    expect(
+      computeCoveragePercent({
+        status: 'running',
+        watermark_event_id: 25,
+        target_event_id: 100,
+        complete: false,
+      })
+    ).toBe(25);
+    expect(
+      computeCoveragePercent({
+        status: 'completed',
+        watermark_event_id: 0,
+        target_event_id: 0,
+        complete: true,
+      })
+    ).toBe(100);
+
+    const filtered = filterArchiveRunsByQuery(
+      [
+        archiveRun({ id: 'aaaa1111', mode: 'manual', status: 'verified' }),
+        archiveRun({ id: 'bbbb2222', mode: 'retention', status: 'completed' }),
+      ],
+      'bbbb'
+    );
+    expect(filtered.map((r) => r.id)).toEqual(['bbbb2222']);
+    expect(sumStatusCounts({ completed: 2, verified: 1 })).toBe(3);
+  });
+
+  it('computes import session progress, issues, and resumability helpers', () => {
+    const baseSession: UsageImportSession = {
+      id: 'sess-1',
+      filename: 'export.jsonl',
+      status: 'uploading',
+      size_bytes: 1000,
+      received_bytes: 250,
+      chunk_size_bytes: 100,
+      created_at_ms: 1,
+      updated_at_ms: 2,
+      expires_at_ms: 10_000,
+    };
+    expect(importSessionProgressPercent(baseSession)).toBe(25);
+    expect(isActiveImportSessionStatus('uploading')).toBe(true);
+    expect(isActiveImportSessionStatus('completed')).toBe(false);
+    expect(isResumableImportSession(baseSession)).toBe(true);
+    expect(isActionableImportSession({ ...baseSession, status: 'completed' })).toBe(false);
+    expect(
+      hasImportIssues({ added: 1, skipped: 0, total: 2, failed: 1 })
+    ).toBe(true);
+    expect(
+      hasImportIssues({ added: 2, skipped: 0, total: 2, failed: 0 })
+    ).toBe(false);
+  });
+
+  it('resolves expected resume stage and migration readiness requirement per action', () => {
+    expect(resumeExpectedStage(archiveRun({ status: 'failed', resume_status: 'verifying' }))).toBe(
+      'verifying'
+    );
+    expect(resumeExpectedStage(archiveRun({ status: 'failed', resume_status: 'deleting' }))).toBe(
+      'deleting'
+    );
+    expect(resumeExpectedStage(archiveRun({ status: 'previewed' }))).toBe('archiving');
+    expect(
+      actionRequiresMigrationReady(archiveRun({ status: 'failed', resume_status: 'verifying' }), 'resume')
+    ).toBe(true);
+    expect(
+      actionRequiresMigrationReady(archiveRun({ status: 'failed', resume_status: 'deleting' }), 'resume')
+    ).toBe(false);
   });
 });

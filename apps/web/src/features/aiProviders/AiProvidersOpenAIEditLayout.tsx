@@ -1,5 +1,5 @@
 import type { Dispatch, SetStateAction } from 'react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Outlet, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
@@ -28,7 +28,10 @@ import { normalizeAuthIndex } from '@/utils/authIndex';
 import { buildHeaderObject, headersToEntries, normalizeHeaderEntries } from '@/utils/headers';
 import { areKeyValueEntriesEqual, areModelEntriesEqual } from '@/utils/compare';
 import { buildApiKeyEntry, toCommittedOpenAIProviderSnapshot } from '@/components/providers/utils';
-import { hasOpenAIKeyEntryConfiguration } from '@/utils/openAIKeyEntries';
+import {
+  hasOpenAIKeyEntryConfiguration,
+  preservePersistedOpenAIKeyEntry,
+} from '@/utils/openAIKeyEntries';
 import {
   buildProviderDraftKey,
   parseProviderIndexParam,
@@ -131,7 +134,7 @@ const normalizeApiKeyEntries = (entries: OpenAIFormApiKeyEntry[]) =>
     const proxyUrl = String(entry?.proxyUrl ?? '').trim();
     const authIndex = normalizeAuthIndex(entry?.authIndex) ?? '';
     const headers = normalizeKeyHeaders(entry?.headers);
-    if (!apiKey && weight === null && !proxyUrl && !authIndex && headers.length === 0) return acc;
+    if (!hasOpenAIKeyEntryConfiguration(entry) && headers.length === 0) return acc;
     acc.push({ apiKey, weight, proxyUrl, authIndex, headers });
     return acc;
   }, []);
@@ -194,12 +197,13 @@ export function AiProvidersOpenAIEditLayout() {
   const config = useConfigStore((state) => state.config);
   const fetchConfig = useConfigStore((state) => state.fetchConfig);
   const updateConfigValue = useConfigStore((state) => state.updateConfigValue);
-  const isCacheValid = useConfigStore((state) => state.isCacheValid);
+  const tRef = useRef(t);
+  tRef.current = t;
 
   const [providers, setProviders] = useState<OpenAIProviderConfig[]>(
     () => config?.openaiCompatibility ?? []
   );
-  const [loading, setLoading] = useState(() => !isCacheValid('openai-compatibility'));
+  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
   const draftKey = useMemo(() => {
@@ -305,10 +309,7 @@ export function AiProvidersOpenAIEditLayout() {
 
   useEffect(() => {
     let cancelled = false;
-    const hasValidCache = isCacheValid('openai-compatibility');
-    if (!hasValidCache) {
-      setLoading(true);
-    }
+    setLoading(true);
 
     providersApi
       .getOpenAIProviders()
@@ -326,8 +327,8 @@ export function AiProvidersOpenAIEditLayout() {
           setProviders(Array.isArray(fallback) ? (fallback as OpenAIProviderConfig[]) : []);
         } catch {
           if (cancelled) return;
-          const message = getErrorMessage(err) || t('notification.refresh_failed');
-          showNotification(`${t('notification.load_failed')}: ${message}`, 'error');
+          const message = getErrorMessage(err) || tRef.current('notification.refresh_failed');
+          showNotification(`${tRef.current('notification.load_failed')}: ${message}`, 'error');
         }
       })
       .finally(() => {
@@ -338,7 +339,7 @@ export function AiProvidersOpenAIEditLayout() {
     return () => {
       cancelled = true;
     };
-  }, [fetchConfig, isCacheValid, showNotification, t, updateConfigValue]);
+  }, [fetchConfig, showNotification, updateConfigValue]);
 
   useEffect(() => {
     if (loading) return;
@@ -450,7 +451,7 @@ export function AiProvidersOpenAIEditLayout() {
     [setForm, showNotification, t]
   );
 
-  const resolvedLoading = !draft?.initialized;
+  const resolvedLoading = loading || !draft?.initialized;
   const baseline = draft?.baseline ?? null;
   const normalizedHeaders = useMemo(() => normalizeHeaderEntries(form.headers), [form.headers]);
   const normalizedModels = useMemo(
@@ -499,8 +500,10 @@ export function AiProvidersOpenAIEditLayout() {
   }, [hasIndexParam, params.index]);
   const canGuard = !resolvedLoading && !saving && !invalidIndexParam && !invalidIndex;
 
-  const { allowNextNavigation } = useUnsavedChangesGuard({
-    enabled: canGuard,
+  const { allowNextNavigation, blocker: unsavedChangesBlocker } = useUnsavedChangesGuard({
+    // Registering a blocker at all makes react-router warn on manual
+    // address-bar edits, so a clean editor registers none.
+    enabled: canGuard && isDirty,
     shouldBlock: ({ nextLocation }) => {
       const nextPath = nextLocation.pathname;
       const isWithinRoot = nextPath === editorRootPath || nextPath.startsWith(`${editorRootPath}/`);
@@ -532,17 +535,22 @@ export function AiProvidersOpenAIEditLayout() {
     setSaving(true);
     try {
       const payload: OpenAIProviderConfig = {
+        ...(initialData?.v8Source ? { v8Source: initialData.v8Source } : {}),
         name,
         prefix: form.prefix?.trim() || undefined,
         baseUrl,
         headers: buildHeaderObject(form.headers),
-        apiKeyEntries: form.apiKeyEntries.filter(hasOpenAIKeyEntryConfiguration).map((entry) => ({
-          apiKey: entry.apiKey.trim(),
-          weight: normalizeCredentialWeight(entry.weight),
-          proxyUrl: entry.proxyUrl?.trim() || undefined,
-          authIndex: normalizeAuthIndex(entry.authIndex) ?? undefined,
-          headers: entry.headers,
-        })),
+        apiKeyEntries: form.apiKeyEntries
+          .filter((entry) => hasOpenAIKeyEntryConfiguration(entry))
+          .map((entry) =>
+            preservePersistedOpenAIKeyEntry(entry, {
+              apiKey: entry.apiKey.trim(),
+              weight: normalizeCredentialWeight(entry.weight),
+              proxyUrl: entry.proxyUrl?.trim() || undefined,
+              authIndex: normalizeAuthIndex(entry.authIndex) ?? undefined,
+              headers: entry.headers,
+            })
+          ),
       };
       if (form.priority !== undefined && Number.isFinite(form.priority)) {
         payload.priority = Math.trunc(form.priority);
@@ -605,6 +613,7 @@ export function AiProvidersOpenAIEditLayout() {
     form,
     handleBack,
     initialData?.disabled,
+    initialData?.v8Source,
     providers,
     setDraftBaseline,
     setForm,
@@ -615,7 +624,9 @@ export function AiProvidersOpenAIEditLayout() {
   ]);
 
   return (
-    <Outlet
+    <>
+      {unsavedChangesBlocker}
+      <Outlet
       context={
         {
           hasIndexParam,
@@ -643,6 +654,7 @@ export function AiProvidersOpenAIEditLayout() {
           mergeDiscoveredModels,
         } satisfies OpenAIEditOutletContext
       }
-    />
+      />
+    </>
   );
 }

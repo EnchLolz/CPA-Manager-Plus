@@ -663,34 +663,36 @@ func TestDisableOwnershipWritesRetrySQLiteBusy(t *testing.T) {
 }
 
 func TestRevokeDisableOwnershipMatchesFileNameCaseInsensitively(t *testing.T) {
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	dbPath := filepath.Join(t.TempDir(), "case-insensitive-ownership.sqlite")
+	db, err := sqlite.Open(dbPath)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	repository := New(db)
-	ctx := context.Background()
 
-	if err := repository.UpsertDisableOwnership(ctx, model.CodexInspectionDisableOwnership{
+	repo := New(db)
+	ctx := context.Background()
+	if err := repo.UpsertDisableOwnership(ctx, model.CodexInspectionDisableOwnership{
 		FileName:        "shared.json",
 		Provider:        "codex",
 		AuthIndex:       "auth-1",
 		AccountID:       "acct-1",
-		AccountSnapshot: "alice@example.com",
+		AccountSnapshot: "owner@example.com",
+		DisabledAtMS:    100,
 	}); err != nil {
-		t.Fatalf("seed ownership: %v", err)
+		t.Fatalf("upsert ownership: %v", err)
 	}
 
-	revoked, err := repository.RevokeDisableOwnership(ctx, []model.CodexInspectionDisableOwnershipTarget{{
-		FileName: "SHARED.JSON",
-	}}, false)
+	revoked, err := repo.RevokeDisableOwnership(ctx, []model.CodexInspectionDisableOwnershipTarget{
+		{FileName: "SHARED.JSON"},
+	}, false)
 	if err != nil {
 		t.Fatalf("revoke ownership: %v", err)
 	}
 	if len(revoked) != 1 || revoked[0].FileName != "shared.json" {
 		t.Fatalf("revoked = %#v, want [shared.json]", revoked)
 	}
-	remaining, err := repository.ListDisableOwnership(ctx)
+	remaining, err := repo.ListDisableOwnership(ctx)
 	if err != nil {
 		t.Fatalf("list remaining ownership: %v", err)
 	}

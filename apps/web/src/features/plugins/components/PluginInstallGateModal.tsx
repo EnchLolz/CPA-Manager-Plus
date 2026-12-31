@@ -6,12 +6,14 @@ import { Modal } from '@/components/ui/Modal';
 import { IconExternalLink, IconPlugin, IconShield } from '@/components/ui/icons';
 import { useAuthStore } from '@/stores';
 import type { PluginStoreEntry } from '@/types';
+import { decodePlainHtmlEntities } from '@/utils/plainHtmlEntities';
+import { resolveOwnedPluginImageURL } from '@/utils/pluginAssets';
 import {
   buildRepositoryURL,
   getPluginConfirmToken,
   getPluginRepositorySlug,
+  isCpampPluginStoreSource,
   isDefaultPluginStoreSource,
-  resolvePluginAssetURL,
 } from '../pluginResources';
 import styles from './PluginInstallGateModal.module.scss';
 
@@ -20,15 +22,16 @@ interface PluginInstallGateModalProps {
   entry: PluginStoreEntry | null;
   isUpdate: boolean;
   installing: boolean;
+  logoUrl?: string;
   onClose: () => void;
   onConfirm: () => void | Promise<void>;
 }
 
 function GateLogo({ src }: { src: string }) {
-  const [failed, setFailed] = useState(false);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
 
-  return src && !failed ? (
-    <img src={src} alt="" onError={() => setFailed(true)} />
+  return src && failedSrc !== src ? (
+    <img src={src} alt="" onError={() => setFailedSrc(src)} />
   ) : (
     <IconPlugin size={26} />
   );
@@ -39,6 +42,7 @@ export function PluginInstallGateModal({
   entry,
   isUpdate,
   installing,
+  logoUrl,
   onClose,
   onConfirm,
 }: PluginInstallGateModalProps) {
@@ -57,16 +61,18 @@ export function PluginInstallGateModal({
 
   if (!entry) return null;
 
-  const title = entry.name || entry.id;
+  const title = decodePlainHtmlEntities(entry.name).trim() || entry.id;
   const repoSlug = getPluginRepositorySlug(entry.repository);
   const repositoryURL = buildRepositoryURL(entry.repository);
   const repoLabel = repoSlug || entry.id;
   const token = getPluginConfirmToken(entry);
-  const logo = resolvePluginAssetURL(entry.logo, apiBase);
-  const rawSourceText = entry.sourceName || entry.sourceUrl;
-  const sourceText = isDefaultPluginStoreSource(entry)
-    ? t('plugin_store.cli_proxy_api_source')
-    : rawSourceText;
+  const logo = logoUrl || resolveOwnedPluginImageURL(entry.id, entry.logo, apiBase);
+  const rawSourceText = decodePlainHtmlEntities(entry.sourceName).trim() || entry.sourceUrl;
+  const sourceText = isCpampPluginStoreSource(entry)
+    ? t('plugin_store.cpamp_source_name')
+    : isDefaultPluginStoreSource(entry)
+      ? t('plugin_store.cli_proxy_api_source')
+      : rawSourceText;
   const tokenMatches = typed.trim() === token;
 
   const handleClose = () => {

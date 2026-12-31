@@ -48,7 +48,7 @@ export function ModelPriceAttentionLink({
         data-testid="monitoring-model-prices-link"
         data-has-attention={hasAttention}
       >
-        <IconDollarSign size={16} />
+        <IconDollarSign size={15} />
         <span>{shortLabel}</span>
         {hasAttention ? <ModelPriceAttentionDot /> : null}
       </Link>
@@ -67,7 +67,7 @@ export function ModelPriceAttentionLink({
   return (
     <Link
       to="/model-prices?filter=missing"
-      className={`${styles.inlineLink} ${className || ''}`}
+      className={className ? `${styles.inlineLink} ${className}` : styles.inlineLink}
       title={tooltip}
       aria-label={tooltip}
       onClick={onClick}

@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
   isUsageServiceId,
   normalizeUsageServiceBase,
   usageServiceApi,
   type ManagerConfig,
 } from '@/services/api/usageService';
-import { DEMO_API_BASE, isDemoMode } from '@/features/demo/demoMode';
 import { useAuthStore } from '@/stores';
 import { useUsageServiceStore } from '@/stores/useUsageServiceStore';
 import { detectApiBaseFromLocation } from '@/utils/connection';
@@ -147,6 +146,7 @@ type PanelFeatureAvailabilityRequestInput = {
   managementKey: string;
   usageServiceRevision: number;
   panelBase: string;
+  revision: number;
 };
 
 type PanelFeatureAvailabilityRequest = {
@@ -169,32 +169,40 @@ const initialAvailability: PanelFeatureAvailability = {
   reason: 'checking',
 };
 
-const demoAvailability: PanelFeatureAvailability = {
-  checking: false,
-  panelHostConfirmed: true,
-  panelHostMode: 'manager_embedded',
-  panelBase: DEMO_API_BASE,
-  managerServiceBase: DEMO_API_BASE,
-  managerServiceAvailable: true,
-  requestMonitoringAvailable: true,
-  modelPricesAvailable: true,
-  serverCodexInspectionAvailable: true,
-  dockerSetupAvailable: true,
-  externalManagerConfigAvailable: false,
-  reason: '',
-};
-
+let cachedAvailabilityScopeKey = '';
 let cachedAvailabilityKey = '';
 let cachedAvailability: PanelFeatureAvailability | null = null;
 let inFlightAvailabilityRequest: PanelFeatureAvailabilityRequest | null = null;
+let latestAvailabilityScopeKey = '';
 let latestAvailabilityRequestKey = '';
 
-const buildAvailabilityRequestKey = ({
+// A Manager config write can change what this panel is allowed to offer (for
+// example switching request monitoring on or off). Consumers refresh through a
+// revision counter instead of keeping the value read at login: the key below
+// changes, so the next render probes again and every mounted consumer sees the
+// new answer without wiping same-scope availability while the re-probe runs.
+let availabilityRevision = 0;
+const availabilityListeners = new Set<() => void>();
+
+function subscribeAvailability(listener: () => void): () => void {
+  availabilityListeners.add(listener);
+  return () => {
+    availabilityListeners.delete(listener);
+  };
+}
+
+export function refreshPanelFeatureAvailability(): void {
+  availabilityRevision += 1;
+  cachedAvailabilityKey = '';
+  for (const listener of [...availabilityListeners]) listener();
+}
+
+const buildAvailabilityScopeKey = ({
   apiBase,
   managementKey,
   usageServiceRevision,
   panelBase,
-}: PanelFeatureAvailabilityRequestInput): string =>
+}: Omit<PanelFeatureAvailabilityRequestInput, 'revision'>): string =>
   [
     normalizeBase(panelBase),
     normalizeBase(apiBase),
@@ -202,6 +210,8 @@ const buildAvailabilityRequestKey = ({
     String(usageServiceRevision),
   ].join('\u001f');
 
+const buildAvailabilityRequestKey = (input: PanelFeatureAvailabilityRequestInput): string =>
+  `${buildAvailabilityScopeKey(input)}\u001f${String(input.revision)}`;
 const isConfirmedExternalPanelProbeFailure = (error: unknown): boolean =>
   error !== null && typeof error === 'object' && (error as { status?: unknown }).status === 404;
 
@@ -227,7 +237,7 @@ async function detectPanelFeatureAvailability({
   let panelHostedByUsageService = false;
   let panelHostConfirmed = false;
   try {
-    const info = await usageServiceApi.getInfo(normalizedPanelBase);
+    const info = await usageServiceApi.getInfo(normalizedPanelBase, managementKey);
     panelHostConfirmed = true;
     panelHostedByUsageService = isUsageServiceId(info.service);
   } catch (error) {
@@ -243,7 +253,7 @@ async function detectPanelFeatureAvailability({
 
   for (const candidate of candidates) {
     try {
-      const info = await usageServiceApi.getInfo(candidate);
+      const info = await usageServiceApi.getInfo(candidate, managementKey);
       if (!isUsageServiceId(info.service)) continue;
       const response = await usageServiceApi.getManagerConfig(candidate, managementKey);
       if (
@@ -287,7 +297,13 @@ function requestPanelFeatureAvailability(input: PanelFeatureAvailabilityRequestI
   key: string;
   promise: Promise<PanelFeatureAvailability>;
 } {
+  const scopeKey = buildAvailabilityScopeKey(input);
   const key = buildAvailabilityRequestKey(input);
+  if (cachedAvailabilityScopeKey && cachedAvailabilityScopeKey !== scopeKey) {
+    cachedAvailabilityScopeKey = '';
+    cachedAvailabilityKey = '';
+    cachedAvailability = null;
+  }
   if (cachedAvailabilityKey === key && cachedAvailability) {
     return { key, promise: Promise.resolve(cachedAvailability) };
   }
@@ -295,9 +311,11 @@ function requestPanelFeatureAvailability(input: PanelFeatureAvailabilityRequestI
     return inFlightAvailabilityRequest;
   }
 
+  latestAvailabilityScopeKey = scopeKey;
   latestAvailabilityRequestKey = key;
   const promise = detectPanelFeatureAvailability(input).then((availability) => {
-    if (latestAvailabilityRequestKey === key) {
+    if (latestAvailabilityRequestKey === key && latestAvailabilityScopeKey === scopeKey) {
+      cachedAvailabilityScopeKey = scopeKey;
       cachedAvailabilityKey = key;
       cachedAvailability = availability;
     }
@@ -313,54 +331,64 @@ function requestPanelFeatureAvailability(input: PanelFeatureAvailabilityRequestI
 }
 
 export function usePanelFeatureAvailability(): PanelFeatureAvailability {
-  const demoMode = __DEMO_SITE__ && isDemoMode();
   const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
   const usageServiceRevision = useUsageServiceStore((state) => state.revision);
-  const panelBase = useMemo(() => detectApiBaseFromLocation(), []);
+  const revision = useSyncExternalStore(
+    subscribeAvailability,
+    () => availabilityRevision,
+    () => availabilityRevision
+  );
+  const panelBase = useMemo(
+    () =>
+      /\/api\/v2\/cpamp$/i.test(apiBase.trim()) ? normalizeBase(apiBase) : detectApiBaseFromLocation(),
+    [apiBase]
+  );
   const requestInput = useMemo(
     () => ({
       apiBase,
       managementKey,
       usageServiceRevision,
       panelBase,
+      revision,
     }),
-    [apiBase, managementKey, panelBase, usageServiceRevision]
+    [apiBase, managementKey, panelBase, revision, usageServiceRevision]
   );
+  const scopeKey = useMemo(() => buildAvailabilityScopeKey(requestInput), [requestInput]);
   const requestKey = useMemo(() => buildAvailabilityRequestKey(requestInput), [requestInput]);
   const [state, setState] = useState<{
+    scopeKey: string;
     requestKey: string;
     availability: PanelFeatureAvailability;
   }>(() => ({
+    scopeKey,
     requestKey,
-    availability: demoMode
-      ? demoAvailability
-      : cachedAvailabilityKey === requestKey && cachedAvailability
+    availability:
+      (cachedAvailabilityKey === requestKey || cachedAvailabilityScopeKey === scopeKey) &&
+      cachedAvailability
         ? cachedAvailability
         : initialAvailability,
   }));
 
   useEffect(() => {
     let cancelled = false;
-    if (demoMode) {
-      return () => {
-        cancelled = true;
-      };
-    }
-
     const request = requestPanelFeatureAvailability(requestInput);
     request.promise.then((availability) => {
       if (cancelled || request.key !== requestKey) return;
-      setState({ requestKey, availability });
+      setState({ scopeKey, requestKey, availability });
     });
 
     return () => {
       cancelled = true;
     };
-  }, [panelBase, demoMode, requestInput, requestKey]);
+  }, [panelBase, requestInput, requestKey, scopeKey]);
 
-  if (demoMode) return demoAvailability;
-  if (state.requestKey === requestKey) return state.availability;
+  // Same host + credential scope keeps settled availability steady during
+  // refreshPanelFeatureAvailability() re-probes so toggle actions do not
+  // unmount the workspace or sidebar. Scope changes still fail closed below.
+  if (state.requestKey === requestKey || state.scopeKey === scopeKey) {
+    return state.availability;
+  }
 
   return {
     ...initialAvailability,

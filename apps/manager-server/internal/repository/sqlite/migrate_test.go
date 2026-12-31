@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	quotasnapshotrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotasnapshot"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
@@ -16,6 +19,514 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageprojection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
+
+func TestMigrateSchemaCompatibilityFence(t *testing.T) {
+	original := buildinfo.Version
+	t.Cleanup(func() { buildinfo.Version = original })
+	for _, test := range []struct {
+		name, app, floor string
+		generation       int
+		reject           bool
+	}{
+		{"future generation even in dev", "dev", "v2.0.0-beta.1", 2, true},
+		{"older prerelease", "v2.0.0-beta.1+abc", "v2.0.0-beta.2", 1, true},
+		{"older stable", "1.99.99", "v2.0.0-beta.1", 1, true},
+		{"same prerelease", "2.0.0-beta.1", "v2.0.0-beta.1", 1, false},
+		{"release after prerelease", "v2.0.0", "v2.0.0-beta.2", 1, false},
+		{"CI build retains future floor", "ci", "v2.0.0-beta.2", 1, false},
+		{"unknown build", "unknown", "v2.0.0-beta.1", 1, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db, err := sql.Open("sqlite", ":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			if test.reject {
+				if test.generation == CurrentSchemaGeneration {
+					if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := db.Exec(`CREATE TABLE upgrade_schema_meta (
+                    id INTEGER PRIMARY KEY, schema_generation INTEGER NOT NULL,
+                    min_compatible_app_version TEXT NOT NULL, updated_at TEXT NOT NULL)`); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := Migrate(db); err != nil {
+				t.Fatal(err)
+			} // First migration creates the fence.
+			if _, err := db.Exec(`INSERT OR REPLACE INTO upgrade_schema_meta VALUES (1, ?, ?, 'unchanged')`,
+				test.generation, test.floor); err != nil {
+				t.Fatal(err)
+			}
+			buildinfo.Version = test.app
+			var before, after int
+			if err := db.QueryRow(`SELECT total_changes()`).Scan(&before); err != nil {
+				t.Fatal(err)
+			}
+			err = Migrate(db)
+			if test.reject {
+				if !errors.Is(err, ErrIncompatibleNewerSchema) || !strings.Contains(err.Error(), test.floor) || !strings.Contains(err.Error(), "restore a pre-upgrade backup") {
+					t.Fatalf("Migrate: %v", err)
+				}
+				if err := db.QueryRow(`SELECT total_changes()`).Scan(&after); err != nil || after != before {
+					t.Fatalf("migration wrote data: before=%d after=%d err=%v", before, after, err)
+				}
+				var tables int
+				if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil || tables != 1 {
+					t.Fatalf("migration changed schema: tables=%d err=%v", tables, err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			var generation int
+			var minimum, updatedAt string
+			if err := db.QueryRow(`SELECT schema_generation, min_compatible_app_version, updated_at FROM upgrade_schema_meta WHERE id = 1`).Scan(&generation, &minimum, &updatedAt); err != nil {
+				t.Fatal(err)
+			}
+			if generation != test.generation || minimum != test.floor || ((updatedAt == "unchanged") != test.reject) {
+				t.Fatalf("metadata = %d, %q, %q", generation, minimum, updatedAt)
+			}
+		})
+	}
+}
+
+func TestSchemaCompatibilityFenceCoversAllWriteEntrypointsAndCorruptMetadata(t *testing.T) {
+	original := buildinfo.Version
+	t.Cleanup(func() { buildinfo.Version = original })
+
+	t.Run("OpenUpgradeOperations rejects incompatible schema without writes", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			app   string
+			setup func(t *testing.T, db *sql.DB)
+		}{
+			{
+				name: "higher schema_generation",
+				app:  "dev",
+				setup: func(t *testing.T, db *sql.DB) {
+					if _, err := db.Exec(`CREATE TABLE upgrade_schema_meta (
+						id INTEGER PRIMARY KEY CHECK (id = 1),
+						schema_generation INTEGER NOT NULL,
+						min_compatible_app_version TEXT NOT NULL,
+						updated_at TEXT NOT NULL
+					)`); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Exec(`INSERT INTO upgrade_schema_meta VALUES (1, 2, 'v2.0.0-beta.1', '2026-11-26T00:00:00Z')`); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "higher pragma user_version",
+				app:  "dev",
+				setup: func(t *testing.T, db *sql.DB) {
+					if _, err := db.Exec(`PRAGMA user_version = 2`); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "higher min_compatible_app_version",
+				app:  "v2.0.0-beta.1",
+				setup: func(t *testing.T, db *sql.DB) {
+					if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Exec(`CREATE TABLE upgrade_schema_meta (
+						id INTEGER PRIMARY KEY CHECK (id = 1),
+						schema_generation INTEGER NOT NULL,
+						min_compatible_app_version TEXT NOT NULL,
+						updated_at TEXT NOT NULL
+					)`); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Exec(`INSERT INTO upgrade_schema_meta VALUES (1, 1, 'v2.0.0-beta.2', '2026-11-26T00:00:00Z')`); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "user_version 1 with missing upgrade_schema_meta",
+				app:  "dev",
+				setup: func(t *testing.T, db *sql.DB) {
+					if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "user_version 0 with schema_generation 1",
+				app:  "dev",
+				setup: func(t *testing.T, db *sql.DB) {
+					if _, err := db.Exec(`CREATE TABLE upgrade_schema_meta (
+						id INTEGER PRIMARY KEY CHECK (id = 1),
+						schema_generation INTEGER NOT NULL,
+						min_compatible_app_version TEXT NOT NULL,
+						updated_at TEXT NOT NULL
+					)`); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Exec(`INSERT INTO upgrade_schema_meta VALUES (1, 1, 'v2.0.0-beta.1', '2026-11-26T00:00:00Z')`); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dbPath := filepath.Join(t.TempDir(), "upgrade-ops.sqlite")
+				seedDB, err := sql.Open("sqlite", dbPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				seedDB.SetMaxOpenConns(1)
+				if _, err := seedDB.Exec(`PRAGMA journal_mode = DELETE`); err != nil {
+					_ = seedDB.Close()
+					t.Fatal(err)
+				}
+				if _, err := seedDB.Exec(`CREATE TABLE sentinel (id INTEGER PRIMARY KEY)`); err != nil {
+					_ = seedDB.Close()
+					t.Fatal(err)
+				}
+				tc.setup(t, seedDB)
+				if err := seedDB.Close(); err != nil {
+					t.Fatal(err)
+				}
+				beforeBytes, err := os.ReadFile(dbPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				buildinfo.Version = tc.app
+				opened, err := OpenUpgradeOperations(dbPath)
+				if opened != nil {
+					_ = opened.Close()
+				}
+				if !errors.Is(err, ErrIncompatibleNewerSchema) {
+					t.Fatalf("OpenUpgradeOperations err = %v, want ErrIncompatibleNewerSchema", err)
+				}
+				if _, statErr := os.Lstat(dbPath + "-wal"); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("OpenUpgradeOperations created WAL file on rejected DB: %v", statErr)
+				}
+				afterBytes, err := os.ReadFile(dbPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(afterBytes) != string(beforeBytes) {
+					t.Fatal("OpenUpgradeOperations modified rejected database bytes")
+				}
+			})
+		}
+	})
+
+	t.Run("CleanupDerivedOffline rejects higher schema_generation without mutation", func(t *testing.T) {
+		db, err := sql.Open("sqlite", ":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		if _, err := db.Exec(`CREATE TABLE upgrade_schema_meta (
+			id INTEGER PRIMARY KEY,
+			schema_generation INTEGER NOT NULL,
+			min_compatible_app_version TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO upgrade_schema_meta VALUES (1, 2, 'v2.0.0-beta.1', '2026-11-26T00:00:00Z')`); err != nil {
+			t.Fatal(err)
+		}
+		var beforeChanges int
+		if err := db.QueryRow(`SELECT total_changes()`).Scan(&beforeChanges); err != nil {
+			t.Fatal(err)
+		}
+		buildinfo.Version = "dev"
+		result, err := CleanupDerivedOffline(context.Background(), db)
+		if !errors.Is(err, ErrIncompatibleNewerSchema) {
+			t.Fatalf("CleanupDerivedOffline err = %v, want ErrIncompatibleNewerSchema", err)
+		}
+		if result != (OfflineCleanupResult{}) {
+			t.Fatalf("CleanupDerivedOffline result = %+v, want zero", result)
+		}
+		var afterChanges, tableCount int
+		if err := db.QueryRow(`SELECT total_changes()`).Scan(&afterChanges); err != nil || afterChanges != beforeChanges {
+			t.Fatalf("CleanupDerivedOffline mutated DB: before=%d after=%d err=%v", beforeChanges, afterChanges, err)
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tableCount); err != nil || tableCount != 1 {
+			t.Fatalf("CleanupDerivedOffline created tables: count=%d err=%v", tableCount, err)
+		}
+	})
+
+	t.Run("corrupt metadata and negative user_version fail closed", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			setup func(t *testing.T, db *sql.DB)
+		}{
+			{
+				name: "negative pragma user_version",
+				setup: func(t *testing.T, db *sql.DB) {
+					if _, err := db.Exec(`PRAGMA user_version = -1`); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "empty upgrade_schema_meta table",
+				setup: func(t *testing.T, db *sql.DB) {
+					if _, err := db.Exec(`CREATE TABLE upgrade_schema_meta (
+						id INTEGER PRIMARY KEY,
+						schema_generation INTEGER NOT NULL,
+						min_compatible_app_version TEXT NOT NULL,
+						updated_at TEXT NOT NULL
+					)`); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Exec(`INSERT INTO upgrade_schema_meta VALUES (1, 1, 'v2.0.0-beta.1', 'seed')`); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Exec(`DELETE FROM upgrade_schema_meta`); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "zero schema_generation",
+				setup: func(t *testing.T, db *sql.DB) {
+					if _, err := db.Exec(`CREATE TABLE upgrade_schema_meta (
+						id INTEGER PRIMARY KEY,
+						schema_generation INTEGER NOT NULL,
+						min_compatible_app_version TEXT NOT NULL,
+						updated_at TEXT NOT NULL
+					)`); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Exec(`INSERT INTO upgrade_schema_meta VALUES (1, 0, 'v2.0.0-beta.1', 'seed')`); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "invalid min_compatible_app_version semver",
+				setup: func(t *testing.T, db *sql.DB) {
+					if _, err := db.Exec(`CREATE TABLE upgrade_schema_meta (
+						id INTEGER PRIMARY KEY,
+						schema_generation INTEGER NOT NULL,
+						min_compatible_app_version TEXT NOT NULL,
+						updated_at TEXT NOT NULL
+					)`); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Exec(`INSERT INTO upgrade_schema_meta VALUES (1, 1, 'not-a-semver', 'seed')`); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "extra rows in upgrade_schema_meta",
+				setup: func(t *testing.T, db *sql.DB) {
+					if _, err := db.Exec(`CREATE TABLE upgrade_schema_meta (
+						id INTEGER PRIMARY KEY,
+						schema_generation INTEGER NOT NULL,
+						min_compatible_app_version TEXT NOT NULL,
+						updated_at TEXT NOT NULL
+					)`); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Exec(`INSERT INTO upgrade_schema_meta VALUES (1, 1, 'v2.0.0-beta.1', 'seed'), (2, 1, 'v2.0.0-beta.1', 'extra')`); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "user_version 1 with missing upgrade_schema_meta",
+				setup: func(t *testing.T, db *sql.DB) {
+					if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "user_version 0 with existing schema_generation 1",
+				setup: func(t *testing.T, db *sql.DB) {
+					if _, err := db.Exec(`CREATE TABLE upgrade_schema_meta (
+						id INTEGER PRIMARY KEY,
+						schema_generation INTEGER NOT NULL,
+						min_compatible_app_version TEXT NOT NULL,
+						updated_at TEXT NOT NULL
+					)`); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Exec(`INSERT INTO upgrade_schema_meta VALUES (1, 1, 'v2.0.0-beta.1', 'seed')`); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				db, err := sql.Open("sqlite", ":memory:")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				db.SetMaxOpenConns(1)
+				tc.setup(t, db)
+				buildinfo.Version = "dev"
+				if err := Migrate(db); !errors.Is(err, ErrIncompatibleNewerSchema) {
+					t.Fatalf("Migrate err = %v, want ErrIncompatibleNewerSchema", err)
+				}
+				if err := MigrateUpgradeOperations(db); !errors.Is(err, ErrIncompatibleNewerSchema) {
+					t.Fatalf("MigrateUpgradeOperations err = %v, want ErrIncompatibleNewerSchema", err)
+				}
+				if _, err := CleanupDerivedOffline(context.Background(), db); !errors.Is(err, ErrIncompatibleNewerSchema) {
+					t.Fatalf("CleanupDerivedOffline err = %v, want ErrIncompatibleNewerSchema", err)
+				}
+			})
+		}
+	})
+
+	t.Run("monotonic min_compatible_app_version preserved by dev Migrate and atomic writeSchemaCompatibility", func(t *testing.T) {
+		db, err := sql.Open("sqlite", ":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+
+		buildinfo.Version = "v2.0.0-beta.2"
+		if err := Migrate(db); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`UPDATE upgrade_schema_meta SET min_compatible_app_version = 'v2.0.0-beta.2', updated_at = 'seeded' WHERE id = 1`); err != nil {
+			t.Fatal(err)
+		}
+		buildinfo.Version = "dev"
+		if err := Migrate(db); err != nil {
+			t.Fatalf("dev Migrate failed: %v", err)
+		}
+
+		var userVersion, generation int
+		var minVersion, updatedAt string
+		if err := db.QueryRow(`PRAGMA user_version`).Scan(&userVersion); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRow(`SELECT schema_generation, min_compatible_app_version, updated_at FROM upgrade_schema_meta WHERE id = 1`).Scan(&generation, &minVersion, &updatedAt); err != nil {
+			t.Fatal(err)
+		}
+		if userVersion != CurrentSchemaGeneration || generation != CurrentSchemaGeneration || minVersion != "v2.0.0-beta.2" || updatedAt == "seeded" {
+			t.Fatalf("got user_version=%d generation=%d min=%q updated_at=%q", userVersion, generation, minVersion, updatedAt)
+		}
+
+		// Verify writeSchemaCompatibility re-checks inside BEGIN IMMEDIATE and rolls back on incompatibility.
+		if _, err := db.Exec(`UPDATE upgrade_schema_meta SET updated_at = 'seeded-rollback' WHERE id = 1`); err != nil {
+			t.Fatal(err)
+		}
+		buildinfo.Version = "v2.0.0-beta.1"
+		if err := writeSchemaCompatibility(db, "v2.0.0-beta.1"); !errors.Is(err, ErrIncompatibleNewerSchema) {
+			t.Fatalf("writeSchemaCompatibility err = %v, want ErrIncompatibleNewerSchema", err)
+		}
+		if err := db.QueryRow(`SELECT updated_at FROM upgrade_schema_meta WHERE id = 1`).Scan(&updatedAt); err != nil || updatedAt != "seeded-rollback" {
+			t.Fatalf("rolled-back updated_at = %q, err = %v, want seeded-rollback", updatedAt, err)
+		}
+
+		// Mismatched user_version = 0 with existing upgrade_schema_meta(schema_generation = 1) fails closed even in dev.
+		if _, err := db.Exec(`PRAGMA user_version = 0`); err != nil {
+			t.Fatal(err)
+		}
+		buildinfo.Version = "dev"
+		if err := writeSchemaCompatibility(db, "v2.0.0-beta.2"); !errors.Is(err, ErrIncompatibleNewerSchema) {
+			t.Fatalf("writeSchemaCompatibility on user_version=0 err = %v, want ErrIncompatibleNewerSchema", err)
+		}
+		if err := db.QueryRow(`PRAGMA user_version`).Scan(&userVersion); err != nil || userVersion != 0 {
+			t.Fatalf("user_version after rejected writeSchemaCompatibility = %d, err = %v, want 0", userVersion, err)
+		}
+	})
+
+	t.Run("all four entrypoints reject dropped upgrade_schema_meta at user_version 1 and mismatched user_version 0", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(t *testing.T, db *sql.DB)
+		}{
+			{
+				name: "user_version 1 with dropped upgrade_schema_meta",
+				mutate: func(t *testing.T, db *sql.DB) {
+					if _, err := db.Exec(`DROP TABLE upgrade_schema_meta`); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "user_version 0 with existing upgrade_schema_meta",
+				mutate: func(t *testing.T, db *sql.DB) {
+					if _, err := db.Exec(`PRAGMA user_version = 0`); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				buildinfo.Version = "v2.0.0-beta.1"
+				dbPath := filepath.Join(t.TempDir(), "all-entrypoints.sqlite")
+				seeded, err := Open(dbPath)
+				if err != nil {
+					t.Fatalf("seed Open: %v", err)
+				}
+				if err := seeded.Close(); err != nil {
+					t.Fatalf("seed Close: %v", err)
+				}
+				rawDB, err := sql.Open("sqlite", maintenanceDataSourceName(dbPath))
+				if err != nil {
+					t.Fatal(err)
+				}
+				rawDB.SetMaxOpenConns(1)
+				tc.mutate(t, rawDB)
+				if _, err := rawDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+					_ = rawDB.Close()
+					t.Fatal(err)
+				}
+				if err := rawDB.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				opened, err := Open(dbPath)
+				if opened != nil {
+					_ = opened.Close()
+				}
+				if !errors.Is(err, ErrIncompatibleNewerSchema) {
+					t.Fatalf("Open err = %v, want ErrIncompatibleNewerSchema", err)
+				}
+
+				opsDB, err := OpenUpgradeOperations(dbPath)
+				if opsDB != nil {
+					_ = opsDB.Close()
+				}
+				if !errors.Is(err, ErrIncompatibleNewerSchema) {
+					t.Fatalf("OpenUpgradeOperations err = %v, want ErrIncompatibleNewerSchema", err)
+				}
+
+				cleanupHandle, err := sql.Open("sqlite", maintenanceDataSourceName(dbPath))
+				if err != nil {
+					t.Fatal(err)
+				}
+				cleanupHandle.SetMaxOpenConns(1)
+				_, cleanupErr := CleanupDerivedOffline(context.Background(), cleanupHandle)
+				_ = cleanupHandle.Close()
+				if !errors.Is(cleanupErr, ErrIncompatibleNewerSchema) {
+					t.Fatalf("CleanupDerivedOffline err = %v, want ErrIncompatibleNewerSchema", cleanupErr)
+				}
+
+				if _, compactErr := CompactUsage(context.Background(), dbPath); !errors.Is(compactErr, ErrIncompatibleNewerSchema) {
+					t.Fatalf("CompactUsage err = %v, want ErrIncompatibleNewerSchema", compactErr)
+				}
+			})
+		}
+	})
+}
 
 func TestUsageDataMigrationInitialStateMatchesExistingUsageData(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage-data-migration.sqlite")
@@ -66,6 +577,90 @@ func TestUsageDataMigrationInitialStateMatchesExistingUsageData(t *testing.T) {
 		if !columns[column] {
 			t.Fatalf("staging columns = %#v, missing %s", columns, column)
 		}
+	}
+}
+
+func TestLegacyIdentityProjectionStateGetsBindingRevision(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "legacy-projection.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`create table gateway_usage_identity_projection_state (
+		state_name text primary key,
+		schema_version integer not null,
+		status text not null,
+		last_processed_event_id integer not null default 0,
+		target_event_id integer not null default 0,
+		processed_events integer not null default 0,
+		last_run_started_at_ms integer,
+		updated_at_ms integer not null default 0,
+		finished_at_ms integer,
+		last_error text
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`insert into gateway_usage_identity_projection_state
+		(state_name, schema_version, status, last_processed_event_id, target_event_id, processed_events)
+		values ('canonical_identity_v1', 1, 'ready', 7, 7, 7)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatalf("migrate legacy checkpoint: %v", err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatalf("repeat migration: %v", err)
+	}
+	var bindingRevision int64
+	if err := db.QueryRow(`select binding_revision from gateway_usage_identity_projection_state
+		where state_name = 'canonical_identity_v1'`).Scan(&bindingRevision); err != nil || bindingRevision != -1 {
+		t.Fatalf("legacy checkpoint binding revision = %d, err = %v", bindingRevision, err)
+	}
+	if _, err := db.Exec(`insert into gateway_api_key_identities
+		(id, revision, lifecycle, created_at_ms, updated_at_ms) values ('key', 1, 'active', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`insert into gateway_api_key_source_bindings
+		(api_key_id, runtime_identity, api_key_hash, first_seen_at_ms, last_seen_at_ms)
+		values ('key', 'runtime', 'hash', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	var sourceRevision int64
+	if err := db.QueryRow(`select revision from gateway_source_binding_revision where id = 1`).Scan(&sourceRevision); err != nil || sourceRevision != 1 {
+		t.Fatalf("source revision after binding insert = %d, err = %v", sourceRevision, err)
+	}
+}
+
+func TestMigrateInvalidatesPreviouslyStaleReadyProjection(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "stale-ready-projection.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	// Simulate the prior build, which tracked revisions but had no invalidation trigger.
+	if _, err := db.Exec(`drop trigger gateway_source_binding_revision_invalidate_projection`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update gateway_usage_identity_projection_state set
+		status = 'ready', binding_revision = 0, finished_at_ms = 123
+		where state_name = 'canonical_identity_v1'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update gateway_source_binding_revision set revision = 1 where id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	if err := db.QueryRow(`select status from gateway_usage_identity_projection_state
+		where state_name = 'canonical_identity_v1'`).Scan(&status); err != nil || status != "ready" {
+		t.Fatalf("prior-build state = %q, err = %v", status, err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatalf("migrate stale ready projection: %v", err)
+	}
+	var finished sql.NullInt64
+	if err := db.QueryRow(`select status, finished_at_ms from gateway_usage_identity_projection_state
+		where state_name = 'canonical_identity_v1'`).Scan(&status, &finished); err != nil || status != "pending" || finished.Valid {
+		t.Fatalf("upgraded state = %q, finished = %+v, err = %v", status, finished, err)
 	}
 }
 
@@ -346,6 +941,7 @@ func TestUsageArchiveMigrationIsAdditiveAndStartupBoundedWithLargeLedger(t *test
 			rawIDSumAfter,
 			timestampSumAfter,
 		)
+
 	}
 }
 
@@ -474,6 +1070,8 @@ func TestMigrateCreatesAccountQuotaSnapshotSchema(t *testing.T) {
 		"reset_credits_available",
 		"reset_credits_json",
 		"plan_type",
+		"window_label",
+		"description",
 		"created_at_ms",
 	} {
 		if !columns[column] {
@@ -482,9 +1080,11 @@ func TestMigrateCreatesAccountQuotaSnapshotSchema(t *testing.T) {
 	}
 	for _, name := range []string{
 		"idx_quota_snapshots_latest",
+		"idx_quota_snapshots_candidates",
 		"idx_quota_snapshots_observation",
 		"idx_quota_snapshots_window_cycle",
 		"idx_quota_snapshots_cycle_evidence",
+		"idx_quota_snapshots_unassigned_window_observed",
 	} {
 		var count int
 		if err := db.QueryRow(`select count(*) from sqlite_master where type = 'index' and name = ?`, name).Scan(&count); err != nil {
@@ -520,9 +1120,11 @@ func TestMigrateCreatesAccountQuotaSnapshotSchema(t *testing.T) {
 	}
 	for _, name := range []string{
 		"idx_quota_snapshots_latest",
+		"idx_quota_snapshots_candidates",
 		"idx_quota_snapshots_observation",
 		"idx_quota_snapshots_window_cycle",
 		"idx_quota_snapshots_cycle_evidence",
+		"idx_quota_snapshots_unassigned_window_observed",
 	} {
 		if !indexes[name] {
 			t.Fatalf("account quota snapshot indexes = %#v, missing %s", indexes, name)
@@ -2409,6 +3011,65 @@ func TestEnsureAutomationColumnsAddsDecisionMetadata(t *testing.T) {
 	}
 }
 
+func TestEnsureUpgradeOperationRollbackColumnsKeepsTheRecordedRow(t *testing.T) {
+	db, err := sql.Open("sqlite", dataSourceName(filepath.Join(t.TempDir(), "legacy-upgrade-operation.sqlite")))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	// The shape an upgrade_operations table had before a rollback could carry
+	// observations.
+	if _, err := db.Exec(`create table upgrade_operations (
+		id integer primary key check(id = 1),
+		stage text not null default '',
+		domains_done text not null default '[]',
+		source_kind text,
+		source_version text,
+		source_fingerprint_before text,
+		source_fingerprint_after text,
+		backup_manifest_sha256 text,
+		reconciliation text not null default '{}',
+		manual_items text not null default '[]',
+		error_code text,
+		error_detail text,
+		created_at_ms integer not null,
+		updated_at_ms integer not null
+	)`); err != nil {
+		t.Fatalf("create the legacy upgrade_operations table: %v", err)
+	}
+	if _, err := db.Exec(`insert into upgrade_operations (
+		id, stage, domains_done, source_kind, source_version,
+		source_fingerprint_before, source_fingerprint_after, backup_manifest_sha256,
+		created_at_ms, updated_at_ms
+	) values (1, 'copy_in', '["source_copy"]', 'upgraded-legacy', 'v1.14.7',
+		'before', 'after', 'manifest', 1, 2)`); err != nil {
+		t.Fatalf("insert the recorded operation: %v", err)
+	}
+	if err := ensureUpgradeOperationRollbackColumns(db); err != nil {
+		t.Fatalf("migrate the rollback columns: %v", err)
+	}
+	columns := migrationTableColumns(t, db, "upgrade_operations")
+	for _, column := range []string{
+		"source_root", "rollback_image", "rollback_image_source", "rollback_image_form",
+		"rollback_status_url", "rollback_source_fingerprint", "rollback_observed_at_ms",
+	} {
+		if !columns[column] {
+			t.Fatalf("missing rollback column %s", column)
+		}
+	}
+	// The row that predates the columns survives with its provenance intact and
+	// carries no rollback evidence.
+	var stage, fingerprint string
+	var evidence sql.NullString
+	if err := db.QueryRow(`select stage, source_fingerprint_before, rollback_image
+		from upgrade_operations where id = 1`).Scan(&stage, &fingerprint, &evidence); err != nil {
+		t.Fatalf("read the migrated row: %v", err)
+	}
+	if stage != "copy_in" || fingerprint != "before" || evidence.Valid {
+		t.Fatalf("migrated row = %q/%q/%v", stage, fingerprint, evidence)
+	}
+}
+
 func TestEnsureCodexInspectionResultColumnsAddsIdentityAndAutoRecoveryColumns(t *testing.T) {
 	db, err := sql.Open("sqlite", dataSourceName(filepath.Join(t.TempDir(), "legacy-codex-inspection.sqlite")))
 	if err != nil {
@@ -4027,6 +4688,526 @@ func assertTableAbsent(t *testing.T, db *sql.DB, table string) {
 	}
 }
 
+func TestGatewayCanonicalIdentityMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "identity-migration.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	// 1. Four tables must exist
+	tables := []string{
+		GatewayAPIKeyIdentitiesTable,
+		GatewayCredentialIdentitiesTable,
+		GatewayAPIKeySourceBindingsTable,
+		GatewayCredentialSourceBindingsTable,
+	}
+	for _, table := range tables {
+		assertTableCount(t, db, table, 0)
+	}
+
+	// 2. Columns exist and observed_runtime_generation is text
+	keyCols := migrationTableColumns(t, db, GatewayAPIKeyIdentitiesTable)
+	for _, col := range []string{"id", "revision", "lifecycle", "created_at_ms", "updated_at_ms"} {
+		if !keyCols[col] {
+			t.Fatalf("missing column %s in %s", col, GatewayAPIKeyIdentitiesTable)
+		}
+	}
+
+	credCols := migrationTableColumns(t, db, GatewayCredentialIdentitiesTable)
+	for _, col := range []string{"id", "revision", "lifecycle", "created_at_ms", "updated_at_ms"} {
+		if !credCols[col] {
+			t.Fatalf("missing column %s in %s", col, GatewayCredentialIdentitiesTable)
+		}
+	}
+
+	keyBindingCols := migrationTableColumns(t, db, GatewayAPIKeySourceBindingsTable)
+	for _, col := range []string{
+		"binding_id", "api_key_id", "runtime_identity", "api_key_hash",
+		"observed_runtime_generation", "first_seen_at_ms", "last_seen_at_ms", "retired_at_ms",
+	} {
+		if !keyBindingCols[col] {
+			t.Fatalf("missing column %s in %s", col, GatewayAPIKeySourceBindingsTable)
+		}
+	}
+
+	credBindingCols := migrationTableColumns(t, db, GatewayCredentialSourceBindingsTable)
+	for _, col := range []string{
+		"binding_id", "credential_id", "runtime_identity", "source_auth_id",
+		"auth_index", "provider", "physical_name", "account_snapshot", "account_id_snapshot",
+		"observed_runtime_generation", "first_seen_at_ms", "last_seen_at_ms", "retired_at_ms",
+	} {
+		if !credBindingCols[col] {
+			t.Fatalf("missing column %s in %s", col, GatewayCredentialSourceBindingsTable)
+		}
+	}
+
+	// Verify observed_runtime_generation column type is TEXT
+	for _, bindingTable := range []string{GatewayAPIKeySourceBindingsTable, GatewayCredentialSourceBindingsTable} {
+		rows, err := db.Query(`pragma table_info(` + bindingTable + `)`)
+		if err != nil {
+			t.Fatalf("read table info %s: %v", bindingTable, err)
+		}
+		var foundType string
+		for rows.Next() {
+			var cid, notNull, pk int
+			var name, colType string
+			var dflt any
+			if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+				rows.Close()
+				t.Fatalf("scan table info %s: %v", bindingTable, err)
+			}
+			if name == "observed_runtime_generation" {
+				foundType = strings.ToUpper(colType)
+			}
+		}
+		rows.Close()
+		if foundType != "TEXT" {
+			t.Fatalf("table %s observed_runtime_generation type = %q, want TEXT", bindingTable, foundType)
+		}
+	}
+
+	// 3. Foreign keys exact structure verification via pragma foreign_key_list
+	type expectedFK struct {
+		fromCol  string
+		toTable  string
+		toCol    string
+		onDelete string
+	}
+	checkFK := func(table string, expected expectedFK) {
+		t.Helper()
+		rows, err := db.Query(`pragma foreign_key_list(` + table + `)`)
+		if err != nil {
+			t.Fatalf("inspect foreign keys for %s: %v", table, err)
+		}
+		defer rows.Close()
+
+		var matched bool
+		for rows.Next() {
+			var id, seq int
+			var targetTable, fromCol, toCol, onUpdate, onDelete, match string
+			if err := rows.Scan(&id, &seq, &targetTable, &fromCol, &toCol, &onUpdate, &onDelete, &match); err != nil {
+				t.Fatalf("scan foreign key info for %s: %v", table, err)
+			}
+			if fromCol == expected.fromCol &&
+				targetTable == expected.toTable &&
+				toCol == expected.toCol &&
+				strings.EqualFold(onDelete, expected.onDelete) {
+				matched = true
+				break
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("iterate foreign keys for %s: %v", table, err)
+		}
+		if !matched {
+			t.Fatalf("table %s missing expected foreign key: %+v", table, expected)
+		}
+	}
+
+	checkFK(GatewayAPIKeySourceBindingsTable, expectedFK{
+		fromCol:  "api_key_id",
+		toTable:  GatewayAPIKeyIdentitiesTable,
+		toCol:    "id",
+		onDelete: "RESTRICT",
+	})
+	checkFK(GatewayCredentialSourceBindingsTable, expectedFK{
+		fromCol:  "credential_id",
+		toTable:  GatewayCredentialIdentitiesTable,
+		toCol:    "id",
+		onDelete: "RESTRICT",
+	})
+
+	// 4. Expected partial unique indexes exact verification
+	type expectedIndex struct {
+		table   string
+		name    string
+		columns []string
+	}
+	expectedIndexes := []expectedIndex{
+		{
+			table:   GatewayAPIKeySourceBindingsTable,
+			name:    "idx_gateway_api_key_source_active",
+			columns: []string{"runtime_identity", "api_key_hash"},
+		},
+		{
+			table:   GatewayAPIKeySourceBindingsTable,
+			name:    "idx_gateway_api_key_entity_active",
+			columns: []string{"api_key_id", "runtime_identity"},
+		},
+		{
+			table:   GatewayCredentialSourceBindingsTable,
+			name:    "idx_gateway_cred_source_active",
+			columns: []string{"runtime_identity", "source_auth_id"},
+		},
+		{
+			table:   GatewayCredentialSourceBindingsTable,
+			name:    "idx_gateway_cred_entity_active",
+			columns: []string{"credential_id", "runtime_identity"},
+		},
+	}
+
+	for _, exp := range expectedIndexes {
+		// Verify index exists, unique = true, partial = true via pragma index_list(table)
+		rows, err := db.Query(`pragma index_list(` + exp.table + `)`)
+		if err != nil {
+			t.Fatalf("query index_list for %s: %v", exp.table, err)
+		}
+		var foundIndex, isUnique, isPartial bool
+		for rows.Next() {
+			var seq int
+			var name string
+			var unique int
+			var origin string
+			var partial int
+			if err := rows.Scan(&seq, &name, &unique, &origin, &partial); err != nil {
+				rows.Close()
+				t.Fatalf("scan index_list for %s: %v", exp.table, err)
+			}
+			if name == exp.name {
+				foundIndex = true
+				isUnique = (unique == 1)
+				isPartial = (partial == 1)
+				break
+			}
+		}
+		rows.Close()
+		if !foundIndex {
+			t.Fatalf("index %s not found on table %s", exp.name, exp.table)
+		}
+		if !isUnique {
+			t.Fatalf("index %s on table %s is not unique", exp.name, exp.table)
+		}
+		if !isPartial {
+			t.Fatalf("index %s on table %s is not partial", exp.name, exp.table)
+		}
+
+		// Verify exact indexed columns via pragma index_info(index_name)
+		infoRows, err := db.Query(`pragma index_info(` + exp.name + `)`)
+		if err != nil {
+			t.Fatalf("query index_info for %s: %v", exp.name, err)
+		}
+		var actualCols []string
+		for infoRows.Next() {
+			var seqno, cid int
+			var colName string
+			if err := infoRows.Scan(&seqno, &cid, &colName); err != nil {
+				infoRows.Close()
+				t.Fatalf("scan index_info for %s: %v", exp.name, err)
+			}
+			actualCols = append(actualCols, colName)
+		}
+		infoRows.Close()
+		if len(actualCols) != len(exp.columns) {
+			t.Fatalf("index %s columns count = %d (%v), want %d (%v)",
+				exp.name, len(actualCols), actualCols, len(exp.columns), exp.columns)
+		}
+		for i, col := range exp.columns {
+			if actualCols[i] != col {
+				t.Fatalf("index %s column %d = %q, want %q", exp.name, i, actualCols[i], col)
+			}
+		}
+
+		// Verify partial condition contains WHERE retired_at_ms IS NULL via sqlite_master.sql
+		var sqlStr string
+		if err := db.QueryRow(`select sql from sqlite_master where type = 'index' and name = ?`, exp.name).Scan(&sqlStr); err != nil {
+			t.Fatalf("query index sql for %s: %v", exp.name, err)
+		}
+		normalizedSQL := strings.Join(strings.Fields(strings.ToLower(sqlStr)), " ")
+		if !strings.Contains(normalizedSQL, "where retired_at_ms is null") {
+			t.Fatalf("index %s sql does not contain 'where retired_at_ms is null': %q", exp.name, sqlStr)
+		}
+	}
+
+	// 5. Verify usage_events is not modified by migration
+	if _, err := db.Exec(`insert into usage_events (
+		event_hash, timestamp_ms, timestamp, model, input_tokens, created_at_ms
+	) values ('event-proof-1', 100, '100', 'model-proof', 10, 100)`); err != nil {
+		t.Fatalf("insert proof event: %v", err)
+	}
+	// Re-run Migrate
+	if err := Migrate(db); err != nil {
+		t.Fatalf("re-run Migrate: %v", err)
+	}
+	var eventCount int
+	if err := db.QueryRow(`select count(*) from usage_events where event_hash = 'event-proof-1'`).Scan(&eventCount); err != nil {
+		t.Fatalf("query proof event: %v", err)
+	}
+	if eventCount != 1 {
+		t.Fatalf("usage_events count = %d, want 1 (must remain unmodified)", eventCount)
+	}
+}
+
+func TestGatewayAPIKeyMutationIntentSchema(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "mutation-schema.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	keyID := strings.Repeat("a", 32)
+	oldHash, newHash := strings.Repeat("b", 64), strings.Repeat("c", 64)
+	if _, err := db.Exec(`insert into gateway_api_key_identities
+		(id, revision, lifecycle, created_at_ms, updated_at_ms)
+		values (?, 1, 'active', 1000, 1000)`, keyID); err != nil {
+		t.Fatal(err)
+	}
+	insert := func(id, kind, runtimeID, generation, apiKeyID, old, newHash string, createdAt int64) error {
+		var newValue any
+		if newHash != "" {
+			newValue = newHash
+		}
+		_, err := db.Exec(`insert into gateway_api_key_mutation_intents
+			(id, kind, runtime_identity, observed_runtime_generation, api_key_id,
+			expected_revision, old_api_key_hash, new_api_key_hash, created_at_ms, owner_instance)
+			values (?, ?, ?, ?, ?, 1, ?, ?, ?, 'process-A')`,
+			id, kind, runtimeID, generation, apiKeyID, old, newValue, createdAt)
+		return err
+	}
+	invalid := []struct {
+		name, kind, runtimeID, generation, apiKeyID, old, newHash string
+		createdAt                                                 int64
+	}{
+		{"kind", "replace", "runtime-kind", "1", keyID, oldHash, newHash, 1000},
+		{"zero generation", "rotate", "runtime-zero", "0", keyID, oldHash, newHash, 1000},
+		{"leading zero generation", "rotate", "runtime-leading", "01", keyID, oldHash, newHash, 1000},
+		{"nondecimal generation", "rotate", "runtime-text", "1x", keyID, oldHash, newHash, 1000},
+		{"uppercase hash", "rotate", "runtime-uppercase", "1", keyID, strings.ToUpper(oldHash), newHash, 1000},
+		{"short hash", "rotate", "runtime-short", "1", keyID, "abc", newHash, 1000},
+		{"same hashes", "rotate", "runtime-same", "1", keyID, oldHash, oldHash, 1000},
+		{"delete new hash", "delete", "runtime-delete-new", "1", keyID, oldHash, newHash, 1000},
+		{"missing FK", "rotate", "runtime-fk", "1", strings.Repeat("f", 32), oldHash, newHash, 1000},
+		{"zero timestamp", "rotate", "runtime-time", "1", keyID, oldHash, newHash, 0},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := insert(tc.name, tc.kind, tc.runtimeID, tc.generation, tc.apiKeyID,
+				tc.old, tc.newHash, tc.createdAt); err == nil {
+				t.Fatal("invalid pending intent passed schema constraints")
+			}
+		})
+	}
+	if err := insert("valid", "rotate", "runtime-1", "18446744073709551615",
+		keyID, oldHash, newHash, 1000); err != nil {
+		t.Fatalf("valid uint64 generation rejected: %v", err)
+	}
+	if err := insert("duplicate-runtime", "delete", "runtime-1", "2", keyID,
+		oldHash, "", 1001); err == nil {
+		t.Fatal("second pending intent for runtime was accepted")
+	}
+	rows, err := db.Query("pragma foreign_key_list(gateway_api_key_mutation_intents)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	foundRestrict := false
+	for rows.Next() {
+		var id, seq int
+		var table, from, to, onUpdate, onDelete, match string
+		if err := rows.Scan(&id, &seq, &table, &from, &to, &onUpdate, &onDelete, &match); err != nil {
+			t.Fatal(err)
+		}
+		if table == GatewayAPIKeyIdentitiesTable && from == "api_key_id" && onDelete == "RESTRICT" {
+			foundRestrict = true
+		}
+	}
+	if err := rows.Err(); err != nil || !foundRestrict {
+		t.Fatalf("intent FK RESTRICT missing: %v", err)
+	}
+}
+
+func TestMigrateGatewayUsageIdentityProjectionSchema(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "test_projection_schema.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Initial state seeded
+	var stateStatus string
+	var lastProcessed, targetID int64
+	if err := db.QueryRow(`SELECT status, last_processed_event_id, target_event_id
+		FROM gateway_usage_identity_projection_state
+		WHERE state_name = 'canonical_identity_v1'`).Scan(&stateStatus, &lastProcessed, &targetID); err != nil {
+		t.Fatalf("projection initial state query failed: %v", err)
+	}
+	if stateStatus != "pending" || lastProcessed != 0 || targetID != 0 {
+		t.Fatalf("unexpected projection initial state: %s, %d, %d", stateStatus, lastProcessed, targetID)
+	}
+
+	insert := func(eventID int64, hash, keyState, keyID, credState, credID string) error {
+		var kID, cID any
+		if keyID != "" {
+			kID = keyID
+		}
+		if credID != "" {
+			cID = credID
+		}
+		_, err := db.Exec(`INSERT INTO gateway_usage_identity_projection_v1 (
+			usage_event_id, event_hash, request_id, evidence_timestamp_ms,
+			api_key_state, api_key_id, api_key_source_hash,
+			credential_state, credential_id, credential_source_auth_id,
+			schema_version, projected_at_ms
+		) VALUES (?, ?, 'req-1', 100, ?, ?, '', ?, ?, '', 1, 100)`,
+			eventID, hash, keyState, kID, credState, cID)
+		return err
+	}
+
+	// Valid insert
+	if err := insert(1, "h-1", "mapped", "key-1", "mapped", "cred-1"); err != nil {
+		t.Fatalf("valid projection row rejected: %v", err)
+	}
+
+	// Valid non-mapped with nil IDs
+	if err := insert(2, "h-2", "unknown", "", "stale", ""); err != nil {
+		t.Fatalf("valid non-mapped projection row rejected: %v", err)
+	}
+
+	// Invalid api_key_state
+	if err := insert(3, "h-3", "bogus", "key-1", "unknown", ""); err == nil {
+		t.Fatal("invalid api_key_state was accepted")
+	}
+
+	// Mapped API key with nil ID
+	if err := insert(4, "h-4", "mapped", "", "unknown", ""); err == nil {
+		t.Fatal("mapped api_key_state with nil ID was accepted")
+	}
+
+	// Unknown API key with non-nil ID
+	if err := insert(5, "h-5", "unknown", "key-1", "unknown", ""); err == nil {
+		t.Fatal("unknown api_key_state with non-nil ID was accepted")
+	}
+
+	// Stale API key with non-nil ID
+	if err := insert(6, "h-6", "stale", "key-1", "unknown", ""); err == nil {
+		t.Fatal("stale api_key_state with non-nil ID was accepted")
+	}
+
+	// Ambiguous API key with non-nil ID
+	if err := insert(7, "h-7", "ambiguous", "key-1", "unknown", ""); err == nil {
+		t.Fatal("ambiguous api_key_state with non-nil ID was accepted")
+	}
+
+	// Mapped credential with nil ID
+	if err := insert(8, "h-8", "unknown", "", "mapped", ""); err == nil {
+		t.Fatal("mapped credential_state with nil ID was accepted")
+	}
+
+	// Unknown credential with non-nil ID
+	if err := insert(9, "h-9", "unknown", "", "unknown", "cred-1"); err == nil {
+		t.Fatal("unknown credential_state with non-nil ID was accepted")
+	}
+}
+
+func TestMigrationPreservesArchiveAndGatewayIdentityAcrossReopen(t *testing.T) {
+	for _, state := range []string{"full-raw", "archived", "raw-deleted"} {
+		t.Run(state, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "combined.sqlite")
+			db, err := Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			exec := func(statement string) {
+				t.Helper()
+				if _, err := db.Exec(statement); err != nil {
+					t.Fatalf("prepare or update combined fixture: %v", err)
+				}
+			}
+			if state != "raw-deleted" {
+				exec(`insert into usage_events(id, event_hash, timestamp_ms, timestamp, model,
+					api_key_hash, raw_json, created_at_ms)
+					values(1, 'combined-event', 1000, '1', 'fixture-model', 'source-hash', '{"fixture":true}', 1)`)
+			}
+			exec(`insert into gateway_api_key_identities(id, revision, lifecycle, created_at_ms, updated_at_ms)
+				values('canonical-key', 1, 'active', 1, 1)`)
+			exec(`insert into gateway_api_key_source_bindings(api_key_id, runtime_identity,
+				api_key_hash, first_seen_at_ms, last_seen_at_ms)
+				values('canonical-key', 'fixture-runtime', 'source-hash', 1, 1)`)
+			exec(`insert into gateway_usage_identity_projection_v1(usage_event_id, event_hash,
+				evidence_timestamp_ms, api_key_state, api_key_id, api_key_source_hash,
+				credential_state, schema_version, projected_at_ms)
+				values(1, 'combined-event', 1000, 'mapped', 'canonical-key', 'source-hash', 'unknown', 1, 2)`)
+			exec(`update gateway_usage_identity_projection_state set status = 'ready',
+				last_processed_event_id = 1, target_event_id = 1, processed_events = 1,
+				binding_revision = 1, finished_at_ms = 2 where state_name = 'canonical_identity_v1'`)
+			if state != "full-raw" {
+				exec(`insert into usage_archive_runs(id, mode, schema_version, format, status,
+					cutoff_timestamp_ms, target_event_id, event_count, created_at_ms, updated_at_ms)
+					values('combined-run', 'manual', 1, 'jsonl.gz', 'completed', 2000, 1, 1, 1, 2)`)
+				exec(`insert into usage_archive_segments(run_id, sequence, status, file_name, first_event_id,
+					last_event_id, min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes,
+					compressed_bytes, content_sha256, event_hash_digest, created_at_ms)
+					values('combined-run', 1, 'published', 'fixture-segment', 1, 1, 1000, 1000, 1, 1, 1, 'sha', 'digest', 1)`)
+				exec(`insert into usage_event_identity_ledger(event_hash, timestamp_ms, bucket_ms, first_seen_at_ms, updated_at_ms)
+					values('combined-event', 1000, 0, 1, 1)`)
+				deletedAt := "null"
+				if state == "raw-deleted" {
+					deletedAt = "2"
+				}
+				exec(`insert into usage_archive_event_refs(event_hash, run_id, segment_sequence,
+					raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms)
+					values('combined-event', 'combined-run', 1, 1, 1000, 1, ` + deletedAt + `)`)
+				// Exercise the additive coverage upgrade alongside existing v2 identity state.
+				exec(`drop table usage_archive_deleted_coverage_daily`)
+			}
+			for reopen := 0; reopen < 2; reopen++ {
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				db, err = Open(dbPath)
+				if err != nil {
+					t.Fatalf("reopen %d: %v", reopen, err)
+				}
+				wantRaw := 1
+				wantDeleted := int64(0)
+				if state == "raw-deleted" {
+					wantRaw, wantDeleted = 0, 1
+				}
+				assertTableCount(t, db, "usage_events", wantRaw)
+				if wantRaw == 1 {
+					var hash, raw string
+					if err := db.QueryRow(`select api_key_hash, raw_json from usage_events where id = 1`).Scan(&hash, &raw); err != nil || hash != "source-hash" || raw != `{"fixture":true}` {
+						t.Fatalf("raw identity/payload changed: hash=%q raw=%q err=%v", hash, raw, err)
+					}
+				}
+				var keyID, runtimeID, hash string
+				if err := db.QueryRow(`select api_key_id, runtime_identity, api_key_hash from gateway_api_key_source_bindings`).Scan(&keyID, &runtimeID, &hash); err != nil || keyID != "canonical-key" || runtimeID != "fixture-runtime" || hash != "source-hash" {
+					t.Fatalf("binding changed: %q %q %q err=%v", keyID, runtimeID, hash, err)
+				}
+				if err := db.QueryRow(`select api_key_id, api_key_source_hash from gateway_usage_identity_projection_v1 where usage_event_id = 1`).Scan(&keyID, &hash); err != nil || keyID != "canonical-key" || hash != "source-hash" {
+					t.Fatalf("projection changed: key=%q hash=%q err=%v", keyID, hash, err)
+				}
+				var projectionStatus string
+				var processed, target, revision int64
+				if err := db.QueryRow(`select status, last_processed_event_id, target_event_id, binding_revision
+					from gateway_usage_identity_projection_state where state_name = 'canonical_identity_v1'`).Scan(&projectionStatus, &processed, &target, &revision); err != nil || projectionStatus != "ready" || processed != 1 || target != 1 || revision != 1 {
+					t.Fatalf("checkpoint changed: %q %d %d %d err=%v", projectionStatus, processed, target, revision, err)
+				}
+				var deleted int64
+				if err := db.QueryRow(`select coalesce(sum(deleted_event_count), 0) from usage_archive_deleted_coverage_daily`).Scan(&deleted); err != nil || deleted != wantDeleted {
+					t.Fatalf("coverage changed: %d want %d err=%v", deleted, wantDeleted, err)
+				}
+				if state != "full-raw" {
+					var archivedID int64
+					var deletedAt sql.NullInt64
+					if err := db.QueryRow(`select raw_event_id, raw_deleted_at_ms from usage_archive_event_refs
+						where event_hash = 'combined-event' and run_id = 'combined-run'`).Scan(&archivedID, &deletedAt); err != nil || archivedID != 1 || deletedAt.Valid != (state == "raw-deleted") || (deletedAt.Valid && deletedAt.Int64 != 2) {
+						t.Fatalf("archive ref changed: id=%d deleted=%+v err=%v", archivedID, deletedAt, err)
+					}
+				}
+			}
+			// Source changes must still fence a formerly ready projection after both migrations.
+			exec(`update gateway_api_key_source_bindings set api_key_hash = 'next-source-hash'`)
+			var projectionStatus string
+			if err := db.QueryRow(`select status from gateway_usage_identity_projection_state
+				where state_name = 'canonical_identity_v1'`).Scan(&projectionStatus); err != nil || projectionStatus != "pending" {
+				t.Fatalf("binding change did not invalidate projection: %q err=%v", projectionStatus, err)
+			}
+		})
+	}
+}
+
 func TestMigrationDevDBWithoutArchiveMetadataSucceeds(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "dev-db.sqlite")
 	db, err := Open(path)
@@ -4105,7 +5286,12 @@ func TestMigrationWithArchiveMetadataNoDeletionAllowsRebuild(t *testing.T) {
 		t.Fatalf("open db: %v", err)
 	}
 
-	// Insert archive run, segment, identity ledger, and ref without raw deletion
+	// Insert a live raw event plus archive run, segment, attached identity ledger,
+	// and undeleted ref (raw_deleted_at_ms IS NULL).
+	if _, err := db.Exec(`insert into usage_events(id, event_hash, timestamp_ms, timestamp, model, input_tokens, output_tokens, total_tokens, created_at_ms)
+		values(1, 'hash-1', 1000, '1970-01-01T00:00:01Z', 'gpt-test', 10, 5, 15, 1000)`); err != nil {
+		t.Fatalf("insert usage event: %v", err)
+	}
 	if _, err := db.Exec(`insert into usage_archive_runs(id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id, event_count, created_at_ms, updated_at_ms)
 		values('run-1', 'manual', 1, 'jsonl.gz', 'archived', 2000, 10, 5, 1000, 1000)`); err != nil {
 		t.Fatalf("insert archive run: %v", err)
@@ -4114,8 +5300,8 @@ func TestMigrationWithArchiveMetadataNoDeletionAllowsRebuild(t *testing.T) {
 		values('run-1', 1, 'published', 'run-1/seg-1.jsonl.gz', 1, 10, 1000, 2000, 5, 100, 50, 'sha', 'digest', 1000)`); err != nil {
 		t.Fatalf("insert archive segment: %v", err)
 	}
-	if _, err := db.Exec(`insert into usage_event_identity_ledger(event_hash, timestamp_ms, bucket_ms, first_seen_at_ms, updated_at_ms)
-		values('hash-1', 1000, 1000, 1000, 1000)`); err != nil {
+	if _, err := db.Exec(`insert into usage_event_identity_ledger(event_hash, raw_event_id, timestamp_ms, bucket_ms, first_seen_at_ms, updated_at_ms)
+		values('hash-1', 1, 1000, 1000, 1000, 1000)`); err != nil {
 		t.Fatalf("insert identity ledger: %v", err)
 	}
 	if _, err := db.Exec(`insert into usage_archive_event_refs(event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms)
@@ -4483,4 +5669,500 @@ func TestMigrationEarlyRecoverySucceedsWhenArchiveRefsExistWithoutDeletion(t *te
 		t.Fatalf("expected Open to succeed when no raw events deleted, got: %v", err)
 	}
 	_ = reopened.Close()
+
+}
+
+func TestMigrateCreatesClientAPIKeyRotationAndSecretHistoryTables(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fresh-key-rotation-migrate.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	if err := Migrate(db); err != nil {
+		t.Fatalf("repeat migrate: %v", err)
+	}
+
+	rotCols := migrationTableColumns(t, db, FreshClientAPIKeyRotationsTable)
+	for _, col := range []string{
+		"request_id",
+		"api_key_id",
+		"old_secret_hash",
+		"new_secret_ciphertext",
+		"new_secret_hash",
+		"new_masked_preview",
+		"created_at_ms",
+	} {
+		if !rotCols[col] {
+			t.Fatalf("rotation columns = %#v, missing %s", rotCols, col)
+		}
+	}
+
+	histCols := migrationTableColumns(t, db, FreshClientAPIKeySecretHistoryTable)
+	for _, col := range []string{
+		"secret_hash",
+		"api_key_id",
+		"secret_ciphertext",
+		"masked_preview",
+		"origin",
+		"retired_at_ms",
+	} {
+		if !histCols[col] {
+			t.Fatalf("secret history columns = %#v, missing %s", histCols, col)
+		}
+	}
+
+	var idxCount int
+	if err := db.QueryRow(`select count(*) from pragma_index_list('fresh_client_api_key_secret_history')
+		where name = 'idx_fresh_client_api_key_secret_history_key_retired'`).Scan(&idxCount); err != nil || idxCount != 1 {
+		t.Fatalf("history index count = %d, err = %v", idxCount, err)
+	}
+
+	// Verify foreign key and unique constraints hold on both tables.
+	keyID := strings.Repeat("a", 32)
+	if _, err := db.Exec(`insert into gateway_api_key_identities (id, revision, lifecycle, created_at_ms, updated_at_ms)
+		values (?, 1, 'active', 1000, 1000)`, keyID); err != nil {
+		t.Fatalf("insert identity: %v", err)
+	}
+	if _, err := db.Exec(`insert into fresh_client_api_key_rotations (
+		request_id, api_key_id, old_secret_hash, new_secret_ciphertext, new_secret_hash, new_masked_preview, created_at_ms
+	) values (?, ?, ?, 'enc1', ?, 'cpamp_sk_…1111', 1001)`,
+		strings.Repeat("1", 32), keyID, strings.Repeat("b", 64), strings.Repeat("c", 64)); err != nil {
+		t.Fatalf("insert rotation candidate: %v", err)
+	}
+	// Duplicate api_key_id in rotations must fail unique constraint.
+	if _, err := db.Exec(`insert into fresh_client_api_key_rotations (
+		request_id, api_key_id, old_secret_hash, new_secret_ciphertext, new_secret_hash, new_masked_preview, created_at_ms
+	) values (?, ?, ?, 'enc2', ?, 'cpamp_sk_…2222', 1002)`,
+		strings.Repeat("2", 32), keyID, strings.Repeat("b", 64), strings.Repeat("d", 64)); err == nil {
+		t.Fatal("duplicate api_key_id in rotations succeeded")
+	}
+	if _, err := db.Exec(`insert into fresh_client_api_key_secret_history (
+		secret_hash, api_key_id, secret_ciphertext, masked_preview, origin, retired_at_ms
+	) values (?, ?, 'enc-old', 'cpamp_sk_…0000', 'workspace', 1005)`,
+		strings.Repeat("b", 64), keyID); err != nil {
+		t.Fatalf("insert secret history: %v", err)
+	}
+}
+
+func TestMigrateUpgradesPreRetiredByRequestIDSecretHistoryTable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pre-retired-by-req-history.sqlite")
+	rawDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.Exec(`
+		create table gateway_api_key_identities (
+			id text primary key,
+			revision integer not null,
+			lifecycle text not null,
+			created_at_ms integer not null,
+			updated_at_ms integer not null
+		);
+		create table fresh_client_api_key_secret_history (
+			secret_hash text primary key,
+			api_key_id text not null references gateway_api_key_identities(id),
+			secret_ciphertext text not null,
+			masked_preview text not null,
+			origin text not null,
+			retired_at_ms integer not null
+		);
+	`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy history table: %v", err)
+	}
+	_ = rawDB.Close()
+
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(path) upgrade migrate failed: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	histCols := migrationTableColumns(t, db, FreshClientAPIKeySecretHistoryTable)
+	for _, col := range []string{"retired_by_request_id", "next_secret_hash"} {
+		if !histCols[col] {
+			t.Fatalf("upgraded secret history columns = %#v, missing %s", histCols, col)
+		}
+	}
+	var idxCount int
+	if err := db.QueryRow(`select count(*) from pragma_index_list('fresh_client_api_key_secret_history')
+		where name = 'idx_fresh_client_api_key_secret_history_req'`).Scan(&idxCount); err != nil || idxCount != 1 {
+		t.Fatalf("idx_fresh_client_api_key_secret_history_req count = %d, err = %v", idxCount, err)
+	}
+}
+
+func TestMigratePhase0UsageAnalyticsSchemaAndIndexes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "phase0-upgrade.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	ctx := context.Background()
+
+	// Drop new columns/tables to simulate upgrading an existing database.
+	for _, stmt := range []string{
+		`alter table usage_events drop column fail_code`,
+		`alter table usage_events drop column client_category`,
+		`alter table usage_monitoring_event_projection_v1 drop column response_model`,
+		`alter table usage_monitoring_event_projection_v1 drop column fail_code`,
+		`alter table usage_monitoring_event_projection_v1 drop column client_category`,
+		`drop table usage_analytics_hourly_cube_v1`,
+		`drop table usage_analytics_cube_state`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			_ = db.Close()
+			t.Fatalf("prepare legacy schema (%s): %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy sqlite: %v", err)
+	}
+
+	// Reopen twice to verify idempotency.
+	for attempt := range 2 {
+		db, err = Open(path)
+		if err != nil {
+			t.Fatalf("reopen migrate attempt %d: %v", attempt, err)
+		}
+		eventCols := migrationTableColumns(t, db, "usage_events")
+		for _, col := range []string{"fail_code", "client_category"} {
+			if !eventCols[col] {
+				_ = db.Close()
+				t.Fatalf("attempt %d: usage_events missing %s", attempt, col)
+			}
+		}
+		projCols := migrationTableColumns(t, db, "usage_monitoring_event_projection_v1")
+		for _, col := range []string{"response_model", "fail_code", "client_category"} {
+			if !projCols[col] {
+				_ = db.Close()
+				t.Fatalf("attempt %d: usage_monitoring_event_projection_v1 missing %s", attempt, col)
+			}
+		}
+		cubeCols := migrationTableColumns(t, db, "usage_analytics_hourly_cube_v1")
+		for _, col := range []string{
+			"structure_revision", "bucket_ms", "analytics_model", "billing_model", "pricing_model",
+			"context_threshold_tokens", "service_tier", "provider", "api_key_hash", "auth_file_snapshot", "failed",
+			"calls", "input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens", "cache_read_tokens", "cache_creation_tokens",
+			"normalized_uncached_input_tokens", "normalized_total_input_tokens", "normalized_cache_read_tokens", "normalized_cache_creation_tokens",
+			"long_input_tokens", "long_output_tokens", "long_cached_tokens", "long_cache_read_tokens", "long_cache_creation_tokens",
+			"total_tokens", "latency_sum_ms", "latency_samples",
+			"ttft_sum_ms", "ttft_samples", "stream_calls", "stream_output_tokens", "stream_reasoning_tokens", "stream_decode_ms_sum",
+		} {
+			if !cubeCols[col] {
+				_ = db.Close()
+				t.Fatalf("attempt %d: usage_analytics_hourly_cube_v1 missing %s", attempt, col)
+			}
+		}
+		var status string
+		if err := db.QueryRowContext(ctx, `select status from usage_analytics_cube_state where rollup_name = 'cube_v1'`).Scan(&status); err != nil {
+			_ = db.Close()
+			t.Fatalf("attempt %d: read cube state: %v", attempt, err)
+		}
+		if status != "pending" {
+			_ = db.Close()
+			t.Fatalf("attempt %d: cube state status = %q, want pending", attempt, status)
+		}
+		if err := RunDerivedStartupMaintenance(ctx, db); err != nil {
+			_ = db.Close()
+			t.Fatalf("attempt %d: RunDerivedStartupMaintenance: %v", attempt, err)
+		}
+		for _, indexName := range []string{
+			"idx_usage_events_failed_ts",
+			"idx_usage_events_ts_client_cat",
+			"idx_usage_analytics_cube_rev_bucket",
+		} {
+			var count int
+			if err := db.QueryRowContext(ctx, `select count(*) from sqlite_master where type = 'index' and name = ?`, indexName).Scan(&count); err != nil || count != 1 {
+				_ = db.Close()
+				t.Fatalf("attempt %d: expected index %s count=1, got %d err=%v", attempt, indexName, count, err)
+			}
+		}
+		var clientCatIndexSQL string
+		if err := db.QueryRowContext(ctx, `select coalesce(sql, '') from sqlite_master where type = 'index' and name = 'idx_usage_events_ts_client_cat'`).Scan(&clientCatIndexSQL); err != nil {
+			_ = db.Close()
+			t.Fatalf("attempt %d: inspect idx_usage_events_ts_client_cat sql: %v", attempt, err)
+		}
+		if strings.Contains(strings.ToLower(clientCatIndexSQL), " where ") {
+			_ = db.Close()
+			t.Fatalf("attempt %d: idx_usage_events_ts_client_cat must be a full index without WHERE predicate, got %q", attempt, clientCatIndexSQL)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close sqlite attempt %d: %v", attempt, err)
+		}
+	}
+}
+
+func TestMigratePhase0CubeStateColumnsAndResetWithoutSource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cube-reset.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	ctx := context.Background()
+
+	// Seed cube state + classification checkpoint, then simulate source table missing.
+	if _, err := db.ExecContext(ctx, `insert into usage_rollup_checkpoints (name, last_event_id, updated_at_ms) values ('event_classification_v1', 42, 1000)`); err != nil {
+		_ = db.Close()
+		t.Fatalf("seed classification checkpoint: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `update usage_analytics_cube_state set
+		structure_revision = 'cube-1:rev-old',
+		status = 'ready',
+		coverage_event_id = 42,
+		baseline_floor_event_id = 10,
+		historical_banding_partial = 1
+		where rollup_name = 'cube_v1'`); err != nil {
+		_ = db.Close()
+		t.Fatalf("seed cube state: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `drop table usage_events`); err != nil {
+		_ = db.Close()
+		t.Fatalf("drop usage_events: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	var checkpointCount int
+	if err := reopened.QueryRowContext(ctx, `select count(*) from usage_rollup_checkpoints where name = 'event_classification_v1'`).Scan(&checkpointCount); err != nil {
+		t.Fatalf("query checkpoint: %v", err)
+	}
+	if checkpointCount != 0 {
+		t.Fatalf("event_classification_v1 checkpoint count = %d, want 0", checkpointCount)
+	}
+	var rev string
+	var floor int64
+	var partial int
+	if err := reopened.QueryRowContext(ctx, `select structure_revision, baseline_floor_event_id, historical_banding_partial from usage_analytics_cube_state where rollup_name = 'cube_v1'`).Scan(&rev, &floor, &partial); err != nil {
+		t.Fatalf("query cube state: %v", err)
+	}
+	if rev != "" || floor != 0 || partial != 0 {
+		t.Fatalf("cube state after reset = (rev=%q, floor=%d, partial=%d), want ('', 0, 0)", rev, floor, partial)
+	}
+
+	// Verify idempotent ALTER TABLE upgrade on a legacy usage_analytics_cube_state
+	// lacking baseline_floor_event_id and historical_banding_partial.
+	legacyPath := filepath.Join(t.TempDir(), "cube-state-alter.sqlite")
+	legacyDB, err := Open(legacyPath)
+	if err != nil {
+		t.Fatalf("open legacy sqlite: %v", err)
+	}
+	for _, stmt := range []string{
+		`drop table usage_analytics_cube_state`,
+		`create table usage_analytics_cube_state (
+			rollup_name text primary key,
+			schema_version integer not null,
+			structure_revision text not null default '',
+			status text not null default 'pending',
+			backfill_last_event_id integer not null default 0,
+			coverage_event_id integer not null default 0,
+			target_event_id integer not null default 0,
+			processed_events integer not null default 0,
+			min_bucket_ms integer,
+			max_bucket_ms integer,
+			last_run_started_at_ms integer,
+			updated_at_ms integer not null default 0,
+			finished_at_ms integer,
+			last_error text
+		)`,
+		`insert into usage_analytics_cube_state (rollup_name, schema_version, structure_revision, status, backfill_last_event_id, coverage_event_id, target_event_id, processed_events, updated_at_ms)
+			values ('cube_v1', 1, '', 'pending', 0, 0, 0, 0, 0)`,
+	} {
+		if _, err := legacyDB.ExecContext(ctx, stmt); err != nil {
+			_ = legacyDB.Close()
+			t.Fatalf("prepare pre-column cube state (%s): %v", stmt, err)
+		}
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+	for attempt := range 2 {
+		upgraded, err := Open(legacyPath)
+		if err != nil {
+			t.Fatalf("reopen legacy cube state attempt %d: %v", attempt, err)
+		}
+		cols := migrationTableColumns(t, upgraded, "usage_analytics_cube_state")
+		if !cols["baseline_floor_event_id"] || !cols["historical_banding_partial"] {
+			_ = upgraded.Close()
+			t.Fatalf("attempt %d: missing upgraded columns in usage_analytics_cube_state: %#v", attempt, cols)
+		}
+		if err := upgraded.Close(); err != nil {
+			t.Fatalf("close upgraded attempt %d: %v", attempt, err)
+		}
+	}
+}
+
+func TestMigratePhase0UsageAnalyticsCubeColumnsUpgradeIdempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cube-legacy-cols.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	ctx := context.Background()
+	// Replace usage_analytics_hourly_cube_v1 with an older pre-long-context/pre-stream-reasoning definition.
+	for _, stmt := range []string{
+		`drop table usage_analytics_hourly_cube_v1`,
+		`create table usage_analytics_hourly_cube_v1 (
+			structure_revision text not null,
+			bucket_ms integer not null,
+			analytics_model text not null,
+			billing_model text not null,
+			pricing_model text not null,
+			context_threshold_tokens integer not null,
+			service_tier text not null,
+			provider text not null,
+			api_key_hash text not null,
+			auth_file_snapshot text not null,
+			failed integer not null,
+			calls integer not null default 0,
+			input_tokens integer not null default 0,
+			output_tokens integer not null default 0,
+			reasoning_tokens integer not null default 0,
+			cached_tokens integer not null default 0,
+			cache_read_tokens integer not null default 0,
+			cache_creation_tokens integer not null default 0,
+			normalized_uncached_input_tokens integer not null default 0,
+			normalized_total_input_tokens integer not null default 0,
+			normalized_cache_read_tokens integer not null default 0,
+			normalized_cache_creation_tokens integer not null default 0,
+			total_tokens integer not null default 0,
+			latency_sum_ms integer not null default 0,
+			latency_samples integer not null default 0,
+			ttft_sum_ms integer not null default 0,
+			ttft_samples integer not null default 0,
+			stream_calls integer not null default 0,
+			stream_output_tokens integer not null default 0,
+			stream_decode_ms_sum integer not null default 0,
+			updated_at_ms integer not null,
+			primary key (
+				structure_revision, bucket_ms, analytics_model, billing_model, pricing_model,
+				context_threshold_tokens, service_tier, provider, api_key_hash, auth_file_snapshot, failed
+			)
+		)`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			_ = db.Close()
+			t.Fatalf("prepare legacy cube table (%s): %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	for attempt := range 2 {
+		upgraded, err := Open(path)
+		if err != nil {
+			t.Fatalf("reopen legacy cube table attempt %d: %v", attempt, err)
+		}
+		cols := migrationTableColumns(t, upgraded, "usage_analytics_hourly_cube_v1")
+		for _, col := range []string{
+			"long_input_tokens",
+			"long_output_tokens",
+			"long_cached_tokens",
+			"long_cache_read_tokens",
+			"long_cache_creation_tokens",
+			"stream_reasoning_tokens",
+		} {
+			if !cols[col] {
+				_ = upgraded.Close()
+				t.Fatalf("attempt %d: upgraded usage_analytics_hourly_cube_v1 missing %s", attempt, col)
+			}
+		}
+		if err := upgraded.Close(); err != nil {
+			t.Fatalf("close upgraded attempt %d: %v", attempt, err)
+		}
+	}
+}
+
+func TestMigrateAccountQuotaSnapshotsAddsDescriptionColumnIdempotently(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "quota-snapshots-no-description.sqlite")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open legacy sqlite: %v", err)
+	}
+	if _, err := db.Exec(`create table account_quota_snapshots (
+		id integer primary key autoincrement,
+		observation_id integer,
+		logical_window_id integer,
+		activation_id integer,
+		cycle_id integer,
+		account_key text not null,
+		provider text not null,
+		provider_window_id text not null,
+		window_kind text not null,
+		window_mode text not null,
+		model_scope_kind text not null,
+		model_scope_key text,
+		model_ids_json text,
+		scope_fingerprint text not null default '',
+		content_hash text not null default '',
+		source text not null,
+		source_observation_id text,
+		observed_at_ms integer not null,
+		boundary_accuracy text not null,
+		cycle_start_ms integer,
+		cycle_end_ms integer,
+		duration_seconds integer,
+		used_percent real,
+		remaining_percent real,
+		used_value real,
+		limit_value real,
+		quota_unit text,
+		reset_credits_available integer,
+		reset_credits_json text,
+		plan_type text,
+		window_label text,
+		created_at_ms integer not null
+	)`); err != nil {
+		_ = db.Close()
+		t.Fatalf("create pre-description account_quota_snapshots: %v", err)
+	}
+	if _, err := db.Exec(`insert into account_quota_snapshots (
+		account_key, provider, provider_window_id, window_kind, window_mode,
+		model_scope_kind, scope_fingerprint, content_hash, source, observed_at_ms,
+		boundary_accuracy, remaining_percent, window_label, created_at_ms
+	) values (
+		'wb-account', 'workbuddy-cn', 'generic:bucket:default:%E6%80%BB%E7%A7%AF%E5%88%86',
+		'unknown', 'unknown', 'all', 'fp-1', 'hash-1', 'api_query', 1000,
+		'unknown', 88.58, '总积分', 1000
+	)`); err != nil {
+		_ = db.Close()
+		t.Fatalf("seed pre-description row: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close seeded db: %v", err)
+	}
+
+	for attempt := range 2 {
+		upgraded, err := Open(path)
+		if err != nil {
+			t.Fatalf("attempt %d: open upgraded db: %v", attempt, err)
+		}
+		cols := migrationTableColumns(t, upgraded, "account_quota_snapshots")
+		if !cols["description"] {
+			_ = upgraded.Close()
+			t.Fatalf("attempt %d: account_quota_snapshots missing description column", attempt)
+		}
+		var windowLabel string
+		var description sql.NullString
+		if err := upgraded.QueryRow(`select window_label, description from account_quota_snapshots where account_key = 'wb-account'`).Scan(&windowLabel, &description); err != nil {
+			_ = upgraded.Close()
+			t.Fatalf("attempt %d: read preserved row: %v", attempt, err)
+		}
+		if windowLabel != "总积分" || description.Valid {
+			_ = upgraded.Close()
+			t.Fatalf("attempt %d: got label=%q description=%#v, want label=总积分 description=NULL", attempt, windowLabel, description)
+		}
+		if err := upgraded.Close(); err != nil {
+			t.Fatalf("attempt %d: close upgraded db: %v", attempt, err)
+		}
+	}
 }

@@ -1,4 +1,4 @@
-import { joinUnique } from './base';
+import { joinUnique } from '@/entities/monitoring';
 import { buildDayLabel, padNumber, shouldUseHourlyTimeline } from './range';
 import type {
   MonitoringChannelRow,

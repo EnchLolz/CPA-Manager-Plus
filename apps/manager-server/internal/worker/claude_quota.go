@@ -31,8 +31,6 @@ type ClaudeQuotaWorker struct {
 	usage fableReader
 	// fableScope is the id of the Fable allowance in usage-scope headers.
 	fableScope    string
-	plans         map[string]claudePlan
-	planPath      string
 	config        claudeQuotaConfig
 	writer        claudeQuotaWriter
 	client        *http.Client
@@ -63,7 +61,6 @@ func NewClaudeQuotaWorker(config claudeQuotaConfig, writer claudeQuotaWriter) *C
 		now:           time.Now,
 	}
 	w.loadRetries(os.Getenv("USAGE_DATA_DIR"))
-	w.loadPlans(os.Getenv("USAGE_DATA_DIR"))
 	w.pinPath = routingPinPath(os.Getenv("USAGE_DATA_DIR"), "claude")
 	w.pin = loadRoutingPin(w.pinPath)
 	return w
@@ -139,21 +136,19 @@ func (w *ClaudeQuotaWorker) poll(ctx context.Context) error {
 		status.LastPollAtMS = time.Now().UnixMilli()
 	})
 	if w.resetPriority {
-		err := w.applyAndReport(ctx, setup, files)
-		w.refreshPlans(ctx, setup, files)
-		return err
+		return w.applyAndReport(ctx, setup, files)
 	}
 	return nil
 }
 
-// callClaude reads one Claude account endpoint. CPA fills in the token, which
-// never reaches this server.
-func (w *ClaudeQuotaWorker) callClaude(ctx context.Context, setup store.Setup, file cpaauthfiles.File, url string) (json.RawMessage, error) {
+// readUsage reads an account's limits. CPA fills in the token, which never
+// reaches this server.
+func (w *ClaudeQuotaWorker) readUsage(ctx context.Context, setup store.Setup, file cpaauthfiles.File) (json.RawMessage, error) {
 	body, _ := json.Marshal(map[string]any{
-		"authIndex": file.AuthIndex, "method": "GET", "url": url,
+		"authIndex": file.AuthIndex, "method": "GET", "url": "https://api.anthropic.com/api/oauth/usage",
 		"header": map[string]string{"Authorization": "Bearer $TOKEN$", "Content-Type": "application/json", "anthropic-beta": "oauth-2025-04-20"},
 	})
-	req, err := http.NewRequestWithContext(ctx, "POST", cpa.NormalizeBaseURL(setup.CPAUpstreamURL)+"/v0/management/api-call", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", cpa.NormalizeBaseURL(setup.CPAUpstreamURL)+"/v8/management/requests/api-call", bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("invalid CPA endpoint")
 	}
@@ -204,7 +199,7 @@ func (w *ClaudeQuotaWorker) callClaude(ctx context.Context, setup store.Setup, f
 }
 
 func (w *ClaudeQuotaWorker) pollAccount(ctx context.Context, setup store.Setup, file cpaauthfiles.File) error {
-	body, err := w.callClaude(ctx, setup, file, claudeUsageURL)
+	body, err := w.readUsage(ctx, setup, file)
 	if err != nil {
 		return err
 	}

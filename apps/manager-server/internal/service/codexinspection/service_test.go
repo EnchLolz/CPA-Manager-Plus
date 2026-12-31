@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,15 +13,18 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
 	collectorpkg "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	codexinspectionrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/codexinspection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
 	managerconfigsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	quotasnapshotsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/quotasnapshot"
@@ -157,6 +161,82 @@ func requireInspectionLog(t *testing.T, logs []model.CodexInspectionLog, message
 	}
 	t.Fatalf("inspection log %q not found in %#v", message, logs)
 	return model.CodexInspectionLog{}
+}
+
+func TestInspectionBatchPreservesQuotaProbeTimeAtPersistence(t *testing.T) {
+	ctx := context.Background()
+	db := newCodexInspectionTestStore(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != managementAPICallV8Path || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"status_code":200,"body":{"plan_type":"plus",
+			"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":18000},
+			"secondary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":604800}},
+			"code_review_rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":18000}},
+			"additional_rate_limits":[{"metered_feature":"codex_spark","rate_limit":{"primary_window":
+			{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":18000}}}]}}`)
+	}))
+	t.Cleanup(upstream.Close)
+	svc := New(db, nil, upstream.Client())
+	// The first probe took place 120 seconds before the persistence phase;
+	// advance the fake clock instead of sleeping for the batch.
+	persistAt := time.Now().Truncate(time.Second)
+	firstProbeAt := persistAt.Add(-120 * time.Second)
+	clock := firstProbeAt
+	svc.now = func() time.Time {
+		sampled := clock
+		clock = clock.Add(time.Second)
+		return sampled
+	}
+	settings := model.DefaultCodexInspectionConfig()
+	setup := store.Setup{CPAUpstreamURL: upstream.URL, ManagementKey: "test-management-key"}
+	results := make([]model.CodexInspectionResult, 3)
+	for i := range results {
+		result, err := svc.inspectSingleAccount(ctx, setup, settings, account{
+			Key: fmt.Sprintf("key-%d", i), FileName: fmt.Sprintf("codex-%d.json", i), AuthIndex: fmt.Sprintf("auth-%d", i),
+			AccountSnapshot: fmt.Sprintf("user-%d@example.com", i), Provider: "codex",
+		}, runLogger{})
+		wantAt := firstProbeAt.Add(time.Duration(i) * time.Second).UnixMilli()
+		if err != nil || result.CreatedAtMS != wantAt || len(result.QuotaWindows) != 4 {
+			t.Fatalf("result %d = %+v err=%v, want probe time %d and four quota windows", i, result, err, wantAt)
+		}
+		results[i] = result
+	}
+	clock = persistAt
+	run, err := db.CreateCodexInspectionRun(ctx, model.CodexInspectionRun{
+		TriggerType: "manual", Status: model.CodexInspectionStatusCompleted, StartedAtMS: firstProbeAt.UnixMilli(), Settings: settings,
+	})
+	if err != nil {
+		t.Fatalf("create inspection run: %v", err)
+	}
+	if failures := svc.persistInspectionResults(ctx, run.ID, results, runLogger{}); failures != 0 {
+		t.Fatalf("persist inspection batch: %d failures", failures)
+	}
+	stored, err := db.ListCodexInspectionResults(ctx, run.ID)
+	if err != nil || len(stored) != len(results) {
+		t.Fatalf("re-read inspection batch: %d results, err=%v", len(stored), err)
+	}
+	for _, item := range stored {
+		if item.ID <= 0 || len(item.QuotaWindows) != 4 || item.CreatedAtMS < firstProbeAt.UnixMilli() ||
+			item.CreatedAtMS >= firstProbeAt.Add(time.Duration(len(results))*time.Second).UnixMilli() {
+			t.Fatalf("persisted result did not retain probe time and windows: %+v", item)
+		}
+		for _, window := range item.QuotaWindows {
+			if window.ResetAfterSeconds == nil || window.LimitWindowSeconds == nil ||
+				*window.ResetAfterSeconds != *window.LimitWindowSeconds || window.ResetAccuracy != "derived" ||
+				window.ResetAtMS != item.CreatedAtMS+int64(*window.ResetAfterSeconds*1000) {
+				t.Fatalf("window uses a different clock or lost reset_after_seconds: %+v", window)
+			}
+		}
+		var provisional int
+		if err := db.SQLDB().QueryRow(`select count(*) from account_quota_snapshots
+			where observed_at_ms = ? and source = 'inspection' and cycle_id is null and boundary_accuracy = 'unknown'`,
+			item.CreatedAtMS).Scan(&provisional); err != nil || provisional != len(item.QuotaWindows) {
+			t.Fatalf("probe-time provisional snapshots = %d, err=%v; want %d", provisional, err, len(item.QuotaWindows))
+		}
+	}
 }
 
 func TestPersistInspectionResultsKeepsOneQuotaObservationStableAcrossLifecyclePhases(t *testing.T) {
@@ -532,7 +612,7 @@ func TestBuildCodexInspectionQuotaWindowsKeepsGenericFamiliesDistinct(t *testing
 			map[string]any{"limit_name": "Credits", "rate_limit": genericWindow(30)},
 			map[string]any{"limit_name": "Credits", "rate_limit": genericWindow(40)},
 		},
-	}, "")
+	}, "", time.Now())
 
 	want := []string{
 		"window-2d-0",
@@ -574,7 +654,7 @@ func TestBuildCodexInspectionQuotaWindowsAssignsCodexScopes(t *testing.T) {
 				"limit_name": "Future Feature", "metered_feature": "future_feature", "rate_limit": weekly(10),
 			},
 		},
-	}, "")
+	}, "", time.Now())
 	byID := make(map[string]model.CodexInspectionQuotaWindow, len(windows))
 	for _, window := range windows {
 		byID[window.ID] = window
@@ -620,7 +700,7 @@ func TestBuildCodexInspectionQuotaWindowsKeepsDistinctAdditionalFamiliesStableAc
 		}
 	}
 	idsByUsage := func(items []map[string]any) map[float64]string {
-		windows := buildCodexInspectionQuotaWindows(map[string]any{"additional_rate_limits": items}, "")
+		windows := buildCodexInspectionQuotaWindows(map[string]any{"additional_rate_limits": items}, "", time.Now())
 		result := make(map[float64]string, len(windows))
 		for _, window := range windows {
 			if window.UsedPercent != nil {
@@ -653,7 +733,7 @@ func TestBuildCodexInspectionQuotaWindowsUsesMeteredFeatureForDuplicateNames(t *
 		}
 	}
 	idsByUsage := func(items []map[string]any) map[float64]string {
-		windows := buildCodexInspectionQuotaWindows(map[string]any{"additional_rate_limits": items}, "")
+		windows := buildCodexInspectionQuotaWindows(map[string]any{"additional_rate_limits": items}, "", time.Now())
 		result := make(map[float64]string, len(windows))
 		for _, window := range windows {
 			if window.UsedPercent != nil {
@@ -2699,12 +2779,8 @@ func TestDoCPAActionRejectsLargeBusinessFailureResponse(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, upstream.URL, nil)
-	if err != nil {
-		t.Fatalf("new request: %v", err)
-	}
 	svc := New(nil, nil, upstream.Client())
-	actionErr, statusCode := svc.doCPAAction(req, "management-key")
+	actionErr, statusCode := svc.doCPAActionAt(context.Background(), store.Setup{CPAUpstreamURL: upstream.URL, ManagementKey: "management-key"}, http.MethodPost, "/", nil)
 	if actionErr == nil || !strings.Contains(actionErr.Error(), "denied") {
 		t.Fatalf("action error = %v, want denied failure", actionErr)
 	}
@@ -4058,7 +4134,7 @@ func TestResolveProbeActionUsesMonthlyWindowAsLongQuota(t *testing.T) {
 		}
 	})
 
-	t.Run("disables exhausted short window even with healthy monthly quota", func(t *testing.T) {
+	t.Run("disables exhausted short window even with healthy monthly quota under default either mode", func(t *testing.T) {
 		rateLimit := &codexRateLimit{
 			PrimaryWindow: &codexWindow{
 				UsedPercent:        ptrFloat(100),
@@ -4076,87 +4152,7 @@ func TestResolveProbeActionUsesMonthlyWindowAsLongQuota(t *testing.T) {
 			decision.UsedPercent == nil ||
 			*decision.UsedPercent != 100 ||
 			!decision.IsQuota {
-			t.Fatalf("decision = %#v, want disable exhausted short window with healthy monthly quota", decision)
-		}
-	})
-
-	t.Run("disables account when five-hour window reaches threshold and weekly window is healthy", func(t *testing.T) {
-		rateLimit := &codexRateLimit{
-			PrimaryWindow: &codexWindow{
-				UsedPercent:        ptrFloat(100),
-				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
-			},
-			SecondaryWindow: &codexWindow{
-				UsedPercent:        ptrFloat(70),
-				LimitWindowSeconds: ptrFloat(codexWeekWindow),
-			},
-		}
-		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, 90)
-
-		if decision.Action != "disable" ||
-			decision.ActionReason != "5 小时额度达到阈值，建议禁用账号" ||
-			decision.UsedPercent == nil ||
-			*decision.UsedPercent != 100 ||
-			!decision.IsQuota {
-			t.Fatalf("decision = %#v, want disable when five-hour reaches threshold", decision)
-		}
-	})
-
-	t.Run("disables account with max used percent when both five-hour and weekly windows reach threshold", func(t *testing.T) {
-		rateLimit := &codexRateLimit{
-			PrimaryWindow: &codexWindow{
-				UsedPercent:        ptrFloat(95),
-				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
-			},
-			SecondaryWindow: &codexWindow{
-				UsedPercent:        ptrFloat(98),
-				LimitWindowSeconds: ptrFloat(codexWeekWindow),
-			},
-		}
-		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, 90)
-
-		if decision.Action != "disable" ||
-			decision.ActionReason != "5 小时与周额度均达到阈值，建议禁用账号" ||
-			decision.UsedPercent == nil ||
-			*decision.UsedPercent != 98 ||
-			!decision.IsQuota {
-			t.Fatalf("decision = %#v, want disable with max used percent when both windows reach threshold", decision)
-		}
-	})
-
-	t.Run("disables account when long window is missing and five-hour window reaches threshold", func(t *testing.T) {
-		rateLimit := &codexRateLimit{
-			PrimaryWindow: &codexWindow{
-				UsedPercent:        ptrFloat(100),
-				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
-			},
-		}
-		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, 90)
-
-		if decision.Action != "disable" ||
-			decision.ActionReason != "5 小时额度达到阈值，建议禁用账号" ||
-			decision.UsedPercent == nil ||
-			*decision.UsedPercent != 100 ||
-			!decision.IsQuota {
-			t.Fatalf("decision = %#v, want disable when only five-hour window is present and reaches threshold", decision)
-		}
-	})
-
-	t.Run("keeps account when long window is missing and five-hour window is below threshold", func(t *testing.T) {
-		rateLimit := &codexRateLimit{
-			PrimaryWindow: &codexWindow{
-				UsedPercent:        ptrFloat(50),
-				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
-			},
-		}
-		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), false, 90)
-
-		if decision.Action != "keep" ||
-			decision.ActionReason != "额度信息不完整，保留账号" ||
-			decision.UsedPercent == nil ||
-			*decision.UsedPercent != 50 ||
-			decision.IsQuota {
-			t.Fatalf("decision = %#v, want keep incomplete quota when five-hour is below threshold", decision)
+			t.Fatalf("decision = %#v, want disable exhausted short window under either mode", decision)
 		}
 	})
 
@@ -4184,30 +4180,6 @@ func TestResolveProbeActionUsesMonthlyWindowAsLongQuota(t *testing.T) {
 		}
 	})
 
-	t.Run("enables disabled account only when both five-hour and weekly windows are below threshold", func(t *testing.T) {
-		disabledItem := item
-		disabledItem.Disabled = true
-		rateLimit := &codexRateLimit{
-			PrimaryWindow: &codexWindow{
-				UsedPercent:        ptrFloat(20),
-				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
-			},
-			SecondaryWindow: &codexWindow{
-				UsedPercent:        ptrFloat(70),
-				LimitWindowSeconds: ptrFloat(codexWeekWindow),
-			},
-		}
-		decision := resolveProbeAction(disabledItem, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), false, 90)
-
-		if decision.Action != "enable" ||
-			decision.ActionReason != "周额度仍可用，建议立即启用账号" ||
-			decision.UsedPercent == nil ||
-			*decision.UsedPercent != 70 ||
-			decision.IsQuota {
-			t.Fatalf("decision = %#v, want enable when both windows are below threshold", decision)
-		}
-	})
-
 	t.Run("keeps disabled account when quota is unknown", func(t *testing.T) {
 		disabledItem := item
 		disabledItem.Disabled = true
@@ -4218,7 +4190,7 @@ func TestResolveProbeActionUsesMonthlyWindowAsLongQuota(t *testing.T) {
 		}
 	})
 
-	t.Run("treats team secondary window without duration as monthly quota", func(t *testing.T) {
+	t.Run("treats team secondary window without duration as monthly quota in long mode", func(t *testing.T) {
 		rateLimit := &codexRateLimit{
 			PrimaryWindow: &codexWindow{
 				UsedPercent: ptrFloat(100),
@@ -4227,14 +4199,140 @@ func TestResolveProbeActionUsesMonthlyWindowAsLongQuota(t *testing.T) {
 				UsedPercent: ptrFloat(5),
 			},
 		}
-		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, threshold, "team")
+		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, threshold, "team", model.CodexInspectionQuotaWindowModeLong)
 
+		if decision.Action != "keep" ||
+			decision.ActionReason != "月额度仍可用，无需处理" ||
+			decision.UsedPercent == nil ||
+			*decision.UsedPercent != 5 ||
+			decision.IsQuota {
+			t.Fatalf("decision = %#v, want team secondary window treated as monthly quota", decision)
+		}
+	})
+}
+
+func TestResolveProbeActionQuotaWindowModes(t *testing.T) {
+	active := account{DisplayAccount: "user@example.test"}
+	disabled := account{DisplayAccount: "user@example.test", Disabled: true}
+	const threshold = 90.0
+
+	bothWindows := func(fiveHour, week float64) *codexRateLimit {
+		return &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(fiveHour),
+				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
+			},
+			SecondaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(week),
+				LimitWindowSeconds: ptrFloat(codexWeekWindow),
+			},
+		}
+	}
+
+	t.Run("either mode disables when both windows exceed and reports larger percent", func(t *testing.T) {
+		rl := bothWindows(92, 98)
+		decision := resolveProbeAction(active, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeEither)
+		if decision.Action != "disable" ||
+			decision.ActionReason != "5 小时额度与周额度均达到阈值，建议禁用账号" ||
+			decision.UsedPercent == nil || *decision.UsedPercent != 98 ||
+			!decision.IsQuota {
+			t.Fatalf("decision = %#v", decision)
+		}
+	})
+
+	t.Run("either mode disables when only five hour window exists and exceeds threshold", func(t *testing.T) {
+		rl := &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(95),
+				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
+			},
+		}
+		decision := resolveProbeAction(active, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeEither)
 		if decision.Action != "disable" ||
 			decision.ActionReason != "5 小时额度达到阈值，建议禁用账号" ||
-			decision.UsedPercent == nil ||
-			*decision.UsedPercent != 100 ||
+			decision.UsedPercent == nil || *decision.UsedPercent != 95 ||
 			!decision.IsQuota {
-			t.Fatalf("decision = %#v, want team five-hour exhaustion to disable account", decision)
+			t.Fatalf("decision = %#v", decision)
+		}
+	})
+
+	t.Run("either mode enables disabled account when only five hour window exists and is below threshold", func(t *testing.T) {
+		rl := &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(40),
+				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
+			},
+		}
+		decision := resolveProbeAction(disabled, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), false, threshold, "", model.CodexInspectionQuotaWindowModeEither)
+		if decision.Action != "enable" ||
+			decision.ActionReason != "5 小时额度仍可用，建议立即启用账号" ||
+			decision.UsedPercent == nil || *decision.UsedPercent != 40 ||
+			decision.IsQuota {
+			t.Fatalf("decision = %#v", decision)
+		}
+	})
+
+	t.Run("five_hour mode ignores long window exhaustion and recovers when five hour is below threshold", func(t *testing.T) {
+		rl := bothWindows(30, 100)
+		activeDecision := resolveProbeAction(active, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeFiveHour)
+		if activeDecision.Action != "keep" ||
+			activeDecision.ActionReason != "5 小时额度仍可用，无需处理" ||
+			activeDecision.UsedPercent == nil || *activeDecision.UsedPercent != 30 ||
+			activeDecision.IsQuota {
+			t.Fatalf("activeDecision = %#v", activeDecision)
+		}
+
+		disabledDecision := resolveProbeAction(disabled, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeFiveHour)
+		if disabledDecision.Action != "enable" ||
+			disabledDecision.ActionReason != "5 小时额度仍可用，建议立即启用账号" ||
+			disabledDecision.UsedPercent == nil || *disabledDecision.UsedPercent != 30 ||
+			disabledDecision.IsQuota {
+			t.Fatalf("disabledDecision = %#v", disabledDecision)
+		}
+	})
+
+	t.Run("five_hour mode keeps incomplete when five hour window is missing", func(t *testing.T) {
+		rl := &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(100),
+				LimitWindowSeconds: ptrFloat(codexWeekWindow),
+			},
+		}
+		decision := resolveProbeAction(active, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeFiveHour)
+		if decision.Action != "keep" || decision.ActionReason != "额度信息不完整，保留账号" || decision.IsQuota {
+			t.Fatalf("decision = %#v", decision)
+		}
+	})
+
+	t.Run("long mode ignores five hour exhaustion for both disable and recovery", func(t *testing.T) {
+		rl := bothWindows(100, 20)
+		activeDecision := resolveProbeAction(active, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeLong)
+		if activeDecision.Action != "keep" ||
+			activeDecision.ActionReason != "周额度仍可用，无需处理" ||
+			activeDecision.UsedPercent == nil || *activeDecision.UsedPercent != 20 ||
+			activeDecision.IsQuota {
+			t.Fatalf("activeDecision = %#v", activeDecision)
+		}
+
+		disabledDecision := resolveProbeAction(disabled, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeLong)
+		if disabledDecision.Action != "enable" ||
+			disabledDecision.ActionReason != "周额度仍可用，建议立即启用账号" ||
+			disabledDecision.UsedPercent == nil || *disabledDecision.UsedPercent != 20 ||
+			disabledDecision.IsQuota {
+			t.Fatalf("disabledDecision = %#v", disabledDecision)
+		}
+	})
+
+	t.Run("long mode keeps incomplete when long window is missing", func(t *testing.T) {
+		rl := &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(100),
+				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
+			},
+		}
+		decision := resolveProbeAction(active, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeLong)
+		if decision.Action != "keep" || decision.ActionReason != "额度信息不完整，保留账号" || decision.IsQuota {
+			t.Fatalf("decision = %#v", decision)
 		}
 	})
 }
@@ -6658,6 +6756,58 @@ func TestRunXAIBillingHTTP426PreservesNonDestructiveInvariantsAndDiagnostics(t *
 	}
 }
 
+func TestRunXAIBillingWeekly426PrecedesMonthly429(t *testing.T) {
+	var requestedURLs synchronizedStringList
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"files":[{"name":"xai-426-429.json","auth_index":"xai-426-429","provider":"xai","auth_kind":"oauth","account":"precedence@example.com"}]}`))
+		case r.URL.Path == "/v0/management/api-call" && r.Method == http.MethodPost:
+			var payload struct {
+				URL string `json:"url"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatalf("decode api-call payload: %v", err)
+			}
+			requestedURLs.append(payload.URL)
+			if strings.Contains(payload.URL, "format=credits") {
+				_, _ = w.Write([]byte(`{"status_code":426,"body":{"error":"Your client version 1.0.46 is too old. Please update to version 1.0.50"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status_code":429,"body":{"error":"Too Many Requests"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	db := newCodexInspectionTestStore(t)
+	managerCfg := newCodexInspectionManagerConfig(upstream.URL)
+	managerCfg.CodexInspection.TargetTypes = []string{model.CodexInspectionTargetXAI}
+	managerCfg.CodexInspection.TargetType = model.CodexInspectionTargetXAI
+	managerCfg.CodexInspection.XAIInferenceEnabled = false
+	managerCfg.CodexInspection.Retries = 2
+	managerCfg.CodexInspection.AutoActionMode = model.CodexInspectionAutoActionNone
+	if err := db.SaveManagerConfig(context.Background(), managerCfg); err != nil {
+		t.Fatalf("save manager config: %v", err)
+	}
+
+	detail, err := newCodexInspectionTestService(t, db).Run(context.Background(), RunRequest{TriggerType: "manual"})
+	if err != nil {
+		t.Fatalf("run xAI weekly 426 vs monthly 429: %v", err)
+	}
+	if len(detail.Results) != 1 {
+		t.Fatalf("results = %#v", detail.Results)
+	}
+	item := detail.Results[0]
+	if item.ErrorKind != "client_outdated" || item.Action != "keep" || item.StatusCode == nil || *item.StatusCode != http.StatusUpgradeRequired {
+		t.Fatalf("weekly 426 vs monthly 429 result = %#v, want client_outdated/keep/426", item)
+	}
+	if got := len(requestedURLs.snapshot()); got != 2 {
+		t.Fatalf("request count = %d, want 2 (0 retries because weekly 426 takes precedence over monthly 429)", got)
+	}
+}
+
 func TestRunXAIInferenceHTTP426ReportsSanitizedConflictsWithoutLeakingSecrets(t *testing.T) {
 	var inferenceCalls synchronizedCounter
 	var mutationCount synchronizedCounter
@@ -6756,6 +6906,311 @@ func TestRunXAIInferenceHTTP426ReportsSanitizedConflictsWithoutLeakingSecrets(t 
 	for _, secret := range []string{"secret-should-never-leak", "sk-leak"} {
 		if strings.Contains(serializedText, secret) {
 			t.Fatalf("serialized result/logs leaked secret %q: %s", secret, serializedText)
+		}
+	}
+}
+
+func TestRunXAIHTTP426ObeysExternalSavedCredentialGate(t *testing.T) {
+	t.Run("routes all outbound calls through gate without bypassing for conflict header diagnostics", func(t *testing.T) {
+		var ungatedHits atomic.Int32
+		ungated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ungatedHits.Add(1)
+			http.Error(w, "ungated endpoint must never be called", http.StatusInternalServerError)
+		}))
+		t.Cleanup(ungated.Close)
+
+		var authFilesHits atomic.Int32
+		var apiCallHits atomic.Int32
+		var observedStatuses []int
+		var statusMu sync.Mutex
+		gated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Authorization"); got != "Bearer gated-secret-key" {
+				t.Errorf("request %s %s Authorization = %q, want Bearer gated-secret-key", r.Method, r.URL.Path, got)
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			switch {
+			case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
+				authFilesHits.Add(1)
+				_, _ = w.Write([]byte(`{"files":[{"name":"xai-gated-426.json","auth_index":"xai-gated-1","provider":"xai","auth_kind":"oauth","account":"gated@example.com","headers":{"x-grok-client-version":"0.2.93","Authorization":"Bearer auth-file-secret"}}]}`))
+			case r.URL.Path == "/v8/management/requests/api-call" && r.Method == http.MethodPost:
+				apiCallHits.Add(1)
+				_, _ = w.Write([]byte(`{"status_code":426,"body":{"error":"Your client version 0.2.93 is too old. Please update to version 1.0.50"}}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(gated.Close)
+
+		db := newCodexInspectionTestStore(t)
+		managerCfg := newCodexInspectionManagerConfig(ungated.URL)
+		managerCfg.CPAConnection.ManagementKey = "ungated-key"
+		managerCfg.CodexInspection.TargetTypes = []string{model.CodexInspectionTargetXAI}
+		managerCfg.CodexInspection.TargetType = model.CodexInspectionTargetXAI
+		managerCfg.CodexInspection.XAIInferenceEnabled = false
+		managerCfg.CodexInspection.Retries = 2
+		managerCfg.CodexInspection.AutoActionMode = model.CodexInspectionAutoActionNone
+		if err := db.SaveManagerConfig(context.Background(), managerCfg); err != nil {
+			t.Fatalf("save manager config: %v", err)
+		}
+
+		var gateCalls atomic.Int32
+		gatedCtx := cpa.WithExternalSavedCredentialGate(context.Background(), func(
+			ctx context.Context,
+			call func(requestCtx context.Context, target cpa.ExternalSavedCredentialTarget) error,
+		) error {
+			gateCalls.Add(1)
+			obsCtx := cpa.WithExternalHeaderObserver(ctx, func(statusCode int, _ bool) {
+				statusMu.Lock()
+				observedStatuses = append(observedStatuses, statusCode)
+				statusMu.Unlock()
+			})
+			return call(obsCtx, cpa.ExternalSavedCredentialTarget{
+				BaseURL:       gated.URL,
+				ManagementKey: "gated-secret-key",
+			})
+		})
+
+		detail, err := newCodexInspectionTestService(t, db).Run(gatedCtx, RunRequest{TriggerType: "manual"})
+		if err != nil {
+			t.Fatalf("gated xAI 426 run failed: %v", err)
+		}
+		if ungatedHits.Load() != 0 {
+			t.Fatalf("ungated CPA endpoint received %d requests, want 0", ungatedHits.Load())
+		}
+		if authFilesHits.Load() != 1 {
+			t.Fatalf("gated auth-files requests = %d, want 1 (conflict inspection must not issue extra auth-file reads)", authFilesHits.Load())
+		}
+		if apiCallHits.Load() != 2 {
+			t.Fatalf("gated api-call requests = %d, want 2 (weekly + monthly billing only)", apiCallHits.Load())
+		}
+		if gateCalls.Load() != 3 {
+			t.Fatalf("gate invocations = %d, want 3 (1 auth-files + 2 billing api-calls)", gateCalls.Load())
+		}
+		statusMu.Lock()
+		observedCount := len(observedStatuses)
+		statusMu.Unlock()
+		if observedCount != 3 {
+			t.Fatalf("observed response statuses = %d, want 3", observedCount)
+		}
+		if len(detail.Results) != 1 {
+			t.Fatalf("results = %#v", detail.Results)
+		}
+		item := detail.Results[0]
+		if item.ErrorKind != "client_outdated" || item.Action != "keep" {
+			t.Fatalf("gated result = %#v", item)
+		}
+		for _, expected := range []string{
+			"stage=billing_weekly",
+			"clientVersion=1.0.46",
+			"requiredMinVersion=1.0.50",
+			"customAuthHeaders=x-grok-client-version:0.2.93",
+		} {
+			if !strings.Contains(item.ErrorDetail, expected) {
+				t.Fatalf("ErrorDetail %q missing %q", item.ErrorDetail, expected)
+			}
+		}
+		if strings.Contains(item.ErrorDetail, "auth-file-secret") || strings.Contains(item.ErrorDetail, "gated-secret-key") {
+			t.Fatalf("gated ErrorDetail leaked secret: %q", item.ErrorDetail)
+		}
+	})
+
+	controlErrors := []struct {
+		name string
+		err  error
+	}{
+		{"ErrExternalRejectionUnavailable", cpa.ErrExternalRejectionUnavailable},
+		{"ErrManagementRejected", cpa.ErrManagementRejected},
+		{"ErrExternalTargetMoved", cpa.ErrExternalTargetMoved},
+	}
+
+	type gateFailureScenario struct {
+		name              string
+		stage             string
+		wantOfficialMeHit int32
+		wantInferenceHit  int32
+		wantGateCalls     int32
+	}
+	scenarios := []gateFailureScenario{
+		{
+			name:              "weekly_healthy_monthly_fails",
+			stage:             "billing_monthly",
+			wantOfficialMeHit: 0,
+			wantInferenceHit:  0,
+			wantGateCalls:     3,
+		},
+		{
+			name:              "monthly_healthy_weekly_fails",
+			stage:             "billing_weekly",
+			wantOfficialMeHit: 0,
+			wantInferenceHit:  0,
+			wantGateCalls:     3,
+		},
+		{
+			name:              "official_api_health_fails",
+			stage:             "official_api",
+			wantOfficialMeHit: 0,
+			wantInferenceHit:  0,
+			wantGateCalls:     4,
+		},
+		{
+			name:              "inference_fails",
+			stage:             "inference",
+			wantOfficialMeHit: 0,
+			wantInferenceHit:  0,
+			wantGateCalls:     4,
+		},
+	}
+
+	for _, tcErr := range controlErrors {
+		for _, scenario := range scenarios {
+			t.Run(tcErr.name+"/"+scenario.name, func(t *testing.T) {
+				var weeklyHits atomic.Int32
+				var monthlyHits atomic.Int32
+				var officialMeHits atomic.Int32
+				var inferenceHits atomic.Int32
+
+				gated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+						_, _ = w.Write([]byte(`{"files":[{"name":"xai-gate-ctrl.json","auth_index":"xai-gate-1","provider":"xai","auth_kind":"oauth","account":"gate@example.com"}]}`))
+					case r.URL.Path == "/v0/management/api-call" && r.Method == http.MethodPost:
+						var payload struct {
+							URL string `json:"url"`
+						}
+						if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+							t.Fatalf("decode api-call payload: %v", err)
+						}
+						switch {
+						case strings.Contains(payload.URL, "format=credits"):
+							weeklyHits.Add(1)
+							if scenario.stage == "billing_weekly" && errors.Is(tcErr.err, cpa.ErrManagementRejected) {
+								http.Error(w, "unauthorized", http.StatusUnauthorized)
+								return
+							}
+							if scenario.stage == "official_api" {
+								_, _ = w.Write([]byte(`{"status_code":403,"body":{"error":"Access denied"}}`))
+								return
+							}
+							_, _ = w.Write([]byte(`{"status_code":200,"body":{"config":{"credit_usage_percent":10,"current_period":{"end":"2026-07-22T00:00:00Z"}}}}`))
+						case strings.Contains(payload.URL, "/billing"):
+							monthlyHits.Add(1)
+							if scenario.stage == "billing_monthly" && errors.Is(tcErr.err, cpa.ErrManagementRejected) {
+								http.Error(w, "unauthorized", http.StatusUnauthorized)
+								return
+							}
+							if scenario.stage == "official_api" {
+								_, _ = w.Write([]byte(`{"status_code":403,"body":{"error":"Access denied"}}`))
+								return
+							}
+							_, _ = w.Write([]byte(`{"status_code":200,"body":{"config":{"monthly_limit":10000,"used":1000,"billing_period_end":"2026-08-01T00:00:00Z"}}}}`))
+						case payload.URL == xaiOfficialAPIMeURL:
+							officialMeHits.Add(1)
+							if scenario.stage == "official_api" && errors.Is(tcErr.err, cpa.ErrManagementRejected) {
+								http.Error(w, "unauthorized", http.StatusUnauthorized)
+								return
+							}
+							t.Errorf("unexpected /v1/me call in scenario %s/%s", tcErr.name, scenario.name)
+							http.Error(w, "unexpected /v1/me", http.StatusInternalServerError)
+						case strings.HasSuffix(payload.URL, "/responses"):
+							inferenceHits.Add(1)
+							if scenario.stage == "inference" && errors.Is(tcErr.err, cpa.ErrManagementRejected) {
+								http.Error(w, "unauthorized", http.StatusUnauthorized)
+								return
+							}
+							t.Errorf("unexpected inference call in scenario %s/%s", tcErr.name, scenario.name)
+							http.Error(w, "unexpected inference", http.StatusInternalServerError)
+						default:
+							t.Errorf("unexpected URL %q", payload.URL)
+							http.NotFound(w, r)
+						}
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				t.Cleanup(gated.Close)
+
+				db := newCodexInspectionTestStore(t)
+				managerCfg := newCodexInspectionManagerConfig(gated.URL)
+				managerCfg.CodexInspection.TargetTypes = []string{model.CodexInspectionTargetXAI}
+				managerCfg.CodexInspection.TargetType = model.CodexInspectionTargetXAI
+				managerCfg.CodexInspection.XAIInferenceEnabled = true
+				managerCfg.CodexInspection.Retries = 2
+				managerCfg.CodexInspection.AutoActionMode = model.CodexInspectionAutoActionNone
+				if err := db.SaveManagerConfig(context.Background(), managerCfg); err != nil {
+					t.Fatalf("save manager config: %v", err)
+				}
+
+				var gateCalls atomic.Int32
+				gatedCtx := cpa.WithExternalSavedCredentialGate(context.Background(), func(
+					ctx context.Context,
+					call func(requestCtx context.Context, target cpa.ExternalSavedCredentialTarget) error,
+				) error {
+					n := gateCalls.Add(1)
+					// For ErrManagementRejected, let the call reach the gated server so HTTP 401 -> ErrManagementRejected is exercised end-to-end.
+					if !errors.Is(tcErr.err, cpa.ErrManagementRejected) && n > 1 {
+						_, hasDeadline := ctx.Deadline()
+						switch scenario.stage {
+						case "billing_weekly":
+							if !hasDeadline {
+								return tcErr.err
+							}
+						case "billing_monthly":
+							if hasDeadline {
+								return tcErr.err
+							}
+						case "official_api", "inference":
+							if n == 4 {
+								return tcErr.err
+							}
+						}
+					}
+					return call(ctx, cpa.ExternalSavedCredentialTarget{
+						BaseURL:       gated.URL,
+						ManagementKey: "gated-secret-key",
+					})
+				})
+
+				detail, err := newCodexInspectionTestService(t, db).Run(gatedCtx, RunRequest{TriggerType: "manual"})
+				if !errors.Is(err, tcErr.err) {
+					t.Fatalf("gated run err = %v, want %v", err, tcErr.err)
+				}
+				if detail.Run.Status != model.CodexInspectionStatusFailed {
+					t.Fatalf("run status = %q, want %q", detail.Run.Status, model.CodexInspectionStatusFailed)
+				}
+				if got := gateCalls.Load(); got != scenario.wantGateCalls {
+					t.Fatalf("gate calls = %d, want %d (0 retries and 0 follow-up stages)", got, scenario.wantGateCalls)
+				}
+				if errors.Is(tcErr.err, cpa.ErrManagementRejected) {
+					if scenario.stage == "official_api" {
+						if got := officialMeHits.Load(); got != 1 {
+							t.Fatalf("/v1/me hits = %d, want 1", got)
+						}
+					} else if got := officialMeHits.Load(); got != 0 {
+						t.Fatalf("unexpected /v1/me hits = %d, want 0", got)
+					}
+					if scenario.stage == "inference" {
+						if got := inferenceHits.Load(); got != 1 {
+							t.Fatalf("inference hits = %d, want 1", got)
+						}
+					} else if got := inferenceHits.Load(); got != 0 {
+						t.Fatalf("unexpected inference hits = %d, want 0", got)
+					}
+				} else {
+					if got := officialMeHits.Load(); got != scenario.wantOfficialMeHit {
+						t.Fatalf("/v1/me hits = %d, want %d", got, scenario.wantOfficialMeHit)
+					}
+					if got := inferenceHits.Load(); got != scenario.wantInferenceHit {
+						t.Fatalf("inference hits = %d, want %d", got, scenario.wantInferenceHit)
+					}
+				}
+				if scenario.stage == "billing_monthly" && weeklyHits.Load() != 1 {
+					t.Fatalf("expected healthy weekly sibling call = 1, got %d", weeklyHits.Load())
+				}
+				if scenario.stage == "billing_weekly" && monthlyHits.Load() != 1 {
+					t.Fatalf("expected healthy monthly sibling call = 1, got %d", monthlyHits.Load())
+				}
+			})
 		}
 	}
 }
@@ -6933,4 +7388,126 @@ func newCodexInspectionTestService(t *testing.T, db *store.Store) *Service {
 	collectorService := collector.New(manager)
 	managerCfg := managerconfigsvc.New(cfg, db, collectorService)
 	return New(db, managerCfg, &http.Client{})
+}
+
+type blockingFinalizeCodexInspectionRepository struct {
+	codexinspectionrepo.Repository
+	enteredFinalize chan struct{}
+	allowFinalize   chan struct{}
+	finalizeDone    atomic.Bool
+	enterOnce       sync.Once
+}
+
+func (r *blockingFinalizeCodexInspectionRepository) FinalizeRun(
+	ctx context.Context,
+	run model.CodexInspectionRun,
+	ownerID string,
+	log *model.CodexInspectionLog,
+) error {
+	if r.enteredFinalize != nil {
+		r.enterOnce.Do(func() { close(r.enteredFinalize) })
+	}
+	if r.allowFinalize != nil {
+		<-r.allowFinalize
+	}
+	err := r.Repository.FinalizeRun(ctx, run, ownerID, log)
+	r.finalizeDone.Store(true)
+	return err
+}
+
+func TestManualCodexInspectionRunFencesThroughFinalSQLiteWriteAndBlocksUnderTrialHold(t *testing.T) {
+	t.Cleanup(func() {
+		middleware.SetProcessTrialHoldGate(nil)
+	})
+	gate := middleware.NewTrialHoldGate(false, "")
+	middleware.SetProcessTrialHoldGate(gate)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v0/management/auth-files" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"files":[]}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(upstream.Close)
+
+	db := newCodexInspectionTestStore(t)
+	if err := db.SaveManagerConfig(context.Background(), newCodexInspectionManagerConfig(upstream.URL)); err != nil {
+		t.Fatalf("save manager config: %v", err)
+	}
+	blockingRepo := &blockingFinalizeCodexInspectionRepository{
+		Repository:      db.CodexInspections,
+		enteredFinalize: make(chan struct{}),
+		allowFinalize:   make(chan struct{}),
+	}
+	db.CodexInspections = blockingRepo
+	service := newCodexInspectionTestService(t, db)
+
+	// Start a manual detached run and immediately cancel the caller's request context
+	// to simulate an HTTP handler that already returned 202 and closed its request scope.
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	detail, err := service.Start(reqCtx, RunRequest{
+		TriggerType: model.CodexInspectionTriggerManual,
+		TriggerKey:  "manual-detached-fence-test",
+	})
+	if err != nil {
+		cancelReq()
+		t.Fatalf("start manual codex inspection: %v", err)
+	}
+	cancelReq()
+
+	select {
+	case <-blockingRepo.enteredFinalize:
+	case <-time.After(3 * time.Second):
+		t.Fatal("manual codex inspection run did not reach FinalizeRun")
+	}
+
+	// Engage TrialHold while runTask is inside its final SQLite FinalizeRun write.
+	middleware.EngageProcessTrialHold()
+	drainDone := make(chan error, 1)
+	go func() {
+		drainDone <- middleware.WaitOtherInflightMutations(context.Background())
+	}()
+
+	select {
+	case drainErr := <-drainDone:
+		t.Fatalf("WaitOtherInflightMutations returned before FinalizeRun completed: %v", drainErr)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(blockingRepo.allowFinalize)
+	select {
+	case drainErr := <-drainDone:
+		if drainErr != nil {
+			t.Fatalf("WaitOtherInflightMutations returned error: %v", drainErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for manual codex inspection final write drain")
+	}
+
+	if !blockingRepo.finalizeDone.Load() {
+		t.Fatal("expected FinalizeRun SQLite write to complete before WaitOtherInflightMutations returned")
+	}
+	if _, active := service.ActiveRunID(); active {
+		t.Fatal("expected ActiveRunID to be cleared before WaitOtherInflightMutations returned")
+	}
+	persisted, found, err := db.GetCodexInspectionRun(context.Background(), detail.Run.ID)
+	if err != nil || !found || persisted.Status != model.CodexInspectionStatusCompleted {
+		t.Fatalf("expected completed run persisted before drain returned, found=%t status=%q err=%v", found, persisted.Status, err)
+	}
+
+	// While TrialHold remains active, manual Start, Recover, CancelRun, and ExecuteManualActions fail closed with ErrTrialHoldActive.
+	if _, err := service.Start(context.Background(), RunRequest{TriggerType: model.CodexInspectionTriggerManual}); !errors.Is(err, ErrTrialHoldActive) {
+		t.Fatalf("expected Start under TrialHold to return ErrTrialHoldActive, got %v", err)
+	}
+	if err := service.Recover(context.Background()); !errors.Is(err, ErrTrialHoldActive) {
+		t.Fatalf("expected Recover under TrialHold to return ErrTrialHoldActive, got %v", err)
+	}
+	if _, err := service.CancelRun(context.Background(), detail.Run.ID); !errors.Is(err, ErrTrialHoldActive) {
+		t.Fatalf("expected CancelRun under TrialHold to return ErrTrialHoldActive, got %v", err)
+	}
+	if _, err := service.ExecuteManualActions(context.Background(), detail.Run.ID, ExecuteActionsRequest{}); !errors.Is(err, ErrTrialHoldActive) {
+		t.Fatalf("expected ExecuteManualActions under TrialHold to return ErrTrialHoldActive, got %v", err)
+	}
 }

@@ -2,11 +2,12 @@
 
 <!-- What changed and why. Keep it short, 2-4 lines. -->
 
-> Community and 1.x maintenance PRs must target `dev`. Approved v2 implementation
-> PRs target `v2`, and parallel Gateway Governance integration PRs target
-> `v2-governance`. Repository automation retargets other pull requests to `dev`;
-> this can change the diff and make existing review comments outdated. `main`
-> accepts only a promotion PR whose source is this repository's `dev` branch.
+> Community and 1.x maintenance PRs must target `dev` (or `maint/1.14` for
+> 1.14.x maintenance backports). Approved v2 implementation PRs target `v2`, and
+> parallel Gateway Governance integration PRs target `v2-governance`. Repository
+> automation retargets other pull requests to `dev`; this can change the diff
+> and make existing review comments outdated. `main` accepts only a promotion PR
+> whose source is this repository's `dev` branch.
 
 ## Scope
 
@@ -29,7 +30,8 @@
 
 ## User Impact
 
-<!-- What users will notice. Use "No user-facing behavior change" if applicable. -->
+<!-- What users will notice. Use "No user-facing behavior change" if applicable.
+For UI changes, list every visible change (radius, colour, shadow, height, spacing, font weight) in light and dark themes; see docs/development/ui-design-system.md. -->
 
 ## Compatibility / Runtime Notes
 
@@ -55,6 +57,7 @@ Rollback notes:
 
 - [ ] Type check
 - [ ] Lint
+- [ ] Design token check (`npm run check:design-tokens`)
 - [ ] Tests
 - [ ] Build
 - [ ] Manual UI check
@@ -73,15 +76,14 @@ Commands / evidence:
 
 ## Docs
 
-- [ ] README / README_CN updated for user-visible capabilities
-- [ ] Linked `cpamp-hq/docs` PR (1.x → `main`, v2 → `next`)
+User documentation lives in [cpamp-hq/docs](https://github.com/cpamp-hq/docs) (1.x on `main`, v2 on `next`); this repository no longer builds a docs site.
+
+- [ ] README / README_CN / README_JA updated for user-visible capabilities
+- [ ] Linked the `cpamp-hq/docs` PR (1.x → `main`, v2 → `next`), or state why it is not needed
 - [ ] Release notes needed
 - [ ] Not needed — explanation included below
 
-Docs decision:
-
-Link the [`cpamp-hq/docs`](https://github.com/cpamp-hq/docs) PR (1.x → `main`,
-v2 → `next`) or state not needed.
+Docs decision / `cpamp-hq/docs` PR:
 
 ## Related
 

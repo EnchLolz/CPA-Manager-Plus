@@ -2,26 +2,23 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { generateReleaseInfo } from './generate-release-info.mjs';
+import { generateReleaseInfo, validateReleaseMetadata } from './generate-release-info.mjs';
+import { assertSupportedVersion, assertV2Rehearsal, compareVersions } from './update-contract.mjs';
+import { assertV2ReleaseSource, v2ReleaseLinePolicy } from './release-line-policy.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const repositoryUrl = 'https://github.com/seakee/CPA-Manager-Plus';
+const repositoryUrl = 'https://github.com/cpamp-hq/cpamp';
+const githubIssuesUrl = `${repositoryUrl}/issues`;
+const telegramGroupUrl = 'https://t.me/cpa_mp';
+const qqGroupUrl = 'https://qm.qq.com/q/p75iBd47Xc';
+const relativeNoteLinkPattern = /\]\(\.\/?[^)]*release-notes/;
 const maximumTelegramCharacters = 3500;
+const aboveFoldFeedbackMinTag = 'v2.0.0-beta.5';
+const maximumAboveFoldVisibleLines = 25;
 const prereleaseIdentifier = String.raw`(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)`;
 const releaseTagPattern = new RegExp(
   String.raw`^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(${prereleaseIdentifier}(?:\.${prereleaseIdentifier})*))?$`
 );
-export const v114MaintenanceTagPattern = /^v1\.14\.(0|[1-9]\d*)$/;
-const authorizedMaintenanceRefs = new Set([
-  'origin/maint/1.14',
-  'refs/remotes/origin/maint/1.14',
-  'refs/heads/maint/1.14',
-]);
-const authorizedMainRefs = new Set([
-  'origin/main',
-  'refs/remotes/origin/main',
-  'refs/heads/main',
-]);
 const htmlEntityPattern = /&(?:amp|lt|gt|quot|#[0-9]+|#[xX][0-9A-Fa-f]+);/y;
 
 const runGit = (args) =>
@@ -31,9 +28,10 @@ const runGit = (args) =>
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
 
-const releasePaths = (tag) => ({
+const releasePaths = (tag, { includeJapanese = false } = {}) => ({
   chinese: `docs/release-notes/${tag}-zh.md`,
   english: `docs/release-notes/${tag}-en.md`,
+  ...(includeJapanese ? { japanese: `docs/release-notes/${tag}-ja.md` } : {}),
   telegram: `docs/release-posts/${tag}-telegram.html`,
 });
 
@@ -75,7 +73,7 @@ export const validateTelegramHtml = (body) => {
   if (Array.from(body).length > maximumTelegramCharacters) {
     fail(`Telegram release post exceeds ${maximumTelegramCharacters} characters`);
   }
-  if (body.includes('发布截图') || /CPA-Manager-Plus\s*\[/.test(body)) {
+  if (body.includes('发布截图') || /(?:CPA-Manager-Plus|CPAMP)\s*\[/.test(body)) {
     fail('Telegram release post contains Markdown-only release sections');
   }
 
@@ -126,32 +124,146 @@ export const validateTelegramHtml = (body) => {
   return { characters: Array.from(body).length };
 };
 
-export const validateReleaseNotes = ({ tag, chinese, english }) => {
+const extractAboveFoldVisibleHeader = (markdown) => {
+  const withoutComments = String(markdown || '').replace(/<!--[\s\S]*?-->/g, '');
+  const lines = withoutComments.replace(/\r\n?/g, '\n').split('\n');
+  const visible = [];
+  for (const line of lines) {
+    if (/<details\b/i.test(line) || /^\s*(?:```|~~~)/.test(line)) break;
+    visible.push(line);
+    if (visible.length >= maximumAboveFoldVisibleLines) break;
+  }
+  return visible.join('\n');
+};
+
+const assertAboveFoldFeedbackLinks = ({ languageLabel, markdown, requiredLinks }) => {
+  const header = extractAboveFoldVisibleHeader(markdown);
+  for (const { label, url } of requiredLinks) {
+    if (!header.includes(url)) {
+      fail(
+        `${languageLabel} release notes must place ${label} (${url}) within the first ${maximumAboveFoldVisibleLines} visible lines (before any <details> or code block) so GitHub Releases does not fold it`
+      );
+    }
+  }
+};
+
+export const validateReleaseNotes = ({
+  tag,
+  chinese,
+  english,
+  japanese,
+  enforceFeedbackChannels = false,
+}) => {
   parseReleaseTag(tag);
   if (typeof chinese !== 'string' || chinese.trim() === '') fail('Chinese release notes are empty');
   if (typeof english !== 'string' || english.trim() === '') fail('English release notes are empty');
+  const hasJapanese = japanese !== undefined;
+  if (hasJapanese && (typeof japanese !== 'string' || japanese.trim() === '')) {
+    fail('Japanese release notes are empty');
+  }
 
-  const englishLink = expectedLanguageLink(tag, 'en');
   const chineseLink = expectedLanguageLink(tag, 'zh');
+  const englishLink = expectedLanguageLink(tag, 'en');
   if (!chinese.includes(englishLink)) fail(`Chinese release notes must link to ${englishLink}`);
   if (!english.includes(chineseLink)) fail(`English release notes must link to ${chineseLink}`);
-  if (/\]\(\.\/?[^)]*release-notes/.test(chinese) || /\]\(\.\/?[^)]*release-notes/.test(english)) {
+  if (
+    relativeNoteLinkPattern.test(chinese) ||
+    relativeNoteLinkPattern.test(english) ||
+    (hasJapanese && relativeNoteLinkPattern.test(japanese))
+  ) {
     fail('Release note language links must be tag-pinned GitHub blob URLs');
+  }
+
+  if (hasJapanese) {
+    const japaneseLink = expectedLanguageLink(tag, 'ja');
+    if (!chinese.includes(japaneseLink)) fail(`Chinese release notes must link to ${japaneseLink}`);
+    if (!english.includes(japaneseLink)) fail(`English release notes must link to ${japaneseLink}`);
+    if (!japanese.includes(chineseLink)) fail(`Japanese release notes must link to ${chineseLink}`);
+    if (!japanese.includes(englishLink)) fail(`Japanese release notes must link to ${englishLink}`);
+  }
+
+  if (enforceFeedbackChannels) {
+    const prohibitedNonChineseFeedbackPattern =
+      /https?:\/\/(?:t\.me|telegram\.me|qm\.qq\.com)(?:\/|$)/i;
+    if (!chinese.includes(githubIssuesUrl)) {
+      fail(`Chinese release notes must include GitHub Issues feedback link ${githubIssuesUrl}`);
+    }
+    if (!chinese.includes(telegramGroupUrl)) {
+      fail(`Chinese release notes must include Telegram group feedback link ${telegramGroupUrl}`);
+    }
+    if (!chinese.includes(qqGroupUrl)) {
+      fail(`Chinese release notes must include QQ group feedback link ${qqGroupUrl}`);
+    }
+    if (!english.includes(githubIssuesUrl)) {
+      fail(`English release notes must include GitHub Issues feedback link ${githubIssuesUrl}`);
+    }
+    if (
+      english.includes(telegramGroupUrl) ||
+      english.includes(qqGroupUrl) ||
+      prohibitedNonChineseFeedbackPattern.test(english)
+    ) {
+      fail('English release notes must not include Chinese-only Telegram or QQ group links');
+    }
+    if (hasJapanese) {
+      if (!japanese.includes(githubIssuesUrl)) {
+        fail(`Japanese release notes must include GitHub Issues feedback link ${githubIssuesUrl}`);
+      }
+      if (
+        japanese.includes(telegramGroupUrl) ||
+        japanese.includes(qqGroupUrl) ||
+        prohibitedNonChineseFeedbackPattern.test(japanese)
+      ) {
+        fail('Japanese release notes must not include Chinese-only Telegram or QQ group links');
+      }
+    }
+    if (compareVersions(tag, aboveFoldFeedbackMinTag) >= 0) {
+      assertAboveFoldFeedbackLinks({
+        languageLabel: 'Chinese',
+        markdown: chinese,
+        requiredLinks: [
+          { label: 'GitHub Issues feedback link', url: githubIssuesUrl },
+          { label: 'Telegram group feedback link', url: telegramGroupUrl },
+          { label: 'QQ group feedback link', url: qqGroupUrl },
+        ],
+      });
+      assertAboveFoldFeedbackLinks({
+        languageLabel: 'English',
+        markdown: english,
+        requiredLinks: [{ label: 'GitHub Issues feedback link', url: githubIssuesUrl }],
+      });
+      if (hasJapanese) {
+        assertAboveFoldFeedbackLinks({
+          languageLabel: 'Japanese',
+          markdown: japanese,
+          requiredLinks: [{ label: 'GitHub Issues feedback link', url: githubIssuesUrl }],
+        });
+      }
+    }
   }
 
   return {
     chineseCharacters: Array.from(chinese).length,
     englishCharacters: Array.from(english).length,
+    ...(hasJapanese ? { japaneseCharacters: Array.from(japanese).length } : {}),
   };
 };
 
 export const validateReleaseContent = ({
   tag,
+  dryRun = false,
+  allowV2Beta = false,
+  allowV2ChannelDryRun = false,
+  allowEphemeralSlotKey = false,
   readFile = (filePath) => readFileSync(filePath, 'utf8'),
   fileExists = (filePath) => existsSync(filePath),
 }) => {
   parseReleaseTag(tag);
-  const paths = releasePaths(tag);
+  const options = { dryRun, allowV2Beta, allowV2ChannelDryRun, allowEphemeralSlotKey };
+  assertV2Rehearsal(tag, options);
+  const version = assertSupportedVersion(tag, options);
+  const isV2 = version.core[0] === '2';
+  const japanesePath = `docs/release-notes/${tag}-ja.md`;
+  const paths = releasePaths(tag, { includeJapanese: isV2 });
   const missing = Object.values(paths).filter(
     (relativePath) => !fileExists(path.resolve(repoRoot, relativePath))
   );
@@ -159,11 +271,20 @@ export const validateReleaseContent = ({
 
   const chinese = readFile(path.resolve(repoRoot, paths.chinese));
   const english = readFile(path.resolve(repoRoot, paths.english));
+  const hasJapanese = isV2 || fileExists(path.resolve(repoRoot, japanesePath));
+  const japanese = hasJapanese ? readFile(path.resolve(repoRoot, japanesePath)) : undefined;
   const telegram = readFile(path.resolve(repoRoot, paths.telegram));
-  generateReleaseInfo(tag, '0'.repeat(40), chinese);
+  if (isV2) validateReleaseMetadata(tag, chinese, options);
+  else generateReleaseInfo(tag, '0'.repeat(40), chinese);
   return {
-    paths,
-    notes: validateReleaseNotes({ tag, chinese, english }),
+    paths: hasJapanese && !isV2 ? { ...paths, japanese: japanesePath } : paths,
+    notes: validateReleaseNotes({
+      tag,
+      chinese,
+      english,
+      ...(japanese !== undefined ? { japanese } : {}),
+      enforceFeedbackChannels: isV2,
+    }),
     telegram: validateTelegramHtml(telegram),
   };
 };
@@ -171,9 +292,9 @@ export const validateReleaseContent = ({
 const normalizeChangedPath = (filePath) =>
   filePath.replace(/\r$/, '').replaceAll('\\', '/').replace(/^\.\//, '');
 
-const releaseTagFromPath = (filePath) => {
+export const releaseTagFromPath = (filePath) => {
   const normalizedPath = normalizeChangedPath(filePath);
-  const noteMatch = /^docs\/release-notes\/(.+)-(?:zh|en)\.md$/.exec(normalizedPath);
+  const noteMatch = /^docs\/release-notes\/(.+)-(?:zh|en|ja)\.md$/.exec(normalizedPath);
   if (noteMatch) return noteMatch[1];
   const postMatch = /^docs\/release-posts\/(.+)-telegram\.html$/.exec(normalizedPath);
   if (postMatch) return postMatch[1];
@@ -186,7 +307,14 @@ const releaseTagFromPath = (filePath) => {
   return null;
 };
 
-export const validateChangedReleaseContent = ({ changedFiles, readFile, fileExists }) => {
+export const validateChangedReleaseContent = ({
+  changedFiles,
+  readFile,
+  fileExists,
+  dryRun = false,
+  allowV2Beta = false,
+  allowV2ChannelDryRun = false,
+}) => {
   const tags = [
     ...new Set(
       changedFiles
@@ -201,6 +329,9 @@ export const validateChangedReleaseContent = ({ changedFiles, readFile, fileExis
     releases: tags.map((tag) =>
       validateReleaseContent({
         tag,
+        dryRun,
+        allowV2Beta,
+        allowV2ChannelDryRun,
         ...(readFile ? { readFile } : {}),
         ...(fileExists ? { fileExists } : {}),
       })
@@ -226,78 +357,50 @@ const changedNames = (git, base, commit) =>
       return { status, path: fileParts.join('\t') };
     });
 
-const isAncestor = (git, ancestor, descendant) => {
-  try {
-    git(['merge-base', '--is-ancestor', ancestor, descendant]);
-    return true;
-  } catch (error) {
-    if (
-      error?.status === 1 ||
-      (error?.status === undefined && /not an ancestor/i.test(error?.message || ''))
-    ) {
-      return false;
-    }
-    throw error;
-  }
-};
-
 export const validateReleaseTopology = ({
   tag,
   sha,
   mainRef = 'origin/main',
   devRef = 'origin/dev',
-  maintenanceRef = '',
+  v2Ref,
+  allowV2Ancestor = false,
+  dryRun = false,
+  allowV2Beta = false,
+  allowV2ChannelDryRun = false,
+  allowEphemeralSlotKey = false,
   requireTagRef = true,
   git = runGit,
 }) => {
   parseReleaseTag(tag);
+  const options = { dryRun, allowV2Beta, allowV2ChannelDryRun, allowEphemeralSlotKey };
+  assertV2Rehearsal(tag, options);
+  const version = assertSupportedVersion(tag, options);
   const candidateSha = sha || resolveCommit(git, 'HEAD');
-
-  if (maintenanceRef) {
-    if (!v114MaintenanceTagPattern.test(tag)) {
-      fail(
-        `Maintenance source ${maintenanceRef} is only authorized for canonical stable v1.14.z tags; received ${tag}`
-      );
+  if (version.core[0] === '2') {
+    if (!dryRun && requireTagRef && resolveCommit(git, `refs/tags/${tag}`) !== candidateSha) {
+      fail(`Tag ${tag} does not point to the candidate release commit ${candidateSha}`);
     }
-    if (!authorizedMaintenanceRefs.has(maintenanceRef)) {
-      fail(
-        `Unauthorized maintenance source ref: ${maintenanceRef}; expected origin/maint/1.14`
-      );
-    }
-    if (!authorizedMainRefs.has(mainRef)) {
-      fail(`Unauthorized main ref for maintenance topology check: ${mainRef || '<empty>'}`);
-    }
-    const maintenanceSha = resolveCommit(git, maintenanceRef);
-    const mainSha = resolveCommit(git, mainRef);
-    if (!requireTagRef) {
-      if (candidateSha !== maintenanceSha) {
-        fail(`Candidate ${candidateSha} is not the current ${maintenanceRef} ${maintenanceSha}`);
+    const sourceRef = assertV2ReleaseSource(tag, v2Ref || v2ReleaseLinePolicy(tag).sourceRef);
+    const sourceSha = resolveCommit(git, sourceRef);
+    if (allowV2Ancestor) {
+      try {
+        git(['merge-base', '--is-ancestor', candidateSha, sourceSha]);
+      } catch (error) {
+        fail(`Cannot verify candidate ${candidateSha} is an ancestor of ${sourceRef} ${sourceSha}: ${error.message}`);
       }
-    } else {
-      if (resolveCommit(git, `refs/tags/${tag}`) !== candidateSha) {
-        fail(`Tag ${tag} does not point to the candidate release commit ${candidateSha}`);
-      }
-      if (!isAncestor(git, candidateSha, maintenanceSha)) {
-        fail(
-          `Candidate ${candidateSha} is not an ancestor of ${maintenanceRef} (${maintenanceSha})`
-        );
-      }
+    } else if (candidateSha !== sourceSha) {
+      fail(`Candidate ${candidateSha} is not the current ${sourceRef} ${sourceSha}`);
     }
-    if (isAncestor(git, candidateSha, mainSha)) {
-      fail(
-        `Candidate ${candidateSha} is reachable from ${mainRef} (${mainSha}); pre-fork and fork-point releases must target ${mainRef}`
-      );
-    }
-    return {
+    // Binds the selected v2 ref's committed content without requiring 1.x
+    // dev/main two-parent promotion topology or package.json's 1.x version.
+    const content = validateReleaseContent({
       tag,
-      candidateSha,
-      maintenanceRef,
-      maintenanceSha,
-      mainRef,
-      mainSha,
-    };
+      ...options,
+      fileExists: () => true,
+      readFile: (filePath) => git(['show', `${candidateSha}:${path.relative(repoRoot, filePath)}`]),
+    });
+    return { tag, candidateSha, sourceRef, sourceSha, dryRun: Boolean(dryRun), content };
   }
-
   const mainSha = resolveCommit(git, mainRef);
   const devSha = resolveCommit(git, devRef);
 
@@ -321,9 +424,13 @@ export const validateReleaseTopology = ({
   const devParents = commitParents(git, devSha);
   if (devParents.length !== 2) fail(`Current dev ${devSha} must be the release PR merge commit`);
 
-  const expected = releasePaths(tag);
-  const expectedFiles = new Set(Object.values(expected));
   const changes = changedNames(git, devParents[0], devSha);
+  const includeJapanese = changes.some(
+    ({ status, path: filePath }) =>
+      status === 'A' && filePath === `docs/release-notes/${tag}-ja.md`
+  );
+  const expected = releasePaths(tag, { includeJapanese });
+  const expectedFiles = new Set(Object.values(expected));
   const changedFiles = new Set(changes.map(({ path: filePath }) => filePath));
   const invalidChanges = changes.filter(
     ({ status, path: filePath }) => status !== 'A' || !expectedFiles.has(filePath)
@@ -351,18 +458,29 @@ export const validateReleaseTopology = ({
 };
 
 const parseArguments = (argv) => {
-  const options = { contentOnly: false, dryRun: false, changedContent: false, null: false };
+  const options = {
+    contentOnly: false,
+    dryRun: false,
+    allowV2ChannelDryRun: false,
+    changedContent: false,
+    null: false,
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === '--content-only') options.contentOnly = true;
     else if (argument === '--dry-run') options.dryRun = true;
+    else if (argument === '--allow-v2-beta') options.allowV2Beta = true;
+    else if (argument === '--allow-v2-channel-dry-run') options.allowV2ChannelDryRun = true;
+    else if (argument === '--allow-v2-ancestor') options.allowV2Ancestor = true;
     else if (argument === '--changed-content') options.changedContent = true;
     else if (argument === '--null') options.null = true;
     else if (argument.startsWith('--')) {
-      if (index + 1 >= argv.length) fail(`Missing value for argument: ${argument}`);
       const key = argument.slice(2).replace(/-([a-z])/g, (_, character) => character.toUpperCase());
       options[key] = argv[++index];
     } else fail(`Unknown release validation argument: ${argument}`);
+  }
+  if (options.allowV2ChannelDryRun && !options.dryRun) {
+    fail('--allow-v2-channel-dry-run requires --dry-run');
   }
   return options;
 };
@@ -373,21 +491,36 @@ const runCli = () => {
     if (options.changedContent) {
       const input = readFileSync(0, 'utf8');
       const changedFiles = input.split(options.null ? '\0' : /\r?\n/).filter(Boolean);
-      const content = validateChangedReleaseContent({ changedFiles });
+      const content = validateChangedReleaseContent({
+        changedFiles,
+        dryRun: options.dryRun,
+        allowV2Beta: options.allowV2Beta,
+        allowV2ChannelDryRun: options.allowV2ChannelDryRun,
+      });
       console.log(JSON.stringify({ ok: true, mode: 'changed-content', ...content }, null, 2));
       return;
     }
     if (options.null) fail('--null requires --changed-content');
     if (!options.tag) fail('--tag is required');
-    const content = validateReleaseContent({ tag: options.tag });
-    const topology = options.contentOnly
+    if (options.mode && !['notes', 'full'].includes(options.mode)) fail('--mode must be notes or full');
+    const content = validateReleaseContent({
+      tag: options.tag,
+      dryRun: options.dryRun,
+      allowV2Beta: options.allowV2Beta,
+      allowV2ChannelDryRun: options.allowV2ChannelDryRun,
+    });
+    const topology = options.contentOnly || options.mode === 'notes'
       ? null
       : validateReleaseTopology({
           tag: options.tag,
           sha: options.sha,
-          mainRef: options.mainRef ?? 'origin/main',
-          devRef: options.devRef ?? 'origin/dev',
-          maintenanceRef: options.maintenanceRef ?? '',
+          mainRef: options.mainRef || 'origin/main',
+          devRef: options.devRef || 'origin/dev',
+          v2Ref: options.v2Ref,
+          allowV2Ancestor: options.allowV2Ancestor === true,
+          dryRun: options.dryRun,
+          allowV2Beta: options.allowV2Beta,
+          allowV2ChannelDryRun: options.allowV2ChannelDryRun,
           requireTagRef: !options.dryRun,
         });
     console.log(

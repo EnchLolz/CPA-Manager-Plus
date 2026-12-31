@@ -13,6 +13,7 @@ export { ENC_PREFIX_V1, ENC_PREFIX_V2 };
 
 let cachedV1KeyBytes: Uint8Array | null = null;
 let cachedV2KeyBytes: Uint8Array | null = null;
+let cachedLegacyCPAMPV2KeyBytes: Uint8Array | null = null;
 
 function encodeText(text: string): Uint8Array {
   const encoder = new TextEncoder();
@@ -44,13 +45,27 @@ function getV2KeyBytes(): Uint8Array {
 
   try {
     const host = window.location.host;
-    cachedV2KeyBytes = encodeText(`${SECRET_SALT}|v2|${host}`);
+    cachedV2KeyBytes = encodeText(`${SECRET_SALT}|${host}`);
   } catch (error) {
     console.warn('V2 obfuscation fallback to simple key:', error);
-    cachedV2KeyBytes = encodeText(`${SECRET_SALT}|v2`);
+    cachedV2KeyBytes = encodeText(SECRET_SALT);
   }
 
   return cachedV2KeyBytes;
+}
+
+function getLegacyCPAMPV2KeyBytes(): Uint8Array {
+  if (cachedLegacyCPAMPV2KeyBytes) return cachedLegacyCPAMPV2KeyBytes;
+
+  try {
+    const host = window.location.host;
+    cachedLegacyCPAMPV2KeyBytes = encodeText(`${SECRET_SALT}|v2|${host}`);
+  } catch (error) {
+    console.warn('Legacy CPAMP V2 obfuscation fallback to simple key:', error);
+    cachedLegacyCPAMPV2KeyBytes = encodeText(`${SECRET_SALT}|v2`);
+  }
+
+  return cachedLegacyCPAMPV2KeyBytes;
 }
 
 function xorBytes(data: Uint8Array, keyBytes: Uint8Array): Uint8Array {
@@ -127,6 +142,25 @@ export function deobfuscateData(payload: string): string {
   }
 
   return payload;
+}
+
+/**
+ * 仅用于读取历史 CPAMP `|v2|` 盐格式的 enc::v2:: 值以便无缝迁移到 CPAMC 兼容格式
+ */
+export function deobfuscateLegacyCPAMPV2Data(payload: string): string {
+  if (!payload || typeof payload !== 'string' || !payload.startsWith(ENC_PREFIX_V2)) {
+    return payload;
+  }
+
+  try {
+    const encodedBody = payload.slice(ENC_PREFIX_V2.length);
+    const encrypted = fromBase64(encodedBody);
+    const decrypted = xorBytes(encrypted, getLegacyCPAMPV2KeyBytes());
+    return decodeText(decrypted);
+  } catch (error) {
+    console.warn('Legacy CPAMP V2 deobfuscation failed, return as-is:', error);
+    return payload;
+  }
 }
 
 export type ObfuscationVersion = 'v1' | 'v2' | null;

@@ -1,13 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import axios from 'axios';
-import { apiCallApi } from '@/services/api/apiCall';
+import type { XaiSubscriptionInfo } from '@/types';
+import { apiCallApi, type ApiCallResult } from '@/services/api/apiCall';
 import { fetchXaiSubscription } from './xaiSubscription';
-import { XAI_CLI_CHAT_PROXY_BASE_URL } from './constants';
-import { XAI_GROK_CLIENT_VERSION, XAI_GROK_USER_AGENT } from './constants';
+import {
+  XAI_CLI_CHAT_PROXY_BASE_URL,
+  XAI_GROK_CLIENT_VERSION,
+  XAI_GROK_USER_AGENT,
+} from './constants';
 
 vi.mock('@/services/api/apiCall', () => ({ apiCallApi: { request: vi.fn() } }));
 const file = { name: 'xai.json', type: 'xai', authIndex: 'xai-1' };
-const result = (body: unknown, statusCode = 200) => ({
+const result = (body: unknown, statusCode = 200): ApiCallResult => ({
   statusCode,
   hasStatusCode: true,
   header: {},
@@ -15,6 +19,16 @@ const result = (body: unknown, statusCode = 200) => ({
   bodyText: '',
 });
 const requests = vi.mocked(apiCallApi.request);
+// apps/web/tsconfig.json targets ES2020 without Promise.withResolvers in lib.
+const deferredResult = () => {
+  let resolve!: (value: ApiCallResult) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<ApiCallResult>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+};
 
 describe('xAI subscription lookup', () => {
   beforeEach(() => {
@@ -118,8 +132,12 @@ describe('xAI subscription lookup', () => {
   });
 
   it('bounds background requests across multiple batches and skips stale queued work', async () => {
-    const pending: Array<(value: ReturnType<typeof result>) => void> = [];
-    requests.mockImplementation(() => new Promise((resolve) => pending.push(resolve)));
+    const pending: Array<(value: ApiCallResult) => void> = [];
+    requests.mockImplementation(() => {
+      const { promise, resolve } = deferredResult();
+      pending.push(resolve);
+      return promise;
+    });
     const first = fetchXaiSubscription(file);
     const second = fetchXaiSubscription({ ...file, authIndex: 'xai-2' });
     let active = true;
@@ -142,13 +160,12 @@ describe('xAI subscription lookup', () => {
   };
 
   it('shares the actual result for repeated scoped lookups while a request is in flight', async () => {
-    let finish!: (value: ReturnType<typeof result>) => void;
-    requests.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        })
-    );
+    let finish!: (value: ApiCallResult) => void;
+    requests.mockImplementationOnce(() => {
+      const { promise, resolve } = deferredResult();
+      finish = resolve;
+      return promise;
+    });
     const first = fetchXaiSubscription(file, scope);
     await vi.waitFor(() => expect(requests).toHaveBeenCalledTimes(1));
     const second = fetchXaiSubscription({ ...file }, { ...scope });
@@ -164,14 +181,13 @@ describe('xAI subscription lookup', () => {
   });
 
   it('does not let the first consumer cancellation cancel another consumer', async () => {
-    let finish!: (value: ReturnType<typeof result>) => void;
+    let finish!: (value: ApiCallResult) => void;
     const controller = new AbortController();
-    requests.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        })
-    );
+    requests.mockImplementationOnce(() => {
+      const { promise, resolve } = deferredResult();
+      finish = resolve;
+      return promise;
+    });
     const first = fetchXaiSubscription(file, { ...scope, signal: controller.signal });
     await vi.waitFor(() => expect(requests).toHaveBeenCalledTimes(1));
     const second = fetchXaiSubscription(file, scope);
@@ -184,13 +200,12 @@ describe('xAI subscription lookup', () => {
   });
 
   it('does not let a stale first generation suppress a current coalesced consumer', async () => {
-    let finish!: (value: ReturnType<typeof result>) => void;
-    requests.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        })
-    );
+    let finish!: (value: ApiCallResult) => void;
+    requests.mockImplementationOnce(() => {
+      const { promise, resolve } = deferredResult();
+      finish = resolve;
+      return promise;
+    });
     let active = true;
     const first = fetchXaiSubscription(file, scope, () => active);
     const second = fetchXaiSubscription(file, scope);
@@ -202,13 +217,12 @@ describe('xAI subscription lookup', () => {
   });
 
   it('coalesces queued work and skips it if all consumers become stale', async () => {
-    let finish!: (value: ReturnType<typeof result>) => void;
-    requests.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        })
-    );
+    let finish!: (value: ApiCallResult) => void;
+    requests.mockImplementationOnce(() => {
+      const { promise, resolve } = deferredResult();
+      finish = resolve;
+      return promise;
+    });
     const blocking = fetchXaiSubscription({ ...file, authIndex: 'blocking' }, scope);
     await vi.waitFor(() => expect(requests).toHaveBeenCalledTimes(1));
     let active = true;
@@ -222,14 +236,13 @@ describe('xAI subscription lookup', () => {
   });
 
   it('coalesces queued consumers and returns the same result to both', async () => {
-    let finish!: (value: ReturnType<typeof result>) => void;
+    let finish!: (value: ApiCallResult) => void;
     requests
-      .mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            finish = resolve;
-          })
-      )
+      .mockImplementationOnce(() => {
+        const { promise, resolve } = deferredResult();
+        finish = resolve;
+        return promise;
+      })
       .mockResolvedValueOnce(result({ subscriptionTier: 'SuperGrokPro' }));
     const blocking = fetchXaiSubscription({ ...file, authIndex: 'blocking' }, scope);
     await vi.waitFor(() => expect(requests).toHaveBeenCalledTimes(1));
@@ -246,7 +259,7 @@ describe('xAI subscription lookup', () => {
 
   it('does not join a skipped task during its completion microtasks', async () => {
     let active = true;
-    let retry: ReturnType<typeof fetchXaiSubscription> | undefined;
+    let retry: Promise<XaiSubscriptionInfo | null> | undefined;
     let scheduled = false;
     requests.mockResolvedValue(result({ subscriptionTier: 'SuperGrokPro' }));
     const skipped = fetchXaiSubscription(file, scope, () => {
@@ -285,12 +298,11 @@ describe('xAI subscription lookup', () => {
     const firstController = new AbortController();
     const secondController = new AbortController();
     requests
-      .mockImplementationOnce(
-        (_request, config) =>
-          new Promise((_resolve, reject) => {
-            config?.signal?.addEventListener?.('abort', () => reject(new Error('cancelled')));
-          })
-      )
+      .mockImplementationOnce((_request, config) => {
+        const { promise, reject } = deferredResult();
+        config?.signal?.addEventListener?.('abort', () => reject(new Error('cancelled')));
+        return promise;
+      })
       .mockResolvedValueOnce(result({ subscriptionTier: 'Free' }));
     const first = fetchXaiSubscription(file, { ...scope, signal: firstController.signal });
     const second = fetchXaiSubscription(file, { ...scope, signal: secondController.signal });
@@ -330,16 +342,15 @@ describe('xAI subscription lookup', () => {
   );
 
   it('does not reuse a request started before a newer quota snapshot', async () => {
-    let finish!: (value: ReturnType<typeof result>) => void;
+    let finish!: (value: ApiCallResult) => void;
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
     try {
       requests
-        .mockImplementationOnce(
-          () =>
-            new Promise((resolve) => {
-              finish = resolve;
-            })
-        )
+        .mockImplementationOnce(() => {
+          const { promise, resolve } = deferredResult();
+          finish = resolve;
+          return promise;
+        })
         .mockResolvedValueOnce(result({ subscriptionTier: 'Free' }));
       const first = fetchXaiSubscription(file, scope);
       await vi.waitFor(() => expect(requests).toHaveBeenCalledTimes(1));
@@ -376,6 +387,7 @@ describe('xAI subscription lookup', () => {
       now.mockRestore();
     }
   });
+
   it('sends current Grok client version headers on /user and /settings and degrades cleanly on HTTP 426', async () => {
     requests
       .mockResolvedValueOnce(result({ error: 'client too old' }, 426))
@@ -398,5 +410,4 @@ describe('xAI subscription lookup', () => {
       },
     });
   });
-
 });

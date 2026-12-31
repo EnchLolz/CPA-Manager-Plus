@@ -324,3 +324,49 @@ func TestNormalizeXAIInferenceUserAgentUpgradesLegacyDefaultsAndPreservesCustom(
 		t.Fatalf("legacy fallback not upgraded: got %q, want %q", upgradedFromFallback.XAIInferenceUserAgent, DefaultXAIInferenceUserAgent)
 	}
 }
+
+func TestNormalizeCodexInspectionQuotaWindowMode(t *testing.T) {
+	cases := []struct {
+		name     string
+		value    string
+		fallback string
+		want     string
+	}{
+		{"empty falls back to either", "", "", CodexInspectionQuotaWindowModeEither},
+		{"empty uses valid fallback", "", CodexInspectionQuotaWindowModeLong, CodexInspectionQuotaWindowModeLong},
+		{"invalid uses valid fallback", "invalid", CodexInspectionQuotaWindowModeFiveHour, CodexInspectionQuotaWindowModeFiveHour},
+		{"invalid with invalid fallback defaults to either", "invalid", "also_invalid", CodexInspectionQuotaWindowModeEither},
+		{"either trimmed and lowercased", "  EITHER ", "", CodexInspectionQuotaWindowModeEither},
+		{"five_hour trimmed and lowercased", " Five_Hour ", "", CodexInspectionQuotaWindowModeFiveHour},
+		{"long trimmed and lowercased", " LONG ", "", CodexInspectionQuotaWindowModeLong},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NormalizeCodexInspectionQuotaWindowMode(tc.value, tc.fallback); got != tc.want {
+				t.Fatalf("NormalizeCodexInspectionQuotaWindowMode(%q, %q) = %q, want %q", tc.value, tc.fallback, got, tc.want)
+			}
+		})
+	}
+
+	if got := DefaultCodexInspectionConfig().QuotaWindowMode; got != CodexInspectionQuotaWindowModeEither {
+		t.Fatalf("DefaultCodexInspectionConfig().QuotaWindowMode = %q, want %q", got, CodexInspectionQuotaWindowModeEither)
+	}
+
+	legacy := UnmarshalCodexInspectionSettings(`{"usedPercentThreshold":95}`)
+	if legacy.QuotaWindowMode != CodexInspectionQuotaWindowModeEither {
+		t.Fatalf("legacy unmarshal QuotaWindowMode = %q, want %q", legacy.QuotaWindowMode, CodexInspectionQuotaWindowModeEither)
+	}
+
+	invalidJSON := UnmarshalCodexInspectionSettings(`{"quotaWindowMode":"bogus"}`)
+	if invalidJSON.QuotaWindowMode != CodexInspectionQuotaWindowModeEither {
+		t.Fatalf("invalid unmarshal QuotaWindowMode = %q, want %q", invalidJSON.QuotaWindowMode, CodexInspectionQuotaWindowModeEither)
+	}
+
+	explicit := NormalizeCodexInspectionConfig(ManagerCodexInspectionConfig{
+		QuotaWindowMode: CodexInspectionQuotaWindowModeFiveHour,
+	}, DefaultCodexInspectionConfig())
+	roundTripped := UnmarshalCodexInspectionSettings(MarshalCodexInspectionSettings(explicit))
+	if roundTripped.QuotaWindowMode != CodexInspectionQuotaWindowModeFiveHour {
+		t.Fatalf("round-trip QuotaWindowMode = %q, want %q", roundTripped.QuotaWindowMode, CodexInspectionQuotaWindowModeFiveHour)
+	}
+}

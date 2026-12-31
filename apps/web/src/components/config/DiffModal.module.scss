@@ -8,9 +8,11 @@ $diff-gutter-width: 50px;
 $diff-prefix-width: 20px;
 
 // GitHub-inspired diff colors (theme-adaptive via color-mix)
-$diff-add-color: #3fb950;
-$diff-del-color: #f85149;
-$diff-hunk-color: #388bfd;
+$diff-add-color: var(--color-success);
+$diff-del-color: var(--color-danger);
+$diff-hunk-color: var(--color-primary);
+$diff-add-text-color: var(--success-color);
+$diff-del-text-color: var(--error-color);
 
 .diffModal {
   :global(.modal-body) {
@@ -30,7 +32,7 @@ $diff-hunk-color: #388bfd;
 .emptyState {
   flex: 1;
   border: 1px dashed var(--border-subtle-dashed);
-  border-radius: $radius-md;
+  border-radius: var(--app-radius-md);
   background: var(--surface-subtle);
   color: var(--text-secondary);
   font-size: 14px;
@@ -84,11 +86,11 @@ $diff-hunk-color: #388bfd;
 }
 
 .statAdditions {
-  color: $diff-add-color;
+  color: $diff-add-text-color;
 }
 
 .statDeletions {
-  color: $diff-del-color;
+  color: $diff-del-text-color;
 }
 
 .statBar {
@@ -100,7 +102,7 @@ $diff-hunk-color: #388bfd;
 .statBlock {
   width: 8px;
   height: 8px;
-  border-radius: 2px;
+  border-radius: var(--radius-data-sm);
 }
 
 .statBlockAdd {
@@ -133,7 +135,7 @@ $diff-hunk-color: #388bfd;
   align-items: center;
   background: color-mix(in srgb, $diff-hunk-color 8%, var(--bg-primary));
   border-bottom: 1px solid color-mix(in srgb, $diff-hunk-color 12%, var(--border-color));
-  color: color-mix(in srgb, $diff-hunk-color 75%, var(--text-secondary));
+  color: var(--primary-text);
   min-height: $diff-line-height;
 }
 
@@ -149,7 +151,6 @@ $diff-hunk-color: #388bfd;
 
 .hunkExpandIcon {
   color: color-mix(in srgb, $diff-hunk-color 70%, var(--text-tertiary));
-  opacity: 0.7;
 }
 
 .hunkText {
@@ -229,7 +230,7 @@ $diff-hunk-color: #388bfd;
   }
 
   .linePrefix {
-    color: $diff-del-color;
+    color: $diff-del-text-color;
   }
 
   .lineText {
@@ -249,7 +250,7 @@ $diff-hunk-color: #388bfd;
   }
 
   .linePrefix {
-    color: $diff-add-color;
+    color: $diff-add-text-color;
   }
 
   .lineText {

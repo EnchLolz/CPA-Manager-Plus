@@ -8,13 +8,13 @@ import type {
   ClaudeExtraUsage,
   ClaudeProfileResponse,
   ClaudeQuotaWindow,
+  ClaudeResetStatus,
   ClaudeUsagePayload,
   CodexRateLimitResetCredit,
   CodexRateLimitResetCreditObservation,
   CodexQuotaWindow,
   CodexSpendControlLimit,
   CodexUsagePayload,
-  DevinQuotaData,
   KimiQuotaRow,
   KimiUsagePayload,
   XaiBillingConfig,
@@ -26,10 +26,14 @@ import type {
   XaiOfficialApiHealth,
   XaiProductUsageSummary,
 } from '@/types';
-import { apiCallApi, getApiCallErrorMessage } from '@/services/api/apiCall';
+import { apiCallApi, getApiCallErrorMessage, type ApiCallResult } from '@/services/api/apiCall';
 import { createScopedApiRequestConfig, type ApiClientRequestScope } from '@/services/api/client';
 import { isRecord } from '@/utils/helpers';
 import { sha256Hex } from '@/utils/apiKeyHash';
+import {
+  AntigravityValidationError,
+  getAntigravityValidationError,
+} from '@/utils/antigravityErrorLinks';
 import {
   antigravitySubscriptionApi,
   type AntigravitySubscriptionSummary,
@@ -41,12 +45,12 @@ import {
   ANTIGRAVITY_REQUEST_HEADERS,
   CLAUDE_PROFILE_URL,
   CLAUDE_REQUEST_HEADERS,
+  CLAUDE_RESET_REQUEST_HEADERS,
+  CLAUDE_RESET_STATUS_URL,
   CLAUDE_USAGE_URL,
   CLAUDE_USAGE_WINDOW_KEYS,
   CODEX_RATE_LIMIT_RESET_CREDITS_URL,
   CODEX_USAGE_URL,
-  DEVIN_GET_USER_STATUS_URL,
-  DEVIN_REQUEST_HEADERS,
   KIMI_REQUEST_HEADERS,
   KIMI_USAGE_URL,
   XAI_BILLING_MONTHLY_URL,
@@ -61,8 +65,7 @@ import {
   XAI_REQUEST_HEADERS,
   normalizeXaiInferenceUserAgent,
 } from './constants';
-import { parseDevinQuotaPayload } from './devinQuota';
-import { buildAntigravityQuotaGroups, buildKimiQuotaRows } from './builders';
+import { buildAntigravityQuotaGroupsWithMeta, buildKimiQuotaRows } from './builders';
 import {
   createStatusError,
   formatQuotaResetTime,
@@ -87,20 +90,17 @@ import {
   resolveCodexChatgptAccountId,
   resolveCodexPlanType,
 } from './resolvers';
-import {
-  buildCodexQuotaWindowInfos,
-  getCodexQuotaWindowUsedPercent,
-  isCodexRateLimitReached,
-  type CodexQuotaScopeResolution,
-} from './codexQuota';
+import { buildCodexQuotaWindowInfos, type CodexQuotaScopeResolution } from './codexQuota';
 import {
   buildCodexResetCreditsRequestHeaders,
   buildCodexUsageRequestHeaders,
 } from './codexRequestHeaders';
 import {
+  hasCodexResetCreditsAccountMismatch,
   normalizeCodexResetCreditsPayload,
   resolveCodexResetCreditsObservationCount,
 } from './resetCredits';
+import { parseClaudeResetStatus } from './claudeReset';
 import {
   buildXaiClientOutdatedContext,
   classifyXaiProbe,
@@ -116,11 +116,10 @@ const XAI_LEGACY_BILLING_REQUEST_TIMEOUT_MS = 3000;
 export type CodexQuotaData = {
   planType: string | null;
   windows: CodexQuotaWindow[];
-  /** Fresh /wham/usage evidence, never inferred from cached/model-only windows. */
-  mainRateLimitHealthy?: boolean;
-  mainRateLimitExhausted?: boolean;
   observedAtMs?: number;
   quotaInventoryObserved: boolean;
+  mainRateLimitHealthy?: boolean;
+  mainRateLimitExhausted?: boolean;
   subscriptionActiveUntil: string | number | null;
   creditsHasCredits?: boolean | null;
   creditsUnlimited?: boolean | null;
@@ -138,7 +137,10 @@ export type CodexQuotaData = {
   resetCreditsCountEvidenceAtMs?: number | null;
   resetCreditsDetailEvidenceAtMs?: number | null;
   resetCreditsDetailStale?: boolean;
-  resetCreditsObservation?: CodexResetCreditsData | null;
+  rateLimitResetCreditsRaw?: CodexRateLimitResetCreditObservation[];
+  rateLimitResetCreditsPayloadAccountId?: string | null;
+  rateLimitResetCreditsObserved?: boolean;
+  rateLimitResetCreditsIsRealtime?: boolean;
 };
 
 const isCodexRateLimitInventory = (value: unknown): boolean =>
@@ -155,6 +157,7 @@ export const hasCodexQuotaInventory = (payload: CodexUsagePayload): boolean =>
 
 export type ClaudeQuotaData = {
   windows: ClaudeQuotaWindow[];
+  resetStatus?: ClaudeResetStatus | null;
   quotaInventoryObserved: boolean;
   extraUsage?: ClaudeExtraUsage | null;
   planType?: string | null;
@@ -177,10 +180,13 @@ export type KimiQuotaData = {
 const hasOwn = (value: object, key: PropertyKey): boolean =>
   Object.prototype.hasOwnProperty.call(value, key);
 
-const hasExplicitEmptyAntigravityInventory = (payload: AntigravityQuotaSummaryPayload): boolean => {
-  if (Array.isArray(payload.groups) && payload.groups.length === 0) return true;
-  return isRecord(payload.models) && Object.keys(payload.models).length === 0;
-};
+const hasExplicitEmptyAntigravitySummaryInventory = (
+  payload: AntigravityQuotaSummaryPayload
+): boolean => Array.isArray(payload.groups) && payload.groups.length === 0;
+
+const hasExplicitEmptyAntigravityModelsFallback = (
+  payload: AntigravityQuotaSummaryPayload
+): boolean => isRecord(payload.models) && Object.keys(payload.models).length === 0;
 
 type AntigravityQuotaSubscriptionResult = {
   subscription: AntigravityQuotaSubscription | null;
@@ -318,9 +324,11 @@ export const fetchAntigravityQuota = async (
 
   let lastError = '';
   let lastStatus: number | undefined;
+  let validationError: AntigravityValidationError | undefined;
   let priorityStatus: number | undefined;
   let hadSuccess = false;
   let quotaInventoryObserved = false;
+  let emptyInventoryRecovered = false;
 
   for (const url of [...ANTIGRAVITY_QUOTA_SUMMARY_URLS, ...ANTIGRAVITY_AVAILABLE_MODELS_URLS]) {
     try {
@@ -336,6 +344,11 @@ export const fetchAntigravityQuota = async (
       );
 
       if (result.statusCode < 200 || result.statusCode >= 300) {
+        if (result.statusCode === 403 && !validationError?.url) {
+          validationError =
+            getAntigravityValidationError(result, t('antigravity_quota.verify_account')) ??
+            validationError;
+        }
         lastError = getApiCallErrorMessage(result);
         lastStatus = result.statusCode;
         if (result.statusCode === 429) {
@@ -356,9 +369,12 @@ export const fetchAntigravityQuota = async (
         continue;
       }
 
-      const groups = buildAntigravityQuotaGroups(payload);
+      const { groups, hasStructuredGroups } = buildAntigravityQuotaGroupsWithMeta(payload);
       if (groups.length === 0) {
-        quotaInventoryObserved ||= hasExplicitEmptyAntigravityInventory(payload);
+        const explicitEmptySummary = hasExplicitEmptyAntigravitySummaryInventory(payload);
+        quotaInventoryObserved ||= explicitEmptySummary;
+        emptyInventoryRecovered ||=
+          explicitEmptySummary || hasExplicitEmptyAntigravityModelsFallback(payload);
         lastError = t('antigravity_quota.empty_models');
         continue;
       }
@@ -366,7 +382,7 @@ export const fetchAntigravityQuota = async (
       const subscriptionResult = await subscriptionPromise;
       return {
         groups,
-        quotaInventoryObserved: true,
+        quotaInventoryObserved: hasStructuredGroups,
         subscription: subscriptionResult.subscription,
         serverTimeOffsetMs: resolveResponseServerTimeOffsetMs(result.header),
         ...(subscriptionResult.rateLimited ? { rateLimited: true } : {}),
@@ -386,7 +402,7 @@ export const fetchAntigravityQuota = async (
     }
   }
 
-  if (hadSuccess) {
+  if (hadSuccess && (!validationError || emptyInventoryRecovered)) {
     const subscriptionResult = await subscriptionPromise;
     return {
       groups: [],
@@ -397,6 +413,9 @@ export const fetchAntigravityQuota = async (
     };
   }
 
+  if (validationError) {
+    throw validationError;
+  }
   throw createStatusError(lastError || t('common.unknown_error'), priorityStatus ?? lastStatus);
 };
 
@@ -532,8 +551,8 @@ export type CodexResetCreditsData = {
   credits: CodexRateLimitResetCredit[];
   rawCredits?: CodexRateLimitResetCreditObservation[];
   payloadAccountId?: string | null;
-  isRealtime?: boolean;
   creditsObserved: boolean;
+  isRealtime?: boolean;
   error: string | null;
   observedAtMs?: number;
   resetCreditsEvidenceAtMs?: number | null;
@@ -558,10 +577,10 @@ export const fetchCodexResetCredits = async (
       credits: [],
       rawCredits: [],
       payloadAccountId: null,
-      isRealtime: false,
       creditsObserved: false,
+      isRealtime: false,
       error: t('codex_quota.invalid_account_id', {
-        defaultValue: 'Codex credential has an invalid or conflicting ChatGPT account ID',
+        defaultValue: 'Codex credential has a conflicting or invalid ChatGPT account ID',
       }),
     };
   }
@@ -586,8 +605,8 @@ export const fetchCodexResetCredits = async (
         credits: [],
         rawCredits: [],
         payloadAccountId: null,
-        isRealtime: false,
         creditsObserved: false,
+        isRealtime: false,
         error: getApiCallErrorMessage(result),
       };
     }
@@ -599,8 +618,8 @@ export const fetchCodexResetCredits = async (
         credits: [],
         rawCredits: [],
         payloadAccountId: null,
-        isRealtime: false,
         creditsObserved: false,
+        isRealtime: false,
         error: t('codex_quota.reset_credits_invalid_payload'),
       };
     }
@@ -613,10 +632,10 @@ export const fetchCodexResetCredits = async (
     return {
       availableCount: payload.availableCount,
       credits: payload.credits,
-      rawCredits: payload.rawCredits ?? [],
-      payloadAccountId: payload.payloadAccountId ?? null,
-      isRealtime: true,
+      rawCredits: payload.rawCredits,
+      payloadAccountId: payload.payloadAccountId,
       creditsObserved: payload.creditsObserved,
+      isRealtime: true,
       error: null,
       observedAtMs,
       resetCreditsEvidenceAtMs:
@@ -630,8 +649,8 @@ export const fetchCodexResetCredits = async (
       credits: [],
       rawCredits: [],
       payloadAccountId: null,
-      isRealtime: false,
       creditsObserved: false,
+      isRealtime: false,
       error: err instanceof Error ? err.message : 'Failed to fetch Codex reset credits',
     };
   }
@@ -674,24 +693,26 @@ export const fetchCodexQuotaSummary = async (
   const planType = planTypeFromUsage ?? planTypeFromFile;
   const observedAtMs = Date.now();
   const windows = buildCodexQuotaWindows(payload, t, planType, observedAtMs);
-  const usageResetCreditsAvailableCount = resolveCodexRateLimitResetCreditsAvailableCount(payload);
   const mainRateLimit = payload.rate_limit ?? payload.rateLimit;
-  const primaryUsedPercent = getCodexQuotaWindowUsedPercent(
-    mainRateLimit?.primary_window ?? mainRateLimit?.primaryWindow
-  );
-  const mainRateLimitExhausted =
-    isCodexRateLimitReached(payload.rate_limit) || isCodexRateLimitReached(payload.rateLimit);
   const mainRateLimitHealthy =
-    primaryUsedPercent !== null && primaryUsedPercent >= 0 && !mainRateLimitExhausted &&
-    !payload.rate_limit_reached_type && !payload.rateLimitReachedType;
+    Boolean(mainRateLimit) &&
+    mainRateLimit?.allowed === true &&
+    mainRateLimit?.limit_reached !== true &&
+    mainRateLimit?.limitReached !== true;
+  const mainRateLimitExhausted =
+    Boolean(mainRateLimit) &&
+    (mainRateLimit?.allowed === false ||
+      mainRateLimit?.limit_reached === true ||
+      mainRateLimit?.limitReached === true);
+  const usageResetCreditsAvailableCount = resolveCodexRateLimitResetCreditsAvailableCount(payload);
 
   return {
     planType,
     windows,
-    mainRateLimitHealthy,
-    mainRateLimitExhausted,
     observedAtMs,
     quotaInventoryObserved: hasCodexQuotaInventory(payload),
+    mainRateLimitHealthy,
+    mainRateLimitExhausted,
     subscriptionActiveUntil: resolveCodexSubscriptionActiveUntil(payload),
     ...resolveCodexCreditsInfo(payload),
     ...resolveCodexSpendControlInfo(payload),
@@ -714,38 +735,24 @@ export const fetchCodexQuota = async (
   const summary = await fetchCodexQuotaSummary(file, t, requestScope);
   const resetCredits = await fetchCodexResetCredits(file, t, requestScope);
   const expectedAccountId = resolveCodexChatgptAccountId(file);
-  const resetCreditsAccountMismatch = (() => {
-    const payloadAccountId =
-      typeof resetCredits.payloadAccountId === 'string'
-        ? resetCredits.payloadAccountId.trim() || null
-        : null;
-    if (payloadAccountId === '__conflicting__') return true;
-    if (expectedAccountId && payloadAccountId && payloadAccountId !== expectedAccountId) {
-      return true;
-    }
-    const items = resetCredits.rawCredits ?? resetCredits.credits;
-    return items.some((item) => {
-      const itemAccountId =
-        typeof item.accountId === 'string' ? item.accountId.trim() || null : null;
-      if (itemAccountId === '__conflicting__') return true;
-      return Boolean(expectedAccountId && itemAccountId && itemAccountId !== expectedAccountId);
-    });
-  })();
+  const accountMismatched =
+    !resetCredits.error && hasCodexResetCreditsAccountMismatch(resetCredits, expectedAccountId);
 
   const hasResetDetailObservation =
-    !resetCreditsAccountMismatch &&
     !resetCredits.error &&
+    !accountMismatched &&
     resetCredits.creditsObserved &&
     resetCredits.resetCreditsDetailEvidenceAtMs != null;
 
-  const detailCount = resetCreditsAccountMismatch
-    ? null
-    : resolveCodexResetCreditsObservationCount(
-        resetCredits.availableCount,
-        resetCredits.credits,
-        resetCredits.creditsObserved
-      );
-  const hasResetCountObservation = !resetCreditsAccountMismatch && !resetCredits.error && detailCount !== null;
+  const detailCount =
+    !resetCredits.error && !accountMismatched
+      ? resolveCodexResetCreditsObservationCount(
+          resetCredits.availableCount,
+          resetCredits.credits,
+          resetCredits.creditsObserved
+        )
+      : null;
+  const hasResetCountObservation = !resetCredits.error && !accountMismatched && detailCount !== null;
 
   const rateLimitResetCreditsAvailableCount = hasResetCountObservation
     ? detailCount
@@ -756,8 +763,11 @@ export const fetchCodexQuota = async (
     rateLimitResetCreditsAvailableCount,
     resetCreditsCountSource: hasResetCountObservation ? 'dedicated' : 'summary',
     rateLimitResetCredits: hasResetDetailObservation ? resetCredits.credits : [],
-    rateLimitResetCreditsError: resetCreditsAccountMismatch
-      ? t('codex_quota.reset_account_mismatch')
+    rateLimitResetCreditsError: accountMismatched
+      ? t('codex_quota.reset_blocked_account_mismatch', {
+          name: file.name,
+          defaultValue: 'Live reset credit payload does not match this ChatGPT account',
+        })
       : resetCredits.error,
     resetCreditsEvidenceAtMs: hasResetDetailObservation
       ? resetCredits.resetCreditsEvidenceAtMs
@@ -771,7 +781,14 @@ export const fetchCodexQuota = async (
       ? (resetCredits.resetCreditsDetailEvidenceAtMs ?? resetCredits.observedAtMs ?? null)
       : null,
     resetCreditsDetailStale: hasResetDetailObservation ? false : undefined,
-    resetCreditsObservation: resetCredits,
+    ...(hasResetDetailObservation
+      ? {
+          rateLimitResetCreditsRaw: resetCredits.rawCredits,
+          rateLimitResetCreditsPayloadAccountId: resetCredits.payloadAccountId,
+          rateLimitResetCreditsObserved: resetCredits.creditsObserved,
+          rateLimitResetCreditsIsRealtime: resetCredits.isRealtime,
+        }
+      : {}),
   };
 };
 
@@ -1215,6 +1232,15 @@ const hasClaudeQuotaInventory = (
   );
 };
 
+const resolveClaudeResetStatus = (
+  result: PromiseSettledResult<ApiCallResult>
+): ClaudeResetStatus | null => {
+  if (result.status !== 'fulfilled' || !result.value) return null;
+  const { statusCode, body } = result.value;
+  if (statusCode < 200 || statusCode >= 300 || !isRecord(body)) return null;
+  return parseClaudeResetStatus(body.cedar_ember);
+};
+
 export const fetchClaudeQuota = async (
   file: AuthFileItem,
   t: TFunction,
@@ -1227,7 +1253,7 @@ export const fetchClaudeQuota = async (
   }
 
   const requestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : undefined;
-  const [usageResult, profileResult] = await Promise.allSettled([
+  const [usageResult, profileResult, resetStatusResult] = await Promise.allSettled([
     apiCallApi.request(
       {
         authIndex,
@@ -1243,6 +1269,16 @@ export const fetchClaudeQuota = async (
         method: 'GET',
         url: CLAUDE_PROFILE_URL,
         header: { ...CLAUDE_REQUEST_HEADERS },
+      },
+      requestConfig
+    ),
+    // Independent sub-query: any failure only leaves the reset rights unknown.
+    apiCallApi.request(
+      {
+        authIndex,
+        method: 'GET',
+        url: CLAUDE_RESET_STATUS_URL,
+        header: { ...CLAUDE_RESET_REQUEST_HEADERS },
       },
       requestConfig
     ),
@@ -1285,6 +1321,7 @@ export const fetchClaudeQuota = async (
   return {
     windows,
     quotaInventoryObserved: hasClaudeQuotaInventory(payload, windows),
+    resetStatus: resolveClaudeResetStatus(resetStatusResult),
     extraUsage: payload.extra_usage,
     planType,
     ...(profileRateLimited ? { rateLimited: true } : {}),
@@ -2266,53 +2303,3 @@ export const fetchXaiQuota = async (
       }),
     };
   });
-
-export const fetchDevinQuota = async (
-  file: AuthFileItem,
-  t: TFunction,
-  requestScope?: ApiClientRequestScope
-): Promise<DevinQuotaData> => {
-  const fileName = typeof file?.name === 'string' ? file.name.trim() : '';
-  const rawAuthIndex = file['auth_index'] ?? file.authIndex;
-  const authIndex = normalizeAuthIndex(rawAuthIndex);
-
-  if (!fileName || !authIndex) {
-    throw new Error(t('devin_quota.missing_identity'));
-  }
-
-  const result = await apiCallApi.request(
-    {
-      authIndex,
-      method: 'POST',
-      url: DEVIN_GET_USER_STATUS_URL,
-      header: { ...DEVIN_REQUEST_HEADERS },
-      data: JSON.stringify({
-        metadata: {
-          ideName: 'chisel',
-          ideVersion: '3000.10.21',
-          apiKey: '$TOKEN$',
-          locale: 'en',
-          os: 'darwin',
-          extensionVersion: '3000.10.21',
-          clientName: 'chisel',
-        },
-      }),
-    },
-    requestScope ? createScopedApiRequestConfig(requestScope) : undefined
-  );
-
-  if (result.statusCode < 200 || result.statusCode >= 300) {
-    throw createStatusError(getApiCallErrorMessage(result), result.statusCode);
-  }
-
-  const quotaData = parseDevinQuotaPayload(result.body ?? result.bodyText, {
-    observedAtMs: Date.now(),
-  });
-
-  if (!quotaData) {
-    throw new Error(t('devin_quota.empty_data'));
-  }
-
-  return quotaData;
-};
-

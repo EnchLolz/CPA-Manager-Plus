@@ -5,16 +5,23 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
 func SupportsStatsFilter(filter AnalyticsFilter) bool {
+	// Daily buckets cannot represent inclusive, potentially sub-day credential eras.
+	if len(filter.CredentialScopes) > 0 {
+		return false
+	}
 	return strings.TrimSpace(filter.SearchQuery) == "" &&
 		len(filter.ProjectIDs) == 0 &&
 		len(filter.HeaderErrorKinds) == 0 &&
 		len(filter.HeaderErrorCodes) == 0 &&
 		len(filter.HeaderQuotaPlans) == 0 &&
 		len(filter.HeaderTraceIDs) == 0 &&
+		len(filter.ClientCategories) == 0 &&
+		len(filter.FailCodes) == 0 &&
 		filter.MinLatencyMS == 0 &&
 		strings.TrimSpace(filter.CacheStatus) == ""
 }
@@ -41,6 +48,7 @@ func PrefersEventProjection(filter AnalyticsFilter) bool {
 		len(filter.CredentialIDs) > 0 ||
 		len(filter.AuthFiles) > 0 ||
 		len(filter.AuthIndices) > 0 ||
+		len(filter.CredentialScopes) > 0 ||
 		len(filter.APIKeyHashes) > 0 ||
 		len(filter.SourceHashes) > 0 ||
 		len(filter.ProjectIDs) > 0 ||
@@ -49,6 +57,8 @@ func PrefersEventProjection(filter AnalyticsFilter) bool {
 		len(filter.HeaderErrorCodes) > 0 ||
 		len(filter.HeaderQuotaPlans) > 0 ||
 		len(filter.HeaderTraceIDs) > 0 ||
+		len(filter.ClientCategories) > 0 ||
+		len(filter.FailCodes) > 0 ||
 		!filter.IncludeFailed ||
 		filter.FailedOnly ||
 		filter.MinLatencyMS > 0 ||
@@ -64,6 +74,7 @@ func SupportsSelectorFilter(filter AnalyticsFilter) bool {
 		len(filter.CredentialIDs) == 0 &&
 		len(filter.AuthFiles) == 0 &&
 		len(filter.AuthIndices) == 0 &&
+		len(filter.CredentialScopes) == 0 &&
 		len(filter.APIKeyHashes) == 0 &&
 		len(filter.SourceHashes) == 0 &&
 		len(filter.ProjectIDs) == 0 &&
@@ -72,6 +83,8 @@ func SupportsSelectorFilter(filter AnalyticsFilter) bool {
 		len(filter.HeaderErrorCodes) == 0 &&
 		len(filter.HeaderQuotaPlans) == 0 &&
 		len(filter.HeaderTraceIDs) == 0 &&
+		len(filter.ClientCategories) == 0 &&
+		len(filter.FailCodes) == 0 &&
 		filter.IncludeFailed &&
 		!filter.FailedOnly &&
 		filter.MinLatencyMS == 0 &&
@@ -135,12 +148,12 @@ func appendStatsScopeConditions(filter AnalyticsFilter, prefix string, condition
 }
 
 func addProviderStatsCondition(values []string, prefix string, conditions *[]string, args *[]any) {
-	normalized := normalizeLowerFilterValues(values)
+	normalized := usageevent.NormalizeProviderFilterValues(values)
 	if len(normalized) == 0 {
 		return
 	}
 	encoded := encodeJSONFilterValues(normalized)
-	*conditions = append(*conditions, "lower(trim(coalesce(nullif(trim("+prefix+"auth_provider_snapshot), ''), "+prefix+"provider, ''))) in (select value from json_each(?))")
+	*conditions = append(*conditions, usageevent.NormalizedEventProviderSQL(prefix)+" in (select value from json_each(?))")
 	*args = append(*args, encoded)
 }
 

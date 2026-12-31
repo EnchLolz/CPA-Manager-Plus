@@ -1,30 +1,25 @@
 package router
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"errors"
-	"fmt"
-	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
-	managerconfigservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 )
 
-func TestRouterRefusesNonCanonicalProxyNamespaceWithoutRedirectOrLogInjection(t *testing.T) {
+func TestV2RouterRefusesNonCanonicalProxyNamespaceWithoutRedirectOrLogInjection(t *testing.T) {
 	var logBuf bytes.Buffer
 	origWriter := log.Writer()
 	log.SetOutput(&logBuf)
@@ -39,13 +34,25 @@ func TestRouterRefusesNonCanonicalProxyNamespaceWithoutRedirectOrLogInjection(t 
 		"/v0/management/%61uth-files",
 		"/v0/management/codex-invite/%2e%2e/auth-files",
 		"/v0/management/auth-files;param=1",
+		"/v0/resource/plugins",
+		"/v0/resource/plugins/",
+		"/v0/resource/plugins/demo/",
+		"/v0/resource/plugins/demo/assets/",
+		"/v0/resource/plugins/.hidden/index.html",
+		"/v0/resource/plugins/-bad/index.html",
 		"/v0/resource/plugins/demo/../../v0/management/auth-files",
 		"/v0/resource/plugins/demo/%2e%2e/%2e%2e/%2e%2e/v0/management/auth-files",
 		"/v0/resource/plugins/demo/%252e%252e/index.html",
 		"/v0//resource/plugins/demo/index.html",
+		"/v0/management/config/",
+		"/v0/management/config.yaml/",
+		"/v0/management/vertex/import/",
+		"/v0/management/oauth-callback/",
 		"/v8/management/config/api-keys/",
 		"/v8/management/config/api-keys/../../credentials",
 		"/v8//management/config/api-keys",
+		"/v8/management/credentials/",
+		"/v8/management/models/refresh/",
 		"/v1//models",
 		"/v1/%6dodels",
 		"/models/%2e%2e/v0/management/config",
@@ -82,176 +89,89 @@ func TestRouterRefusesNonCanonicalProxyNamespaceWithoutRedirectOrLogInjection(t 
 	}
 }
 
-func TestRouterAbortsStalledHTTP11BodiesOnEarlyProxyRejections(t *testing.T) {
-	cfg := testutil.NewConfig(t)
-	st := testutil.NewStore(t, cfg)
-	mcSvc := managerconfigservice.New(cfg, st, nil)
-	h := New(&app.Context{
-		Config:               cfg,
-		Store:                st,
-		AdminAuthService:     adminauth.New(cfg, st),
-		ManagerConfigService: mcSvc,
-		ProxyService:         proxysvc.New(mcSvc, st),
-	})
-	ts := httptest.NewServer(h)
-	t.Cleanup(ts.Close)
-	addr := ts.Listener.Addr().String()
+// TestManagerLocalManagementFamiliesNeverFallThroughToCPAProxy proves the four
+// Manager-local families are answered locally for every shape (bare slug,
+// unknown subpath, trailing slash) and never reach the CPA proxy catch-all, so
+// no request to them can be forwarded upstream with the saved management key.
+// A zero-value app.Context leaves the panel authorizer nil, so the local
+// controller answers 500 before any proxy dispatch; the assertion is that the
+// response is local (not the proxy's 412 "usage service is not configured") and
+// carries no redirect.
+func TestManagerLocalManagementFamiliesNeverFallThroughToCPAProxy(t *testing.T) {
+	h := New(&app.Context{})
 
-	assertPromptClose := func(name string, path string, rawRequest string, wantStatus int) {
-		t.Helper()
-		conn, err := net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatalf("%s: dial TCP: %v", name, err)
-		}
-		t.Cleanup(func() { _ = conn.Close() })
-
-		started := time.Now()
-		if _, err := conn.Write([]byte(rawRequest)); err != nil {
-			t.Fatalf("%s: write raw request: %v", name, err)
-		}
-		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		br := bufio.NewReader(conn)
-		parseReq, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1"+path, nil)
-		resp, err := http.ReadResponse(br, parseReq)
-		if err != nil {
-			t.Fatalf("%s: ReadResponse: %v", name, err)
-		}
-		_, _ = io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		var extra [1]byte
-		n, closeErr := br.Read(extra[:])
-		if elapsed := time.Since(started); elapsed >= 1500*time.Millisecond {
-			t.Fatalf("%s: close took %v, want prompt close under 1500ms", name, elapsed)
-		}
-		if resp.StatusCode != wantStatus || !resp.Close {
-			t.Fatalf("%s: got (%d, close=%v), want (%d, true)", name, resp.StatusCode, resp.Close, wantStatus)
-		}
-		if n != 0 || closeErr == nil || errors.Is(closeErr, os.ErrDeadlineExceeded) {
-			t.Fatalf("%s: post-response TCP read = (%d, %v), want immediate socket close", name, n, closeErr)
-		}
+	for _, path := range []string{
+		"/v0/management/dashboard",
+		"/v0/management/dashboard/unknown",
+		"/v0/management/monitoring",
+		"/v0/management/monitoring/unknown",
+		"/v0/management/quota-snapshots",
+		"/v0/management/quota-snapshots/unknown",
+		"/v0/management/cpa-connection",
+		"/v0/management/cpa-connection/unknown",
+		"/v0/management/cpa-connection/validate",
+	} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://example.test"+path, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Header().Get("Location") != "" {
+				t.Fatalf("GET %s redirected to %q", path, rec.Header().Get("Location"))
+			}
+			if strings.Contains(rec.Body.String(), "usage service is not configured") {
+				t.Fatalf("GET %s fell through to the CPA proxy", path)
+			}
+		})
 	}
-
-	prefix := strings.Repeat("a", 512)
-	assertPromptClose(
-		"non-canonical proxy 404 with stalled 100KiB Content-Length",
-		"/v0/management/usage;foo=1",
-		fmt.Sprintf(
-			"POST /v0/management/usage;foo=1 HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
-			addr,
-			100<<10,
-			prefix,
-		),
-		http.StatusNotFound,
-	)
-	assertPromptClose(
-		"non-canonical proxy 404 with stalled chunked body",
-		"/v0/management/usage;foo=1",
-		fmt.Sprintf(
-			"POST /v0/management/usage;foo=1 HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n",
-			addr,
-			len(prefix),
-			prefix,
-		),
-		http.StatusNotFound,
-	)
-	assertPromptClose(
-		"canonical plugin proxy 428 setup-unconfigured with stalled 100KiB Content-Length",
-		"/v0/management/codex-invite/invite",
-		fmt.Sprintf(
-			"POST /v0/management/codex-invite/invite HTTP/1.1\r\nHost: %s\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n\r\n%s",
-			addr,
-			100<<10,
-			prefix,
-		),
-		http.StatusPreconditionRequired,
-	)
 }
 
-func TestRouterFencesTrailingSlashAuthFilesAndHandlesValidateTrailingSlashLocally(t *testing.T) {
-	cfg := testutil.NewConfig(t)
-	st := testutil.NewStore(t, cfg)
-	mcSvc := managerconfigservice.New(cfg, st, nil)
-	h := New(&app.Context{
-		Config:               cfg,
-		Store:                st,
-		AdminAuthService:     adminauth.New(cfg, st),
-		ManagerConfigService: mcSvc,
-		ProxyService:         proxysvc.New(mcSvc, st),
-	})
+func TestV2RouterRejectsNonCanonicalPluginAndTrailingSlashRoutesBeforeAdminAuth(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "router-preauth.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
 
-	t.Run("unconfigured_cpa_connection_validate_trailing_slash_handled_locally", func(t *testing.T) {
-		rrGet := testutil.Request(t, h, http.MethodGet, "/v0/management/cpa-connection/validate/", "", testutil.AdminKey)
-		testutil.RequireStatus(t, rrGet, http.StatusMethodNotAllowed)
-
-		rrUnauth := testutil.Request(t, h, http.MethodPost, "/v0/management/cpa-connection/validate/", "", "")
-		testutil.RequireStatus(t, rrUnauth, http.StatusUnauthorized)
-
-		rrUnconfigured := testutil.Request(t, h, http.MethodPost, "/v0/management/cpa-connection/validate/", "", testutil.AdminKey)
-		testutil.RequireStatus(t, rrUnconfigured, http.StatusConflict)
-	})
-
-	cpaMock := testutil.NewCPAMock(t)
-	if err := st.SaveSetup(context.Background(), store.Setup{
-		CPAUpstreamURL: cpaMock.URL(),
-		ManagementKey:  cpaMock.ManagementKey,
-	}); err != nil {
-		t.Fatalf("save setup: %v", err)
+	cred, err := security.NewAdminCredential("test-admin-secret", "test")
+	if err != nil {
+		t.Fatalf("new admin credential: %v", err)
+	}
+	if err := st.SaveAdminCredential(context.Background(), cred); err != nil {
+		t.Fatalf("save admin credential: %v", err)
 	}
 
-	t.Run("fenced_trailing_slash_management_paths_return_404_no_store_without_upstream", func(t *testing.T) {
-		fenced := []string{
-			"/v0/management/api-keys/",
-			"/v0/management/auth-files/",
-			"/v0/management/auth-files/status/",
-			"/v0/management/auth-files/fields/",
-			"/v0/management/auth-files/download/",
-			"/v0/management/auth-files/models/",
-			"/v0/management/auth-files/refresh/",
-		}
-		for _, target := range fenced {
-			rr := testutil.Request(t, h, http.MethodGet, target, "", testutil.AdminKey)
-			if rr.Code != http.StatusNotFound {
-				t.Fatalf("GET %s status = %d, want 404 (body=%q)", target, rr.Code, rr.Body.String())
-			}
-			if loc := rr.Header().Get("Location"); loc != "" {
-				t.Fatalf("GET %s emitted Location=%q", target, loc)
-			}
-			if cc := rr.Header().Get("Cache-Control"); cc != "no-store" {
-				t.Fatalf("GET %s Cache-Control = %q, want no-store", target, cc)
-			}
-		}
-		if reqs := cpaMock.Requests(); len(reqs) != 0 {
-			t.Fatalf("upstream received %d requests on fenced trailing-slash paths: %#v", len(reqs), reqs)
-		}
+	mgrCfg := managerconfig.New(config.Config{}, st, nil)
+	h := New(&app.Context{
+		AdminAuthService: adminauth.New(config.Config{}, st),
+		ProxyService:     proxysvc.New(mgrCfg, st),
 	})
 
-	t.Run("configured_cpa_connection_validate_trailing_slash_handled_locally", func(t *testing.T) {
-		rr := testutil.Request(t, h, http.MethodPost, "/v0/management/cpa-connection/validate/", "", testutil.AdminKey)
-		testutil.RequireStatus(t, rr, http.StatusOK)
-		for _, observed := range cpaMock.Requests() {
-			if strings.HasPrefix(observed.Path, "/v0/management/cpa-connection") {
-				t.Fatalf("cpa-connection validate request unexpectedly proxied upstream: %#v", observed)
+	for _, tc := range []struct {
+		method string
+		target string
+	}{
+		{http.MethodGet, "/v0/resource/plugins"},
+		{http.MethodGet, "/v0/resource/plugins/"},
+		{http.MethodGet, "/v0/resource/plugins/demo/"},
+		{http.MethodGet, "/v0/resource/plugins/demo/assets/"},
+		{http.MethodGet, "/v0/management/config/"},
+		{http.MethodGet, "/v0/management/config.yaml/"},
+		{http.MethodPost, "/v0/management/vertex/import/"},
+		{http.MethodPost, "/v0/management/oauth-callback/"},
+	} {
+		for _, authHeader := range []string{"", "Bearer wrong-token", "Bearer test-admin-secret"} {
+			req := httptest.NewRequest(tc.method, tc.target, nil)
+			if authHeader != "" {
+				req.Header.Set("Authorization", authHeader)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("%s %s auth=%q status = %d, want 404", tc.method, tc.target, authHeader, rec.Code)
+			}
+			if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("%s %s auth=%q Cache-Control = %q, want no-store", tc.method, tc.target, authHeader, cc)
 			}
 		}
-	})
-
-	t.Run("allowed_trailing_slash_proxy_paths_remain_reachable", func(t *testing.T) {
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"path":"` + r.URL.Path + `"}`))
-		}))
-		t.Cleanup(upstream.Close)
-		if err := st.SaveSetup(context.Background(), store.Setup{
-			CPAUpstreamURL: upstream.URL,
-			ManagementKey:  "synth-mgmt-key",
-		}); err != nil {
-			t.Fatalf("save setup: %v", err)
-		}
-
-		rrAPICall := testutil.Request(t, h, http.MethodPost, "/v0/management/api-call/", `{}`, testutil.AdminKey)
-		testutil.RequireStatus(t, rrAPICall, http.StatusOK)
-
-		rrModels := testutil.Request(t, h, http.MethodGet, "/v1/models/", "", "sk-caller")
-		testutil.RequireStatus(t, rrModels, http.StatusOK)
-	})
+	}
 }

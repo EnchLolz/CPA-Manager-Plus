@@ -296,9 +296,14 @@ export function buildAntigravityQuotaGroupsFromModels(
   ].filter((group): group is AntigravityQuotaGroup => group !== null);
 }
 
-export function buildAntigravityQuotaGroups(
+export interface AntigravityQuotaGroupsBuildResult {
+  groups: AntigravityQuotaGroup[];
+  hasStructuredGroups: boolean;
+}
+
+export function buildAntigravityQuotaGroupsWithMeta(
   payload: AntigravityQuotaSummaryPayload
-): AntigravityQuotaGroup[] {
+): AntigravityQuotaGroupsBuildResult {
   const groups = Array.isArray(payload.groups) ? payload.groups : [];
   const parsedGroups = groups
     .map((group, groupIndex): AntigravityQuotaGroup | null => {
@@ -347,13 +352,24 @@ export function buildAntigravityQuotaGroups(
     })
     .filter((group): group is AntigravityQuotaGroup => group !== null);
 
-  if (parsedGroups.length > 0) return parsedGroups;
-
-  if (payload.models && typeof payload.models === 'object' && !Array.isArray(payload.models)) {
-    return buildAntigravityQuotaGroupsFromModels(payload.models, payload);
+  if (parsedGroups.length > 0) {
+    return { groups: parsedGroups, hasStructuredGroups: true };
   }
 
-  return [];
+  if (payload.models && typeof payload.models === 'object' && !Array.isArray(payload.models)) {
+    return {
+      groups: buildAntigravityQuotaGroupsFromModels(payload.models, payload),
+      hasStructuredGroups: false,
+    };
+  }
+
+  return { groups: [], hasStructuredGroups: false };
+}
+
+export function buildAntigravityQuotaGroups(
+  payload: AntigravityQuotaSummaryPayload
+): AntigravityQuotaGroup[] {
+  return buildAntigravityQuotaGroupsWithMeta(payload).groups;
 }
 
 function toInt(value: unknown): number | null {

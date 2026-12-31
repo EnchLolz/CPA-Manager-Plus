@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -137,7 +138,7 @@ func TestCodexInspectionWorkersConcurrentTickCreateOneRun(t *testing.T) {
 	started := make(chan struct{})
 	var once sync.Once
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/auth-files" {
+		if r.URL.Path == "/v8/management/credentials" {
 			once.Do(func() { close(started) })
 			<-r.Context().Done()
 			return
@@ -275,7 +276,7 @@ func TestCodexInspectionWorkerScheduledXAIUsesUpgradedClientHeaders(t *testing.T
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_, _ = w.Write([]byte(`{"files":[{"name":"xai-scheduled.json","auth_index":"xai-worker-1","provider":"xai","auth_kind":"oauth","account":"worker@example.com","user":{"id":"worker-user-1"}}]}`))
 		case r.URL.Path == "/v0/management/api-call" && r.Method == http.MethodPost:
 			var payload struct {
@@ -454,7 +455,7 @@ func newWorkerManagerConfig(upstreamURL string, enabled bool) store.ManagerConfi
 func newWorkerInspectionServer(t *testing.T, block bool) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/auth-files" {
+		if r.URL.Path == "/v8/management/credentials" {
 			if block {
 				<-r.Context().Done()
 				return
@@ -466,4 +467,87 @@ func newWorkerInspectionServer(t *testing.T, block bool) *httptest.Server {
 	}))
 	t.Cleanup(server.Close)
 	return server
+}
+
+func TestCodexInspectionWorkerInitialDelay(t *testing.T) {
+	t.Run("SetInitialDelay clamps negative values", func(t *testing.T) {
+		w := NewCodexInspectionWorker(nil, nil)
+		w.SetInitialDelay(-5 * time.Second)
+		if w.initialDelay != 0 {
+			t.Fatalf("initialDelay = %v, want 0", w.initialDelay)
+		}
+		var nilWorker *CodexInspectionWorker
+		nilWorker.SetInitialDelay(time.Second)
+	})
+
+	t.Run("cancels cleanly before initialDelay expires without ticking", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			_, _ = w.Write([]byte(`{"files":[]}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		st := newWorkerInspectionStore(t, filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err := st.SaveManagerConfig(context.Background(), newWorkerManagerConfig(srv.URL, true)); err != nil {
+			t.Fatalf("save manager config: %v", err)
+		}
+		w := NewCodexInspectionWorker(st, newWorkerInspectionService(t, st))
+		w.SetInitialDelay(time.Hour)
+		w.Start(context.Background())
+
+		stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelStop()
+		if err := w.StopAndWait(stopCtx); err != nil {
+			t.Fatalf("StopAndWait: %v", err)
+		}
+		if got := requests.Load(); got != 0 {
+			t.Fatalf("upstream auth-files requests during canceled initialDelay = %d, want 0", got)
+		}
+	})
+
+	t.Run("runs first tick after initialDelay elapses", func(t *testing.T) {
+		hitCh := make(chan time.Time, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v0/management/auth-files" {
+				select {
+				case hitCh <- time.Now():
+				default:
+				}
+				_, _ = w.Write([]byte(`{"files":[]}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		st := newWorkerInspectionStore(t, filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err := st.SaveManagerConfig(context.Background(), newWorkerManagerConfig(srv.URL, true)); err != nil {
+			t.Fatalf("save manager config: %v", err)
+		}
+		w := NewCodexInspectionWorker(st, newWorkerInspectionService(t, st))
+		w.SetInitialDelay(120 * time.Millisecond)
+		start := time.Now()
+		w.Start(context.Background())
+		t.Cleanup(func() {
+			stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelStop()
+			_ = w.StopAndWait(stopCtx)
+		})
+
+		select {
+		case hit := <-hitCh:
+			t.Fatalf("codex inspection ran too early after %v (want >= 120ms)", hit.Sub(start))
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		select {
+		case hit := <-hitCh:
+			if elapsed := hit.Sub(start); elapsed < 80*time.Millisecond {
+				t.Fatalf("codex inspection ran after %v, want staggered initialDelay", elapsed)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for codex inspection tick after initialDelay")
+		}
+	})
 }

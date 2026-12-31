@@ -5,6 +5,7 @@ import {
   type CodexInspectionConfigurableSettings,
   type CodexInspectionLogLevel,
   type CodexInspectionProgressSnapshot,
+  type CodexInspectionQuotaWindowMode,
   type CodexInspectionResultItem,
   type CodexInspectionRunResult,
   type CodexInspectionStoredActionFilter,
@@ -20,6 +21,7 @@ import { formatXaiProbeIssue } from '@/utils/quota/xaiPresentation';
 import {
   codexInspectionTargetTypesToSelection,
   normalizeCodexInspectionTargetTypes,
+  normalizeQuotaWindowMode,
 } from './codexInspectionSettings';
 import {
   getCodexInspectionOwnershipIdentityKey,
@@ -102,6 +104,7 @@ export type InspectionSettingsDraft = {
   xaiInferenceModel: string;
   xaiInferencePrompt: string;
   usedPercentThreshold: string;
+  quotaWindowMode: string;
   sampleSize: string;
   autoActionMode: CodexInspectionAutoActionMode;
   autoRecoverEnabled: boolean;
@@ -167,26 +170,30 @@ export const toSettingsDraft = (
   xaiInferenceModel: settings.xaiInferenceModel,
   xaiInferencePrompt: settings.xaiInferencePrompt,
   usedPercentThreshold: String(settings.usedPercentThreshold),
+  quotaWindowMode: settings.quotaWindowMode,
   sampleSize: String(settings.sampleSize),
   autoActionMode: settings.autoActionMode,
   autoRecoverEnabled: settings.autoRecoverEnabled,
 });
 
-export const formatActionLabel = (action: CodexInspectionAction, t: TFunction) => {
+export const codexInspectionActionLabelKey = (action: CodexInspectionAction) => {
   switch (action) {
     case 'delete':
-      return t('monitoring.codex_inspection_action_delete');
+      return 'monitoring.codex_inspection_action_delete';
     case 'disable':
-      return t('monitoring.codex_inspection_action_disable');
+      return 'monitoring.codex_inspection_action_disable';
     case 'enable':
-      return t('monitoring.codex_inspection_action_enable');
+      return 'monitoring.codex_inspection_action_enable';
     case 'reauth':
-      return t('monitoring.codex_inspection_action_reauth');
+      return 'monitoring.codex_inspection_action_reauth';
     case 'keep':
     default:
-      return t('monitoring.codex_inspection_action_keep');
+      return 'monitoring.codex_inspection_action_keep';
   }
 };
+
+export const formatActionLabel = (action: CodexInspectionAction, t: TFunction) =>
+  t(codexInspectionActionLabelKey(action));
 
 const isCodexInspectionActionValue = (value: unknown): value is CodexInspectionAction =>
   value === 'delete' ||
@@ -635,6 +642,34 @@ export const toServerInspectionLogViewEntry = (
   };
 };
 
+// A nested parameter points at a label key. If that key disappears the log must
+// still read like text, so fall back to its last segment instead of the path.
+const readableKeyTail = (key: string) => {
+  const tail = key.slice(key.lastIndexOf('.') + 1).replace(/_/g, ' ');
+  return tail.charAt(0).toUpperCase() + tail.slice(1);
+};
+
+/**
+ * A stored log keeps the template, not the text: format it in the language the
+ * page shows now, including the labels nested in its parameters.
+ */
+export const formatStoredLogMessage = (
+  entry: Pick<CodexInspectionStoredLogEntry, 'message' | 'messageKey' | 'messageParams'>,
+  t: TFunction
+): string => {
+  if (!entry.messageKey) return entry.message;
+  if (!entry.messageParams) return t(entry.messageKey);
+  const params = Object.fromEntries(
+    Object.entries(entry.messageParams).map(([name, value]) => [
+      name,
+      typeof value === 'object'
+        ? t(value.key, { defaultValue: readableKeyTail(value.key) })
+        : value,
+    ])
+  );
+  return t(entry.messageKey, params);
+};
+
 export const toLocalInspectionLogViewEntry = (
   entry: InspectionLogEntry,
   t: TFunction
@@ -643,7 +678,7 @@ export const toLocalInspectionLogViewEntry = (
   return {
     id: entry.id,
     level: entry.level,
-    message: entry.message,
+    message: formatStoredLogMessage(entry, t),
     timestamp: entry.timestamp,
     ...(detail ? { detail } : {}),
   };
@@ -1152,6 +1187,7 @@ export const formatAutoActionModeLabel = (mode: CodexInspectionAutoActionMode, t
 export type SharedInspectionConfigField =
   | 'targetTypes'
   | 'usedPercentThreshold'
+  | 'quotaWindowMode'
   | 'sampleSize'
   | 'workers'
   | 'deleteWorkers'
@@ -1195,6 +1231,7 @@ export type ValidatedInspectionConfigValues = {
   xaiInferenceModel: string;
   xaiInferencePrompt: string;
   usedPercentThreshold: number;
+  quotaWindowMode: CodexInspectionQuotaWindowMode;
   sampleSize: number;
   autoActionMode: CodexInspectionAutoActionMode;
   autoRecoverEnabled: boolean;
@@ -1219,10 +1256,15 @@ export const normalizeInspectionAutoActionMode = (
   return 'none';
 };
 
+export type InspectionConfigValidationOptions = {
+  strictServerThreshold?: boolean;
+};
+
 // 字段级即时校验,边界与 normalizeConfigurableSettings 保持一致,作为两模式单一校验源。
 export const validateInspectionConfigFields = (
   draft: SharedInspectionConfigDraft,
-  t: TFunction
+  t: TFunction,
+  options?: InspectionConfigValidationOptions
 ): InspectionConfigFieldErrors => {
   const errors: InspectionConfigFieldErrors = {};
 
@@ -1257,8 +1299,17 @@ export const validateInspectionConfigFields = (
   checkInteger('retries', 0, 'monitoring.codex_inspection_settings_retries_label');
   checkInteger('sampleSize', 0, 'monitoring.codex_inspection_settings_sample_size_label');
 
-  const threshold = Number(draft.usedPercentThreshold.trim());
-  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 100) {
+  const rawThreshold = draft.usedPercentThreshold.trim();
+  const threshold = Number(rawThreshold);
+  const normalizedThreshold =
+    Number.isFinite(threshold) && threshold > 0 && threshold <= 1 ? threshold * 100 : threshold;
+  const isInvalidThreshold =
+    rawThreshold === '' ||
+    !Number.isFinite(threshold) ||
+    (options?.strictServerThreshold
+      ? threshold <= 0 || threshold > 100 || normalizedThreshold <= 1
+      : threshold < 0 || threshold > 100);
+  if (isInvalidThreshold) {
     errors.usedPercentThreshold = t('monitoring.codex_inspection_settings_invalid_threshold', {
       field: t('monitoring.codex_inspection_settings_used_percent_threshold_label'),
     });
@@ -1272,9 +1323,10 @@ export const hasInspectionConfigFieldErrors = (errors: InspectionConfigFieldErro
 
 export const validateInspectionConfigDraft = (
   draft: SharedInspectionConfigDraft,
-  t: TFunction
+  t: TFunction,
+  options?: InspectionConfigValidationOptions
 ): InspectionConfigDraftValidation => {
-  const errors = validateInspectionConfigFields(draft, t);
+  const errors = validateInspectionConfigFields(draft, t, options);
   if (hasInspectionConfigFieldErrors(errors)) {
     return { ok: false, errors, values: null };
   }
@@ -1294,6 +1346,7 @@ export const validateInspectionConfigDraft = (
       xaiInferenceModel: draft.xaiInferenceModel.trim(),
       xaiInferencePrompt: draft.xaiInferencePrompt.trim(),
       usedPercentThreshold: Number(draft.usedPercentThreshold.trim()),
+      quotaWindowMode: normalizeQuotaWindowMode(draft.quotaWindowMode),
       sampleSize: Number(draft.sampleSize.trim()),
       autoActionMode: normalizeInspectionAutoActionMode(draft.autoActionMode),
       autoRecoverEnabled: draft.autoRecoverEnabled === true,

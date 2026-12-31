@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "runId": "cpamp-fresh-adoption-resource-network-arm64-686e9a7ebd18",
+  "caseRef": "fresh-network-client-api-keys-verify",
+  "platform": "linux/arm64",
+  "sourceClass": "network_existing",
+  "consumerImplementationSha256": "1049afe0e9bd10af803d6525cfb60e62c8e9403a036b780191eaf19b39438874",
+  "readbackVerified": true,
+  "effectiveAuthVerified": true,
+  "destinationVerified": true,
+  "verifiedResources": {
+    "client-api-keys": 133,
+    "cpa-auth-files": 2,
+    "cpa-config-routing": 23,
+    "provider-state-api-keys": 5
+  },
+  "targetArtifactId": "sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f",
+  "targetArchiveSha256": "2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9",
+  "targetBinarySha256": "27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f",
+  "gatewayPending": true
+}

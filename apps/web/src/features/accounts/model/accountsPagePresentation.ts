@@ -22,9 +22,13 @@ import type { MonitoringAccountHistoryItem, MonitoringAnalyticsEventRow } from '
 import { parseQuotaResetLabelMs } from '@/utils/quota/formatters';
 import { formatUsd } from '@/utils/usage';
 import { getEffectiveAccountInspectionAction } from './accountCredentialEvidence';
+import type { PluginProviderBrand } from '@/stores/usePluginCatalogStore';
+import { isReservedBuiltInProvider } from '@/utils/providerKeys';
 
 export type AccountsView = 'accounts' | 'health' | 'oauth';
 export type DetailTab = 'overview' | 'quota' | 'config' | 'models' | 'diagnostics';
+export type PluginDetailTabId = `plugin:${string}:${string}`;
+export type AccountDetailActiveTab = DetailTab | PluginDetailTabId;
 export type SortableAccountColumn = Extract<
   AccountRowSortKey,
   'name' | 'plan' | 'note' | 'reset' | 'remaining' | 'priority' | 'recent' | 'quota' | 'created'
@@ -98,13 +102,63 @@ export const getAccountSortFieldOption = (value: AccountSortFieldValue) =>
   ACCOUNT_SORT_FIELD_OPTIONS.find((option) => option.value === value) ??
   DEFAULT_ACCOUNT_SORT_FIELD_OPTION;
 
-export const getProviderLabel = (provider: string, t: TFunction) => {
+export interface GetProviderLabelOptions {
+  pluginBrand?: PluginProviderBrand | null;
+}
+
+export type PluginProviderLabelResolver = (provider: string) => string | null;
+
+const activePluginProviderLabelResolvers = new Map<symbol, PluginProviderLabelResolver>();
+const LEGACY_PLUGIN_PROVIDER_LABEL_RESOLVER_TOKEN = Symbol(
+  'legacy-plugin-provider-label-resolver'
+);
+
+export const registerActivePluginProviderLabelResolver = (
+  resolver: PluginProviderLabelResolver
+): (() => void) => {
+  const token = Symbol('plugin-provider-label-resolver');
+  activePluginProviderLabelResolvers.set(token, resolver);
+  return () => {
+    activePluginProviderLabelResolvers.delete(token);
+  };
+};
+
+export const setActivePluginProviderLabelResolver = (
+  resolver: PluginProviderLabelResolver | null
+): void => {
+  activePluginProviderLabelResolvers.delete(LEGACY_PLUGIN_PROVIDER_LABEL_RESOLVER_TOKEN);
+  if (resolver) {
+    activePluginProviderLabelResolvers.set(LEGACY_PLUGIN_PROVIDER_LABEL_RESOLVER_TOKEN, resolver);
+  }
+};
+
+const resolveFromActivePluginProviderLabelResolvers = (provider: string): string => {
+  const entries = Array.from(activePluginProviderLabelResolvers.values());
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const resolvedName = entries[index]?.(provider)?.trim();
+    if (resolvedName) return resolvedName;
+  }
+  return '';
+};
+
+export const getProviderLabel = (
+  provider: string,
+  t: TFunction,
+  options?: GetProviderLabelOptions | PluginProviderBrand | null
+) => {
   const key = `auth_files.filter_${provider}`;
   const translated = t(key);
   if (translated !== key) return translated;
   if (provider === 'all') return t('accounts.filter_all');
   if (provider === 'iflow') return 'iFlow';
   if (provider === 'xai') return 'xAI';
+  if (!isReservedBuiltInProvider(provider)) {
+    const explicitBrand = options && 'displayName' in options ? options : options?.pluginBrand;
+    const explicitName = explicitBrand?.displayName?.trim();
+    if (explicitName) return explicitName;
+    const resolvedName = resolveFromActivePluginProviderLabelResolvers(provider);
+    if (resolvedName) return resolvedName;
+  }
   return provider.charAt(0).toUpperCase() + provider.slice(1);
 };
 
@@ -227,51 +281,6 @@ export const formatQuotaResetDisplay = (
 
 const QUOTA_RESET_MINUTE_MS = 60 * 1000;
 const QUOTA_RESET_HOUR_MS = 60 * QUOTA_RESET_MINUTE_MS;
-
-export interface QuotaResetRemainingDuration {
-  unit: 'day' | 'hour' | 'minute' | 'subminute';
-  value: number;
-}
-
-export const getQuotaResetRemainingDuration = (
-  expiresAtMs: number | null | undefined,
-  nowMs = Date.now()
-): QuotaResetRemainingDuration | null => {
-  if (
-    typeof expiresAtMs !== 'number' ||
-    !Number.isFinite(expiresAtMs) ||
-    expiresAtMs <= 0 ||
-    !Number.isFinite(nowMs)
-  ) {
-    return null;
-  }
-  const diffMs = expiresAtMs - nowMs;
-  if (diffMs <= 0) {
-    return null;
-  }
-  if (diffMs >= QUOTA_RESET_DAY_MS) {
-    return {
-      unit: 'day',
-      value: Math.floor(diffMs / QUOTA_RESET_DAY_MS),
-    };
-  }
-  if (diffMs >= QUOTA_RESET_HOUR_MS) {
-    return {
-      unit: 'hour',
-      value: Math.floor(diffMs / QUOTA_RESET_HOUR_MS),
-    };
-  }
-  if (diffMs >= QUOTA_RESET_MINUTE_MS) {
-    return {
-      unit: 'minute',
-      value: Math.floor(diffMs / QUOTA_RESET_MINUTE_MS),
-    };
-  }
-  return {
-    unit: 'subminute',
-    value: 0,
-  };
-};
 
 export interface QuotaResetRelativeOptions {
   locale?: string;
@@ -606,16 +615,6 @@ const selectKimiQuotaListWindows = (
   return limits;
 };
 
-export const selectMetaQuotaListWindows = (
-  quotaWindows: AccountQuotaDisplayWindow[]
-): AccountQuotaDisplayWindow[] => {
-  const preferredKeys = ['meta:window', 'meta:weekly'];
-
-  return preferredKeys
-    .map((key) => quotaWindows.find((window) => window.key === key))
-    .filter((window): window is AccountQuotaDisplayWindow => Boolean(window));
-};
-
 export const resolveWindowDurationSeconds = (
   window: AccountQuotaDisplayWindow
 ): number => {
@@ -727,7 +726,12 @@ export const getQuotaWindowReadableLabel = (
       baseLabel = window.label?.trim() || 'Product';
       break;
     case 'summary':
-      baseLabel = t ? t('accounts.col_quota') : (window.label?.trim() || 'Summary');
+      baseLabel =
+        window.source === 'generic' && window.label?.trim()
+          ? window.label.trim()
+          : t
+            ? t('accounts.col_quota')
+            : (window.label?.trim() || 'Summary');
       break;
     default: {
       const label = window.label?.trim() ?? '';
@@ -773,6 +777,13 @@ export const getQuotaWindowReadableLabel = (
     }
   }
 
+  if (window.source === 'generic' && window.groupLabel?.trim()) {
+    const scopeLabel = window.groupLabel.trim();
+    if (scopeLabel && !baseLabel.toLowerCase().includes(scopeLabel.toLowerCase())) {
+      return `${scopeLabel} ${baseLabel}`;
+    }
+  }
+
   return baseLabel;
 };
 
@@ -811,13 +822,22 @@ export const selectAccountQuotaMainListWindows = (
         candidates = quotaWindows.filter((window) => window.windowMode !== 'non_window');
       }
       break;
-    case 'meta':
-      candidates = selectMetaQuotaListWindows(quotaWindows);
-      break;
     case 'claude':
-    default:
       candidates = standardQuotaWindows;
       break;
+    default: {
+      const genericWindows = quotaWindows.filter((window) => window.source === 'generic');
+      if (genericWindows.length > 0) {
+        const bucketWindows = genericWindows.filter((window) => window.remainingPercent !== null);
+        const summaryWindows = genericWindows.filter(
+          (window) => window.remainingPercent === null && Boolean(window.amountLabel)
+        );
+        candidates = [...bucketWindows, ...summaryWindows];
+      } else {
+        candidates = standardQuotaWindows;
+      }
+      break;
+    }
   }
 
   const indexed = candidates.map((w, index) => ({
@@ -827,9 +847,6 @@ export const selectAccountQuotaMainListWindows = (
   }));
 
   indexed.sort((a, b) => {
-    if (row.provider === 'meta') {
-      return a.index - b.index;
-    }
     if (a.duration !== b.duration) {
       return a.duration - b.duration;
     }
@@ -868,12 +885,19 @@ export const selectAccountQuotaListWindows = (
       return standardQuotaWindows.length > 0
         ? standardQuotaWindows
         : quotaWindows.slice(0, 2);
-    case 'meta':
-      return selectMetaQuotaListWindows(quotaWindows);
     case 'claude':
       return standardQuotaWindows;
-    default:
+    default: {
+      const genericWindows = quotaWindows.filter((window) => window.source === 'generic');
+      if (genericWindows.length > 0) {
+        const bucketWindows = genericWindows.filter((window) => window.remainingPercent !== null);
+        const summaryWindows = genericWindows.filter(
+          (window) => window.remainingPercent === null && Boolean(window.amountLabel)
+        );
+        return [...bucketWindows, ...summaryWindows];
+      }
       return standardQuotaWindows;
+    }
   }
 };
 

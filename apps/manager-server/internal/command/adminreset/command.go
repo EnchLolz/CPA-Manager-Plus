@@ -37,9 +37,9 @@ func Run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 	if err := validateDatabaseFile(dbPath); err != nil {
 		return err
 	}
-	databaseLock, err := processlock.Acquire(dbPath)
+	databaseLock, err := acquireOfflineLock(dbPath, "admin reset")
 	if err != nil {
-		return fmt.Errorf("acquire admin reset lock; stop Manager Server and retry: %w", err)
+		return err
 	}
 	defer func() { _ = databaseLock.Close() }()
 	dbPath = databaseLock.DatabasePath()
@@ -58,7 +58,7 @@ func Run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 		return fmt.Errorf("reset admin key: %w", err)
 	}
 
-	_, _ = fmt.Fprintln(stdout, "CPA Manager Plus admin key reset.")
+	_, _ = fmt.Fprintln(stdout, "CPAMP admin key reset.")
 	if result.Generated {
 		_, _ = fmt.Fprintf(stdout, "New admin key: %s\n", result.AdminKey)
 		_, _ = fmt.Fprintln(stdout, "Save this value now. It will not be shown again.")
@@ -74,6 +74,42 @@ type options struct {
 	DBPath       string
 }
 
+// acquireOfflineLock takes the exclusive Manager ownership lock an offline
+// command needs. Only real contention means Manager Server is running, so the
+// "stop Manager Server and retry" advice is printed for LockErrorLocked alone; a
+// permission, symlink/replacement, read-only or unsupported-filesystem failure is
+// an environment fault and says what it is, because telling the operator to stop
+// a server that is already stopped hides the real cause.
+func acquireOfflineLock(dbPath, command string) (*processlock.Lock, error) {
+	lock, err := processlock.Acquire(dbPath)
+	if err == nil {
+		return lock, nil
+	}
+	if errors.Is(err, processlock.ErrLocked) {
+		return nil, fmt.Errorf("acquire %s lock; stop Manager Server and retry: %w", command, err)
+	}
+	return nil, fmt.Errorf("acquire %s lock (%s): %w", command, offlineLockFault(err), err)
+}
+
+// offlineLockFault names the environment condition behind a non-contention lock
+// failure without echoing a host path.
+func offlineLockFault(err error) string {
+	switch processlock.ClassifyError(err) {
+	case processlock.LockErrorPermissionDenied:
+		return "permission denied opening the database or its ownership lock file"
+	case processlock.LockErrorInvalid:
+		return "the database or its ownership lock file failed symlink, hardlink, or regular-file validation"
+	case processlock.LockErrorReadOnly:
+		return "the data filesystem is read-only"
+	case processlock.LockErrorUnsupported:
+		return "the data filesystem does not support advisory file locking"
+	case processlock.LockErrorNotFound:
+		return "the database ownership lock file is missing"
+	default:
+		return "environment or filesystem error"
+	}
+}
+
 func parseArgs(args []string, stderr io.Writer) (options, error) {
 	var opts options
 	fs := flag.NewFlagSet("reset-admin-key", flag.ContinueOnError)
@@ -82,7 +118,7 @@ func parseArgs(args []string, stderr io.Writer) (options, error) {
 	fs.StringVar(&opts.AdminKeyFile, "admin-key-file", "", "file containing the new admin key")
 	fs.StringVar(&opts.DBPath, "db-path", "", "SQLite database path; defaults to Manager Server config")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stderr, "Usage: cpa-manager-plus reset-admin-key [--db-path PATH] [--admin-key VALUE | --admin-key-file PATH]")
+		_, _ = fmt.Fprintln(stderr, "Usage: cpamp reset-admin-key [--db-path PATH] [--admin-key VALUE | --admin-key-file PATH]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -175,7 +211,7 @@ func ensureManagerDB(ctx context.Context, dbPath string) error {
 		return fmt.Errorf("validate sqlite %s: %w", dbPath, err)
 	}
 	if !found["settings"] || !found["usage_events"] {
-		return fmt.Errorf("SQLite database at %s does not look like a CPA Manager Plus Manager Server database", dbPath)
+		return fmt.Errorf("SQLite database at %s does not look like a CPAMP Manager Server database", dbPath)
 	}
 	return nil
 }

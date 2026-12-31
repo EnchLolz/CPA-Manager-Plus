@@ -1,4 +1,7 @@
 import type {
+  ClaudeResponseHeaderQuotaMetadata,
+  ClaudeResponseHeaderQuotaWindow,
+  ResponseHeaderMetadata,
   ResponseHeaderQuotaMetadata,
   ResponseHeaderQuotaWindow,
   UsageHeaderSnapshot,
@@ -623,3 +626,161 @@ export const hasUsageHeaderDiagnosticSignal = (
   );
 
 export const hasUsageHeaderSnapshotSignal = hasUsageHeaderDiagnosticSignal;
+
+export interface NormalizedClaudeHeaderQuotaWindow {
+  key: 'five_hour' | 'seven_day';
+  id: 'five-hour' | 'seven-day';
+  shortLabel: '5h' | '7d';
+  usedPercent: number | null;
+  resetAtMs: number | null;
+  status: string;
+}
+
+const normalizeClaudeHeaderQuotaWindow = (
+  key: 'five_hour' | 'seven_day',
+  window: ClaudeResponseHeaderQuotaWindow | null | undefined
+): NormalizedClaudeHeaderQuotaWindow | null => {
+  if (!window || typeof window !== 'object') return null;
+  const usedPercent = readNumber(window.used_percent);
+  const resetValue = readNumber(window.reset_at_ms);
+  const resetAtMs = resetValue !== null && resetValue > 0 ? resetValue : null;
+  const status = readString(window.status);
+  if (usedPercent === null && resetAtMs === null && !status) {
+    return null;
+  }
+  return {
+    key,
+    id: key === 'five_hour' ? 'five-hour' : 'seven-day',
+    shortLabel: key === 'five_hour' ? '5h' : '7d',
+    usedPercent,
+    resetAtMs,
+    status,
+  };
+};
+
+export const getClaudeHeaderQuotaMetadata = (
+  metadata: ResponseHeaderMetadata | null | undefined
+): ClaudeResponseHeaderQuotaMetadata | undefined => {
+  const claudeQuota = metadata?.claude_quota;
+  if (!claudeQuota || typeof claudeQuota !== 'object') return undefined;
+  return claudeQuota;
+};
+
+export const getHeaderSnapshotClaudeQuotaMetadata = (
+  snapshot: UsageHeaderSnapshot | null | undefined
+): ClaudeResponseHeaderQuotaMetadata | undefined =>
+  getClaudeHeaderQuotaMetadata(snapshot?.response_metadata);
+
+export const extractClaudeHeaderQuotaWindows = (
+  claudeQuota: ClaudeResponseHeaderQuotaMetadata | null | undefined
+): NormalizedClaudeHeaderQuotaWindow[] => {
+  if (!claudeQuota || typeof claudeQuota !== 'object') return [];
+  const windows: NormalizedClaudeHeaderQuotaWindow[] = [];
+  const fiveHour = normalizeClaudeHeaderQuotaWindow('five_hour', claudeQuota.five_hour);
+  if (fiveHour) windows.push(fiveHour);
+  const sevenDay = normalizeClaudeHeaderQuotaWindow('seven_day', claudeQuota.seven_day);
+  if (sevenDay) windows.push(sevenDay);
+  return windows;
+};
+
+export const hasClaudeHeaderQuotaSignal = (
+  claudeQuota: ClaudeResponseHeaderQuotaMetadata | null | undefined
+): boolean => {
+  if (!claudeQuota || typeof claudeQuota !== 'object') return false;
+  if (extractClaudeHeaderQuotaWindows(claudeQuota).length > 0) return true;
+  const unifiedResetAtMs = readNumber(claudeQuota.unified_reset_at_ms);
+  return Boolean(
+    readString(claudeQuota.unified_status) ||
+      (unifiedResetAtMs !== null && unifiedResetAtMs > 0) ||
+      readString(claudeQuota.representative_claim) ||
+      readString(claudeQuota.overage_status) ||
+      readString(claudeQuota.overage_disabled_reason) ||
+      readString(claudeQuota.seven_day_oi_status)
+  );
+};
+
+const formatClaudeHeaderPercent = (value: number): string => {
+  const clamped = Math.max(0, Math.min(100, value));
+  const formatted = Number.isInteger(clamped)
+    ? String(clamped)
+    : clamped.toFixed(1).replace(/\.0$/, '');
+  return `${formatted}%`;
+};
+
+export const formatClaudeHeaderQuotaWindowPart = (
+  window: NormalizedClaudeHeaderQuotaWindow,
+  options: {
+    formatResetAt?: (resetAtMs: number) => string;
+    resetLabel?: string;
+    label?: string;
+  } = {}
+): string => {
+  const segments: string[] = [options.label ?? window.shortLabel];
+  if (window.usedPercent !== null) {
+    segments.push(formatClaudeHeaderPercent(window.usedPercent));
+  }
+  if (window.status) {
+    segments.push(`(${window.status})`);
+  }
+  if (window.resetAtMs !== null && options.formatResetAt) {
+    const resetText = options.formatResetAt(window.resetAtMs);
+    if (resetText) {
+      segments.push(
+        options.resetLabel ? `${options.resetLabel} ${resetText}` : resetText
+      );
+    }
+  }
+  return segments.join(' ');
+};
+
+export const formatClaudeHeaderQuotaParts = (
+  claudeQuota: ClaudeResponseHeaderQuotaMetadata | null | undefined,
+  options: {
+    formatResetAt?: (resetAtMs: number) => string;
+    resetLabel?: string;
+    fiveHourLabel?: string;
+    sevenDayLabel?: string;
+    statusLabel?: string;
+    claimLabel?: string;
+    overageLabel?: string;
+  } = {}
+): string[] => {
+  if (!hasClaudeHeaderQuotaSignal(claudeQuota)) return [];
+  const parts: string[] = [];
+  const windows = extractClaudeHeaderQuotaWindows(claudeQuota);
+  for (const window of windows) {
+    parts.push(
+      formatClaudeHeaderQuotaWindowPart(window, {
+        formatResetAt: options.formatResetAt,
+        resetLabel: options.resetLabel,
+        label:
+          window.key === 'five_hour'
+            ? (options.fiveHourLabel ?? window.shortLabel)
+            : (options.sevenDayLabel ?? window.shortLabel),
+      })
+    );
+  }
+  const unifiedStatus = readString(claudeQuota?.unified_status);
+  const hasMatchingWindowStatus =
+    unifiedStatus !== '' && windows.some((window) => window.status === unifiedStatus);
+  if (unifiedStatus && !hasMatchingWindowStatus) {
+    parts.push(options.statusLabel ? `${options.statusLabel}: ${unifiedStatus}` : unifiedStatus);
+  }
+  const representativeClaim = readString(claudeQuota?.representative_claim);
+  if (representativeClaim) {
+    parts.push(
+      options.claimLabel
+        ? `${options.claimLabel}: ${representativeClaim}`
+        : representativeClaim
+    );
+  }
+  const overageStatus = readString(claudeQuota?.overage_status);
+  if (overageStatus) {
+    const disabledReason = readString(claudeQuota?.overage_disabled_reason);
+    const overageText = disabledReason
+      ? `${overageStatus} (${disabledReason})`
+      : overageStatus;
+    parts.push(options.overageLabel ? `${options.overageLabel}: ${overageText}` : overageText);
+  }
+  return parts;
+};

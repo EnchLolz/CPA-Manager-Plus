@@ -12,6 +12,7 @@ import (
 )
 
 type quotaCooldownRecoveryStub struct {
+	calls        int
 	authFileName string
 	authIndex    string
 	provider     string
@@ -27,10 +28,14 @@ func (s *quotaCooldownRecoveryStub) RecoverOwnedCooldown(
 	provider string,
 	expected *model.QuotaCooldownRecoveryExpectation,
 ) (bool, error) {
+	s.calls++
 	s.authFileName = authFileName
 	s.authIndex = authIndex
 	s.provider = provider
-	s.expected = expected
+	if expected != nil {
+		copied := *expected
+		s.expected = &copied
+	}
 	return s.recovered, s.err
 }
 
@@ -64,7 +69,7 @@ func TestServerCompatQuotaCooldownsList(t *testing.T) {
 
 	var resp struct {
 		Items []struct {
-			ID              int64  `json:"id"`
+			CooldownID      int64  `json:"cooldownId"`
 			UpdatedAtMs     int64  `json:"updatedAtMs"`
 			AuthFileName    string `json:"authFileName"`
 			AuthIndex       string `json:"authIndex"`
@@ -92,10 +97,7 @@ func TestServerCompatQuotaCooldownsList(t *testing.T) {
 	if item.AuthFileName != "xai-1.json" || item.AccountSnapshot != "xai-user@example.com" || item.Provider != "xai" || item.Owner != model.QuotaCooldownOwnerXAIFreeUsage {
 		t.Fatalf("item = %#v", item)
 	}
-	if item.ID != persisted.ID || item.UpdatedAtMs != persisted.UpdatedAtMS {
-		t.Fatalf("version = (%d, %d), want (%d, %d)", item.ID, item.UpdatedAtMs, persisted.ID, persisted.UpdatedAtMS)
-	}
-	if item.RecoverAtMs != now+3_600_000 || item.DisabledAtMs != now || item.CreatedAtMs <= 0 {
+	if item.RecoverAtMs != now+3_600_000 || item.DisabledAtMs != now || item.CreatedAtMs <= 0 || item.CooldownID != persisted.ID || item.UpdatedAtMs != persisted.UpdatedAtMS {
 		t.Fatalf("timestamps = %#v", item)
 	}
 	if item.Evidence.Provider != "xai" || item.Evidence.Actual != 1_024_413 || item.Evidence.Limit != 1_000_000 || item.Evidence.Remaining != 0 || item.Evidence.Overage != 24_413 || !item.Evidence.RecoverAtEstimated {
@@ -124,7 +126,7 @@ func TestServerCompatQuotaCooldownRecoverUsesEventDrivenRecoveryService(t *testi
 		server.Handler(),
 		http.MethodPost,
 		"/usage-service/quota-cooldowns/recover",
-		`{"authFileName":"codex.json","authIndex":"auth-1","provider":"codex"}`,
+		`{"authFileName":"codex.json","authIndex":"auth-1","provider":"codex","cooldownId":1,"updatedAtMs":3000}`,
 		testutil.AdminKey,
 	)
 	testutil.RequireStatus(t, rr, http.StatusOK)
@@ -136,35 +138,24 @@ func TestServerCompatQuotaCooldownRecoverUsesEventDrivenRecoveryService(t *testi
 	if !resp.Recovered {
 		t.Fatal("recovered = false, want true")
 	}
-	if recovery.authFileName != "codex.json" || recovery.authIndex != "auth-1" || recovery.provider != "codex" || recovery.expected != nil {
+	if recovery.calls != 1 || recovery.authFileName != "codex.json" || recovery.authIndex != "auth-1" || recovery.provider != "codex" || recovery.expected == nil || recovery.expected.ID != 1 || recovery.expected.UpdatedAtMS != 3000 || recovery.expected.Conditional {
 		t.Fatalf("recovery request = %#v", recovery)
 	}
 }
 
-func TestServerCompatQuotaCooldownRecoverDoesNotDowngradeConditions(t *testing.T) {
+func TestServerCompatQuotaCooldownRecoverRejectsMissingGeneration(t *testing.T) {
 	cfg := testutil.NewConfig(t)
 	db := testutil.NewStore(t, cfg)
 	server := New(cfg, db, collector.NewManager(cfg, db))
-	recovery := &quotaCooldownRecoveryStub{}
+	recovery := &quotaCooldownRecoveryStub{recovered: true}
 	server.AppContext().QuotaCooldownRecoveryService = recovery
-	const path = "/usage-service/quota-cooldowns/recover"
-	const prefix = `{"authFileName":"codex.json","authIndex":"auth-1","provider":"codex","mode":"conditional"`
-	for _, suffix := range []string{`}`, `,"expectedCooldownId":42}`, `,"expectedCooldownId":42,"expectedUpdatedAtMs":null}`} {
-		rr := testutil.Request(t, server.Handler(), http.MethodPost, path, prefix+suffix, testutil.AdminKey)
+	for _, generation := range []string{"", `,"cooldownId":1`, `,"cooldownId":1,"updatedAtMs":0`} {
+		rr := testutil.Request(t, server.Handler(), http.MethodPost, "/usage-service/quota-cooldowns/recover",
+			`{"authFileName":"codex.json","authIndex":"auth-1","provider":"codex"`+generation+`}`, testutil.AdminKey)
 		testutil.RequireStatus(t, rr, http.StatusBadRequest)
 	}
-	if recovery.authIndex != "" {
-		t.Fatalf("malformed condition reached recovery service: %#v", recovery)
-	}
-	rr := testutil.Request(t, server.Handler(), http.MethodPost, path,
-		prefix+`,"expectedCooldownId":42,"expectedUpdatedAtMs":1234,"expectedAccountId":"workspace-1","expectedAccountSnapshot":"ALICE@example.com"}`,
-		testutil.AdminKey)
-	testutil.RequireStatus(t, rr, http.StatusOK)
-	var resp map[string]bool
-	testutil.DecodeJSON(t, rr, &resp)
-	want := model.QuotaCooldownRecoveryExpectation{ID: 42, UpdatedAtMS: 1234, AccountID: "workspace-1", AccountSnapshot: "alice@example.com"}
-	if resp["recovered"] || recovery.expected == nil || *recovery.expected != want {
-		t.Fatalf("recover response = %v, condition = %#v", resp, recovery.expected)
+	if recovery.authFileName != "" {
+		t.Fatal("missing generation invoked mutation service")
 	}
 }
 
@@ -197,6 +188,85 @@ func TestServerCompatQuotaCooldownsRequiresPanelAuth(t *testing.T) {
 
 	post := testutil.Request(t, handler, http.MethodPost, "/usage-service/quota-cooldowns", "", testutil.AdminKey)
 	testutil.RequireStatus(t, post, http.StatusMethodNotAllowed)
+}
+
+func TestServerCompatQuotaCooldownListSetsNoStoreAndCodexIdentity(t *testing.T) {
+	cfg := testutil.NewConfig(t)
+	db := testutil.NewStore(t, cfg)
+	if _, err := db.QuotaCooldowns.UpsertActive(context.Background(), model.QuotaCooldownUpsert{
+		AuthFileName:     "codex-auth.json",
+		AuthIndex:        "auth-1",
+		AccountSnapshot:  "Alice@Example.com",
+		Provider:         "codex",
+		EvidenceJSON:     `{"workspace":"workspace-1","member":"alice@example.com"}`,
+		RecoverAtMS:      4_000_000_000_000,
+		Owner:            model.QuotaCooldownOwnerUsage429,
+		EventHash:        "evt-list-identity",
+		PreDisabledState: true,
+		DisabledAtMS:     3_999_000_000_000,
+	}); err != nil {
+		t.Fatalf("seed cooldown: %v", err)
+	}
+
+	handler := New(cfg, db, collector.NewManager(cfg, db)).Handler()
+	rr := testutil.Request(t, handler, http.MethodGet, "/usage-service/quota-cooldowns", "", testutil.AdminKey)
+	testutil.RequireStatus(t, rr, http.StatusOK)
+	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+
+	var resp struct {
+		Items []struct {
+			CooldownID           int64  `json:"cooldownId"`
+			UpdatedAtMs          int64  `json:"updatedAtMs"`
+			AccountID            string `json:"accountId"`
+			AccountSnapshot      string `json:"accountSnapshot"`
+			IdentityConflict     bool   `json:"identityConflict"`
+			EarlyRecoveryBlocked bool   `json:"earlyRecoveryBlocked"`
+		} `json:"items"`
+	}
+	testutil.DecodeJSON(t, rr, &resp)
+	if len(resp.Items) != 1 {
+		t.Fatalf("items = %#v, want 1", resp.Items)
+	}
+	item := resp.Items[0]
+	if item.CooldownID <= 0 || item.UpdatedAtMs <= 0 || item.AccountID != "workspace-1" || item.AccountSnapshot != "alice@example.com" || item.IdentityConflict || !item.EarlyRecoveryBlocked {
+		t.Fatalf("unexpected list item: %#v", item)
+	}
+}
+
+func TestServerCompatQuotaCooldownRecoverDoesNotDowngradeConditions(t *testing.T) {
+	cfg := testutil.NewConfig(t)
+	db := testutil.NewStore(t, cfg)
+	server := New(cfg, db, collector.NewManager(cfg, db))
+	recovery := &quotaCooldownRecoveryStub{recovered: true}
+	server.AppContext().QuotaCooldownRecoveryService = recovery
+
+	for _, payload := range []string{
+		`{"authFileName":"codex.json","authIndex":"auth-1","provider":"codex","mode":"conditional"}`,
+		`{"authFileName":"codex.json","authIndex":"auth-1","provider":"codex","mode":null,"cooldownId":1,"updatedAtMs":3000}`,
+		`{"authFileName":"codex.json","authIndex":"auth-1","provider":"codex","cooldownId":1,"updatedAtMs":3000,"expectedAccountId":null}`,
+		`{"authFileName":"codex.json","authIndex":"auth-1","provider":"codex","mode":"conditional","cooldownId":1,"updatedAtMs":3000,"expectedCooldownId":2}`,
+	} {
+		rr := testutil.Request(t, server.Handler(), http.MethodPost, "/usage-service/quota-cooldowns/recover", payload, testutil.AdminKey)
+		testutil.RequireStatus(t, rr, http.StatusBadRequest)
+	}
+	if recovery.calls != 0 {
+		t.Fatalf("malformed conditional requests invoked recovery %d times", recovery.calls)
+	}
+
+	rr := testutil.Request(
+		t,
+		server.Handler(),
+		http.MethodPost,
+		"/usage-service/quota-cooldowns/recover",
+		`{"authFileName":"codex.json","authIndex":"auth-1","provider":"codex","mode":"conditional","cooldownId":7,"updatedAtMs":4500,"expectedAccountId":"workspace-1","expectedAccountSnapshot":"ALICE@example.com"}`,
+		testutil.AdminKey,
+	)
+	testutil.RequireStatus(t, rr, http.StatusOK)
+	if recovery.calls != 1 || recovery.expected == nil || !recovery.expected.Conditional || recovery.expected.ID != 7 || recovery.expected.UpdatedAtMS != 4500 || recovery.expected.AccountID != "workspace-1" || recovery.expected.AccountSnapshot != "alice@example.com" {
+		t.Fatalf("conditional recovery request = %#v", recovery)
+	}
 }
 
 func containsInternalField(body string) bool {

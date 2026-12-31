@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "runId": "AQ02-847f8e31740250ee944ee702c1d43d21455ef3f25a3f0f8d",
+  "caseRef": "AQ03-E01-real-auth",
+  "records": [
+    {
+      "expectationRef": "AQ03-E01-real-auth-HTTP",
+      "outcome": "pass",
+      "observationCode": "EXPECTED_MATCH",
+      "httpStatus": 200,
+      "elapsedMs": 1128,
+      "requestBytes": 0,
+      "responseBytes": 681
+    },
+    {
+      "expectationRef": "AQ03-E01-real-auth-STATE",
+      "outcome": "pass",
+      "observationCode": "EXPECTED_MATCH",
+      "httpStatus": 200,
+      "elapsedMs": 1128,
+      "requestBytes": 0,
+      "responseBytes": 681
+    },
+    {
+      "expectationRef": "AQ03-E01-real-auth-CONTROL",
+      "outcome": "pass",
+      "observationCode": "EXPECTED_MATCH",
+      "httpStatus": 200,
+      "elapsedMs": 1128,
+      "requestBytes": 0,
+      "responseBytes": 681
+    }
+  ]
+}

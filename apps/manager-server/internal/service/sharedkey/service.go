@@ -21,6 +21,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/pricing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -314,29 +315,13 @@ func (s *Service) Gateway(w http.ResponseWriter, r *http.Request) {
 
 // Upstream credentials remain on the server and are never stored in shared keys.
 func (s *Service) upstreamKey(ctx context.Context, setup store.Setup) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(setup.CPAUpstreamURL, "/")+"/v0/management/api-keys", nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+setup.ManagementKey)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	resp, err := s.client.Do(req.WithContext(ctx))
+	keys, err := cpa.FetchAPIKeys(ctx, setup.CPAUpstreamURL, setup.ManagementKey)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return "", errors.New("CPA key lookup failed")
-	}
-	var result struct {
-		Keys      []string `json:"api-keys"`
-		CamelKeys []string `json:"apiKeys"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
-		return "", err
-	}
-	for _, key := range append(result.Keys, result.CamelKeys...) {
+	for _, key := range keys {
 		if strings.TrimSpace(key) != "" {
 			return key, nil
 		}

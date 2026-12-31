@@ -16,6 +16,7 @@ import {
   getHeaderSnapshotErrorKind,
 } from '@/utils/usageHeaderSnapshots';
 import { isKnownHealthyCodexQuota } from './accountCredentialEvidence';
+import { isAuthOrPolicyCooldownEntry } from './proxyCooldown';
 import {
   classifyAccountObservedDiagnosticEvidence,
   classifyAccountQuotaRefreshEvidence,
@@ -27,15 +28,25 @@ import {
 import type { AccountRow } from './accountRows';
 
 export const CODEX_COOLDOWN_OWNER = 'cpamp_usage_429';
-const NON_FAILURE_GATEWAY_STATES = new Set([
-  '',
-  'active',
-  'available',
-  'enabled',
-  'healthy',
-  'ok',
-  'disabled',
-]);
+const NON_FAILURE_GATEWAY_STATES: Record<string, true> = {
+  '': true,
+  active: true,
+  available: true,
+  enabled: true,
+  healthy: true,
+  ok: true,
+  disabled: true,
+};
+
+export interface CodexCooldownTarget {
+  authIndex: string;
+  gateway: boolean;
+  manager: QuotaCooldownInfo | null;
+  accountId: string | null;
+  accountSnapshot: string | null;
+  credentialSignature: string;
+  gatewaySignature: string;
+}
 
 export const canReconcileCodexCooldownFromQuota = (
   quota: CodexQuotaState,
@@ -106,14 +117,110 @@ export const readCodexGatewayCooldown = (file: AuthFileItem) => {
       fail_status_code: codes.find((code) => code >= 400) ?? textStatus,
       fail_summary: summary,
     });
-  const quota = file.quota_exceeded === true || classify(statusText) === 'quota';
+  const structured = readStructuredCodexCooldowns(file);
+  const legacyQuota =
+    file.quota_blocked === true ||
+    file.quota_blocked === 'true' ||
+    file.quota_exceeded === true ||
+    classify(statusText) === 'quota';
+  // When CPA v8's structured `cooldowns` array is present it is authoritative:
+  // an empty or all-expired array must not fall back to stale scalar fields.
+  const quota = structured.present ? structured.quota : legacyQuota;
   const blocked =
     [...codes, textStatus ?? 0].some((code) => code >= 400 && code !== 402 && code !== 429) ||
     /\b(?:401|403|forbidden)\b|\bmanually[_ -]disabled\b/.test(statusText) ||
     isObservedCodexAuthenticationError(status, message) ||
-    (message !== '' && !NON_FAILURE_GATEWAY_STATES.has(message) && classify(message) !== 'quota') ||
-    (!quota && (file.unavailable === true || !NON_FAILURE_GATEWAY_STATES.has(status)));
+    structured.blocked ||
+    (message !== '' && !NON_FAILURE_GATEWAY_STATES[message] && classify(message) !== 'quota') ||
+    (!quota && (file.unavailable === true || !NON_FAILURE_GATEWAY_STATES[status]));
   return { quota, blocked, status, message, codes };
+};
+
+/**
+ * Reads CPA v8's structured `cooldowns[]` plus v8 auth-failure fields so a
+ * Codex credential with a structured-only cooldown gets the unified Codex
+ * cooldown workflow (and never a duplicate generic proxy-cooldown card).
+ */
+const readStructuredCodexCooldowns = (
+  file: AuthFileItem
+): { present: boolean; quota: boolean; blocked: boolean } => {
+  const nowMs = Date.now();
+  let quota = false;
+  let blocked = false;
+  const requiresSignIn = file.requires_sign_in === true || file.requires_sign_in === 'true';
+  const recoveryStage = String(file.recovery_stage ?? file['recoveryStage'] ?? '')
+    .trim()
+    .toLowerCase();
+  if (requiresSignIn || recoveryStage === 'sign_in_required') {
+    blocked = true;
+  }
+  const refreshError = file.refresh_error ?? file['refreshError'];
+  if (refreshError && typeof refreshError === 'object' && !Array.isArray(refreshError)) {
+    const record = refreshError as Record<string, unknown>;
+    const httpStatus = Number(record.http_status ?? record.httpStatus);
+    const code = String(record.code ?? '').trim();
+    const message = String(record.message ?? '').trim();
+    if (httpStatus === 401 || httpStatus === 403 || code !== '' || message !== '') {
+      blocked = true;
+    }
+  }
+  const raw = file.cooldowns;
+  const present = Array.isArray(raw);
+  if (present && Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const record = item as Record<string, unknown>;
+      // Codex treats HTTP 402 as quota, so payment_required stays quota here.
+      if (isAuthOrPolicyCooldownEntry(record, { blockPaymentRequired: false })) {
+        blocked = true;
+        continue;
+      }
+      const retryAtMs = readCooldownTimestampMs(record.retry_at ?? record.retryAt);
+      const remaining =
+        typeof record.remaining_seconds === 'number'
+          ? record.remaining_seconds
+          : typeof record.remainingSeconds === 'number'
+            ? record.remainingSeconds
+            : null;
+      const active =
+        remaining !== null ? remaining > 0 : retryAtMs !== null && retryAtMs > nowMs;
+      if (active) quota = true;
+    }
+  }
+  return { present, quota, blocked };
+};
+
+/** Stable cooldown descriptors for signatures: never include the ticking `remaining_seconds`. */
+const describeStableCodexCooldowns = (raw: unknown): string[] => {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return '';
+      const record = item as Record<string, unknown>;
+      const httpStatus = Number(record.http_status ?? record.httpStatus);
+      return JSON.stringify([
+        typeof record.scope === 'string' ? record.scope : '',
+        typeof record.model_key === 'string' ? record.model_key : '',
+        typeof record.reason === 'string' ? record.reason.trim().toLowerCase() : '',
+        Number.isFinite(httpStatus) ? httpStatus : null,
+        readCooldownTimestampMs(record.retry_at ?? record.retryAt),
+      ]);
+    })
+    .filter((value) => value !== '')
+    .sort();
+};
+
+const readCooldownTimestampMs = (value: unknown): number | null => {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value < 1e12 ? value * 1000 : value;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric) && numeric > 0) return numeric < 1e12 ? numeric * 1000 : numeric;
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return null;
 };
 
 export const classifyCodexCooldownIdentity = (
@@ -148,10 +255,33 @@ export const classifyCodexCooldownIdentity = (
   return 'matching';
 };
 
+export const hasSameCodexCredentialIdentity = (
+  expected: AuthFileItem,
+  live: AuthFileItem
+): boolean => {
+  if (
+    expected.name !== live.name ||
+    classifyCodexCooldownIdentity(expected, null) !== 'matching' ||
+    classifyCodexCooldownIdentity(live, null) !== 'matching'
+  ) {
+    return false;
+  }
+  const expectedIdentity = resolveCredentialIdentity(expected);
+  const liveIdentity = resolveCredentialIdentity(live);
+  return (
+    expectedIdentity.provider === 'codex' &&
+    liveIdentity.provider === 'codex' &&
+    expectedIdentity.authIndex !== null &&
+    expectedIdentity.authIndex === liveIdentity.authIndex &&
+    expectedIdentity.accountId === liveIdentity.accountId &&
+    expectedIdentity.accountSnapshot === liveIdentity.accountSnapshot
+  );
+};
+
 export const getCodexCooldownTarget = (
   file: AuthFileItem,
   cooldowns: Iterable<QuotaCooldownInfo>
-) => {
+): CodexCooldownTarget | null => {
   const identity = resolveCredentialIdentity(file);
   if (
     identity.provider !== 'codex' ||
@@ -197,6 +327,8 @@ export const getCodexCooldownTarget = (
     ]),
     gatewaySignature: JSON.stringify([
       file.unavailable === true,
+      file.quota_blocked === true,
+      describeStableCodexCooldowns(file.cooldowns),
       gateway,
       file.next_retry_after ?? file.nextRetryAfter,
       file.updated_at ?? file.updatedAt,
@@ -204,12 +336,10 @@ export const getCodexCooldownTarget = (
   };
 };
 
-export type CodexCooldownTarget = NonNullable<ReturnType<typeof getCodexCooldownTarget>>;
-
 const getRecordVersion = (record: QuotaCooldownInfo | null) =>
   record &&
   JSON.stringify([
-    record.id,
+    record.cooldownId,
     record.updatedAtMs,
     record.accountId,
     record.authFileName,
@@ -237,9 +367,9 @@ export const matchesCodexCooldownTarget = (
 
 export const hasCodexCooldownGeneration = (
   record: QuotaCooldownInfo
-): record is QuotaCooldownInfo & { id: number; updatedAtMs: number } =>
-  Number.isSafeInteger(record.id) &&
-  (record.id ?? 0) > 0 &&
+): record is QuotaCooldownInfo & { cooldownId: number; updatedAtMs: number } =>
+  Number.isSafeInteger(record.cooldownId) &&
+  (record.cooldownId ?? 0) > 0 &&
   Number.isSafeInteger(record.updatedAtMs) &&
   (record.updatedAtMs ?? 0) > 0;
 
@@ -277,7 +407,7 @@ export async function reconcileCodexCooldown({
   readCooldowns: () => Promise<QuotaCooldownInfo[]>;
   resetGateway: (authIndex: string) => Promise<boolean>;
   recoverManager: (
-    record: QuotaCooldownInfo & { id: number; updatedAtMs: number }
+    record: QuotaCooldownInfo & { cooldownId: number; updatedAtMs: number }
   ) => Promise<boolean>;
 }): Promise<CodexCooldownOutcome> {
   const verified = async (gatewayWasReset = false) => {

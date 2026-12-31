@@ -1,7 +1,10 @@
 package usage
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -202,6 +205,32 @@ func TestIsLongContextInputBoundary(t *testing.T) {
 	}
 	if !IsLongContextInput(272_001) {
 		t.Fatal("272001 input tokens should use long-context pricing")
+	}
+}
+
+func TestSafeRawJSONPreservesAuthIDWhileRedactingAPIKey(t *testing.T) {
+	raw := `{
+		"api_key": "sk-proj-super-secret-key-12345",
+		"auth_id": "cpa-auth-target-id-42",
+		"authId": "cpa-auth-target-id-42",
+		"authorization": "Bearer secret-token-abcdef",
+		"model": "gpt-4",
+		"detail": {
+			"api_key": "sk-nested-key",
+			"auth_id": "cpa-auth-target-id-42"
+		}
+	}`
+
+	sanitized := SafeRawJSON(raw)
+
+	if strings.Contains(sanitized, "sk-proj-super-secret-key-12345") || strings.Contains(sanitized, "secret-token-abcdef") || strings.Contains(sanitized, "sk-nested-key") {
+		t.Fatalf("SafeRawJSON leaked secret raw keys: %s", sanitized)
+	}
+	if !strings.Contains(sanitized, "[redacted]") {
+		t.Fatalf("SafeRawJSON did not redact secret fields: %s", sanitized)
+	}
+	if !strings.Contains(sanitized, `"cpa-auth-target-id-42"`) {
+		t.Fatalf("SafeRawJSON failed to preserve CPA Auth.ID for shadow projection: %s", sanitized)
 	}
 }
 
@@ -441,6 +470,7 @@ func TestDevinRepositoryRoundTrip(t *testing.T) {
 	}
 	if recalculated.CacheCreationTokens != event.NormalizedCacheCreationTokens {
 		t.Errorf("recalculated CacheCreationTokens = %d, want %d", recalculated.CacheCreationTokens, event.NormalizedCacheCreationTokens)
+
 	}
 }
 
@@ -683,8 +713,8 @@ func TestNormalizeCacheAccountingWithRawJSONRequiresCanonicalV2Proof(t *testing.
 			wantTotal:    180,
 		},
 		{
-			name:         "known provider remains authoritative",
-			context:      CacheInputContext{Provider: "openai"},
+			name:         "known executor remains authoritative",
+			context:      CacheInputContext{ExecutorType: "openai"},
 			raw:          independent,
 			input:        20,
 			cached:       80,
@@ -750,3 +780,158 @@ func replaceCacheAccountingTestString(input, old, replacement string) string {
 	return input
 }
 
+func TestImportedDerivedCacheAccountingRequiresMarkedProvenance(t *testing.T) {
+	tests := []struct {
+		name                    string
+		raw                     string
+		context                 CacheInputContext
+		wantMode                string
+		wantUncached, wantTotal int64
+	}{
+		{"marked mixed", `{"format":"cpamp_usage_export","derived_cache_input_mode":"read_included_creation_separate"}`, CacheInputContext{}, CacheInputModeReadIncludedCreationSeparate, 100, 125},
+		{"marked included", `{"format":"cpamp_usage_export","derived_cache_input_mode":"included_in_input"}`, CacheInputContext{}, CacheInputModeIncluded, 95, 120},
+		{"marked separate", `{"format":"cpamp_usage_export","derived_cache_input_mode":"separate_from_input"}`, CacheInputContext{}, CacheInputModeSeparate, 120, 145},
+		{"unmarked mode ignored", `{"derived_cache_input_mode":"read_included_creation_separate"}`, CacheInputContext{}, CacheInputModeSeparate, 120, 145},
+		{"unknown format ignored", `{"format":"unknown","derived_cache_input_mode":"read_included_creation_separate"}`, CacheInputContext{}, CacheInputModeSeparate, 120, 145},
+		{"unsupported mode ignored", `{"format":"cpamp_usage_export","derived_cache_input_mode":"future-mode"}`, CacheInputContext{}, CacheInputModeSeparate, 120, 145},
+		{"explicit evidence wins", `{"format":"cpamp_usage_export","derived_cache_input_mode":"read_included_creation_separate"}`, CacheInputContext{ExplicitMode: CacheInputModeSeparate}, CacheInputModeSeparate, 120, 145},
+		{"known provider wins", `{"format":"cpamp_usage_export","derived_cache_input_mode":"read_included_creation_separate"}`, CacheInputContext{Provider: "openai"}, CacheInputModeIncluded, 95, 120},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hints := RawCacheAccountingHintsFromJSON(tt.raw)
+			if hints.ExplicitMode != "" {
+				t.Fatalf("imported derived mode became explicit: %q", hints.ExplicitMode)
+			}
+			got := NormalizeCacheAccountingWithRawJSON(tt.context, tt.raw, 120, 10, 0, 135, 25, 0, 20, 5)
+			if got.Mode != tt.wantMode || got.UncachedInputTokens != tt.wantUncached || got.TotalInputTokens != tt.wantTotal {
+				t.Fatalf("accounting=%+v, want mode=%s uncached=%d total=%d", got, tt.wantMode, tt.wantUncached, tt.wantTotal)
+			}
+		})
+	}
+}
+
+func TestNormalizeCacheAccountingWithRawJSONWeakLabelDoesNotOverrideCanonicalBreakdown(t *testing.T) {
+	raw := `{
+		"accounting_version": 2,
+		"token_breakdown": {
+			"schema_version": 2,
+			"quality": "complete",
+			"unclassified_tokens": 0,
+			"total_tokens": 130,
+			"input": {
+				"total_tokens": 120,
+				"uncached_tokens": 95,
+				"cache_read_tokens": 20,
+				"cache_write_tokens": 5
+			},
+			"output": {
+				"total_tokens": 10,
+				"non_reasoning_tokens": 10,
+				"reasoning_tokens": 0
+			}
+		}
+	}`
+
+	weakAlias := NormalizeCacheAccountingWithRawJSON(
+		CacheInputContext{DisplayModel: "claude-alias"},
+		raw, 120, 10, 0, 130, 25, 0, 20, 5,
+	)
+	if weakAlias.Mode != CacheInputModeIncluded || weakAlias.UncachedInputTokens != 95 || weakAlias.TotalInputTokens != 120 {
+		t.Fatalf("weak alias accounting=%+v, want included_in_input uncached=95 total=120", weakAlias)
+	}
+
+	strongExecutor := NormalizeCacheAccountingWithRawJSON(
+		CacheInputContext{ExecutorType: "claude", DisplayModel: "claude-alias"},
+		raw, 120, 10, 0, 130, 25, 0, 20, 5,
+	)
+	if strongExecutor.Mode != CacheInputModeSeparate || strongExecutor.TotalInputTokens != 145 {
+		t.Fatalf("strong executor accounting=%+v, want separate_from_input total=145", strongExecutor)
+	}
+}
+
+func TestNormalizeRawMissingTotalTokensReasoningSemantics(t *testing.T) {
+	tests := []struct {
+		name      string
+		raw       string
+		wantTotal int64
+	}{
+		{
+			name:      "openai does not double count reasoning",
+			raw:       `{"model":"gpt-5","provider":"openai","tokens":{"input_tokens":100,"output_tokens":50,"reasoning_tokens":30,"cached_tokens":20}}`,
+			wantTotal: 150,
+		},
+		{
+			name:      "anthropic does not double count reasoning",
+			raw:       `{"model":"claude-sonnet-4-5","provider":"anthropic","tokens":{"input_tokens":100,"output_tokens":50,"reasoning_tokens":30,"cache_read_tokens":20,"cache_creation_tokens":10}}`,
+			wantTotal: 180,
+		},
+		{
+			name:      "gemini adds separate reasoning tokens",
+			raw:       `{"model":"gemini-2.5-pro","provider":"gemini","tokens":{"input_tokens":100,"output_tokens":50,"reasoning_tokens":30,"cached_tokens":20}}`,
+			wantTotal: 180,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ev, err := NormalizeRaw([]byte(tt.raw))
+			if err != nil {
+				t.Fatalf("NormalizeRaw() error = %v", err)
+			}
+			if ev.TotalTokens != tt.wantTotal {
+				t.Fatalf("TotalTokens = %d, want %d", ev.TotalTokens, tt.wantTotal)
+			}
+		})
+	}
+}
+
+func TestNormalizeRawExecutionIDPreventsSameMillisecondHashCollision(t *testing.T) {
+	const sharedTS = "2026-12-28T03:15:00.123456789Z"
+	base := `{"request_id":"req-shared","timestamp":"` + sharedTS + `","endpoint":"POST /v1/responses","model":"gpt-5","auth_index":"0","failed":true,"latency_ms":0,"tokens":{"input_tokens":0,"output_tokens":0}}`
+	legacyEv, err := NormalizeRaw([]byte(base))
+	if err != nil {
+		t.Fatalf("NormalizeRaw(legacy) error = %v", err)
+	}
+	if legacyEv.ExecutionID != "" {
+		t.Fatalf("legacy ExecutionID = %q, want empty", legacyEv.ExecutionID)
+	}
+	// Independently verify exact historical SHA-256 formula for legacy payloads without execution_id.
+	legacyCanonical := "req-shared|" + legacyEv.Timestamp + "|POST /v1/responses|gpt-5|0||0|0|0|0|true|0"
+	sum := sha256.Sum256([]byte(legacyCanonical))
+	wantLegacyHash := hex.EncodeToString(sum[:])
+	if legacyEv.EventHash != wantLegacyHash {
+		t.Fatalf("legacy EventHash = %q, want independent golden %q (canonical=%q)", legacyEv.EventHash, wantLegacyHash, legacyCanonical)
+	}
+
+	// Identical timestamp string + identical request_id + zero tokens/latency:
+	// without execution_id these two events would produce the exact same hash.
+	attempt1Raw := `{"request_id":"req-shared","execution_id":"exec-uuid-1","timestamp":"` + sharedTS + `","endpoint":"POST /v1/responses","model":"gpt-5","auth_index":"0","failed":true,"latency_ms":0,"tokens":{"input_tokens":0,"output_tokens":0}}`
+	attempt2Raw := `{"request_id":"req-shared","execution_id":"exec-uuid-2","timestamp":"` + sharedTS + `","endpoint":"POST /v1/responses","model":"gpt-5","auth_index":"0","failed":true,"latency_ms":0,"tokens":{"input_tokens":0,"output_tokens":0}}`
+	ev1, err := NormalizeRaw([]byte(attempt1Raw))
+	if err != nil {
+		t.Fatalf("NormalizeRaw(attempt1) error = %v", err)
+	}
+	ev2, err := NormalizeRaw([]byte(attempt2Raw))
+	if err != nil {
+		t.Fatalf("NormalizeRaw(attempt2) error = %v", err)
+	}
+	if ev1.Timestamp != ev2.Timestamp || ev1.TimestampMS != ev2.TimestampMS {
+		t.Fatalf("expected identical timestamps, got (%q,%d) vs (%q,%d)", ev1.Timestamp, ev1.TimestampMS, ev2.Timestamp, ev2.TimestampMS)
+	}
+	if ev1.EventHash == ev2.EventHash {
+		t.Fatalf("identical-timestamp distinct execution_id collided on EventHash %q", ev1.EventHash)
+	}
+
+	// Empty request_id with identical timestamp string and distinct camelCase executionId.
+	emptyReq1, err := NormalizeRaw([]byte(`{"executionId":"exec-camel-1","timestamp":"` + sharedTS + `","model":"gpt-5","tokens":{"input_tokens":10,"output_tokens":5}}`))
+	if err != nil {
+		t.Fatalf("NormalizeRaw(emptyReq1) error = %v", err)
+	}
+	emptyReq2, err := NormalizeRaw([]byte(`{"executionId":"exec-camel-2","timestamp":"` + sharedTS + `","model":"gpt-5","tokens":{"input_tokens":10,"output_tokens":5}}`))
+	if err != nil {
+		t.Fatalf("NormalizeRaw(emptyReq2) error = %v", err)
+	}
+	if emptyReq1.EventHash == emptyReq2.EventHash {
+		t.Fatalf("empty request_id with identical timestamp and distinct executionId collided on EventHash %q", emptyReq1.EventHash)
+	}
+}

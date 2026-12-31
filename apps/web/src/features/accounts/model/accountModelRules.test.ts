@@ -24,11 +24,16 @@ describe('accountModelRules', () => {
     ['8.0.32', 'merge'],
     ['8.0.33', 'override'],
     ['v8.0.45', 'override'],
+    ['v8.0.55', 'override'],
+    ['v8.1.29', 'override'],
     ['v8.1.0', 'override'],
     ['v8.0.31-12-gabc1234', 'merge'],
+    ['v8.0.32-0-gabc1234', 'merge'],
+    ['v8.0.32-0-gabc1234-dirty', 'unknown'],
     ['v8.0.32-3-gabc1234', 'unknown'],
+    ['v8.0.33-0-gabc1234', 'override'],
     ['v8.0.33-1-gabc1234-dirty', 'override'],
-    ['v7.1.18-demo', 'merge'],
+    ['v7.1.18-demo', 'unknown'],
     ['v8.0.40-dev', 'unknown'],
     [null, 'unknown'],
   ] as const)('maps CPA %s to %s exclusion precedence', (version, expected) => {
@@ -54,6 +59,23 @@ describe('accountModelRules', () => {
     const merged = buildAccountModelRuleProjection({ ...args, exclusionPriority: 'merge' });
     expect(merged.rows.map((row) => [row.id, row.scope, row.globalPatterns])).toEqual([
       ['gpt-5.6-terra', 'global', ['gpt-5.6-terra']],
+      ['gpt-6-luna', 'credential', []],
+    ]);
+  });
+
+  it('applies override precedence on the embedded CPA v8.1.29 baseline', () => {
+    const priority = getAccountModelExclusionPriority('v8.1.29');
+    expect(priority).toBe('override');
+    const projection = buildAccountModelRuleProjection({
+      provider: 'codex',
+      runtimeModels: [{ id: 'gpt-5.6-terra' }, { id: 'gpt-6-luna' }],
+      modelDefinitions: [],
+      credentialRules: ['gpt-6-luna'],
+      globalRules: { codex: ['gpt-5.6-terra'] },
+      exclusionPriority: priority,
+    });
+    expect(projection.rows.map((row) => [row.id, row.scope, row.globalPatterns])).toEqual([
+      ['gpt-5.6-terra', 'available', []],
       ['gpt-6-luna', 'credential', []],
     ]);
   });
@@ -475,12 +497,10 @@ describe('accountModelRules', () => {
   });
 
   it('cleans up legacy prefixed exact rule when disabling model (Case 10)', () => {
-    const result = setAccountModelExactRule(
-      ['haochi/gpt-5.5'],
+    const result = setAccountModelExactRule(['haochi/gpt-5.5'], 'gpt-5.5', true, [
       'gpt-5.5',
-      true,
-      ['gpt-5.5', 'haochi/gpt-5.5']
-    );
+      'haochi/gpt-5.5',
+    ]);
 
     expect(result).toEqual(['gpt-5.5']);
   });

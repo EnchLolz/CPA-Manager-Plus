@@ -44,6 +44,7 @@ const runInstaller = (env, args = []) =>
     cwd: repoRoot,
     env: {
       ...process.env,
+      CPAMP_OPERATION: '',
       CPAMP_DRY_RUN: '1',
       CPAMP_NON_INTERACTIVE: '1',
       CPAMP_LANG: 'en-US',
@@ -5562,7 +5563,7 @@ done
 set -euo pipefail
 for arg in "$@"; do
   case "$arg" in
-    https://raw.githubusercontent.com/seakee/CPA-Manager-Plus/update-channel/stable-version.txt)
+    https://raw.githubusercontent.com/cpamp-hq/cpamp/update-channel/stable-version.txt)
       printf 'v1.2.3'
       exit 0
       ;;
@@ -5658,7 +5659,7 @@ exit 22
         `#!/usr/bin/env bash
 set -euo pipefail
 for arg in "$@"; do
-  if [ "$arg" = "https://raw.githubusercontent.com/seakee/CPA-Manager-Plus/update-channel/stable-version.txt" ]; then
+  if [ "$arg" = "https://raw.githubusercontent.com/cpamp-hq/cpamp/update-channel/stable-version.txt" ]; then
     printf 'v1.2.3'
     exit 0
   fi
@@ -6133,18 +6134,19 @@ exit 22
 
       expect(result.status).toBe(0);
       expect(combinedOutput(result)).toContain('Detected a legacy native Manager data layout');
+      const canonicalDataDir = realpathSync(path.join(installDir, 'data'));
       const commands = readFileSync(commandLog, 'utf8');
-      expect(commands).toContain(`--db-path ${legacy.dbPath}`);
-      expect(commands).toContain(`--data-key-path ${legacy.dataKeyPath}`);
+      expect(commands).toContain(`--db-path ${path.join(canonicalDataDir, 'usage.sqlite')}`);
+      expect(commands).toContain(`--data-key-path ${path.join(canonicalDataDir, 'data.key')}`);
       const runScript = readFileSync(legacy.runPath, 'utf8');
-      expect(runScript).toContain(`export USAGE_DATA_DIR=${path.join(installDir, 'data')}`);
-      expect(runScript).toContain(`export USAGE_DB_PATH=${path.join(installDir, 'data', 'usage.sqlite')}`);
-      expect(runScript).toContain(`export CPA_MANAGER_DATA_KEY_PATH=${path.join(installDir, 'data', 'data.key')}`);
+      expect(runScript).toContain(`export USAGE_DATA_DIR=${canonicalDataDir}`);
+      expect(runScript).toContain(`export USAGE_DB_PATH=${path.join(canonicalDataDir, 'usage.sqlite')}`);
+      expect(runScript).toContain(`export CPA_MANAGER_DATA_KEY_PATH=${path.join(canonicalDataDir, 'data.key')}`);
       if (process.platform === 'linux') {
         const service = readFileSync(path.join(installDir, 'cpa-manager-plus.service'), 'utf8');
-        expect(service).toContain(`Environment="USAGE_DATA_DIR=${path.join(installDir, 'data')}"`);
-        expect(service).toContain(`Environment="USAGE_DB_PATH=${path.join(installDir, 'data', 'usage.sqlite')}"`);
-        expect(service).toContain(`Environment="CPA_MANAGER_DATA_KEY_PATH=${path.join(installDir, 'data', 'data.key')}"`);
+        expect(service).toContain(`Environment="USAGE_DATA_DIR=${canonicalDataDir}"`);
+        expect(service).toContain(`Environment="USAGE_DB_PATH=${path.join(canonicalDataDir, 'usage.sqlite')}"`);
+        expect(service).toContain(`Environment="CPA_MANAGER_DATA_KEY_PATH=${path.join(canonicalDataDir, 'data.key')}"`);
       }
     } finally {
       stopNativeFixtureProcess(installDir);
@@ -6186,7 +6188,7 @@ exit 22
       expect(result.status).toBe(0);
       expect(combinedOutput(result)).toContain('Detected a legacy native Manager data layout');
       const commands = readFileSync(commandLog, 'utf8');
-      expect(commands).toContain(`--db-path ${legacy.dbPath}`);
+      expect(commands).toContain(`--db-path ${realpathSync(legacy.dbPath)}`);
     } finally {
       stopNativeFixtureProcess(installDir);
       rmSync(installDir, { recursive: true, force: true });
@@ -6659,10 +6661,11 @@ exit 22
       expect(firstResult.status).toBe(0);
       expect(combinedOutput(firstResult)).toContain('Detected a legacy native Manager data layout');
 
+      const canonicalDataDir = realpathSync(path.join(installDir, 'data'));
       const runScript = readFileSync(legacy.runPath, 'utf8');
-      expect(runScript).toContain(`export USAGE_DATA_DIR=${path.join(installDir, 'data')}`);
-      expect(runScript).toContain(`export USAGE_DB_PATH=${path.join(installDir, 'data', 'usage.sqlite')}`);
-      expect(runScript).toContain(`export CPA_MANAGER_DATA_KEY_PATH=${path.join(installDir, 'data', 'data.key')}`);
+      expect(runScript).toContain(`export USAGE_DATA_DIR=${canonicalDataDir}`);
+      expect(runScript).toContain(`export USAGE_DB_PATH=${path.join(canonicalDataDir, 'usage.sqlite')}`);
+      expect(runScript).toContain(`export CPA_MANAGER_DATA_KEY_PATH=${path.join(canonicalDataDir, 'data.key')}`);
 
       if (process.platform !== 'linux') {
         rmSync(path.join(installDir, 'cpa-manager-plus.service'), { force: true });
@@ -6694,6 +6697,74 @@ exit 22
     }
   });
 
+  it('normalizes trailing /. install_dir during #782 legacy fallback so subsequent upgrades succeed', () => {
+    const installDir = mkdtempSync(path.join(os.tmpdir(), 'cpamp-installer-'));
+    const nonNormalizedInstallDir = `${installDir}/.`;
+    const release = writeFakeNativeRelease();
+    const commandLog = path.join(installDir, 'native-command.log');
+    const legacy = writeLegacyNativeInstall(installDir, {
+      configDataDir: './data',
+      omitConfigDataKeyPath: true,
+    });
+
+    try {
+      const firstResult = spawnSync('bash', [installerPath], {
+        cwd: repoRoot,
+        env: {
+          ...process.env,
+          CPAMP_DRY_RUN: '0',
+          CPAMP_NON_INTERACTIVE: '1',
+          CPAMP_CONFIRM: '1',
+          CPAMP_LANG: 'en-US',
+          CPAMP_OPERATION: 'upgrade',
+          CPAMP_VERSION: 'vnext',
+          CPAMP_INSTALL_DIR: nonNormalizedInstallDir,
+          CPAMP_FAKE_NATIVE_ARCHIVE: release.archivePath,
+          FAKE_NATIVE_COMMAND_LOG: commandLog,
+          FAKE_NATIVE_DB_PATH: legacy.dbPath,
+          PATH: `${release.fakeBin}${path.delimiter}${process.env.PATH || ''}`,
+        },
+        encoding: 'utf8',
+      });
+      expect(firstResult.status).toBe(0);
+      expect(combinedOutput(firstResult)).toContain('Detected a legacy native Manager data layout');
+
+      const canonicalDataDir = realpathSync(path.join(installDir, 'data'));
+      const runScript = readFileSync(legacy.runPath, 'utf8');
+      expect(runScript).toContain(`export USAGE_DATA_DIR=${canonicalDataDir}\n`);
+      expect(runScript).toContain(`export USAGE_DB_PATH=${path.join(canonicalDataDir, 'usage.sqlite')}\n`);
+      expect(runScript).toContain(`export CPA_MANAGER_DATA_KEY_PATH=${path.join(canonicalDataDir, 'data.key')}\n`);
+
+      if (process.platform !== 'linux') {
+        rmSync(path.join(installDir, 'cpa-manager-plus.service'), { force: true });
+      }
+
+      const secondResult = spawnSync('bash', [installerPath], {
+        cwd: repoRoot,
+        env: {
+          ...process.env,
+          CPAMP_DRY_RUN: '1',
+          CPAMP_NON_INTERACTIVE: '1',
+          CPAMP_CONFIRM: '1',
+          CPAMP_LANG: 'en-US',
+          CPAMP_OPERATION: 'upgrade',
+          CPAMP_VERSION: 'vnext',
+          CPAMP_INSTALL_DIR: nonNormalizedInstallDir,
+          CPAMP_FAKE_NATIVE_ARCHIVE: release.archivePath,
+          PATH: `${release.fakeBin}${path.delimiter}${process.env.PATH || ''}`,
+        },
+        encoding: 'utf8',
+      });
+      expect(secondResult.status).toBe(0);
+      expect(combinedOutput(secondResult)).not.toContain('Detected a legacy native Manager data layout');
+    } finally {
+      stopNativeFixtureProcess(installDir);
+      rmSync(installDir, { recursive: true, force: true });
+      rmSync(release.fakeBin, { recursive: true, force: true });
+      rmSync(release.fixtureDir, { recursive: true, force: true });
+    }
+  });
+
   it('accepts positional "update" argument for non-interactive native upgrade', () => {
     const installDir = mkdtempSync(path.join(os.tmpdir(), 'cpamp-installer-'));
     const release = writeFakeNativeRelease();
@@ -6705,6 +6776,7 @@ exit 22
         cwd: repoRoot,
         env: {
           ...process.env,
+          CPAMP_OPERATION: '',
           CPAMP_DRY_RUN: '0',
           CPAMP_NON_INTERACTIVE: '1',
           CPAMP_CONFIRM: '1',
@@ -6716,7 +6788,6 @@ exit 22
           FAKE_NATIVE_DB_PATH: legacy.dbPath,
           PATH: `${release.fakeBin}${path.delimiter}${process.env.PATH || ''}`,
         },
-        encoding: 'utf8',
       });
 
       expect(result.status).toBe(0);
@@ -6731,14 +6802,30 @@ exit 22
   });
 
   it('accepts matching CPAMP_OPERATION=upgrade with positional "update"', () => {
-    const result = runInstaller(
-      {
-        CPAMP_OPERATION: 'upgrade',
-      },
-      ['update']
-    );
-    expect(combinedOutput(result)).not.toContain('Conflicting CPAMP operations');
-    expect(combinedOutput(result)).not.toContain('Unsupported operation');
+    const installDir = mkdtempSync(path.join(os.tmpdir(), 'cpamp-installer-'));
+    const release = writeFakeNativeRelease();
+    writeLegacyNativeInstall(installDir);
+
+    try {
+      const result = runInstaller(
+        {
+          CPAMP_OPERATION: 'upgrade',
+          CPAMP_CONFIRM: '1',
+          CPAMP_VERSION: 'vnext',
+          CPAMP_INSTALL_DIR: installDir,
+          CPAMP_FAKE_NATIVE_ARCHIVE: release.archivePath,
+          PATH: `${release.fakeBin}${path.delimiter}${process.env.PATH || ''}`,
+        },
+        ['update']
+      );
+      expect(result.status).toBe(0);
+      expect(combinedOutput(result)).not.toContain('Conflicting CPAMP operations');
+      expect(combinedOutput(result)).not.toContain('Unsupported operation');
+    } finally {
+      rmSync(installDir, { recursive: true, force: true });
+      rmSync(release.fakeBin, { recursive: true, force: true });
+      rmSync(release.fixtureDir, { recursive: true, force: true });
+    }
   });
 
   it('rejects conflicting CPAMP_OPERATION and positional argument', () => {
@@ -6764,5 +6851,108 @@ exit 22
     const result = runInstaller({}, ['update', 'extra']);
     expect(result.status).toBe(1);
     expect(combinedOutput(result)).toContain('Unexpected arguments: update extra');
+  });
+
+  it('validate_target_data_dir_ready avoids GNU find -quit on empty, dotfile, and unreadable dirs', () => {
+    const upgradeScriptPath = path.join(repoRoot, 'bin/upgrade-cpamp-v2.sh');
+    const candidateScriptPath = path.join(repoRoot, 'bin/release/build-embedded-candidate.sh');
+    const upgradeScriptSource = readFileSync(upgradeScriptPath, 'utf8');
+    const candidateScriptSource = readFileSync(candidateScriptPath, 'utf8');
+    expect(upgradeScriptSource).not.toContain('-quit');
+    expect(candidateScriptSource).not.toContain('-quit');
+
+    const upgradeSyntax = spawnSync('bash', ['-n', upgradeScriptPath], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    });
+    expect(upgradeSyntax.status, upgradeSyntax.stderr).toBe(0);
+
+    const fnMatch = upgradeScriptSource.match(/^validate_target_data_dir_ready\(\) \{\n[\s\S]*?\n\}/m);
+    expect(fnMatch, 'validate_target_data_dir_ready definition not found').not.toBeNull();
+
+    const workRoot = mkdtempSync(path.join(os.tmpdir(), 'cpamp-upgrade-find-shim-'));
+    const fakeBin = path.join(workRoot, 'bin');
+    const emptyDir = path.join(workRoot, 'empty-dir');
+    const hiddenDir = path.join(workRoot, 'hidden-dir');
+    const manyEntriesDir = path.join(workRoot, 'many-entries-dir');
+    const unreadableDir = path.join(workRoot, 'unreadable-dir');
+    mkdirSync(fakeBin, { mode: 0o755 });
+    mkdirSync(emptyDir, { mode: 0o755 });
+    mkdirSync(hiddenDir, { mode: 0o755 });
+    mkdirSync(manyEntriesDir, { mode: 0o755 });
+    mkdirSync(unreadableDir, { mode: 0o755 });
+    writeFileSync(path.join(hiddenDir, '.hidden'), 'dotfile');
+    for (let i = 0; i < 300; i += 1) {
+      writeFileSync(path.join(manyEntriesDir, `entry-${String(i).padStart(3, '0')}`), 'x');
+    }
+
+    const realFind = ['/usr/bin/find', '/bin/find'].find((candidate) => existsSync(candidate));
+    const findShim = path.join(fakeBin, 'find');
+    writeFileSync(
+      findShim,
+      `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-quit" ]; then
+    echo "find: unrecognized: -quit" >&2
+    exit 1
+  fi
+done
+${realFind ? `exec ${JSON.stringify(realFind)} "$@"` : 'exit 1'}
+`,
+      { mode: 0o755 }
+    );
+    chmodSync(findShim, 0o755);
+
+    const runCheck = (dir) =>
+      spawnSync(
+        'bash',
+        [
+          '-c',
+          `set -euo pipefail
+fail() { printf 'Upgrade stopped: %s\\n' "$*" >&2; exit 1; }
+${fnMatch[0]}
+validate_target_data_dir_ready "$1" 1
+`,
+          'bash',
+          dir,
+        ],
+        {
+          cwd: repoRoot,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            PATH: `${fakeBin}${path.delimiter}${process.env.PATH || ''}`,
+          },
+        }
+      );
+
+    try {
+      const emptyRes = runCheck(emptyDir);
+      expect(emptyRes.status, emptyRes.stderr).toBe(0);
+      expect(combinedOutput(emptyRes)).not.toContain('unrecognized: -quit');
+
+      const hiddenRes = runCheck(hiddenDir);
+      expect(hiddenRes.status).toBe(1);
+      expect(combinedOutput(hiddenRes)).toMatch(/not empty/);
+      expect(combinedOutput(hiddenRes)).toContain('.hidden');
+      expect(combinedOutput(hiddenRes)).not.toContain('unrecognized: -quit');
+
+      const manyRes = runCheck(manyEntriesDir);
+      expect(manyRes.status).toBe(1);
+      expect(combinedOutput(manyRes)).toMatch(/not empty/);
+      expect(combinedOutput(manyRes)).not.toContain('unrecognized: -quit');
+
+      if (typeof process.getuid !== 'function' || process.getuid() !== 0) {
+        chmodSync(unreadableDir, 0o000);
+        const unreadableRes = runCheck(unreadableDir);
+        expect(unreadableRes.status).toBe(1);
+        expect(combinedOutput(unreadableRes)).toContain(
+          'Failed to inspect target data directory entries'
+        );
+      }
+    } finally {
+      chmodSync(unreadableDir, 0o755);
+      rmSync(workRoot, { recursive: true, force: true });
+    }
   });
 });

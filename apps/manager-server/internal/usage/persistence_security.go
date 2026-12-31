@@ -665,11 +665,16 @@ func PrepareSensitiveFieldsForPersistence(event Event) Event {
 	if event.FailBody != "" {
 		event.FailBody = SanitizeDiagnosticBody(event.FailBody)
 	}
-
 	if event.FailSummary != "" {
 		event.FailSummary = FailSummaryFromBody(event.FailSummary)
 	} else if event.FailBody != "" {
 		event.FailSummary = FailSummaryFromBody(event.FailBody)
+	}
+	if event.FailCode != "" {
+		event.FailCode = SanitizeFailCode(event.FailCode)
+	}
+	if event.ClientCategory != "" {
+		event.ClientCategory = NormalizeClientCategory(event.ClientCategory)
 	}
 
 	if event.RawJSON != "" {

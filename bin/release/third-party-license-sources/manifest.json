@@ -1,0 +1,139 @@
+{
+  "schemaVersion": 1,
+  "reason": "These published npm archives omit original MIT license files, and the Web bundle embeds static/upstream notices not covered by npm package metadata. Original upstream license texts are copied verbatim from pinned immutable upstream commits and SHA256, never synthesized from SPDX expressions. Repository-authored trademark notices bundled with upstream license text are explicitly marked origin=repository-trademark-notice and source=repository, never attributed to a nonexistent upstream URL.",
+  "packages": [
+    {
+      "name": "@uiw/react-codemirror",
+      "version": "4.25.3",
+      "integrity": "sha512-1wtBZTXPIp8u6F/xjHvsUAYlEeF5Dic4xZBnqJyLzv7o7GjGYEUfSz9Z7bo9aK9GAx2uojG/AuBMfhA4uhvIVQ==",
+      "registry": "https://registry.npmjs.org/@uiw%2freact-codemirror/4.25.3",
+      "sourceCommit": "497bc041aeb9559cbebbe21a897955ca18b8f032",
+      "source": "https://raw.githubusercontent.com/uiwjs/react-codemirror/497bc041aeb9559cbebbe21a897955ca18b8f032/LICENSE",
+      "path": "react-codemirror-4.25.3/LICENSE",
+      "sha256": "sha256:fd1f049b3bb5cbaf5143516b72dbc6805cd30cca0cda94edb37160e37662fd17"
+    },
+    {
+      "name": "@uiw/codemirror-extensions-basic-setup",
+      "version": "4.25.3",
+      "integrity": "sha512-F1doRyD50CWScwGHG2bBUtUpwnOv/zqSnzkZqJcX5YAHQx6Z1CuX8jdnFMH6qktRrPU1tfpNYftTWu3QIoHiMA==",
+      "registry": "https://registry.npmjs.org/@uiw%2fcodemirror-extensions-basic-setup/4.25.3",
+      "sourceCommit": "497bc041aeb9559cbebbe21a897955ca18b8f032",
+      "source": "https://raw.githubusercontent.com/uiwjs/react-codemirror/497bc041aeb9559cbebbe21a897955ca18b8f032/LICENSE",
+      "path": "react-codemirror-4.25.3/LICENSE",
+      "sha256": "sha256:fd1f049b3bb5cbaf5143516b72dbc6805cd30cca0cda94edb37160e37662fd17"
+    },
+    {
+      "name": "html-parse-stringify",
+      "version": "3.0.1",
+      "integrity": "",
+      "registryIntegrity": "sha512-KknJ50kTInJ7qIScF3jeaFRpMpE8/lfiTdzf/twXyPBLAGrLRTmkz3AdTnKeh40X8k9L2fdYwEp/42WGXIRGcg==",
+      "registry": "https://registry.npmjs.org/html-parse-stringify/3.0.1",
+      "packageSourceCommit": "ce46022f537ef9b050fac592f9fcc30bf838e5ba",
+      "sourceCommit": "a2659e6eac3603ba8b46958e0bd35b337108261f",
+      "source": "https://raw.githubusercontent.com/HenrikJoreteg/html-parse-stringify/a2659e6eac3603ba8b46958e0bd35b337108261f/LICENSE",
+      "reason": "The lock records version but no integrity. The registry gitHead has only an MIT declaration; its immediate child adds the original LICENSE (upstream issue #61), with no code changes. Preserve this upstream-added notice and its distinct revision, not a fabricated release-era text.",
+      "path": "html-parse-stringify-3.0.1/LICENSE",
+      "sha256": "sha256:f51aa7a410f3d3ff9352a5422b76c072588ac76b63861f59447502caeacacc16"
+    },
+    {
+      "name": "https-proxy-agent",
+      "version": "5.0.1",
+      "integrity": "sha512-dFcAjpTQFgoLMzC2VwU+C/CbS7uRL0lWmxDITmqm7C+7F0Odmj6s9l6alZc6AELXhrnggM2CeWSXHGOdX2YtwA==",
+      "registry": "https://registry.npmjs.org/https-proxy-agent/5.0.1",
+      "sourceCommit": "5923589c2e5206504772c250ac4f20fc31122d3b",
+      "source": "https://raw.githubusercontent.com/TooTallNate/node-https-proxy-agent/5923589c2e5206504772c250ac4f20fc31122d3b/packages/https-proxy-agent/LICENSE",
+      "path": "https-proxy-agent-5.0.1/LICENSE",
+      "sha256": "sha256:8d8c55319c7729d57be811c747452636688d54f19701ee0752b6b15ad3771d9a",
+      "reason": "The published npm archive omits any license file: the registry gitHead tree of this exact release has no LICENSE, and the MIT grant lives only in the shipped README. The vendored original is the first LICENSE file upstream committed for this package (license-only change 5923589, #251 \"Moved licenses to separate files\") in the upstream monorepo; its copyright holder and MIT text are unchanged from the release-era README grant. The pin is recorded by immutable revision and SHA256 rather than synthesizing text from the SPDX expression.",
+      "packageSourceCommit": "d0d80cc0482f20495aa8595f802e1a9f3b1b3409"
+    },
+    {
+      "name": "agent-base",
+      "version": "6.0.2",
+      "integrity": "sha512-RZNwNclF7+MS/8bDg70amg32dyeZGZxiDuQmZxKLAlQjr3jGyLx+4Kkk58UO7D2QdgFIQCovuSuZESne6RG6XQ==",
+      "registry": "https://registry.npmjs.org/agent-base/6.0.2",
+      "sourceCommit": "5923589c2e5206504772c250ac4f20fc31122d3b",
+      "source": "https://raw.githubusercontent.com/TooTallNate/node-https-proxy-agent/5923589c2e5206504772c250ac4f20fc31122d3b/packages/agent-base/LICENSE",
+      "path": "agent-base-6.0.2/LICENSE",
+      "sha256": "sha256:8d8c55319c7729d57be811c747452636688d54f19701ee0752b6b15ad3771d9a",
+      "reason": "The published npm archive omits any license file: the registry gitHead tree of this exact release has no LICENSE, and the MIT grant lives only in the shipped README. The vendored original is the first LICENSE file upstream committed for this package (license-only change 5923589, #251 \"Moved licenses to separate files\") in the upstream monorepo; its copyright holder and MIT text are unchanged from the release-era README grant. The pin is recorded by immutable revision and SHA256 rather than synthesizing text from the SPDX expression.",
+      "packageSourceCommit": "c4b8ea2e1a11bae023bb09b708050a50418204e9"
+    }
+  ],
+  "bundledSources": [
+    {
+      "component": "web",
+      "name": "lucide-icons/lucide",
+      "version": "e715245d",
+      "licenseExpression": "ISC AND MIT",
+      "repository": "https://github.com/lucide-icons/lucide",
+      "sourceCommit": "e715245d62667c800e7f54c94b1b023692e900a3",
+      "repoPaths": [
+        "apps/web/src/components/ui/icons.tsx"
+      ],
+      "reason": "Web UI icons are sourced from lucide under ISC AND MIT; the bundle ships the upstream LICENSE.",
+      "files": [
+        {
+          "filename": "LICENSE",
+          "path": "lucide-e715245d/LICENSE",
+          "sha256": "sha256:b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57",
+          "source": "https://raw.githubusercontent.com/lucide-icons/lucide/e715245d62667c800e7f54c94b1b023692e900a3/LICENSE",
+          "sourceCommit": "e715245d62667c800e7f54c94b1b023692e900a3",
+          "kind": "license"
+        }
+      ]
+    },
+    {
+      "component": "web",
+      "name": "lobehub/lobe-icons",
+      "version": "c8ae5438",
+      "licenseExpression": "MIT",
+      "repository": "https://github.com/lobehub/lobe-icons",
+      "sourceCommit": "c8ae5438f87f05ebf72cd686c83c06efa244e253",
+      "repoPaths": [
+        "apps/web/src/assets/icons/"
+      ],
+      "reason": "Web static logo icons come from lobehub/lobe-icons under MIT; the upstream LICENSE is copied verbatim from pin commit c8ae5438f87f05ebf72cd686c83c06efa244e253 and the CPAMP-authored TRADEMARKS.txt nominative-use disclaimer accompanies it as a repository-trademark-notice, not an upstream file.",
+      "files": [
+        {
+          "filename": "LICENSE",
+          "path": "lobe-icons-c8ae5438/LICENSE",
+          "sha256": "sha256:add9d7531d1b21646317a8958e38fc727506fa39d24bdecb44154d943c82753a",
+          "source": "https://raw.githubusercontent.com/lobehub/lobe-icons/c8ae5438f87f05ebf72cd686c83c06efa244e253/LICENSE",
+          "sourceCommit": "c8ae5438f87f05ebf72cd686c83c06efa244e253",
+          "kind": "license"
+        },
+        {
+          "filename": "TRADEMARKS.txt",
+          "path": "lobe-icons-c8ae5438/TRADEMARKS.txt",
+          "sha256": "sha256:53741a62fb9b9c7505169d83dfa97aeba5f4c1c47b7e6deb00e6af9054137d3c",
+          "origin": "repository-trademark-notice",
+          "source": "repository",
+          "kind": "trademark"
+        }
+      ]
+    },
+    {
+      "component": "web",
+      "name": "router-for-me/Cli-Proxy-API-Management-Center",
+      "version": "3b886e47",
+      "licenseExpression": "MIT",
+      "repository": "https://github.com/router-for-me/Cli-Proxy-API-Management-Center",
+      "sourceCommit": "3b886e47d26f4c2d74240f9815dea7742098f38f",
+      "repoPaths": [
+        "apps/web/"
+      ],
+      "reason": "The Web UI derives from Cli-Proxy-API-Management-Center under MIT; upstream LICENSE is bundled.",
+      "files": [
+        {
+          "filename": "LICENSE",
+          "path": "cpamc-3b886e47/LICENSE",
+          "sha256": "sha256:48fc0d19e5d0918e7e2a7df2deed33b167d9aad1aebb07891a32a8e6f71f80ee",
+          "source": "https://raw.githubusercontent.com/router-for-me/Cli-Proxy-API-Management-Center/3b886e47d26f4c2d74240f9815dea7742098f38f/LICENSE",
+          "sourceCommit": "3b886e47d26f4c2d74240f9815dea7742098f38f",
+          "kind": "license"
+        }
+      ]
+    }
+  ]
+}

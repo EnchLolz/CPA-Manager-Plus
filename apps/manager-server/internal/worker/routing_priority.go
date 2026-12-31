@@ -116,7 +116,7 @@ func patchAuthFilePriority(ctx context.Context, client *http.Client, setup store
 		selector = file.Name
 	}
 	body, _ := json.Marshal(map[string]any{"name": selector, "priority": priority})
-	req, err := http.NewRequestWithContext(ctx, "PATCH", cpa.NormalizeBaseURL(setup.CPAUpstreamURL)+"/v0/management/auth-files/fields", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "PATCH", cpa.NormalizeBaseURL(setup.CPAUpstreamURL)+"/v8/management/credentials/fields", bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("priority update: invalid endpoint")
 	}

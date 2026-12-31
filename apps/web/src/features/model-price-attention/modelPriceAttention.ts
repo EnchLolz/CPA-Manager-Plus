@@ -1,10 +1,11 @@
 import { usageServiceApi } from '@/services/api/usageService';
 import type {
-  ModelPriceAttentionState,
   ModelPriceAttentionSnapshot,
+  ModelPriceAttentionState,
 } from './modelPriceAttentionTypes';
 import {
   loadAcknowledgedModels,
+  normalizeModelPriceAttentionScope,
   saveAcknowledgedModels,
 } from './modelPriceAttentionStorage';
 
@@ -14,18 +15,20 @@ export interface AttentionStoreOptions {
   base?: string;
   managementKey?: string;
   storage?: Storage;
-  api?: Pick<typeof usageServiceApi, 'getRuntimeModelPricingStatus'>;
+  api?: Pick<typeof usageServiceApi, 'getModelPriceRuntimeModels'>;
   checkIntervalMs?: number;
 }
 
 export class ModelPriceAttentionStore {
   private base = '';
   private managementKey: string | undefined = undefined;
+  private modelPricesAvailable = true;
   private storage?: Storage;
-  private api: Pick<typeof usageServiceApi, 'getRuntimeModelPricingStatus'>;
+  private api: Pick<typeof usageServiceApi, 'getModelPriceRuntimeModels'>;
   private checkIntervalMs: number;
 
   private scopeGeneration = 0;
+  private checkGeneration = 0;
   private lastAttemptAtMs: number | null = null;
 
   private state: ModelPriceAttentionState = {
@@ -39,7 +42,7 @@ export class ModelPriceAttentionStore {
 
   private listeners = new Set<() => void>();
   private activeCheckPromise: Promise<void> | null = null;
-  private timerId: ReturnType<typeof setInterval> | null = null;
+  private timerId: number | null = null;
   private focusHandlerAttached = false;
   private boundFocusHandler: (() => void) | null = null;
 
@@ -60,9 +63,13 @@ export class ModelPriceAttentionStore {
     managementKey?: string;
     modelPricesAvailable: boolean;
   }): void {
-    const baseChanged = this.base !== options.base;
-    if (baseChanged) {
+    const scopeChanged = this.base !== options.base || this.managementKey !== options.managementKey;
+    const availabilityChanged = this.modelPricesAvailable !== options.modelPricesAvailable;
+    this.modelPricesAvailable = options.modelPricesAvailable;
+
+    if (scopeChanged || availabilityChanged) {
       this.scopeGeneration += 1;
+      this.checkGeneration += 1;
       this.base = options.base;
       this.managementKey = options.managementKey;
       this.lastAttemptAtMs = null;
@@ -73,14 +80,15 @@ export class ModelPriceAttentionStore {
         pendingModels: [],
         loading: false,
         lastCheckedAtMs: null,
-        acknowledgedModels: this.base ? loadAcknowledgedModels(this.base, this.storage) : [],
+        acknowledgedModels:
+          this.modelPricesAvailable && this.base
+            ? loadAcknowledgedModels(this.base, this.storage, this.managementKey)
+            : [],
       };
       this.notify();
-    } else {
-      this.managementKey = options.managementKey;
     }
 
-    if (!options.modelPricesAvailable || !this.base) {
+    if (!this.modelPricesAvailable || !this.base) {
       this.stopAutoCheck();
       return;
     }
@@ -110,7 +118,7 @@ export class ModelPriceAttentionStore {
   }
 
   private initAcknowledgedFromStorage(): void {
-    const acknowledged = loadAcknowledgedModels(this.base, this.storage);
+    const acknowledged = loadAcknowledgedModels(this.base, this.storage, this.managementKey);
     const pending = this.computePending(this.state.unpricedModels, acknowledged);
     this.state = {
       ...this.state,
@@ -122,7 +130,7 @@ export class ModelPriceAttentionStore {
 
   private computePending(unpriced: string[], acknowledged: string[]): string[] {
     const ackSet = new Set(acknowledged);
-    return unpriced.filter((m) => !ackSet.has(m));
+    return unpriced.filter((model) => !ackSet.has(model));
   }
 
   public isCacheExpired(): boolean {
@@ -131,20 +139,23 @@ export class ModelPriceAttentionStore {
   }
 
   public check(options?: { force?: boolean }): Promise<void> {
-    if (!this.base) {
+    if (!this.modelPricesAvailable || !this.base) {
       return Promise.resolve();
     }
 
-    if (!options?.force && !this.isCacheExpired()) {
-      return Promise.resolve();
+    if (!options?.force) {
+      if (!this.isCacheExpired()) {
+        return Promise.resolve();
+      }
+      // Deduplicate concurrent non-forced in-flight checks.
+      // Forced post-mutation refreshes must always issue a new request and supersede stale ones.
+      if (this.activeCheckPromise) {
+        return this.activeCheckPromise;
+      }
     }
 
-    // Deduplicate concurrent in-flight checks
-    if (this.activeCheckPromise) {
-      return this.activeCheckPromise;
-    }
-
-    const requestGeneration = this.scopeGeneration;
+    const requestScopeGeneration = this.scopeGeneration;
+    const requestCheckGeneration = ++this.checkGeneration;
     const requestBase = this.base;
     const requestManagementKey = this.managementKey;
 
@@ -152,17 +163,20 @@ export class ModelPriceAttentionStore {
     this.state = { ...this.state, loading: true };
     this.notify();
 
-    this.activeCheckPromise = (async () => {
+    const runPromise = (async () => {
       try {
-        const res = await this.api.getRuntimeModelPricingStatus(
+        const res = await this.api.getModelPriceRuntimeModels(
           requestBase,
           requestManagementKey
         );
 
-        // Discard stale response if scope has switched
+        // Discard stale response if scope, availability, or a newer forced check superseded it
         if (
-          requestGeneration !== this.scopeGeneration ||
-          requestBase !== this.base
+          !this.modelPricesAvailable ||
+          requestScopeGeneration !== this.scopeGeneration ||
+          requestCheckGeneration !== this.checkGeneration ||
+          requestBase !== this.base ||
+          requestManagementKey !== this.managementKey
         ) {
           return;
         }
@@ -172,7 +186,9 @@ export class ModelPriceAttentionStore {
 
         // Invariant: Already priced runtime models (runtimeModels \ unpricedModels)
         // are automatically treated as acknowledged.
-        const currentAck = new Set(loadAcknowledgedModels(requestBase, this.storage));
+        const currentAck = new Set(
+          loadAcknowledgedModels(requestBase, this.storage, requestManagementKey)
+        );
         const unpricedSet = new Set(unpricedModels);
         for (const model of runtimeModels) {
           if (!unpricedSet.has(model)) {
@@ -181,7 +197,7 @@ export class ModelPriceAttentionStore {
         }
 
         const nextAcknowledged = Array.from(currentAck).sort();
-        saveAcknowledgedModels(requestBase, nextAcknowledged, this.storage);
+        saveAcknowledgedModels(requestBase, nextAcknowledged, this.storage, requestManagementKey);
 
         const pending = this.computePending(unpricedModels, nextAcknowledged);
 
@@ -196,8 +212,11 @@ export class ModelPriceAttentionStore {
         this.notify();
       } catch {
         if (
-          requestGeneration !== this.scopeGeneration ||
-          requestBase !== this.base
+          !this.modelPricesAvailable ||
+          requestScopeGeneration !== this.scopeGeneration ||
+          requestCheckGeneration !== this.checkGeneration ||
+          requestBase !== this.base ||
+          requestManagementKey !== this.managementKey
         ) {
           return;
         }
@@ -208,18 +227,23 @@ export class ModelPriceAttentionStore {
         };
         this.notify();
       } finally {
-        if (requestGeneration === this.scopeGeneration) {
+        if (
+          requestScopeGeneration === this.scopeGeneration &&
+          requestCheckGeneration === this.checkGeneration
+        ) {
           this.activeCheckPromise = null;
         }
       }
     })();
 
-    return this.activeCheckPromise;
+    this.activeCheckPromise = runPromise;
+    return runPromise;
   }
 
   public capturePendingSnapshot(): ModelPriceAttentionSnapshot {
     return {
-      scope: this.base,
+      scope: normalizeModelPriceAttentionScope(this.base, this.managementKey),
+      scopeGeneration: this.scopeGeneration,
       models: [...this.state.pendingModels],
     };
   }
@@ -227,11 +251,24 @@ export class ModelPriceAttentionStore {
   public async acknowledgeSnapshot(
     snapshot: ModelPriceAttentionSnapshot | string[]
   ): Promise<void> {
+    if (!this.modelPricesAvailable || !this.base) {
+      return;
+    }
+
     const isArray = Array.isArray(snapshot);
-    const snapshotScope = isArray ? this.base : snapshot?.scope;
+    const currentScope = normalizeModelPriceAttentionScope(this.base, this.managementKey);
+    const snapshotScope = isArray ? currentScope : snapshot?.scope;
     const modelsToAck = isArray ? snapshot : (snapshot?.models ?? []);
 
-    if (!snapshotScope || snapshotScope !== this.base) {
+    if (!snapshotScope || snapshotScope !== currentScope) {
+      return;
+    }
+
+    if (
+      !isArray &&
+      snapshot?.scopeGeneration !== undefined &&
+      snapshot.scopeGeneration !== this.scopeGeneration
+    ) {
       return;
     }
 
@@ -239,15 +276,17 @@ export class ModelPriceAttentionStore {
       return;
     }
 
-    const currentAck = new Set(loadAcknowledgedModels(this.base, this.storage));
-    modelsToAck.forEach((m) => {
-      if (m && m.trim()) {
-        currentAck.add(m.trim());
+    const currentAck = new Set(
+      loadAcknowledgedModels(this.base, this.storage, this.managementKey)
+    );
+    modelsToAck.forEach((model) => {
+      if (model && model.trim()) {
+        currentAck.add(model.trim());
       }
     });
 
     const nextAcknowledged = Array.from(currentAck).sort();
-    saveAcknowledgedModels(this.base, nextAcknowledged, this.storage);
+    saveAcknowledgedModels(this.base, nextAcknowledged, this.storage, this.managementKey);
 
     // Re-evaluate pending with current unpriced models
     const pending = this.computePending(this.state.unpricedModels, nextAcknowledged);
@@ -266,8 +305,8 @@ export class ModelPriceAttentionStore {
   public ensureAutoCheck(): void {
     if (typeof window === 'undefined') return;
 
-    if (!this.timerId) {
-      this.timerId = setInterval(() => {
+    if (this.timerId === null) {
+      this.timerId = window.setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) {
           return;
         }
@@ -289,8 +328,8 @@ export class ModelPriceAttentionStore {
   }
 
   public stopAutoCheck(): void {
-    if (this.timerId) {
-      clearInterval(this.timerId);
+    if (this.timerId !== null && typeof window !== 'undefined') {
+      window.clearInterval(this.timerId);
       this.timerId = null;
     }
     if (this.focusHandlerAttached && this.boundFocusHandler && typeof window !== 'undefined') {

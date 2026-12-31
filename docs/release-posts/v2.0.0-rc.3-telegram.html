@@ -1,0 +1,27 @@
+🚀 <b>12 月 24 日 · v2.0.0-rc.3（v2 第三个候选版）</b>
+
+✨ <b>更新内容</b>
+
+• 1.x 大库升级上线「延迟历史回填」：可先快速切流上线，历史用量在后台分批补齐并提供实时进度与归档保护；同时修复 2 GiB+ 活库 WAL 读取与多 OAuth 凭据导入校验问题（#1494）。
+• 原生 macOS 与 Windows 完整打通内置 CPA Fresh 受管模式与 <code>v1 -&gt; v2</code> 迁移链路，补充 CPA 版本/监听参数与 <code>access show</code> 查看。
+• 用量分析全面升级为多维分析立方与遥测诊断工作台，排行排序改用分段胶囊；全站新增 SWR 缓存、防闪烁骨架屏与桌面端热路由保活，切页更跟手。
+• 凭证详情交互打磨：错误状态自动提取可点击的 Antigravity 验证/申诉按钮，概览收敛重复告警，模型别名改为独立子卡片与双列开关，诊断页请求恢复后自动消退旧失败提示。
+• 修复 External CPA 删除凭据返回 502（#1507）、Codex 定时巡检保存/关闭返回 409（#1482）及插件安装后误报用量统计关闭；插件商店新增同 ID 冲突检测与同源 Logo 代理。
+• 受管姿态检查精简为五项核心不变量并扩展 YAML 源码编辑区，同时完成面向 v2 正式版的发布闸门与 CI 精简。
+
+⚠️ <b>注意事项</b>
+
+• <b>Beta 与 RC 更新通道均可收到此版本</b>；1.x 生产稳定版与 <code>seakee/cpa-manager-plus:latest</code> 完全不受影响。
+• 升级前请停写并完整备份数据目录、数据库、<code>data.key</code>、配置与认证文件；回退须恢复同一套备份，1.x 用户请按<a href="https://cpamp-docs.seakee.dev/next/">迁移指南</a>操作。
+• 延迟历史回填进行期间会暂缓手动归档清理，回填完成后自动恢复；RC 仅发布精确镜像标签 <code>2.0.0-rc.3</code> 与 <code>2.0.0-rc.3-full</code>（不更新 <code>:beta</code> / <code>:latest</code>），内置 CPA 继续为 <code>v8.1.29</code>。
+
+🤝 <b>致谢</b>
+
+• <a href="https://github.com/Lkwang88">@Lkwang88</a> - 反馈并协助复现 Full Web / External 下 Codex 定时巡检保存/关闭返回 409（#1482）
+• <a href="https://github.com/raven-van">@raven-van</a> - 提供 2 GiB+ 大库迁移实机诊断与多 OAuth 校验反馈（#1494）
+• <a href="https://github.com/lll9p">@lll9p</a> - 反馈并协助定位 External CPA 删除凭据返回 502（#1507）
+
+💬 <b>欢迎体验与反馈</b>
+• 问题与建议：<a href="https://github.com/cpamp-hq/cpamp/issues">GitHub Issues</a> · <a href="https://t.me/cpa_mp">Telegram 群</a> · <a href="https://qm.qq.com/q/p75iBd47Xc">QQ 群</a>
+
+📖 <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.3/docs/release-notes/v2.0.0-rc.3-zh.md">中文发布说明</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.3/docs/release-notes/v2.0.0-rc.3-en.md">English</a> · <a href="https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.3/docs/release-notes/v2.0.0-rc.3-ja.md">日本語</a> · <a href="https://cpamp-docs.seakee.dev/next/">v2 文档</a>

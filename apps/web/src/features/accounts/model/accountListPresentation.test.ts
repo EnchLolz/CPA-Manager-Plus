@@ -1816,77 +1816,50 @@ describe('accountListPresentation', () => {
     expect(item.health.reasonKey).toBe('accounts.health_reason_available');
   });
 
-  it('does not degrade xAI account health from informational quota windows when plan is unconfirmed', () => {
-    const row = makeRow({
-      provider: 'xai',
-      fileName: 'xai.json',
-      planType: null,
-      quota: {
-        status: 'unknown',
-        remainingPercent: null,
-        usedPercent: null,
-      },
-    });
-
-    const item = buildAccountListItem(row, {
-      quotaWindows: [
-        {
-          key: 'credits-period',
-          label: 'Weekly credits',
-          kind: 'weekly',
-          remainingPercent: 98,
-          usedPercent: 2,
-          resetLabel: '2026-09-18T00:00:00Z',
-          resetAtMs: Date.parse('2026-09-18T00:00:00Z'),
-          resetAccuracy: 'exact',
-        },
-        {
-          key: 'product-0-grokbuild',
-          label: 'GrokBuild',
-          kind: 'product',
-          remainingPercent: 98,
-          usedPercent: 2,
-          resetLabel: '2026-09-18T00:00:00Z',
-          resetAtMs: Date.parse('2026-09-18T00:00:00Z'),
-          resetAccuracy: 'exact',
-        },
-      ],
-    });
-
-    expect(item.health.status).not.toBe('weekly_exhausted');
-    expect(item.health.status).not.toBe('limited');
-    expect(item.recommendation.hasRecommendation).toBe(false);
-  });
-
-  it('does not mark whole xAI account exhausted when plan is unconfirmed and weekly remaining is 0%', () => {
-    const row = makeRow({
-      provider: 'xai',
-      fileName: 'xai.json',
-      planType: null,
-      quota: {
-        status: 'unknown',
-        remainingPercent: null,
-        usedPercent: null,
-      },
-    });
-
-    const item = buildAccountListItem(row, {
-      quotaWindows: [
-        {
-          key: 'credits-period',
-          label: 'Weekly credits',
-          kind: 'weekly',
+  it('uses quotaCooldown.windowKind fallback for Claude cooldowns and keeps disabled credentials disabled at 0%', () => {
+    const claudeCooldownItem = buildAccountListItem(
+      makeRow({
+        provider: 'claude',
+        disabled: true,
+        quota: {
+          status: 'disabled',
           remainingPercent: 0,
           usedPercent: 100,
-          resetLabel: '2026-09-18T00:00:00Z',
-          resetAtMs: Date.parse('2026-09-18T00:00:00Z'),
-          resetAccuracy: 'exact',
+          resetLabel: '-',
+          resetAtMs: null,
+          resetAccuracy: 'unknown',
+          planType: null,
+          source: 'observed-header',
         },
-      ],
-    });
+      }),
+      {
+        quotaCooldown: {
+          authFileName: 'claude-a.json',
+          provider: 'claude',
+          owner: 'cpamp_claude_quota_429',
+          windowKind: 'five_hour',
+          recoverAtMs: 1_700_000_000_000,
+        },
+      }
+    );
+    expect(claudeCooldownItem.health.status).toBe('five_hour_cooldown');
 
-    expect(item.health.status).not.toBe('weekly_exhausted');
-    expect(item.health.status).not.toBe('limited');
-    expect(item.recommendation.hasRecommendation).toBe(false);
+    const manuallyDisabledExhausted = buildAccountListItem(
+      makeRow({
+        provider: 'claude',
+        disabled: true,
+        quota: {
+          status: 'disabled',
+          remainingPercent: 0,
+          usedPercent: 100,
+          resetLabel: '-',
+          resetAtMs: null,
+          resetAccuracy: 'unknown',
+          planType: null,
+          source: 'observed-header',
+        },
+      })
+    );
+    expect(manuallyDisabledExhausted.health.status).toBe('disabled');
   });
 });

@@ -79,8 +79,6 @@ function makeRow(
     claudeQuota: {},
     codexQuota: {},
     kimiQuota: {},
-    devinQuota: {},
-    metaQuota: {},
     xaiQuota: {
       [getQuotaCredentialStoreKey(cachedFile)]: quotaState,
     },

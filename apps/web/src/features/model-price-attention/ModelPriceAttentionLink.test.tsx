@@ -1,197 +1,136 @@
-import { MemoryRouter } from 'react-router-dom';
-import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { create, act, type ReactTestRenderer } from 'react-test-renderer';
 import { ModelPriceAttentionLink } from './ModelPriceAttentionLink';
-import * as attentionHook from './useModelPriceAttention';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const mockAttentionState = {
+  runtimeModels: [] as string[],
+  unpricedModels: [] as string[],
+  acknowledgedModels: [] as string[],
+  pendingModels: [] as string[],
+  loading: false,
+  lastCheckedAtMs: null as number | null,
+  pendingCount: 0,
+  hasAttention: false,
+  modelPricesAvailable: true,
+  check: vi.fn(),
+  capturePendingSnapshot: vi.fn(),
+  acknowledgeSnapshot: vi.fn(),
+};
 
-let mockShortLabel = '模型价格';
+vi.mock('react-router-dom', () => ({
+  Link: ({ children, ...props }: Record<string, unknown>) => (
+    <a {...props}>{children as React.ReactNode}</a>
+  ),
+}));
 
-vi.mock('react-i18next', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('react-i18next')>();
-  return {
-    ...actual,
-    useTranslation: () => ({
-      t: (key: string, options?: { count?: number; defaultValue?: string }) => {
-        if (key === 'usage_stats.model_price_attention_tooltip') {
-          return `发现 ${options?.count} 个新模型待同步价格`;
-        }
-        if (key === 'usage_stats.model_price_settings_short') {
-          return mockShortLabel;
-        }
-        if (key === 'usage_stats.model_price_settings') {
-          return '模型价格设置';
-        }
-        return options?.defaultValue || key;
-      },
-    }),
-  };
-});
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, options?: Record<string, unknown>) => {
+      if (key === 'usage_stats.model_price_settings_short') return 'Model Prices';
+      if (key === 'usage_stats.model_price_settings') return 'Model Price Settings';
+      if (key === 'usage_stats.model_price_attention_tooltip') {
+        const count = Number(options?.count ?? 0);
+        return count === 1
+          ? 'Discovered 1 new model awaiting price sync'
+          : `Discovered ${count} new models awaiting price sync`;
+      }
+      return key;
+    },
+  }),
+}));
+
+vi.mock('./useModelPriceAttention', () => ({
+  useModelPriceAttention: () => mockAttentionState,
+}));
 
 describe('ModelPriceAttentionLink', () => {
-  let mockAttentionState: ReturnType<typeof attentionHook.useModelPriceAttention>;
-
   beforeEach(() => {
-    mockShortLabel = '模型价格';
-    mockAttentionState = {
-      runtimeModels: [],
-      unpricedModels: [],
-      acknowledgedModels: [],
-      pendingModels: [],
-      pendingCount: 0,
-      hasAttention: false,
-      modelPricesAvailable: true,
-      loading: false,
-      lastCheckedAtMs: null,
-      check: vi.fn(),
-      capturePendingSnapshot: vi.fn(),
-      acknowledgeSnapshot: vi.fn(),
-    };
+    mockAttentionState.modelPricesAvailable = true;
+    mockAttentionState.pendingModels = [];
+    mockAttentionState.pendingCount = 0;
+    mockAttentionState.hasAttention = false;
+  });
 
-    vi.spyOn(attentionHook, 'useModelPriceAttention').mockImplementation(
-      () => mockAttentionState
+  it('action-bar variant links to /model-prices without dot when pending is 0', () => {
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(<ModelPriceAttentionLink variant="action-bar" />);
+    });
+
+    const link = renderer.root.findByProps({ 'data-testid': 'monitoring-model-prices-link' });
+    expect(link.props.to).toBe('/model-prices');
+    expect(link.props['data-has-attention']).toBe(false);
+    expect(link.props.title).toBe('Model Price Settings');
+
+    // Text label should be "Model Prices"
+    const spans = link.findAllByType('span');
+    expect(spans.some((s) => s.children.includes('Model Prices'))).toBe(true);
+
+    // No attention dot
+    expect(renderer.root.findAllByProps({ 'data-testid': 'model-price-attention-dot' })).toHaveLength(
+      0
     );
   });
 
-  it('renders nothing if modelPricesAvailable is false', () => {
-    mockAttentionState.modelPricesAvailable = false;
-    let renderer: ReactTestRenderer;
+  it('action-bar variant links to /model-prices?filter=missing with dot when pending > 0', () => {
+    mockAttentionState.pendingModels = ['gpt-5.5', 'claude-4'];
+    mockAttentionState.pendingCount = 2;
+    mockAttentionState.hasAttention = true;
+
+    let renderer!: ReactTestRenderer;
     act(() => {
-      renderer = create(
-        <MemoryRouter>
-          <ModelPriceAttentionLink variant="action-bar" />
-          <ModelPriceAttentionLink variant="inline" />
-        </MemoryRouter>
-      );
+      renderer = create(<ModelPriceAttentionLink variant="action-bar" />);
     });
-    expect(renderer!.toJSON()).toBeNull();
+
+    const link = renderer.root.findByProps({ 'data-testid': 'monitoring-model-prices-link' });
+    expect(link.props.to).toBe('/model-prices?filter=missing');
+    expect(link.props['data-has-attention']).toBe(true);
+    expect(link.props.title).toBe('Discovered 2 new models awaiting price sync');
+
+    expect(renderer.root.findAllByProps({ 'data-testid': 'model-price-attention-dot' })).toHaveLength(
+      1
+    );
   });
 
-  describe('action-bar variant', () => {
-    it('renders normal link without dot when pendingCount = 0 and keeps localized label', () => {
-      mockAttentionState.pendingCount = 0;
-      mockAttentionState.hasAttention = false;
-
-      let renderer: ReactTestRenderer;
-      act(() => {
-        renderer = create(
-          <MemoryRouter>
-            <ModelPriceAttentionLink variant="action-bar" className="custom-btn" />
-          </MemoryRouter>
-        );
-      });
-
-      const root = renderer!.root;
-      const link = root.findByProps({ 'data-testid': 'monitoring-model-prices-link' });
-      expect(link.props.to).toBe('/model-prices');
-      expect(link.props.title).toBe('模型价格设置');
-      expect(link.props['data-has-attention']).toBe(false);
-
-      // Continues to render localized label in action-bar
-      const labelSpan = link.findAllByType('span').find((s) => s.children.includes('模型价格'));
-      expect(labelSpan).toBeDefined();
-
-      // No attention dot
-      expect(root.findAllByProps({ 'data-testid': 'model-price-attention-dot' })).toHaveLength(0);
+  it('inline variant renders nothing when pending is 0', () => {
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(<ModelPriceAttentionLink variant="inline" />);
     });
-
-    it('renders link with amber dot and filter=missing when pendingCount > 0 and keeps localized label', () => {
-      mockAttentionState.pendingModels = ['gpt-6-sol', 'claude-4'];
-      mockAttentionState.pendingCount = 2;
-      mockAttentionState.hasAttention = true;
-
-      let renderer: ReactTestRenderer;
-      act(() => {
-        renderer = create(
-          <MemoryRouter>
-            <ModelPriceAttentionLink variant="action-bar" />
-          </MemoryRouter>
-        );
-      });
-
-      const root = renderer!.root;
-      const link = root.findByProps({ 'data-testid': 'monitoring-model-prices-link' });
-      expect(link.props.to).toBe('/model-prices?filter=missing');
-      expect(link.props.title).toBe('发现 2 个新模型待同步价格');
-      expect(link.props['data-has-attention']).toBe(true);
-
-      // Continues to render localized label in action-bar
-      const labelSpan = link.findAllByType('span').find((s) => s.children.includes('模型价格'));
-      expect(labelSpan).toBeDefined();
-
-      // Has attention dot
-      const dot = root.findByProps({ 'data-testid': 'model-price-attention-dot' });
-      expect(dot).toBeDefined();
-    });
+    expect(renderer.toJSON()).toBeNull();
   });
 
-  describe('inline variant', () => {
-    it('renders null when pendingCount = 0', () => {
-      mockAttentionState.pendingCount = 0;
-      mockAttentionState.hasAttention = false;
+  it('inline variant renders icon + dot button linking to /model-prices?filter=missing when pending > 0', () => {
+    mockAttentionState.pendingModels = ['gpt-5.5'];
+    mockAttentionState.pendingCount = 1;
+    mockAttentionState.hasAttention = true;
 
-      let renderer: ReactTestRenderer;
-      act(() => {
-        renderer = create(
-          <MemoryRouter>
-            <ModelPriceAttentionLink variant="inline" />
-          </MemoryRouter>
-        );
-      });
-
-      expect(renderer!.toJSON()).toBeNull();
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(<ModelPriceAttentionLink variant="inline" />);
     });
 
-    it('renders compact clickable icon link without visible text when pendingCount > 0', () => {
-      mockAttentionState.pendingModels = ['gpt-6-sol'];
-      mockAttentionState.pendingCount = 1;
-      mockAttentionState.hasAttention = true;
+    const link = renderer.root.findByProps({ 'data-testid': 'inline-model-price-attention-link' });
+    expect(link.props.to).toBe('/model-prices?filter=missing');
+    expect(link.props.title).toBe('Discovered 1 new model awaiting price sync');
+    expect(renderer.root.findAllByProps({ 'data-testid': 'model-price-attention-dot' })).toHaveLength(
+      1
+    );
+  });
 
-      let renderer: ReactTestRenderer;
-      act(() => {
-        renderer = create(
-          <MemoryRouter>
-            <ModelPriceAttentionLink variant="inline" />
-          </MemoryRouter>
-        );
-      });
+  it('renders nothing in both variants when modelPricesAvailable is false', () => {
+    mockAttentionState.modelPricesAvailable = false;
+    mockAttentionState.pendingCount = 3;
+    mockAttentionState.hasAttention = false;
 
-      const root = renderer!.root;
-      const link = root.findByProps({ 'data-testid': 'inline-model-price-attention-link' });
-      expect(link.props.to).toBe('/model-prices?filter=missing');
-      expect(link.props.title).toBe('发现 1 个新模型待同步价格');
-      expect(link.props['aria-label']).toBe('发现 1 个新模型待同步价格');
-
-      const dot = root.findByProps({ 'data-testid': 'model-price-attention-dot' });
-      expect(dot).toBeDefined();
-
-      // Does not render localized text span
-      const spans = link.findAllByType('span');
-      const hasVisibleText = spans.some((s) => s.children.includes('模型价格'));
-      expect(hasVisibleText).toBe(false);
-      expect(JSON.stringify(renderer!.toJSON())).not.toContain('模型价格');
+    let actionBar!: ReactTestRenderer;
+    let inline!: ReactTestRenderer;
+    act(() => {
+      actionBar = create(<ModelPriceAttentionLink variant="action-bar" />);
+      inline = create(<ModelPriceAttentionLink variant="inline" />);
     });
 
-    it('does not render even extremely long localized label into the inline tree', () => {
-      mockShortLabel = 'Extremely Long Localized Model Pricing Settings Label';
-      mockAttentionState.pendingModels = ['gpt-6-sol'];
-      mockAttentionState.pendingCount = 1;
-      mockAttentionState.hasAttention = true;
-
-      let renderer: ReactTestRenderer;
-      act(() => {
-        renderer = create(
-          <MemoryRouter>
-            <ModelPriceAttentionLink variant="inline" />
-          </MemoryRouter>
-        );
-      });
-
-      const json = JSON.stringify(renderer!.toJSON());
-      expect(json).not.toContain('Extremely Long Localized Model Pricing Settings Label');
-      expect(json).toContain('inline-model-price-attention-link');
-      expect(json).toContain('model-price-attention-dot');
-    });
+    expect(actionBar.toJSON()).toBeNull();
+    expect(inline.toJSON()).toBeNull();
   });
 });

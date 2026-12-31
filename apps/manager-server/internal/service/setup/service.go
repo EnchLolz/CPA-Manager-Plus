@@ -98,7 +98,11 @@ func (s *Service) Info(ctx context.Context) (InfoResult, error) {
 }
 
 func (s *Service) Setup(ctx context.Context, req Request, _ string) (Result, error) {
-	req.CPAUpstreamURL = cpa.NormalizeBaseURL(req.CPAUpstreamURL)
+	normalizedBaseURL, err := cpa.ValidateBaseURL(req.CPAUpstreamURL)
+	if err != nil && strings.TrimSpace(req.CPAUpstreamURL) != "" {
+		return Result{}, err
+	}
+	req.CPAUpstreamURL = normalizedBaseURL
 	req.CPAManagementKey = strings.TrimSpace(req.CPAManagementKey)
 	if req.CPAManagementKey == "" {
 		req.CPAManagementKey = strings.TrimSpace(req.ManagementKey)
@@ -176,6 +180,7 @@ func (s *Service) Setup(ctx context.Context, req Request, _ string) (Result, err
 	managerCfg.Collector.PollIntervalMS = req.PollIntervalMS
 	managerCfg.Collector.QueryLimit = req.QueryLimit
 	managerCfg.Collector.TLSSkipVerify = req.TLSSkipVerify
+	managerCfg.Collector.TLSSkipVerifyExplicit = true
 	if requestMonitoringEnabled {
 		if err := cpa.ValidateCollectorConfig(
 			ctx,

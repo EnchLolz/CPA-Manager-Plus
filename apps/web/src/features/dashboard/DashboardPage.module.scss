@@ -1,110 +1,184 @@
 @use '@/styles/variables' as v;
+@use '@/styles/mixins' as m;
 
-.header {
+.floatingAlertStack {
+  position: fixed;
+  right: var(--app-gap);
+  bottom: calc(var(--app-gap) + var(--page-floating-dock-height, 0px) + env(safe-area-inset-bottom));
+  z-index: 1550;
+  box-sizing: border-box;
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  min-width: 0;
-  padding: 12px 24px;
-  background: var(--glass-bg);
-  backdrop-filter: var(--glass-backdrop-filter);
-  border: 1px solid var(--glass-border);
+  flex-direction: column;
+  gap: v.$spacing-sm;
+  width: min(560px, calc(100vw - 2 * var(--app-gap)));
+  pointer-events: none;
+}
+
+.floatingAlert,
+.floatingAlertSecondary {
+  position: fixed;
+  right: var(--app-gap);
+  bottom: calc(var(--app-gap) + var(--page-floating-dock-height, 0px) + env(safe-area-inset-bottom));
+  z-index: 1550;
+  box-sizing: border-box;
+  width: min(560px, calc(100vw - 2 * var(--app-gap)));
+  margin: 0;
+  padding: 10px 14px;
+  border: 1px solid var(--data-badge-danger-border);
   border-radius: var(--app-radius-md);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
+  background:
+    linear-gradient(var(--data-badge-danger-bg), var(--data-badge-danger-bg)),
+    var(--app-surface-strong);
+  backdrop-filter: var(--glass-backdrop-filter);
+  color: var(--data-badge-danger-text);
+  font-size: 12px;
+  line-height: 1.5;
+  /* floating layer: elevation allowed */
+  box-shadow: var(--floating-shadow-lg);
+  pointer-events: auto;
+}
 
-  .headerLeft,
-  .headerRight {
-    display: flex;
-    align-items: center;
-    min-width: 0;
-    gap: 24px;
-  }
+.floatingAlert:global(.error-box),
+.floatingAlertSecondary:global(.error-box) {
+  padding: 10px 14px;
+  border: 1px solid var(--data-badge-danger-border);
+  border-radius: var(--app-radius-md);
+  background:
+    linear-gradient(var(--data-badge-danger-bg), var(--data-badge-danger-bg)),
+    var(--app-surface-strong);
+  backdrop-filter: var(--glass-backdrop-filter);
+  color: var(--data-badge-danger-text);
+  font-size: 12px;
+  line-height: 1.5;
+}
 
-  .headerLeft {
-    flex: 1 1 auto;
-  }
+.floatingAlertSecondary {
+  bottom: calc(
+    var(--app-gap) + var(--page-floating-dock-height, 0px) + env(safe-area-inset-bottom) + 84px
+  );
+}
 
-  .headerRight {
-    flex: 0 0 auto;
-  }
+.floatingAlertStack > .floatingAlert,
+.floatingAlertStack > .floatingAlertSecondary {
+  position: static;
+  right: auto;
+  bottom: auto;
+  z-index: auto;
+  width: 100%;
+}
 
-  .connectionStatus {
-    display: flex;
-    align-items: center;
-    gap: 10px;
+.headerBar {
+  min-width: 0;
+}
 
-    .statusDot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      box-shadow: 0 0 8px currentColor;
+.headerLeading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  min-width: 0;
+}
 
-      &.connected { color: #10b981; background: #10b981; }
-      &.connecting { color: #f59e0b; background: #f59e0b; animation: pulse 1.5s infinite; }
-      &.disconnected { color: #ef4444; background: #ef4444; }
+.connectionStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--control-height-sm);
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--app-radius-pill);
+  background: var(--surface-subtle);
+  white-space: nowrap;
+
+  .statusDot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+
+    &.connected {
+      background: var(--status-graphic-success);
     }
 
-    .statusInfo {
-      display: flex;
-      flex-direction: column;
-      .statusLabel { font-size: 11px; color: var(--text-tertiary); line-height: 1; margin-bottom: 2px; }
-      .statusValue { font-size: 13px; font-weight: 600; color: #10b981; }
+    &.connecting {
+      background: var(--color-warning);
+      animation: pulse 1.5s infinite;
+    }
+
+    &.disconnected {
+      background: var(--color-danger);
     }
   }
 
-  .apiBaseBlock {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    .apiLabel { font-size: 11px; color: var(--text-tertiary); line-height: 1; margin-bottom: 2px; }
-    .apiValue {
-      max-width: min(36vw, 520px);
-      overflow: hidden;
-      font-size: 13px;
-      font-weight: 500;
-      color: var(--color-primary);
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
+  .statusLabel {
+    font-size: 12px;
+    color: var(--text-secondary);
   }
 
-  .timeDisplay {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    .time { font-size: 16px; font-weight: 600; line-height: 1; white-space: nowrap; }
-    .date { font-size: 12px; color: var(--text-tertiary); }
+  .statusValue {
+    font-size: 12.5px;
+    font-weight: 600;
   }
 
-  .headerActions {
-    display: flex;
-    gap: 8px;
+  .statusValueConnected {
+    color: var(--data-badge-success-text);
+  }
 
-    .actionBtn {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      min-height: 36px;
-      padding: 8px 14px;
-      background: var(--app-surface-muted);
-      border: 1px solid var(--app-border);
-      border-radius: var(--app-radius-md);
-      color: var(--text-primary);
-      font-size: 13px;
-      font-weight: 500;
-      transition: all 0.2s;
-      cursor: pointer;
+  .statusValueConnecting {
+    color: var(--data-badge-warning-text);
+  }
 
-      &:hover {
-        background: var(--app-accent-soft);
-        border-color: var(--color-primary);
-        transform: translateY(-1px);
-      }
-    }
+  .statusValueDisconnected {
+    color: var(--data-badge-danger-text);
   }
 }
 
+.apiBaseBlock {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+
+  .apiLabel {
+    font-size: 12px;
+    color: var(--text-tertiary);
+    white-space: nowrap;
+  }
+
+  .apiValue {
+    max-width: min(36vw, 480px);
+    overflow: hidden;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.headerActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.refreshedMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--control-height-sm);
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--app-radius-sm);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .overviewRow {
   display: grid;
   grid-template-columns: 1fr;
@@ -114,22 +188,6 @@
 
 .metricsRow {
   min-width: 0;
-
-  .sectionTitle {
-    font-size: 16px;
-    font-weight: 600;
-    margin-bottom: 16px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    &::before {
-      content: '';
-      width: 4px;
-      height: 16px;
-      background: var(--color-primary);
-      border-radius: 2px;
-    }
-  }
 }
 
 .chartsRow {
@@ -141,60 +199,60 @@
 
 .dataRow {
   display: grid;
-  grid-template-columns: minmax(260px, 1.18fr) minmax(230px, 0.95fr) minmax(260px, 1.12fr) minmax(240px, 1fr);
-  gap: 12px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--app-gap);
   min-width: 0;
 }
 
 .bottomSummaryRow {
   display: grid;
   grid-template-columns: minmax(0, 2.2fr) minmax(360px, 1.15fr);
-  gap: 12px;
+  gap: var(--app-gap);
   align-items: stretch;
   min-width: 0;
 
   .quickStatsPanel,
   .configCard {
-    background: var(--glass-bg);
-    backdrop-filter: var(--glass-backdrop-filter);
-    border: 1px solid var(--glass-border);
-    border-radius: var(--app-radius-md);
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--app-radius-lg);
+    box-shadow: var(--app-specular-highlight);
+    overflow: hidden;
+
+    @include m.mobile {
+      border-radius: 16px;
+    }
   }
 
   .quickStatsPanel {
+    display: flex;
     padding: 0;
-    overflow: hidden;
   }
 
   .bentoGrid {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    flex: 1;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     min-height: 100%;
-
     .bentoCard {
-      border-right: 1px solid var(--app-border);
+      border-right: 1px solid var(--border-subtle);
       padding: 18px 20px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
-      transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+      gap: 10px;
+      transition: background-color 0.16s ease;
       text-decoration: none;
       color: inherit;
       position: relative;
       overflow: hidden;
+      min-width: 0;
 
       &:last-child {
         border-right: 0;
       }
 
       &:hover {
-        transform: none;
-        box-shadow: none;
-
-        .bentoArrow {
-          transform: none;
-          opacity: 0.5;
-        }
+        background: var(--surface-subtle);
       }
 
       .bentoIcon {
@@ -204,118 +262,189 @@
         align-items: center;
         justify-content: center;
         background: var(--app-accent-soft);
-        color: var(--color-primary);
-        border-radius: 10px;
+        color: var(--primary-text);
+        border-radius: var(--app-radius-sm);
+        flex-shrink: 0;
       }
 
       .bentoContent {
         display: flex;
         flex-direction: column;
-        .bentoValue { font-size: 30px; font-weight: 700; line-height: 1.2; order: 2; }
-        .bentoLabel { font-size: 14px; color: var(--text-primary); margin-top: 4px; order: 1; }
-        .bentoSublabel {
-          order: 3;
-          font-size: 12px;
-          color: var(--text-muted);
-          margin-top: 8px;
-          line-height: 1.4;
+        gap: 2px;
+        min-width: 0;
+
+        .bentoLabel {
+          font-size: 14px;
+          font-weight: 500;
+          line-height: 1.35;
+          color: var(--text-primary);
+          margin-top: 2px;
+        }
+
+        .bentoValue {
+          font-size: 30px;
+          font-weight: 700;
+          font-variant-numeric: tabular-nums;
+          line-height: 1.15;
+          color: var(--text-primary);
         }
       }
 
+      .bentoFooter {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        margin-top: auto;
+        padding-top: 2px;
+        min-width: 0;
+      }
+
+      .bentoSublabel {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 12px;
+        color: var(--text-muted);
+        line-height: 1.4;
+      }
+
       .bentoArrow {
-        position: absolute;
-        bottom: 16px;
-        right: 18px;
-        font-size: 14px;
-        color: var(--color-primary);
+        margin-left: auto;
+        flex-shrink: 0;
+        font-size: 13px;
+        /* Hierarchy comes from size/weight, never from alpha on text: a 50%
+           primary on white is 2.38:1. */
+        color: var(--primary-text);
         font-weight: 600;
-        opacity: 0.5;
-        transition: all 0.2s;
+        white-space: nowrap;
       }
     }
   }
 
   .configCard {
-    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    padding: 18px 20px;
+    min-width: 0;
 
     .configHeader {
       margin-bottom: 12px;
-      h3 { font-size: 16px; font-weight: 600; margin: 0; }
+
+      h3 {
+        font-size: 15px;
+        font-weight: 700;
+        line-height: 1.35;
+        margin: 0;
+        color: var(--text-primary);
+      }
     }
 
     .configGrid {
       display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 8px 18px;
+      grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+      gap: 10px 20px;
+      min-width: 0;
 
       .configItem {
         display: flex;
         justify-content: space-between;
         align-items: center;
-        gap: 10px;
+        gap: 8px;
         min-width: 0;
 
         &.fullWidth {
           grid-column: 1 / -1;
         }
 
-        .configLabel { font-size: 13px; color: var(--text-tertiary); }
-        .configValue {
-          font-size: 13px; font-weight: 600;
-          &.on { color: #10b981; }
-          &.off { color: var(--text-muted); }
+        .configLabel {
+          min-width: 0;
+          font-size: 13px;
+          font-weight: 500;
+          line-height: 1.4;
+          color: var(--text-secondary);
         }
+
+        .configValue {
+          flex-shrink: 0;
+          font-size: 13px;
+          font-weight: 600;
+          font-variant-numeric: tabular-nums;
+          white-space: nowrap;
+
+          &.on {
+            color: var(--data-badge-success-text);
+          }
+
+          &.off {
+            color: var(--text-muted);
+          }
+        }
+
         .configValueMono {
           min-width: 0;
           overflow: hidden;
           font-family: v.$font-mono;
           font-size: 12px;
-          color: var(--color-primary);
+          color: var(--primary-text);
           text-overflow: ellipsis;
           white-space: nowrap;
         }
+
         .configBadge {
+          min-width: 0;
+          max-width: 100%;
+          overflow: hidden;
           padding: 2px 8px;
-          border-radius: 4px;
+          border-radius: var(--app-radius-xs);
           font-size: 11px;
           font-weight: 600;
+          text-overflow: ellipsis;
           text-transform: uppercase;
-          background: var(--app-accent-soft);
-          color: var(--color-primary);
+          white-space: nowrap;
+          background: var(--data-badge-info-bg);
+          color: var(--data-badge-info-text);
+
+          &.configBadgeRoundRobin {
+            color: var(--data-badge-info-text);
+            background: var(--data-badge-info-bg);
+          }
+
+          &.configBadgeWeightedRoundRobin {
+            color: var(--data-violet-dark-2);
+            background: var(--data-violet-light-9);
+          }
+
+          &.configBadgeFillFirst {
+            color: var(--data-badge-success-text);
+            background: var(--data-badge-success-bg);
+          }
+
+          &.configBadgeUnknown {
+            color: var(--data-badge-neutral-text);
+            background: var(--data-badge-neutral-bg);
+          }
         }
       }
     }
 
     .configLink {
-      display: inline-block;
-      margin-top: 14px;
-      font-size: 14px;
-      font-weight: 500;
-      color: var(--color-primary);
+      align-self: flex-start;
+      margin-top: auto;
+      padding-top: 14px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--primary-text);
       text-decoration: none;
-      &:hover { text-decoration: underline; }
+      white-space: nowrap;
+
+      &:hover {
+        text-decoration: underline;
+        text-underline-offset: 2px;
+      }
     }
   }
-}
-
-.configBadgeRoundRobin {
-  color: var(--color-primary);
-  background: var(--app-accent-soft);
-}
-
-.configBadgeWeightedRoundRobin {
-  color: #8b5cf6;
-  background: rgba(139, 92, 246, 0.12);
-}
-
-.configBadgeFillFirst {
-  color: #10b981;
-  background: rgba(16, 185, 129, 0.12);
-}
-
-.configBadgeUnknown {
-  color: var(--text-tertiary);
-  background: var(--app-surface-muted);
 }
 
 @keyframes pulse {
@@ -325,75 +454,93 @@
 }
 
 @media (max-width: 1200px) {
-  .dataRow {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .bottomSummaryRow .bentoGrid {
-    grid-template-columns: repeat(2, 1fr);
-  }
-}
-
-@media (max-width: 1024px) {
-  .header {
-    flex-wrap: wrap;
-    gap: 12px;
-
-    .headerRight {
-      margin-left: auto;
-    }
-  }
-
   .bottomSummaryRow {
     grid-template-columns: 1fr;
   }
 }
 
-@media (max-width: 768px) {
-  .header {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 16px;
-
-    .headerLeft,
-    .headerRight {
-      justify-content: space-between;
-      gap: 12px;
-    }
-
-    .apiBaseBlock .apiValue {
-      max-width: 54vw;
-    }
+@media (max-width: 1100px) {
+  .dataRow {
+    grid-template-columns: 1fr;
   }
+}
 
+@media (max-width: 768px) {
+  .apiBaseBlock .apiValue {
+    max-width: 58vw;
+  }
   .dataRow {
     grid-template-columns: 1fr;
   }
 
+  .bottomSummaryRow .bentoGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .bottomSummaryRow .bentoGrid .bentoCard {
+    padding: 12px 14px;
+    gap: 8px;
+    border-right: 1px solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+
+    &:nth-child(2n) {
+      border-right: 0;
+    }
+
+    &:nth-last-child(-n + 2) {
+      border-bottom: 0;
+    }
+
+    .bentoIcon {
+      width: 30px;
+      height: 30px;
+    }
+
+    .bentoContent {
+      .bentoValue {
+        font-size: 22px;
+      }
+
+      .bentoLabel {
+        font-size: 12px;
+        margin-top: 0;
+      }
+    }
+
+    .bentoFooter {
+      flex-wrap: wrap;
+      gap: 4px 8px;
+    }
+
+    .bentoArrow {
+      font-size: 12px;
+    }
+  }
+
+  .bottomSummaryRow .configCard {
+    padding: 14px 16px;
+  }
+}
+
+@media (max-width: 339px) {
   .bottomSummaryRow .bentoGrid {
     grid-template-columns: 1fr;
   }
 
   .bottomSummaryRow .bentoGrid .bentoCard {
     border-right: 0;
-    border-bottom: 1px solid var(--app-border);
+
+    &:nth-last-child(-n + 2) {
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    &:last-child {
+      border-bottom: 0;
+    }
   }
 }
 
 @media (max-width: 520px) {
-  .header {
-    padding: 12px;
-
-    .headerLeft,
-    .headerRight {
-      flex-wrap: wrap;
-    }
-
-    .timeDisplay {
-      align-items: flex-start;
-      width: 100%;
-    }
-  }
 
   .bottomSummaryRow .configCard .configGrid {
     grid-template-columns: 1fr;

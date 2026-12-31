@@ -1,5 +1,4 @@
 import { modelsApi } from '@/services/api';
-import { hasMetaDcaAuthorizationHeader, isMetaDcaCredential } from '@/utils/metaProvider';
 import type { GeminiKeyConfig, OpenAIProviderConfig, ProviderKeyConfig } from '@/types';
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import { hasHeader } from '@/utils/headers';
@@ -45,7 +44,7 @@ export interface ProviderHealthCheckSummary {
 
 type ProviderHealthCheckTarget =
   | { kind: 'gemini' | 'interactions'; config: GeminiKeyConfig }
-  | { kind: 'codex' | 'xai' | 'meta' | 'claude' | 'vertex'; config: ProviderKeyConfig }
+  | { kind: 'codex' | 'xai' | 'claude' | 'vertex'; config: ProviderKeyConfig }
   | { kind: 'openai'; config: OpenAIProviderConfig; keyIndex: number };
 
 const EMPTY_MODELS_ERROR = 'No models returned';
@@ -148,11 +147,12 @@ const joinProviderLabel = (kindLabel: string, identity: string): string => {
 const getKeyProviderDisplay = (
   row: Extract<
     ProviderRow,
-    { kind: 'gemini' | 'interactions' | 'codex' | 'xai' | 'meta' | 'claude' | 'vertex' }
+    { kind: 'gemini' | 'interactions' | 'codex' | 'xai' | 'claude' | 'vertex' }
   >
 ): Pick<ProviderHealthCheckItem, 'providerLabel' | 'providerSubtitle'> => {
   const kindLabel = PROVIDER_KIND_LABELS[row.kind];
   const identity =
+    String(row.alias ?? row.raw.name ?? '').trim() ||
     String(row.raw.prefix ?? '').trim() ||
     maskApiKey(row.raw.apiKey) ||
     getHostLabel(row.baseUrl) ||
@@ -180,13 +180,15 @@ const getConfiguredModelNames = (models?: Array<{ name: string }>): string[] =>
 const requireCredential = (
   apiKey?: string,
   authIndex?: string,
-  headers?: Record<string, string>
+  headers?: Record<string, string>,
+  options?: { allowKeylessBaseUrl?: boolean; baseUrl?: string }
 ) => {
   if (String(apiKey ?? '').trim()) return;
   if (normalizeAuthIndex(authIndex)) return;
   if (hasHeader(headers, 'authorization')) return;
   if (hasHeader(headers, 'x-api-key')) return;
   if (hasHeader(headers, 'x-goog-api-key')) return;
+  if (options?.allowKeylessBaseUrl && String(options.baseUrl ?? '').trim()) return;
   throw new HealthCheckError(
     'Missing API key or auth-index',
     'ai_providers.health_check_error_missing_credential'
@@ -196,7 +198,7 @@ const requireCredential = (
 const buildKeyProviderItem = (
   row: Extract<
     ProviderRow,
-    { kind: 'gemini' | 'interactions' | 'codex' | 'xai' | 'meta' | 'claude' | 'vertex' }
+    { kind: 'gemini' | 'interactions' | 'codex' | 'xai' | 'claude' | 'vertex' }
   >
 ): ProviderHealthCheckItem => {
   const providerDisplay = getKeyProviderDisplay(row);
@@ -400,7 +402,10 @@ export const runProviderHealthCheckItem = async (
   try {
     let modelCount = 0;
     if (target.kind === 'gemini' || target.kind === 'interactions') {
-      requireCredential(target.config.apiKey, target.config.authIndex, target.config.headers);
+      requireCredential(target.config.apiKey, target.config.authIndex, target.config.headers, {
+        allowKeylessBaseUrl: true,
+        baseUrl: target.config.baseUrl,
+      });
       const models = await modelsApi.fetchGeminiModelsViaApiCall(
         target.config.baseUrl ?? '',
         target.config.apiKey?.trim() || undefined,
@@ -409,19 +414,11 @@ export const runProviderHealthCheckItem = async (
         target.config.proxyUrl
       );
       modelCount = ensureNonEmptyModels(models);
-    } else if (target.kind === 'codex' || target.kind === 'xai' || target.kind === 'meta') {
-      requireCredential(target.config.apiKey, target.config.authIndex, target.config.headers);
-      if (target.kind === 'meta') {
-        if (
-          isMetaDcaCredential(target.config.apiKey) ||
-          hasMetaDcaAuthorizationHeader(target.config.headers)
-        ) {
-          throw new HealthCheckError(
-            'DCA credentials cannot be used for Meta API provider authentication',
-            'ai_providers.meta_dca_not_accepted'
-          );
-        }
-      }
+    } else if (target.kind === 'codex' || target.kind === 'xai') {
+      requireCredential(target.config.apiKey, target.config.authIndex, target.config.headers, {
+        allowKeylessBaseUrl: true,
+        baseUrl: target.config.baseUrl,
+      });
       const hasCustomAuthorization = hasHeader(target.config.headers, 'authorization');
       const models = await modelsApi.fetchV1ModelsViaApiCall(
         target.config.baseUrl ?? '',
@@ -432,7 +429,10 @@ export const runProviderHealthCheckItem = async (
       );
       modelCount = ensureNonEmptyModels(models);
     } else if (target.kind === 'claude') {
-      requireCredential(target.config.apiKey, target.config.authIndex, target.config.headers);
+      requireCredential(target.config.apiKey, target.config.authIndex, target.config.headers, {
+        allowKeylessBaseUrl: true,
+        baseUrl: target.config.baseUrl,
+      });
       const models = await modelsApi.fetchClaudeModelsViaApiCall(
         target.config.baseUrl ?? '',
         target.config.apiKey?.trim() || undefined,
@@ -449,7 +449,7 @@ export const runProviderHealthCheckItem = async (
       // CPA may assign an auth-index to keyless providers with no key
       // entries. Only use an auth-index when an explicit entry exists.
       const authIndex = entry
-        ? normalizeAuthIndex(entry.authIndex ?? target.config.authIndex) ?? undefined
+        ? (normalizeAuthIndex(entry.authIndex ?? target.config.authIndex) ?? undefined)
         : undefined;
       const headers = { ...(target.config.headers ?? {}), ...(entry?.headers ?? {}) };
       const hasAuthHeader = hasHeader(headers, 'authorization');

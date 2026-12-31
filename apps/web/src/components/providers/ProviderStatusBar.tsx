@@ -2,28 +2,7 @@ import { useState, useCallback, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { StatusBarData, StatusBlockDetail } from '@/utils/recentRequests';
 import defaultStyles from '@/features/aiProviders/AiProvidersPage.module.scss';
-
-/**
- * 根据成功率 (0–1) 在三个色标之间做 RGB 线性插值
- * 0 → 红 (#ef4444)  →  0.5 → 金黄 (#facc15)  →  1 → 绿 (#22c55e)
- */
-const COLOR_STOPS = [
-  { r: 239, g: 68, b: 68 },   // #ef4444
-  { r: 250, g: 204, b: 21 },  // #facc15
-  { r: 34, g: 197, b: 94 },   // #22c55e
-] as const;
-
-function rateToColor(rate: number): string {
-  const t = Math.max(0, Math.min(1, rate));
-  const segment = t < 0.5 ? 0 : 1;
-  const localT = segment === 0 ? t * 2 : (t - 0.5) * 2;
-  const from = COLOR_STOPS[segment];
-  const to = COLOR_STOPS[segment + 1];
-  const r = Math.round(from.r + (to.r - from.r) * localT);
-  const g = Math.round(from.g + (to.g - from.g) * localT);
-  const b = Math.round(from.b + (to.b - from.b) * localT);
-  return `rgb(${r}, ${g}, ${b})`;
-}
+import { interpolateStatusBarColor } from '@/utils/statusBarColor';
 
 function formatTime(timestamp: number): string {
   const date = new Date(timestamp);
@@ -42,9 +21,18 @@ type StylesModule = Record<string, string>;
 interface ProviderStatusBarProps {
   statusData: StatusBarData;
   styles?: StylesModule;
+  hideRate?: boolean;
+  trailingText?: string | null;
+  trailingTitle?: string;
 }
 
-export function ProviderStatusBar({ statusData, styles: stylesProp }: ProviderStatusBarProps) {
+export function ProviderStatusBar({
+  statusData,
+  styles: stylesProp,
+  hideRate = false,
+  trailingText,
+  trailingTitle,
+}: ProviderStatusBarProps) {
   const { t } = useTranslation();
   const s = (stylesProp || defaultStyles) as StylesModule;
   const [activeTooltip, setActiveTooltip] = useState<number | null>(null);
@@ -99,8 +87,10 @@ export function ProviderStatusBar({ statusData, styles: stylesProp }: ProviderSt
   const renderTooltip = (detail: StatusBlockDetail, idx: number) => {
     const total = detail.success + detail.failure;
     const posClass = getTooltipPositionClass(idx, statusData.blockDetails.length);
-    const timeRange = `${formatTime(detail.startTime)} – ${formatTime(detail.endTime)}`;
-
+    const timeRange =
+      detail.startTime === detail.endTime
+        ? formatTime(detail.startTime)
+        : `${formatTime(detail.startTime)} – ${formatTime(detail.endTime)}`;
     return (
       <div className={`${s.statusTooltip} ${posClass}`}>
         <span className={s.tooltipTime}>{timeRange}</span>
@@ -117,23 +107,31 @@ export function ProviderStatusBar({ statusData, styles: stylesProp }: ProviderSt
     );
   };
 
+  const isSingleTrack = hideRate && !trailingText;
   return (
-    <div className={s.statusBar}>
-      <div className={s.statusBlocks} ref={blocksRef}>
+    <div
+      data-status-bar="true"
+      className={`${s.statusBar} ${
+        isSingleTrack ? s.statusBarSolo : hideRate ? s.statusBarNoRate : ''
+      }`.trim()}
+    >
+      <div data-status-blocks="true" className={s.statusBlocks} ref={blocksRef}>
         {statusData.blockDetails.map((detail, idx) => {
           const isIdle = detail.rate === -1;
-          const blockStyle = isIdle ? undefined : { backgroundColor: rateToColor(detail.rate) };
+          const blockStyle = isIdle ? undefined : { backgroundColor: interpolateStatusBarColor(detail.rate) };
           const isActive = activeTooltip === idx;
 
           return (
             <div
               key={idx}
+              data-status-block-wrapper="true"
               className={`${s.statusBlockWrapper} ${isActive ? s.statusBlockActive : ''}`}
               onPointerEnter={(e) => handlePointerEnter(e, idx)}
               onPointerLeave={handlePointerLeave}
               onPointerDown={(e) => handlePointerDown(e, idx)}
             >
               <div
+                data-status-block="true"
                 className={`${s.statusBlock} ${isIdle ? s.statusBlockIdle : ''}`}
                 style={blockStyle}
               />
@@ -142,9 +140,15 @@ export function ProviderStatusBar({ statusData, styles: stylesProp }: ProviderSt
           );
         })}
       </div>
-      <span className={`${s.statusRate} ${rateClass}`}>
-        {hasData ? formatSuccessRate(statusData.successRate) : '--'}
-      </span>
+      {!hideRate ? (
+        <span data-status-rate="true" className={`${s.statusRate} ${rateClass}`}>
+          {hasData ? formatSuccessRate(statusData.successRate) : '--'}
+        </span>
+      ) : trailingText ? (
+        <span className={s.statusTrailingTime} title={trailingTitle}>
+          {trailingText}
+        </span>
+      ) : null}
     </div>
   );
 }

@@ -5,6 +5,11 @@ import type { OpenAIFormState } from '@/components/providers/types';
 
 const mocks = vi.hoisted(() => ({
   context: null as unknown,
+  authState: {
+    apiBase: '',
+    managementKey: '',
+    connectionStatus: 'connected' as 'connected' | 'disconnected' | 'connecting' | 'error',
+  },
   setForm: vi.fn(),
   setTestModel: vi.fn(),
   setTestStatus: vi.fn(),
@@ -17,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   mergeDiscoveredModels: vi.fn(),
   navigate: vi.fn(),
   showNotification: vi.fn(),
+  showConfirmation: vi.fn(),
   apiCallRequest: vi.fn(),
 }));
 
@@ -34,7 +40,12 @@ vi.mock('@/hooks/useEdgeSwipeBack', () => ({
 }));
 
 vi.mock('@/stores', () => ({
-  useNotificationStore: () => ({ showNotification: mocks.showNotification }),
+  useAuthStore: (selector?: (state: typeof mocks.authState) => unknown) =>
+    selector ? selector(mocks.authState) : mocks.authState,
+  useNotificationStore: () => ({
+    showNotification: mocks.showNotification,
+    showConfirmation: mocks.showConfirmation,
+  }),
 }));
 
 vi.mock('@/services/api', () => ({
@@ -127,9 +138,7 @@ type EditorContext = {
   mergeDiscoveredModels: typeof mocks.mergeDiscoveredModels;
 };
 
-const buildContext = (
-  apiKeyEntries: OpenAIFormState['apiKeyEntries']
-): EditorContext => ({
+const buildContext = (apiKeyEntries: OpenAIFormState['apiKeyEntries']): EditorContext => ({
   hasIndexParam: true,
   editIndex: 0,
   invalidIndexParam: false,
@@ -172,14 +181,12 @@ const renderPage = () => {
 };
 
 const findKeyInput = (renderer: ReactTestRenderer) =>
-  renderer.root.findAllByType('input').find(
-    (input) => input.props.placeholder === 'ai_providers.openai_key_placeholder'
-  );
+  renderer.root
+    .findAllByType('input')
+    .find((input) => input.props.placeholder === 'ai_providers.openai_key_placeholder');
 
 const findActionButton = (renderer: ReactTestRenderer, label: string) =>
-  renderer.root.findAllByType('button').find(
-    (button) => button.children.join('') === label
-  );
+  renderer.root.findAllByType('button').find((button) => button.children.join('') === label);
 
 const findSingleTestButton = (renderer: ReactTestRenderer) =>
   findActionButton(renderer, 'ai_providers.openai_test_single_action');
@@ -187,10 +194,7 @@ const findSingleTestButton = (renderer: ReactTestRenderer) =>
 const findTestAllButton = (renderer: ReactTestRenderer) =>
   findActionButton(renderer, 'ai_providers.openai_test_all_action');
 
-const editKeyAndRerender = (
-  renderer: ReactTestRenderer,
-  value: string
-) => {
+const editKeyAndRerender = (renderer: ReactTestRenderer, value: string) => {
   const input = findKeyInput(renderer);
   if (!input) throw new Error('API key input not found');
   act(() => {
@@ -201,6 +205,16 @@ const editKeyAndRerender = (
   });
 };
 
+const createDeferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((nextResolve, nextReject) => {
+    resolve = nextResolve;
+    reject = nextReject;
+  });
+  return { promise, resolve, reject };
+};
+
 describe('AiProvidersOpenAIEditPage keyless connectivity', () => {
   beforeEach(() => {
     vi.stubGlobal('window', {
@@ -208,12 +222,16 @@ describe('AiProvidersOpenAIEditPage keyless connectivity', () => {
       removeEventListener: vi.fn(),
     });
     vi.clearAllMocks();
+    mocks.authState = {
+      apiBase: '',
+      managementKey: '',
+      connectionStatus: 'connected',
+    };
     mocks.apiCallRequest.mockResolvedValue({ statusCode: 200, body: '{}' });
     mocks.context = buildContext([{ apiKey: '' }]);
     mocks.setForm.mockImplementation((action) => {
       const context = mocks.context as EditorContext;
-      context.form =
-        typeof action === 'function' ? action(context.form) : action;
+      context.form = typeof action === 'function' ? action(context.form) : action;
     });
   });
 
@@ -234,13 +252,18 @@ describe('AiProvidersOpenAIEditPage keyless connectivity', () => {
     context.testModel = model;
     mocks.context = context;
     const renderer = renderPage();
-    await act(async () => { await findSingleTestButton(renderer)?.props.onClick(); });
+    await act(async () => {
+      await findSingleTestButton(renderer)?.props.onClick();
+    });
     expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
     expect(mocks.apiCallRequest.mock.calls[0][1]).toEqual({ timeout: 30_000 });
     const body = JSON.parse(mocks.apiCallRequest.mock.calls[0][0].data);
     expect(body).toMatchObject({ model, max_completion_tokens: 128 });
     expect(body).not.toHaveProperty('max_tokens');
-    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(0, { status: 'success', message: '' });
+    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(0, {
+      status: 'success',
+      message: '',
+    });
     act(() => renderer.unmount());
   });
 
@@ -251,13 +274,18 @@ describe('AiProvidersOpenAIEditPage keyless connectivity', () => {
     context.testModel = model;
     mocks.context = context;
     const renderer = renderPage();
-    await act(async () => { await findSingleTestButton(renderer)?.props.onClick(); });
+    await act(async () => {
+      await findSingleTestButton(renderer)?.props.onClick();
+    });
     expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
     expect(mocks.apiCallRequest.mock.calls[0][1]).toEqual({ timeout: 30_000 });
     const body = JSON.parse(mocks.apiCallRequest.mock.calls[0][0].data);
     expect(body).toMatchObject({ model, max_tokens: 5 });
     expect(body).not.toHaveProperty('max_completion_tokens');
-    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(0, { status: 'success', message: '' });
+    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(0, {
+      status: 'success',
+      message: '',
+    });
     act(() => renderer.unmount());
   });
 
@@ -275,9 +303,17 @@ describe('AiProvidersOpenAIEditPage keyless connectivity', () => {
         body: { error: { message: "Unknown parameter 'max_completion_tokens'" } },
         bodyText: '',
       })
-      .mockResolvedValueOnce({ statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' });
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        body: {},
+        bodyText: '{}',
+      });
     const renderer = renderPage();
-    await act(async () => { await findSingleTestButton(renderer)?.props.onClick(); });
+    await act(async () => {
+      await findSingleTestButton(renderer)?.props.onClick();
+    });
     expect(mocks.apiCallRequest).toHaveBeenCalledTimes(2);
     expect(JSON.parse(mocks.apiCallRequest.mock.calls[0][0].data)).toMatchObject({
       model: 'gpt-6.1-sol',
@@ -287,8 +323,13 @@ describe('AiProvidersOpenAIEditPage keyless connectivity', () => {
       model: 'gpt-6.1-sol',
       max_tokens: 5,
     });
-    expect(JSON.parse(mocks.apiCallRequest.mock.calls[1][0].data)).not.toHaveProperty('max_completion_tokens');
-    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(0, { status: 'success', message: '' });
+    expect(JSON.parse(mocks.apiCallRequest.mock.calls[1][0].data)).not.toHaveProperty(
+      'max_completion_tokens'
+    );
+    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(0, {
+      status: 'success',
+      message: '',
+    });
     act(() => renderer.unmount());
   });
 
@@ -307,19 +348,39 @@ describe('AiProvidersOpenAIEditPage keyless connectivity', () => {
         statusCode: 400,
         hasStatusCode: true,
         header: {},
-        body: { error: { param: 'max_tokens', code: 'unsupported_parameter', message: 'Use max_completion_tokens instead.' } },
+        body: {
+          error: {
+            param: 'max_tokens',
+            code: 'unsupported_parameter',
+            message: 'Use max_completion_tokens instead.',
+          },
+        },
         bodyText: '',
       })
       .mockResolvedValueOnce({
         statusCode: 400,
         hasStatusCode: true,
         header: {},
-        body: { error: { param: 'max_tokens', code: 'unsupported_parameter', message: 'Use max_completion_tokens instead.' } },
+        body: {
+          error: {
+            param: 'max_tokens',
+            code: 'unsupported_parameter',
+            message: 'Use max_completion_tokens instead.',
+          },
+        },
         bodyText: '',
       })
-      .mockResolvedValue({ statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' });
+      .mockResolvedValue({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        body: {},
+        bodyText: '{}',
+      });
     const renderer = renderPage();
-    await act(async () => { await findTestAllButton(renderer)?.props.onClick(); });
+    await act(async () => {
+      await findTestAllButton(renderer)?.props.onClick();
+    });
     expect(mocks.apiCallRequest).toHaveBeenCalledTimes(4);
     expect(JSON.parse(mocks.apiCallRequest.mock.calls[0][0].data)).toMatchObject({
       model: 'my-terra',
@@ -359,27 +420,48 @@ describe('AiProvidersOpenAIEditPage keyless connectivity', () => {
       body: { error: { message: 'max_completion_tokens not supported' } },
       bodyText: '',
     });
-    await act(async () => { await findSingleTestButton(renderer)?.props.onClick(); });
+    await act(async () => {
+      await findSingleTestButton(renderer)?.props.onClick();
+    });
     expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
-    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(0, expect.objectContaining({ status: 'error' }));
+    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(
+      0,
+      expect.objectContaining({ status: 'error' })
+    );
 
     mocks.apiCallRequest.mockClear();
     mocks.apiCallRequest.mockResolvedValueOnce({
       statusCode: 400,
       hasStatusCode: true,
       header: {},
-      body: { error: { param: 'max_completion_tokens', code: 'unsupported_value', message: 'Unsupported value' } },
+      body: {
+        error: {
+          param: 'max_completion_tokens',
+          code: 'unsupported_value',
+          message: 'Unsupported value',
+        },
+      },
       bodyText: '',
     });
-    await act(async () => { await findSingleTestButton(renderer)?.props.onClick(); });
+    await act(async () => {
+      await findSingleTestButton(renderer)?.props.onClick();
+    });
     expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
-    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(0, expect.objectContaining({ status: 'error' }));
+    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(
+      0,
+      expect.objectContaining({ status: 'error' })
+    );
 
     mocks.apiCallRequest.mockClear();
     mocks.apiCallRequest.mockRejectedValueOnce(new Error('timeout'));
-    await act(async () => { await findSingleTestButton(renderer)?.props.onClick(); });
+    await act(async () => {
+      await findSingleTestButton(renderer)?.props.onClick();
+    });
     expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
-    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(0, expect.objectContaining({ status: 'error' }));
+    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(
+      0,
+      expect.objectContaining({ status: 'error' })
+    );
 
     act(() => renderer.unmount());
   });
@@ -424,43 +506,396 @@ describe('AiProvidersOpenAIEditPage keyless connectivity', () => {
   it.each([
     ['keyless credential', '', 'old-keyless-index'],
     ['keyed credential', 'old-key', 'old-key-index'],
-  ])(
-    'uses the newly entered literal key after editing a %s',
-    async (_label, apiKey, authIndex) => {
-      mocks.context = buildContext([
-        {
-          apiKey,
-          authIndex,
-          proxyUrl: 'socks5://proxy.example:1080',
+  ])('uses the newly entered literal key after editing a %s', async (_label, apiKey, authIndex) => {
+    mocks.context = buildContext([
+      {
+        apiKey,
+        authIndex,
+        proxyUrl: 'socks5://proxy.example:1080',
+      },
+    ]);
+    const renderer = renderPage();
+
+    editKeyAndRerender(renderer, 'new-real-key');
+
+    const context = mocks.context as EditorContext;
+    expect(context.form.apiKeyEntries[0]).toMatchObject({
+      apiKey: 'new-real-key',
+      authIndex: '',
+    });
+
+    const button = findSingleTestButton(renderer);
+    await act(async () => {
+      await button?.props.onClick();
+    });
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        authIndex: undefined,
+        proxyUrl: 'socks5://proxy.example:1080',
+        header: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer new-real-key',
         },
-      ]);
-      const renderer = renderPage();
+      }),
+      expect.anything()
+    );
+    act(() => renderer.unmount());
+  });
 
-      editKeyAndRerender(renderer, 'new-real-key');
+  it('aborts fallback request and suppresses status updates when unmounted while first probe is pending', async () => {
+    mocks.authState = {
+      apiBase: 'http://cpa-a.local:8317',
+      managementKey: 'key-a',
+      connectionStatus: 'connected',
+    };
+    const context = buildContext([{ apiKey: 'test-key' }]);
+    context.form.modelEntries = [{ name: 'gpt-6.1-sol', alias: '' }];
+    context.availableModels = ['gpt-6.1-sol'];
+    context.testModel = 'gpt-6.1-sol';
+    mocks.context = context;
 
-      const context = mocks.context as EditorContext;
-      expect(context.form.apiKeyEntries[0]).toMatchObject({
-        apiKey: 'new-real-key',
-        authIndex: '',
-      });
+    const deferred = createDeferred<{
+      statusCode: number;
+      hasStatusCode: boolean;
+      header: Record<string, string[]>;
+      body: unknown;
+      bodyText: string;
+    }>();
+    mocks.apiCallRequest.mockReturnValueOnce(deferred.promise);
 
-      const button = findSingleTestButton(renderer);
-      await act(async () => {
-        await button?.props.onClick();
-      });
+    const renderer = renderPage();
+    let testPromise!: Promise<unknown>;
+    await act(async () => {
+      testPromise = Promise.resolve(findSingleTestButton(renderer)?.props.onClick());
+      await Promise.resolve();
+    });
 
-      expect(mocks.apiCallRequest).toHaveBeenCalledWith(
-        expect.objectContaining({
-          authIndex: undefined,
-          proxyUrl: 'socks5://proxy.example:1080',
-          header: {
-            'Content-Type': 'application/json',
-            Authorization: 'Bearer new-real-key',
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
+    expect(mocks.apiCallRequest.mock.calls[0][1]).toEqual({
+      baseURL: 'http://cpa-a.local:8317/v0/management',
+      headers: { Authorization: 'Bearer key-a' },
+      cpampScopedRequest: true,
+      timeout: 30_000,
+    });
+    expect(mocks.setDraftKeyTestStatus).toHaveBeenCalledWith(0, { status: 'loading', message: '' });
+
+    mocks.setDraftKeyTestStatus.mockClear();
+    mocks.setTestStatus.mockClear();
+    mocks.setTestMessage.mockClear();
+    mocks.showNotification.mockClear();
+
+    act(() => renderer.unmount());
+
+    await act(async () => {
+      deferred.resolve({
+        statusCode: 400,
+        hasStatusCode: true,
+        header: {},
+        body: {
+          error: {
+            param: 'max_completion_tokens',
+            code: 'unsupported_parameter',
+            message: "Unknown parameter 'max_completion_tokens'",
           },
-        }),
-        expect.anything()
-      );
-      act(() => renderer.unmount());
+        },
+        bodyText: '',
+      });
+      await testPromise;
+    });
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
+    expect(mocks.setDraftKeyTestStatus).not.toHaveBeenCalled();
+    expect(mocks.setTestStatus).not.toHaveBeenCalled();
+    expect(mocks.setTestMessage).not.toHaveBeenCalled();
+    expect(mocks.showNotification).not.toHaveBeenCalled();
+  });
+
+  it('aborts fallback request and suppresses stale status updates when the route edit target changes', async () => {
+    const contextA = buildContext([{ apiKey: 'key-provider-0' }]);
+    contextA.editIndex = 0;
+    contextA.form.modelEntries = [{ name: 'gpt-6.1-sol', alias: '' }];
+    contextA.availableModels = ['gpt-6.1-sol'];
+    contextA.testModel = 'gpt-6.1-sol';
+    mocks.context = contextA;
+
+    const deferred = createDeferred<{
+      statusCode: number;
+      hasStatusCode: boolean;
+      header: Record<string, string[]>;
+      body: unknown;
+      bodyText: string;
+    }>();
+    mocks.apiCallRequest.mockReturnValueOnce(deferred.promise);
+
+    const renderer = renderPage();
+    let testAllPromise!: Promise<unknown>;
+    await act(async () => {
+      testAllPromise = Promise.resolve(findTestAllButton(renderer)?.props.onClick());
+      await Promise.resolve();
+    });
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
+    expect(mocks.setTestStatus).toHaveBeenCalledWith('loading');
+    expect(mocks.setDraftKeyTestStatus).toHaveBeenCalledWith(0, { status: 'loading', message: '' });
+
+    mocks.resetDraftKeyTestStatuses.mockClear();
+    mocks.setDraftKeyTestStatus.mockClear();
+    mocks.setTestStatus.mockClear();
+    mocks.setTestMessage.mockClear();
+    mocks.showNotification.mockClear();
+
+    const contextB = buildContext([{ apiKey: 'key-provider-1' }]);
+    contextB.editIndex = 1;
+    contextB.form.modelEntries = [{ name: 'gpt-6.1-sol', alias: '' }];
+    contextB.availableModels = ['gpt-6.1-sol'];
+    contextB.testModel = 'gpt-6.1-sol';
+    mocks.context = contextB;
+    act(() => {
+      renderer.update(createElement(AiProvidersOpenAIEditPage));
+    });
+
+    expect(mocks.resetDraftKeyTestStatuses).toHaveBeenCalledWith(1);
+    expect(mocks.setTestStatus).toHaveBeenCalledWith('idle');
+    expect(mocks.setTestMessage).toHaveBeenCalledWith('');
+
+    mocks.resetDraftKeyTestStatuses.mockClear();
+    mocks.setDraftKeyTestStatus.mockClear();
+    mocks.setTestStatus.mockClear();
+    mocks.setTestMessage.mockClear();
+    mocks.showNotification.mockClear();
+
+    await act(async () => {
+      deferred.resolve({
+        statusCode: 422,
+        hasStatusCode: true,
+        header: {},
+        body: {
+          error: {
+            param: 'max_completion_tokens',
+            code: 'unsupported_parameter',
+            message: 'max_completion_tokens is not supported',
+          },
+        },
+        bodyText: '',
+      });
+      await testAllPromise;
+    });
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
+    expect(mocks.setDraftKeyTestStatus).not.toHaveBeenCalled();
+    expect(mocks.setTestStatus).not.toHaveBeenCalled();
+    expect(mocks.setTestMessage).not.toHaveBeenCalled();
+    expect(mocks.showNotification).not.toHaveBeenCalled();
+    expect(findSingleTestButton(renderer)?.props.disabled).not.toBe(true);
+    act(() => renderer.unmount());
+  });
+
+  it('aborts fallback request and suppresses stale status updates when the CPA connection changes', async () => {
+    mocks.authState = {
+      apiBase: 'http://cpa-a.local:8317',
+      managementKey: 'key-a',
+      connectionStatus: 'connected',
+    };
+    const context = buildContext([{ apiKey: 'test-key' }]);
+    context.form.modelEntries = [{ name: 'gpt-6.1-sol', alias: '' }];
+    context.availableModels = ['gpt-6.1-sol'];
+    context.testModel = 'gpt-6.1-sol';
+    mocks.context = context;
+
+    const deferred = createDeferred<{
+      statusCode: number;
+      hasStatusCode: boolean;
+      header: Record<string, string[]>;
+      body: unknown;
+      bodyText: string;
+    }>();
+    mocks.apiCallRequest.mockReturnValueOnce(deferred.promise);
+
+    const renderer = renderPage();
+    let testAllPromise!: Promise<unknown>;
+    await act(async () => {
+      testAllPromise = Promise.resolve(findTestAllButton(renderer)?.props.onClick());
+      await Promise.resolve();
+    });
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
+    expect(mocks.apiCallRequest.mock.calls[0][1]).toEqual({
+      baseURL: 'http://cpa-a.local:8317/v0/management',
+      headers: { Authorization: 'Bearer key-a' },
+      cpampScopedRequest: true,
+      timeout: 30_000,
+    });
+
+    mocks.resetDraftKeyTestStatuses.mockClear();
+    mocks.setDraftKeyTestStatus.mockClear();
+    mocks.setTestStatus.mockClear();
+    mocks.setTestMessage.mockClear();
+    mocks.showNotification.mockClear();
+
+    mocks.authState = {
+      apiBase: 'http://cpa-b.local:8317',
+      managementKey: 'key-b',
+      connectionStatus: 'connected',
+    };
+    act(() => {
+      renderer.update(createElement(AiProvidersOpenAIEditPage));
+    });
+
+    expect(mocks.resetDraftKeyTestStatuses).toHaveBeenCalledWith(1);
+    expect(mocks.setTestStatus).toHaveBeenCalledWith('idle');
+    expect(mocks.setTestMessage).toHaveBeenCalledWith('');
+
+    mocks.resetDraftKeyTestStatuses.mockClear();
+    mocks.setDraftKeyTestStatus.mockClear();
+    mocks.setTestStatus.mockClear();
+    mocks.setTestMessage.mockClear();
+    mocks.showNotification.mockClear();
+
+    await act(async () => {
+      deferred.resolve({
+        statusCode: 400,
+        hasStatusCode: true,
+        header: {},
+        body: {
+          error: {
+            param: 'max_completion_tokens',
+            code: 'unsupported_parameter',
+            message: "Unknown parameter 'max_completion_tokens'",
+          },
+        },
+        bodyText: '',
+      });
+      await testAllPromise;
+    });
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
+    expect(mocks.setDraftKeyTestStatus).not.toHaveBeenCalled();
+    expect(mocks.setTestStatus).not.toHaveBeenCalled();
+    expect(mocks.setTestMessage).not.toHaveBeenCalled();
+    expect(mocks.showNotification).not.toHaveBeenCalled();
+    expect(findSingleTestButton(renderer)?.props.disabled).not.toBe(true);
+    act(() => renderer.unmount());
+  });
+
+  it('preserves persisted keyed authIndex token placeholder and custom Authorization headers across both retry attempts', async () => {
+    const persistedContext = buildContext([
+      { apiKey: 'sk-persisted-secret', authIndex: 'persisted-auth-1', proxyUrl: 'http://proxy:8080' },
+    ]);
+    persistedContext.form.headers = [{ key: 'X-Trace', value: 'trace-1' }];
+    persistedContext.form.modelEntries = [{ name: 'gpt-6.1-sol', alias: '' }];
+    persistedContext.availableModels = ['gpt-6.1-sol'];
+    persistedContext.testModel = 'gpt-6.1-sol';
+    mocks.context = persistedContext;
+
+    mocks.apiCallRequest
+      .mockResolvedValueOnce({
+        statusCode: 400,
+        hasStatusCode: true,
+        header: {},
+        body: {
+          error: {
+            param: 'max_completion_tokens',
+            code: 'unsupported_parameter',
+            message: "Unknown parameter 'max_completion_tokens'",
+          },
+        },
+        bodyText: '',
+      })
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        body: {},
+        bodyText: '{}',
+      });
+
+    const renderer = renderPage();
+    await act(async () => {
+      await findSingleTestButton(renderer)?.props.onClick();
+    });
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(2);
+    for (const [payload] of mocks.apiCallRequest.mock.calls) {
+      expect(payload).toMatchObject({
+        authIndex: 'persisted-auth-1',
+        proxyUrl: 'http://proxy:8080',
+        header: {
+          'Content-Type': 'application/json',
+          'X-Trace': 'trace-1',
+          Authorization: 'Bearer $TOKEN$',
+        },
+      });
     }
-  );
+    expect(JSON.parse(mocks.apiCallRequest.mock.calls[0][0].data)).toMatchObject({
+      model: 'gpt-6.1-sol',
+      max_completion_tokens: 128,
+    });
+    expect(JSON.parse(mocks.apiCallRequest.mock.calls[1][0].data)).toMatchObject({
+      model: 'gpt-6.1-sol',
+      max_tokens: 5,
+    });
+    act(() => renderer.unmount());
+
+    mocks.apiCallRequest.mockClear();
+    const customAuthContext = buildContext([
+      { apiKey: 'sk-persisted-secret', authIndex: 'persisted-auth-2' },
+    ]);
+    customAuthContext.form.headers = [
+      { key: 'Authorization', value: 'Bearer custom-override' },
+      { key: 'X-Org', value: 'org-9' },
+    ];
+    customAuthContext.form.modelEntries = [{ name: 'gpt-4o', alias: '' }];
+    customAuthContext.availableModels = ['gpt-4o'];
+    customAuthContext.testModel = 'gpt-4o';
+    mocks.context = customAuthContext;
+
+    mocks.apiCallRequest
+      .mockResolvedValueOnce({
+        statusCode: 422,
+        hasStatusCode: true,
+        header: {},
+        body: {
+          error: {
+            param: 'max_tokens',
+            code: 'unsupported_parameter',
+            message: 'max_tokens is not supported',
+          },
+        },
+        bodyText: '',
+      })
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        body: {},
+        bodyText: '{}',
+      });
+
+    const customRenderer = renderPage();
+    await act(async () => {
+      await findSingleTestButton(customRenderer)?.props.onClick();
+    });
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(2);
+    for (const [payload] of mocks.apiCallRequest.mock.calls) {
+      expect(payload).toMatchObject({
+        authIndex: 'persisted-auth-2',
+        header: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer custom-override',
+          'X-Org': 'org-9',
+        },
+      });
+    }
+    expect(JSON.parse(mocks.apiCallRequest.mock.calls[0][0].data)).toMatchObject({
+      model: 'gpt-4o',
+      max_tokens: 5,
+    });
+    expect(JSON.parse(mocks.apiCallRequest.mock.calls[1][0].data)).toMatchObject({
+      model: 'gpt-4o',
+      max_completion_tokens: 128,
+    });
+    act(() => customRenderer.unmount());
+  });
 });

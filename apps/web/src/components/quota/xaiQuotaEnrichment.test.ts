@@ -10,7 +10,7 @@ import { refreshQuotaWithConfig } from './quotaRefresh';
 import { buildAccountRows } from '@/features/accounts/model/accountRows';
 
 vi.mock('@/utils/quota', async (original) => ({
-  ...(await original<typeof import('@/utils/quota')>()),
+  ...(await original<Record<string, unknown>>()),
   fetchXaiQuota: vi.fn(),
 }));
 vi.mock('@/utils/quota/xaiSubscription', () => ({ fetchXaiSubscription: vi.fn() }));
@@ -35,6 +35,7 @@ const heavy = (): XaiSubscriptionInfo => ({
   source: 'user',
   observedAtMs: Date.now(),
 });
+// apps/web/tsconfig.json targets ES2020 without Promise.withResolvers in lib.
 const deferred = <T>() => {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => {
@@ -43,7 +44,10 @@ const deferred = <T>() => {
   return { promise, resolve };
 };
 const current = () => useQuotaStore.getState().xaiQuota[key];
-const flushAsyncWork = () => new Promise((resolve) => setTimeout(resolve, 0));
+const flushAsyncWork = async () => {
+  await Promise.resolve();
+  await Promise.resolve();
+};
 const refresh = (isCurrent = () => true) =>
   refreshQuotaWithConfig({
     config: XAI_CONFIG,

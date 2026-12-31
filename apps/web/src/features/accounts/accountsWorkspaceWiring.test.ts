@@ -1,24 +1,53 @@
+import type { TFunction } from 'i18next';
 import { describe, expect, it } from 'vitest';
 import routesSource from '@/router/MainRoutes.tsx?raw';
-import layoutSource from '@/components/layout/MainLayout.tsx?raw';
 import accountsPageSource from '@/features/accounts/AccountsPage.tsx?raw';
 import localStatusPanelSource from '@/features/monitoring/components/CodexInspectionStatusPanel.tsx?raw';
 import serverInspectionPageSource from '@/features/monitoring/ServerCodexInspectionPage.tsx?raw';
+import { buildCanonicalNavModel, type NavSidebarIconSet } from '@/components/layout/navRegistry';
 import en from '@/i18n/locales/en.json';
 import ru from '@/i18n/locales/ru.json';
 import zhCN from '@/i18n/locales/zh-CN.json';
 import zhTW from '@/i18n/locales/zh-TW.json';
 
 const legacyPagesRoot = ['@', 'pages'].join('/');
+const stubIcons: NavSidebarIconSet = {
+  dashboard: null,
+  resources: null,
+  clients: null,
+  observe: null,
+  aiProviders: null,
+  authFiles: null,
+  oauth: null,
+  usageAnalytics: null,
+  monitoring: null,
+  plugins: null,
+  config: null,
+  logs: null,
+  system: null,
+  pinned: null,
+};
+const stubT = ((key: string) => key) as unknown as TFunction;
 
 describe('accounts workspace wiring', () => {
   it('uses Accounts as the single credential-management sidebar entry', () => {
-    expect(layoutSource).toContain("path: '/accounts'");
-    expect(layoutSource).toContain("label: t('nav.accounts'");
-    expect(layoutSource).not.toContain("path: '/auth-files',\n        label: t('nav.auth_files')");
-    expect(layoutSource).not.toContain("path: '/quota',\n        label: t('nav.quota_management')");
-    expect(layoutSource).not.toContain("path: '/codex-inspection'");
-    expect(layoutSource).not.toContain("label: t('nav.codex_inspection')");
+    const model = buildCanonicalNavModel({
+      t: stubT,
+      icons: stubIcons,
+      featureAvailability: { requestMonitoringAvailable: true, modelPricesAvailable: true },
+      hasHostRoutes: true,
+      pluginControlMenuVisible: false,
+      pluginResources: [],
+      apiBase: '',
+      renderPluginIcon: () => null,
+    });
+    const paths = model.canonicalItems.map((item) => item.path);
+    const accountsItem = model.canonicalItems.find((item) => item.path === '/accounts');
+
+    expect(accountsItem?.label).toBe('nav.accounts');
+    expect(paths).not.toContain('/auth-files');
+    expect(paths).not.toContain('/quota');
+    expect(paths).not.toContain('/codex-inspection');
   });
 
   it('removes legacy credential and quota routes while retaining inspection compatibility', () => {
@@ -53,19 +82,21 @@ describe('accounts workspace wiring', () => {
   });
 
   it('separates credential list filters from the workspace navigation', () => {
+    expect(accountsPageSource).toContain('<PageControlBar');
     expect(accountsPageSource).toContain(
-      '<section className={styles.controlsFilterPanel}>{renderToolbar()}</section>'
+      "toolbar={activeView === 'accounts' ? renderToolbar() : null}"
     );
+    expect(accountsPageSource).not.toContain('controlsFilterPanel');
     expect(accountsPageSource).not.toContain('controlsFilterSection');
   });
 
   it.each([
-    [en, 'Credential Management', 'Credential List'],
-    [ru, 'Управление учётными данными', 'Список учётных данных'],
-    [zhCN, '凭证管理', '凭证列表'],
-    [zhTW, '憑證管理', '憑證清單'],
-  ])('uses credential terminology and omits removed workspace copy', (locale, title, list) => {
-    expect(locale.nav.accounts).toBe(title);
+    [en, 'Credentials', 'Credential Management', 'Credentials'],
+    [ru, 'Управление учётными данными', 'Управление учётными данными', 'Список учётных данных'],
+    [zhCN, '凭证管理', '凭证管理', '凭证列表'],
+    [zhTW, '憑證管理', '憑證管理', '憑證清單'],
+  ])('uses credential terminology and omits removed workspace copy', (locale, navLabel, title, list) => {
+    expect(locale.nav.accounts).toBe(navLabel);
     expect(locale.accounts.title).toBe(title);
     expect(locale.accounts.tab_accounts).toBe(list);
     expect(locale.accounts.tab_health).toBeTypeOf('string');
@@ -91,7 +122,7 @@ describe('accounts workspace wiring', () => {
   });
 
   it.each([
-    [en, 'Health Inspection'],
+    [en, 'Health Check'],
     [ru, 'Проверка состояния'],
     [zhCN, '健康巡检'],
     [zhTW, '健康巡檢'],
@@ -129,7 +160,7 @@ describe('accounts workspace wiring', () => {
   });
 
   it.each([
-    [en, 'OAuth Configuration'],
+    [en, 'OAuth Rules'],
     [ru, 'Настройки OAuth'],
     [zhCN, 'OAuth 配置'],
     [zhTW, 'OAuth 設定'],
@@ -160,8 +191,8 @@ describe('accounts workspace wiring', () => {
       [
         'Credential',
         'Plan',
-        'Availability',
-        'Recent Requests',
+        'Status',
+        'Recent',
         'Quota',
         'Actions',
       ],

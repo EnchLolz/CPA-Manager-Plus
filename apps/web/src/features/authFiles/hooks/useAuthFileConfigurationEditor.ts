@@ -8,6 +8,8 @@ import {
 } from '@/services/api';
 import type { AuthFileItem } from '@/types';
 import { useNotificationStore } from '@/stores';
+import { useAuthStore } from '@/stores/useAuthStore';
+import { getAccountModelExclusionPriority } from '@/features/accounts/model/accountModelRules';
 import {
   AUTH_FILE_CONFIGURATION_INVALID_JSON,
   AUTH_FILE_CONFIGURATION_TARGET_NOT_FOUND,
@@ -18,7 +20,7 @@ import {
   type AuthFileConfigurationDraft,
   type AuthFileConfigurationErrors,
 } from '@/features/authFiles/model/authFileConfiguration';
-import { lookupAuthFileMutationSnapshot } from '@/features/authFiles/model/authFileMutationSnapshot';
+import { resolveAuthFileMutationSnapshot } from '@/features/authFiles/model/authFileMutationSnapshot';
 import {
   getAuthFilePatchTarget,
   getAuthFileSelectionKey,
@@ -99,6 +101,11 @@ export function useAuthFileConfigurationEditor(
   } = options;
   const { t } = useTranslation();
   const showNotification = useNotificationStore((store) => store.showNotification);
+  // Credential exclusions mean different things across CPA releases, so an
+  // unrecognized version must not be saved through this shared boundary.
+  const exclusionPriority = getAccountModelExclusionPriority(
+    useAuthStore((authState) => authState.serverVersion)
+  );
   const fileRef = useRef(file);
   fileRef.current = file;
   const normalizedConnectionKey = String(connectionKey ?? '');
@@ -228,9 +235,10 @@ export function useAuthFileConfigurationEditor(
       state.record,
       state.providerKey,
       state.originalDraft,
-      state.draft
+      state.draft,
+      file ?? state.authFile
     );
-  }, [state]);
+  }, [file, state]);
 
   const hasPatch = Object.keys(patchResult.patch).length > 0;
   const hasErrors = Object.keys(patchResult.errors).length > 0;
@@ -239,6 +247,13 @@ export function useAuthFileConfigurationEditor(
   // navigation when they would produce no server mutation. Invalid edits do
   // remain dirty so the unsaved-changes guard cannot silently discard them.
   const dirty = Boolean(state?.record && (hasPatch || hasErrors));
+  // A pre-existing draft (another tab, a reload, a dirty form) must not smuggle
+  // an exclusion change past an unrecognized CPA version either.
+  const excludedModelsBlocked =
+    exclusionPriority === 'unknown' && patchResult.patch['excluded-models'] !== undefined;
+  // CPA v8 only updates Attributes["model_aliases"] through upload synthesis;
+  // route every alias mutation through the source-file rewrite path.
+  const needsRawModelAliasesRewrite = patchResult.patch.model_aliases !== undefined;
   const canSave =
     Boolean(state?.record) &&
     dirty &&
@@ -248,6 +263,7 @@ export function useAuthFileConfigurationEditor(
     !sharedSourceReadOnly &&
     !state?.loading &&
     !state?.error &&
+    !excludedModelsBlocked &&
     state?.saving !== true;
   const rawDataText = state?.record ? buildRedactedAuthFileConfigurationText(state.record) : '';
 
@@ -319,32 +335,73 @@ export function useAuthFileConfigurationEditor(
     );
 
     try {
-      const lookupFiles = (target: AuthFileLookupTarget) =>
-        requestScope ? authFilesApi.lookup(target, requestScope) : authFilesApi.lookup(target);
-
-      const currentFiles = await lookupAuthFileMutationSnapshot(
+      const strictV8Only = patch.model_aliases !== undefined;
+      const v8OnlyOptions = strictV8Only ? { v8Only: true } : undefined;
+      const listFullInventoryStrict = async () => {
+        if (typeof authFilesApi.listStrict === 'function') {
+          if (v8OnlyOptions) return await authFilesApi.listStrict(requestScope, v8OnlyOptions);
+          return requestScope
+            ? await authFilesApi.listStrict(requestScope)
+            : await authFilesApi.listStrict();
+        }
+        if (v8OnlyOptions) return await authFilesApi.list(requestScope, v8OnlyOptions);
+        return requestScope ? await authFilesApi.list(requestScope) : await authFilesApi.list();
+      };
+      const snapshot = await resolveAuthFileMutationSnapshot(
         getAuthFilePatchTarget(targetSnapshot),
-        lookupFiles
+        (target: AuthFileLookupTarget) =>
+          v8OnlyOptions
+            ? authFilesApi.lookup(target, requestScope, v8OnlyOptions)
+            : requestScope
+              ? authFilesApi.lookup(target, requestScope)
+              : authFilesApi.lookup(target),
+        {
+          listFullInventory: listFullInventoryStrict,
+          localSourceMembers: [targetSnapshot],
+          expectedSourceMemberCount: normalizedSourceMemberCount,
+          hasLocalTarget: true,
+        }
       );
       if (!isCurrentTarget()) return;
+      const currentFiles = snapshot.files;
       const resolution = resolveAuthFileStatusMutationTarget(
         currentFiles,
         getAuthFilePatchTarget(targetSnapshot)
       );
       if (
+        snapshot.hasCollision ||
         !resolution.target ||
         resolution.failure !== null ||
         (resolution.scope !== 'credential' && resolution.scope !== 'expanded-child')
       ) {
         throw new Error(t('auth_files.status_mutation_scope_ambiguous', { name: fileName }));
       }
-
       const patchTarget = getAuthFilePatchTarget(resolution.target);
       const targetPhysicalName = readAuthFileStatusPhysicalName(resolution.target);
       const sourceIdentities = currentFiles
         .filter((entry) => readAuthFileStatusPhysicalName(entry) === targetPhysicalName)
         .map(getAuthFilePatchTarget);
-      if (patch['excluded-models'] !== undefined && hasLegacyExcludedModelsAlias(recordSnapshot)) {
+      if (needsRawModelAliasesRewrite) {
+        if (requestScope) {
+          await authFilesApi.patchFieldsForAuthIndexes(
+            resolution.target.name,
+            [patchTarget],
+            sourceIdentities,
+            patch,
+            requestScope,
+            { v8Only: true }
+          );
+        } else {
+          await authFilesApi.patchFieldsForAuthIndexes(
+            resolution.target.name,
+            [patchTarget],
+            sourceIdentities,
+            patch,
+            undefined,
+            { v8Only: true }
+          );
+        }
+      } else if (patch['excluded-models'] !== undefined && hasLegacyExcludedModelsAlias(recordSnapshot)) {
         // CPA currently reads `excluded_models` before `excluded-models` and
         // treats PATCH null values as retained metadata keys. Rewrite the
         // verified source JSON so the legacy key is actually removed; this
@@ -389,9 +446,11 @@ export function useAuthFileConfigurationEditor(
       let nextRecordIndex = state.recordIndex;
       let sourceRefreshWarning = '';
       try {
-        const refreshedRawText = requestScope
-          ? await authFilesApi.downloadText(fileName, requestScope)
-          : await authFilesApi.downloadText(fileName);
+        const refreshedRawText = v8OnlyOptions
+          ? await authFilesApi.downloadText(fileName, requestScope, v8OnlyOptions)
+          : requestScope
+            ? await authFilesApi.downloadText(fileName, requestScope)
+            : await authFilesApi.downloadText(fileName);
         if (!isCurrentTarget()) return;
         const refreshed = parseAuthFileConfigurationSource(
           refreshedRawText,
@@ -463,6 +522,8 @@ export function useAuthFileConfigurationEditor(
     canSave,
     currentScopeKey,
     normalizedConnectionKey,
+    normalizedSourceMemberCount,
+    needsRawModelAliasesRewrite,
     onSaved,
     patchResult.patch,
     reconcileSource,

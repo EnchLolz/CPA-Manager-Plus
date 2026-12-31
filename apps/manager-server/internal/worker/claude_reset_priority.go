@@ -384,7 +384,7 @@ func (w *ClaudeQuotaWorker) applyResetPriority(ctx context.Context, setup store.
 			Name: item.file.Name, AuthIndex: item.file.AuthIndex, Priority: item.priority,
 			Tier: routingTierLabel(item.tier), CycleEndMS: item.weekly.CycleEndMS, UsedPercent: item.weekly.UsedPercent,
 			Pinned: item.file.AuthIndex == pinned, QuotaUnknown: item.tier == tierUnknown,
-			Plan: w.plans[item.file.AuthIndex].Plan, QuotaError: failure.Error, QuotaErrorStatus: failure.Status,
+			QuotaError: failure.Error, QuotaErrorStatus: failure.Status,
 			orderChecked: true, orderTier: int(item.tier), orderKey: orderKey,
 		})
 	}

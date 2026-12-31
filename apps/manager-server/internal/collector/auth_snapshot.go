@@ -15,15 +15,18 @@ import (
 const authSnapshotCacheTTL = 30 * time.Second
 
 type authSnapshot struct {
-	AccountSnapshotInvalid bool
-	AccountIDInvalid       bool
-	Account                string
-	AccountID              string
-	Label                  string
-	FileName               string
-	Provider               string
-	ProjectID              string
-	CapturedAtMS           int64
+	AccountSnapshotInvalid   bool
+	AccountIDInvalid         bool
+	ClaudeCredentialMismatch bool
+	Account                  string
+	ClaudeAccount            string
+	AccountID                string
+	Label                    string
+	FileName                 string
+	Provider                 string
+	ProjectID                string
+	CapturedAtMS             int64
+	CredentialChangedAtMS    int64
 }
 
 type authSnapshotResolver struct {
@@ -53,14 +56,14 @@ func (r *authSnapshotResolver) clear() {
 	r.ambiguous = nil
 }
 
-func (r *authSnapshotResolver) lookup(ctx context.Context, cfg RuntimeConfig, authIndices map[string]struct{}) map[string]authSnapshot {
+func (r *authSnapshotResolver) lookup(ctx context.Context, cfg RuntimeConfig, authIndices map[string]struct{}) (map[string]authSnapshot, map[string]struct{}) {
 	if r == nil || len(authIndices) == 0 {
-		return nil
+		return nil, nil
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.CPAUpstreamURL), "/")
 	managementKey := strings.TrimSpace(cfg.ManagementKey)
 	if baseURL == "" || managementKey == "" {
-		return nil
+		return nil, nil
 	}
 
 	now := time.Now()
@@ -68,8 +71,9 @@ func (r *authSnapshotResolver) lookup(ctx context.Context, cfg RuntimeConfig, au
 	sameSource := r.baseURL == baseURL && r.managementKey == managementKey
 	if sameSource && now.Before(r.expiresAt) && r.hasAllLocked(authIndices) {
 		result := r.lookupLocked(authIndices)
+		ambiguous := r.ambiguous
 		r.mu.Unlock()
-		return result
+		return result, ambiguous
 	}
 	r.mu.Unlock()
 
@@ -77,11 +81,13 @@ func (r *authSnapshotResolver) lookup(ctx context.Context, cfg RuntimeConfig, au
 	if err != nil {
 		r.mu.Lock()
 		var result map[string]authSnapshot
+		var ambiguous map[string]struct{}
 		if sameSource {
 			result = r.lookupLocked(authIndices)
+			ambiguous = r.ambiguous
 		}
 		r.mu.Unlock()
-		return result
+		return result, ambiguous
 	}
 
 	r.mu.Lock()
@@ -92,7 +98,7 @@ func (r *authSnapshotResolver) lookup(ctx context.Context, cfg RuntimeConfig, au
 	r.ambiguous = ambiguous
 	result := r.lookupLocked(authIndices)
 	r.mu.Unlock()
-	return result
+	return result, ambiguous
 }
 
 func (r *authSnapshotResolver) hasAllLocked(authIndices map[string]struct{}) bool {
@@ -167,19 +173,32 @@ func (r *authSnapshotResolver) fetch(ctx context.Context, baseURL string, manage
 		// member evidence, so it is also safe as a display label; it is never used
 		// as a member identity unless the shared identity normalizer accepts it.
 		label := firstNonEmpty(readAuthFileString(file, "label"), readAuthFileString(file, "name"), readAuthFileString(file, "email"), account)
-		if account == "" && !strings.EqualFold(provider, "codex") {
+		if account == "" && provider != "codex" {
 			account = firstNonEmpty(label, fileName)
 		}
+		claudeAccount := ""
+		claudeMismatch := false
+		if provider == "claude" {
+			claudeAccount = firstSafeAccount(item.AccountSnapshot)
+			claudeMismatch = !item.IsNativeClaudeOAuth() || claudeAccount == ""
+		}
+		var credentialChangedAtMS int64
+		if provider == "claude" {
+			credentialChangedAtMS = item.ClaudeCredentialChangedAtMS()
+		}
 		snapshots[authIndex] = authSnapshot{
-			AccountSnapshotInvalid: item.AccountSnapshotInvalid,
-			AccountIDInvalid:       item.AccountIDInvalid,
-			Account:                account,
-			AccountID:              accountID,
-			Label:                  label,
-			FileName:               fileName,
-			Provider:               provider,
-			ProjectID:              projectID,
-			CapturedAtMS:           capturedAt,
+			AccountSnapshotInvalid:   item.AccountSnapshotInvalid,
+			AccountIDInvalid:         item.AccountIDInvalid,
+			ClaudeCredentialMismatch: claudeMismatch,
+			CredentialChangedAtMS:    credentialChangedAtMS,
+			ClaudeAccount:            claudeAccount,
+			Account:                  account,
+			AccountID:                accountID,
+			Label:                    label,
+			FileName:                 fileName,
+			Provider:                 provider,
+			ProjectID:                projectID,
+			CapturedAtMS:             capturedAt,
 		}
 		return false, nil
 	})

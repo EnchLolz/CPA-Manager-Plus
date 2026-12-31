@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	_ "modernc.org/sqlite"
 )
@@ -41,9 +40,9 @@ func RunRepairHourlyIdentity(ctx context.Context, args []string, stdout io.Write
 	if err := validateDatabaseFile(dbPath); err != nil {
 		return err
 	}
-	databaseLock, err := processlock.Acquire(dbPath)
+	databaseLock, err := acquireOfflineLock(dbPath, "offline hourly identity repair")
 	if err != nil {
-		return fmt.Errorf("acquire offline hourly identity repair lock; stop Manager Server and retry: %w", err)
+		return err
 	}
 	defer func() { _ = databaseLock.Close() }()
 	dbPath = databaseLock.DatabasePath()
@@ -90,7 +89,7 @@ func parseRepairHourlyIdentityArgs(args []string, stderr io.Writer) (repairHourl
 	fs.Int64Var(&opts.ToMS, "to-ms", 0, "Optional exclusive upper bound on bucket_ms (Unix ms)")
 	fs.IntVar(&opts.MaxBuckets, "max-buckets", usageaggregate.DefaultRepairMaxBuckets, "Maximum number of drifted hourly buckets to process per run (max 5000)")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stderr, "Usage: cpa-manager-plus repair-usage-hourly-identity [--db-path PATH] [--apply] [--from-ms N] [--to-ms N] [--max-buckets N]")
+		_, _ = fmt.Fprintln(stderr, "Usage: cpamp repair-usage-hourly-identity [--db-path PATH] [--apply] [--from-ms N] [--to-ms N] [--max-buckets N]")
 		_, _ = fmt.Fprintln(stderr, "Stop Manager Server before running this offline command.")
 		fs.PrintDefaults()
 	}

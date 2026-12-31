@@ -8,6 +8,7 @@ import { buildAccountHistoryTargetEntries } from './accountHistoryRows';
 import {
   buildAccountQuotaUsageRanges,
   type AccountQuotaUsagePeriod,
+  type AccountQuotaUsageRangeVariant,
   type AccountQuotaWindowDefinition,
 } from './accountQuotaWindowDefinitions';
 
@@ -17,6 +18,7 @@ export interface AccountWindowUsageWindow {
   toMs: number | null;
   providerWindowId?: string;
   period?: AccountQuotaUsagePeriod;
+  variant?: AccountQuotaUsageRangeVariant;
   modelScope?: MonitoringAccountWindowModelScope;
 }
 
@@ -25,6 +27,7 @@ export interface AccountWindowUsageTargetEntry {
   windowKey: string;
   providerWindowId: string;
   period: AccountQuotaUsagePeriod;
+  variant?: AccountQuotaUsageRangeVariant;
   requestKey: string;
   target: MonitoringAccountWindowUsageTarget;
 }
@@ -43,8 +46,12 @@ export const accountWindowUsageRequestKey = (
   rowKey: string,
   providerWindowId: string,
   period: AccountQuotaUsagePeriod = 'current',
-  scope?: MonitoringAccountWindowModelScope
-) => `${rowKey}\u0000${providerWindowId}\u0000${modelScopeRequestPart(scope)}\u0000${period}`;
+  scope?: MonitoringAccountWindowModelScope,
+  variant?: AccountQuotaUsageRangeVariant
+) => {
+  const base = `${rowKey}\u0000${providerWindowId}\u0000${modelScopeRequestPart(scope)}\u0000${period}`;
+  return variant && variant !== 'default' ? `${base}\u0000${variant}` : base;
+};
 
 const isQuotaWindowDefinition = (
   window: AccountWindowUsageWindow | AccountQuotaWindowDefinition
@@ -96,6 +103,8 @@ export const buildAccountWindowUsageTargetEntries = (
     buildAccountHistoryTargetEntries(rows).map((entry) => [entry.rowKey, entry.target])
   );
   const entries: AccountWindowUsageTargetEntry[] = [];
+  const seenRequestKeys = new Set<string>();
+  const seenWireTargetRanges = new Set<string>();
 
   rows.forEach((row) => {
     const accountTarget = targetByRowKey.get(row.selectionKey);
@@ -122,21 +131,42 @@ export const buildAccountWindowUsageTargetEntries = (
                 period: window.period ?? ('current' as const),
                 fromMs: window.fromMs,
                 toMs: window.toMs,
+                ...(window.variant && window.variant !== 'default'
+                  ? { variant: window.variant }
+                  : {}),
               },
             ]
           : [];
       ranges.forEach((range) => {
+        const variant =
+          range.variant && range.variant !== 'default' ? range.variant : undefined;
         const requestKey = accountWindowUsageRequestKey(
           row.selectionKey,
           providerWindowId,
           range.period,
-          modelScope
+          modelScope,
+          variant
         );
+        const wireTargetKey = [
+          row.selectionKey,
+          window.key,
+          providerWindowId,
+          modelScopeRequestPart(modelScope),
+          range.period,
+          range.fromMs,
+          range.toMs,
+        ].join('\u0000');
+        if (seenRequestKeys.has(requestKey) || seenWireTargetRanges.has(wireTargetKey)) {
+          return;
+        }
+        seenRequestKeys.add(requestKey);
+        seenWireTargetRanges.add(wireTargetKey);
         entries.push({
           rowKey: row.selectionKey,
           windowKey: window.key,
           providerWindowId,
           period: range.period,
+          ...(variant ? { variant } : {}),
           requestKey,
           target: {
             request_key: requestKey,
@@ -175,6 +205,22 @@ export const buildAccountWindowUsageByKey = (
     value ?? 'current';
   const responseHasRequestKey = (item: MonitoringAccountWindowUsageItem) =>
     Boolean(item.request_key?.trim());
+  const isVariantEntry = (entry: AccountWindowUsageTargetEntry): boolean =>
+    entry.variant === 'observed' || entry.variant === 'segment';
+  const hasExactTargetRange = (
+    entry: AccountWindowUsageTargetEntry,
+    item: MonitoringAccountWindowUsageItem
+  ): boolean =>
+    item.from_ms === entry.target.from_ms && item.to_ms === entry.target.to_ms;
+  const isMetadataCompatible = (
+    entry: AccountWindowUsageTargetEntry,
+    item: MonitoringAccountWindowUsageItem
+  ): boolean =>
+    (!item.row_key?.trim() || item.row_key.trim() === entry.rowKey) &&
+    (!item.window_key?.trim() || item.window_key.trim() === entry.windowKey) &&
+    (!item.provider_window_id?.trim() ||
+      item.provider_window_id.trim() === entry.providerWindowId) &&
+    (!item.period || normalizedPeriod(item.period) === entry.period);
 
   const uniqueIndexByKey = <T>(
     values: Array<{ index: number; value: T }>,
@@ -197,7 +243,11 @@ export const buildAccountWindowUsageByKey = (
 
   const matchUnique = (
     entryKey: (entry: AccountWindowUsageTargetEntry) => string | null,
-    itemKey: (item: MonitoringAccountWindowUsageItem) => string | null
+    itemKey: (item: MonitoringAccountWindowUsageItem) => string | null,
+    acceptPair: (
+      entry: AccountWindowUsageTargetEntry,
+      item: MonitoringAccountWindowUsageItem
+    ) => boolean
   ) => {
     const availableEntries = entries
       .map((entry, index) => ({ index, value: entry }))
@@ -212,60 +262,88 @@ export const buildAccountWindowUsageByKey = (
       if (itemIndex === undefined) return;
       matchedEntries.add(entryIndex);
       matchedItems.add(itemIndex);
-      result.set(entries[entryIndex].requestKey, items[itemIndex]);
+      if (acceptPair(entries[entryIndex], items[itemIndex])) {
+        result.set(entries[entryIndex].requestKey, items[itemIndex]);
+      }
     });
   };
 
   matchUnique(
     (entry) => entry.requestKey.trim() || null,
-    (item) => item.request_key?.trim() || null
+    (item) => item.request_key?.trim() || null,
+    (entry, item) => hasExactTargetRange(entry, item) && isMetadataCompatible(entry, item)
   );
   matchUnique(
     (entry) =>
+      !isVariantEntry(entry) &&
       [entry.rowKey.trim(), entry.windowKey.trim(), entry.period].every(Boolean)
-        ? [entry.rowKey.trim(), entry.windowKey.trim(), entry.period].join('\u0000')
+        ? [
+            entry.rowKey.trim(),
+            entry.windowKey.trim(),
+            entry.period,
+            String(entry.target.from_ms),
+            String(entry.target.to_ms),
+          ].join('\u0000')
         : null,
     (item) => {
       if (responseHasRequestKey(item)) return null;
       const rowKey = item.row_key?.trim();
       const windowKey = item.window_key?.trim();
       return rowKey && windowKey
-        ? [rowKey, windowKey, normalizedPeriod(item.period)].join('\u0000')
+        ? [
+            rowKey,
+            windowKey,
+            normalizedPeriod(item.period),
+            String(item.from_ms),
+            String(item.to_ms),
+          ].join('\u0000')
         : null;
-    }
+    },
+    (entry, item) => hasExactTargetRange(entry, item) && isMetadataCompatible(entry, item)
   );
   matchUnique(
     (entry) =>
+      !isVariantEntry(entry) &&
       [entry.rowKey.trim(), entry.providerWindowId.trim(), entry.period].every(Boolean)
-        ? [entry.rowKey.trim(), entry.providerWindowId.trim(), entry.period].join('\u0000')
+        ? [
+            entry.rowKey.trim(),
+            entry.providerWindowId.trim(),
+            entry.period,
+            String(entry.target.from_ms),
+            String(entry.target.to_ms),
+          ].join('\u0000')
         : null,
     (item) => {
       if (responseHasRequestKey(item) || item.window_key?.trim()) return null;
       const rowKey = item.row_key?.trim();
       const providerWindowId = item.provider_window_id?.trim();
       return rowKey && providerWindowId
-        ? [rowKey, providerWindowId, normalizedPeriod(item.period)].join('\u0000')
+        ? [
+            rowKey,
+            providerWindowId,
+            normalizedPeriod(item.period),
+            String(item.from_ms),
+            String(item.to_ms),
+          ].join('\u0000')
         : null;
-    }
+    },
+    (entry, item) => hasExactTargetRange(entry, item) && isMetadataCompatible(entry, item)
   );
 
   const remainingEntryIndexes = entries
     .map((_, index) => index)
-    .filter((index) => !matchedEntries.has(index));
+    .filter((index) => !matchedEntries.has(index) && !isVariantEntry(entries[index]));
   const remainingItemIndexes = items
     .map((_, index) => index)
     .filter((index) => !matchedItems.has(index));
   if (remainingEntryIndexes.length === 1 && remainingItemIndexes.length === 1) {
     const entry = entries[remainingEntryIndexes[0]];
     const item = items[remainingItemIndexes[0]];
-    const compatible =
+    if (
       !responseHasRequestKey(item) &&
-      (!item.row_key?.trim() || item.row_key.trim() === entry.rowKey) &&
-      (!item.window_key?.trim() || item.window_key.trim() === entry.windowKey) &&
-      (!item.provider_window_id?.trim() ||
-        item.provider_window_id.trim() === entry.providerWindowId) &&
-      (!item.period || normalizedPeriod(item.period) === entry.period);
-    if (compatible) {
+      isMetadataCompatible(entry, item) &&
+      hasExactTargetRange(entry, item)
+    ) {
       result.set(entry.requestKey, item);
     }
   }
@@ -281,6 +359,12 @@ export const filterAccountWindowUsageByTargetRanges = (
     const usage = usageByKey.get(entry.requestKey);
     if (!usage) return;
     if (usage.from_ms !== entry.target.from_ms || usage.to_ms !== entry.target.to_ms) return;
+    if (
+      (entry.variant === 'observed' || entry.variant === 'segment') &&
+      usage.request_key?.trim() !== entry.requestKey
+    ) {
+      return;
+    }
     result.set(entry.requestKey, usage);
   });
   return result;

@@ -10,6 +10,7 @@ import {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsRouteActive } from '@/router/routeActivity';
 import styles from './AccountRequestTimeTooltip.module.scss';
 
 const VIEWPORT_MARGIN = 12;
@@ -84,10 +85,14 @@ export function AccountRequestTimeTooltip({
   const triggerRef = useRef<HTMLSpanElement | null>(null);
   const tooltipRef = useRef<HTMLSpanElement | null>(null);
   const rafRef = useRef<number | null>(null);
+  const isRouteActive = useIsRouteActive();
   const [open, setOpen] = useState(false);
+  if (!isRouteActive && open) {
+    setOpen(false);
+  }
+  const isOpen = open && isRouteActive;
   const [tooltipPosition, setTooltipPosition] = useState<TooltipPosition | null>(null);
   const isBrowser = typeof document !== 'undefined';
-
   const updateTooltipPosition = useCallback(() => {
     if (!triggerRef.current) return;
     const nextPosition = resolveTooltipPosition(triggerRef.current, tooltipRef.current);
@@ -104,10 +109,10 @@ export function AccountRequestTimeTooltip({
   }, [updateTooltipPosition]);
 
   const showTooltip = useCallback(() => {
+    if (!isRouteActive) return;
     updateTooltipPosition();
     setOpen(true);
-  }, [updateTooltipPosition]);
-
+  }, [isRouteActive, updateTooltipPosition]);
   const hideTooltip = useCallback(() => setOpen(false), []);
 
   const handleKeyDown = useCallback((event: KeyboardEvent<HTMLSpanElement>) => {
@@ -117,11 +122,11 @@ export function AccountRequestTimeTooltip({
   }, []);
 
   useLayoutEffect(() => {
-    if (open) updateTooltipPosition();
-  }, [open, label, updateTooltipPosition, value]);
+    if (isOpen) updateTooltipPosition();
+  }, [isOpen, label, updateTooltipPosition, value]);
 
   useEffect(() => {
-    if (!open || typeof window === 'undefined') return undefined;
+    if (!isOpen || typeof window === 'undefined') return undefined;
     window.addEventListener('resize', scheduleTooltipPositionUpdate);
     window.addEventListener('scroll', scheduleTooltipPositionUpdate, true);
 
@@ -129,7 +134,7 @@ export function AccountRequestTimeTooltip({
       window.removeEventListener('resize', scheduleTooltipPositionUpdate);
       window.removeEventListener('scroll', scheduleTooltipPositionUpdate, true);
     };
-  }, [open, scheduleTooltipPositionUpdate]);
+  }, [isOpen, scheduleTooltipPositionUpdate]);
 
   useEffect(
     () => () => {
@@ -165,7 +170,7 @@ export function AccountRequestTimeTooltip({
       className={styles.trigger}
       tabIndex={0}
       aria-label={ariaLabel}
-      aria-describedby={open ? tooltipId : undefined}
+      aria-describedby={isOpen ? tooltipId : undefined}
       data-account-request-time-tooltip="true"
       onMouseEnter={showTooltip}
       onMouseLeave={hideTooltip}
@@ -175,7 +180,7 @@ export function AccountRequestTimeTooltip({
     >
       {children}
       {!isBrowser ? tooltip : null}
-      {isBrowser && open && tooltipPosition ? createPortal(tooltip, document.body) : null}
+      {isBrowser && isOpen && tooltipPosition ? createPortal(tooltip, document.body) : null}
     </span>
   );
 }

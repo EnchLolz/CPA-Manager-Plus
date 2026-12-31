@@ -3,16 +3,17 @@
 This document defines the release note conventions used by the repo-local
 `/release` workflow and `.github/workflows/release.yml`.
 
-The `/release` workflow is CPA Manager Plus specific. It is suitable as a
+The `/release` workflow is CPAMP specific. It is suitable as a
 repo-local Claude command or repo-local Codex skill, but it should not be
 installed as a global cross-project skill.
 
 `docs/release-notes/` is reserved for versioned release note files only. Do not
 place process documentation or README files inside that directory.
 
-Formal release notes are technical release records. Community-facing release
-copy is authored separately so it can prioritize user value and readability
-without weakening the technical notes.
+Formal release notes and community-facing release posts are both written for
+real users and operators: prioritize clear user outcomes, accurate commands and
+boundaries, and natural, plain language rather than internal implementation
+jargon.
 
 ## Release Branch Flow
 
@@ -73,13 +74,8 @@ operation:
    scoped fallback. Both merges proceed only while their recorded head/base
    SHAs remain unchanged and all required checks pass.
 2. **Tag and publish**: after the dry-run succeeds, approve the exact
-   `refs/tags/<tag> -> <main-promotion-sha>` mapping. The normal Web/Actions
-   path then dispatches `Build and Release` from that exact `main` SHA in
-   `publish` mode with the successful dry-run ID and explicit publish
-   confirmation; the workflow creates and re-reads the lightweight tag before
-   continuing publication in the same run. A directly pushed approved tag
-   remains a supported legacy entry path. The read-only closeout then continues
-   without further confirmation.
+   `refs/tags/<tag> -> <main-promotion-sha>` mapping. The tag-triggered run and
+   read-only closeout then continue without further confirmation.
 
 The operator keeps an in-session manifest containing the previous `main` SHA,
 source `dev` SHA, the exact promotion range and `Related` PR numbers, release
@@ -96,17 +92,76 @@ requiring unrelated local changes to be stashed or cleaned.
 docs/release-notes/<tag>-<lang>.md
 ```
 
-- `<tag>` keeps the `v` prefix, for example `v1.0.2` or `v1.1.0-beta.1`.
-- `<lang>` is `zh` for the authored Chinese source or `en` for the English
-  mirror translation. The release validator requires both exact filenames;
-  historical `zh-CN` files are not used as a publishing fallback.
+- `<tag>` keeps the `v` prefix, for example `v1.0.2` or `v2.0.0-beta.1`.
+- `<lang>` is `zh` for the authored Chinese source, `en` for the English mirror
+  translation, or `ja` for the Japanese mirror translation.
+- For `1.x` releases, the validator requires exact `-zh.md` and `-en.md`
+  filenames (plus optional `-ja.md`, which is validated for 3-way reciprocal
+  links when present).
+- For `v2+` releases, Japanese (`-ja.md`) is a first-class required release
+  note alongside `-zh.md` and `-en.md`, making **four** versioned release files
+  per tag together with `docs/release-posts/<tag>-telegram.html`.
+- Historical `zh-CN` files are not used as a publishing fallback.
+- Every language note must link to the other language notes for the same tag
+  using exact tag-pinned GitHub blob URLs
+  (`https://github.com/cpamp-hq/cpamp/blob/<tag>/docs/release-notes/<tag>-<lang>.md`);
+  relative `./` links are rejected. For `v2+`, this forms a strict 3-way
+  reciprocal link set (`zh -> en, ja`, `en -> zh, ja`, `ja -> zh, en`).
 
 Examples:
 
 ```text
 docs/release-notes/v1.0.2-zh.md
 docs/release-notes/v1.0.2-en.md
+
+docs/release-notes/v2.0.0-beta.1-zh.md
+docs/release-notes/v2.0.0-beta.1-en.md
+docs/release-notes/v2.0.0-beta.1-ja.md
 ```
+
+### Feedback Channels
+
+All `v2+` release notes must include a feedback section following language-scoped
+channel rules enforced by `validate-release.mjs`:
+
+- **Non-Chinese notes (`en`, `ja`)**: direct users to GitHub Issues
+  (`https://github.com/cpamp-hq/cpamp/issues`) and **must not** include the
+  Chinese-only Telegram or QQ group links.
+- **Chinese notes (`zh`)**: direct users to GitHub Issues
+  (`https://github.com/cpamp-hq/cpamp/issues`), the Telegram group
+  (`https://t.me/cpa_mp`), and the QQ group (`https://qm.qq.com/q/p75iBd47Xc`).
+- **Above-the-fold placement (enforced from `v2.0.0-beta.5` onward)**: Place the
+  required feedback links in a compact top header bar right beneath the
+  language-switch links (within the first 25 visible non-comment lines and
+  before any `<details>` or fenced code block) so GitHub Releases never hides
+  feedback links behind its length fold. Wrap lengthy multi-option deployment
+  command blocks and full asset-checksum tables in GitHub-native
+  `<details><summary>...</summary>...</details>` blocks to keep highlights,
+  upgrade summary, caveats, acknowledgements, and feedback links visible above
+  the fold.
+
+### Writing Style (User-Facing, Plain-Language)
+
+Write all release notes (`zh`, `en`, `ja`) and community release posts for real
+users and operators rather than code reviewers:
+
+- **Outcome first, natural prose**: Explain what users can now do, what pain
+  points are fixed, and what action (if any) is required when upgrading. Use
+  clear, natural, idiomatic wording in each language rather than stiff
+  literal translations or internal engineering jargon.
+- **No internal implementation jargon**: Avoid dumping internal function,
+  struct, constant, or component names (for example internal Go symbols,
+  unexposed private API routes, parser/algorithm mechanics, cryptographic salt
+  or key-derivation internals, database query implementation details, or
+  internal error/state codes unless users directly see and act on them).
+- **Keep operational facts 100% exact**: Plain language must never blur real
+  technical contracts. Preserve exact image repositories and tags, CLI
+  commands and flags, environment variable names, version bounds, backup
+  requirements, and rollback caveats.
+- **Keep structure scannable**: Put upgrade safety and key highlights up front,
+  group related fixes into coherent user-facing topics instead of listing raw
+  commit logs, and keep copy-paste quick-start / migration commands clean and
+  directly runnable.
 
 ### Release Metadata Block (`cpamp-update`)
 
@@ -114,7 +169,7 @@ Every new release's Chinese notes file (`docs/release-notes/<tag>-zh.md`) must c
 
 This metadata serves as the reviewed input within the Release PR. PR validation CI validates it, and the release workflow reuses this exact block to generate the immutable `release-info.json` asset. No second metadata source is maintained.
 
-Minimal template:
+Minimal 1.x schema-1 template:
 
 ```html
 <!-- cpamp-update
@@ -136,14 +191,40 @@ Minimal template:
 -->
 ```
 
+Minimal v2+ schema-2 template:
+
+```html
+<!-- cpamp-update
+{
+  "summary": {
+    "zh": "更新说明",
+    "en": "Release update",
+    "ja": "リリース概要"
+  },
+  "update": {
+    "breaking": true,
+    "migration_required": true,
+    "minimum_direct_upgrade_version": null,
+    "upgrade_guide_url": "https://cpamp-docs.seakee.dev/next/"
+  },
+  "compatibility": {
+    "minimum_cpa_version": "v8.1.29"
+  }
+}
+-->
+```
+
 Field requirements:
-- `summary.zh`: Concise summary in Chinese (required non-empty string, max 4096 bytes).
-- `summary.en`: Concise summary in English (required non-empty string, max 4096 bytes).
+- `summary.zh`: Concise summary in Chinese (required non-empty string, max 4096 UTF-8 bytes).
+- `summary.en`: Concise summary in English (required non-empty string, max 4096 UTF-8 bytes).
+- `summary.ja`: Concise summary in Japanese (required non-empty string, max 4096 UTF-8 bytes for `v2+` releases).
 - `update.breaking`: Must be an explicit boolean (`true` or `false`).
 - `update.migration_required`: Must be an explicit boolean (`true` or `false`).
 - `update.minimum_direct_upgrade_version`: Valid SemVer tag string, or `null` if there is no lower bound for direct upgrades.
-- `update.upgrade_guide_url`: Valid HTTPS URL pointing to the upgrade guide within `https://github.com/seakee/CPA-Manager-Plus/`.
-- `compatibility.minimum_cpa_version`: Valid SemVer tag string, or `null` if there is no minimum CPA version requirement.
+- `update.upgrade_guide_url`: Valid HTTPS URL pointing to the upgrade guide within `https://github.com/seakee/CPA-Manager-Plus/` (1.x schema-1) or within `https://github.com/cpamp-hq/cpamp/` or `https://cpamp-docs.seakee.dev/` (v2 schema-2).
+- `compatibility.minimum_cpa_version`: Valid SemVer tag string, or `null` if there is no minimum CPA version requirement (new v2 releases require `"v8.1.29"`; historical `v2.0.0-beta.3` through `v2.0.0-beta.7` releases recorded `"v8.1.12"`, and historical single-arch `v2.0.0-beta.1` and `v2.0.0-beta.2` releases recorded `"v8.0.55"`).
+
+For 1.x schema-1, `release-info.json` emits `content.summary.{zh,en}` and `content.notes.{zh,en}` under the retained `https://github.com/seakee/CPA-Manager-Plus/` prefix. For v2 schema-2, `release-info.json` emits `content.summary.{zh,en,ja}` and `content.notes.{zh,en,ja}` under `https://github.com/cpamp-hq/cpamp/`, and publishes distribution metadata only for `seakee/cpamp` and `ghcr.io/cpamp-hq/cpamp`.
 
 ## Community Release Post
 
@@ -169,7 +250,7 @@ Write the post for users and community members rather than code reviewers:
 - use `## <M> 月 <D> 日 v<version>` as the Markdown heading, with `更新内容`,
   `注意事项`, `发布截图`, and `致谢` sections as applicable; end the Markdown
   summary and release closeout with the separate title
-  `CPA-Manager-Plus [<M>月<D>日：<primary benefit>，<supporting benefit>]`;
+  `cpamp [<M>月<D>日：<primary benefit>，<supporting benefit>]`;
 - make the standalone title reflect the release's main user value, without
   implementation trivia; it is not part of the date/version heading;
 - list every release-relevant, user-visible semantic change in `更新内容`; do
@@ -210,7 +291,7 @@ Markdown community-summary template:
 
 - [@contributor](https://github.com/contributor) - <贡献带来的用户价值>
 
-CPA-Manager-Plus [<M>月<D>日：<primary benefit>，<supporting benefit>]
+cpamp [<M>月<D>日：<primary benefit>，<supporting benefit>]
 ```
 
 Omit optional sections that have no content. The Telegram HTML mirrors only
@@ -249,30 +330,35 @@ suffix such as `-rc.1`; build metadata, floating tags, and malformed versions
 are rejected. Numeric prerelease identifiers must not contain leading zeroes.
 
 The PR workflow automatically validates newly added versioned files under
-`docs/release-notes/` and `docs/release-posts/` before they can pass the stable
-`Required checks` aggregate. The three files for each new release tag must
-exist and satisfy the same content rules used by release preflight. For a
-Release PR targeting `dev`, CI also resolves the first-parent integration merges
-from the previous release tag through the frozen `dev` base SHA to merged PR
-metadata. External PR authors (excluding the repository owner and bots) must
-appear exactly once in both formal `Acknowledgements` sections and in the
-Telegram `致谢` section, whose handle must link to the matching GitHub profile.
-Unresolvable explicit PR merges, missing contributors, extra contributors, or
-inconsistent handles fail the Release Content check.
+`docs/release-notes/` and `docs/release-posts/` (including `-zh.md`, `-en.md`,
+`-ja.md`, and `-telegram.html`) before they can pass the stable
+`Required checks` aggregate. All required files for each new release tag must
+exist and satisfy the same content rules used by release preflight.
 
 The preflight validates all of the following before building or publishing:
 
-- `docs/release-notes/<tag>-zh.md`, `docs/release-notes/<tag>-en.md`, and
-  `docs/release-posts/<tag>-telegram.html` exist and are non-empty;
+- For `1.x`, `docs/release-notes/<tag>-zh.md`, `docs/release-notes/<tag>-en.md`,
+  and `docs/release-posts/<tag>-telegram.html` exist and are non-empty (plus
+  optional `docs/release-notes/<tag>-ja.md` when present); for `v2+`, all four
+  versioned files (`-zh.md`, `-en.md`, `-ja.md`, and `-telegram.html`) exist
+  and are non-empty;
 - `docs/release-notes/<tag>-zh.md` contains exactly one valid `cpamp-update`
-  metadata JSON comment matching the update-contract specification;
-- the two release notes contain reciprocal tag-pinned GitHub blob links;
-- the candidate SHA is the current `main` tip;
-- `main` is a two-parent `dev -> main` promotion merge, and `dev` is the
-  two-parent release-PR merge;
-- the final `main` tree exactly matches the promoted `dev` tree;
-- the release merge introduces exactly the three versioned release files and
-  no unrelated changes.
+  metadata JSON comment matching the update-contract specification (including
+  `summary.zh`, `summary.en`, and for `v2+` `summary.ja`);
+- the release notes contain reciprocal tag-pinned GitHub blob links (`zh <-> en`
+  for `1.x` without `-ja.md`; full 3-way `zh <-> en <-> ja` for `v2+` and
+  whenever `-ja.md` is present) with no relative `./` links;
+- for `v2+`, feedback channels satisfy the language-scoped rules (`zh` includes
+  GitHub Issues, Telegram group `https://t.me/cpa_mp`, and QQ group
+  `https://qm.qq.com/q/p75iBd47Xc`; `en` and `ja` include GitHub Issues
+  `https://github.com/cpamp-hq/cpamp/issues` and exclude the Telegram/QQ group
+  links);
+- for `1.x`, the candidate SHA is the current `main` tip, `main` is a
+  two-parent `dev -> main` promotion merge, `dev` is the two-parent release-PR
+  merge, the final `main` tree exactly matches the promoted `dev` tree, and the
+  release merge introduces exactly the three required versioned release files
+  (plus optional `docs/release-notes/<tag>-ja.md` when included) and no
+  unrelated changes.
 
 There is no commit-log or previous-tag fallback. A missing note or post stops
 the workflow before any asset or container publishing. Run the validator
@@ -282,52 +368,131 @@ locally with:
 npm run release:validate -- --tag v1.2.3 --content-only
 ```
 
-For a complete topology check, provide the candidate SHA and fetched protected
-refs. `Build and Release` may be dispatched only from `main` and exposes two
-manual modes:
+For a complete 1.x topology check, provide the candidate SHA and fetched protected
+refs. The workflow's `workflow_dispatch` path defaults `dry_run` to `true` and
+retains the same 1.x validation and six-platform packaging on `main`. Real
+releases remain main-only. The sole branch exception is a v2 Beta dry-run on
+`main` or `v2`, described below; GitHub Release and Telegram delivery are skipped
+for every dry-run.
 
-1. `dry-run` performs the complete validation and builds HTML, native packages,
-   and the multi-architecture Docker image with publishing disabled. The target
-   tag must not exist. Record the successful workflow run ID after its stable
-   terminal observation.
-2. `publish` requires the exact `expected_sha`, that successful `dry_run_id`,
-   and `confirm_publish=true`. Before any Release or registry mutation, the
-   workflow verifies that the prior run is the same `Build and Release`
-   workflow, `dry-run` mode, version, repository, and `main` SHA; it then creates
-   and re-reads `refs/tags/<tag>` at that SHA and continues publication in the
-   same workflow run. A first publish attempt fails closed if the tag already
-   exists. On a later attempt of the same workflow run, an existing tag is
-   reusable only when it still points directly to the exact approved `main`
-   SHA. The workflow deliberately does not depend on a second tag-push event,
-   because refs created with `GITHUB_TOKEN` do not recursively trigger the
-   release workflow.
+### v2 Beta rehearsal and live Beta publication
 
-A normal externally created approved tag remains supported and enters the same
-workflow in `tag` mode. In all modes, the tag or candidate SHA must satisfy the
-same release topology and content validation.
+`v2.x.y-beta.N` supports both dry-run rehearsal and live Beta tag publication;
+`v2.x.y` Stable and `v2.x.y-rc.N` remain fail-closed until explicitly unlocked.
+
+- **Dry-run rehearsal**: dispatch `release.yml` with `version: v2.0.0-beta.1` and
+  `dry_run: true` from `v2` or `main`. `workflow_dispatch` with `dry_run: false`
+  for any major-2 version stops in `preflight`. Rehearsal performs no registry
+  push, GitHub Release mutation, remote index write, or Telegram delivery.
+- **Live v2 Beta publication**: pushing `refs/tags/v2.x.y-beta.N` pointing to
+  `origin/v2` HEAD runs the full publish pipeline (on a rerun `RUN_ATTEMPT > 1`,
+  `--allow-v2-ancestor` permits the tag commit to be an ancestor of `origin/v2`
+  so normal branch movement does not break recovery).
+
+The content-only validation command is explicitly gated:
+
+```bash
+node bin/release/validate-release.mjs --tag v2.0.0-beta.1 --mode notes --allow-v2-beta
+```
+
+`--mode full` requires the candidate SHA to equal `--v2-ref` (`origin/v2` on
+first attempt, or ancestor of `origin/v2` when `--allow-v2-ancestor` is passed
+on reruns/recovery) and requires all four versioned content files (`-zh.md`,
+`-en.md`, `-ja.md`, and `-telegram.html`) in that commit, with 3-way reciprocal
+tag-pinned GitHub blob links, `summary.{zh,en,ja}` in `cpamp-update`, and the
+v2 feedback-channel rules. It does not require a 1.x `dev`/`main` promotion
+merge or 1.x `package.json` version bump. The Telegram source remains
+`<tag>-telegram.html`.
+
+The acyclic v2 Beta job flow is:
+`preflight -> build_release_assets -> inspect_github_release -> build_and_push_docker -> package_release_assets -> publish_github_release -> publish_update_index -> reconcile_v2_beta_aliases -> notify_telegram`,
+with `update_dockerhub_overview` running as a non-blocking leaf job after
+`build_and_push_docker` so Docker Hub overview API permissions cannot strand a
+published release.
+
+`PACKAGE_MODE=v2` builds both `linux/amd64` and `linux/arm64` (`V2_NATIVE_ARCHES="amd64 arm64"`) with deterministic `BUILD_DATE`
+bound to the commit timestamp and stages `share/cpamp/release/public-api-transport-contract.json`
+in the Native archive so `package-cpamp-slot.mjs` builds the signed control-plane
+slot directly from the extracted Native package. A control-plane slot carries
+no CPA binary, so it does not require the CPA `cli-proxy-api` LICENSE; the
+production Native build already ships the CPAMP license and third-party notices.
+Compliance enforcement is intentionally layered:
+- **Producer (`package-cpamp-slot.mjs`) & Release Verifiers (`generate-release-info.mjs`, `verify-published-release.mjs`)**:
+  enforce exact byte equality of `share/licenses/cpamp/LICENSE` against the
+  checked-in repository `LICENSE`, and delegate full third-party compliance to
+  `bin/release/image-evidence.py` (exact checked source ledger
+  `bin/release/embedded-third-party-inventory.txt`, component schema/identity,
+  declared Go/Web/bundled-source coverage, non-empty notice contents, safe
+  relative paths, and `VERIFIED_LICENSE_COLLECTION` — rejecting
+  `UNPINNED_LOCAL_CPA` unless `--allow-unpinned-local-cpa` is explicitly passed
+  to `package-cpamp-slot.mjs`, or `--dry-run` is active in the release verifiers).
+- **Runtime Go Launcher (`cpamp-launcher` / `slot_verify.go`)**: verifies the
+  Ed25519 manifest signature, every archived file hash/mode (`0555`/`0444`), presence
+  of a non-empty `share/licenses/cpamp/LICENSE`, both release inventories, and
+  at least one non-empty third-party notice — without pinning future `LICENSE`
+  text or embedding the full repository dependency ledger at runtime.
+`package-cpamp-slot.mjs` signs with the explicit private key supplied by the
+caller (`--private-key` / env) and does not generate ephemeral keys; live
+publication requires `CPAMP_SLOT_SIGNING_PRIVATE_KEY` with no ephemeral fallback,
+while the v2 release workflow generates an ephemeral `cpamp-dry-run-*` key only
+for dry-run rehearsal when that secret is unset. Downstream verifiers
+(`generate-release-info.mjs` and `verify-published-release.mjs`) accept a
+dry-run ephemeral slot key only when `--dry-run` and `--allow-ephemeral-slot-key`
+(plus `--slot-public-key`) are explicitly passed on the CLI; inherited
+`DRY_RUN=true` alone never authorizes ephemeral keys.
+
+`build-embedded-candidate.sh`, `render-embedded-compose.mjs`, and
+`verify-embedded-candidate.py` receive `--version "${VERSION_TAG}"` (for example
+`2.0.0-beta.1`) so Go `buildinfo.Version`, OCI `org.opencontainers.image.version`
+labels, provenance, and `embedded-release-pairing.json` carry the real release
+version. Live v2 Beta publication requires both GHCR and Docker Hub credentials:
+
+1. `build_and_push_docker` publishes only the six immutable exact-version tags
+   (`ghcr.io/cpamp-hq/cpamp`, `docker.io/seakee/cpamp`, and transitional
+   `docker.io/seakee/cpa-manager-plus` × `{VERSION_TAG, VERSION_TAG-full}`) via
+   `bin/release/publish-v2-oci-tags.sh` (`skopeo copy --all --preserve-digests`),
+   after preflighting that no existing exact-version tag holds a conflicting
+   digest and snapshotting `docker.io/seakee/cpa-manager-plus:latest` before and
+   after writes. On a rerun where the GitHub Release is already published,
+   `build_and_push_docker` skips rebuilding/pushing and reuses the verified
+   published `embedded-release-pairing.json` and `docker-compose.v2-embedded.yml`.
+2. `package_release_assets` flattens the v2 bundle into `dist/release/` and
+   emits flat-basename `checksums.txt` for all nine published assets:
+   - `cpamp-native-v2_<tag>_linux_amd64.tar.gz`;
+   - `cpamp-native-v2_<tag>_linux_arm64.tar.gz`;
+   - `cpamp-slot_<tag>_linux_amd64.tar.gz`;
+   - `cpamp-slot_<tag>_linux_arm64.tar.gz`;
+   - `management.html`;
+   - `docker-compose.v2-embedded.yml`;
+   - `embedded-release-pairing.json`;
+   - schema-version-2 `release-info.json` (emitting `content.summary.{zh,en,ja}`
+     and `content.notes.{zh,en,ja}`);
+   - `checksums.txt` (the other eight assets by basename, no self-checksum).
+3. `publish_github_release` publishes the verified draft as a non-Latest
+   GitHub Prerelease (`prerelease: true`, `make_latest: "false"`).
+4. `publish_update_index` calls `update-index-publish.yml` with
+   `allow_v2_beta: true`, verifying primary versioned image references and
+   writing only `release-catalog.json` and `update-index-v2.json` on the
+   `update-channel` branch while leaving 1.x `update-index.json` and
+   `stable-version.txt` untouched.
+5. `reconcile_v2_beta_aliases` reads `update-index-v2.json` from
+   `update-channel`, confirms `channels.beta.version == RELEASE_TAG` (so an
+   older rerun can never move floating aliases backward), copies the verified
+   immutable digests to the six floating `beta` / `beta-full` tags across GHCR,
+   `seakee/cpamp`, and `seakee/cpa-manager-plus`, and verifies
+   `seakee/cpa-manager-plus:latest` remains unchanged.
+
+In dry-run mode, `verify-published-release.mjs --mode assets --dry-run --allow-v2-beta --result-path ...`
+writes the local verification report, `publish-update-index.mjs --dry-run --allow-v2-beta-dry-run`
+rehearses `update-index-v2.json` into `versions.json`, and the workflow verifies
+both evidence files are non-empty before uploading `v2-release-dry-run-<tag>`.
 
 Release jobs share a non-canceling `release-publish` concurrency group, so two
-release runs cannot publish concurrently. Assets are uploaded as an Actions
-artifact and reused by the GitHub Release job, which prevents a second build
-from silently producing a different release payload. DockerHub publishing is
-optional when its credentials are absent; GHCR remains the configured image
-registry for normal production publication. Docker metadata must explicitly
-bind `org.opencontainers.image.revision` to the release `main` SHA,
-`org.opencontainers.image.version` to the SemVer without the leading `v`, and
-`org.opencontainers.image.source` to the official repository URL. After pushing
-the exact version image and before publishing the draft GitHub Release, the
-workflow verifies those labels, required linux/amd64 and linux/arm64 manifests,
-and matching digests across every enabled registry.
-
-After building the release artifact and before any Docker registry mutation,
-the workflow reads any existing GitHub Release for the tag. A missing release
-is created normally. An exact body, state, asset-name, size, and SHA-256 match
-is skipped idempotently. During an explicitly approved workflow rerun, a strict
-matching subset may resume by uploading only missing assets while the Release
-remains mutable. Unexpected assets, immutable incomplete Releases, changed
-metadata, changed content, or a partial Release on attempt 1 fail before Docker
-publishing. Same-name asset overwrites remain disabled.
-
+tags cannot publish concurrently. `release-telegram-recovery.yml` supports
+recovering Telegram notifications for both 1.x tags (dispatched from `main`,
+verifying the 3 required immutable 1.x files plus optional `-ja.md` when
+present) and published v2 Beta tags (dispatched from `v2`, verifying all 4
+immutable v2 files including `-ja.md`).
 Telegram delivery is deliberately non-blocking after the GitHub Release is
 created. The job summary records `sent`, `skipped-config`,
 `skipped-missing-post`, `skipped-invalid-thread`, or `failed-delivery` without
@@ -342,18 +507,16 @@ Recovery rules:
 
 1. If pre-tag dry-run fails, fix the source or release files, repeat the Release
    PR/promotion as needed, and rerun the dry-run before creating a tag.
-2. Never rerun a completed successful production release run. If a tag-push or
-   official `publish` dispatch fails because the immutable source is invalid,
-   fix it under a new version and create a new tag; never move the failed tag.
-   For a transient asset or Docker failure, first identify which registries or
-   Release stages already changed state, then obtain explicit recovery approval
-   before rerunning the failed production workflow. For an official `publish`
-   dispatch rerun, the workflow first revalidates the original successful
-   dry-run and exact existing tag before resuming. A rerun may fill only missing
-   Release assets whose already-published siblings still match the checked
-   payload exactly and whose Release remains mutable. An incomplete immutable
-   Release requires a new version or separately approved administrative
-   recovery. Publishing across registries is deterministic but not transactional.
+2. Never rerun a completed successful tagged run. If a tagged run fails because
+   the immutable source is invalid, fix it under a new version and create a new
+   tag; never move the failed tag. For a transient asset or Docker failure,
+   first identify which registries or Release stages already changed state,
+   then obtain explicit recovery approval before rerunning the same tag. A rerun
+   may fill only missing Release assets whose already-published siblings still
+   match the checked payload exactly and whose Release remains mutable. An
+   incomplete immutable Release requires a new version or separately approved
+   administrative recovery. Publishing across registries is deterministic but
+   not transactional.
 3. If GitHub Release succeeds and Telegram fails, repair the secret/post,
    verify whether a message may already have been delivered, and explicitly
    dispatch `Recover Telegram Release Notification` with its resend confirmation.
@@ -382,11 +545,11 @@ GitHub blob URLs under `docs/release-notes/` because GitHub Releases render the
 curated note body outside that directory.
 
 ```markdown
-# CPA Manager Plus <version>
+# CPAMP <version>
 
 > <n> commits · <files> files changed · +<added> / -<deleted>
 
-> [English ->](https://github.com/seakee/CPA-Manager-Plus/blob/<version>/docs/release-notes/<version>-en.md)
+> [English ->](https://github.com/cpamp-hq/cpamp/blob/<version>/docs/release-notes/<version>-en.md) · [日本語 ->](https://github.com/cpamp-hq/cpamp/blob/<version>/docs/release-notes/<version>-ja.md)
 
 ## Overview
 
@@ -414,9 +577,13 @@ curated note body outside that directory.
 
 - @<contributor> - <one sentence summarizing the contribution>
 
+## Feedback
+
+<!-- zh: include GitHub Issues (https://github.com/cpamp-hq/cpamp/issues), Telegram (https://t.me/cpa_mp), and QQ (https://qm.qq.com/q/p75iBd47Xc). en/ja: include GitHub Issues only; omit Telegram and QQ links. -->
+
 ---
 
-**Full Changelog**: https://github.com/seakee/CPA-Manager-Plus/compare/<previous tag>...<version>
+**Full Changelog**: https://github.com/cpamp-hq/cpamp/compare/<previous tag>...<version>
 ```
 
 ## Commit Type Groups
@@ -431,3 +598,167 @@ curated note body outside that directory.
 | chore    | Chore       |
 | ci       | CI          |
 | build    | Build       |
+
+## v2 image, native, slot, and Web licenses and provenance
+
+The consolidated multi-target `Dockerfile` (`slim` and `full` targets) requires
+explicit `VERSION` and `SOURCE_COMMIT` build arguments. Every stage that
+performs network or build work — including `cpa-v8-download`, the base-image
+stages, and the evidence stages — validates both before its first `apk add`,
+`apt-get`, `wget`, `npm ci`/`npm run build`, or `go mod download`/`go build`:
+`VERSION` must be 1-128 characters starting alphanumeric and limited to
+`[A-Za-z0-9._+-]`, must not be `unknown` (case-insensitive), and `SOURCE_COMMIT`
+must be an exact lowercase 40-hex commit. Empty, `unknown`, and malformed values
+stop the build in the earliest guard instead of at the evidence stage. For
+example, from a clean, reviewed source tree:
+
+```sh
+docker buildx build --platform linux/amd64 \
+  --target full \
+  --build-arg VERSION=2.0.0-beta.1 \
+  --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" \
+  -f Dockerfile .
+```
+
+The same arguments are required for `--target slim`. The Compose profiles
+forward `VERSION` and `SOURCE_COMMIT`; export `SOURCE_COMMIT="$(git rev-parse HEAD)"`
+before running `docker compose build`.
+
+Each final image sets the OCI version, revision, and source labels and includes
+`/usr/local/share/cpamp/provenance.json` (schema version 1). That JSON
+identifies the image role, platform, product version, repository, source commit,
+and SHA256 of each packaged component (`cpamp`, Full Web file-set manifest,
+`cpamp-ingress`, `cpamp-runtime-supervisor`, `cpamp-launcher`, and for `full`
+images the independently versioned `cli-proxy-api` executable/artifact). CPA
+provenance links its upstream release; it does not misattribute CPA to CPAMP's
+source commit. Native 6-platform archives (`package-native.sh`) verify CPAMP's
+MIT `LICENSE` (`LICENSE` and `share/licenses/cpamp/LICENSE`) independently from
+CPA's pinned `LICENSE` (`share/licenses/cli-proxy-api/LICENSE`, LF on Linux/macOS
+and CRLF on Windows). Signed Linux slots (`package-cpamp-slot.mjs`) ship and
+verify CPAMP's MIT `LICENSE`, third-party notices, and inventory files without
+requiring a CPA binary or CPA `LICENSE`. Full Web and Panel Lite (`management.html`)
+embed CPAMP's MIT `LICENSE` and the collected Web production dependency notices
+offline at build time (`AppFooter` -> Licenses dialog) with no external network
+access (Panel Lite inlines the bundle into a single HTML file; Full Web
+lazy-loads its same-origin chunk on first open).
+
+`collect-third-party-licenses.py` performs deterministic, offline collection
+after the normal locked dependency installation. Original Go module licenses,
+nested NOTICE/copyright files, Go standard-library/vendor notices, and the Web
+production dependency closure (including installed peers and optional packages)
+are copied unchanged into `/usr/local/share/licenses/<component>/`. Docs and
+Web development-only dependencies are not shipped in this collection. Module
+replacements, unavailable declared modules, missing required npm dependencies,
+locked-version mismatches, and missing originals fail the build. Registry
+integrity is recorded when present in the lock; absent integrity is recorded as
+absent, never invented or described as independently verified artifact integrity.
+
+Five npm distributions omit original license files. Their exact upstream texts
+are vendored under `bin/release/third-party-license-sources/`, with immutable
+source URLs, SHA256, package version and available integrity in `manifest.json`.
+The two UIW notices match the registry's exact gitHead. For
+`html-parse-stringify@3.0.1`, upstream added the original LICENSE in the immediate
+child of its registry gitHead (license-only change, upstream issue #61). Both
+revisions and this distinction are recorded; no release-era notice is fabricated.
+`https-proxy-agent@5.0.1` and `agent-base@6.0.2` (the proxy support `axios@1.20.0`
+adds to the Web dependency closure) publish no license file at all: their
+registry gitHead trees carry only an MIT declaration and the grant text inside
+the shipped README. Their pins are the first LICENSE files upstream committed for
+those packages (license-only commit `5923589`, upstream #251) in the upstream
+monorepo, recorded together with the release-era `packageSourceCommit`.
+Changing these package versions requires collecting and reviewing new originals,
+not copying a generic MIT template.
+
+The same `bin/release/third-party-license-sources/manifest.json` also records three
+pinned bundled static/upstream Web notices under `bundledSources`, collected into
+the Web component as `sourceKind: "bundled-source"` dependencies:
+`lucide-icons/lucide` at `e715245d` (`ISC AND MIT`), `lobehub/lobe-icons` at
+`c8ae5438` (`MIT`, with its verbatim upstream `LICENSE`), and
+`router-for-me/Cli-Proxy-API-Management-Center` at `3b886e47` (`MIT`). Each
+upstream license text is copied verbatim from the vendored original and
+hash-checked against the manifest at collection and validation time. The
+`lobehub/lobe-icons` `TRADEMARKS.txt` is a CPAMP-authored nominative-use
+trademark disclaimer (provider names and logos identify supported upstream
+providers and do not imply endorsement) that accompanies the verbatim
+`lobehub/lobe-icons` MIT `LICENSE`; it is explicitly marked
+`"origin": "repository-trademark-notice"` and `"source": "repository"` rather
+than attributed to a nonexistent upstream URL or commit. The manifest hash is
+recorded in the source dependency inventory
+(`inputs["bin/release/third-party-license-sources/manifest.json"]`)
+and its bundled source identities are listed in `webBundledSources`; the inventory
+verifier requires every pinned bundled source to appear in the Web component
+inventory, so dropping one fails closed.
+
+The base-image component records **every package installed in the final base**,
+before installing audit-only tools in a separate stage. Debian records preserve
+the original packaged copyright files and fail the build when one is missing.
+Go modules and the standard library, the Web dependency closure, and Debian base
+packages therefore enforce full original-text coverage fail-closed.
+
+Alpine base packages (`alpine:3.21` in Manager and Ingress) are an explicit,
+approved Scope 2 boundary rather than a claim of complete upstream license
+texts. Each package records its exact installed version and the APK `L:` SPDX
+license expression, and states which evidence it actually has:
+
+- `installed-apk-database-metadata-only`: the APK database carries an SPDX
+  expression and the base image ships no packaged original text.
+- `installed-apk-database-and-packaged-notices`: the base image also ships
+  original files under `/usr/share/licenses/<package>/`; every copied file is
+  hashed and verified on disk.
+
+The Alpine component inventory and the aggregate inventory/provenance record the
+policy `apk-license-metadata-and-available-packaged-notices`
+(`available-packaged-notices-only`) with counts of metadata-only and
+original-notice packages. The verifier binds the base-image `ecosystem` to the
+image role (Manager and Ingress are Alpine, Runtime is Debian), so a runtime
+image cannot be relabelled as Alpine metadata, and every Alpine notice path must
+live under its own package's `packaged-notices/<package>/` directory. A record
+that claims packaged notices without any, points at another package's notice, or
+lacks an SPDX expression fails validation. Audit Python and its dependencies
+never enter the final image or its base-package inventory. Every image retains
+CPAMP's original MIT license at
+`/usr/local/share/licenses/cpamp/LICENSE`; every runtime target also retains the
+archive's original CPA license at
+`/usr/local/share/licenses/cli-proxy-api/LICENSE`.
+
+Each component has a nonempty `inventory.json` with dependency identities and
+SHA256 of copied originals. The aggregate
+`/usr/local/share/cpamp/release/third-party-inventory.txt` is JSON despite its
+historical filename: `VERIFIED_LICENSE_COLLECTION` means collection, identity,
+source-input and copied-byte checks passed, **not legal approval**. It asserts
+full original-text coverage for Go modules and the standard library, the Web
+dependency closure, and Debian base packages; for Alpine base packages it
+asserts only the APK SPDX metadata plus available packaged originals boundary
+described above, with the metadata-only and original-notice counts recorded in
+`licenseCoverage`. Its hash is bound into provenance. The checked-in file of the
+same name is the deterministic source-manifest ledger, embedded separately as
+`source-dependency-inventory.json`;
+it is not a pre-generated claim about mutable base-image packages. Regenerate it
+when the Go/Web manifests or lock change:
+
+```sh
+python3 bin/release/collect-third-party-licenses.py source-inventory --root . \
+  --output bin/release/embedded-third-party-inventory.txt
+```
+
+`verify-embedded-candidate.py` reads final OCI filesystem bytes without running
+entrypoints, verifies all inventoried notice hashes and declared module coverage,
+compares the source ledger with the checked source, and checks provenance against
+labels, packaged binary/Web-manifest hashes and the pinned CPA artifact. Existing
+`go version -m` binary/module and Manager linker-stamp checks remain enforced.
+`--verify-native-archive` applies the same source-ledger comparison to the Native
+archive's `share/cpamp/release/source-dependency-inventory.json`, rejecting a
+stale or stripped copy. Unsigned component source claims do not replace
+protected-producer attestations, independent legal acceptance, or
+release/readiness authorization.
+
+Focused offline tests (the two unittest modules are also exercised by
+`npm run test:repo` through their Vitest wrappers; the private-candidate audit
+runs in `.github/workflows/pr-check.yml`):
+
+```sh
+python3 -m unittest discover -s tests -p image_evidence_test.py
+python3 -m unittest discover -s tests -p embedded_candidate_contract_test.py
+python3 bin/ci/test-check-v2-private-candidate.py
+```
+

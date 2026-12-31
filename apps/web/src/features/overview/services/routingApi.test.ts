@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fetchRoutingStatus, setRoutingPin } from './routingApi';
 
 vi.mock('axios', () => ({ default: { get: vi.fn(), put: vi.fn(), delete: vi.fn() } }));
-vi.mock('@/features/demo/demoMode', () => ({ isDemoMode: () => false }));
 
 const status = {
   enabled: true,

@@ -4,29 +4,30 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ApiKeyAlias } from '@/services/api/usageService';
 import type { ModelPrice } from '@/utils/usage';
 
-vi.mock('../services/monitoringMetaService', () => ({
-  loadMonitoringMetaPayload: vi.fn(async () => ({
-    authFiles: [],
-    authFilesLoaded: true,
-    channels: [],
-    channelsLoaded: true,
-    error: '',
-  })),
-}));
-
-vi.mock('./useMonitoringAnalytics', () => ({
-  useMonitoringAnalytics: () => ({
-    enabled: true,
-    loading: false,
-    error: '',
-    data: null,
-    dataStale: false,
-    lastRefreshedAt: null,
-    serviceBase: 'http://manager.local',
-    unavailableReason: '',
-    refresh: vi.fn(),
-  }),
-}));
+vi.mock('@/entities/monitoring', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/entities/monitoring')>();
+  return {
+    ...actual,
+    loadMonitoringMetaPayload: vi.fn(async () => ({
+      authFiles: [],
+      authFilesLoaded: true,
+      channels: [],
+      channelsLoaded: true,
+      error: '',
+    })),
+    useMonitoringAnalytics: () => ({
+      enabled: true,
+      loading: false,
+      error: '',
+      data: null,
+      dataStale: false,
+      lastRefreshedAt: null,
+      serviceBase: 'http://manager.local',
+      unavailableReason: '',
+      refresh: vi.fn(),
+    }),
+  };
+});
 
 import { useMonitoringData } from './useMonitoringData';
 

@@ -1,5 +1,6 @@
 import type {
   CodexInspectionLogDetail,
+  CodexInspectionLogMessageParam,
   CodexInspectionLastRunState,
   CodexInspectionQuotaWindow,
   CodexInspectionResultItem,
@@ -75,6 +76,7 @@ const sanitizeInspectionSettingsForStorage = (
   usedPercentThreshold:
     normalizeNumberValue(settings.usedPercentThreshold) ??
     DEFAULT_CODEX_INSPECTION_SETTINGS.usedPercentThreshold,
+  quotaWindowMode: settings.quotaWindowMode,
   sampleSize: Math.max(0, Math.floor(normalizeNumberValue(settings.sampleSize) ?? 0)),
 });
 
@@ -93,6 +95,7 @@ const normalizeStoredSettings = (value: unknown): CodexInspectionSettings => {
     xaiInferenceModel: input.xaiInferenceModel,
     xaiInferencePrompt: input.xaiInferencePrompt,
     usedPercentThreshold: input.usedPercentThreshold,
+    quotaWindowMode: input.quotaWindowMode,
     sampleSize: input.sampleSize,
   });
 
@@ -111,6 +114,7 @@ const normalizeStoredSettings = (value: unknown): CodexInspectionSettings => {
     xaiInferenceModel: configurable.xaiInferenceModel,
     xaiInferencePrompt: configurable.xaiInferencePrompt,
     usedPercentThreshold: configurable.usedPercentThreshold,
+    quotaWindowMode: configurable.quotaWindowMode,
     sampleSize: configurable.sampleSize,
   };
 };
@@ -421,12 +425,36 @@ const isSensitiveLogDetailKey = (key: string): boolean => {
   );
 };
 
-const PRESERVED_LOG_DETAIL_IDENTITY_KEYS: Record<string, true> = {
+const PRESERVED_LOG_IDENTITY_KEYS: Record<string, true> = {
+  account: true,
   filename: true,
   displayaccount: true,
   accountsnapshot: true,
   authindex: true,
-  key: true,
+};
+
+const SAFE_XAI_NUMERIC_IDENTITY_PATTERN =
+  /^xai-\d{6,20}(?:\.json|@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:\.json)?)?$/i;
+const SAFE_XAI_UUID_IDENTITY_PATTERN =
+  /^xai-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\.json)?$/i;
+
+const sanitizePreservedIdentityText = (value: string): string => {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (
+    SAFE_XAI_NUMERIC_IDENTITY_PATTERN.test(trimmed) ||
+    SAFE_XAI_UUID_IDENTITY_PATTERN.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return sanitizeStringifiedJson(trimmed);
+};
+
+const sanitizePreservedIdentityValue = (value: unknown): unknown => {
+  if (typeof value === 'string') return sanitizePreservedIdentityText(value);
+  if (Array.isArray(value)) return value.map(sanitizePreservedIdentityValue);
+  if (isRecord(value)) return sanitizeLogDetailValue(value);
+  return value;
 };
 
 const sanitizeStringifiedJson = (value: string): string => {
@@ -455,10 +483,10 @@ const sanitizeLogDetailValue = (value: unknown): unknown => {
       isSensitiveLogDetailKey(key)
         ? '[redacted]'
         : Object.prototype.hasOwnProperty.call(
-              PRESERVED_LOG_DETAIL_IDENTITY_KEYS,
+              PRESERVED_LOG_IDENTITY_KEYS,
               key.toLowerCase()
             )
-          ? item
+          ? sanitizePreservedIdentityValue(item)
           : sanitizeLogDetailValue(item),
     ])
   );
@@ -469,14 +497,48 @@ const sanitizeStoredText = (value: unknown): string => sanitizeStringifiedJson(r
 const sanitizeStoredLogDetail = (value: unknown): CodexInspectionLogDetail | undefined =>
   isRecord(value) ? (sanitizeLogDetailValue(value) as CodexInspectionLogDetail) : undefined;
 
+const sanitizeLogMessageParam = (value: unknown): CodexInspectionLogMessageParam | undefined => {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  if (typeof value === 'string') return sanitizeStoredText(value);
+  const nestedKey = isRecord(value) ? readString(value.key) : '';
+  return nestedKey ? { key: nestedKey } : undefined;
+};
+
+const sanitizeLogMessageParams = (
+  value: unknown
+): Record<string, CodexInspectionLogMessageParam> | undefined => {
+  if (!isRecord(value)) return undefined;
+  const params: Record<string, CodexInspectionLogMessageParam> = {};
+  for (const [key, item] of Object.entries(value)) {
+    // Params outlive the sentence they render, so they pass the same sensitive-key
+    // gate as `detail`: a credential-shaped name is dropped instead of being kept
+    // for a later language switch to print.
+    if (isSensitiveLogDetailKey(key)) continue;
+    if (
+      typeof item === 'string' &&
+      Object.prototype.hasOwnProperty.call(PRESERVED_LOG_IDENTITY_KEYS, key.toLowerCase())
+    ) {
+      params[key] = sanitizePreservedIdentityText(item);
+      continue;
+    }
+    const param = sanitizeLogMessageParam(item);
+    if (param !== undefined) params[key] = param;
+  }
+  return Object.keys(params).length ? params : undefined;
+};
+
 const serializeStoredLogEntry = (
   entry: CodexInspectionStoredLogEntry
 ): CodexInspectionStoredLogEntry => {
   const detail = sanitizeStoredLogDetail(entry.detail);
+  const messageKey = readString(entry.messageKey);
+  const messageParams = sanitizeLogMessageParams(entry.messageParams);
   return {
     id: entry.id,
     level: normalizeLogLevel(entry.level),
     message: readString(entry.message),
+    ...(messageKey ? { messageKey } : {}),
+    ...(messageParams ? { messageParams } : {}),
     timestamp: entry.timestamp,
     ...(detail ? { detail } : {}),
   };
@@ -489,11 +551,15 @@ const hydrateStoredLogEntry = (value: unknown): CodexInspectionStoredLogEntry | 
   const timestamp = readNullableNumber(value.timestamp) ?? Date.now();
   const id = readString(value.id) || `${timestamp}-${message.slice(0, 12)}`;
   const detail = sanitizeStoredLogDetail(value.detail);
+  const messageKey = readString(value.messageKey);
+  const messageParams = sanitizeLogMessageParams(value.messageParams);
 
   return {
     id,
     level: normalizeLogLevel(value.level),
     message,
+    ...(messageKey ? { messageKey } : {}),
+    ...(messageParams ? { messageParams } : {}),
     timestamp,
     ...(detail ? { detail } : {}),
   };

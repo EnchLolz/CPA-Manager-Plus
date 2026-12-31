@@ -7,19 +7,37 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
+	bootstrap "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageprojection"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
+	bootstrapservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrapdiscovery"
+	cpaupdateservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/fresh"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
+	setupservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/setup"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
 func TestWriteVersion(t *testing.T) {
@@ -38,6 +56,55 @@ func TestWriteVersion(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStartupLogsBuildIdentity(t *testing.T) {
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "usage.sqlite")
+	process := startManagerServerProcess(t, dataDir, dbPath)
+	process.stop(t)
+
+	logs := process.logs.String()
+	banner := buildinfo.StartupLine()
+	bannerAt := strings.Index(logs, banner)
+	listenAt := strings.Index(logs, "cpamp listening on ")
+	if bannerAt < 0 {
+		t.Fatalf("startup logs missing build identity banner %q:\n%s", banner, logs)
+	}
+	if listenAt < 0 || bannerAt > listenAt {
+		t.Fatalf("build identity banner must precede listening log (banner=%d listen=%d):\n%s", bannerAt, listenAt, logs)
+	}
+}
+
+func TestStartupPreflightTimeout(t *testing.T) {
+	for _, envKey := range []string{"CPAMP_PREFLIGHT_TIMEOUT", "CPA_MANAGER_PREFLIGHT_TIMEOUT"} {
+		for _, test := range []struct {
+			value   string
+			want    time.Duration
+			invalid bool
+		}{
+			{"", 2 * time.Minute, false}, {" 5m ", 5 * time.Minute, false}, {"500ms", 500 * time.Millisecond, false},
+			{"0", 0, true}, {"-1s", 0, true}, {"invalid", 0, true}, {"999999999h", 0, true},
+		} {
+			t.Run(envKey+"/"+test.value, func(t *testing.T) {
+				t.Setenv("CPAMP_PREFLIGHT_TIMEOUT", "")
+				t.Setenv("CPA_MANAGER_PREFLIGHT_TIMEOUT", "")
+				t.Setenv(envKey, test.value)
+				got, err := startupPreflightTimeout()
+				if (err != nil) != test.invalid || got != test.want {
+					t.Fatalf("timeout=%s err=%v", got, err)
+				}
+			})
+		}
+	}
+	t.Run("CPAMP_PREFLIGHT_TIMEOUT_precedence", func(t *testing.T) {
+		t.Setenv("CPAMP_PREFLIGHT_TIMEOUT", "3m")
+		t.Setenv("CPA_MANAGER_PREFLIGHT_TIMEOUT", "1m")
+		got, err := startupPreflightTimeout()
+		if err != nil || got != 3*time.Minute {
+			t.Fatalf("timeout=%s err=%v, want 3m", got, err)
+		}
+	})
 }
 
 type recordingInspectionStopper struct {
@@ -176,6 +243,149 @@ func TestServeHTTPServerCancelsRuntimeOnUnexpectedExit(t *testing.T) {
 	}
 }
 
+func TestStartupHTTPHandlerKeepsDiscoveryBeforeReadyAndDelegatesAfter(t *testing.T) {
+	mode := bootstrap.Fresh
+	result := bootstrap.PublicDiscovery{
+		ContractVersion:        bootstrap.PublicDiscoveryContractVersion,
+		Status:                 bootstrap.PublicFreshClaimRequired,
+		Mode:                   &mode,
+		AuthenticationRequired: true,
+		AuthEntry:              bootstrap.AuthEntryFreshClaim,
+		Reason:                 bootstrap.ReasonFreshClaimRequired,
+	}
+	handler := newStartupHTTPHandler(result)
+	request := httptest.NewRequest(http.MethodGet, bootstrapdiscovery.Path, nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"fresh"`) {
+		t.Fatalf("pre-ready discovery response=%d body=%s", response.Code, response.Body.String())
+	}
+	unrelated := httptest.NewRecorder()
+	handler.ServeHTTP(unrelated, httptest.NewRequest(http.MethodPost, "/usage-service/config", nil))
+	if unrelated.Code != http.StatusNotFound {
+		t.Fatalf("pre-ready mutation path status=%d want 404", unrelated.Code)
+	}
+	delegated := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	})
+	handler.SetReady(delegated)
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/usage-service/info", nil))
+	if response.Code != http.StatusCreated {
+		t.Fatalf("ready delegated status=%d want 201", response.Code)
+	}
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, bootstrapdiscovery.Path, nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("fixed discovery lost ownership after ready: status=%d", response.Code)
+	}
+	handler.SetCompleted()
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, bootstrapdiscovery.Path, nil))
+	if response.Code != http.StatusNotFound || strings.Contains(response.Body.String(), "completed") || strings.Contains(response.Body.String(), "controlBasePath") {
+		t.Fatalf("explicit completed lifecycle disclosed discovery: status=%d body=%q", response.Code, response.Body.String())
+	}
+}
+
+func TestWritableStartupInvalidatesFreshWithoutCompletingBootstrap(t *testing.T) {
+	mode := bootstrap.Fresh
+	handler := newStartupHTTPHandler(bootstrap.PublicDiscovery{
+		ContractVersion: bootstrap.PublicDiscoveryContractVersion,
+		Status:          bootstrap.PublicFreshClaimRequired, Mode: &mode,
+		AuthenticationRequired: true, AuthEntry: bootstrap.AuthEntryFreshClaim,
+		Reason: bootstrap.ReasonFreshClaimRequired,
+	})
+	handler.BeginWritableStartup()
+	for _, ready := range []bool{false, true} {
+		if ready {
+			handler.SetReady(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, bootstrapdiscovery.Path, nil))
+		if response.Code != http.StatusServiceUnavailable || strings.Contains(response.Body.String(), `"mode"`) ||
+			!strings.Contains(response.Body.String(), `"status":"unavailable"`) {
+			t.Fatalf("ready=%v reused a stale mode or completed Bootstrap: status=%d body=%s", ready, response.Code, response.Body.String())
+		}
+		if handler.discoveryLifecycle() != "active" {
+			t.Fatalf("ready=%v changed Bootstrap lifecycle: %s", ready, handler.discoveryLifecycle())
+		}
+	}
+}
+
+func TestStartupHealthRemainsUnreadyUntilGraphReady(t *testing.T) {
+	handler := newStartupHTTPHandler(bootstrapdiscovery.Unavailable())
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), `"ok":false`) {
+		t.Fatalf("pre-ready health succeeded: status=%d body=%s", response.Code, response.Body.String())
+	}
+	handler.SetReady(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true,"service":"existing-manager"}`))
+	}))
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "existing-manager") {
+		t.Fatalf("ready health did not delegate: status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestConcurrentDiscoveryDoesNotFallThroughDuringWritableStartup(t *testing.T) {
+	mode := bootstrap.Fresh
+	handler := newStartupHTTPHandler(bootstrap.PublicDiscovery{
+		ContractVersion: bootstrap.PublicDiscoveryContractVersion,
+		Status:          bootstrap.PublicFreshClaimRequired, Mode: &mode,
+		AuthenticationRequired: true, AuthEntry: bootstrap.AuthEntryFreshClaim,
+		Reason: bootstrap.ReasonFreshClaimRequired,
+	})
+	var requests sync.WaitGroup
+	start := make(chan struct{})
+	for range 8 {
+		requests.Add(1)
+		go func() {
+			defer requests.Done()
+			<-start
+			for range 50 {
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, bootstrapdiscovery.Path, nil))
+				if response.Code != http.StatusOK && response.Code != http.StatusServiceUnavailable {
+					t.Errorf("discovery lost ownership during transition: %d", response.Code)
+				}
+			}
+		}()
+	}
+	close(start)
+	handler.BeginWritableStartup()
+	handler.SetReady(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	requests.Wait()
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, bootstrapdiscovery.Path, nil))
+	if response.Code != http.StatusServiceUnavailable || strings.Contains(response.Body.String(), `"mode"`) {
+		t.Fatalf("pre-write projection survived invalidation: status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestStartupDiscoveryDoesNotInventAuthorityAndExpiresBeforeWrites(t *testing.T) {
+	content, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(content)
+	if strings.Contains(source, "SourceStopped = true") || strings.Contains(source, "startupHandler.SetCompleted()") {
+		t.Fatal("normal startup manufactured source quiescence or Bootstrap completion")
+	}
+	admitAt := strings.Index(source, "legacypreflight.AdmitStartup(")
+	expireAt := strings.Index(source, "startupHandler.BeginWritableStartup()")
+	writeAt := strings.Index(source, "config.Load()")
+	if admitAt < 0 || expireAt < admitAt || writeAt < expireAt {
+		t.Fatalf("discovery invalidation does not precede writable initialization: admit=%d expire=%d write=%d", admitAt, expireAt, writeAt)
+	}
+}
+
 func TestDerivedMigrationsStartAfterHTTPListenerIsBound(t *testing.T) {
 	content, err := os.ReadFile("main.go")
 	if err != nil {
@@ -183,12 +393,13 @@ func TestDerivedMigrationsStartAfterHTTPListenerIsBound(t *testing.T) {
 	}
 	source := string(content)
 	listenAt := strings.Index(source, `net.Listen("tcp", cfg.HTTPAddr)`)
-	listeningLogAt := strings.Index(source, `log.Printf("cpa-manager-plus listening on %s", listener.Addr())`)
+	listeningLogAt := strings.Index(source, `log.Printf("cpamp listening on %s", listener.Addr())`)
 	serveAt := strings.Index(source, "go serveHTTPServer(server, listener, stop, serverResult)")
 	if listenAt < 0 || listeningLogAt < listenAt || serveAt < listeningLogAt {
 		t.Fatalf("HTTP listener ordering not found: listen=%d log=%d serve=%d", listenAt, listeningLogAt, serveAt)
 	}
 	for _, startCall := range []string{
+		"runtimeReconciler.Run(ctx)",
 		"db.RunDerivedStartupMaintenance(ctx)",
 		"automationRuntime.Start(ctx)",
 		"codexInspectionWorker.Start(ctx)",
@@ -197,7 +408,7 @@ func TestDerivedMigrationsStartAfterHTTPListenerIsBound(t *testing.T) {
 		"usageHourlyAggregateWorker.Start(ctx)",
 		"db.StartDerivedMaintenance(ctx)",
 		"collectorWorker.Start(ctx)",
-		"NewLegacyQuotaSnapshotMigrationWorker(db).Start(ctx)",
+		"legacyQuotaSnapshotMigrationWorker.Start(ctx)",
 		"usageCacheAccountingMigrationWorker.Start(ctx)",
 		"waitForUsageResponseMetadataBackfill(ctx, db)",
 		"usageArchiveRetentionWorker.Start(ctx)",
@@ -227,8 +438,11 @@ func TestDerivedMigrationsStartAfterHTTPListenerIsBound(t *testing.T) {
 			retentionAt,
 		)
 	}
-	if !strings.Contains(source, "cfg.UsageArchiveRetentionEnabled && cfg.UsageArchiveRetentionDays > 0 && cfg.DashboardHourlyRollupEnabled") {
-		t.Fatal("retention worker construction is not gated by explicit enablement, positive days, and hourly rollups")
+	if !strings.Contains(source, "newUsageArchiveRetentionWorker(cfg, serverApp)") ||
+		!strings.Contains(source, "!cfg.DashboardHourlyRollupEnabled") ||
+		!strings.Contains(source, "SetSettingsResolver(") ||
+		!strings.Contains(source, "SetRetentionChangedNotifier(") {
+		t.Fatal("retention worker construction is not gated by hourly rollups and wired to dynamic retention settings")
 	}
 	if !strings.Contains(source, "continuing without blocking background workers") {
 		t.Fatal("post-listen index failure does not explicitly preserve background worker startup")
@@ -241,11 +455,39 @@ func TestManagerDatabaseProcessLockPrecedesStoreOpen(t *testing.T) {
 		t.Fatalf("read main.go: %v", err)
 	}
 	source := string(content)
-	lockAt := strings.Index(source, "processlock.Acquire(cfg.DBPath)")
+	lockAt := strings.Index(source, "legacypreflight.AdmitStartup(")
 	storeOpenAt := strings.Index(source, "store.Open(cfg.DBPath, protector)")
 	lockCloseAt := strings.Index(source, "databaseLock.Close()")
 	if lockAt < 0 || storeOpenAt < lockAt || lockCloseAt < lockAt {
 		t.Fatalf("database lock ordering invalid: lock=%d open=%d close=%d", lockAt, storeOpenAt, lockCloseAt)
+	}
+}
+
+func TestBootstrapDiscoveryBindsBeforeWritableStartup(t *testing.T) {
+	content, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("read main.go: %v", err)
+	}
+	source := string(content)
+	positions := []struct {
+		name string
+		at   int
+	}{
+		{name: "listener", at: strings.Index(source, `net.Listen("tcp", cfg.HTTPAddr)`)},
+		{name: "admission", at: strings.Index(source, "legacypreflight.AdmitStartup(")},
+		{name: "data key", at: strings.Index(source, "security.LoadOrCreateDataKey(")},
+		{name: "store open", at: strings.Index(source, "store.Open(cfg.DBPath, protector)")},
+		{name: "legacy bootstrap", at: strings.Index(source, "bootstrapservice.Run(")},
+	}
+	for _, position := range positions {
+		if position.at < 0 {
+			t.Fatalf("startup %s call not found", position.name)
+		}
+	}
+	for i := 1; i < len(positions); i++ {
+		if positions[i-1].at >= positions[i].at {
+			t.Fatalf("startup ordering %s=%d must precede %s=%d", positions[i-1].name, positions[i-1].at, positions[i].name, positions[i].at)
+		}
 	}
 }
 
@@ -372,6 +614,13 @@ func TestManagerServerHelperProcess(t *testing.T) {
 	if os.Getenv("CPA_MANAGER_TEST_HELPER") != "1" {
 		t.Skip("helper process only")
 	}
+	for i, arg := range os.Args {
+		if arg == "--" {
+			os.Args = append([]string{"cpa-manager-plus"}, os.Args[i+1:]...)
+			main()
+			return
+		}
+	}
 	runServer()
 }
 
@@ -447,10 +696,15 @@ func (l *synchronizedLog) String() string {
 	return strings.Join(l.lines, "\n")
 }
 
-func startManagerServerProcess(t testing.TB, dataDir, dbPath string) *managerServerProcess {
+func startManagerServerProcess(t testing.TB, dataDir, dbPath string, startupArgs ...string) *managerServerProcess {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestManagerServerHelperProcess$")
-	cmd.Env = managerServerTestEnvironment(dataDir, dbPath)
+	return startManagerServerProcessWithEnvironment(t, managerServerTestEnvironment(dataDir, dbPath), startupArgs...)
+}
+
+func startManagerServerProcessWithEnvironment(t testing.TB, environment []string, startupArgs ...string) *managerServerProcess {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestManagerServerHelperProcess$", "--"}, startupArgs...)...)
+	cmd.Env = environment
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatalf("open manager server stderr: %v", err)
@@ -483,7 +737,7 @@ func startManagerServerProcess(t testing.TB, dataDir, dbPath string) *managerSer
 			if !ok {
 				t.Fatalf("manager server helper exited before listening:\n%s", process.logs.String())
 			}
-			const marker = "cpa-manager-plus listening on "
+			const marker = "cpamp listening on "
 			if index := strings.Index(line, marker); index >= 0 {
 				process.addr = strings.TrimSpace(line[index+len(marker):])
 			}
@@ -500,8 +754,9 @@ func startManagerServerProcess(t testing.TB, dataDir, dbPath string) *managerSer
 
 func managerServerTestEnvironment(dataDir, dbPath string) []string {
 	overrides := map[string]string{
+		"CPA_MANAGER_PREFLIGHT_TIMEOUT":         "",
 		"CPA_MANAGER_TEST_HELPER":               "1",
-		"CPA_MANAGER_ADMIN_KEY":                 "cpamp_startup_migration_test_admin_key",
+		"CPA_MANAGER_ADMIN_KEY":                 "cpamp_Startup_Migration_Test_7391_Strong_Key",
 		"CPA_MANAGER_DATA_KEY_PATH":             filepath.Join(dataDir, "data.key"),
 		"HTTP_ADDR":                             "127.0.0.1:0",
 		"USAGE_DATA_DIR":                        dataDir,
@@ -525,13 +780,22 @@ func managerServerTestEnvironment(dataDir, dbPath string) []string {
 
 func (p *managerServerProcess) stop(t testing.TB) {
 	t.Helper()
-	if err := p.cmd.Process.Signal(os.Interrupt); err != nil {
+	signal := os.Interrupt
+	if runtime.GOOS == "windows" {
+		// Windows cannot send Interrupt through os.Process. Terminate this
+		// owned helper; reopen tests then exercise native crash recovery.
+		signal = os.Kill
+	}
+	if err := p.cmd.Process.Signal(signal); err != nil {
 		t.Fatalf("signal manager server helper: %v", err)
 	}
 	select {
 	case err := <-p.done:
 		if err != nil {
-			t.Fatalf("manager server helper shutdown: %v\n%s", err, p.logs.String())
+			var exitErr *exec.ExitError
+			if signal != os.Kill || !errors.As(err, &exitErr) {
+				t.Fatalf("manager server helper shutdown: %v\n%s", err, p.logs.String())
+			}
 		}
 	case <-time.After(20 * time.Second):
 		_ = p.cmd.Process.Kill()
@@ -561,6 +825,32 @@ func assertManagerEndpoint(t testing.TB, addr, path string) {
 	t.Fatalf("GET %s%s did not become available: %v", addr, path, lastErr)
 }
 
+func waitForManagerResponse(t testing.TB, addr, method, path string) (int, string) {
+	t.Helper()
+	client := &http.Client{Timeout: 2 * time.Second}
+	deadline := time.Now().Add(5 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		request, err := http.NewRequest(method, "http://"+addr+path, nil)
+		if err != nil {
+			t.Fatalf("create %s %s request: %v", method, path, err)
+		}
+		response, err := client.Do(request)
+		if err == nil {
+			body, readErr := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			if readErr != nil {
+				t.Fatalf("read %s %s response: %v", method, path, readErr)
+			}
+			return response.StatusCode, string(body)
+		}
+		lastErr = err
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("%s %s did not become reachable: %v", method, path, lastErr)
+	return 0, ""
+}
+
 func openMigrationObserver(t testing.TB, dbPath string) *sql.DB {
 	t.Helper()
 	dsn := "file:" + filepath.ToSlash(dbPath) + "?_pragma=busy_timeout(5000)&_pragma=query_only(1)"
@@ -584,7 +874,7 @@ func readMonitoringCleanupProgress(t testing.TB, db *sql.DB) (string, int64) {
 
 func waitForMonitoringCleanupProgress(t testing.TB, db *sql.DB, after int64) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(deadline) {
 		status, processed := readMonitoringCleanupProgress(t, db)
 		if processed > after {
@@ -608,4 +898,955 @@ func readUsageEventsSummaryFromDB(t testing.TB, db *sql.DB) startupUsageEventsSu
 		t.Fatalf("read usage_events summary: %v", err)
 	}
 	return summary
+}
+
+type gatingCodexStopper struct {
+	entered chan struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (s *gatingCodexStopper) StopAndWait(ctx context.Context) error {
+	s.once.Do(func() { close(s.entered) })
+	select {
+	case <-s.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestLegacyShutdownAbortsNonFreshBodyBeforeCodexWorkerDrain(t *testing.T) {
+	startup := newStartupHTTPHandler(bootstrapdiscovery.Unavailable())
+	startup.earlyCloseDrainTimeout = -1
+
+	secondReadEntered := make(chan struct{})
+	var readOnce sync.Once
+	startup.onRequestBodyRead = func(r *http.Request, attempt int) {
+		if r != nil && r.URL != nil && r.URL.Path == "/usage-service/upload" && attempt >= 2 {
+			readOnce.Do(func() { close(secondReadEntered) })
+		}
+	}
+
+	readErrCh := make(chan error, 1)
+	startup.SetReady(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := io.ReadAll(r.Body)
+		readErrCh <- err
+		w.WriteHeader(http.StatusRequestTimeout)
+	}))
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{
+		Handler:           startup,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	procCtx, stopProc := context.WithCancel(context.Background())
+	defer stopProc()
+	serverResult := make(chan error, 1)
+	go serveHTTPServer(server, listener, stopProc, serverResult)
+	t.Cleanup(func() { _ = server.Close() })
+
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	// Send 4 of 16 bytes so the handler blocks on attempt #2 inside r.Body.Read.
+	if _, err := fmt.Fprintf(conn, "POST /usage-service/upload HTTP/1.1\r\nHost: %s\r\nContent-Length: 16\r\n\r\nabcd", listener.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-secondReadEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler never entered blocked second body Read")
+	}
+
+	releaseCodex := make(chan struct{})
+	codexStopper := &gatingCodexStopper{
+		entered: make(chan struct{}),
+		release: releaseCodex,
+	}
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		shutdownLegacyRuntime(
+			procCtx,
+			stopProc,
+			serverResult,
+			startup,
+			codexStopper,
+			nil,
+			nil,
+			server,
+			nil,
+			nil,
+		)
+	}()
+
+	stopProc()
+	select {
+	case <-codexStopper.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Legacy shutdown did not reach Codex worker stop")
+	}
+
+	// While Codex worker stop is STILL blocked on releaseCodex, BeginShutdown()
+	// must have already aborted the unfinished non-Fresh HTTP body Read.
+	select {
+	case rErr := <-readErrCh:
+		if !errors.Is(rErr, context.Canceled) {
+			close(releaseCodex)
+			t.Fatalf("aborted Legacy body Read = %v, want context.Canceled", rErr)
+		}
+	case <-time.After(300 * time.Millisecond):
+		close(releaseCodex)
+		<-shutdownDone
+		t.Fatal("unfinished non-Fresh body Read remained blocked while Codex worker stop was waiting")
+	}
+
+	close(releaseCodex)
+	select {
+	case <-shutdownDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdownLegacyRuntime did not complete after Codex gate released")
+	}
+}
+
+type blockingArchiveJobs struct {
+	started chan struct{}
+	release chan struct{}
+	waited  bool
+}
+
+func (b *blockingArchiveJobs) WaitArchiveJobs(context.Context) error {
+	close(b.started)
+	<-b.release
+	b.waited = true
+	return nil
+}
+
+type trackingImportSessions struct {
+	waited bool
+}
+
+func (t *trackingImportSessions) StopAndWaitImportSessions(context.Context) error {
+	t.waited = true
+	return nil
+}
+
+func TestLegacyShutdownCancelsAndDrainsBackgroundAndSQLiteWorkersBeforeReturn(t *testing.T) {
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+
+	var retentionMu sync.Mutex
+	retentionStopped := false
+	var bgWG sync.WaitGroup
+
+	backfillStarted := make(chan struct{})
+	backfillExited := false
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		close(backfillStarted)
+		<-ctx.Done()
+		retentionMu.Lock()
+		canStart := !retentionStopped && ctx.Err() == nil
+		retentionMu.Unlock()
+		if canStart {
+			t.Error("backfill goroutine observed retention starter open after shutdown")
+		}
+		backfillExited = true
+	}()
+	<-backfillStarted
+
+	migrationExited := false
+	workerExited := false
+	importSessions := &trackingImportSessions{}
+	archiveJobs := &blockingArchiveJobs{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	releaseCodex := make(chan struct{})
+	codexGate := &gatingCodexStopper{
+		entered: make(chan struct{}),
+		release: releaseCodex,
+	}
+	releaseRetention := make(chan struct{})
+	retentionStopper := &gatingCodexStopper{
+		entered: make(chan struct{}),
+		release: releaseRetention,
+	}
+
+	serverResult := make(chan error, 1)
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		shutdownLegacyRuntime(
+			ctx,
+			stop,
+			serverResult,
+			nil,
+			codexGate,
+			nil,
+			nil,
+			nil,
+			retentionStopper,
+			archiveJobs,
+			legacyRuntimeShutdownHooks{
+				importSessions: importSessions,
+				stopRetentionStart: func() {
+					retentionMu.Lock()
+					retentionStopped = true
+					retentionMu.Unlock()
+				},
+				waitMigration: func() {
+					migrationExited = true
+				},
+				waitBackground: bgWG.Wait,
+				workerWaits: []func(){
+					func() {
+						workerExited = true
+					},
+				},
+			},
+		)
+	}()
+
+	// Server termination triggers stop() -> cancels ctx -> unblocks backfill goroutine.
+	serverResult <- nil
+
+	<-codexGate.entered
+	close(releaseCodex)
+	<-retentionStopper.entered
+	close(releaseRetention)
+	<-archiveJobs.started
+	close(archiveJobs.release)
+
+	select {
+	case <-shutdownDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdownLegacyRuntime did not complete")
+	}
+	if !backfillExited || !migrationExited || !workerExited || !importSessions.waited || !archiveJobs.waited {
+		t.Fatalf("expected all background/SQLite drains completed before return: backfill=%v migration=%v worker=%v imports=%v archive=%v",
+			backfillExited, migrationExited, workerExited, importSessions.waited, archiveJobs.waited)
+	}
+}
+
+type recordingShutdownCollectorManager struct {
+	onStop func(context.Context)
+}
+
+func (m *recordingShutdownCollectorManager) StopAndWait(ctx context.Context) error {
+	if m.onStop != nil {
+		m.onStop(ctx)
+	}
+	return nil
+}
+
+type recordingShutdownCollectorWorker struct {
+	onStop func(context.Context)
+}
+
+func (w *recordingShutdownCollectorWorker) Stop(ctx context.Context) {
+	if w.onStop != nil {
+		w.onStop(ctx)
+	}
+}
+
+type recordingShutdownDrainComponent struct {
+	mu      sync.Mutex
+	ctxErr  error
+	hasDL   bool
+	remain  time.Duration
+	called  bool
+	onEnter func(context.Context)
+}
+
+func (r *recordingShutdownDrainComponent) record(ctx context.Context) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.called = true
+	r.ctxErr = ctx.Err()
+	if dl, ok := ctx.Deadline(); ok {
+		r.hasDL = true
+		r.remain = time.Until(dl)
+	}
+	if r.onEnter != nil {
+		r.onEnter(ctx)
+	}
+}
+
+func (r *recordingShutdownDrainComponent) StopAndWait(ctx context.Context) error {
+	r.record(ctx)
+	return nil
+}
+
+func (r *recordingShutdownDrainComponent) StopAndWaitImportSessions(ctx context.Context) error {
+	r.record(ctx)
+	return nil
+}
+
+func (r *recordingShutdownDrainComponent) WaitArchiveJobs(ctx context.Context) error {
+	r.record(ctx)
+	return nil
+}
+
+func TestLegacyShutdownDrainsHTTPAndPprofBeforeWorkersAndUsesFreshDrainContext(t *testing.T) {
+	t.Run("drains HTTP server and pprof before stopping workers", func(t *testing.T) {
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+
+		httpEntered := make(chan struct{})
+		releaseHTTP := make(chan struct{})
+		httpFinished := atomic.Bool{}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(httpEntered)
+				<-releaseHTTP
+				httpFinished.Store(true)
+				w.WriteHeader(http.StatusOK)
+			}),
+		}
+		serverResult := make(chan error, 1)
+		go serveHTTPServer(srv, ln, stop, serverResult)
+
+		pprofLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pprofSrv := &http.Server{Handler: http.NewServeMux()}
+		var bgWG sync.WaitGroup
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			_ = pprofSrv.Serve(pprofLn)
+		}()
+
+		httpRespErr := make(chan error, 1)
+		httpStatus := make(chan int, 1)
+		go func() {
+			resp, reqErr := http.Get("http://" + ln.Addr().String() + "/work")
+			if reqErr != nil {
+				httpRespErr <- reqErr
+				return
+			}
+			_ = resp.Body.Close()
+			httpStatus <- resp.StatusCode
+		}()
+		<-httpEntered
+
+		var orderMu sync.Mutex
+		var order []string
+		appendOrder := func(step string) {
+			orderMu.Lock()
+			order = append(order, step)
+			orderMu.Unlock()
+		}
+
+		codexEntered := make(chan struct{})
+		codexStopper := &recordingShutdownDrainComponent{
+			onEnter: func(context.Context) {
+				if !httpFinished.Load() {
+					t.Error("codexInspectionWorker stopped before inflight HTTP handler finished")
+				}
+				appendOrder("codex")
+				close(codexEntered)
+			},
+		}
+		collectorWorker := &recordingShutdownCollectorWorker{
+			onStop: func(context.Context) {
+				if !httpFinished.Load() {
+					t.Error("collectorWorker stopped before inflight HTTP handler finished")
+				}
+				appendOrder("collectorWorker")
+			},
+		}
+		collectorManager := &recordingShutdownCollectorManager{
+			onStop: func(context.Context) {
+				if !httpFinished.Load() {
+					t.Error("collectorManager stopped before inflight HTTP handler finished")
+				}
+				appendOrder("collectorManager")
+			},
+		}
+		retention := &recordingShutdownDrainComponent{onEnter: func(context.Context) { appendOrder("retention") }}
+		imports := &recordingShutdownDrainComponent{onEnter: func(context.Context) { appendOrder("imports") }}
+		archive := &recordingShutdownDrainComponent{onEnter: func(context.Context) { appendOrder("archive") }}
+
+		shutdownDone := make(chan struct{})
+		go func() {
+			defer close(shutdownDone)
+			shutdownLegacyRuntime(
+				ctx,
+				stop,
+				serverResult,
+				nil,
+				codexStopper,
+				collectorWorker,
+				pprofSrv,
+				srv,
+				retention,
+				archive,
+				legacyRuntimeShutdownHooks{
+					collectorManager: collectorManager,
+					importSessions:   imports,
+					waitBackground:   func() { bgWG.Wait(); appendOrder("bgWG") },
+					waitUpgradeCanonical: func() {
+						appendOrder("upgradeCanonical")
+					},
+					workerWaits: []func(){
+						func() { appendOrder("derivedMaintenance") },
+					},
+				},
+			)
+		}()
+
+		stop()
+
+		// While HTTP handler is still inflight, workers must wait for HTTP drain.
+		select {
+		case <-codexEntered:
+			close(releaseHTTP)
+			t.Fatal("workers began stopping before HTTP server finished draining inflight request")
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		close(releaseHTTP)
+		select {
+		case code := <-httpStatus:
+			if code != http.StatusOK {
+				t.Fatalf("inflight HTTP status = %d, want 200", code)
+			}
+		case reqErr := <-httpRespErr:
+			t.Fatalf("inflight HTTP request failed: %v", reqErr)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for inflight HTTP request")
+		}
+
+		select {
+		case <-shutdownDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("shutdownLegacyRuntime did not complete")
+		}
+
+		wantOrder := []string{"codex", "collectorWorker", "collectorManager", "bgWG", "upgradeCanonical", "retention", "imports", "archive", "derivedMaintenance"}
+		orderMu.Lock()
+		gotOrder := strings.Join(order, ",")
+		orderMu.Unlock()
+		if gotOrder != strings.Join(wantOrder, ",") {
+			t.Fatalf("shutdown order = %q, want %q", gotOrder, strings.Join(wantOrder, ","))
+		}
+	})
+
+	t.Run("allocates fresh bounded drain context after HTTP shutdown timeout", func(t *testing.T) {
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+
+		httpEntered := make(chan struct{})
+		releaseStuck := make(chan struct{})
+		defer close(releaseStuck)
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(httpEntered)
+				<-releaseStuck
+			}),
+		}
+		serverResult := make(chan error, 1)
+		go serveHTTPServer(srv, ln, stop, serverResult)
+
+		go func() {
+			resp, reqErr := http.Get("http://" + ln.Addr().String() + "/stuck")
+			if reqErr == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+		<-httpEntered
+
+		retention := &recordingShutdownDrainComponent{}
+		imports := &recordingShutdownDrainComponent{}
+		archive := &recordingShutdownDrainComponent{}
+
+		stop()
+		shutdownLegacyRuntime(
+			ctx,
+			stop,
+			serverResult,
+			nil,
+			nil,
+			nil,
+			nil,
+			srv,
+			retention,
+			archive,
+			legacyRuntimeShutdownHooks{
+				importSessions:      imports,
+				httpShutdownTimeout: 30 * time.Millisecond,
+				drainTimeout:        2 * time.Second,
+			},
+		)
+
+		for name, rec := range map[string]*recordingShutdownDrainComponent{
+			"retention": retention,
+			"imports":   imports,
+			"archive":   archive,
+		} {
+			if !rec.called || rec.ctxErr != nil || !rec.hasDL || rec.remain < 500*time.Millisecond {
+				t.Fatalf("%s did not receive fresh bounded drain context: called=%t err=%v hasDL=%t remain=%v",
+					name, rec.called, rec.ctxErr, rec.hasDL, rec.remain)
+			}
+		}
+	})
+}
+
+func TestUpgradeCanonicalWaitTracksIngressLoopAndPluginCapabilityClose(t *testing.T) {
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+
+	ingressSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPut {
+			raw, _ := io.ReadAll(r.Body)
+			_, _ = w.Write(raw)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer ingressSrv.Close()
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", ingressSrv.URL)
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "https://manager.test")
+
+	st, cfg, _ := seedCompletedManagedUpgradeStore(t, "/console", "/inference")
+	serverApp := httpapi.New(cfg, st, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var canonical *upgradeCanonicalServer
+	if err := attachCompletedUpgradeRouting(ctx, cfg, st, serverApp, nil, upgradeCanonicalDependencies{
+		CanonicalOut: &canonical,
+	}); err != nil {
+		t.Fatalf("attachCompletedUpgradeRouting: %v", err)
+	}
+	if canonical == nil || canonical.driver == nil || canonical.pluginCapability == nil {
+		t.Fatalf("expected non-nil canonical server, driver, and pluginCapability: %+v", canonical)
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		canonical.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		t.Fatal("canonical.Wait() returned while ctx was active and reconcileIngressLoop/pluginCapability goroutines were running")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case <-waitDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("canonical.Wait() did not return after ctx cancellation")
+	}
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (r *trackingReadCloser) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+func TestFreshApplicationServeHTTPRestoresOriginalBodyBeforeReturn(t *testing.T) {
+	paths := legacypreflight.DefaultPaths(filepath.Join(t.TempDir(), "manager.sqlite"))
+	paths.Config = filepath.Join(filepath.Dir(paths.Database), "config.json")
+	opened, err := fresh.Open(t.Context(), paths, fresh.OpenOptions{
+		Initialize: true,
+		AdminKey:   strategyTestAdmin,
+	})
+	if err != nil {
+		t.Fatalf("fresh.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = opened.Close() })
+
+	app := newFreshApplication(opened, config.Config{DBPath: paths.Database}, nil)
+	t.Cleanup(app.Close)
+
+	origBody := &trackingReadCloser{Reader: strings.NewReader("unread-payload")}
+	req := httptest.NewRequest(http.MethodPost, "/unrelated", origBody)
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+
+	if req.Body != origBody {
+		t.Fatalf("ServeHTTP did not restore original r.Body before returning: got %T, want *trackingReadCloser", req.Body)
+	}
+	if !origBody.closed.Load() {
+		t.Fatal("ServeHTTP did not close wrapped body before returning")
+	}
+}
+
+func TestFreshStartupLogLimitsRetriesAndRedactsErrors(t *testing.T) {
+	var buf bytes.Buffer
+	diag := freshStartupLog{logger: log.New(&buf, "", 0)}
+	now := time.Unix(0, 0)
+	diag.recovered(now) // No preceding failure: ordinary initialization stays silent.
+	diag.failed(now, errors.Join(errors.New("private input"), sqliterepo.ErrInspectionSourceChanged))
+	diag.failed(now.Add(14*time.Second), os.ErrPermission)
+	diag.failed(now.Add(15*time.Second), fmt.Errorf("private input: %w", fresh.ErrStoreLockedInProgress))
+	diag.failed(now.Add(30*time.Second), errors.New("private input"))
+	diag.recovered(now.Add(31*time.Second))
+	want := "[startup] Fresh admission waiting reason=source_changed failures=1 elapsed=0s\n" +
+		"[startup] Fresh admission waiting reason=locked failures=3 elapsed=15s\n" +
+		"[startup] Fresh admission waiting reason=other failures=4 elapsed=30s\n" +
+		"[startup] Fresh admission recovered failures=4 elapsed=31s\n"
+	if buf.String() != want {
+		t.Fatalf("unexpected startup diagnostics: %q", buf.String())
+	}
+}
+
+func TestAwaitFreshStoreShutdownStopsPollingDrainsHandlerBeforeOpenedClose(t *testing.T) {
+	type shutdownMode int
+	const (
+		modeContextCancel shutdownMode = iota
+		modeServerExitWithoutParentCancel
+		modeDirectStopAwait
+	)
+	runCase := func(t *testing.T, mode shutdownMode) {
+		t.Helper()
+		dbDir := t.TempDir()
+		paths := legacypreflight.DefaultPaths(filepath.Join(dbDir, "manager.sqlite"))
+		paths.Config = filepath.Join(dbDir, "config.json")
+
+		startupHandler := newStartupHTTPHandler(bootstrapdiscovery.Unavailable())
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		server := &http.Server{Handler: startupHandler}
+		defer func() { _ = server.Close() }()
+		serverResult := make(chan error, 1)
+		if mode == modeServerExitWithoutParentCancel {
+			go func() { _ = server.Serve(ln) }()
+		} else {
+			go serveHTTPServer(server, ln, stop, serverResult)
+		}
+
+		cfg := config.Config{DBPath: paths.Database}
+		await := startFreshStoreAwaiterWithInterval(ctx, cfg, paths, startupHandler, 10*time.Millisecond, nil)
+		defer await.Close()
+
+		initOpened, err := fresh.Open(ctx, paths, fresh.OpenOptions{
+			Initialize: true,
+			AdminKey:   strategyTestAdmin,
+		})
+		if err != nil {
+			t.Fatalf("fresh.Open initialize: %v", err)
+		}
+		if err := initOpened.Close(); err != nil {
+			t.Fatalf("initOpened.Close: %v", err)
+		}
+
+		var (
+			app    *freshApplication
+			opened *fresh.Opened
+		)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if target := startupHandler.fresh.Load(); target != nil {
+				if candidate, ok := target.handler.(*freshApplication); ok {
+					await.mu.Lock()
+					admitted := await.opened
+					await.mu.Unlock()
+					if admitted != nil {
+						app = candidate
+						opened = admitted
+						break
+					}
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if app == nil || opened == nil {
+			t.Fatal("startFreshStoreAwaiter did not admit initialized Fresh store")
+		}
+
+		workerStarted := make(chan struct{})
+		releaseWorker := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseWorker) }) }
+		defer release()
+		var workerFinished atomic.Bool
+		if !app.launchBackground(func() {
+			close(workerStarted)
+			<-releaseWorker
+			workerFinished.Store(true)
+		}) {
+			t.Fatal("failed to launch fresh background worker")
+		}
+		<-workerStarted
+
+		var (
+			orderMu        sync.Mutex
+			order          []string
+			handlerEntered = make(chan struct{})
+			openedCloseHit = make(chan struct{})
+		)
+		record := func(step string) {
+			orderMu.Lock()
+			order = append(order, step)
+			orderMu.Unlock()
+		}
+		app.afterCloseMarked = func() {
+			select {
+			case <-await.done:
+			default:
+				t.Error("polling goroutine was still active when handler.Close started")
+			}
+			record("handler_close_entered")
+			close(handlerEntered)
+		}
+		opened.BeforeClose(func() {
+			if !workerFinished.Load() {
+				t.Error("opened.Close started before freshApplication drained background worker")
+			}
+			record("opened_close_entered")
+			close(openedCloseHit)
+		})
+
+		shutdownDone := make(chan struct{})
+		go func() {
+			defer close(shutdownDone)
+			if mode == modeDirectStopAwait {
+				await.Close()
+			} else {
+				waitForFreshShutdown(ctx, server, serverResult, startupHandler, await, nil)
+			}
+		}()
+		switch mode {
+		case modeContextCancel:
+			stop()
+		case modeServerExitWithoutParentCancel:
+			serverResult <- http.ErrServerClosed
+		}
+
+		select {
+		case <-handlerEntered:
+		case <-time.After(3 * time.Second):
+			release()
+			t.Fatal("handler.Close did not enter during shutdown")
+		}
+
+		select {
+		case <-openedCloseHit:
+			release()
+			t.Fatal("opened.Close ran before handler.Close completed")
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		release()
+		select {
+		case <-shutdownDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("shutdown did not complete after releasing worker")
+		}
+
+		orderMu.Lock()
+		gotOrder := strings.Join(order, ",")
+		orderMu.Unlock()
+		if gotOrder != "handler_close_entered,opened_close_entered" {
+			t.Fatalf("shutdown order = %q, want %q", gotOrder, "handler_close_entered,opened_close_entered")
+		}
+		if !workerFinished.Load() {
+			t.Fatal("background worker did not finish before shutdown completed")
+		}
+	}
+
+	t.Run("waitForFreshShutdown_context_cancel", func(t *testing.T) {
+		runCase(t, modeContextCancel)
+	})
+	t.Run("waitForFreshShutdown_server_exit_without_parent_cancel", func(t *testing.T) {
+		runCase(t, modeServerExitWithoutParentCancel)
+	})
+	t.Run("await.Close", func(t *testing.T) {
+		runCase(t, modeDirectStopAwait)
+	})
+}
+
+func TestServerProductCompleteProbeReflectsLiveSetupAuthority(t *testing.T) {
+	ctx := context.Background()
+
+	if complete, err := newServerProductCompleteProbe(nil)(ctx); err == nil || complete {
+		t.Fatalf("nil serverApp probe = (%v, %v), want (false, err)", complete, err)
+	}
+
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "manager.sqlite")
+	dataKeyPath := filepath.Join(dataDir, "data.key")
+	rawKey, dataKeyCreated, err := security.LoadOrCreateDataKey("", dataKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	protector, err := security.NewProtector(rawKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(dbPath, protector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.SaveBootstrapState(ctx, store.BootstrapState{
+		Version:            1,
+		Status:             "needs_setup",
+		AdminReady:         true,
+		ProjectInitialized: false,
+		DataKeyReady:       true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{
+		DataDir:      dataDir,
+		DBPath:       dbPath,
+		DataKeyPath:  dataKeyPath,
+		AdminKey:     "cmp_admin_LiveProbeAuthorityTest_987654",
+		Queue:        "cpa:usage:events",
+		PopSide:      "left",
+		BatchSize:    100,
+		PollInterval: 500 * time.Millisecond,
+		QueryLimit:   50000,
+	}
+	bootstrapResult, err := bootstrapservice.Run(ctx, cfg, db, dataKeyCreated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bootstrapResult.State.AdminReady || bootstrapResult.State.ProjectInitialized {
+		t.Fatalf("unexpected initial bootstrap state: %+v", bootstrapResult.State)
+	}
+
+	const activeArtifact = model.RuntimeArtifactID("sha256:1111111111111111111111111111111111111111111111111111111111111111")
+	mockRT := &upgradeCPAUpdateMockRuntime{}
+	mockRT.setStatus(model.RuntimeObservedStatus{
+		Identity:           "runtime-live-probe",
+		Generation:         1,
+		ProtocolVersion:    "v1",
+		State:              model.RuntimeStateReady,
+		CPAObservedVersion: "8.3.3",
+		ActiveGatewayArtifact: &model.ActiveGatewayArtifact{
+			Engine:     "cpa",
+			ArtifactID: activeArtifact,
+			Version:    "8.3.3",
+		},
+		Capabilities: model.RuntimeCapabilities{
+			model.RuntimeCapabilityPrepareUpdate,
+			model.RuntimeCapabilityActivateUpdate,
+		},
+	})
+
+	serverApp := httpapi.New(cfg, db, collector.NewManager(cfg, db))
+	probe := newServerProductCompleteProbe(serverApp)
+	updateSvc := cpaupdateservice.New(db, mockRT, model.RuntimeModeEmbedded).WithProductCompleteProbe(probe)
+	serverApp.AppContext().CPAUpdateService = updateSvc
+
+	now := time.Now().UTC()
+	seedBytes := []byte(`{"schema_version":1,"last_attempt_at":"` + now.Format(time.RFC3339Nano) + `","last_success_at":"` + now.Format(time.RFC3339Nano) + `","target_version":"8.3.7"}`)
+	if err := db.SaveCPAUpdateCheck(ctx, seedBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	infoBefore, err := serverApp.AppContext().SetupService.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !infoBefore.AdminReady || infoBefore.ProjectInitialized || !infoBefore.SetupRequired {
+		t.Fatalf("unexpected pre-setup Info(): %+v", infoBefore)
+	}
+	if complete, err := probe(ctx); err != nil || complete {
+		t.Fatalf("pre-setup probe = (%v, %v), want (false, nil)", complete, err)
+	}
+	statusBefore, err := updateSvc.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statusBefore.State != cpaupdateservice.StateUpdateAvailable || statusBefore.Actionable {
+		t.Fatalf("pre-setup CPAUpdateService.Status = %+v, want update_available with Actionable=false", statusBefore)
+	}
+	prepReq := cpaupdateservice.MutationRequest{
+		RequestID:                "live-setup-probe-req",
+		TargetVersion:            "8.3.7",
+		ExpectedActiveArtifactID: activeArtifact,
+	}
+	if _, err := updateSvc.Prepare(ctx, prepReq); err == nil {
+		t.Fatal("Prepare succeeded while SetupRequired=true")
+	} else if kind, code, ok := cpaupdateservice.MutationErrorDetails(err); !ok || kind != cpaupdateservice.MutationErrorConflict || code != "product_incomplete" {
+		t.Fatalf("pre-setup Prepare error = (%v, %q, %q), want conflict/product_incomplete", err, kind, code)
+	}
+	if mockRT.prepareCalls.Load() != 0 {
+		t.Fatalf("pre-setup Prepare invoked runtime %d times, want 0", mockRT.prepareCalls.Load())
+	}
+
+	const mgmtKey = "cpa-mgmt-key-live-probe"
+	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+mgmtKey {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-CPA-Version", "v8.1.29")
+		if r.Method == http.MethodGet {
+			switch r.URL.Path {
+			case "/v8/management/config", "/v0/management/config":
+				_, _ = w.Write([]byte(`{"config-version":8}`))
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer cpaSrv.Close()
+
+	monitoringDisabled := false
+	if _, err := serverApp.AppContext().SetupService.Setup(ctx, setupservice.Request{
+		CPAUpstreamURL:           cpaSrv.URL,
+		CPAManagementKey:         mgmtKey,
+		RequestMonitoringEnabled: &monitoringDisabled,
+	}, ""); err != nil {
+		t.Fatalf("SetupService.Setup failed: %v", err)
+	}
+
+	if complete, err := probe(ctx); err != nil || !complete {
+		t.Fatalf("post-setup probe = (%v, %v), want (true, nil)", complete, err)
+	}
+	statusAfter, err := updateSvc.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statusAfter.State != cpaupdateservice.StateUpdateAvailable || !statusAfter.Actionable {
+		t.Fatalf("post-setup CPAUpdateService.Status = %+v, want Actionable=true", statusAfter)
+	}
+	prepRes, err := updateSvc.Prepare(ctx, prepReq)
+	if err != nil || prepRes.State != string(model.RuntimeOperationSucceeded) {
+		t.Fatalf("post-setup Prepare = (%+v, %v), want succeeded", prepRes, err)
+	}
+	if mockRT.prepareCalls.Load() != 1 {
+		t.Fatalf("post-setup Prepare calls = %d, want 1", mockRT.prepareCalls.Load())
+	}
 }

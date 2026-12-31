@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -861,6 +862,80 @@ func TestModelPriceUnusedStructuralChangesAllowedWithoutRetainedProjectionAndAdv
 	if sState2.Status != "ready" || sState2.StructureRevision != emptyFullRev {
 		t.Fatalf("sState2 = %#v, want ready at %q", sState2, emptyFullRev)
 	}
+
+	t.Run("upsert synced preserves used manual model with conflicting tiers alongside unused model in state C", func(t *testing.T) {
+		ctx3, st3, rawDB3 := openStoreTestFixture(t)
+		manualPrices := map[string]model.ModelPrice{
+			"model-a": {
+				Prompt:           10.0,
+				Completion:       20.0,
+				PromptConfigured: true,
+				Source:           "manual",
+				ContextTiers: []model.ModelPriceContextTier{
+					{ThresholdTokens: 50_000, Prompt: 15.0, PromptConfigured: true},
+				},
+			},
+		}
+		if err := st3.ModelPrices.ReplaceAll(ctx3, manualPrices); err != nil {
+			t.Fatalf("ReplaceAll manual seed: %v", err)
+		}
+		if _, err := st3.UsageEvents.InsertBatch(ctx3, []usage.Event{
+			{
+				EventHash:      testEventHash("hash-manual-state-c"),
+				TimestampMS:    3_600_001,
+				Timestamp:      "2026-01-01T01:00:00Z",
+				Model:          "model-a",
+				RequestedModel: "model-a",
+				InputTokens:    100,
+				OutputTokens:   50,
+				TotalTokens:    150,
+				CreatedAtMS:    3_600_001,
+			},
+		}); err != nil {
+			t.Fatalf("InsertBatch st3: %v", err)
+		}
+		catchUpCorePricingAndStats(t, ctx3, st3)
+		archiveAndDeleteEventWithoutRetainedProjection(t, rawDB3, 1, testEventHash("hash-manual-state-c"), 3_600_001)
+
+		syncRes, err := st3.ModelPrices.UpsertSynced(ctx3, map[string]model.ModelPrice{
+			"model-a": {
+				Prompt:     5.0,
+				Completion: 10.0,
+				Source:     "sync",
+				ContextTiers: []model.ModelPriceContextTier{
+					{ThresholdTokens: 200_000, Prompt: 9.0, PromptConfigured: true},
+				},
+			},
+			"unused-synced": {Prompt: 3.0, Completion: 4.0, Source: "sync"},
+		})
+		if err != nil {
+			t.Fatalf("UpsertSynced with used manual model and new unused model: %v", err)
+		}
+		if syncRes.Imported != 1 || !slices.Equal(syncRes.Preserved, []string{"model-a"}) {
+			t.Fatalf("unexpected syncRes = %+v", syncRes)
+		}
+		persisted, err := st3.ModelPrices.LoadAll(ctx3)
+		if err != nil {
+			t.Fatalf("LoadAll: %v", err)
+		}
+		manualAfter := persisted["model-a"]
+		if manualAfter.Prompt != 10.0 || manualAfter.Completion != 20.0 || manualAfter.Source != "manual" ||
+			len(manualAfter.ContextTiers) != 1 || manualAfter.ContextTiers[0].ThresholdTokens != 50_000 {
+			t.Fatalf("manual model altered: %+v", manualAfter)
+		}
+		if _, ok := persisted["unused-synced"]; !ok {
+			t.Fatal("expected unused-synced to be imported")
+		}
+		wantRev := usageidentity.PricingStructureRevision(model.ModelPriceStructureRevision(persisted))
+		pState3, _ := st3.UsagePricingState(ctx3)
+		sState3, _ := st3.UsageMonitoringState(ctx3, usagemonitoring.StatsRollupName)
+		if pState3.Status != "ready" || pState3.StructureRevision != wantRev || pState3.CoverageEventID != 1 {
+			t.Fatalf("pState3 = %#v, want ready at %q cov=1", pState3, wantRev)
+		}
+		if sState3.Status != "ready" || sState3.StructureRevision != wantRev || sState3.CoverageEventID != 1 {
+			t.Fatalf("sState3 = %#v, want ready at %q cov=1", sState3, wantRev)
+		}
+	})
 }
 
 func TestModelPriceUsedModelRejectedWithoutRetainedProjectionAcrossAllLookupPaths(t *testing.T) {
@@ -1001,18 +1076,18 @@ func TestModelPriceUnusedChangeSkipsRebuildAndPricesFutureEvents(t *testing.T) {
 			}
 			if _, err := st.UsageEvents.InsertBatch(ctx, []usage.Event{
 				{
-					EventHash:             testEventHash("ev-a-1"),
-					TimestampMS:           3_600_001,
-					Timestamp:             "2026-01-01T01:00:00Z",
-					Provider:              "codex",
-					AuthFileSnapshot:      "auth-a.json",
-					AuthIndex:             "idx-a",
-					Model:                 "model-a",
-					RequestedModel:        "model-a",
-					InputTokens:           1_000_000,
-					OutputTokens:          500_000,
-					TotalTokens:           1_500_000,
-					CreatedAtMS:           3_600_001,
+					EventHash:        testEventHash("ev-a-1"),
+					TimestampMS:      3_600_001,
+					Timestamp:        "2026-01-01T01:00:00Z",
+					Provider:         "codex",
+					AuthFileSnapshot: "auth-a.json",
+					AuthIndex:        "idx-a",
+					Model:            "model-a",
+					RequestedModel:   "model-a",
+					InputTokens:      1_000_000,
+					OutputTokens:     500_000,
+					TotalTokens:      1_500_000,
+					CreatedAtMS:      3_600_001,
 				},
 			}); err != nil {
 				t.Fatalf("InsertBatch model-a: %v", err)

@@ -2,13 +2,13 @@ import type { TFunction } from 'i18next';
 import { describe, expect, it } from 'vitest';
 import type { CodexQuotaState } from '@/types';
 import { buildCodexQuotaWindowInfos, CODEX_SPARK_MODEL_ID } from '@/utils/quota/codexQuota';
+import { AntigravityValidationError } from '@/utils/antigravityErrorLinks';
 import {
   ANTIGRAVITY_CONFIG,
   buildObservedCodexQuotaState,
   buildQuotaFailureState,
   CLAUDE_CONFIG,
   CODEX_CONFIG,
-  DEVIN_CONFIG,
   getCodexQuotaStoreKey,
   KIMI_CONFIG,
   getSortedCodexResetCreditExpiries,
@@ -48,14 +48,7 @@ describe('getCodexQuotaStoreKey', () => {
       provider: 'claude',
       authIndex: 'auth-1',
     };
-    const configs = [
-      CLAUDE_CONFIG,
-      ANTIGRAVITY_CONFIG,
-      CODEX_CONFIG,
-      DEVIN_CONFIG,
-      KIMI_CONFIG,
-      XAI_CONFIG,
-    ];
+    const configs = [CLAUDE_CONFIG, ANTIGRAVITY_CONFIG, CODEX_CONFIG, KIMI_CONFIG, XAI_CONFIG];
 
     configs.forEach((config) => {
       expect(config.getStoreKey?.(file)).toBe('shared.json::auth-1');
@@ -164,7 +157,7 @@ describe('getCodexQuotaStoreKey', () => {
       expect(nextState.resetCreditsDetailStale).toBe(true);
     });
 
-    it('clears credits and detail evidence when full refresh receives count=0 without credits', () => {
+    it('clears displayed credits but preserves historical detail evidence when a newer dedicated count-only observation reports zero', () => {
       const currentState: CodexQuotaState = {
         status: 'success',
         windows: [],
@@ -195,7 +188,7 @@ describe('getCodexQuotaStoreKey', () => {
       expect(nextState.rateLimitResetCreditsAvailableCount).toBe(0);
       expect(nextState.resetCreditsCountEvidenceAtMs).toBe(2_000);
       expect(nextState.rateLimitResetCredits).toEqual([]);
-      expect(nextState.resetCreditsDetailEvidenceAtMs).toBeNull();
+      expect(nextState.resetCreditsDetailEvidenceAtMs).toBe(1_000);
       expect(nextState.resetCreditsDetailStale).toBe(false);
     });
 
@@ -332,63 +325,87 @@ describe('getSortedCodexResetCreditExpiries', () => {
     ]);
   });
 
-  it('rejects missing/empty ids and applies deterministic FEFO tie-breakers while preserving metadata', () => {
+  it('rejects missing/empty ids without fabricating index, breaks ties by grantedAt then code-point id, and preserves metadata', () => {
+    const nowMs = new Date('2026-07-18T00:00:00Z').getTime();
     const expiries = getSortedCodexResetCreditExpiries(
       [
         {
-          id: '   ',
+          id: '',
           status: 'available',
           grantedAt: '2026-06-01T00:00:00Z',
-          expiresAt: '2026-07-18T08:00:00Z',
-        },
-        {
-          id: 'missing-granted',
-          status: 'available',
-          grantedAt: '',
           expiresAt: '2026-07-19T00:00:00Z',
         },
         {
-          id: 'a-id',
+          id: 'cr_b',
+          resetType: 'codex_rate_limits',
           status: 'available',
           grantedAt: '2026-06-10T00:00:00Z',
-          expiresAt: '2026-07-19T00:00:00Z',
-          title: 'Second code-point',
-          description: 'Desc a',
-        },
-        {
-          id: 'B-id',
-          status: 'available',
-          grantedAt: '2026-06-10T00:00:00Z',
-          expiresAt: '2026-07-19T00:00:00Z',
-          title: 'First code-point',
+          expiresAt: '2026-07-20T00:00:00Z',
+          title: 'Card B',
           description: 'Desc B',
         },
         {
-          id: 'earlier-granted',
+          id: 'cr_A',
+          resetType: 'codex_rate_limits',
           status: 'available',
-          grantedAt: '2026-06-01T00:00:00Z',
-          expiresAt: '2026-07-19T00:00:00Z',
+          grantedAt: '2026-06-10T00:00:00Z',
+          expiresAt: '2026-07-20T00:00:00Z',
+          title: 'Card A',
         },
         {
-          id: 'bad-granted',
+          id: 'cr_no_grant',
+          resetType: 'codex_rate_limits',
+          status: 'available',
+          grantedAt: '',
+          expiresAt: '2026-07-20T00:00:00Z',
+        },
+        {
+          id: 'cr_earlier_grant',
+          resetType: 'codex_rate_limits',
+          status: 'available',
+          grantedAt: '2026-06-05T00:00:00Z',
+          expiresAt: '2026-07-20T00:00:00Z',
+        },
+        {
+          id: 'cr_bad_grant',
+          resetType: 'codex_rate_limits',
           status: 'available',
           grantedAt: 'not-a-date',
-          expiresAt: '2026-07-19T00:00:00Z',
+          expiresAt: '2026-07-20T00:00:00Z',
+        },
+        {
+          id: 'cr_conflict',
+          resetType: 'codex_rate_limits',
+          status: 'available',
+          grantedAt: '2026-06-01T00:00:00Z',
+          expiresAt: '2026-07-20T00:00:00Z',
+        },
+        {
+          id: 'cr_conflict',
+          resetType: 'codex_rate_limits',
+          status: 'available',
+          grantedAt: '2026-06-02T00:00:00Z',
+          expiresAt: '2026-07-21T00:00:00Z',
         },
       ],
-      new Date('2026-07-18T00:00:00Z').getTime()
+      nowMs
     );
 
     expect(expiries.map((item) => item.id)).toEqual([
-      'earlier-granted',
-      'B-id',
-      'a-id',
-      'missing-granted',
+      'cr_earlier_grant',
+      'cr_A',
+      'cr_b',
+      'cr_no_grant',
     ]);
     expect(expiries[1]).toMatchObject({
-      id: 'B-id',
+      id: 'cr_A',
       grantedAtMs: Date.parse('2026-06-10T00:00:00Z'),
-      title: 'First code-point',
+      title: 'Card A',
+      description: null,
+    });
+    expect(expiries[2]).toMatchObject({
+      id: 'cr_b',
+      title: 'Card B',
       description: 'Desc B',
     });
     expect(expiries[3]?.grantedAtMs).toBeNull();
@@ -1701,57 +1718,36 @@ describe('Codex plan precedence', () => {
       },
     ]);
   });
-});
 
-describe('DEVIN_CONFIG', () => {
-  it('correctly builds loading, success, and error states', () => {
-    const file = { name: 'devin.json', type: 'devin', authIndex: 'd-1' };
-
-    const loading = DEVIN_CONFIG.buildLoadingState(file);
-    expect(loading).toMatchObject({
-      status: 'loading',
-      windows: [],
-      observedAtMs: null,
-      plan: null,
-      planStartMs: null,
-      planEndMs: null,
-      authFileKey: 'devin.json::d-1',
-    });
-
-    const success = DEVIN_CONFIG.buildSuccessState(
-      {
-        windows: [
-          { id: 'daily', remainingPercent: 50, resetAtMs: 1726000000000, periodHours: 24 },
-          { id: 'weekly', remainingPercent: 80, resetAtMs: 1726500000000, periodHours: 168 },
-        ],
-        observedAtMs: 1726000000100,
-        plan: 'Team',
-        planStartMs: 1725000000000,
-        planEndMs: 1727000000000,
-      },
-      file
+  it('stores Antigravity validation metadata on failure and clears stale validation on subsequent non-validation errors', () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=abc';
+    const validationErr = new AntigravityValidationError(
+      'Verify your account to continue.',
+      verifyUrl,
+      'validation'
     );
-    expect(success).toMatchObject({
-      status: 'success',
-      plan: 'Team',
-      planStartMs: 1725000000000,
-      planEndMs: 1727000000000,
-      windows: [
-        { id: 'daily', remainingPercent: 50 },
-        { id: 'weekly', remainingPercent: 80 },
-      ],
-      fetchedAtMs: 1726000000100,
-      authFileKey: 'devin.json::d-1',
-    });
 
-    const error = DEVIN_CONFIG.buildErrorState('quota failed', 429, file);
-    expect(error).toMatchObject({
-      status: 'error',
-      windows: [],
-      error: 'quota failed',
-      errorStatus: 429,
-      authFileKey: 'devin.json::d-1',
-    });
+    const initialError = buildQuotaFailureState(
+      ANTIGRAVITY_CONFIG,
+      validationErr.message,
+      validationErr.status,
+      { name: 'ag.json', type: 'antigravity' },
+      undefined,
+      1_700_000_000_000,
+      validationErr
+    );
+    expect(initialError.validation).toEqual({ url: verifyUrl, kind: 'validation' });
+
+    const subsequentError = buildQuotaFailureState(
+      ANTIGRAVITY_CONFIG,
+      'Request timed out',
+      504,
+      { name: 'ag.json', type: 'antigravity' },
+      initialError,
+      1_700_000_060_000,
+      new Error('Request timed out')
+    );
+    expect(subsequentError.error).toBe('Request timed out');
+    expect(subsequentError.validation).toBeUndefined();
   });
 });
-

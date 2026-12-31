@@ -6,7 +6,7 @@ import {
   isKeyDisambiguatedLabel,
   isProviderLikeMonitoringLabel,
   isRedundantMonitoringLabel,
-} from '@/features/monitoring/model/sourceDisplay';
+} from '@/entities/monitoring';
 import { isOpaqueUsageSourceId } from '@/utils/usage';
 
 const hasReadableRealtimeValue = (value: string | null | undefined) => {
@@ -29,18 +29,7 @@ export const buildRealtimeSourceDisplay = (
     | 'source'
     | 'sourceMasked'
   > &
-    Partial<
-      Pick<
-        MonitoringEventRow,
-        | 'clientIp'
-        | 'userAgent'
-        | 'xForwardedFor'
-        | 'sessionId'
-        | 'parentSessionId'
-        | 'generate'
-        | 'stream'
-      >
-    >,
+    Partial<Pick<MonitoringEventRow, 'clientIp' | 'userAgent' | 'xForwardedFor'>>,
   t: TFunction,
   accountDisplayMode: AccountDisplayMode = 'masked'
 ) => {
@@ -48,10 +37,10 @@ export const buildRealtimeSourceDisplay = (
   const provider = hasReadableRealtimeValue(row.provider) ? row.provider.trim() : '';
   const host = hasReadableRealtimeValue(row.channelHost) ? row.channelHost.trim() : '';
   const fullAccount = firstReadable(row.account, row.authLabel, row.accountMasked);
-  const maskedAccount = firstReadable(row.accountMasked, row.authLabel, row.account);
+  const maskedAccount = firstReadable(row.accountMasked);
   const account = accountDisplayMode === 'full' ? fullAccount : maskedAccount;
   const fullSource = firstReadable(row.source, row.account, row.authLabel, row.sourceMasked);
-  const maskedSource = firstReadable(row.sourceMasked, row.accountMasked, row.authLabel, row.source);
+  const maskedSource = firstReadable(row.sourceMasked, row.accountMasked);
   const source = accountDisplayMode === 'full' ? fullSource : maskedSource;
   const nonGenericChannel =
     channel && !isProviderLikeMonitoringLabel(channel, provider) ? channel : '';
@@ -59,6 +48,7 @@ export const buildRealtimeSourceDisplay = (
     source && !isProviderLikeMonitoringLabel(source, provider) ? source : '';
   const readableNonGenericSource =
     nonGenericSource && !isOpaqueUsageSourceId(nonGenericSource) ? nonGenericSource : '';
+  const readableSource = source && !isOpaqueUsageSourceId(source) ? source : '';
   const readableAccount = account && !isOpaqueUsageSourceId(account) ? account : '';
   const keyDisambiguatedSource =
     readableNonGenericSource &&
@@ -69,11 +59,11 @@ export const buildRealtimeSourceDisplay = (
       : '';
   const opaqueSource = isOpaqueUsageSourceId(source)
     ? source
-    : isOpaqueUsageSourceId(row.source)
-    ? row.source
-    : isOpaqueUsageSourceId(account)
-    ? account
-    : '';
+    : accountDisplayMode === 'full' && isOpaqueUsageSourceId(row.source)
+      ? row.source
+      : isOpaqueUsageSourceId(account)
+        ? account
+        : '';
   const primary =
     firstReadable(
       keyDisambiguatedSource,
@@ -91,7 +81,7 @@ export const buildRealtimeSourceDisplay = (
     : [
         { value: host, label: t('monitoring.column_host') },
         { value: readableAccount, label: '' },
-        { value: readableNonGenericSource, label: t('monitoring.source') },
+        { value: readableSource, label: t('monitoring.source') },
         { value: opaqueSource, label: t('monitoring.source') },
       ].find(
         (candidate) =>
@@ -104,12 +94,6 @@ export const buildRealtimeSourceDisplay = (
   const clientIp = row.clientIp?.trim() || '';
   const xForwardedFor = row.xForwardedFor?.trim() || '';
   const userAgent = row.userAgent?.trim() || '';
-  const sessionId = row.sessionId?.trim() || '';
-  const parentSessionId = row.parentSessionId?.trim() || '';
-  const generateText =
-    typeof row.generate === 'boolean' ? t(row.generate ? 'common.yes' : 'common.no') : '';
-  const streamText =
-    typeof row.stream === 'boolean' ? t(row.stream ? 'common.yes' : 'common.no') : '';
   const requestMetadata =
     accountDisplayMode === 'full'
       ? [
@@ -122,18 +106,6 @@ export const buildRealtimeSourceDisplay = (
           hasReadableRealtimeValue(userAgent)
             ? `${t('monitoring.user_agent')}: ${userAgent}`
             : '',
-          hasReadableRealtimeValue(sessionId)
-            ? `${t('monitoring.session_id')}: ${sessionId}`
-            : '',
-          hasReadableRealtimeValue(parentSessionId)
-            ? `${t('monitoring.parent_session_id')}: ${parentSessionId}`
-            : '',
-          hasReadableRealtimeValue(generateText)
-            ? `${t('monitoring.generate')}: ${generateText}`
-            : '',
-          hasReadableRealtimeValue(streamText)
-            ? `${t('monitoring.stream')}: ${streamText}`
-            : '',
         ]
       : [];
   const requestMetadataTitle = requestMetadata.filter(hasReadableRealtimeValue).join('\n');
@@ -142,10 +114,8 @@ export const buildRealtimeSourceDisplay = (
       [
         primary,
         meta,
-        fullSource,
-        maskedSource,
-        fullAccount,
-        maskedAccount,
+        source,
+        account,
         host,
         provider,
         ...requestMetadata,

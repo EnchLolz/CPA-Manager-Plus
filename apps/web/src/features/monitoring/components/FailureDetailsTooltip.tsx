@@ -10,6 +10,9 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsRouteActive } from '@/router/routeActivity';
+import { ErrorActionLink } from '@/components/common/ErrorActionLink';
+import type { AntigravityErrorActionLink } from '@/utils/antigravityErrorLinks';
 import { IconCopy } from '@/components/ui/icons';
 import styles from './FailureDetailsTooltip.module.scss';
 
@@ -31,6 +34,7 @@ type FailureDetailsTooltipProps = {
   ariaLabel: string;
   statusText?: string;
   detailLines: string[];
+  actionLink?: AntigravityErrorActionLink | null;
   copyText: string;
   copyLabel: string;
   tooltipId?: string;
@@ -94,11 +98,13 @@ export function FailureDetailsTooltip({
   ariaLabel,
   statusText,
   detailLines,
+  actionLink,
   copyText,
   copyLabel,
   tooltipId,
   onCopy,
 }: FailureDetailsTooltipProps) {
+  const isRouteActive = useIsRouteActive();
   const generatedTooltipId = useId();
   const resolvedTooltipId = tooltipId ?? `${generatedTooltipId}-failure-tooltip`;
   const triggerRef = useRef<HTMLSpanElement | null>(null);
@@ -106,9 +112,12 @@ export function FailureDetailsTooltip({
   const closeTimerRef = useRef<number | null>(null);
   const rafRef = useRef<number | null>(null);
   const [open, setOpen] = useState(false);
+  if (!isRouteActive && open) {
+    setOpen(false);
+  }
   const [tooltipPosition, setTooltipPosition] = useState<TooltipPosition | null>(null);
   const isBrowser = typeof document !== 'undefined';
-
+  const effectiveOpen = open && isRouteActive;
   const clearCloseTimer = useCallback(() => {
     if (closeTimerRef.current === null || typeof window === 'undefined') return;
     window.clearTimeout(closeTimerRef.current);
@@ -134,11 +143,34 @@ export function FailureDetailsTooltip({
     });
   }, [updateTooltipPosition]);
 
+  const suppressNextFocusOpenRef = useRef(false);
+
+  const focusTriggerWithoutReopen = useCallback(() => {
+    suppressNextFocusOpenRef.current = true;
+    try {
+      triggerRef.current?.focus();
+    } finally {
+      suppressNextFocusOpenRef.current = false;
+    }
+  }, []);
   const showTooltip = useCallback(() => {
+    if (!isRouteActive) return;
     clearCloseTimer();
     updateTooltipPosition();
     setOpen(true);
-  }, [clearCloseTimer, updateTooltipPosition]);
+  }, [clearCloseTimer, isRouteActive, updateTooltipPosition]);
+
+  const handleTriggerFocus = useCallback(
+    (event: FocusEvent<HTMLSpanElement>) => {
+      if (event.target !== event.currentTarget) return;
+      if (suppressNextFocusOpenRef.current) {
+        suppressNextFocusOpenRef.current = false;
+        return;
+      }
+      showTooltip();
+    },
+    [showTooltip]
+  );
 
   const requestHideTooltip = useCallback(() => {
     clearCloseTimer();
@@ -166,11 +198,59 @@ export function FailureDetailsTooltip({
     [requestHideTooltip]
   );
 
-  const handleKeyDown = useCallback((event: KeyboardEvent<HTMLSpanElement>) => {
-    if (event.key !== 'Escape') return;
-    event.preventDefault();
-    setOpen(false);
+  const getTooltipFocusables = useCallback((): HTMLElement[] => {
+    if (!tooltipRef.current) return [];
+    return Array.from(
+      tooltipRef.current.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    );
   }, []);
+
+  const handleKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLSpanElement>) => {
+      if (event.target !== event.currentTarget) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setOpen(false);
+        return;
+      }
+      if (event.key === 'Tab' && !event.shiftKey && effectiveOpen) {
+        const focusables = getTooltipFocusables();
+        if (focusables.length > 0) {
+          event.preventDefault();
+          focusables[0].focus();
+        }
+      }
+    },
+    [effectiveOpen, getTooltipFocusables]
+  );
+
+  const handleTooltipKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLSpanElement>) => {
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setOpen(false);
+        focusTriggerWithoutReopen();
+        return;
+      }
+      if (event.key === 'Tab') {
+        const focusables = getTooltipFocusables();
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (event.shiftKey && event.target === first) {
+          event.preventDefault();
+          triggerRef.current?.focus();
+        } else if (!event.shiftKey && event.target === last) {
+          setOpen(false);
+          focusTriggerWithoutReopen();
+        }
+      }
+    },
+    [focusTriggerWithoutReopen, getTooltipFocusables]
+  );
 
   useEffect(() => {
     return () => {
@@ -183,7 +263,14 @@ export function FailureDetailsTooltip({
   }, [clearCloseTimer]);
 
   useEffect(() => {
-    if (!open || typeof window === 'undefined') return undefined;
+    if (!effectiveOpen || typeof window === 'undefined') {
+      clearCloseTimer();
+      if (rafRef.current !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      return undefined;
+    }
 
     scheduleTooltipPositionUpdate();
     window.addEventListener('resize', scheduleTooltipPositionUpdate);
@@ -205,13 +292,13 @@ export function FailureDetailsTooltip({
       window.removeEventListener('scroll', scheduleTooltipPositionUpdate, true);
       document.removeEventListener('pointerdown', handlePointerDown);
     };
-  }, [open, scheduleTooltipPositionUpdate]);
+  }, [clearCloseTimer, effectiveOpen, scheduleTooltipPositionUpdate]);
 
   const placement = tooltipPosition?.placement ?? 'below';
   const tooltipClassName = [
     styles.tooltip,
     placement === 'above' ? styles.tooltipAbove : styles.tooltipBelow,
-    open ? styles.tooltipOpen : '',
+    effectiveOpen ? styles.tooltipOpen : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -226,6 +313,7 @@ export function FailureDetailsTooltip({
       onMouseLeave={requestHideTooltip}
       onFocus={showTooltip}
       onBlur={handleBlur}
+      onKeyDown={handleTooltipKeyDown}
     >
       <button
         type="button"
@@ -246,6 +334,7 @@ export function FailureDetailsTooltip({
           {line}
         </span>
       ))}
+      {actionLink ? <ErrorActionLink link={actionLink} variant="tooltip" /> : null}
     </span>
   );
 
@@ -256,17 +345,17 @@ export function FailureDetailsTooltip({
       tabIndex={0}
       aria-describedby={resolvedTooltipId}
       aria-label={ariaLabel}
-      aria-expanded={open}
+      aria-expanded={effectiveOpen}
       onMouseEnter={showTooltip}
       onMouseLeave={requestHideTooltip}
-      onFocus={showTooltip}
+      onFocus={handleTriggerFocus}
       onBlur={handleBlur}
       onClick={showTooltip}
       onKeyDown={handleKeyDown}
     >
       {children}
       {!isBrowser ? tooltip : null}
-      {isBrowser && open ? createPortal(tooltip, document.body) : null}
+      {isBrowser && effectiveOpen ? createPortal(tooltip, document.body) : null}
     </span>
   );
 }

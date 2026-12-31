@@ -200,6 +200,7 @@ describe('classifyXaiProbe', () => {
     ).toBe('enable');
   });
 });
+
 describe('xAI HTTP 426 diagnostics and auth-header conflict helpers', () => {
   it('extracts required minimum version without confusing the rejected client version', () => {
     expect(

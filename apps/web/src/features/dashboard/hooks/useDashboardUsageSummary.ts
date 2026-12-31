@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useRequestMonitoringAvailability } from '@/hooks/useRequestMonitoringAvailability';
+import { useIsRouteActive } from '@/router/routeActivity';
 import { dashboardApi, type DashboardSummaryResponse } from '@/services/api/usageService';
+import {
+  DEFAULT_SWR_STALE_TIME_MS,
+  buildSwrScopeKey,
+  fetchSwr,
+  readSwrSnapshot,
+} from '@/services/cache/swrCache';
 import { useAuthStore } from '@/stores';
 
 const REFRESH_INTERVAL_MS = 60_000;
+const DASHBOARD_SUMMARY_QUERY_KEY = ['dashboard-summary'] as const;
 
 const getTodayStartMs = () => {
   const today = new Date();
@@ -27,81 +35,157 @@ export interface UseDashboardUsageSummaryReturn {
   failureSources: NonNullable<DashboardSummaryResponse['failure_sources']>;
   lastRefreshedAt: Date | null;
   serviceBase: string;
-  refresh: () => Promise<void>;
+  refresh: (force?: boolean) => Promise<void>;
 }
 
 export function useDashboardUsageSummary(): UseDashboardUsageSummaryReturn {
+  const isRouteActive = useIsRouteActive();
+  const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
   const availability = useRequestMonitoringAvailability();
-  const [summary, setSummary] = useState<DashboardSummaryResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
-  const [lastRefreshedAt, setLastRefreshedAt] = useState<Date | null>(null);
-  const requestIdRef = useRef(0);
-
   const enabled = availability.available && Boolean(availability.serviceBase);
   const serviceBase = availability.serviceBase;
+  const swrScopeKey = buildSwrScopeKey([apiBase, serviceBase, managementKey]);
+  const [initialSnapshot] = useState(() =>
+    enabled
+      ? readSwrSnapshot<DashboardSummaryResponse>(
+          swrScopeKey,
+          DASHBOARD_SUMMARY_QUERY_KEY,
+          DEFAULT_SWR_STALE_TIME_MS
+        )
+      : null
+  );
+  const [summary, setSummary] = useState<DashboardSummaryResponse | null>(
+    () => initialSnapshot?.data ?? null
+  );
+  const [loading, setLoading] = useState(() => (enabled ? !initialSnapshot : false));
+  const [error, setError] = useState('');
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<Date | null>(() =>
+    initialSnapshot ? new Date(initialSnapshot.updatedAt) : null
+  );
+  const requestIdRef = useRef(0);
 
   useLayoutEffect(() => {
     requestIdRef.current += 1;
-    setSummary(null);
-    setLastRefreshedAt(null);
-    setError('');
-    setLoading(enabled);
+    if (enabled) {
+      const snapshot = readSwrSnapshot<DashboardSummaryResponse>(
+        swrScopeKey,
+        DASHBOARD_SUMMARY_QUERY_KEY,
+        DEFAULT_SWR_STALE_TIME_MS
+      );
+      if (snapshot) {
+        setSummary(snapshot.data);
+        setLastRefreshedAt((current) =>
+          current && current.getTime() === snapshot.updatedAt
+            ? current
+            : new Date(snapshot.updatedAt)
+        );
+        setError('');
+        setLoading(false);
+      } else {
+        setSummary(null);
+        setLastRefreshedAt(null);
+        setError('');
+        setLoading(true);
+      }
+    } else {
+      setSummary(null);
+      setLastRefreshedAt(null);
+      setError('');
+      setLoading(false);
+    }
     return () => {
       requestIdRef.current += 1;
     };
-  }, [enabled, managementKey, serviceBase]);
+  }, [enabled, managementKey, serviceBase, swrScopeKey]);
 
-  const refresh = useCallback(async () => {
-    if (!enabled || !serviceBase) {
-      setSummary(null);
-      setLastRefreshedAt(null);
-      setLoading(false);
-      return;
-    }
-
-    const requestId = requestIdRef.current + 1;
-    requestIdRef.current = requestId;
-    setLoading(true);
-    setError('');
-
-    try {
-      const response = await dashboardApi.getSummary(serviceBase, managementKey, {
-        todayStartMs: getTodayStartMs(),
-        nowMs: Date.now(),
-        topModels: 5,
-        recentFailures: 5,
-      });
-      if (requestIdRef.current !== requestId) return;
-      setSummary(response);
-      setLastRefreshedAt(new Date());
-    } catch (err) {
-      if (requestIdRef.current !== requestId) return;
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (requestIdRef.current === requestId) {
+  const refresh = useCallback(
+    async (force = true) => {
+      if (!enabled || !serviceBase) {
+        setSummary(null);
+        setLastRefreshedAt(null);
         setLoading(false);
+        return;
       }
-    }
-  }, [enabled, managementKey, serviceBase]);
+
+      const snapshot = readSwrSnapshot<DashboardSummaryResponse>(
+        swrScopeKey,
+        DASHBOARD_SUMMARY_QUERY_KEY,
+        DEFAULT_SWR_STALE_TIME_MS
+      );
+      if (!force && snapshot && !snapshot.isStale) {
+        setSummary(snapshot.data);
+        setLastRefreshedAt((current) =>
+          current && current.getTime() === snapshot.updatedAt
+            ? current
+            : new Date(snapshot.updatedAt)
+        );
+        setError('');
+        setLoading(false);
+        return;
+      }
+
+      const hasExistingSummary = Boolean(snapshot);
+      const requestId = requestIdRef.current + 1;
+      requestIdRef.current = requestId;
+      if (force || !hasExistingSummary) {
+        setLoading(true);
+      }
+      setError('');
+
+      try {
+        const response = await fetchSwr(
+          swrScopeKey,
+          DASHBOARD_SUMMARY_QUERY_KEY,
+          () =>
+            dashboardApi.getSummary(serviceBase, managementKey, {
+              todayStartMs: getTodayStartMs(),
+              nowMs: Date.now(),
+              topModels: 5,
+              recentFailures: 5,
+            }),
+          {
+            forceRefresh: force,
+            staleTimeMs: DEFAULT_SWR_STALE_TIME_MS,
+            silent: false,
+          }
+        );
+        if (requestIdRef.current !== requestId) return;
+        const latestSnapshot = readSwrSnapshot<DashboardSummaryResponse>(
+          swrScopeKey,
+          DASHBOARD_SUMMARY_QUERY_KEY,
+          DEFAULT_SWR_STALE_TIME_MS
+        );
+        setSummary(response);
+        setLastRefreshedAt(new Date(latestSnapshot?.updatedAt ?? Date.now()));
+      } catch (err) {
+        if (requestIdRef.current !== requestId) return;
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (requestIdRef.current === requestId) {
+          setLoading(false);
+        }
+      }
+    },
+    [enabled, managementKey, serviceBase, swrScopeKey]
+  );
 
   useEffect(() => {
-    if (availability.checking) {
+    if (availability.checking || !isRouteActive) {
       return;
     }
-    void refresh();
-  }, [availability.checking, refresh]);
+    void refresh(false);
+  }, [availability.checking, isRouteActive, refresh]);
 
   useEffect(() => {
-    if (!enabled) {
+    if (!enabled || !isRouteActive) {
       return;
     }
     const timer = window.setInterval(() => {
-      void refresh();
+      void refresh(false);
     }, REFRESH_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [enabled, refresh]);
+  }, [enabled, isRouteActive, refresh]);
 
   return useMemo(
     () => ({

@@ -883,4 +883,23 @@ describe('ApiKeysCardEditor immediate CPA persistence', () => {
       editor.renderer.root.findByProps({ className: 'error-box' }).children.join('')
     ).toContain('source is dirty');
   });
+
+  it('renders hydrated masked online API keys cleanly without invoking writes', async () => {
+    const onPersistApiKeyMutation = vi.fn(async () => []);
+    const editor = mountEditor('cpamp_sk_…1111\nsk-…2222\nsk-…2222', {
+      onPersistApiKeyMutation,
+    });
+    await flush();
+
+    expect(
+      editor.renderer.root.findAllByProps({ className: 'emptyState' })
+    ).toHaveLength(0);
+    const rows = editor.renderer.root.findAllByProps({ className: 'item-row' });
+    expect(rows).toHaveLength(3);
+    const renderedKeys = editor.renderer.root
+      .findAllByProps({ className: 'item-subtitle' })
+      .map((node) => node.children.join(''));
+    expect(renderedKeys).toEqual(['cp******11', 'sk******22', 'sk******22']);
+    expect(onPersistApiKeyMutation).not.toHaveBeenCalled();
+  });
 });

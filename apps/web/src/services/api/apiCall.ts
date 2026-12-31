@@ -3,7 +3,7 @@
  */
 
 import type { AxiosRequestConfig } from 'axios';
-import { apiClient } from './client';
+import { v8FirstPost } from './v8Fallback';
 
 export interface ApiCallRequest {
   authIndex?: string;
@@ -116,7 +116,8 @@ export const apiCallApi = {
   ): Promise<ApiCallResult> => {
     const { proxyUrl, ...requestPayload } = payload;
     const trimmedProxyUrl = proxyUrl?.trim();
-    const response = await apiClient.post<Record<string, unknown>>(
+    const response = await v8FirstPost<Record<string, unknown>>(
+      '/requests/api-call',
       '/api-call',
       trimmedProxyUrl ? { ...requestPayload, proxy_url: trimmedProxyUrl } : requestPayload,
       config

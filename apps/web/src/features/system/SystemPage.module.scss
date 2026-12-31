@@ -5,7 +5,7 @@
 .content {
   display: flex;
   flex-direction: column;
-  gap: $spacing-xl;
+  gap: var(--app-gap);
 }
 
 .section {
@@ -33,6 +33,12 @@
   align-items: center;
 }
 
+.modelActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .infoGrid {
   display: grid;
   gap: $spacing-sm;
@@ -42,7 +48,7 @@
     justify-content: space-between;
     padding: $spacing-sm $spacing-md;
     background-color: var(--surface-subtle);
-    border-radius: $radius-md;
+    border-radius: var(--app-radius-sm);
 
     .label {
       font-weight: 500;
@@ -67,7 +73,7 @@
 .modelItem {
   padding: $spacing-sm $spacing-md;
   background-color: var(--surface-subtle);
-  border-radius: $radius-md;
+  border-radius: var(--app-radius-sm);
   font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
   font-size: 13px;
 
@@ -100,7 +106,7 @@
   align-items: center;
   gap: $spacing-xs;
   padding: 4px 10px;
-  border-radius: $radius-full;
+  border-radius: var(--app-radius-pill);
   border: 1px solid var(--border-subtle);
   background-color: var(--surface-subtle);
   font-family:
@@ -132,7 +138,7 @@
   .versionItem {
     padding: $spacing-md;
     background-color: var(--surface-subtle);
-    border-radius: $radius-md;
+    border-radius: var(--app-radius-sm);
 
     .label {
       font-size: 12px;
@@ -162,7 +168,7 @@
   padding: $spacing-md $spacing-lg;
   background-color: var(--surface-subtle);
   border: 1px solid var(--border-subtle);
-  border-radius: $radius-lg;
+  border-radius: var(--app-radius-md);
   text-decoration: none;
   color: inherit;
   transition: all 0.2s ease;
@@ -170,12 +176,6 @@
   &:hover {
     background-color: var(--bg-hover);
     border-color: var(--primary-color);
-    transform: translateY(-2px);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
-  }
-
-  &:active {
-    transform: translateY(0);
   }
 }
 
@@ -185,17 +185,19 @@
   justify-content: center;
   width: 44px;
   height: 44px;
-  border-radius: $radius-md;
-  background-color: var(--primary-color);
-  color: white;
+  border-radius: var(--app-radius-sm);
+  background-color: var(--primary-solid);
+  color: var(--primary-contrast);
   flex-shrink: 0;
 
   &.github {
+    // Accepted colour literal: GitHub brand tile stays dark in both themes.
     background-color: #24292f;
+    color: white;
   }
 
   &.docs {
-    background-color: var(--success-color);
+    background-color: var(--data-emerald-dark-2);
   }
 }
 
@@ -214,7 +216,9 @@
   margin-bottom: 2px;
 
   svg {
-    opacity: 0.5;
+    /* Glyph tier: 0.5 alpha of the primary text tone was 2.71:1; full strength
+       is 10.98:1 on white and still reads secondary next to the 15px label. */
+    color: var(--text-quaternary);
     flex-shrink: 0;
   }
 }

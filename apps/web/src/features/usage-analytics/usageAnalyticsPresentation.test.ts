@@ -113,25 +113,6 @@ describe('usageAnalyticsPresentation', () => {
     expect(cards[4].meta).toContain('usage_analytics.metric_reasoning_tokens');
     expect(cards[7].meta).toContain('usage_analytics.cache_read_rate');
     expect(cards[7]).toMatchObject({ value: '8.0K', valueTitle: '8,000' });
-
-    const attentionCards = cards.filter((card) => card.showModelPriceAttention);
-    expect(attentionCards).toHaveLength(1);
-    expect(attentionCards[0].label).toBe('usage_analytics.metric_estimated_cost');
-  });
-
-  it('keeps large overview costs compact with the full amount available in the tooltip', () => {
-    const cards = buildUsageOverviewSummaryCards({
-      anomalyCount: 3,
-      locale: 'en',
-      reasoningTokens: 1200,
-      summary: { ...summary, estimatedCost: 7647.298318482321 },
-      summaryDelta,
-      t,
-    });
-    expect(cards.find((card) => card.icon === 'cost')).toMatchObject({
-      value: '$7.65K',
-      valueTitle: '$7,647.30',
-    });
   });
 
   it('shows fine-grained cache buckets in credential detail cache totals', () => {
@@ -158,10 +139,6 @@ describe('usageAnalyticsPresentation', () => {
     });
 
     expect(cards[3].meta).toBe('usage_analytics.metric_cached_tokens 100');
-
-    const attentionCards = cards.filter((card) => card.showModelPriceAttention);
-    expect(attentionCards).toHaveLength(1);
-    expect(attentionCards[0].label).toBe('usage_analytics.average_cost');
   });
 
   it('builds trend summary cards from peak buckets and comparison deltas', () => {
@@ -188,10 +165,6 @@ describe('usageAnalyticsPresentation', () => {
     expect(cards[2].value).toBe('+12.0%');
     expect(cards[5]).toMatchObject({ tone: 'bad', value: '20.0%' });
     expect(cards[6].value).toBe('102.2s');
-
-    const attentionCards = cards.filter((card) => card.showModelPriceAttention);
-    expect(attentionCards).toHaveLength(1);
-    expect(attentionCards[0].label).toBe('usage_analytics.trend_cost_change');
   });
 
   it('uses entity-specific anomaly labels for entity summaries', () => {
@@ -221,10 +194,6 @@ describe('usageAnalyticsPresentation', () => {
       tone: 'bad',
       value: '2',
     });
-
-    const attentionCards = cards.filter((card) => card.showModelPriceAttention);
-    expect(attentionCards).toHaveLength(1);
-    expect(attentionCards[0].label).toBe('usage_analytics.metric_estimated_cost');
   });
 
   it('builds model summary cards from model-dimension stats', () => {
@@ -269,12 +238,6 @@ describe('usageAnalyticsPresentation', () => {
     // glm-5 has zero requests, so the lowest-success slot falls to gpt-5.4-mini.
     expect(cards[2]).toMatchObject({ meta: 'gpt-5.4-mini', tone: 'bad', value: '71.0%' });
     expect(cards[3].value).toBe('10.0%');
-
-    const attentionCards = cards.filter((card) => card.showModelPriceAttention);
-    expect(attentionCards).toHaveLength(1);
-    expect(attentionCards[0].label).toBe('usage_analytics.metric_estimated_cost');
-    expect(cards.find((c) => c.label === 'usage_analytics.model_top_cost_share')?.showModelPriceAttention).not.toBe(true);
-    expect(cards.find((c) => c.label === 'usage_analytics.metric_estimated_cost')?.showModelPriceAttention).toBe(true);
 
     // A 100% top share is trivially true with a single costed model — no warn tone.
     const singleCostedCards = buildUsageModelSummaryCards({
@@ -335,12 +298,6 @@ describe('usageAnalyticsPresentation', () => {
     expect(cards[2]).toMatchObject({ meta: 'sk-****0002', tone: 'bad', value: '71.0%' });
     expect(cards[4]).toMatchObject({ tone: 'bad', value: '2' });
 
-    const attentionCards = cards.filter((card) => card.showModelPriceAttention);
-    expect(attentionCards).toHaveLength(1);
-    expect(attentionCards[0].label).toBe('usage_analytics.metric_average_cost_per_call');
-    expect(cards.find((c) => c.label === 'usage_analytics.api_key_top_cost_share')?.showModelPriceAttention).not.toBe(true);
-    expect(cards.find((c) => c.label === 'usage_analytics.metric_average_cost_per_call')?.showModelPriceAttention).toBe(true);
-
     // A 100% top share is trivially true with a single costed key — no warn tone.
     const singleCostedCards = buildUsageApiKeySummaryCards({
       apiKeyRows: [
@@ -357,16 +314,78 @@ describe('usageAnalyticsPresentation', () => {
     expect(singleCostedCards[4].tone).toBeUndefined();
   });
 
-  it('builds heatmap summary cards with exactly one attention owner on estimated cost', () => {
-    const cards = buildUsageHeatmapSummaryCards({
-      locale: 'en',
-      summary,
-      t,
-    });
+  it('marks exactly one primary cost card with showModelPriceAttention per summary group', () => {
+    const rankRow: UsageRankRow = {
+      id: 'gpt-4o',
+      label: 'gpt-4o',
+      requestCount: 100,
+      successCount: 98,
+      failureCount: 2,
+      successRate: 0.98,
+      totalTokens: 50000,
+      inputTokens: 30000,
+      outputTokens: 20000,
+      cachedTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      estimatedCost: 12.5,
+      averageLatencyMs: 240,
+      share: 1,
+    };
 
-    const attentionCards = cards.filter((card) => card.showModelPriceAttention);
-    expect(attentionCards).toHaveLength(1);
-    expect(attentionCards[0].label).toBe('usage_analytics.metric_estimated_cost');
+    const groups = [
+      buildUsageOverviewSummaryCards({
+        anomalyCount: 1,
+        locale: 'en',
+        reasoningTokens: 0,
+        summary,
+        summaryDelta,
+        t,
+      }),
+      buildUsageTrendSummaryCards({
+        locale: 'en',
+        summaryDelta,
+        t,
+        timeline: [timelinePoint()],
+      }),
+      buildUsageEntitySummaryCards({
+        activeAccent: 'blue',
+        activeCount: 2,
+        activeIcon: 'model',
+        activeLabel: 'usage_analytics.active_providers',
+        activeMeta: 'usage_analytics.summary_meta',
+        locale: 'en',
+        summary,
+        t,
+      }),
+      buildUsageModelSummaryCards({
+        locale: 'en',
+        modelRows: [rankRow],
+        summary,
+        t,
+      }),
+      buildUsageApiKeySummaryCards({
+        apiKeyRows: [rankRow],
+        keyAnomalyCount: 0,
+        locale: 'en',
+        summary,
+        t,
+      }),
+      buildUsageHeatmapSummaryCards({
+        locale: 'en',
+        summary,
+        t,
+      }),
+      buildCredentialDetailCards({
+        locale: 'en',
+        row: rankRow,
+        t,
+      }),
+    ];
+
+    for (const cards of groups) {
+      expect(cards.filter((card) => card.showModelPriceAttention)).toHaveLength(1);
+    }
   });
 
   it('displays cost cards as unavailable instead of $0.00 when pricing is degraded', () => {

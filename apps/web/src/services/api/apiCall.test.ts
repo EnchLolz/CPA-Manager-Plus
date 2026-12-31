@@ -20,7 +20,7 @@ beforeEach(() => {
 });
 
 describe('apiCallApi', () => {
-  it('serializes the request-level proxy as proxy_url without leaking proxyUrl', async () => {
+  it('prefers v8 /requests/api-call and serializes the request-level proxy as proxy_url', async () => {
     await apiCallApi.request({
       authIndex: 'auth-1',
       proxyUrl: '  socks5h://proxy.example:1080  ',
@@ -29,33 +29,68 @@ describe('apiCallApi', () => {
     });
 
     expect(mocks.post).toHaveBeenCalledWith(
-      '/api-call',
+      '/requests/api-call',
       {
         authIndex: 'auth-1',
         proxy_url: 'socks5h://proxy.example:1080',
         method: 'GET',
         url: 'https://api.example.com/v1/models',
       },
-      undefined
+      { cpampV8Namespace: true }
     );
     expect(mocks.post.mock.calls[0]?.[1]).not.toHaveProperty('proxyUrl');
   });
 
-  it('omits an empty request-level proxy', async () => {
-    await apiCallApi.request({
-      proxyUrl: '   ',
-      method: 'GET',
-      url: 'https://api.example.com/v1/models',
-    });
+  it('omits an empty request-level proxy and rewrites scoped config to v8 first', async () => {
+    await apiCallApi.request(
+      {
+        proxyUrl: '   ',
+        method: 'GET',
+        url: 'https://api.example.com/v1/models',
+      },
+      {
+        baseURL: 'http://cpa.local:8317/v0/management',
+        headers: { Authorization: 'Bearer secret' },
+      }
+    );
 
     expect(mocks.post).toHaveBeenCalledWith(
-      '/api-call',
+      '/requests/api-call',
       {
         method: 'GET',
         url: 'https://api.example.com/v1/models',
       },
-      undefined
+      {
+        baseURL: 'http://cpa.local:8317/v8/management',
+        headers: { Authorization: 'Bearer secret' },
+        cpampV8Namespace: true,
+      }
     );
+  });
+
+  it('falls back to v0 /api-call on 404/405 and does not fall back on 400/401/5xx', async () => {
+    mocks.post
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({ status_code: 200, body: { ok: true } });
+
+    const res = await apiCallApi.request(
+      { method: 'GET', url: 'https://api.example.com/models' },
+      { baseURL: 'http://cpa.local:8317/v0/management', headers: { Authorization: 'Bearer k' } }
+    );
+    expect(res.statusCode).toBe(200);
+    expect(mocks.post).toHaveBeenNthCalledWith(
+      2,
+      '/api-call',
+      { method: 'GET', url: 'https://api.example.com/models' },
+      { baseURL: 'http://cpa.local:8317/v0/management', headers: { Authorization: 'Bearer k' } }
+    );
+
+    const badRequest = Object.assign(new Error('Bad Request'), { status: 400 });
+    mocks.post.mockRejectedValueOnce(badRequest);
+    await expect(
+      apiCallApi.request({ method: 'GET', url: 'https://api.example.com/models' })
+    ).rejects.toBe(badRequest);
+    expect(mocks.post).toHaveBeenCalledTimes(3);
   });
 });
 

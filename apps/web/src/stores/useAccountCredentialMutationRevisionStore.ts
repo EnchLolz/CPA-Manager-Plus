@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { invalidateAuthInventoryCaches } from '@/services/cache/swrInvalidation';
 
 export type AccountCredentialMutationKind = 'credential' | 'oauth' | 'quota' | 'reauth';
 
@@ -56,4 +57,7 @@ export const useAccountCredentialMutationRevisionStore =
 
 export const publishAccountCredentialMutationRevision = (
   event: Omit<AccountCredentialMutationRevision, 'revision' | 'changedAtMs'>
-): void => useAccountCredentialMutationRevisionStore.getState().publish(event);
+): void => {
+  useAccountCredentialMutationRevisionStore.getState().publish(event);
+  invalidateAuthInventoryCaches();
+};
