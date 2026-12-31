@@ -191,12 +191,17 @@ function makeMockCtx() {
     fillStyle: '',
     strokeStyle: '',
     lineWidth: 1,
+    lineCap: 'butt',
+    lineJoin: 'miter',
     globalAlpha: 1,
+    globalCompositeOperation: 'source-over',
     font: '',
     textAlign: 'left',
     textBaseline: 'alphabetic',
     shadowColor: '',
     shadowBlur: 0,
+    shadowOffsetX: 0,
+    shadowOffsetY: 0,
     save: vi.fn(),
     restore: vi.fn(),
     translate: vi.fn(),
@@ -207,12 +212,19 @@ function makeMockCtx() {
     moveTo: vi.fn(),
     lineTo: vi.fn(),
     quadraticCurveTo: vi.fn(),
+    bezierCurveTo: vi.fn(),
     arc: vi.fn(),
+    ellipse: vi.fn(),
     roundRect: vi.fn(),
+    setLineDash: vi.fn(),
     clip: vi.fn(),
     fill: vi.fn(),
     stroke: vi.fn(),
     fillRect: vi.fn(),
+    strokeRect: vi.fn(),
+    clearRect: vi.fn(),
+    drawImage: vi.fn(),
+    measureText: vi.fn((txt: string) => ({ width: String(txt).length * 12 })),
     fillText: vi.fn((txt: string) => {
       texts.push(String(txt));
     }),
@@ -240,11 +252,11 @@ describe('afterEnterReel', () => {
     language: 'zh-CN',
   };
 
-  it('renders all 4 beats cleanly without throwing and omits redacted private text by default', () => {
+  it('renders all 5 beats cleanly without throwing and omits redacted private text by default', () => {
     const model = makeFixtureModel();
     const { ctx, texts } = makeMockCtx();
 
-    for (const tSec of [0.3, 2.2, 4.1, 4.8, 5.4, 7.3, REEL_DURATION_SEC]) {
+    for (const tSec of [0.3, 0.9, 2.2, 3.8, 4.8, 5.4, 7.3, REEL_DURATION_SEC]) {
       renderHighlightReelFrame(ctx, REEL_WIDTH, REEL_HEIGHT, tSec, model, baseOpts);
     }
 
@@ -253,6 +265,7 @@ describe('afterEnterReel', () => {
     expect(texts).toContain('并行指挥家');
     expect(texts.some((s) => s.includes('secret launch day note'))).toBe(false);
     expect(texts.some((s) => s.includes('gemini-4-neon-xhigh'))).toBe(false);
+    expect(texts.some((s) => s.includes('2026-12-15'))).toBe(false);
   });
 
   it('includes token scale headline only when includeTokens is explicitly opted in', () => {

@@ -122,6 +122,8 @@ export interface AfterEnterStageProps {
   orbitAngles: { yaw: number; pitch: number };
   /** Respect reduced-motion preference */
   reducedMotion: boolean;
+  /** Pause WebGL/Canvas2D background loop when foreground video/lightbox owns the GPU */
+  suspended?: boolean;
   className?: string;
 }
 
@@ -235,9 +237,9 @@ const SCENE_RIGS: Record<AfterEnterSceneId, SceneCameraTarget> = {
     bloomStrength: 0.26,
   },
   after_enter: {
-    pos: [0, 0.22, 12.8],
-    look: [0, 0.10, 0],
-    fov: 40,
+    pos: [0, 0.32, 12.6],
+    look: [0, 0.18, 0],
+    fov: 39,
     bgHex: 0x03050a,
     fogHex: 0x03050a,
     fogDensity: 0.016,
@@ -390,13 +392,14 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       const start = performance.now();
       const draw = (now: number) => {
         raf = window.requestAnimationFrame(draw);
+        const cur = propsRef.current;
+        if (cur.suspended) return;
         const w = canvas.clientWidth || window.innerWidth;
         const h = canvas.clientHeight || window.innerHeight;
         if (canvas.width !== w || canvas.height !== h) {
           canvas.width = w;
           canvas.height = h;
         }
-        const cur = propsRef.current;
         render2DFallback(ctx, w, h, (now - start) / 1000, cur.scene, cur.scalePreviewLens ?? cur.scaleLens ?? 'total');
       };
       raf = window.requestAnimationFrame(draw);
@@ -2157,8 +2160,16 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     let prevClimaxEntryNonce = propsRef.current.climaxEntryNonce ?? 0;
     let warpConvergeAge = 0;
     let burstAlpha = initScene === 'polyphony' ? 1 : 0;
-    let receiptAlpha = initScene === 'receipt' ? 1 : 0;
-    let horizonAlpha = initScene === 'after_enter' ? 0.56 : 0;
+    let receiptAlpha = initScene === 'receipt' ? 1 : initScene === 'after_enter' ? 0.48 : 0;
+    let finaleSealAge = 10;
+    let finaleDockFromIdentity = false;
+    let dockStartX = 0;
+    let dockStartY = 0;
+    let dockStartScale = 1;
+    let dockStartRotX = 0;
+    let dockStartRotY = 0;
+    let dockStartRotZ = 0;
+    let horizonAlpha = 0;
     let attrRotZ = 0;
     let smoothedHourU = (propsRef.current.selectedDayHour ?? initModel.peakDayHourPeak) / 23;
 
@@ -2179,10 +2190,13 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
 
     const animate = (now: number) => {
       rafId = window.requestAnimationFrame(animate);
+      const cur = propsRef.current;
+      if (cur.suspended) {
+        lastTime = now;
+        return;
+      }
       const rawDt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;
-
-      const cur = propsRef.current;
       const motionScale = cur.reducedMotion ? 0.15 : cur.slowMo ? 0.18 : 1.0;
       const dt = rawDt * motionScale;
       elapsed += dt;
@@ -2222,7 +2236,8 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
             (prevScene === 'overture' && cur.scene === 'first_light') ||
             (prevScene === 'first_light' && cur.scene === 'scale') ||
             (prevScene === 'scale' && cur.scene === 'guess_lead') ||
-            (prevScene === 'guess_lead' && cur.scene === 'remember_day');
+            (prevScene === 'guess_lead' && cur.scene === 'remember_day') ||
+            (prevScene === 'identity' && cur.scene === 'after_enter');
           if (!isCalmHandoff) {
             warpPulse = Math.min(0.85, warpPulse + 0.48);
             lensWaveAge = 0;
@@ -2242,9 +2257,32 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
                 dst[i].z = src[i].z;
               }
             }
+          } else if (cur.scene === 'after_enter') {
+            if (prevScene === 'identity') {
+              finaleDockFromIdentity = true;
+              finaleSealAge = 0;
+              crestPulseAge = 99;
+              dockStartX = coreGroup.position.x;
+              dockStartY = coreGroup.position.y;
+              dockStartScale = coreGroup.scale.x || 1;
+              dockStartRotX = crestGroup.rotation.x;
+              dockStartRotY = crestGroup.rotation.y;
+              dockStartRotZ = crestGroup.rotation.z;
+              coreAlpha = 1;
+            } else {
+              finaleDockFromIdentity = false;
+              finaleSealAge = 10;
+              coreAlpha = 0;
+            }
+          } else {
+            finaleDockFromIdentity = false;
           }
         } else if (cur.scene === 'identity') {
           identityForgeAge = 10;
+          finaleDockFromIdentity = false;
+        } else if (cur.scene === 'after_enter') {
+          finaleDockFromIdentity = false;
+          finaleSealAge = 10;
         }
         prevScene = cur.scene;
       }
@@ -2319,6 +2357,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       }
       crestMorphAge += rawDt;
       crestPulseAge += rawDt;
+      finaleSealAge += rawDt;
 
       // Subtle serene forward breath the instant user clicks Enter on Act 00 (zero jarring shockwave flash)
       if (cur.scene === 'overture' && cur.keycapPress > 0.01 && prevKeycapPress <= 0.01) {
@@ -2383,6 +2422,11 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           ? Math.sin(Math.min(1, identityForgeAge / 1.25) * Math.PI) * 0.08 + soundResonance * 0.12
           : 0;
 
+      const sealRippleLift =
+        cur.scene === 'after_enter' && !cur.reducedMotion && finaleSealAge >= 0.34 && finaleSealAge < 0.95
+          ? Math.sin(((finaleSealAge - 0.34) / 0.61) * Math.PI) * 0.28
+          : 0;
+
       if (bloomPass) {
         const extraClimax =
           cur.scene === 'polyphony' && cur.climaxBloomed ? 0.08 + detonationSpike * 0.92 : 0;
@@ -2390,7 +2434,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         const extraAudio = smoothAudio.bass * 0.06;
         const targetStrength = cur.reducedMotion
           ? Math.min(0.28, rig.bloomStrength)
-          : rig.bloomStrength + extraClimax + quietBloomLift + extraCollapse + extraAudio;
+          : rig.bloomStrength + extraClimax + quietBloomLift + sealRippleLift + extraCollapse + extraAudio;
         const bloomDamp = detonationSpike > 0.2 ? Math.min(1, rawDt * 18) : camDamp;
         bloomPass.strength += (targetStrength - bloomPass.strength) * bloomDamp;
       }
@@ -2444,7 +2488,10 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           targetCamPos.y += Math.cos(elapsed * 0.18) * 0.05 - smoothedPitch * 0.16;
           targetFov = rig.fov + (1 - macroGlide) * 2.4;
         } else if (cur.scene === 'after_enter') {
-          targetCamPos.x += Math.sin(elapsed * 0.18) * 0.65;
+          // Hold camera dead-steady while the Act 07 3D crest docks squarely onto the Act 08 Black Card slot
+          if (!finaleDockFromIdentity || finaleSealAge > 0.95) {
+            targetCamPos.x += Math.sin(elapsed * 0.16) * 0.1;
+          }
         }
       }
       const posDamp = detonationSpike > 0.25 ? Math.min(1, rawDt * 14) : camDamp;
@@ -2480,11 +2527,19 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
               : 0.78;
       starOpacity += (targetStarOpacity - starOpacity) * fadeDamp;
 
-      // Continuous per-layer cross-fade alphas (Act 07 & 08 showcase the unified 3D Silk-Woven Crest)
-      const isCrestScene = cur.scene === 'identity' || cur.scene === 'after_enter';
-      coreAlpha += ((isCrestScene ? 1 : 0) - coreAlpha) * fadeDamp;
+      // Continuous per-layer cross-fade alphas:
+      // Act 07 -> 08 Phase 1 (0.00-0.60s): 3D Silk Crest stays 100% solid while shrinking & gliding directly into Act 08's exact card slot.
+      // Phase 2 (0.62-0.86s): Card blooms outward from the landed crest and 3D crest cross-dissolves seamlessly to 2D canvas.
+      const isCrestDocking =
+        cur.scene === 'after_enter' && finaleDockFromIdentity && !cur.reducedMotion && finaleSealAge < 0.88;
+      if (isCrestDocking) {
+        coreAlpha = finaleSealAge <= 0.62 ? 1 : 1 - THREE.MathUtils.smoothstep(finaleSealAge, 0.62, 0.86);
+      } else {
+        const targetCoreAlpha = cur.scene === 'identity' ? 1 : 0;
+        coreAlpha += (targetCoreAlpha - coreAlpha) * fadeDamp;
+      }
       fanAlpha += (0 - fanAlpha) * fadeDamp;
-      circadianAlpha += ((isCrestScene ? 1 : 0) - circadianAlpha) * fadeDamp;
+      circadianAlpha += ((cur.scene === 'identity' ? 1 : 0) - circadianAlpha) * fadeDamp;
       const duelIntroAge = cur.reducedMotion || duelIntroStartMs < 0 ? 10 : Math.max(0, (now - duelIntroStartMs) / 1000);
       const duelUnfold = THREE.MathUtils.smoothstep(duelIntroAge, 0, 0.55);
       const scaleRingReady = cur.scene === 'scale' && (cur.reducedMotion || scaleIntroAge >= SCALE_RING_REVEAL_S);
@@ -2493,8 +2548,9 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       duelAlpha += ((cur.scene === 'guess_lead' ? 1 : 0) - duelAlpha) * fadeDamp;
       sundialAlpha += ((cur.scene === 'remember_day' ? 1 : 0) - sundialAlpha) * fadeDamp;
       burstAlpha += ((cur.scene === 'polyphony' ? 1 : 0) - burstAlpha) * fadeDamp;
-      receiptAlpha += ((cur.scene === 'receipt' ? 1 : 0) - receiptAlpha) * fadeDamp;
-      horizonAlpha += ((cur.scene === 'after_enter' ? 0.56 : 0) - horizonAlpha) * fadeDamp;
+      const targetBokehAlpha = cur.scene === 'receipt' ? 1 : cur.scene === 'after_enter' ? 0.72 : 0;
+      receiptAlpha += (targetBokehAlpha - receiptAlpha) * fadeDamp;
+      horizonAlpha += (0 - horizonAlpha) * fadeDamp;
 
       // Direction A Volumetric Dark Theater Spotlight targets (strict CPAMP 6-color semantics)
       let targetSpotX = 0.5;
@@ -2638,7 +2694,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
               ? 0.68
               : 0.96 * (1 + collapseProgress * 0.12);
 
-        // Project Act 07 .crestArena DOM rect into z=0 world space so the 3D Silk-Woven Crest aligns cleanly
+        // Project Act 07 .crestArena or Act 08 Black Card crest slot into z=0 world space for pixel-exact 07 -> 08 docking
         if (cur.scene === 'identity' && cur.identityArenaRef?.current) {
           const hostRect = host.getBoundingClientRect();
           const arenaRect = cur.identityArenaRef.current.getBoundingClientRect();
@@ -2665,11 +2721,53 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
               1.02
             );
           }
+        } else if (cur.scene === 'after_enter' && isCrestDocking) {
+          const cardEl = document.querySelector<HTMLElement>('[data-finale-card-frame="true"]');
+          const hostRect = host.getBoundingClientRect();
+          if (cardEl && hostRect.width > 0 && hostRect.height > 0) {
+            const cardRect = cardEl.getBoundingClientRect();
+            const isPortraitPass = cardEl.dataset.layout === 'portrait';
+            // Exact normalized coordinates matching afterEnterExport.ts:
+            // Landscape 1920x1080: leftCx=438, crestCy=376, outerRadius=224 (knotScale=224*0.72)
+            // Portrait  1200x1800: cx=600,     crestCy=306, outerRadius=170 (knotScale=170*0.72)
+            const slotScreenX = cardRect.left + cardRect.width * (isPortraitPass ? 0.5 : 438 / 1920);
+            const slotScreenY = cardRect.top + cardRect.height * (isPortraitPass ? 306 / 1800 : 376 / 1080);
+            const slotOuterDiamPx = isPortraitPass
+              ? cardRect.width * (340 / 1200)
+              : cardRect.height * (448 / 1080);
+            camera.updateMatrixWorld();
+            identityProjVec.set(0, 0, 0).project(camera);
+            const ndcZ = identityProjVec.z;
+            const cxNdc = ((slotScreenX - hostRect.left) / hostRect.width) * 2 - 1;
+            const topEdgeNdc = 1 - ((slotScreenY - slotOuterDiamPx * 0.5 - hostRect.top) / hostRect.height) * 2;
+            const botEdgeNdc = 1 - ((slotScreenY + slotOuterDiamPx * 0.5 - hostRect.top) / hostRect.height) * 2;
+            identityUnprojA.set(cxNdc, topEdgeNdc, ndcZ).unproject(camera);
+            identityUnprojB.set(cxNdc, botEdgeNdc, ndcZ).unproject(camera);
+            targetCoreX = identityUnprojA.x;
+            targetCoreY = (identityUnprojA.y + identityUnprojB.y) * 0.5;
+            const slotWorldOuterDiam = Math.max(0.5, identityUnprojA.y - identityUnprojB.y);
+            // 2D knot diameter = slotWorldOuterDiam * 0.72; 3D knot diameter = 2 * CREST_SCALE (2.96)
+            baseScale = THREE.MathUtils.clamp((slotWorldOuterDiam * 0.72) / (2 * CREST_SCALE), 0.14, 0.76);
+          }
         }
 
-        coreGroup.position.x += (targetCoreX - coreGroup.position.x) * camDamp;
-        coreGroup.position.y += (targetCoreY + (1 - coreAlpha) * 0.18 - coreGroup.position.y) * camDamp;
-        coreGroup.scale.setScalar(baseScale * (0.92 + 0.08 * coreAlpha) * (1 + smoothAudio.bass * 0.02));
+        if (isCrestDocking) {
+          // Exact deterministic cubic ease from Act 07 pose -> Act 08 card slot over 0.00-0.60s, then pinned cleanly
+          const rawDock = Math.min(1, Math.max(0, finaleSealAge / 0.6));
+          const dockT =
+            rawDock < 0.5
+              ? 4 * rawDock * rawDock * rawDock
+              : 1 - Math.pow(-2 * rawDock + 2, 3) / 2;
+          coreGroup.position.x = THREE.MathUtils.lerp(dockStartX, targetCoreX, dockT);
+          coreGroup.position.y = THREE.MathUtils.lerp(dockStartY, targetCoreY, dockT);
+          coreGroup.scale.setScalar(THREE.MathUtils.lerp(dockStartScale, baseScale, dockT));
+        } else {
+          coreGroup.position.x += (targetCoreX - coreGroup.position.x) * camDamp;
+          coreGroup.position.y += (targetCoreY + (1 - coreAlpha) * 0.18 - coreGroup.position.y) * camDamp;
+          const targetCoreScale = baseScale * (0.92 + 0.08 * coreAlpha) * (1 + smoothAudio.bass * 0.02);
+          const curScale = coreGroup.scale.x || targetCoreScale;
+          coreGroup.scale.setScalar(curScale + (targetCoreScale - curScale) * camDamp);
+        }
 
         // ACT 07 / 08: 3D Silk-Woven Crest (Braided Luminous Silk Ribbons + 4 Diamond Star-Cores)
         const isRelicScene = cur.scene === 'identity' || cur.scene === 'after_enter';
@@ -2683,12 +2781,22 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           const morphDamp = cur.reducedMotion ? 0.55 : 1 - Math.exp(-(crestMorphAge < 1.2 ? 5.6 : 4.2) * rawDt);
           const breathe = cur.reducedMotion ? 1 : 1 + Math.sin(elapsed * 1.15) * 0.022 + soundResonance * 0.055;
 
-          // Gentle face-on 3D sculptural sway (never spins 90° edge-on so every role crest stays iconic)
-          crestGroup.rotation.set(
-            (cur.reducedMotion ? 0.08 : 0.08 + Math.sin(elapsed * 0.36) * 0.08) - smoothedPitch * 0.24,
-            (cur.reducedMotion ? 0.14 : Math.sin(elapsed * 0.42) * 0.26) + smoothedYaw * 0.38,
-            cur.reducedMotion ? 0 : Math.sin(elapsed * 0.28) * 0.035
-          );
+          // Gentle face-on 3D sculptural sway; during Act 07 -> 08 docking, smoothly flatten exact starting rotation to 0°
+          if (isCrestDocking) {
+            const rawDock = Math.min(1, Math.max(0, finaleSealAge / 0.58));
+            const flatEase = 1 - Math.pow(1 - rawDock, 3);
+            crestGroup.rotation.set(
+              dockStartRotX * (1 - flatEase),
+              dockStartRotY * (1 - flatEase),
+              dockStartRotZ * (1 - flatEase)
+            );
+          } else {
+            crestGroup.rotation.set(
+              (cur.reducedMotion ? 0.08 : 0.08 + Math.sin(elapsed * 0.36) * 0.08) - smoothedPitch * 0.24,
+              (cur.reducedMotion ? 0.14 : Math.sin(elapsed * 0.42) * 0.26) + smoothedYaw * 0.38,
+              cur.reducedMotion ? 0 : Math.sin(elapsed * 0.28) * 0.035
+            );
+          }
           crestGroup.updateMatrixWorld();
 
           // Compute camera direction in crestGroup local space so ribbon strip stays always face-on

@@ -403,6 +403,7 @@ function createCeilingCurve(): Float32Array<ArrayBuffer> {
 
 class StudioMixer {
   readonly ctx: BaseAudioContext;
+  readonly reel: boolean;
   readonly output: GainNode;
   readonly noise: AudioBuffer;
   private readonly inputs: Record<StripId, GainNode>;
@@ -419,7 +420,8 @@ class StudioMixer {
   private spaceLevel = 0.8;
   private readonly echoLevel = 0.55;
 
-  constructor(ctx: BaseAudioContext, destination: AudioNode) {
+  constructor(ctx: BaseAudioContext, destination: AudioNode, reel = false) {
+    this.reel = reel;
     this.ctx = ctx;
     const gain = (value = 1) => {
       const node = ctx.createGain();
@@ -561,8 +563,10 @@ class StudioMixer {
   /** Dotted-eighth ping-pong echoes locked to the movement tempo. */
   setTempo(beatSec: number, at: number): void {
     const time = Math.min(1.9, beatSec * 0.75);
-    this.dlyL.delayTime.setTargetAtTime(time, at, 0.12);
-    this.dlyR.delayTime.setTargetAtTime(time, at, 0.12);
+    for (const d of [this.dlyL, this.dlyR]) {
+      if (this.reel) d.delayTime.setValueAtTime(time, at);
+      else d.delayTime.setTargetAtTime(time, at, 0.12);
+    }
   }
 
   setSpace(level: number, at: number): void {
@@ -586,8 +590,12 @@ class StudioMixer {
   /** Sidechain pump: ducked strips dip on each kick and breathe back over the beat. */
   pump(t: number, beatSec: number): void {
     for (const { param, floor } of this.ducks) {
-      param.setValueAtTime(1, t);
-      param.linearRampToValueAtTime(floor, t + 0.012);
+      if (this.reel) {
+        param.setTargetAtTime(floor, t, 0.004);
+      } else {
+        param.setValueAtTime(1, t);
+        param.linearRampToValueAtTime(floor, t + 0.012);
+      }
       param.setTargetAtTime(1, t + 0.045, beatSec * 0.22);
     }
   }
@@ -644,6 +652,7 @@ interface VoiceOptions {
   release?: number;
   /** Low-pass cutoff in Hz. */
   tone?: number;
+  toneEnd?: number;
   cents?: number;
   gain?: number;
 }
@@ -694,6 +703,19 @@ class Band {
       this.section.set(strip, node);
     }
     return node;
+  }
+
+  private finishVoice(node: AudioNode, strip: StripId, end: number): void {
+    const out = this.route(strip);
+    if (!this.mix.reel) {
+      node.connect(out);
+      return;
+    }
+    const tail = this.ctx.createGain();
+    tail.gain.setValueAtTime(1, end - 0.008);
+    tail.gain.linearRampToValueAtTime(0, end);
+    node.connect(tail);
+    tail.connect(out);
   }
 
   private track(sources: AudioScheduledSourceNode[], start: number, end: number): void {
@@ -768,6 +790,10 @@ class Band {
       const f = ctx.createBiquadFilter();
       f.type = 'lowpass';
       f.frequency.value = o.tone;
+      if (o.toneEnd !== undefined) {
+        f.frequency.setValueAtTime(o.tone, t);
+        f.frequency.exponentialRampToValueAtTime(o.toneEnd, t + dur);
+      }
       f.Q.value = 0.5;
       node.connect(f);
       node = f;
@@ -787,8 +813,8 @@ class Band {
       node.connect(p);
       node = p;
     }
-    node.connect(this.route(strip));
     const end = off + release * 2.2;
+    this.finishVoice(node, strip, end);
     src.start(t);
     src.stop(end);
     this.track([src], t, end);
@@ -846,6 +872,11 @@ class Band {
     }
     const g = ctx.createGain();
     g.gain.value = vel;
+    if (this.mix.reel) {
+      const onset = Math.max(0, t);
+      g.gain.setValueAtTime(0, onset);
+      g.gain.linearRampToValueAtTime(vel, onset + 0.0008);
+    }
     node.connect(g);
     node = g;
     if (o.pan) {
@@ -890,7 +921,7 @@ class Band {
     lp1.connect(lp2);
     lp2.connect(env);
     sine.connect(env);
-    env.connect(this.route('bass'));
+    this.finishVoice(env, 'bass', end);
     this.track([saw, sine], t, end);
   }
 
@@ -903,7 +934,7 @@ class Band {
     env.gain.linearRampToValueAtTime(vel * 0.6, t + 0.01);
     env.gain.setTargetAtTime(0, t + dur, 0.05);
     o.connect(env);
-    env.connect(this.route('bass'));
+    this.finishVoice(env, 'bass', end);
     this.track([o], t, end);
   }
 
@@ -929,7 +960,7 @@ class Band {
     env.gain.setTargetAtTime(0, t + dur, 0.14);
     merger.connect(lp);
     lp.connect(env);
-    env.connect(this.route('synth'));
+    this.finishVoice(env, 'synth', end);
     const sources: OscillatorNode[] = [];
     const level = 0.9 / (notes.length * 3);
     const spread: readonly (readonly [number, number])[] = [
@@ -968,7 +999,7 @@ class Band {
     env.gain.linearRampToValueAtTime(peak, t + 0.012);
     env.gain.setTargetAtTime(0, t + dur, 0.09);
     lp.connect(env);
-    env.connect(this.route('lead'));
+    this.finishVoice(env, 'lead', end);
     const lfo = this.osc('sine', 5.4, t, end);
     const depth = ctx.createGain();
     depth.gain.setValueAtTime(0, t);
@@ -1012,7 +1043,7 @@ class Band {
     env.gain.setTargetAtTime(0, t + 0.01, Math.max(0.03, dur * 0.5));
     o.connect(lp);
     lp.connect(env);
-    env.connect(this.route('synth'));
+    this.finishVoice(env, 'synth', end);
     this.track([o], t, end);
   }
 
@@ -1093,6 +1124,13 @@ class Band {
     src.buffer = buffer;
     const g = this.ctx.createGain();
     g.gain.value = vel;
+    if (this.mix.reel) {
+      const len = endAt - start;
+      g.gain.setValueAtTime(0, start);
+      g.gain.linearRampToValueAtTime(vel * 0.16, start + len * 0.35);
+      g.gain.linearRampToValueAtTime(vel, endAt - 0.006);
+      g.gain.linearRampToValueAtTime(0, endAt);
+    }
     src.connect(g);
     g.connect(this.route('fx'));
     src.start(start, start - ideal);
@@ -1157,26 +1195,34 @@ class Band {
   signatureBloom(t: number, step: number, mode: ScaleMode, strip: StripId, velScale = 1): void {
     const slots = this.signature.length === 8 ? this.signature : defaultSignature();
     const timbres = [this.bank.celesta, this.bank.harp, this.bank.marimba];
+    const reel = this.mix.reel;
+    const hold = step * (reel ? 1.08 : 3);
+    const release = reel ? (mode === 'minor' ? 0.17 : 0.32) : 0.7;
     slots.forEach((slot, idx) => {
       if (slot.chordDensity === 0) return;
       const time = t + idx * step;
       const degree = clamp(Math.round(slot.noteDegree), 0, 7);
-      const vel = (0.32 + clamp(slot.intensity, 0, 1) * 0.4) * velScale;
-      const zones = timbres[Math.abs(slot.timbreIndex) % 3];
+      const densityGain = reel && slot.chordDensity === 2 ? 0.82 : 1;
+      const vel = (0.32 + clamp(slot.intensity, 0, 1) * 0.4) * velScale * densityGain;
+      const zones = reel && mode === 'major' ? this.bank.celesta : timbres[Math.abs(slot.timbreIndex) % 3];
       const pan = (idx / 7) * 1.2 - 0.6;
-      this.sampled(zones, stepToMidi(7 + degree, mode), time, step * 3, vel, strip, { pan, release: 0.7 });
+      this.sampled(zones, stepToMidi(7 + degree, mode), time, hold, vel, strip, { pan, release });
       if (slot.chordDensity === 2) {
-        this.sampled(zones, stepToMidi(5 + degree, mode), time + 0.012, step * 3, vel * 0.7, strip, { pan: -pan * 0.5, release: 0.7 });
+        this.sampled(zones, stepToMidi(5 + degree, mode), time + 0.012, hold, vel * 0.7, strip, {
+          pan: -pan * 0.5,
+          release,
+        });
       }
     });
   }
 
   dropImpact(t: number, beat: number): void {
-    this.hit(this.bank.kickDrop, t, 1, 'drums');
-    this.hit(this.bank.subBoom, t, 0.8, 'fx');
-    this.hit(this.bank.crash, t, 0.62, 'fx');
+    const reel = this.mix.reel;
+    this.hit(this.bank.kickDrop, t, reel ? 0.64 : 1, 'drums');
+    this.hit(this.bank.subBoom, t, reel ? 0.24 : 0.8, 'fx');
+    this.hit(this.bank.crash, t, reel ? 0.29 : 0.62, 'fx');
     this.mix.pump(t, beat);
-    this.signatureBloom(t + 0.06, beat / 4, 'minor', 'keys', 0.95);
+    this.signatureBloom(t + 0.06, beat / 4, 'minor', 'keys', reel ? 0.42 : 0.95);
   }
 
   /** Tremolo + analog arp + accelerating snare + riser → dead-air breath before `dropAt`. */
@@ -1566,99 +1612,205 @@ class Band {
     this.hit(this.bank.glassShimmer, t, 0.55, 'ui');
   }
 
-  // ---- 8-second highlight reel (120 BPM) ----
+  // ---- 8-second highlight reel: 3 + 3 + 3 + 3 + 4, 120 BPM ----
 
-  renderReel(t0: number): void {
-    const T = (s: number) => t0 + s;
+  private reelInhale(t: number, impact: number): void {
+    const len = impact - t;
+    this.reverseSwell(impact, t, 0.26);
+    this.riser(t, len, 0.17);
+    for (const [m, pan] of [[64, -0.28], [69, 0.28]] as const) {
+      this.sampled(this.bank.strings, m, t, len - 0.012, 0.32, 'strings', {
+        attack: 0.045,
+        release: 0.21,
+        pan,
+        tone: 5600,
+        toneEnd: 820,
+      });
+    }
+    // Two registers fold into A; C# points to the D at impact.
+    for (const [at, m, cutoff] of [
+      [0, 76, 4400],
+      [0.0625, 61, 3100],
+      [0.125, 73, 2100],
+      [0.175, 64, 1450],
+      [0.218, 69, 950],
+    ] as const) {
+      this.arp(m, t + at, 0.055, 0.32, cutoff);
+    }
+    const pull = this.osc('sine', midiToHz(33), t, impact);
+    pull.frequency.setValueAtTime(midiToHz(33), t);
+    pull.frequency.exponentialRampToValueAtTime(midiToHz(37), impact - 0.012);
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0, t);
+    env.gain.linearRampToValueAtTime(0.026, t + 0.075);
+    env.gain.linearRampToValueAtTime(0.115, impact - 0.036);
+    env.gain.linearRampToValueAtTime(0, impact - 0.004);
+    pull.connect(env);
+    env.connect(this.route('bass'));
+    this.track([pull], t, impact);
+    this.hit(this.bank.glassShimmer, impact - 0.092, 0.075, 'fx', { pan: 0.16 });
+  }
+
+  renderReel(t0: number, foleyOnly = false): void {
+    const T = (seconds: number) => t0 + seconds;
     const B = 0.5;
-    this.keycap(true, T(0));
+    const impact = T(4.78);
+    // No random detune: live, offline and exported attacks should agree.
+    this.hit(this.bank.keycapDown, t0, 0.48, 'foley');
+    this.hit(this.bank.keycapUp, impact - 0.042, 0.19, 'foley', { rate: 1.06 });
+    this.hit(this.bank.keycapUp, T(7.55), 0.23, 'foley', { rate: 0.96 });
+    if (foleyOnly) return;
 
-    // 0.0-1.5 s: the leitmotif cell on felt piano, cello and a dawn string swell.
-    this.bowed(50, T(0.15), 1.45, 0.5, { strip: 'cello', attack: 0.25, release: 0.8 });
-    [57, 62, 65, 69].forEach((n) => this.bowed(n, T(0.2), 1.3, 0.3, { attack: 0.45, release: 0.6 }));
-    this.piano(38, T(0.14), 1.4, 0.45, { pedal: true });
-    this.piano(45, T(0.17), 1.3, 0.34, { pedal: true });
-    this.piano(69, T(0.16), 0.26, 0.55, { pedal: true });
-    this.piano(74, T(0.42), 0.75, 0.76, { pedal: true });
-    this.piano(72, T(1.17), 0.25, 0.56, { pedal: true });
-    this.piano(69, T(1.42), 0.6, 0.62, { pedal: true });
-    this.sampled(this.bank.celesta, 86, T(0.42), 0.6, 0.22, 'keys', { pan: 0.4, release: 0.8 });
+    const bell = (m: number, s: number, v: number, pan: number, hold = 0.24) =>
+      this.sampled(this.bank.celesta, m, T(s), hold, v, 'keys', { pan, release: 0.48 });
+    const bow = (m: number, s: number, off: number, v: number, pan = 0, attack = 0.14, release = 0.48) =>
+      this.bowed(m, T(s), off - s, v, { pan, attack, release });
 
-    // 1.5-3.5 s: the city groove - B♭maj7 → C6.
-    const groove = [
-      { start: 1.5, bass: 34, tones: [46, 53, 58, 62], pad: [57, 62, 65, 69] },
-      { start: 2.5, bass: 36, tones: [48, 55, 60, 64], pad: [57, 60, 64, 67] },
+    // Pickup and afterglow, not four new downbeat crashes.
+    for (const [cut, m, air, pan] of [
+      [1.5, 69, 0.105, -0.26],
+      [3, 74, 0.13, 0.28],
+      [4.5, 81, 0.15, -0.15],
+      [6, 86, 0.085, 0.2],
+    ] as const) {
+      this.reverseSwell(T(cut), T(cut - 0.24), air);
+      if (cut < 6) this.hit(this.bank.brushSwish, T(cut - 0.19), air * 0.65, 'perc', { pan });
+      if (cut === 1.5) this.piano(m, T(cut - 0.1875), 0.54, 0.49, { pedal: true });
+      else bell(m, cut - 0.1875, cut === 6 ? 0.22 : 0.18, pan, 0.55);
+    }
+
+    // I. The common D/A pair is a single bow across the first edit.
+    this.piano(38, T(0.04), 1.08, 0.39, { pedal: true });
+    this.piano(45, T(0.095), 1.14, 0.29, { pedal: true });
+    bow(50, 0.055, 1.69, 0.39, -0.08, 0.22, 0.55);
+    bow(62, 0.14, 2.24, 0.27, -0.22, 0.36);
+    bow(65, 0.22, 1.92, 0.23, 0.25, 0.41);
+    bow(69, 0.27, 1.99, 0.22, 0.1, 0.38);
+    bow(64, 0.49, 1.12, 0.18, -0.1, 0.21, 0.36);
+    this.piano(69, T(0.125), 0.29, 0.46, { pedal: true, intimate: true });
+    this.piano(74, T(0.5), 0.48, 0.62, { pedal: true });
+    bell(86, 0.75, 0.23, 0.36, 0.53);
+    this.piano(72, T(1), 0.25, 0.45, { pedal: true });
+    this.piano(53, T(1.375), 0.12, 0.26, { muted: true, strip: 'keys' });
+
+    // II. The 16th-note engine dovetails into the scanner rather than stopping at 3.
+    bow(46, 1.45, 2.33, 0.33, -0.12);
+    bow(57, 1.38, 3.32, 0.25, 0.18, 0.25);
+    bow(48, 2.42, 3.79, 0.32, -0.12);
+    bow(64, 2.43, 2.95, 0.24, 0.24, 0.14, 0.33);
+    bow(67, 2.52, 3.72, 0.22, -0.26);
+    this.synthBass(46, T(1.5), 0.57, 0.53, 0.34);
+    this.synthBass(46, T(2.25), 0.16, 0.36, 0.4);
+    this.synthBass(48, T(2.5), 0.54, 0.48, 0.42);
+    for (const [s, v] of [
+      [1.5, 0.47],
+      [2.5, 0.43],
+      [3, 0.46],
+      [4, 0.39],
+    ] as const) {
+      this.hit(this.bank.kickDeep, T(s), v, 'drums');
+    }
+    this.hit(this.bank.rim, T(2), 0.28, 'drums', { pan: 0.12 });
+    const orbit = [46, 53, 57, 62];
+    const scan = [48, 55, 57, 64];
+    const lift = [48, 55, 58, 62];
+    for (let k = 0; k < 16; k += 1) {
+      const s = 1.5 + (k * B) / 4;
+      const tones = k < 8 ? orbit : k < 12 ? scan : lift;
+      const v = SCALE_OST_VEL[k % 4] * (k < 12 ? 0.61 : 0.46 - 0.085 * (k - 12));
+      this.piano(tones[SCALE_OST_PATTERN[k]], T(s), 0.104, v, { muted: true, strip: 'keys' });
+      this.hit(this.bank.shaker, T(s), v * (k % 2 ? 0.58 : 0.3), 'perc', { pan: -0.32 });
+      if (k % 4 === 2) this.hit(this.bank.hatClosed, T(s), 0.13, 'perc', { pan: 0.32 });
+    }
+    for (const [s, m, pan] of [
+      [1.68, 65, -0.36],
+      [1.8, 69, 0],
+      [1.92, 74, 0.36],
+    ] as const) {
+      this.sampled(this.bank.marimba, m, T(s), 0.18, 0.32, 'keys', { pan, release: 0.27 });
+    }
+    const theme: readonly MidiEvent[] = [
+      [1.75, 0.23, 65, 0.39],
+      [2, 0.23, 67, 0.42],
+      [2.25, 0.23, 69, 0.45],
+      [2.5, 0.24, 70, 0.49],
+      [2.75, 0.24, 69, 0.42],
+      [3, 0.44, 67, 0.4],
     ];
-    for (const g of groove) {
-      for (let s = 0; s < 8; s += 1) {
-        const t = T(g.start + s * 0.125);
-        const m = g.tones[SCALE_OST_PATTERN[s]];
-        const vel = SCALE_OST_VEL[s % 4];
-        this.piano(m, t, 0.14, vel * 0.82, { strip: 'keys', muted: true });
-        this.sampled(this.bank.marimba, m + 12, t, 0.2, vel * 0.42, 'keys', { pan: s % 2 === 0 ? -0.3 : 0.3 });
-      }
-      this.synthBass(g.bass + 12, T(g.start), 0.7, 0.75, 0.5);
-      this.synthBass(g.bass + 12, T(g.start + 0.75), 0.2, 0.58, 0.5);
-      g.pad.forEach((n) => this.bowed(n, T(g.start), 1.0, 0.28, { attack: 0.3, release: 0.5 }));
-    }
-    for (const k of [1.5, 2.25, 2.5, 3.25]) this.hit(this.bank.kickDeep, T(k), 0.8, 'drums');
-    for (const k of [2.0, 3.0]) this.hit(this.bank.rim, T(k), 0.52, 'drums', { pan: 0.12 });
-    for (let s = 0; s < 16; s += 1) this.hit(this.bank.shaker, T(1.5 + s * 0.125), s % 2 === 1 ? 0.32 : 0.2, 'perc', { pan: -0.35 });
-    for (let k = 0; k < 4; k += 1) this.hit(this.bank.hatClosed, T(1.75 + k * 0.5), 0.26, 'perc', { pan: 0.3 });
-    const melody: readonly (readonly [number, number, number, number])[] = [
-      [1.75, 0.25, 65, 0.55],
-      [2.0, 0.25, 67, 0.6],
-      [2.25, 0.25, 69, 0.64],
-      [2.5, 0.5, 70, 0.74],
-      [3.0, 0.25, 69, 0.62],
-      [3.25, 0.25, 67, 0.6],
-    ];
-    for (const [s, d, m, v] of melody) {
-      this.bowed(m, T(s), d + 0.05, v * 0.85, { attack: 0.06, release: 0.3 });
-      this.piano(m, T(s), d, v * 0.55);
+    for (const [s, d, m, v] of theme) {
+      bow(m, s, s + d, v, 0.08, 0.055, 0.29);
+      this.piano(m, T(s), d, v * 0.72);
     }
 
-    // 3.5-4.6 s: tension build, 4.6-5.05 s: dead-air breath.
-    this.climaxBuild(T(3.5), T(4.6), T(5.05));
+    // III. C pedal, Gm9 upper structure, then A7sus4. No dead-air automation.
+    this.synthBass(36, T(3.125), 0.57, 0.42, 0.32);
+    bow(58, 2.96, 3.82, 0.3, -0.18);
+    bow(65, 3.04, 3.86, 0.28, 0.21);
+    bow(62, 3.08, 4.42, 0.26, -0.12, 0.15, 0.22);
+    this.piano(74, T(3.375), 0.51, 0.38, { pedal: true });
+    bell(86, 3.5, 0.31, 0.26, 0.48);
+    this.hit(this.bank.glassShimmer, T(3.34), 0.08, 'fx', { pan: -0.17 });
+    this.riser(T(3.1), 1.4, 0.13);
+    this.tremolo([57, 62, 67], T(3.36), 1.21, 0.075, 0.21, 8);
+    const climb = [55, 58, 62, 65, 69, 74, 77, 81, 69, 74, 76, 79];
+    climb.forEach((m, i) => this.arp(m, T(3 + (i * B) / 4), 0.088, 0.28 + 0.014 * i, 680 + i * 320));
+    for (const [i, s] of [3.5, 3.75, 4, 4.125, 4.25, 4.34375, 4.40625].entries()) {
+      this.hit(this.bank.snare, T(s), 0.09 + 0.021 * i, 'drums', { tone: 2200 + 630 * i });
+    }
+    bow(45, 3.94, 4.57, 0.38, -0.09, 0.095, 0.28);
+    bow(64, 3.94, 5.07, 0.26, 0.22, 0.12, 0.42);
+    bow(69, 4.06, 5.34, 0.25, -0.19, 0.16);
+    bow(67, 4.02, 4.61, 0.25, 0.08, 0.12, 0.24);
+    this.piano(61, T(4.5), 0.135, 0.31, { muted: true });
+    this.reelInhale(T(4.5), impact);
 
-    // 5.05 s: the drop - Dm9 → C6/9 with the soaring octave lead and the personal signature.
-    this.dropImpact(T(5.05), B);
-    for (const k of [5.55, 6.05]) {
-      this.hit(this.bank.kickDrop, T(k), 0.88, 'drums');
-      this.mix.pump(T(k), B);
-    }
-    this.hit(this.bank.clap, T(5.55), 0.6, 'drums');
-    this.hit(this.bank.snare, T(5.55), 0.4, 'drums');
-    for (const k of [5.3, 5.8, 6.3]) {
-      this.hit(this.bank.hatClosed, T(k), 0.36, 'perc', { pan: 0.3 });
-      this.synthBass(k < 6.05 ? 38 : 36, T(k), 0.2, 0.6, 0.7);
-    }
-    for (let s = 0; s < 12; s += 1) this.hit(this.bank.shaker, T(5.05 + s * 0.125), s % 2 === 1 ? 0.24 : 0.14, 'perc', { pan: -0.4 });
-    this.sub(26, T(5.05), 1.0, 0.85);
-    this.sub(24, T(6.05), 0.5, 0.8);
-    this.supersaw([53, 57, 60, 64, 69], T(5.05), 1.0, 0.62);
-    this.supersaw([55, 57, 62, 64, 67], T(6.05), 0.5, 0.6);
-    [60, 64, 69].forEach((n) => this.bowed(n + 12, T(5.05), 1.0, 0.4, { attack: 0.06, release: 0.4 }));
-    [62, 64, 67].forEach((n) => this.bowed(n + 12, T(6.05), 0.5, 0.4, { attack: 0.06, release: 0.4 }));
+    // IV. Only one downstroke. Let the kick/boom speak before adding sustained lows.
+    this.dropImpact(impact, B);
+    this.sub(26, T(4.91), 0.24, 0.3);
+    this.synthBass(38, T(5), 0.16, 0.43, 0.54);
+    this.hit(this.bank.hatClosed, T(5), 0.17, 'perc', { pan: 0.26 });
+    this.hit(this.bank.kickSoft, T(5.25), 0.42, 'drums');
+    this.mix.pump(T(5.25), B);
+    this.hit(this.bank.clap, T(5.25), 0.21, 'drums');
+    this.hit(this.bank.shaker, T(5.375), 0.11, 'perc', { pan: -0.25 });
+    this.hit(this.bank.brushSwish, T(5.5), 0.085, 'perc', { pan: 0.22 });
+    this.synthBass(34, T(5.27), 0.235, 0.42, 0.32);
+    this.synthBass(36, T(5.625), 0.205, 0.32, 0.2);
+    this.supersaw([53, 57, 60, 64, 69], impact, 0.39, 0.49);
+    this.supersaw([53, 57, 60, 62], T(5.25), 0.26, 0.4);
+    this.supersaw([55, 57, 62, 64], T(5.625), 0.25, 0.33);
+    bow(50, 4.78, 5.14, 0.35, -0.15, 0.06, 0.32);
+    bow(65, 4.78, 5.45, 0.34, 0.23, 0.06, 0.26);
+    bow(72, 4.78, 5.53, 0.29, -0.21, 0.065, 0.26);
+    bow(74, 4.79, 6.35, 0.3, 0.24, 0.085);
+    bow(76, 5.63, 6.51, 0.24, -0.2, 0.11);
     for (const [s, d, m, v] of [
-      [5.05, 0.7, 86, 0.85],
-      [5.8, 0.24, 84, 0.66],
-      [6.05, 0.45, 81, 0.75],
+      [4.78, 0.39, 86, 0.65],
+      [5.25, 0.21, 84, 0.51],
+      [5.5, 0.32, 81, 0.54],
     ] as const) {
       this.lead(m, T(s), d, v);
-      this.bowed(m, T(s), d + 0.05, v * 0.5, { attack: 0.05, release: 0.4 });
+      bow(m - 12, s, s + d + 0.045, v * 0.47, 0.08, 0.045, 0.3);
     }
+    bow(81, 5.49, 6.64, 0.33, -0.24, 0.09, 0.58);
 
-    // 6.55 s: resolve into radiant D major (♭VII → I), keycap release at 7.65 s.
-    this.piano(38, T(6.55), 1.4, 0.5, { pedal: true });
-    AFTER_CHORDS[3][0].notes.forEach((n, i) => this.piano(n, T(6.57 + i * 0.035), 1.35, 0.5 - i * 0.025, { pedal: true }));
-    [57, 61, 64, 66].forEach((n) => this.bowed(n, T(6.55), 0.95, 0.34, { attack: 0.2, release: 0.5 }));
-    [62, 66, 69].forEach((n) => this.choir(n, T(6.55), 0.95, 0.26));
-    this.bowed(50, T(6.55), 0.95, 0.45, { strip: 'cello', attack: 0.15, release: 0.5 });
-    this.sub(26, T(6.55), 0.7, 0.4);
-    this.sampled(this.bank.celesta, 90, T(6.6), 0.9, 0.3, 'keys', { pan: 0.3, release: 0.8 });
-    this.sampled(this.bank.celesta, 81, T(6.85), 0.9, 0.24, 'keys', { pan: -0.3, release: 0.8 });
-    this.keycap(false, T(7.65));
+    // V. Let D, A and E stay still; walk the inner voices up to F# and C#.
+    this.piano(38, T(6), 0.93, 0.46, { pedal: true });
+    AFTER_CHORDS[3][0].notes.forEach((m, i) => {
+      this.piano(m, T(6.025 + i * 0.049), 0.88 - i * 0.035, 0.38 - i * 0.016, { pedal: true });
+    });
+    bow(50, 5.98, 7.13, 0.38, -0.09, 0.145, 0.58);
+    bow(57, 6, 7.11, 0.26, 0.21, 0.21, 0.51);
+    bow(61, 6.045, 6.99, 0.21, -0.22, 0.23, 0.46);
+    bow(66, 6.015, 7.08, 0.29, 0.16, 0.19, 0.5);
+    this.choir(62, T(5.96), 0.94, 0.2);
+    this.choir(69, T(6.035), 0.94, 0.18);
+    bell(78, 6.16, 0.22, -0.33);
+    bell(81, 6.26, 0.21, 0);
+    bell(86, 6.36, 0.23, 0.33, 0.42);
+    this.signatureBloom(T(6.5), B / 4, 'major', 'keys', 0.32);
+    this.piano(69, T(6.75), 0.36, 0.26, { pedal: true });
+    this.piano(74, T(7), 0.28, 0.31, { pedal: true });
   }
 }
 
@@ -1666,34 +1818,76 @@ class Band {
 // Public API
 // ---------------------------------------------------------------------------
 
-/**
- * Schedules the 8-second highlight-reel score onto `destination` with the same
- * instruments, hall and mastering chain as the live stage:
- *   0.00-1.50 s  Enter press + leitmotif cell on felt piano, cello, dawn strings
- *   1.50-3.50 s  City groove (ostinato, Moog bass, kick/rim/shaker, string theme)
- *   3.50-4.60 s  Tremolo / analog arp / snare-roll build
- *   4.60-5.05 s  Dead-air breath with a single keycap tick
- *   5.05-6.55 s  Sidechained drop: octave lead + personal signature bloom
- *   6.55-8.00 s  Radiant D-major resolution, keycap release at 7.65 s
- */
+const REEL_SECONDS = 8;
+type ReelSound = Exclude<AudioMode, 'mute'>;
+
+function placeReel(
+  ctx: BaseAudioContext,
+  destination: AudioNode,
+  signatureSlots: SignatureSlot[],
+  startOffsetSec: number,
+  bank: AcousticSampleBank,
+  mode: ReelSound
+): void {
+  const mix = new StudioMixer(ctx, destination, true);
+  const band = new Band(ctx, mix, bank);
+  band.signature = signatureSlots;
+  const now = ctx.currentTime;
+  const t0 = now + startOffsetSec;
+  mix.setMode(mode, now, true);
+  mix.setTempo(0.5, now);
+  mix.setSpace(0.78, now);
+  band.renderReel(t0, mode === 'sfx');
+  const gain = mix.output.gain;
+  gain.setValueAtTime(0, t0);
+  gain.linearRampToValueAtTime(MASTER_TRIM, t0 + 0.004);
+  gain.setValueAtTime(MASTER_TRIM, t0 + 7.65);
+  // Sample a half-cosine with linear segments; exact zero, no exponential to zero.
+  for (let i = 1; i <= 24; i += 1) {
+    const x = i / 24;
+    gain.linearRampToValueAtTime(
+      i === 24 ? 0 : MASTER_TRIM * (0.5 + 0.5 * Math.cos(Math.PI * x)),
+      t0 + (i === 24 ? 7.99 : 7.65 + 0.34 * x)
+    );
+  }
+}
+
+/** One 120 BPM reel. Pass offset 0 for an exactly eight-second offline context. */
 export function scheduleHighlightReelScore(
-  ctx: AudioContext,
+  ctx: BaseAudioContext,
   destination: AudioNode,
   signatureSlots: SignatureSlot[],
   startOffsetSec = 0.05
 ): void {
   const bank = getOrCreateAcousticSampleBank(ctx);
   warmAcousticSampleBank(ctx, Number.POSITIVE_INFINITY);
-  const mix = new StudioMixer(ctx, destination);
-  const band = new Band(ctx, mix, bank);
-  band.signature = signatureSlots;
-  const t0 = ctx.currentTime + startOffsetSec;
-  mix.setMode('full', ctx.currentTime, true);
-  mix.setTempo(0.5, ctx.currentTime);
-  mix.setSpace(0.78, ctx.currentTime);
-  band.renderReel(t0);
-  mix.output.gain.setValueAtTime(MASTER_TRIM, t0 + 7.72);
-  mix.output.gain.linearRampToValueAtTime(0, t0 + 7.98);
+  placeReel(ctx, destination, signatureSlots, startOffsetSec, bank, 'full');
+}
+
+/** Shared master for capture and preview. No AudioContext or DOM required to import. */
+export async function renderHighlightReelBuffer(
+  sampleRate: number,
+  signatureSlots: SignatureSlot[],
+  mode: ReelSound = 'full',
+  sharedBank?: AcousticSampleBank
+): Promise<AudioBuffer> {
+  const offline = new OfflineAudioContext(2, Math.round(sampleRate * REEL_SECONDS), sampleRate);
+  const bank = sharedBank ?? getOrCreateAcousticSampleBank(offline);
+  placeReel(offline, offline.destination, signatureSlots, 0, bank, mode);
+  return offline.startRendering();
+}
+
+function reelOutputTime(ctx: AudioContext, nowMs: number): number {
+  const stamp = ctx.getOutputTimestamp?.();
+  if (stamp?.performanceTime && stamp.contextTime !== undefined) {
+    return stamp.contextTime + (nowMs - stamp.performanceTime) / 1000;
+  }
+  return (
+    ctx.currentTime -
+    (ctx.baseLatency || 0) -
+    (ctx.outputLatency || 0) +
+    (nowMs - performance.now()) / 1000
+  );
 }
 
 export class AfterEnterScoreEngine {
@@ -1719,10 +1913,139 @@ export class AfterEnterScoreEngine {
   private dropAt = 0;
   private dropFired = false;
   private onClimaxDropCallback: (() => void) | null = null;
+  private stageGate: GainNode | null = null;
+  private reelEpochMs: number | null = null;
+  private reelGeneration = 0;
+  private reelCache: Partial<Record<ReelSound, Promise<AudioBuffer>>> = {};
+  private reelVoice: { source: AudioBufferSourceNode; gate: GainNode; origin: number } | null = null;
+  private suspendTimer: number | null = null;
+
+  /** The exact performance.now() epoch owned by the canvas, or null on exit. */
+  public setReelPreview(epochMs: number | null): void {
+    if (this.reelEpochMs === epochMs) return;
+    const wasActive = this.reelEpochMs !== null;
+    this.reelEpochMs = epochMs;
+    if (this.scene !== 'after_enter' || !this.ctx || !this.isPlaying) return;
+    if (epochMs !== null) {
+      if (!wasActive) {
+        this.stopTimer();
+        this.band?.endSection(this.ctx.currentTime);
+        this.stageGate?.gain.setTargetAtTime(0, this.ctx.currentTime, 0.009);
+      }
+      this.syncReel();
+    } else {
+      this.stopReelVoice();
+      this.enterMovement('after_enter');
+    }
+  }
+
+  /** Use the sound device as the long-running clock once a loop has joined. */
+  public reelTime(nowMs: number, epochMs: number): number {
+    const ctx = this.ctx;
+    const voice = this.reelVoice;
+    const elapsed =
+      voice && ctx?.state === 'running' && epochMs === this.reelEpochMs
+        ? reelOutputTime(ctx, nowMs) - voice.origin
+        : (nowMs - epochMs) / 1000;
+    return Math.max(0, elapsed) % REEL_SECONDS;
+  }
+
+  private stopReelVoice(): void {
+    ++this.reelGeneration;
+    const voice = this.reelVoice;
+    this.reelVoice = null;
+    if (!voice) return;
+    const { source, gate } = voice;
+    const ctx = source.context;
+    const now = ctx.currentTime;
+    gate.gain.cancelScheduledValues(now);
+    if (ctx.state !== 'running') {
+      gate.gain.setValueAtTime(0, now);
+      source.stop(now);
+      source.disconnect();
+      gate.disconnect();
+      return;
+    }
+    gate.gain.setTargetAtTime(0, now, 0.004);
+    source.stop(now + 0.048);
+  }
+
+  private syncReel(): void {
+    this.stopReelVoice();
+    const generation = this.reelGeneration;
+    const ctx = this.ctx;
+    const analyser = this.analyser;
+    const epoch = this.reelEpochMs;
+    const mode = this.audioMode;
+    if (
+      !ctx ||
+      !analyser ||
+      !this.band ||
+      epoch === null ||
+      this.scene !== 'after_enter' ||
+      !this.isPlaying ||
+      this.isPaused ||
+      mode === 'mute' ||
+      ctx.state !== 'running' ||
+      typeof OfflineAudioContext === 'undefined'
+    ) {
+      return;
+    }
+    const pending = (this.reelCache[mode] ??= renderHighlightReelBuffer(
+      ctx.sampleRate,
+      this.signatureSlots,
+      mode,
+      this.band.bank
+    ));
+    void pending.then(
+      (buffer) => {
+        if (generation !== this.reelGeneration || ctx !== this.ctx || ctx.state !== 'running') return;
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        source.loop = true;
+        source.loopStart = 0;
+        source.loopEnd = buffer.duration;
+        const gate = ctx.createGain();
+        gate.gain.value = 0;
+        source.connect(gate);
+        gate.connect(analyser);
+        source.onended = () => {
+          source.disconnect();
+          gate.disconnect();
+        };
+        // A slow first bake joins the visible phase. Never reset the visual epoch on completion.
+        const nowMs = performance.now();
+        const audible = reelOutputTime(ctx, nowMs);
+        const when = ctx.currentTime + 0.012;
+        const origin = audible - (nowMs - epoch) / 1000;
+        const offset = (((when - origin) % buffer.duration) + buffer.duration) % buffer.duration;
+        gate.gain.setTargetAtTime(1, when, 0.006);
+        source.start(when, offset);
+        this.reelVoice = { source, gate, origin };
+      },
+      () => {
+        // Optional preview stays visual-only. Do not poison subsequent user attempts.
+        if (this.reelCache[mode] === pending) delete this.reelCache[mode];
+      }
+    );
+  }
+
+  private readonly onReelContextState = (): void => {
+    if (this.reelEpochMs !== null) this.syncReel();
+  };
+
+  private cancelPendingSuspend(): void {
+    if (this.suspendTimer === null) return;
+    window.clearTimeout(this.suspendTimer);
+    this.suspendTimer = null;
+  }
 
   public setSignature(slots: SignatureSlot[]): void {
+    if (this.signatureSlots === slots) return;
     this.signatureSlots = slots;
     if (this.band) this.band.signature = slots;
+    this.reelCache = {};
+    if (this.reelEpochMs !== null) this.syncReel();
   }
 
   public setOnClimaxDrop(cb: (() => void) | null): void {
@@ -1743,7 +2066,11 @@ export class AfterEnterScoreEngine {
         analyser.fftSize = 256;
         analyser.smoothingTimeConstant = 0.78;
         analyser.connect(ctx.destination);
-        const mixer = new StudioMixer(ctx, analyser);
+        const stageGate = ctx.createGain();
+        stageGate.connect(analyser);
+        const mixer = new StudioMixer(ctx, stageGate);
+        this.stageGate = stageGate;
+        ctx.addEventListener('statechange', this.onReelContextState);
         const bank = getOrCreateAcousticSampleBank(ctx);
         warmAcousticSampleBank(ctx, 24);
         const band = new Band(ctx, mixer, bank);
@@ -1755,6 +2082,7 @@ export class AfterEnterScoreEngine {
         this.band = band;
         this.warmInBackground();
       }
+      this.cancelPendingSuspend();
       if (this.ctx.state === 'suspended') {
         void this.ctx.resume();
       }
@@ -1763,6 +2091,7 @@ export class AfterEnterScoreEngine {
       this.isPlaying = true;
       this.isPaused = false;
       if (!wasPlaying || scene !== this.scene) this.enterMovement(scene);
+      else if (this.reelEpochMs !== null) this.syncReel();
       this.startScheduler();
       return true;
     } catch {
@@ -1771,8 +2100,10 @@ export class AfterEnterScoreEngine {
   }
 
   public setAudioMode(mode: AudioMode): void {
+    if (mode === this.audioMode) return;
     this.audioMode = mode;
     this.applyMode();
+    if (this.reelEpochMs !== null) this.syncReel();
   }
 
   public setSlowMo(enabled: boolean): void {
@@ -1819,25 +2150,38 @@ export class AfterEnterScoreEngine {
   }
 
   public pause(): void {
+    if (this.isPaused) return;
     this.isPaused = true;
     this.stopTimer();
     this.clearDropTimer();
-    if (this.ctx && this.ctx.state === 'running') {
-      void this.ctx.suspend();
+    this.stopReelVoice();
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') return;
+    if (this.reelEpochMs === null) {
+      void ctx.suspend();
+      return;
     }
+    this.suspendTimer = window.setTimeout(() => {
+      this.suspendTimer = null;
+      if (this.isPaused && this.ctx === ctx && ctx.state === 'running') void ctx.suspend();
+    }, 60);
   }
 
   public resume(): void {
     if (!this.isPlaying) return;
+    this.cancelPendingSuspend();
     this.isPaused = false;
-    if (this.ctx && this.ctx.state === 'suspended') {
-      void this.ctx.resume();
-    }
+    if (this.ctx?.state === 'suspended') void this.ctx.resume();
     if (this.dropAt > 0 && !this.dropFired) this.armDropTimer();
+    if (this.reelEpochMs !== null) this.syncReel();
     this.startScheduler();
   }
 
   public dispose(): void {
+    this.cancelPendingSuspend();
+    this.reelEpochMs = null;
+    this.stopReelVoice();
+    this.reelCache = {};
     this.isPlaying = false;
     this.isPaused = false;
     this.stopTimer();
@@ -1848,12 +2192,19 @@ export class AfterEnterScoreEngine {
     }
     if (this.ctx) {
       const c = this.ctx;
+      c.removeEventListener('statechange', this.onReelContextState);
+      this.stageGate?.gain.setTargetAtTime(0, c.currentTime, 0.004);
+      this.stageGate = null;
       this.ctx = null;
       this.mixer = null;
       this.analyser = null;
       this.fftBins = null;
       this.band = null;
-      void c.close().catch(() => {});
+      const close = () => {
+        void c.close().catch(() => {});
+      };
+      if (c.state === 'running') window.setTimeout(close, 65);
+      else close();
     }
   }
 
@@ -1969,7 +2320,7 @@ export class AfterEnterScoreEngine {
   }
 
   private ensureContextForSfx(): boolean {
-    if (this.audioMode === 'mute') return false;
+    if (this.audioMode === 'mute' || this.isPaused || this.reelEpochMs !== null) return false;
     if (!this.ctx) {
       return this.unlockAndStart(this.scene);
     }
@@ -1993,6 +2344,11 @@ export class AfterEnterScoreEngine {
     this.scene = scene;
     if (!this.ctx || !this.mixer || !this.band) return;
     const now = this.ctx.currentTime;
+    if (scene !== 'after_enter' && this.reelEpochMs !== null) {
+      this.reelEpochMs = null;
+      this.stopReelVoice();
+    }
+    this.stageGate?.gain.setTargetAtTime(this.reelEpochMs === null ? 1 : 0, now, 0.009);
     const spec = MOVEMENTS[scene];
     this.band.endSection(now);
     this.clearDropTimer();
@@ -2004,6 +2360,12 @@ export class AfterEnterScoreEngine {
     this.dropFired = false;
     if (scene === 'polyphony') this.planClimax(now, now + CLIMAX_DROP_DELAY_SEC);
     else this.nextBarTime = now + 0.06;
+    if (this.reelEpochMs !== null) {
+      this.stopTimer();
+      this.syncReel();
+    } else if (this.isPlaying && !this.isPaused && this.timerId === null) {
+      this.startScheduler();
+    }
   }
 
   /** Build → breath → drop at `dropAt`; drop bars start on the drop. */
@@ -2048,6 +2410,7 @@ export class AfterEnterScoreEngine {
   private startScheduler(): void {
     if (!this.ctx) return;
     this.stopTimer();
+    if (this.reelEpochMs !== null) return;
     this.timerId = window.setInterval(() => this.schedulerTick(), 50);
     this.schedulerTick();
   }

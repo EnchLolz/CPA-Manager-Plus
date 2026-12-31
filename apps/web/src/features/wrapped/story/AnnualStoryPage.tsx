@@ -3,11 +3,11 @@ import { useTranslation } from 'react-i18next';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useVisualEffectsStore } from '@/stores';
 import { resolveBrowserTimeZone } from '../hooks/useWrappedData';
-import { formatCompactTokens } from '../model/scenes';
 import { AfterEnterStage, FIRST_LIGHT_HANDOFF_MS, type ScaleLensId } from './AfterEnterStage';
 import {
   ContextScaleScene,
   EnsemblePolyphonyScene,
+  FinaleShareStageScene,
   FirstLightStageScene,
   GuessLeadStageScene,
   IdentityStageScene,
@@ -15,19 +15,10 @@ import {
   OvertureCastScene,
   PeakDayStageScene,
 } from './TheaterScenes';
-import {
-  downloadCanvasPng,
-  renderArtifactToCanvas,
-  type ExportArtifactKind,
-  type PublicShareOptions,
-} from './afterEnterExport';
+import type { PublicShareOptions } from './afterEnterExport';
 import {
   isReelRecordingSupported,
-  REEL_DURATION_SEC,
-  REEL_HEIGHT,
-  REEL_WIDTH,
   recordHighlightReelVideo,
-  renderHighlightReelFrame,
   triggerBlobDownload,
 } from './afterEnterReel';
 import { AfterEnterScoreEngine, type AudioEnergy, type AudioMode } from './afterEnterScore';
@@ -44,7 +35,6 @@ import { useStorySnapshot } from './useStorySnapshot';
 import styles from './AnnualStoryPage.module.scss';
 
 type ScaleLens = ScaleLensId;
-type ExportTabKind = ExportArtifactKind | 'highlight_reel';
 
 
 
@@ -146,19 +136,21 @@ export default function AnnualStoryPage() {
   >(null);
   const [orbitAngles, setOrbitAngles] = useState({ yaw: 0, pitch: 0 });
 
-  // Export Studio Modal State (Strict Public Allowlist by default)
-  const [exportKind, setExportKind] = useState<ExportTabKind | null>(null);
-  const [includeTokens, setIncludeTokens] = useState(false);
-  const [includeModels, setIncludeModels] = useState(false);
+  // Act 08 Unified Share Studio State (Sensitive dates & pricing off by default)
+  const [finaleLightboxOpen, setFinaleLightboxOpen] = useState(false);
+  const [finaleReelActive, setFinaleReelActive] = useState(false);
+  const [finaleFromIdentity, setFinaleFromIdentity] = useState(false);
+  const [includeTokens, setIncludeTokens] = useState(true);
+  const [includeModels, setIncludeModels] = useState(true);
   const [includeDates, setIncludeDates] = useState(false);
   const [includePricing, setIncludePricing] = useState(false);
-  const [includeMemoryNote, setIncludeMemoryNote] = useState(false);
+  const [includeSignature, setIncludeSignature] = useState(true);
+  const [includeMemoryNote, setIncludeMemoryNote] = useState(true);
   const [reelRecording, setReelRecording] = useState(false);
   const [reelProgress, setReelProgress] = useState(0);
   const [reelMessage, setReelMessage] = useState<string | null>(null);
   const reelSupported = useMemo(() => isReelRecordingSupported(), []);
   const reelAbortRef = useRef<AbortController | null>(null);
-  const exportCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const scoreRef = useRef<AfterEnterScoreEngine | null>(null);
   const dragRef = useRef<{ active: boolean; x: number; y: number }>({ active: false, x: 0, y: 0 });
@@ -217,12 +209,13 @@ export default function AnnualStoryPage() {
     setReelRecording(false);
     setReelProgress(0);
     setReelMessage(null);
-    setExportKind(null);
-    setIncludeTokens(false);
-    setIncludeModels(false);
+    setFinaleLightboxOpen(false);
+    setIncludeTokens(true);
+    setIncludeModels(true);
     setIncludeDates(false);
     setIncludePricing(false);
-    setIncludeMemoryNote(false);
+    setIncludeSignature(true);
+    setIncludeMemoryNote(true);
   }, []);
 
   // Instantiate & cleanly dispose audio engine
@@ -313,7 +306,7 @@ export default function AnnualStoryPage() {
 
   // Auto-advance director clock aligned to musical bar downbeats (pauses in modal, typing, or manual pause)
   useEffect(() => {
-    if (!model?.hasData || !autoPlay || isPaused || exportKind !== null || showMemoryInput) return;
+    if (!model?.hasData || !autoPlay || isPaused || finaleLightboxOpen || showMemoryInput) return;
     if (sceneIndex === 0 || sceneIndex >= AFTER_ENTER_SCENES.length - 1) return;
     // Pause auto-advance on guess scene until user picks or skips manually
     if (currentScene === 'guess_lead' && (
@@ -331,6 +324,9 @@ export default function AnnualStoryPage() {
         beginFirstLightHandoff(nextIdx);
         return;
       }
+      setFinaleFromIdentity(
+        currentScene === 'identity' && AFTER_ENTER_SCENES[nextIdx]?.id === 'after_enter' && !reducedMotion
+      );
       setSceneIndex(nextIdx);
     }, ms);
     return () => window.clearTimeout(id);
@@ -338,7 +334,7 @@ export default function AnnualStoryPage() {
     autoPlay,
     beginFirstLightHandoff,
     currentScene,
-    exportKind,
+    finaleLightboxOpen,
     guessHoverModel,
     guessedModel,
     isFirstLightInteracting,
@@ -409,6 +405,8 @@ export default function AnnualStoryPage() {
         beginFirstLightHandoff(clamped);
         return;
       }
+      const nextSceneId = AFTER_ENTER_SCENES[clamped]?.id;
+      setFinaleFromIdentity(currentScene === 'identity' && nextSceneId === 'after_enter' && !reducedMotion);
       setSceneIndex(clamped);
     },
     [beginFirstLightHandoff, currentScene, reducedMotion]
@@ -432,15 +430,7 @@ export default function AnnualStoryPage() {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (exportKind !== null) {
-        if (e.key === 'Escape') {
-          reelAbortRef.current?.abort();
-          reelAbortRef.current = null;
-          setReelRecording(false);
-          setReelProgress(0);
-          setReelMessage(null);
-          setExportKind(null);
-        }
+      if (finaleLightboxOpen) {
         return;
       }
       if (e.key === 'Enter' && sceneIndex === 0 && model?.hasData) {
@@ -463,28 +453,37 @@ export default function AnnualStoryPage() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [cycleAudioMode, exportKind, goToScene, handleStartConcert, model?.hasData, sceneIndex, togglePause]);
+  }, [cycleAudioMode, finaleLightboxOpen, goToScene, handleStartConcert, model?.hasData, sceneIndex, togglePause]);
 
   // Share options & live preview rendering
   const shareOptions = useMemo<PublicShareOptions | null>(() => {
     if (!model) return null;
-    const roleKeys = getRoleI18nKeys(model.primaryRole.id);
+    const earnedRoles = [model.primaryRole, ...model.subRoles];
+    const activeRole =
+      (identityRoleOverride
+        ? earnedRoles.find((r) => r.id === identityRoleOverride)
+        : undefined) ?? model.primaryRole;
+    const roleKeys = getRoleI18nKeys(activeRole.id);
     return {
       includeTokens,
       includeModels,
       includeDates,
       includePricing,
+      includeSignature,
       includeMemoryNote,
       customTitle,
       memoryNote,
       keycapMaterial,
+      roleId: activeRole.id,
       roleTitle: t(roleKeys.titleKey),
       roleTagline: t(roleKeys.taglineKey, {
         peak: model.peakConcurrency,
         models: model.distinctModels,
         cache: `${(model.cacheHitRatio * 100).toFixed(1)}%`,
       }),
-      subRoleTitles: model.subRoles.map((r) => t(getRoleI18nKeys(r.id).titleKey)),
+      subRoleTitles: earnedRoles
+        .filter((r) => r.id !== activeRole.id)
+        .map((r) => t(getRoleI18nKeys(r.id).titleKey)),
       receiptDept: t(model.receiptDeptKey),
       receiptPunchline: t(model.receiptStampKey, {
         peak: model.peakConcurrency,
@@ -495,10 +494,12 @@ export default function AnnualStoryPage() {
   }, [
     customTitle,
     i18n.language,
+    identityRoleOverride,
     includeDates,
     includeMemoryNote,
     includeModels,
     includePricing,
+    includeSignature,
     includeTokens,
     keycapMaterial,
     memoryNote,
@@ -506,131 +507,109 @@ export default function AnnualStoryPage() {
     t,
   ]);
 
-  useEffect(() => {
-    if (!exportKind || !model || !shareOptions || !exportCanvasRef.current) return;
-    const canvas = exportCanvasRef.current;
-
-    if (exportKind !== 'highlight_reel') {
-      renderArtifactToCanvas(canvas, exportKind, model, shareOptions, currentScene);
-      return;
-    }
-
-    // While actively recording, recordHighlightReelVideo owns the canvas loop
-    if (reelRecording) return;
-
-    canvas.width = REEL_WIDTH;
-    canvas.height = REEL_HEIGHT;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    if (reducedMotion) {
-      renderHighlightReelFrame(ctx, REEL_WIDTH, REEL_HEIGHT, 7.2, model, shareOptions);
-      return;
-    }
-
-    let rafId = 0;
-    const startMs = performance.now();
-    const previewLoop = (now: number) => {
-      const loopSec = ((now - startMs) / 1000) % REEL_DURATION_SEC;
-      renderHighlightReelFrame(ctx, REEL_WIDTH, REEL_HEIGHT, loopSec, model, shareOptions);
-      rafId = window.requestAnimationFrame(previewLoop);
-    };
-    rafId = window.requestAnimationFrame(previewLoop);
-    return () => window.cancelAnimationFrame(rafId);
-  }, [currentScene, exportKind, model, reducedMotion, reelRecording, shareOptions]);
-
-  const closeExportModal = useCallback(() => {
+  const handleCancelReel = useCallback(() => {
     reelAbortRef.current?.abort();
     reelAbortRef.current = null;
     setReelRecording(false);
     setReelProgress(0);
     setReelMessage(null);
-    setExportKind(null);
   }, []);
 
-  const handleDownloadExport = useCallback(() => {
-    if (!exportCanvasRef.current || !model || !exportKind || exportKind === 'highlight_reel') return;
-    const suffix =
-      includeTokens || includeModels || includeDates || includePricing || includeMemoryNote
-        ? 'custom'
-        : 'public';
-    downloadCanvasPng(
-      exportCanvasRef.current,
-      `cpamp-after-enter-${model.year}-${exportKind}-${suffix}.png`
+  const handleReelEpochChange = useCallback(
+    (epochMs: number | null) => {
+      if (epochMs !== null && !isPaused && audioMode !== 'mute') {
+        scoreRef.current?.unlockAndStart('after_enter');
+      }
+      scoreRef.current?.setReelPreview(epochMs);
+    },
+    [audioMode, isPaused]
+  );
+
+  const getReelTimeSec = useCallback((nowMs: number, epochMs: number) => {
+    return (
+      scoreRef.current?.reelTime(nowMs, epochMs) ??
+      Math.max(0, (nowMs - epochMs) / 1000) % 8
     );
-  }, [exportKind, includeDates, includeMemoryNote, includeModels, includePricing, includeTokens, model]);
+  }, []);
 
-  const handleRecordReel = useCallback(async () => {
-    if (!model || !shareOptions) return;
-    if (reelRecording) {
-      reelAbortRef.current?.abort();
-      reelAbortRef.current = null;
-      setReelRecording(false);
-      setReelProgress(0);
-      setReelMessage(t('wrapped_story.reel_cancelled'));
-      return;
-    }
-
-    const controller = new AbortController();
-    reelAbortRef.current = controller;
-    setReelRecording(true);
-    setReelProgress(0);
-    setReelMessage(null);
-
-    // Pause stage score during reel export so soundtrack doesn't double-play
-    const wasPlaying = !isPaused;
-    if (wasPlaying) {
-      scoreRef.current?.pause();
-    }
-
-    try {
-      const res = await recordHighlightReelVideo({
-        model,
-        opts: shareOptions,
-        previewCanvas: exportCanvasRef.current,
-        mutePlayback: audioMode === 'mute',
-        signal: controller.signal,
-        onProgress: (p) => setReelProgress(p),
-      });
-      const suffix =
-        includeTokens || includeModels || includeDates || includePricing || includeMemoryNote
-          ? 'custom'
-          : 'public';
-      const filename = `cpamp-after-enter-${model.year}-highlight-8s-${suffix}.${res.extension}`;
-      triggerBlobDownload(res.blob, filename);
-      setReelMessage(
-        t('wrapped_story.reel_done', {
-          format: res.extension.toUpperCase(),
-          kb: Math.max(1, Math.round(res.blob.size / 1024)),
-        })
-      );
-    } catch (err) {
-      const code = err instanceof Error ? err.message : '';
-      if (code === 'reel_aborted') {
+  const handleRecordReel = useCallback(
+    async (
+      previewCanvas: HTMLCanvasElement | null,
+      iconMap: Map<string, HTMLImageElement>
+    ) => {
+      if (!model || !shareOptions) return;
+      if (reelRecording) {
+        reelAbortRef.current?.abort();
+        reelAbortRef.current = null;
+        setReelRecording(false);
+        setReelProgress(0);
         setReelMessage(t('wrapped_story.reel_cancelled'));
-      } else {
-        setReelMessage(t('wrapped_story.reel_unsupported'));
+        return;
       }
-    } finally {
-      reelAbortRef.current = null;
-      setReelRecording(false);
-      if (wasPlaying && !document.hidden) {
-        scoreRef.current?.resume();
+
+      const controller = new AbortController();
+      reelAbortRef.current = controller;
+      setReelRecording(true);
+      setReelProgress(0);
+      setReelMessage(null);
+
+      // Pause stage score during reel export so soundtrack doesn't double-play
+      const wasPlaying = !isPaused;
+      if (wasPlaying) {
+        scoreRef.current?.pause();
       }
-    }
-  }, [
-    audioMode,
-    includeDates,
-    includeMemoryNote,
-    includeModels,
-    includePricing,
-    includeTokens,
-    isPaused,
-    model,
-    reelRecording,
-    shareOptions,
-    t,
-  ]);
+
+      try {
+        const res = await recordHighlightReelVideo({
+          model,
+          opts: shareOptions,
+          previewCanvas,
+          iconMap,
+          mutePlayback: audioMode !== 'full',
+          signal: controller.signal,
+          onProgress: (p) => setReelProgress(p),
+        });
+        const suffix =
+          includeTokens || includeModels || includeDates || includePricing || includeMemoryNote
+            ? 'custom'
+            : 'public';
+        const filename = `cpamp-${model.year}-highlight-8s-${suffix}.${res.extension}`;
+        triggerBlobDownload(res.blob, filename);
+        setReelMessage(
+          t('wrapped_story.reel_done', {
+            format: res.extension.toUpperCase(),
+            kb: Math.max(1, Math.round(res.blob.size / 1024)),
+          })
+        );
+      } catch (err) {
+        const code = err instanceof Error ? err.message : '';
+        if (code === 'reel_aborted') {
+          setReelMessage(t('wrapped_story.reel_cancelled'));
+        } else {
+          setReelMessage(t('wrapped_story.reel_unsupported'));
+        }
+      } finally {
+        reelAbortRef.current = null;
+        setReelRecording(false);
+        if (wasPlaying && !document.hidden) {
+          scoreRef.current?.resume();
+        }
+      }
+    },
+    [
+      audioMode,
+      includeDates,
+      includeMemoryNote,
+      includeModels,
+      includePricing,
+      includeTokens,
+      isPaused,
+      model,
+      reelRecording,
+      shareOptions,
+      t,
+    ]
+  );
 
   const handleBackToReport = useCallback(() => {
     const qs = searchParams.toString();
@@ -666,15 +645,15 @@ export default function AnnualStoryPage() {
   }, []);
 
   const onStageTouchStart = useCallback((e: React.TouchEvent) => {
-    if (exportKind !== null || currentScene === 'identity' || e.touches.length !== 1) return;
+    if (finaleLightboxOpen || currentScene === 'identity' || e.touches.length !== 1) return;
     const touch = e.touches[0];
     touchSwipeRef.current = { x: touch.clientX, y: touch.clientY };
-  }, [currentScene, exportKind]);
+  }, [currentScene, finaleLightboxOpen]);
 
   const onStageTouchEnd = useCallback((e: React.TouchEvent) => {
     const start = touchSwipeRef.current;
     touchSwipeRef.current = null;
-    if (!start || exportKind !== null || e.changedTouches.length !== 1) return;
+    if (!start || finaleLightboxOpen || e.changedTouches.length !== 1) return;
     const touch = e.changedTouches[0];
     const dx = touch.clientX - start.x;
     const dy = touch.clientY - start.y;
@@ -682,7 +661,7 @@ export default function AnnualStoryPage() {
       if (dx < 0) goToScene(sceneIndex + 1);
       else goToScene(sceneIndex - 1);
     }
-  }, [exportKind, goToScene, sceneIndex]);
+  }, [finaleLightboxOpen, goToScene, sceneIndex]);
 
   // Derived Act 02 lens metric + live real-proportion attribution sentence
   // Peak 3-hour circadian band for Act 07 8-track ring explanation
@@ -762,6 +741,7 @@ export default function AnnualStoryPage() {
           keycapMaterial={keycapMaterial}
           orbitAngles={orbitAngles}
           reducedMotion={reducedMotion}
+          suspended={finaleLightboxOpen || (currentScene === 'after_enter' && finaleReelActive)}
           className={`${styles.stageCanvas} ${
             currentScene === 'identity' ? styles.stageCanvasInteractive : ''
           }`}
@@ -926,7 +906,11 @@ export default function AnnualStoryPage() {
 
       {/* MAIN 9-ACT PERFORMANCE STAGE */}
       {model && model.hasData && (
-        <main ref={stageOverlayRef} className={styles.stageOverlay}>
+        <main
+          ref={stageOverlayRef}
+          className={styles.stageOverlay}
+          data-lightbox-open={finaleLightboxOpen ? 'true' : undefined}
+        >
           {/* ACT 00 · OVERTURE —《熟悉的人登场》 */}
           {currentScene === 'overture' && (
             <OvertureCastScene
@@ -1105,7 +1089,7 @@ export default function AnnualStoryPage() {
               onTearAndSave={() => {
                 setReceiptTorn(true);
                 scoreRef.current?.playPaperTear();
-                setExportKind('receipt');
+                goToScene(AFTER_ENTER_SCENES.length - 1);
               }}
             />
           )}
@@ -1141,72 +1125,55 @@ export default function AnnualStoryPage() {
             />
           )}
 
-          {/* ACT 08 · AFTER ENTER FINALE */}
-          {currentScene === 'after_enter' && (
-            <section className={`${styles.sceneFrame} ${styles.identityLayout}`}>
-              <div className={styles.identityHeader}>
-                <span className={styles.kicker}>08 · {t('wrapped_story.scene_08_name')}</span>
-                <h1 className={styles.heroStatement}>
-                  {memoryNote.trim()
-                    ? `“${memoryNote.trim()}”`
-                    : t('wrapped_story.finale_headline')}
-                </h1>
-                {customTitle.trim() && (
-                  <span className={styles.engravedKeepsake}>{customTitle.trim()}</span>
-                )}
-                <p className={styles.subStatement}>
-                  {t('wrapped_story.finale_summary', {
-                    days: model.activeDays,
-                    models: model.distinctModels,
-                    tokens: formatCompactTokens(model.totalTokens, i18n.language),
-                  })}
-                </p>
-              </div>
-
-              <div className={styles.finaleDockWrap}>
-                <div className={styles.finaleDock}>
-                  <button
-                    type="button"
-                    className={styles.enterPrimaryBtn}
-                    onClick={() => setExportKind('keycap_card')}
-                  >
-                    {t('wrapped_story.finale_collect_keycap')}
-                  </button>
-                  <button
-                    type="button"
-                    className={styles.ghostBtn}
-                    onClick={() => setExportKind('highlight_reel')}
-                  >
-                    ▶ {t('wrapped_story.finale_reel')}
-                  </button>
-                  <button
-                    type="button"
-                    className={styles.ghostBtn}
-                    onClick={() => setExportKind('concert_poster')}
-                  >
-                    {t('wrapped_story.finale_poster')}
-                  </button>
-                  <button
-                    type="button"
-                    className={styles.ghostBtn}
-                    onClick={() => setExportKind('receipt')}
-                  >
-                    {t('wrapped_story.finale_receipt')}
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  className={styles.finaleReplayLink}
-                  onClick={() => {
-                    setGuessedModel(null);
-                    setBloomedNonce(-1);
-                    goToScene(0);
-                  }}
-                >
-                  ↻ {t('wrapped_story.finale_replay')}
-                </button>
-              </div>
-            </section>
+          {/* ACT 08 · AFTER ENTER FINALE — WYSIWYG OBSIDIAN SHARE PASS WORKBENCH */}
+          {currentScene === 'after_enter' && shareOptions && (
+            <FinaleShareStageScene
+              model={model}
+              shareOptions={shareOptions}
+              selectedRoleId={identityRoleOverride ?? model.primaryRole.id}
+              keycapMaterial={keycapMaterial}
+              reducedMotion={reducedMotion}
+              paused={isPaused}
+              arrivedFromIdentity={finaleFromIdentity}
+              includeTokens={includeTokens}
+              includeModels={includeModels}
+              includePricing={includePricing}
+              includeDates={includeDates}
+              includeSignature={includeSignature}
+              includeMemoryNote={includeMemoryNote}
+              hasMemoryNote={Boolean(memoryNote.trim())}
+              reelSupported={reelSupported}
+              reelRecording={reelRecording}
+              reelProgress={reelProgress}
+              reelMessage={reelMessage}
+              onSelectRole={(roleId) => {
+                setIdentityRoleOverride(roleId === model.primaryRole.id ? null : roleId);
+                scoreRef.current?.playLaserEtch();
+              }}
+              onSelectMaterial={(mat) => {
+                setKeycapMaterial(mat);
+                scoreRef.current?.playLaserEtch();
+              }}
+              onToggleTokens={() => setIncludeTokens((v) => !v)}
+              onToggleModels={() => setIncludeModels((v) => !v)}
+              onTogglePricing={() => setIncludePricing((v) => !v)}
+              onToggleDates={() => setIncludeDates((v) => !v)}
+              onToggleSignature={() => setIncludeSignature((v) => !v)}
+              onToggleMemoryNote={() => setIncludeMemoryNote((v) => !v)}
+              onRecordReel={(canvas, iconMap) => void handleRecordReel(canvas, iconMap)}
+              onCancelReel={handleCancelReel}
+              onLightboxChange={setFinaleLightboxOpen}
+              onReelActiveChange={setFinaleReelActive}
+              onReelEpochChange={handleReelEpochChange}
+              getReelTimeSec={getReelTimeSec}
+              onReplay={() => {
+                handleCancelReel();
+                setGuessedModel(null);
+                setIdentityRoleOverride(null);
+                setBloomedNonce(-1);
+                goToScene(0);
+              }}
+            />
           )}
         </main>
       )}
@@ -1228,23 +1195,6 @@ export default function AnnualStoryPage() {
           </span>
 
           <div className={styles.topRight}>
-            {sceneIndex > 0 && (
-              <button
-                type="button"
-                className={styles.quietBtn}
-                onClick={() =>
-                  setExportKind(
-                    currentScene === 'receipt'
-                      ? 'receipt'
-                      : currentScene === 'first_light' || currentScene === 'scale'
-                        ? 'concert_poster'
-                        : 'keycap_card'
-                  )
-                }
-              >
-                {t('wrapped_story.save_this_act')}
-              </button>
-            )}
             {sceneIndex < AFTER_ENTER_SCENES.length - 1 && (
               <button
                 type="button"
@@ -1256,155 +1206,6 @@ export default function AnnualStoryPage() {
             )}
           </div>
         </footer>
-      )}
-
-      {/* Export Studio Modal (Strict Public-Safe Allowlist Preview) */}
-      {exportKind && model && (
-        <div
-          className={styles.exportBackdrop}
-          role="dialog"
-          aria-modal="true"
-          aria-label={t('wrapped_story.export_studio_title')}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) closeExportModal();
-          }}
-        >
-          <div className={styles.exportDialog}>
-            <div className={styles.exportLeft}>
-              <div className={styles.exportTitleRow}>
-                <h2 className={styles.exportHeading}>{t('wrapped_story.export_studio_title')}</h2>
-                <button
-                  type="button"
-                  className={styles.quietBtn}
-                  onClick={closeExportModal}
-                >
-                  ✕
-                </button>
-              </div>
-
-              <div className={styles.exportTabRow}>
-                {(
-                  [
-                    ['keycap_card', 'wrapped_story.artifact_keycap'],
-                    ['highlight_reel', 'wrapped_story.artifact_reel'],
-                    ['receipt', 'wrapped_story.artifact_receipt'],
-                    ['concert_poster', 'wrapped_story.artifact_poster'],
-                  ] as const
-                ).map(([kind, key]) => (
-                  <button
-                    key={kind}
-                    type="button"
-                    className={styles.lensPill}
-                    data-active={exportKind === kind ? 'true' : 'false'}
-                    onClick={() => {
-                      if (reelRecording) {
-                        reelAbortRef.current?.abort();
-                        setReelRecording(false);
-                      }
-                      setReelMessage(null);
-                      setExportKind(kind);
-                    }}
-                  >
-                    {t(key)}
-                  </button>
-                ))}
-              </div>
-
-              <div className={styles.privacyChecklist}>
-                <span className={styles.kicker}>{t('wrapped_story.privacy_title')}</span>
-                <label className={styles.privacyLabel}>
-                  <input
-                    type="checkbox"
-                    checked={includeTokens}
-                    onChange={(e) => setIncludeTokens(e.target.checked)}
-                  />
-                  <span>{t('wrapped_story.privacy_tokens')}</span>
-                </label>
-                <label className={styles.privacyLabel}>
-                  <input
-                    type="checkbox"
-                    checked={includeModels}
-                    onChange={(e) => setIncludeModels(e.target.checked)}
-                  />
-                  <span>{t('wrapped_story.privacy_models')}</span>
-                </label>
-                <label className={styles.privacyLabel}>
-                  <input
-                    type="checkbox"
-                    checked={includeDates}
-                    onChange={(e) => setIncludeDates(e.target.checked)}
-                  />
-                  <span>{t('wrapped_story.privacy_dates')}</span>
-                </label>
-                {model.pricingAvailable && (
-                  <label className={styles.privacyLabel}>
-                    <input
-                      type="checkbox"
-                      checked={includePricing}
-                      onChange={(e) => setIncludePricing(e.target.checked)}
-                    />
-                    <span>{t('wrapped_story.privacy_pricing')}</span>
-                  </label>
-                )}
-                {memoryNote.trim() && (
-                  <label className={styles.privacyLabel}>
-                    <input
-                      type="checkbox"
-                      checked={includeMemoryNote}
-                      onChange={(e) => setIncludeMemoryNote(e.target.checked)}
-                    />
-                    <span>{t('wrapped_story.privacy_memory')}</span>
-                  </label>
-                )}
-              </div>
-
-              <p className={styles.coverageWhisper}>{t('wrapped_story.privacy_default_hint')}</p>
-
-              {exportKind === 'highlight_reel' ? (
-                <>
-                  <button
-                    type="button"
-                    className={styles.enterPrimaryBtn}
-                    disabled={!reelSupported && !reelRecording}
-                    onClick={() => void handleRecordReel()}
-                  >
-                    {reelRecording
-                      ? t('wrapped_story.reel_recording_pct', {
-                          pct: Math.round(reelProgress * 100),
-                        })
-                      : t('wrapped_story.reel_export_cta')}
-                  </button>
-                  {reelRecording && (
-                    <div className={styles.reelProgressTrack} aria-hidden="true">
-                      <div
-                        className={styles.reelProgressFill}
-                        style={{ width: `${Math.round(reelProgress * 100)}%` }}
-                      />
-                    </div>
-                  )}
-                  <p className={styles.reelStatusNote}>
-                    {reelMessage ??
-                      (reelSupported
-                        ? t('wrapped_story.reel_hint')
-                        : t('wrapped_story.reel_unsupported'))}
-                  </p>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className={styles.enterPrimaryBtn}
-                  onClick={handleDownloadExport}
-                >
-                  {t('wrapped_story.download_png')}
-                </button>
-              )}
-            </div>
-
-            <div className={styles.exportPreviewPane}>
-              <canvas ref={exportCanvasRef} className={styles.exportCanvasPreview} />
-            </div>
-          </div>
-        </div>
       )}
 
     </div>

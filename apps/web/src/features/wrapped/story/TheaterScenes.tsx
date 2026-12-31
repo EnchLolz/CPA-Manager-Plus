@@ -18,6 +18,21 @@ import {
   buildOvertureShards,
   type MetricGlyphKind,
 } from './overtureConstellation';
+import {
+  copyCanvasPngToClipboard,
+  downloadCanvasPng,
+  preloadPassBrandIcons,
+  renderObsidianPassCanvas,
+  type PassLayoutKind,
+  type PublicShareOptions,
+} from './afterEnterExport';
+import {
+  REEL_DURATION_SEC,
+  REEL_HEIGHT,
+  REEL_WIDTH,
+  renderHighlightReelFrame,
+  warmHighlightReelCaches,
+} from './afterEnterReel';
 import styles from './TheaterScenes.module.scss';
 
 function formatMonthDayLocal(dateStr: string, lang: string): string {
@@ -3029,6 +3044,683 @@ export function IdentityStageScene({
           </div>
         </div>
       </div>
+    </section>
+  );
+}
+
+// ============================================================================
+// ACT 08 · FINALE: OBSIDIAN SHARE STUDIO (Black Card 16:9 / 2:3 + 8s Video + Zoom Lightbox)
+// ============================================================================
+export type FinaleMediaMode = PassLayoutKind | 'reel';
+
+export interface FinaleShareStageSceneProps {
+  model: AfterEnterModel;
+  shareOptions: PublicShareOptions;
+  selectedRoleId: AfterEnterRoleId;
+  keycapMaterial: KeycapMaterialId;
+  reducedMotion: boolean;
+  paused?: boolean;
+  arrivedFromIdentity?: boolean;
+  includeTokens: boolean;
+  includeModels: boolean;
+  includePricing: boolean;
+  includeDates: boolean;
+  includeSignature: boolean;
+  includeMemoryNote: boolean;
+  hasMemoryNote: boolean;
+  reelSupported: boolean;
+  reelRecording: boolean;
+  reelProgress: number;
+  reelMessage: string | null;
+  onSelectRole: (roleId: AfterEnterRoleId) => void;
+  onSelectMaterial: (mat: KeycapMaterialId) => void;
+  onToggleTokens: () => void;
+  onToggleModels: () => void;
+  onTogglePricing: () => void;
+  onToggleDates: () => void;
+  onToggleSignature: () => void;
+  onToggleMemoryNote: () => void;
+  onRecordReel: (
+    canvas: HTMLCanvasElement | null,
+    iconMap: Map<string, HTMLImageElement>
+  ) => void;
+  onCancelReel: () => void;
+  onLightboxChange?: (open: boolean) => void;
+  onReelActiveChange?: (active: boolean) => void;
+  onReelEpochChange?: (epochMs: number | null) => void;
+  getReelTimeSec?: (nowMs: number, epochMs: number) => number;
+  onReplay: () => void;
+}
+
+export function FinaleShareStageScene({
+  model,
+  shareOptions,
+  selectedRoleId,
+  keycapMaterial,
+  reducedMotion,
+  paused = false,
+  arrivedFromIdentity = false,
+  includeTokens,
+  includeModels,
+  includePricing,
+  includeDates,
+  includeSignature,
+  includeMemoryNote,
+  hasMemoryNote,
+  reelSupported,
+  reelRecording,
+  reelProgress,
+  reelMessage,
+  onSelectRole,
+  onSelectMaterial,
+  onToggleTokens,
+  onToggleModels,
+  onTogglePricing,
+  onToggleDates,
+  onToggleSignature,
+  onToggleMemoryNote,
+  onRecordReel,
+  onCancelReel,
+  onLightboxChange,
+  onReelActiveChange,
+  onReelEpochChange,
+  getReelTimeSec,
+  onReplay,
+}: FinaleShareStageSceneProps) {
+  const { t, i18n } = useTranslation();
+  const isZh = i18n.language.toLowerCase().startsWith('zh');
+  const [mediaMode, setMediaMode] = useState<FinaleMediaMode>('landscape');
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const earnedRoles = useMemo(
+    () => [model.primaryRole, ...model.subRoles],
+    [model.primaryRole, model.subRoles]
+  );
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'downloaded'>('idle');
+  const [iconRev, setIconRev] = useState(0);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lightboxCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const iconMapRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const copyTimerRef = useRef<number | null>(null);
+  const reelEpochRef = useRef<number>(0);
+  const reelPausedSecRef = useRef<number | null>(null);
+  const getReelTimeRef = useRef(getReelTimeSec);
+
+  useEffect(() => {
+    getReelTimeRef.current = getReelTimeSec;
+  }, [getReelTimeSec]);
+
+  useEffect(() => {
+    onReelActiveChange?.(mediaMode === 'reel');
+    return () => {
+      onReelActiveChange?.(false);
+    };
+  }, [mediaMode, onReelActiveChange]);
+
+  useEffect(() => {
+    if (mediaMode !== 'reel' || reelRecording || reducedMotion) {
+      reelPausedSecRef.current = null;
+      onReelEpochChange?.(null);
+      return;
+    }
+    if (paused) {
+      if (reelEpochRef.current > 0) {
+        const now = performance.now();
+        reelPausedSecRef.current =
+          getReelTimeRef.current?.(now, reelEpochRef.current) ??
+          Math.max(0, (now - reelEpochRef.current) / 1000) % REEL_DURATION_SEC;
+      }
+      onReelEpochChange?.(null);
+      return;
+    }
+    if (reelPausedSecRef.current !== null) {
+      reelEpochRef.current = performance.now() - reelPausedSecRef.current * 1000;
+      reelPausedSecRef.current = null;
+    } else if (reelEpochRef.current <= 0) {
+      reelEpochRef.current = performance.now();
+    }
+    onReelEpochChange?.(reelEpochRef.current);
+  }, [mediaMode, onReelEpochChange, paused, reducedMotion, reelRecording]);
+
+  useEffect(() => () => onReelEpochChange?.(null), [onReelEpochChange]);
+
+  const openLightbox = useCallback(() => {
+    setLightboxOpen(true);
+    onLightboxChange?.(true);
+  }, [onLightboxChange]);
+
+  const closeLightbox = useCallback(() => {
+    setLightboxOpen(false);
+    onLightboxChange?.(false);
+  }, [onLightboxChange]);
+
+  useEffect(() => {
+    return () => {
+      onLightboxChange?.(false);
+    };
+  }, [onLightboxChange]);
+
+  // Close zoom lightbox on Escape without leaking to story navigation
+  useEffect(() => {
+    if (!lightboxOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeLightbox();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [closeLightbox, lightboxOpen]);
+
+  // Preload SVG brand icons once per model so both Obsidian Pass & 8s Video render crisp logos
+  useEffect(() => {
+    let active = true;
+    void preloadPassBrandIcons(model).then((map) => {
+      if (!active) return;
+      iconMapRef.current = map;
+      setIconRev((r) => r + 1);
+    });
+    return () => {
+      active = false;
+    };
+  }, [model]);
+
+  // Live WYSIWYG rendering for Card modes (landscape/portrait) and 60fps looping 8s Video mode
+  useEffect(() => {
+    const mainCanvas = canvasRef.current;
+    const zoomCanvas = lightboxOpen ? lightboxCanvasRef.current : null;
+    if (!mainCanvas && !zoomCanvas) return;
+
+    if (mediaMode !== 'reel') {
+      if (mainCanvas) {
+        renderObsidianPassCanvas(mainCanvas, model, shareOptions, mediaMode, iconMapRef.current);
+      }
+      if (zoomCanvas) {
+        renderObsidianPassCanvas(zoomCanvas, model, shareOptions, mediaMode, iconMapRef.current);
+      }
+      return;
+    }
+
+    // While actively recording, recordHighlightReelVideo drives the recording canvas
+    if (reelRecording) {
+      if (zoomCanvas && mainCanvas) {
+        zoomCanvas.width = REEL_WIDTH;
+        zoomCanvas.height = REEL_HEIGHT;
+        const zCtx = zoomCanvas.getContext('2d');
+        if (zCtx) {
+          let mirrorRaf = 0;
+          const mirror = () => {
+            zCtx.drawImage(mainCanvas, 0, 0, REEL_WIDTH, REEL_HEIGHT);
+            mirrorRaf = window.requestAnimationFrame(mirror);
+          };
+          mirrorRaf = window.requestAnimationFrame(mirror);
+          return () => window.cancelAnimationFrame(mirrorRaf);
+        }
+      }
+      return;
+    }
+
+    // Render only the active visible canvas (Lightbox full 720x1280 OR inline 540x960 Retina 1.6x)
+    // to eliminate redundant fill-rate and lock steady 60fps.
+    const activeCanvas = zoomCanvas ?? mainCanvas;
+    if (!activeCanvas) return;
+    const renderScale = zoomCanvas ? 1 : 0.75;
+    const targetW = Math.round(REEL_WIDTH * renderScale);
+    const targetH = Math.round(REEL_HEIGHT * renderScale);
+    if (activeCanvas.width !== targetW || activeCanvas.height !== targetH) {
+      activeCanvas.width = targetW;
+      activeCanvas.height = targetH;
+    }
+    const ctx = activeCanvas.getContext('2d', { alpha: false });
+    if (!ctx) return;
+
+    const drawScaled = (tSec: number) => {
+      ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+      renderHighlightReelFrame(ctx, REEL_WIDTH, REEL_HEIGHT, tSec, model, shareOptions, iconMapRef.current);
+    };
+
+    if (reducedMotion) {
+      drawScaled(7.2);
+      return;
+    }
+
+    warmHighlightReelCaches(model, shareOptions);
+    if (paused) {
+      const frozenSec =
+        reelPausedSecRef.current ??
+        (reelEpochRef.current > 0
+          ? getReelTimeRef.current?.(performance.now(), reelEpochRef.current) ??
+            Math.max(0, (performance.now() - reelEpochRef.current) / 1000) % REEL_DURATION_SEC
+          : 0);
+      drawScaled(frozenSec);
+      return;
+    }
+
+    if (reelEpochRef.current <= 0) {
+      reelEpochRef.current = performance.now();
+    }
+
+    let rafId = 0;
+    const loop = (now: number) => {
+      const epoch = reelEpochRef.current;
+      const loopSec =
+        getReelTimeRef.current?.(now, epoch) ?? Math.max(0, (now - epoch) / 1000) % REEL_DURATION_SEC;
+      drawScaled(loopSec);
+      rafId = window.requestAnimationFrame(loop);
+    };
+    rafId = window.requestAnimationFrame(loop);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [iconRev, lightboxOpen, mediaMode, model, paused, reducedMotion, reelRecording, shareOptions]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const filename = `cpamp-${model.year}-obsidian-pass-${mediaMode === 'portrait' ? 'portrait' : 'landscape'}.png`;
+
+  const handleCopy = useCallback(async () => {
+    const canvas = canvasRef.current;
+    if (!canvas || mediaMode === 'reel') return;
+    const outcome = await copyCanvasPngToClipboard(canvas, filename);
+    if (outcome === 'copied' || outcome === 'downloaded') {
+      setCopyStatus(outcome);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopyStatus('idle');
+        copyTimerRef.current = null;
+      }, 2400);
+    }
+  }, [filename, mediaMode]);
+
+  const handleDownload = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || mediaMode === 'reel') return;
+    downloadCanvasPng(canvas, filename);
+  }, [filename, mediaMode]);
+
+  const handleSwitchMode = useCallback(
+    (next: FinaleMediaMode) => {
+      if (next !== 'reel' && reelRecording) {
+        onCancelReel();
+      }
+      if (next === 'reel') {
+        reelPausedSecRef.current = null;
+        reelEpochRef.current = performance.now();
+      }
+      setMediaMode(next);
+    },
+    [onCancelReel, reelRecording]
+  );
+
+  const privacyChips: Array<{
+    id: string;
+    label: string;
+    active: boolean;
+    onClick: () => void;
+    visible?: boolean;
+  }> = [
+    {
+      id: 'models',
+      label: isZh ? '主力模型' : 'Models',
+      active: includeModels,
+      onClick: onToggleModels,
+    },
+    {
+      id: 'tokens',
+      label: isZh ? 'Token 体量' : 'Token Volume',
+      active: includeTokens,
+      onClick: onToggleTokens,
+    },
+    {
+      id: 'pricing',
+      label: isZh ? '估算费用与省费' : 'Est. Pricing',
+      active: includePricing,
+      onClick: onTogglePricing,
+      visible: model.pricingAvailable && model.estimatedCostUsd !== null,
+    },
+    {
+      id: 'dates',
+      label: isZh ? '巅峰日期' : 'Peak Date',
+      active: includeDates,
+      onClick: onToggleDates,
+      visible: Boolean(model.peakDayDate),
+    },
+    {
+      id: 'signature',
+      label: isZh ? '个人刻字' : 'Signature',
+      active: includeSignature,
+      onClick: onToggleSignature,
+    },
+    {
+      id: 'note',
+      label: isZh ? '那日备注' : 'Memory Note',
+      active: includeMemoryNote,
+      onClick: onToggleMemoryNote,
+      visible: hasMemoryNote,
+    },
+  ];
+
+  const isReel = mediaMode === 'reel';
+
+  return (
+    <section
+      className={styles.finaleStage}
+      data-story-scene="after_enter"
+      data-entry-handoff={arrivedFromIdentity && !reducedMotion ? 'from-identity' : 'direct'}
+      data-pass-layout={mediaMode}
+      data-material={keycapMaterial}
+      data-role-id={selectedRoleId}
+    >
+      <div className={styles.finaleSplit}>
+        {/* Left: Interactive Click-to-Zoom Obsidian Pass / 8s Highlight Video Showcase */}
+        <div className={styles.finaleShowcase} data-finale-preview="true">
+          <button
+            type="button"
+            className={styles.finaleCardFrame}
+            data-finale-card-frame="true"
+            data-layout={mediaMode}
+            aria-label={isZh ? '点击放大预览' : 'Click to enlarge preview'}
+            onClick={(e) => {
+              e.stopPropagation();
+              openLightbox();
+            }}
+          >
+            <canvas
+              ref={canvasRef}
+              className={styles.finaleCanvas}
+              aria-label={
+                isReel
+                  ? isZh
+                    ? `${model.year} 8 秒高光短视频实时预览`
+                    : `${model.year} 8-second highlight reel live preview`
+                  : isZh
+                    ? `${model.year} 年度黑曜石纪念卡实时预览`
+                    : `${model.year} Annual Obsidian Pass live preview`
+              }
+            />
+            <span className={styles.finaleZoomHint} aria-hidden="true">
+              ⤢ {isZh ? '点击放大预览' : 'Click to enlarge'}
+            </span>
+          </button>
+        </div>
+
+        {/* Right: Unified Share Studio Workbench (Format + Badge + Material + Privacy + Export) */}
+        <div className={styles.finaleWorkbench} onClick={(e) => e.stopPropagation()}>
+          <div className={styles.finaleHeader}>
+            <span className={styles.finaleKicker}>
+              08 · {t('wrapped_story.scene_08_name')}
+            </span>
+            <h1 className={styles.finaleTitle}>
+              {isZh ? '这一年，打包带走。' : 'Take your year with you.'}
+            </h1>
+            <p className={styles.finaleSub}>
+              {isReel
+                ? isZh
+                  ? '纯本地合成 1–8 幕同源黑曜石 8 秒高光视频与 120 BPM 配乐，点击左侧可放大预览。'
+                  : 'Local 8s obsidian highlight cut matching Acts 01–08 with 120 BPM score.'
+                : isZh
+                  ? '左侧即最终导出的高清黑卡，点击可全屏放大预览，支持一键复制粘贴到群聊或 X。'
+                  : 'Click the pass to zoom full-screen — copy straight to clipboard or save PNG.'}
+            </p>
+          </div>
+
+          {/* Unified Format Switcher: 16:9 Card | 2:3 Card | 8s Video */}
+          <div className={styles.finaleRow}>
+            <span className={styles.finaleFieldLabel}>{isZh ? '画幅与形态' : 'FORMAT'}</span>
+            <div className={styles.finaleSegmented} role="group" aria-label={isZh ? '输出形态' : 'Output format'}>
+              <button
+                type="button"
+                className={styles.finaleSegBtn}
+                data-pass-layout-btn="landscape"
+                data-active={mediaMode === 'landscape'}
+                onClick={() => handleSwitchMode('landscape')}
+              >
+                {isZh ? '横版 16:9' : '16:9 Card'}
+              </button>
+              <button
+                type="button"
+                className={styles.finaleSegBtn}
+                data-pass-layout-btn="portrait"
+                data-active={mediaMode === 'portrait'}
+                onClick={() => handleSwitchMode('portrait')}
+              >
+                {isZh ? '竖版 2:3' : '2:3 Card'}
+              </button>
+              <button
+                type="button"
+                className={styles.finaleSegBtn}
+                data-pass-layout-btn="reel"
+                data-active={mediaMode === 'reel'}
+                onClick={() => handleSwitchMode('reel')}
+              >
+                ▶ {isZh ? '8 秒视频' : '8s Video'}
+              </button>
+            </div>
+          </div>
+
+          {earnedRoles.length > 1 && (
+            <div className={styles.finaleRow}>
+              <span className={styles.finaleFieldLabel}>{isZh ? '分享徽章' : 'BADGE'}</span>
+              <div className={styles.finaleBadgeGrid} role="group" aria-label={isZh ? '选择分享徽章' : 'Featured badge'}>
+                {earnedRoles.map((role) => {
+                  const isActive = role.id === selectedRoleId;
+                  const roleKeys = getRoleI18nKeys(role.id);
+                  return (
+                    <button
+                      key={role.id}
+                      type="button"
+                      className={styles.finaleBadgeBtn}
+                      data-finale-role-btn={role.id}
+                      data-active={isActive}
+                      aria-pressed={isActive}
+                      onClick={() => onSelectRole(role.id)}
+                    >
+                      <span>{t(roleKeys.titleKey)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className={styles.finaleRow}>
+            <span className={styles.finaleFieldLabel}>{isZh ? '色温' : 'FINISH'}</span>
+            <div className={styles.identityMaterials}>
+              {(
+                [
+                  ['titanium', 'wrapped_story.mat_titanium'],
+                  ['amber', 'wrapped_story.mat_amber'],
+                  ['prism', 'wrapped_story.mat_prism'],
+                ] as const
+              ).map(([mat, key]) => (
+                <button
+                  key={mat}
+                  type="button"
+                  className={styles.identityMatPill}
+                  data-material-btn={mat}
+                  data-active={keycapMaterial === mat}
+                  onClick={() => onSelectMaterial(mat)}
+                >
+                  <span className={styles.identityMatDot} data-mat={mat} aria-hidden="true" />
+                  <span>{t(key)}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Live Privacy Allowlist Toggles */}
+          <div className={styles.finalePrivacySection}>
+            <div className={styles.finalePrivacyHead}>
+              <span className={styles.finaleFieldLabel}>
+                {isZh ? '公开字段（实时重排）' : 'PRIVACY FIELDS'}
+              </span>
+              <span className={styles.finalePrivacyHint}>
+                {isZh ? '关掉即隐藏，不留马赛克' : 'Off = cleanly omitted'}
+              </span>
+            </div>
+            <div className={styles.finalePrivacyGrid}>
+              {privacyChips
+                .filter((c) => c.visible !== false)
+                .map((chip) => (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    className={styles.finaleToggleChip}
+                    data-share-toggle={chip.id}
+                    data-active={chip.active}
+                    aria-pressed={chip.active}
+                    onClick={chip.onClick}
+                  >
+                    <span className={styles.finaleToggleCheck} aria-hidden="true">
+                      {chip.active ? '✓' : '+'}
+                    </span>
+                    <span>{chip.label}</span>
+                  </button>
+                ))}
+            </div>
+          </div>
+
+          {/* Primary Actions: Card Copy/PNG OR Inline 8s Video Recorder */}
+          {isReel ? (
+            <div className={styles.finaleReelActionBox}>
+              <button
+                type="button"
+                className={styles.finaleCopyBtn}
+                data-finale-record-reel="true"
+                disabled={!reelSupported && !reelRecording}
+                onClick={() => onRecordReel(canvasRef.current, iconMapRef.current)}
+              >
+                {reelRecording
+                  ? t('wrapped_story.reel_recording_pct', {
+                      pct: Math.round(reelProgress * 100),
+                    })
+                  : t('wrapped_story.reel_export_cta')}
+              </button>
+              {reelRecording && (
+                <div className={styles.finaleReelProgressTrack} aria-hidden="true">
+                  <div
+                    className={styles.finaleReelProgressFill}
+                    style={{ width: `${Math.round(reelProgress * 100)}%` }}
+                  />
+                </div>
+              )}
+              {reelMessage && <p className={styles.finaleReelStatus}>{reelMessage}</p>}
+            </div>
+          ) : (
+            <div className={styles.finalePrimaryActions}>
+              <button
+                type="button"
+                className={styles.finaleCopyBtn}
+                data-finale-copy="true"
+                onClick={() => void handleCopy()}
+              >
+                {copyStatus === 'copied'
+                  ? isZh
+                    ? '✓ 已复制 · 可直接粘贴'
+                    : '✓ Copied to clipboard'
+                  : copyStatus === 'downloaded'
+                    ? isZh
+                      ? '✓ 已保存高清 PNG'
+                      : '✓ Saved PNG'
+                    : isZh
+                      ? '复制黑卡图片'
+                      : 'Copy Card Image'}
+              </button>
+              <button
+                type="button"
+                className={styles.finaleDownloadBtn}
+                data-finale-download="true"
+                onClick={handleDownload}
+              >
+                ↓ {isZh ? '下载高清 PNG' : 'Save PNG'}
+              </button>
+            </div>
+          )}
+
+          {/* Secondary Action: Replay */}
+          <div className={styles.finaleSecondaryActions}>
+            <button
+              type="button"
+              className={styles.finaleGhostBtn}
+              data-finale-replay="true"
+              onClick={onReplay}
+            >
+              ↻ {t('wrapped_story.finale_replay')}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Full-Viewport Enlarged Lightbox Preview (Click Card / Video to Zoom) */}
+      {lightboxOpen && (
+        <div
+          className={styles.finaleLightbox}
+          role="dialog"
+          aria-modal="true"
+          data-finale-lightbox="true"
+          aria-label={isZh ? '放大预览' : 'Enlarged preview'}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (e.target === e.currentTarget) closeLightbox();
+          }}
+        >
+          <div className={styles.finaleLightboxStage} data-layout={mediaMode}>
+            <canvas ref={lightboxCanvasRef} className={styles.finaleLightboxCanvas} />
+          </div>
+          <div className={styles.finaleLightboxBar} onClick={(e) => e.stopPropagation()}>
+            {isReel ? (
+              <button
+                type="button"
+                className={styles.finaleCopyBtn}
+                disabled={!reelSupported && !reelRecording}
+                onClick={() => onRecordReel(canvasRef.current, iconMapRef.current)}
+              >
+                {reelRecording
+                  ? t('wrapped_story.reel_recording_pct', {
+                      pct: Math.round(reelProgress * 100),
+                    })
+                  : t('wrapped_story.reel_export_cta')}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className={styles.finaleCopyBtn}
+                  onClick={() => void handleCopy()}
+                >
+                  {copyStatus === 'copied'
+                    ? isZh
+                      ? '✓ 已复制'
+                      : '✓ Copied'
+                    : isZh
+                      ? '复制黑卡图片'
+                      : 'Copy Image'}
+                </button>
+                <button
+                  type="button"
+                  className={styles.finaleDownloadBtn}
+                  onClick={handleDownload}
+                >
+                  ↓ {isZh ? '下载高清 PNG' : 'Save PNG'}
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className={styles.finaleLightboxCloseBtn}
+              data-finale-lightbox-close="true"
+              onClick={closeLightbox}
+            >
+              ✕ {isZh ? '关闭' : 'Close'}
+            </button>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
