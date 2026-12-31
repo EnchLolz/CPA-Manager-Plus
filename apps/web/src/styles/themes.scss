@@ -776,9 +776,9 @@ $include-wrapped: true !default;
 
   [data-story-scene='receipt'] {
     --story-bg: #03050a;
-    --story-spot-a: radial-gradient(52% 40% at 50% 18%, rgba(52, 211, 153, 0.06) 0%, rgba(34, 211, 238, 0.02) 48%, transparent 76%);
-    --story-spot-b: radial-gradient(46% 34% at 50% 86%, rgba(96, 165, 250, 0.045) 0%, transparent 72%);
-    --story-accent: #34d399;
+    --story-spot-a: radial-gradient(54% 40% at 50% 24%, rgba(56, 189, 248, 0.075) 0%, rgba(37, 99, 235, 0.025) 48%, transparent 76%);
+    --story-spot-b: radial-gradient(46% 34% at 50% 84%, rgba(52, 211, 153, 0.04) 0%, transparent 72%);
+    --story-accent: #38bdf8;
   }
 
   [data-story-scene='identity'],

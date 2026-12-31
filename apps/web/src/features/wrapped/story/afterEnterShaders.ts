@@ -1754,6 +1754,61 @@ export function createSundialNeedleMaterial(colorHex: number, accentHex: number)
   });
 }
 
+/**
+ * Luminous circular bokeh-orb particle shader matching Act 01's signature rising
+ * stardust & firefly ember aesthetic (crisp circular disc core + soft optical bloom).
+ */
+export function createBokehOrbMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uLayerAlpha: { value: 1.0 },
+      uPixelRatio: { value: 1.0 },
+    },
+    vertexShader: /* glsl */ `
+      attribute vec3 aColor;
+      attribute float aSize;
+      attribute float aAlpha;
+      uniform float uPixelRatio;
+      varying vec3 vColor;
+      varying float vAlpha;
+
+      void main() {
+        vColor = aColor;
+        vAlpha = aAlpha;
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        float distScale = 12.6 / max(2.0, -mvPos.z);
+        gl_PointSize = clamp(aSize * distScale * uPixelRatio, 2.2, 22.0);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+      uniform float uLayerAlpha;
+      varying vec3 vColor;
+      varying float vAlpha;
+
+      void main() {
+        float a = vAlpha * uLayerAlpha;
+        if (a <= 0.002) discard;
+        vec2 p = gl_PointCoord * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+
+        // Crisp circular bokeh disc + luminous outer halo (Act 01 FirstLightLiquidCanvas aesthetic)
+        float disc = 1.0 - smoothstep(0.30, 0.56, r);
+        float halo = exp(-r * r * 3.2) * 0.44;
+        vec3 col = mix(vColor, vec3(0.97, 0.99, 1.0), disc * 0.34);
+        float outA = clamp((disc * 0.78 + halo) * a, 0.0, 0.94);
+        if (outA <= 0.002) discard;
+        gl_FragColor = vec4(col * outA, outA);
+      }
+    `,
+  });
+}
+
 
 
 

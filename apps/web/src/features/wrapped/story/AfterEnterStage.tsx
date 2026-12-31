@@ -7,13 +7,13 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import type { AudioEnergy } from './afterEnterScore';
 import {
   createAttributionArcMaterial,
+  createBokehOrbMaterial,
   createCometRibbonMaterial,
   createCosmicHorizonMaterial,
   createMachinedGlassPrismMaterial,
   createOrbitalTunerTrackMaterial,
   createOrbitalArcMaterial,
   createPrecisionLaserMaterial,
-  createPrismBeamMaterial,
   create3DSilkWaveMaterial,
   createRingStardustMaterial,
   createShockwaveRingMaterial,
@@ -211,13 +211,13 @@ const SCENE_RIGS: Record<AfterEnterSceneId, SceneCameraTarget> = {
     bloomStrength: 0.28,
   },
   receipt: {
-    pos: [0, 0.4, 12.6],
-    look: [0, 0, 0],
+    pos: [0, 0.16, 11.4],
+    look: [0, 0.04, -0.6],
     fov: 42,
     bgHex: 0x03050a,
     fogHex: 0x03050a,
-    fogDensity: 0.018,
-    bloomStrength: 0.20,
+    fogDensity: 0.014,
+    bloomStrength: 0.24,
   },
   identity: {
     pos: [0, 0.32, 12.6],
@@ -1813,30 +1813,93 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     burstGroup.add(burstDustPts);
 
     // =========================================================================
-    // ACT 06 (RECEIPT): CLEAN HORIZONTAL ATTRIBUTION LIGHT-RIBBONS
+    // ACT 06 (RECEIPT): ACT-01 SIGNATURE RISING BOKEH ORBS & EMBER FIELD
+    // Softly glowing multi-scale sapphire, ice-white, and emerald/amber bokeh
+    // particles ascending gently around the steady black-titanium pass silhouette
+    // with zero distracting geometric lines and zero card wobble.
     // =========================================================================
     const receiptGroup = new THREE.Group();
-    receiptGroup.position.set(0, 0.1, -1.6);
+    receiptGroup.position.set(0, 0.04, -0.8);
     scene3d.add(receiptGroup);
 
-    const receiptBars: Array<{ mat: THREE.ShaderMaterial; isGoldAccent: boolean }> = [];
-    const barSpecs = [
-      { y: 1.55, w: 7.2 + initModel.cacheHitRatio * 6.5, hex: CPAMP_PRISM.emerald, gold: false },
-      ...initModel.models.slice(0, 3).map((m, idx) => ({
-        y: 0.45 - idx * 1.05,
-        w: 5.5 + (m.share_pct / 100) * 9.0,
-        hex: CPAMP_SPECTRUM_HEX[idx % CPAMP_SPECTRUM_HEX.length],
-        gold: idx === 0,
-      })),
-    ];
-    barSpecs.forEach((spec) => {
-      const geo = track(new THREE.PlaneGeometry(spec.w, 0.28));
-      const mat = track(createPrismBeamMaterial(spec.hex, 0.4));
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.set(0, spec.y, 0);
-      receiptGroup.add(mesh);
-      receiptBars.push({ mat, isGoldAccent: spec.gold });
-    });
+    const RECEIPT_DUST_COUNT = 220;
+    const receiptDustPosArr = new Float32Array(RECEIPT_DUST_COUNT * 3);
+    const receiptDustColArr = new Float32Array(RECEIPT_DUST_COUNT * 3);
+    const receiptDustSizeArr = new Float32Array(RECEIPT_DUST_COUNT);
+    const receiptDustAlphaArr = new Float32Array(RECEIPT_DUST_COUNT);
+    const receiptDustMeta: Array<{
+      baseX: number;
+      baseY: number;
+      baseZ: number;
+      speed: number;
+      phase: number;
+      swayAmp: number;
+      baseAlpha: number;
+      kind: 'blue' | 'white' | 'emerald' | 'amber';
+    }> = [];
+    const rDustCol = new THREE.Color();
+    for (let i = 0; i < RECEIPT_DUST_COUNT; i++) {
+      // Cluster 65% of bokeh orbs softly framing the pass halo (left/right/top/bottom aura),
+      // and scatter 35% gently across the wider dark cosmos so there is no hard wall.
+      const isHaloOrb = i < Math.floor(RECEIPT_DUST_COUNT * 0.65);
+      let baseX: number;
+      let baseY: number;
+      if (isHaloOrb) {
+        const side = i % 2 === 0 ? -1 : 1;
+        // Soft Gaussian-like proximity right outside the vertical pass edge (x = 1.85..3.8)
+        baseX = side * (1.72 + Math.pow(hash01(i, 92), 1.35) * 2.45);
+        baseY = (hash01(i, 93) - 0.52) * 5.8;
+      } else {
+        baseX = (hash01(i, 92) - 0.5) * 11.8;
+        baseY = (hash01(i, 93) - 0.5) * 6.6;
+      }
+      const baseZ = -2.2 + hash01(i, 94) * 2.8;
+      const roll = hash01(i, 99);
+      const kind: 'blue' | 'white' | 'emerald' | 'amber' =
+        roll < 0.14 ? 'amber' : roll < 0.38 ? 'emerald' : roll < 0.56 ? 'white' : 'blue';
+      const sizeRoll = hash01(i, 98);
+      // Multi-scale Act-01 bokeh orbs: mostly fine 2–4px specks plus dreamy 5–9px bokeh circles
+      const orbSize =
+        sizeRoll > 0.84
+          ? 5.2 + hash01(i, 100) * 4.2
+          : 1.9 + sizeRoll * 3.1;
+
+      receiptDustMeta.push({
+        baseX,
+        baseY,
+        baseZ,
+        speed: 0.14 + hash01(i, 95) * 0.32,
+        phase: hash01(i, 96) * Math.PI * 2,
+        swayAmp: 0.08 + hash01(i, 101) * 0.18,
+        baseAlpha: isHaloOrb ? 0.30 + hash01(i, 97) * 0.48 : 0.18 + hash01(i, 97) * 0.34,
+        kind,
+      });
+      receiptDustPosArr[i * 3] = baseX;
+      receiptDustPosArr[i * 3 + 1] = baseY;
+      receiptDustPosArr[i * 3 + 2] = baseZ;
+      rDustCol.setHex(
+        kind === 'amber'
+          ? 0xfbbf24
+          : kind === 'emerald'
+            ? 0x34d399
+            : kind === 'white'
+              ? 0xe8f4ff
+              : 0x74b2ff
+      );
+      receiptDustColArr[i * 3] = rDustCol.r;
+      receiptDustColArr[i * 3 + 1] = rDustCol.g;
+      receiptDustColArr[i * 3 + 2] = rDustCol.b;
+      receiptDustSizeArr[i] = orbSize;
+      receiptDustAlphaArr[i] = 0;
+    }
+    const receiptDustGeo = track(new THREE.BufferGeometry());
+    receiptDustGeo.setAttribute('position', new THREE.BufferAttribute(receiptDustPosArr, 3));
+    receiptDustGeo.setAttribute('aColor', new THREE.BufferAttribute(receiptDustColArr, 3));
+    receiptDustGeo.setAttribute('aSize', new THREE.BufferAttribute(receiptDustSizeArr, 1));
+    receiptDustGeo.setAttribute('aAlpha', new THREE.BufferAttribute(receiptDustAlphaArr, 1));
+    const receiptDustMat = track(createBokehOrbMaterial());
+    const receiptDustPts = new THREE.Points(receiptDustGeo, receiptDustMat);
+    receiptGroup.add(receiptDustPts);
 
     // =========================================================================
     // CONTINUOUS CROSS-FADE & LIVE DATA-ATTRIBUTION ANIMATION LOOP
@@ -1935,7 +1998,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     let warpConvergeAge = 0;
     let burstAlpha = initScene === 'polyphony' ? 1 : 0;
     let receiptAlpha = initScene === 'receipt' ? 1 : 0;
-    let horizonAlpha = isTheaterScene(initScene) ? 0 : 0.62;
+    let horizonAlpha = isTheaterScene(initScene) || initScene === 'receipt' ? 0 : 0.62;
     let attrRotZ = 0;
     let smoothedHourU = (propsRef.current.selectedDayHour ?? initModel.peakDayHourPeak) / 23;
 
@@ -2192,7 +2255,8 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
               cur.scene === 'scale' ||
               cur.scene === 'guess_lead' ||
               cur.scene === 'remember_day' ||
-              cur.scene === 'polyphony'
+              cur.scene === 'polyphony' ||
+              cur.scene === 'receipt'
             ? 0.34
             : inTheater
               ? 0.13
@@ -2212,7 +2276,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       sundialAlpha += ((cur.scene === 'remember_day' ? 1 : 0) - sundialAlpha) * fadeDamp;
       burstAlpha += ((cur.scene === 'polyphony' ? 1 : 0) - burstAlpha) * fadeDamp;
       receiptAlpha += ((cur.scene === 'receipt' ? 1 : 0) - receiptAlpha) * fadeDamp;
-      horizonAlpha += ((inTheater ? 0 : 0.56) - horizonAlpha) * fadeDamp;
+      horizonAlpha += ((inTheater || cur.scene === 'receipt' ? 0 : 0.56) - horizonAlpha) * fadeDamp;
 
       // Direction A Volumetric Dark Theater Spotlight targets (strict CPAMP 6-color semantics)
       let targetSpotX = 0.5;
@@ -2245,6 +2309,12 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         targetConeMode = 3;
         targetTheaterA.setHex(cur.climaxBloomed ? 0x38bdf8 : 0x2563eb);
         targetTheaterB.setHex(0x1d4ed8);
+      } else if (cur.scene === 'receipt') {
+        targetSpotX = 0.5;
+        targetSpotY = 0.44;
+        targetConeMode = 3;
+        targetTheaterA.setHex(cur.receiptPricingRevealed ? 0x34d399 : 0x38bdf8);
+        targetTheaterB.setHex(0x0a5eff);
       }
 
       const spotDamp = cur.reducedMotion ? 0.65 : 1 - Math.exp(-5.4 * rawDt);
@@ -3211,17 +3281,38 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       }
 
       // -----------------------------------------------------------------------
-      // ACT 06: CLEAN HORIZONTAL ATTRIBUTION LIGHT-RIBBONS
+      // ACT 06: STEADY STUDIO BACKLIGHT & ACT-01 RISING BOKEH ORBS
       // -----------------------------------------------------------------------
       receiptGroup.visible = receiptAlpha > 0.004;
       if (receiptGroup.visible) {
-        const pricingBoost = cur.receiptPricingRevealed ? 0.48 : 0.0;
-        receiptBars.forEach((rb, idx) => {
-          rb.mat.uniforms.uTime.value = elapsed + idx * 0.4;
-          rb.mat.uniforms.uSurge.value = rb.isGoldAccent ? pricingBoost : pricingBoost * 0.35;
-          rb.mat.uniforms.uAudio.value = smoothAudio.mid;
-          rb.mat.uniforms.uLayerAlpha.value = receiptAlpha * 0.36;
-        });
+        receiptGroup.rotation.set(0, 0, 0);
+
+        receiptDustMat.uniforms.uLayerAlpha.value = receiptAlpha * 0.92;
+        receiptDustMat.uniforms.uPixelRatio.value = Math.min(window.devicePixelRatio || 1, 2);
+        const rPosAttr = receiptDustGeo.getAttribute('position') as THREE.BufferAttribute;
+        const rAlphaAttr = receiptDustGeo.getAttribute('aAlpha') as THREE.BufferAttribute;
+        const pricingOn = Boolean(cur.receiptPricingRevealed);
+        for (let i = 0; i < receiptDustMeta.length; i++) {
+          const dm = receiptDustMeta[i];
+          const yLoop = cur.reducedMotion
+            ? dm.baseY
+            : ((((dm.baseY + elapsed * dm.speed + 3.4) % 6.8) + 6.8) % 6.8) - 3.4;
+          receiptDustPosArr[i * 3] =
+            dm.baseX + (cur.reducedMotion ? 0 : Math.sin(elapsed * 0.52 + dm.phase) * dm.swayAmp);
+          receiptDustPosArr[i * 3 + 1] = yLoop;
+          const edgeFade = 1 - Math.pow(Math.abs(yLoop) / 3.45, 2);
+          const twinkle = cur.reducedMotion
+            ? 0.82
+            : 0.55 + 0.45 * Math.sin(elapsed * 1.45 + dm.phase);
+          let colorGain = 0.86;
+          if (dm.kind === 'emerald') colorGain = pricingOn ? 1.24 : 0.72;
+          else if (dm.kind === 'amber') colorGain = pricingOn ? 1.12 : 0.42;
+          else if (dm.kind === 'white') colorGain = 0.92;
+          else colorGain = pricingOn ? 0.72 : 1.04;
+          receiptDustAlphaArr[i] = dm.baseAlpha * Math.max(0, edgeFade) * twinkle * colorGain;
+        }
+        rPosAttr.needsUpdate = true;
+        rAlphaAttr.needsUpdate = true;
       }
 
       if (composer) {

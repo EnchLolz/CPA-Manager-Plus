@@ -10,6 +10,7 @@ import {
   EnsemblePolyphonyScene,
   FirstLightStageScene,
   GuessLeadStageScene,
+  ObsidianLedgerScene,
   OvertureCastScene,
   PeakDayStageScene,
 } from './TheaterScenes';
@@ -1079,111 +1080,24 @@ export default function AnnualStoryPage() {
             />
           )}
 
-          {/* ACT 06 · THERMAL RECEIPT */}
+          {/* ACT 06 · OBSIDIAN OPTICAL LEDGER */}
           {currentScene === 'receipt' && (
-            <section className={`${styles.sceneFrame} ${styles.sceneFrameInteractive} ${styles.receiptScene}`}>
-              <span className={styles.kicker}>06 · {t('wrapped_story.scene_06_name')}</span>
-              <div className={styles.printerDock}>
-                <div className={styles.printerSlot}>
-                  <span className={styles.printerLed} />
-                  <span className={styles.printerLabel}>CPAMP THERMAL · {model.year}</span>
-                </div>
-                <div className={styles.receiptPaper} data-torn={receiptTorn ? 'true' : 'false'}>
-                  <div className={styles.receiptHeader}>{t(model.receiptDeptKey)}</div>
-                  <div className={styles.receiptSub}>
-                    {model.year} · AFTER ENTER RECEIPT
-                  </div>
-                  <hr className={styles.receiptDash} />
-                  <div className={styles.receiptRow}>
-                    <span>{t('wrapped_story.receipt_models')}</span>
-                    <span className={styles.receiptRowStrong}>{model.distinctModels}</span>
-                  </div>
-                  <div className={styles.receiptRow}>
-                    <span>{t('wrapped_story.receipt_days')}</span>
-                    <span className={styles.receiptRowStrong}>{model.activeDays}</span>
-                  </div>
-                  <div className={styles.receiptRow}>
-                    <span>{t('wrapped_story.receipt_tokens')}</span>
-                    <span className={styles.receiptRowStrong}>
-                      {formatCompactTokens(model.totalTokens, i18n.language)}
-                    </span>
-                  </div>
-                  {model.cacheHitRatio > 0 && (
-                    <div className={styles.receiptRow}>
-                      <span>{t('wrapped_story.receipt_cache_ratio')}</span>
-                      <span className={styles.receiptRowStrong}>
-                        {(model.cacheHitRatio * 100).toFixed(1)}%
-                      </span>
-                    </div>
-                  )}
-                  <hr className={styles.receiptDash} />
-                  {model.models.slice(0, 3).map((m, idx) => (
-                    <div key={m.name} className={styles.receiptRow}>
-                      <span className={styles.receiptModelCell}>
-                        0{idx + 1} {m.name}
-                      </span>
-                      <span className={styles.receiptPctCell}>{m.share_pct.toFixed(1)}%</span>
-                    </div>
-                  ))}
-                  {showReceiptPricing && model.pricingAvailable && model.estimatedCostUsd !== null && (
-                    <>
-                      <hr className={styles.receiptDash} />
-                      <div className={styles.receiptRow}>
-                        <span>{t('wrapped_story.receipt_public_est')}</span>
-                        <span className={styles.receiptRowStrong}>
-                          ${Math.round(model.estimatedCostUsd).toLocaleString('en-US')}
-                        </span>
-                      </div>
-                      <div className={styles.receiptNote}>
-                        {t('wrapped_story.receipt_not_bill_note', {
-                          pct: model.pricingCoveragePct,
-                        })}
-                      </div>
-                    </>
-                  )}
-                  <hr className={styles.receiptDash} />
-                  <div className={styles.receiptStamp}>
-                    {primaryRoleKeys ? t(primaryRoleKeys.titleKey) : ''}
-                  </div>
-                  <div className={styles.receiptPunch}>
-                    {t(model.receiptStampKey, {
-                      peak: model.peakConcurrency,
-                      models: model.distinctModels,
-                    })}
-                  </div>
-                </div>
-
-                <div className={styles.receiptActions}>
-                  {model.pricingAvailable && (
-                    <button
-                      type="button"
-                      className={styles.ghostBtn}
-                      onClick={() => {
-                        setShowReceiptPricing((prev) => !prev);
-                        scoreRef.current?.playPrinterTick();
-                      }}
-                    >
-                      {showReceiptPricing
-                        ? t('wrapped_story.receipt_hide_price')
-                        : t('wrapped_story.receipt_reveal_price')}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className={styles.enterPrimaryBtn}
-                    onClick={() => {
-                      setReceiptTorn(true);
-                      scoreRef.current?.playPaperTear();
-                      setExportKind('receipt');
-                    }}
-                  >
-                    {receiptTorn
-                      ? t('wrapped_story.receipt_save_now')
-                      : t('wrapped_story.receipt_tear_cta')}
-                  </button>
-                </div>
-              </div>
-            </section>
+            <ObsidianLedgerScene
+              model={model}
+              primaryRoleTitle={primaryRoleKeys ? t(primaryRoleKeys.titleKey) : ''}
+              showPricing={showReceiptPricing}
+              torn={receiptTorn}
+              reducedMotion={reducedMotion}
+              onTogglePricing={() => {
+                setShowReceiptPricing((prev) => !prev);
+                scoreRef.current?.playPrinterTick();
+              }}
+              onTearAndSave={() => {
+                setReceiptTorn(true);
+                scoreRef.current?.playPaperTear();
+                setExportKind('receipt');
+              }}
+            />
           )}
 
           {/* ACT 07 · IDENTITY HALO */}

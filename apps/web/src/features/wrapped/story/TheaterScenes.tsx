@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import { useTranslation } from 'react-i18next';
 import { formatCompactTokens } from '../model/scenes';
 import type { ScaleLensId } from './AfterEnterStage';
-import type { AfterEnterModel } from './storyModel';
+import { getModelColor, type AfterEnterModel } from './storyModel';
 import { cpampSymbolColor, resolveClientBrand, resolveModelBrand } from './storyBrandIcons';
 import { FirstLightLiquidCanvas } from './FirstLightLiquidCanvas';
 import { buildFirstLightTimeline, nearestFirstLightDay, type FirstLightNeedle } from './firstLightTimeline';
@@ -2044,6 +2044,585 @@ export function EnsemblePolyphonyScene({
 
       {/* Bottom spacer keeps optical center balanced above transport bar */}
       <div className={styles.ensembleBottomSpacer} aria-hidden="true" />
+    </section>
+  );
+}
+
+/* ============================================================================
+ * ACT 06 · OBSIDIAN OPTICAL LEDGER —《年度总账》
+ * Dark-titanium etched optical pass unified with Acts 01–05 obsidian silk DNA:
+ * compute totals + cache reuse leverage, real brand-icon Top 3 models & clients,
+ * opt-in public price & cache-saving vault, and precision aerospace stub footer.
+ * ========================================================================== */
+
+export interface ObsidianLedgerSceneProps {
+  model: AfterEnterModel;
+  primaryRoleTitle: string;
+  showPricing: boolean;
+  torn: boolean;
+  reducedMotion: boolean;
+  onTogglePricing: () => void;
+  onTearAndSave: () => void;
+}
+
+export function ObsidianLedgerScene({
+  model,
+  primaryRoleTitle,
+  showPricing,
+  torn,
+  reducedMotion,
+  onTogglePricing,
+  onTearAndSave,
+}: ObsidianLedgerSceneProps) {
+  const { t, i18n } = useTranslation();
+  const foilRef = useRef<HTMLDivElement | null>(null);
+  const edgeGlintRef = useRef<HTMLDivElement | null>(null);
+  const bokehCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pointerRef = useRef<{ px: number; py: number; localX: number; localY: number; active: boolean }>({
+    px: 50,
+    py: 26,
+    localX: -999,
+    localY: -999,
+    active: false,
+  });
+  const burstRef = useRef(0);
+
+  const [rescanNonce, setRescanNonce] = useState(0);
+  const [rollProgress, setRollProgress] = useState(showPricing ? 1 : 0);
+
+  const topModels = useMemo(
+    () =>
+      model.models.slice(0, 3).map((m, idx) => ({
+        ...m,
+        brand: resolveModelBrand(m.name),
+        colorHex: getModelColor(idx),
+      })),
+    [model.models]
+  );
+
+  const topClients = useMemo(
+    () =>
+      model.topClients
+        .filter((c, idx) => idx === 0 || c.sharePct >= 0.5)
+        .slice(0, 3)
+        .map((c) => ({
+          ...c,
+          brand: resolveClientBrand(c.category, c.label),
+        })),
+    [model.topClients]
+  );
+
+  // Stationary brushed-titanium optical sheen (zero card tilt/wobble!) +
+  // Act-01 signature luminous bokeh particles rising organically off the cache-energy ribbon
+  useEffect(() => {
+    const canvas = bokehCanvasRef.current;
+    const ctx = canvas?.getContext('2d') ?? null;
+
+    let seed = 20260606;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+
+    const COUNT = 86;
+    const orbs = Array.from({ length: COUNT }, (_, i) => {
+      const isHighlight = i < 24;
+      const isWhite = !isHighlight && i < 42;
+      return {
+        u: rand(),
+        phase: rand() * Math.PI * 2,
+        speed: 0.14 + rand() * 0.24,
+        radius: isHighlight ? 1.5 + rand() * 2.1 : 1.0 + rand() * 1.9,
+        alpha: 0.28 + rand() * 0.54,
+        sway: 6 + rand() * 12,
+        x: 0,
+        y: 0,
+        vx: 0,
+        vy: 0,
+        kind: isHighlight ? ('highlight' as const) : isWhite ? ('white' as const) : ('blue' as const),
+      };
+    });
+
+    let rafId = 0;
+    let lastTs = performance.now();
+    let elapsed = 0;
+    let curPx = 50;
+    let curPy = 26;
+    let curSheen = 0.22;
+    let cssW = 460;
+    let cssH = 170;
+
+    const resizeCanvas = () => {
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width < 10 || rect.height < 10) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      cssW = rect.width;
+      cssH = rect.height;
+      const targetW = Math.round(cssW * dpr);
+      const targetH = Math.round(cssH * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+
+    resizeCanvas();
+    const ro = canvas ? new ResizeObserver(resizeCanvas) : null;
+    if (canvas && ro) ro.observe(canvas);
+
+    const drawFrame = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+      if (!reducedMotion) elapsed += dt;
+
+      const ptr = pointerRef.current;
+      curPx += (ptr.px - curPx) * 0.1;
+      curPy += (ptr.py - curPy) * 0.1;
+      curSheen += ((ptr.active ? 0.72 : 0.2) - curSheen) * 0.08;
+
+      const foil = foilRef.current;
+      if (foil) {
+        const accent = showPricing ? 'rgba(52, 211, 153, 0.14)' : 'rgba(56, 189, 248, 0.14)';
+        foil.style.background = `radial-gradient(460px circle at ${curPx.toFixed(1)}% ${curPy.toFixed(1)}%, rgba(255, 255, 255, 0.09) 0%, ${accent} 34%, transparent 68%)`;
+        foil.style.opacity = curSheen.toFixed(3);
+      }
+
+      const edge = edgeGlintRef.current;
+      if (edge) {
+        const edgeAccent = showPricing ? 'rgba(52, 211, 153, 0.36)' : 'rgba(56, 189, 248, 0.36)';
+        edge.style.background = `radial-gradient(320px circle at ${curPx.toFixed(1)}% ${curPy.toFixed(1)}%, ${edgeAccent} 0%, transparent 68%)`;
+        edge.style.opacity = (curSheen * 0.9).toFixed(3);
+      }
+
+      if (ctx && cssW > 10 && cssH > 10) {
+        ctx.clearRect(0, 0, cssW, cssH);
+        ctx.globalCompositeOperation = 'lighter';
+        const burst = burstRef.current;
+        if (burst > 0.005) burstRef.current *= Math.pow(0.22, dt);
+        else burstRef.current = 0;
+
+        // Ribbon sits near bottom of the top hero bokeh zone (~y = cssH - 18)
+        const baseRibbonY = cssH - 16;
+        for (let i = 0; i < orbs.length; i++) {
+          const o = orbs[i];
+          const cycle = reducedMotion
+            ? ((o.phase / (Math.PI * 2)) % 1 + 1) % 1
+            : ((elapsed * o.speed + o.phase) % 1 + 1) % 1;
+          const riseH = cssH * (0.48 + (o.kind === 'highlight' ? 0.34 : 0.24));
+          let tx = (0.04 + o.u * 0.92) * cssW + Math.sin(elapsed * 0.9 + o.phase) * o.sway;
+          let ty = baseRibbonY - cycle * riseH - burst * 28 * cycle;
+
+          // Subtle magnetic drift near pointer (Act 01 signature interaction without moving card!)
+          let mag = 0;
+          if (ptr.active && !reducedMotion && ptr.localY <= cssH + 40) {
+            const dx = ptr.localX - tx;
+            const dy = ptr.localY - ty;
+            const dist = Math.hypot(dx, dy);
+            if (dist < 96) {
+              mag = 1 - dist / 96;
+              const ang = Math.atan2(dy, dx);
+              tx += Math.cos(ang + 1.1) * mag * 14;
+              ty += Math.sin(ang + 1.1) * mag * 10;
+            }
+          }
+
+          const env = Math.sin(cycle * Math.PI);
+          const alpha = Math.min(0.92, o.alpha * env * (0.82 + burst * 0.55 + mag * 0.45));
+          if (alpha < 0.02) continue;
+
+          const r = o.radius * (1 + burst * 0.35 + mag * 0.28);
+          if (o.kind === 'highlight') {
+            ctx.fillStyle = showPricing
+              ? `rgba(251, 191, 36, ${alpha})`
+              : `rgba(52, 211, 153, ${alpha})`;
+          } else if (o.kind === 'white') {
+            ctx.fillStyle = `rgba(232, 244, 255, ${alpha * 0.88})`;
+          } else {
+            ctx.fillStyle = `rgba(116, 178, 255, ${alpha})`;
+          }
+          ctx.beginPath();
+          ctx.arc(tx, ty, r, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (r > 2.2) {
+            ctx.fillStyle =
+              o.kind === 'highlight'
+                ? showPricing
+                  ? `rgba(251, 191, 36, ${alpha * 0.22})`
+                  : `rgba(52, 211, 153, ${alpha * 0.22})`
+                : `rgba(116, 178, 255, ${alpha * 0.2})`;
+            ctx.beginPath();
+            ctx.arc(tx, ty, r * 2.4, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        ctx.globalCompositeOperation = 'source-over';
+      }
+
+      if (!reducedMotion) {
+        rafId = window.requestAnimationFrame(drawFrame);
+      }
+    };
+
+    rafId = window.requestAnimationFrame(drawFrame);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
+    };
+  }, [reducedMotion, showPricing]);
+
+  // Smooth numeral roll-up when pricing vault unveils
+  useEffect(() => {
+    if (!showPricing) return undefined;
+    if (reducedMotion) {
+      const id = window.requestAnimationFrame(() => setRollProgress(1));
+      return () => window.cancelAnimationFrame(id);
+    }
+    const start = performance.now();
+    const dur = 540;
+    let raf = 0;
+    const step = (now: number) => {
+      const p = Math.min(1, (now - start) / dur);
+      setRollProgress(1 - Math.pow(1 - p, 3));
+      if (p < 1) raf = window.requestAnimationFrame(step);
+    };
+    raf = window.requestAnimationFrame(step);
+    return () => window.cancelAnimationFrame(raf);
+  }, [showPricing, reducedMotion]);
+
+  const handlePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (reducedMotion || e.pointerType === 'touch') return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const localX = e.clientX - rect.left;
+      const localY = e.clientY - rect.top;
+      pointerRef.current.px = Math.max(0, Math.min(100, (localX / rect.width) * 100));
+      pointerRef.current.py = Math.max(0, Math.min(100, (localY / rect.height) * 100));
+      pointerRef.current.localX = localX;
+      pointerRef.current.localY = localY;
+      pointerRef.current.active = true;
+    },
+    [reducedMotion]
+  );
+
+  const handlePointerLeave = useCallback(() => {
+    pointerRef.current.px = 50;
+    pointerRef.current.py = 26;
+    pointerRef.current.localX = -999;
+    pointerRef.current.localY = -999;
+    pointerRef.current.active = false;
+  }, []);
+
+  const serialCode = `NO.${model.year}-${String(model.activeDays).padStart(3, '0')}D`;
+  const hasCacheRead = model.cacheReadTokens > 0 && model.cacheHitRatio > 0;
+  const cacheHitPct = Math.min(100, Math.max(0, model.cacheHitRatio * 100));
+  const estCost = model.estimatedCostUsd ?? 0;
+  const estSaving = model.estimatedCacheSavingUsd ?? 0;
+  const hasCacheSavingUsd = model.estimatedCacheSavingUsd !== null && estSaving >= 1;
+  const noCacheOrig = hasCacheSavingUsd ? estCost + estSaving : estCost;
+  const savedPct = noCacheOrig > 0 && hasCacheSavingUsd ? (estSaving / noCacheOrig) * 100 : 0;
+
+  const activeRoll = showPricing ? rollProgress : 0;
+  const displayOrig = Math.round(noCacheOrig * activeRoll);
+  const displaySaving = Math.round(estSaving * activeRoll);
+  const displayCost = Math.round(estCost * activeRoll);
+
+  return (
+    <section
+      className={styles.ledgerStage}
+      data-pricing={showPricing ? 'true' : 'false'}
+      data-reduced-motion={reducedMotion ? 'true' : 'false'}
+      aria-label={t('wrapped_story.scene_06_name')}
+    >
+      <header className={styles.ledgerStageHeader}>
+        <span className={styles.ledgerKicker}>06 · {t('wrapped_story.scene_06_name')}</span>
+      </header>
+
+      <div
+        className={styles.ledgerPassWrap}
+        onPointerMove={handlePointerMove}
+        onPointerLeave={handlePointerLeave}
+      >
+        <div className={styles.ledgerSteadyHost} data-ledger-steady-host="true">
+          {/* Top laser-aperture emitter strip */}
+          <div className={styles.ledgerApertureBar} aria-hidden="true">
+            <span className={styles.ledgerApertureLed} />
+            <span className={styles.ledgerApertureLabel}>
+              CPAMP OPTICAL LEDGER · {model.year}
+            </span>
+            <span className={styles.ledgerApertureSerial}>{serialCode}</span>
+          </div>
+
+          {/* Main Black-Titanium Laser-Etched Pass (rock-steady, zero mouse wobble) */}
+          <article className={styles.ledgerPass} data-torn={torn ? 'true' : 'false'}>
+            {/* Stationary specular sheen + Act-01 rising bokeh orbs over the cache-energy band */}
+            <div ref={foilRef} className={styles.ledgerHoloFoil} aria-hidden="true" />
+            <div ref={edgeGlintRef} className={styles.ledgerEdgeSpecular} aria-hidden="true" />
+            <canvas ref={bokehCanvasRef} className={styles.ledgerBokehCanvas} aria-hidden="true" />
+            {/* Print-in optical laser scanline + pricing re-scan laser beam */}
+            {!reducedMotion && <div className={styles.ledgerLaserBeam} aria-hidden="true" />}
+            {!reducedMotion && rescanNonce > 0 && (
+              <div
+                key={`rescan-${rescanNonce}`}
+                className={styles.ledgerRescanBeam}
+                aria-hidden="true"
+              />
+            )}
+
+            {/* Header Metadata */}
+            <div className={styles.ledgerPassHead}>
+              <div className={styles.ledgerDept}>{t(model.receiptDeptKey)}</div>
+              <div className={styles.ledgerMetaInline}>
+                <span>{model.activeDays}D</span>
+                <span aria-hidden="true">·</span>
+                <span>{model.totalRequests.toLocaleString(i18n.language)}</span>
+                {model.peakConcurrency > 1 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className={styles.ledgerMetaAccent}>
+                      {t('wrapped_story.ledger_lanes_val', { peak: model.peakConcurrency })}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Monumental Hero Band (replaces SaaS 2x2 boxes) */}
+            <div className={styles.ledgerHeroBand}>
+              <div className={styles.ledgerHeroPrimary}>
+                <span className={styles.ledgerMicroLabel}>{t('wrapped_story.receipt_tokens')}</span>
+                <div className={styles.ledgerHeroNumRow}>
+                  <strong className={styles.ledgerHeroNum}>
+                    {formatCompactTokens(model.totalTokens, i18n.language)}
+                  </strong>
+                  <span className={styles.ledgerHeroUnit}>Token</span>
+                </div>
+              </div>
+
+              {hasCacheRead && (
+                <div className={styles.ledgerHeroCache}>
+                  <span className={styles.ledgerMicroLabel}>
+                    {t('wrapped_story.ledger_cache_saved_tokens')}
+                  </span>
+                  <div className={styles.ledgerCacheNumRow}>
+                    <strong className={styles.ledgerCachePct}>{cacheHitPct.toFixed(1)}%</strong>
+                    <span className={styles.ledgerCacheTokens}>
+                      {formatCompactTokens(model.cacheReadTokens, i18n.language)}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Full-width Luminous Cache-Leverage Silk Ribbon */}
+            {hasCacheRead && (
+              <div className={styles.ledgerEnergyRibbonWrap}>
+                <div className={styles.ledgerEnergyTrack} aria-hidden="true">
+                  <div
+                    className={styles.ledgerEnergyCached}
+                    style={{ width: `${Math.max(4, cacheHitPct)}%` }}
+                  />
+                </div>
+                <div className={styles.ledgerEnergyLegend}>
+                  <span>
+                    {t('wrapped_story.ledger_cache_bar_label')} · {cacheHitPct.toFixed(1)}%
+                  </span>
+                  <span>
+                    {model.longestStreakDays >= 2
+                      ? t('wrapped_story.ledger_streak_sub', { days: model.longestStreakDays })
+                      : t('wrapped_story.ledger_models_sub', { count: model.distinctModels })}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <hr className={styles.ledgerDivider} />
+
+            {/* Top 3 Models + Real Brand Icons */}
+            <div className={styles.ledgerSection}>
+              <div className={styles.ledgerSectionHead}>
+                <span>
+                  {t('wrapped_story.ledger_top_models')} ·{' '}
+                  {t('wrapped_story.ledger_models_sub', { count: model.distinctModels })}
+                </span>
+                <span>{t('wrapped_story.ledger_share_col')}</span>
+              </div>
+              <div className={styles.ledgerModelList}>
+                {topModels.map((m, idx) => {
+                  const isCallLeader =
+                    model.hasCallVsTokenInversion &&
+                    model.callLeader?.name === m.name &&
+                    idx > 0;
+                  const barWidth = Math.max(6, Math.min(100, m.share_pct));
+                  return (
+                    <div key={m.name} className={styles.ledgerModelItem}>
+                      <div className={styles.ledgerModelRow}>
+                        <span className={styles.ledgerRank}>0{idx + 1}</span>
+                        {m.brand.iconUrl && (
+                          <img
+                            src={m.brand.iconUrl}
+                            alt=""
+                            className={styles.ledgerBrandIcon}
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className={styles.ledgerModelName} title={m.name}>
+                          {m.name}
+                        </span>
+                        {isCallLeader && (
+                          <span className={styles.ledgerCallTag}>
+                            {t('wrapped_story.guess_calls_leader_tag')}
+                          </span>
+                        )}
+                        <span className={styles.ledgerModelPct}>{m.share_pct.toFixed(1)}%</span>
+                      </div>
+                      <div className={styles.ledgerBarTrack} aria-hidden="true">
+                        <div
+                          className={styles.ledgerBarFill}
+                          style={{ width: `${barWidth}%`, backgroundColor: m.colorHex }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Primary Clients Strip */}
+            {topClients.length > 0 && (
+              <div className={styles.ledgerClientsRow}>
+                <span className={styles.ledgerClientsLabel}>
+                  {t('wrapped_story.ledger_top_clients')}
+                </span>
+                <div className={styles.ledgerClientsList}>
+                  {topClients.map((client) => (
+                    <span
+                      key={`${client.category}-${client.label}`}
+                      className={styles.ledgerClientChip}
+                    >
+                      {client.brand.iconUrl && (
+                        <img
+                          src={client.brand.iconUrl}
+                          alt=""
+                          className={styles.ledgerClientIcon}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span>{client.label}</span>
+                      <span className={styles.ledgerClientPct}>{Math.round(client.sharePct)}%</span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Dramatic Opt-in List-Price vs Cache-Blocked Reversal Vault */}
+            {showPricing && model.pricingAvailable && model.estimatedCostUsd !== null && (
+              <div className={styles.ledgerPricingVault} data-ledger-pricing="true">
+                {hasCacheSavingUsd ? (
+                  <>
+                    <div className={styles.ledgerPricingRowMuted}>
+                      <span>{t('wrapped_story.ledger_no_cache_orig')}</span>
+                      <span className={styles.ledgerStrikeVal}>
+                        ${displayOrig.toLocaleString('en-US')}
+                      </span>
+                    </div>
+                    <div className={styles.ledgerSavingHeroRow}>
+                      <span className={styles.ledgerSavingLabelWrap}>
+                        <span>{t('wrapped_story.ledger_cache_blocked')}</span>
+                        <span className={styles.ledgerSavedPctPill}>
+                          {t('wrapped_story.ledger_saved_pct_pill', {
+                            pct: savedPct.toFixed(1),
+                          })}
+                        </span>
+                      </span>
+                      <strong className={styles.ledgerSavingHeroVal}>
+                        -${displaySaving.toLocaleString('en-US')}
+                      </strong>
+                    </div>
+                    <div className={styles.ledgerPricingRowFinal}>
+                      <span>{t('wrapped_story.ledger_after_cache_est')}</span>
+                      <strong className={styles.ledgerPricingVal}>
+                        ${displayCost.toLocaleString('en-US')}
+                      </strong>
+                    </div>
+                  </>
+                ) : (
+                  <div className={styles.ledgerPricingRowFinal}>
+                    <span>{t('wrapped_story.receipt_public_est')}</span>
+                    <strong className={styles.ledgerPricingVal}>
+                      ${displayCost.toLocaleString('en-US')}
+                    </strong>
+                  </div>
+                )}
+                <div className={styles.ledgerPricingNote}>
+                  {t('wrapped_story.receipt_not_bill_note', { pct: model.pricingCoveragePct })}
+                </div>
+              </div>
+            )}
+
+            {/* Perforated Aerospace Waist with Inward Semi-Circle Notches */}
+            <div className={styles.ledgerPerforation} aria-hidden="true">
+              <span className={styles.ledgerNotchLeft} />
+              <span className={styles.ledgerPerfLine} />
+              <span className={styles.ledgerNotchRight} />
+            </div>
+
+            {/* Etched Stub Footer */}
+            <div className={styles.ledgerStub}>
+              <div className={styles.ledgerStubTop}>
+                {primaryRoleTitle && (
+                  <span className={styles.ledgerRoleSeal}>{primaryRoleTitle}</span>
+                )}
+                <span className={styles.ledgerBarcode} aria-hidden="true" />
+              </div>
+              <p className={styles.ledgerPunchline}>
+                {t(model.receiptStampKey, {
+                  peak: model.peakConcurrency,
+                  models: model.distinctModels,
+                })}
+              </p>
+            </div>
+          </article>
+        </div>
+
+        {/* Minimal Action Row */}
+        <div className={styles.ledgerActions}>
+          {model.pricingAvailable && (
+            <button
+              type="button"
+              className={styles.ledgerGhostBtn}
+              data-ledger-toggle-price="true"
+              onClick={(e) => {
+                e.stopPropagation();
+                burstRef.current = 1.0;
+                setRescanNonce((n) => n + 1);
+                onTogglePricing();
+              }}
+            >
+              {showPricing
+                ? t('wrapped_story.receipt_hide_price')
+                : t('wrapped_story.receipt_reveal_price')}
+            </button>
+          )}
+          <button
+            type="button"
+            className={styles.ledgerPrimaryBtn}
+            data-ledger-save="true"
+            onClick={(e) => {
+              e.stopPropagation();
+              onTearAndSave();
+            }}
+          >
+            {torn
+              ? t('wrapped_story.receipt_save_now')
+              : t('wrapped_story.ledger_save_cta')}
+          </button>
+        </div>
+      </div>
     </section>
   );
 }

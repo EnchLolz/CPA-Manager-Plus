@@ -3161,3 +3161,857 @@
     padding: 4px 10px;
   }
 }
+
+/* ============================================================================
+ * ACT 06 · OBSIDIAN OPTICAL LEDGER —《年度总账》
+ * Black-titanium holographic optical pass with laser-etch print-in,
+ * 60fps 3D gyroscopic tilt & specular foil sheen, full-width cache-leverage
+ * silk ribbon, and strikethrough list-price cache-reversal vault.
+ * ========================================================================== */
+
+.ledgerStage {
+  position: relative;
+  z-index: 3;
+  width: 100%;
+  max-width: 560px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: clamp(8px, 1.3vh, 14px);
+  pointer-events: auto;
+}
+
+.ledgerStageHeader {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+
+.ledgerKicker {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.24em;
+  text-transform: uppercase;
+  color: var(--story-blue);
+}
+
+.ledgerPassWrap {
+  width: 100%;
+  max-width: 476px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.ledgerSteadyHost {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.ledgerApertureBar {
+  width: calc(100% + 14px);
+  max-width: 490px;
+  height: 26px;
+  padding: 0 14px;
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+  border: 1px solid color-mix(in srgb, var(--story-blue) 42%, var(--story-border));
+  border-bottom: 1px solid color-mix(in srgb, var(--story-cyan) 65%, transparent);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--story-blue) 16%, var(--story-bg)) 0%,
+    color-mix(in srgb, var(--story-bg) 94%, transparent) 100%
+  );
+  box-shadow:
+    0 0 26px color-mix(in srgb, var(--story-blue) 22%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--story-cyan) 34%, transparent);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ledgerApertureLed {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--story-cyan);
+  box-shadow: 0 0 12px var(--story-cyan);
+  flex-shrink: 0;
+
+  .ledgerStage[data-pricing='true'] & {
+    background: var(--story-emerald);
+    box-shadow: 0 0 12px var(--story-emerald);
+  }
+}
+
+.ledgerApertureLabel {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  color: var(--story-ink-secondary);
+}
+
+.ledgerApertureSerial {
+  margin-left: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  color: var(--story-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ledgerPass {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  padding: 16px 22px 16px;
+  border-radius: 0 0 16px 16px;
+  border: 1px solid color-mix(in srgb, var(--story-blue) 32%, var(--story-border));
+  border-top: 0;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      transparent 0 3px,
+      color-mix(in srgb, var(--story-ink) 1.5%, transparent) 3px 4px
+    ),
+    linear-gradient(
+      165deg,
+      color-mix(in srgb, var(--story-blue) 8%, var(--story-bg)) 0%,
+      color-mix(in srgb, var(--story-bg) 92%, transparent) 52%,
+      color-mix(in srgb, var(--story-cyan) 5%, var(--story-bg)) 100%
+    );
+  box-shadow:
+    0 26px 64px color-mix(in srgb, var(--story-bg) 82%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--story-cyan) 28%, transparent);
+  backdrop-filter: blur(20px);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  animation: ledgerLaserReveal 880ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1), border-color 240ms ease, box-shadow 240ms ease;
+
+  .ledgerStage[data-reduced-motion='true'] & {
+    animation: none;
+  }
+
+  .ledgerStage[data-pricing='true'] & {
+    border-color: color-mix(in srgb, var(--story-emerald) 42%, var(--story-border));
+    box-shadow:
+      0 26px 68px color-mix(in srgb, var(--story-bg) 82%, transparent),
+      0 0 36px color-mix(in srgb, var(--story-emerald) 14%, transparent),
+      inset 0 1px 0 color-mix(in srgb, var(--story-emerald) 34%, transparent);
+  }
+
+  &[data-torn='true'] {
+    transform: translateY(8px);
+  }
+}
+
+@keyframes ledgerLaserReveal {
+  0% {
+    clip-path: inset(0 0 98% 0);
+    opacity: 0.72;
+  }
+  100% {
+    clip-path: inset(0 0 0% 0);
+    opacity: 1;
+  }
+}
+
+.ledgerHoloFoil {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  mix-blend-mode: screen;
+  opacity: 0.22;
+}
+
+.ledgerEdgeSpecular {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  border-radius: inherit;
+  padding: 1px;
+  mask: linear-gradient(var(--story-ink) 0 0) content-box, linear-gradient(var(--story-ink) 0 0);
+  mask-composite: exclude;
+  opacity: 0.2;
+}
+
+.ledgerBokehCanvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 156px;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.ledgerLaserBeam,
+.ledgerRescanBeam {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  z-index: 5;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--story-cyan) 22%,
+    var(--story-ink) 50%,
+    var(--story-cyan) 78%,
+    transparent 100%
+  );
+  box-shadow:
+    0 0 16px var(--story-cyan),
+    0 6px 22px color-mix(in srgb, var(--story-blue) 45%, transparent);
+  animation: ledgerLaserSweep 880ms cubic-bezier(0.2, 0.9, 0.25, 1) forwards;
+}
+
+.ledgerRescanBeam {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--story-emerald) 22%,
+    var(--story-ink) 50%,
+    var(--story-emerald) 78%,
+    transparent 100%
+  );
+  box-shadow:
+    0 0 18px var(--story-emerald),
+    0 6px 24px color-mix(in srgb, var(--story-emerald) 50%, transparent);
+  animation-duration: 720ms;
+}
+
+@keyframes ledgerLaserSweep {
+  0% {
+    top: 0%;
+    opacity: 0.95;
+  }
+  85% {
+    opacity: 0.85;
+  }
+  100% {
+    top: 100%;
+    opacity: 0;
+  }
+}
+
+.ledgerPassHead,
+.ledgerHeroBand,
+.ledgerEnergyRibbonWrap,
+.ledgerDivider,
+.ledgerSection,
+.ledgerClientsRow,
+.ledgerPricingVault,
+.ledgerPerforation,
+.ledgerStub {
+  position: relative;
+  z-index: 2;
+}
+
+.ledgerPassHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ledgerDept {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--story-ink);
+}
+
+.ledgerMetaInline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--story-ink-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ledgerMetaAccent {
+  color: var(--story-cyan);
+  font-weight: 600;
+}
+
+.ledgerHeroBand {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: 2px;
+}
+
+.ledgerHeroPrimary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ledgerMicroLabel {
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  color: var(--story-ink-muted);
+}
+
+.ledgerHeroNumRow {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.ledgerHeroNum {
+  font-size: clamp(28px, 3.2vw, 36px);
+  font-weight: 700;
+  line-height: 1.04;
+  letter-spacing: -0.03em;
+  color: var(--story-ink);
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 0 24px color-mix(in srgb, var(--story-blue) 28%, transparent);
+}
+
+.ledgerHeroUnit {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--story-ink-muted);
+}
+
+.ledgerHeroCache {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.ledgerCacheNumRow {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.ledgerCachePct {
+  font-size: clamp(22px, 2.4vw, 28px);
+  font-weight: 700;
+  line-height: 1.06;
+  letter-spacing: -0.025em;
+  color: var(--story-emerald);
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 0 20px color-mix(in srgb, var(--story-emerald) 34%, transparent);
+}
+
+.ledgerCacheTokens {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--story-ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ledgerEnergyRibbonWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ledgerEnergyTrack {
+  position: relative;
+  width: 100%;
+  height: 5px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--story-blue) 20%, var(--story-hairline));
+  overflow: hidden;
+}
+
+.ledgerEnergyCached {
+  position: relative;
+  height: 100%;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, var(--story-blue) 0%, var(--story-cyan) 45%, var(--story-emerald) 100%);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--story-emerald) 52%, transparent);
+
+  &::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in srgb, var(--story-ink) 45%, transparent) 50%,
+      transparent 100%
+    );
+    transform: translateX(-100%);
+    animation: ledgerEnergyPulse 3.6s ease-in-out infinite;
+  }
+
+  .ledgerStage[data-reduced-motion='true'] &::after {
+    animation: none;
+    display: none;
+  }
+}
+
+@keyframes ledgerEnergyPulse {
+  0%,
+  20% {
+    transform: translateX(-100%);
+  }
+  75%,
+  100% {
+    transform: translateX(130%);
+  }
+}
+
+.ledgerEnergyLegend {
+  display: flex;
+  justify-content: space-between;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: var(--story-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ledgerDivider {
+  border: 0;
+  border-top: 1px solid var(--story-hairline);
+  margin: 0;
+}
+
+.ledgerSection {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ledgerSectionHead {
+  display: flex;
+  justify-content: space-between;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--story-ink-muted);
+}
+
+.ledgerModelList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ledgerModelItem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ledgerModelRow {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.ledgerRank {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--story-ink-muted);
+  flex-shrink: 0;
+}
+
+.ledgerBrandIcon {
+  width: 14px;
+  height: 14px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.ledgerModelName {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--story-ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.ledgerCallTag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--story-amber) 42%, transparent);
+  background: color-mix(in srgb, var(--story-amber) 12%, transparent);
+  color: var(--story-amber);
+  flex-shrink: 0;
+}
+
+.ledgerModelPct {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--story-ink-secondary);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.ledgerBarTrack {
+  width: 100%;
+  height: 2px;
+  border-radius: 9999px;
+  background: var(--story-hairline);
+  overflow: hidden;
+}
+
+.ledgerBarFill {
+  height: 100%;
+  border-radius: 9999px;
+  opacity: 0.88;
+}
+
+.ledgerClientsRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 2px;
+}
+
+.ledgerClientsLabel {
+  font-size: 11px;
+  color: var(--story-ink-muted);
+  white-space: nowrap;
+}
+
+.ledgerClientsList {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.ledgerClientChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  border: 1px solid var(--story-border);
+  background: color-mix(in srgb, var(--story-bg) 56%, transparent);
+  font-size: 11px;
+  color: var(--story-ink-secondary);
+}
+
+.ledgerClientIcon {
+  width: 12px;
+  height: 12px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.ledgerClientPct {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: var(--story-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ledgerPricingVault {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 13px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--story-emerald) 38%, var(--story-border));
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--story-emerald) 11%, var(--story-bg)) 0%,
+    color-mix(in srgb, var(--story-blue) 6%, var(--story-bg)) 100%
+  );
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--story-emerald) 26%, transparent);
+}
+
+.ledgerPricingRowMuted {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--story-ink-muted);
+}
+
+.ledgerStrikeVal {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  color: var(--story-ink-muted);
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--story-rose) 70%, var(--story-ink-muted));
+  font-variant-numeric: tabular-nums;
+}
+
+.ledgerSavingHeroRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 0;
+  border-top: 1px dashed color-mix(in srgb, var(--story-emerald) 24%, transparent);
+  border-bottom: 1px dashed color-mix(in srgb, var(--story-emerald) 24%, transparent);
+}
+
+.ledgerSavingLabelWrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--story-ink);
+}
+
+.ledgerSavedPctPill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--story-emerald) 48%, transparent);
+  background: color-mix(in srgb, var(--story-emerald) 16%, transparent);
+  color: var(--story-emerald);
+  font-variant-numeric: tabular-nums;
+}
+
+.ledgerSavingHeroVal {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--story-emerald);
+  text-shadow: 0 0 18px color-mix(in srgb, var(--story-emerald) 42%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
+.ledgerPricingRowFinal {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--story-ink-secondary);
+}
+
+.ledgerPricingVal {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--story-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.ledgerPricingNote {
+  font-size: 10px;
+  color: var(--story-ink-muted);
+  line-height: 1.35;
+}
+
+.ledgerPerforation {
+  position: relative;
+  height: 14px;
+  margin: 0 -22px;
+  display: flex;
+  align-items: center;
+}
+
+.ledgerNotchLeft,
+.ledgerNotchRight {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--story-bg);
+  border: 1px solid color-mix(in srgb, var(--story-blue) 32%, var(--story-border));
+  z-index: 2;
+
+  .ledgerStage[data-pricing='true'] & {
+    border-color: color-mix(in srgb, var(--story-emerald) 42%, var(--story-border));
+  }
+}
+
+.ledgerNotchLeft {
+  left: -8px;
+}
+
+.ledgerNotchRight {
+  right: -8px;
+}
+
+.ledgerPerfLine {
+  width: 100%;
+  margin: 0 10px;
+  border-top: 1px dashed color-mix(in srgb, var(--story-blue) 36%, var(--story-border));
+}
+
+.ledgerStub {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ledgerStubTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ledgerRoleSeal {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--story-cyan) 44%, transparent);
+  background: color-mix(in srgb, var(--story-cyan) 12%, transparent);
+  color: var(--story-cyan);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.ledgerBarcode {
+  width: 118px;
+  height: 16px;
+  opacity: 0.44;
+  background: repeating-linear-gradient(
+    90deg,
+    var(--story-ink) 0 1.5px,
+    transparent 1.5px 4px,
+    var(--story-ink) 4px 5px,
+    transparent 5px 8px,
+    var(--story-ink) 8px 10.5px,
+    transparent 10.5px 13px
+  );
+}
+
+.ledgerPunchline {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--story-ink-secondary);
+}
+
+.ledgerActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.ledgerGhostBtn,
+.ledgerPrimaryBtn {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 9999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  backdrop-filter: blur(12px);
+  transition: border-color 180ms ease, background 180ms ease, color 180ms ease, transform 180ms ease;
+
+  &:focus-visible {
+    outline: 2px solid var(--story-cyan);
+    outline-offset: 2px;
+  }
+}
+
+.ledgerGhostBtn {
+  border: 1px solid var(--story-border-strong);
+  background: color-mix(in srgb, var(--story-bg) 68%, transparent);
+  color: var(--story-ink-secondary);
+
+  &:hover {
+    border-color: color-mix(in srgb, var(--story-emerald) 60%, transparent);
+    color: var(--story-ink);
+  }
+}
+
+.ledgerPrimaryBtn {
+  border: 1px solid color-mix(in srgb, var(--story-blue) 58%, transparent);
+  background: color-mix(in srgb, var(--story-blue) 20%, var(--story-bg));
+  color: var(--story-ink);
+
+  &:hover {
+    border-color: var(--story-cyan);
+    background: color-mix(in srgb, var(--story-blue) 30%, var(--story-bg));
+  }
+}
+
+@media (max-width: 720px) {
+  .ledgerStage {
+    padding: 0 10px;
+    gap: 8px;
+  }
+
+  .ledgerApertureBar {
+    width: 100%;
+    height: 24px;
+    padding: 0 10px;
+  }
+
+  .ledgerApertureLabel {
+    font-size: 9px;
+    letter-spacing: 0.12em;
+  }
+
+  .ledgerPass {
+    padding: 13px 16px 14px;
+    gap: 9px;
+  }
+
+  .ledgerHeroNum {
+    font-size: 26px;
+  }
+
+  .ledgerCachePct {
+    font-size: 20px;
+  }
+
+  .ledgerPerforation {
+    margin: 0 -16px;
+  }
+
+  .ledgerSavingHeroVal {
+    font-size: 16px;
+  }
+
+  .ledgerActions {
+    margin-top: 10px;
+    gap: 8px;
+  }
+
+  .ledgerGhostBtn,
+  .ledgerPrimaryBtn {
+    height: 34px;
+    padding: 0 13px;
+    font-size: 12px;
+  }
+}
