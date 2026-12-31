@@ -10,17 +10,21 @@ import { decodePlainHtmlEntities } from '@/utils/plainHtmlEntities';
 import { resolveOwnedPluginImageURL } from '@/utils/pluginAssets';
 import {
   buildRepositoryURL,
-  getPluginConfirmToken,
-  getPluginRepositorySlug,
   isCpampPluginStoreSource,
   isDefaultPluginStoreSource,
 } from '../pluginResources';
+import {
+  getPluginConfirmTokenForEntry,
+  getPluginRepositoryDisplayPath,
+} from '../pluginStoreLogic';
 import styles from './PluginInstallGateModal.module.scss';
 
 interface PluginInstallGateModalProps {
   open: boolean;
   entry: PluginStoreEntry | null;
   isUpdate: boolean;
+  mode?: 'install' | 'update' | 'reinstall';
+  targetVersion?: string;
   installing: boolean;
   logoUrl?: string;
   onClose: () => void;
@@ -41,6 +45,8 @@ export function PluginInstallGateModal({
   open,
   entry,
   isUpdate,
+  mode,
+  targetVersion = '',
   installing,
   logoUrl,
   onClose,
@@ -52,7 +58,19 @@ export function PluginInstallGateModal({
   const [typed, setTyped] = useState('');
   const [openKey, setOpenKey] = useState('');
 
-  const currentOpenKey = open && entry ? `${entry.storeId || entry.id}:${isUpdate}` : '';
+  const resolvedMode: 'install' | 'update' | 'reinstall' =
+    mode ?? (isUpdate ? 'update' : 'install');
+  const currentOpenKey =
+    open && entry
+      ? [
+          entry.storeId || entry.id,
+          entry.sourceId,
+          entry.repository,
+          entry.installType,
+          resolvedMode,
+          targetVersion.trim(),
+        ].join('|')
+      : '';
   if (currentOpenKey !== openKey) {
     setOpenKey(currentOpenKey);
     setStep(1);
@@ -62,10 +80,10 @@ export function PluginInstallGateModal({
   if (!entry) return null;
 
   const title = decodePlainHtmlEntities(entry.name).trim() || entry.id;
-  const repoSlug = getPluginRepositorySlug(entry.repository);
+  const repoDisplay = getPluginRepositoryDisplayPath(entry.repository);
   const repositoryURL = buildRepositoryURL(entry.repository);
-  const repoLabel = repoSlug || entry.id;
-  const token = getPluginConfirmToken(entry);
+  const repoLabel = repoDisplay || entry.id;
+  const token = getPluginConfirmTokenForEntry(entry);
   const logo = logoUrl || resolveOwnedPluginImageURL(entry.id, entry.logo, apiBase);
   const rawSourceText = decodePlainHtmlEntities(entry.sourceName).trim() || entry.sourceUrl;
   const sourceText = isCpampPluginStoreSource(entry)
@@ -145,6 +163,12 @@ export function PluginInstallGateModal({
             <dd>{repoLabel}</dd>
             <dt>{t('plugin_store.gate_source_label')}</dt>
             <dd>{sourceText || '-'}</dd>
+            {targetVersion.trim() ? (
+              <>
+                <dt>{t('plugin_store.meta_version')}</dt>
+                <dd>{targetVersion.trim()}</dd>
+              </>
+            ) : null}
           </dl>
         </div>
       </>
@@ -180,7 +204,13 @@ export function PluginInstallGateModal({
         disabled={!tokenMatches || installing}
         loading={installing}
       >
-        {t(isUpdate ? 'plugin_store.gate_step3_action_update' : 'plugin_store.gate_step3_action')}
+        {t(
+          resolvedMode === 'reinstall'
+            ? 'plugin_store.gate_step3_action_reinstall'
+            : resolvedMode === 'update'
+              ? 'plugin_store.gate_step3_action_update'
+              : 'plugin_store.gate_step3_action'
+        )}
       </Button>
     );
   }
@@ -189,9 +219,16 @@ export function PluginInstallGateModal({
     <Modal
       open={open}
       onClose={handleClose}
-      title={t(isUpdate ? 'plugin_store.gate_title_update' : 'plugin_store.gate_title', {
-        name: title,
-      })}
+      title={t(
+        resolvedMode === 'reinstall'
+          ? 'plugin_store.gate_title_reinstall'
+          : resolvedMode === 'update'
+            ? 'plugin_store.gate_title_update'
+            : 'plugin_store.gate_title',
+        {
+          name: title,
+        }
+      )}
       closeDisabled={installing}
       footer={footer}
       width={520}

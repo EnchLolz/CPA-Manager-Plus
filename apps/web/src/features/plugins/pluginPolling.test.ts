@@ -69,6 +69,20 @@ describe('plugin store install polling helpers', () => {
       )
     ).toBe(false);
   });
+
+  it('never settles a store entry whose installSourceStatus is different', () => {
+    expect(
+      isPluginStoreInstallSettled(
+        createStoreEntry({
+          installed: true,
+          installedVersion: '0.3.0',
+          installSourceStatus: 'different',
+          updateAvailable: false,
+        }),
+        'v0.3.0'
+      )
+    ).toBe(false);
+  });
 });
 
 const createPluginEntry = (patch: Partial<PluginListEntry> = {}): PluginListEntry => ({
