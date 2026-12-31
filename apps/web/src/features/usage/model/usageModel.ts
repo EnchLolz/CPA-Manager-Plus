@@ -236,9 +236,6 @@ export const requestsPerDay = (totals: UsageTotals, request: UsageRequest): numb
 export const successRate = (totals: UsageTotals): number | null =>
   totals.calls > 0 ? (totals.calls - totals.failures) / totals.calls : null;
 
-export const averageLatencyMs = (totals: UsageTotals): number | null =>
-  totals.latencySamples > 0 ? totals.latencySumMs / totals.latencySamples : null;
-
 export const formatCost = (value: number): string => {
   if (value > 0 && value < 0.005) return '<$0.01';
   const digits = value >= 10_000 ? 0 : 2;

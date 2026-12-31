@@ -19,14 +19,8 @@
   white-space: nowrap;
 }
 
-.controls {
-  display: flex;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-}
-
 .tabs.tabs {
+  align-self: flex-start;
   gap: 2px;
   padding: 3px;
   border: 0;
@@ -80,7 +74,7 @@
 }
 
 .hero {
-  margin: 0;
+  margin: 28px 0 0;
   font-size: 52px;
   font-weight: 600;
   line-height: 1;
@@ -187,31 +181,142 @@
   font-weight: 600;
 }
 
-.stats {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  margin: 0;
-  padding: 20px 0;
-  border-block: 1px solid var(--app-border);
-
-  div + div {
-    padding-left: 20px;
-    border-left: 1px solid var(--app-border);
+.heatmap {
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px 24px;
+    margin-bottom: 20px;
   }
 
-  dt {
-    font-size: 13px;
+  p {
+    margin: 0;
+    font-size: 14px;
     color: var(--text-tertiary);
   }
 
-  dd {
-    margin: 6px 0 0;
-    font-size: 22px;
+  strong {
     font-weight: 600;
-    letter-spacing: -0.02em;
-    font-variant-numeric: proportional-nums;
     color: var(--ink);
   }
+}
+
+.heatFrame {
+  position: relative;
+  min-height: 160px;
+
+  svg {
+    display: block;
+    border-radius: 4px;
+    touch-action: pan-y;
+
+    &:focus-visible {
+      outline: 2px solid var(--color-primary);
+      outline-offset: 4px;
+    }
+  }
+
+  text {
+    fill: var(--text-tertiary);
+    font-size: 12px;
+  }
+}
+
+.heatActive {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.5;
+}
+
+.heatTooltip {
+  position: absolute;
+  z-index: 20;
+  width: 232px;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.heatLegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+  color: var(--text-tertiary);
+
+  li {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  i {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+  }
+}
+
+.panels {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 44px 48px;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+
+  > header {
+    h2 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+
+    p {
+      display: flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 2px 10px;
+      margin: 6px 0 0;
+      font-size: 14px;
+      color: var(--text-tertiary);
+    }
+
+    strong {
+      font-size: 32px;
+      font-weight: 600;
+      line-height: 1.1;
+      letter-spacing: -0.03em;
+      font-variant-numeric: proportional-nums;
+      color: var(--ink);
+    }
+  }
+}
+
+.panelChart {
+  width: 100%;
+  height: 150px;
+  margin: 14px 0 16px;
+}
+
+.panelNote {
+  min-height: 1.4em;
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.tooltipDetail {
+  margin-top: 2px;
+  color: var(--text-tertiary);
 }
 
 .splits {
@@ -225,6 +330,16 @@
 }
 
 .split {
+  --split-color: var(--ink);
+
+  &[data-tone='accent'] {
+    --split-color: var(--health);
+  }
+
+  &[data-tone='bad'] {
+    --split-color: var(--status-bad-fill);
+  }
+
   header {
     display: flex;
     justify-content: space-between;
@@ -251,7 +366,7 @@
   span {
     flex: 1 1 0;
     min-width: 3px;
-    background: var(--ink);
+    background: var(--split-color);
 
     &:first-child {
       border-radius: 6px 0 0 6px;
@@ -287,7 +402,7 @@
     width: 9px;
     height: 9px;
     border-radius: 3px;
-    background: var(--ink);
+    background: var(--split-color);
   }
 
   strong {
@@ -416,14 +531,8 @@
     height: 240px;
   }
 
-  .stats {
-    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-    gap: 20px;
-
-    div + div {
-      padding-left: 0;
-      border-left: 0;
-    }
+  .panels {
+    gap: 40px 32px;
   }
 
   .splits {
@@ -440,6 +549,10 @@
   .tabs.tabs [role='tab'] {
     flex: 1 1 auto;
     padding: 0 8px;
+  }
+
+  .panels {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .hero {

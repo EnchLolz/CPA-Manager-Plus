@@ -1,4 +1,4 @@
-import { useMemo, useState, type CSSProperties } from 'react';
+import { useMemo, type CSSProperties } from 'react';
 import { readAuthFileCredentialRefreshAtMs } from '@/features/accounts/model/accountQuotaSummary';
 import { useThemeStore } from '@/stores';
 import { canRefreshProvider, type OverviewData } from '../hooks/useOverviewData';
@@ -8,7 +8,6 @@ import {
   findLiveAccount,
   formatPercentValue,
   hasReading,
-  isAccountRelevant,
   orderByRoutingRank,
   type AccountState,
   type OverviewCredential,
@@ -21,17 +20,7 @@ import { Gauge } from './Gauge';
 import { ProviderGlyph } from './ProviderGlyph';
 import styles from '../OverviewPage.module.scss';
 
-const EXPANDED_KEY = 'overview.expanded';
 const WEEK_SECONDS = 604_800;
-
-const readExpanded = (): string[] => {
-  try {
-    const value: unknown = JSON.parse(localStorage.getItem(EXPANDED_KEY) ?? '[]');
-    return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
-  } catch {
-    return [];
-  }
-};
 
 interface ProviderSectionProps {
   provider: OverviewProvider;
@@ -53,7 +42,6 @@ export function ProviderSection({
   onSignIn,
 }: ProviderSectionProps) {
   const theme = useThemeStore((state) => state.resolvedTheme);
-  const [expanded, setExpanded] = useState(() => readExpanded().includes(provider.provider));
   const routingStatus = data.routing[provider.provider];
   const { nowMs, live } = data;
 
@@ -81,34 +69,18 @@ export function ProviderSection({
     [live, nowMs, provider.credentials, routingStatus?.last_poll_at_ms, slots]
   );
 
-  const relevant = accounts.filter(({ state }) => isAccountRelevant(state));
-  // Without routing or traffic nothing stands out, so there is nothing to hide.
-  const hiddenCount = relevant.length > 0 ? accounts.length - relevant.length : 0;
-  const visible = expanded || hiddenCount === 0 ? accounts : relevant;
   // Columns nobody on screen has a reading for would only be blank space.
   const columns =
     provider.windowColumns?.filter((id) =>
-      visible.some(({ credential }) => credential.windows.some((w) => w.id === id && hasReading(w)))
+      accounts.some(({ credential }) =>
+        credential.windows.some((w) => w.id === id && hasReading(w))
+      )
     ) ?? null;
   const weekly = provider.segments.every(
     ({ window }) => window === null || window.durationSeconds === WEEK_SECONDS
   );
   // Totals over limits that are still arriving would be wrong.
   const firstLoad = data.loading && !data.limitsLoaded;
-
-  const toggle = () => {
-    const next = !expanded;
-    setExpanded(next);
-    const others = readExpanded().filter((id) => id !== provider.provider);
-    try {
-      localStorage.setItem(
-        EXPANDED_KEY,
-        JSON.stringify(next ? [...others, provider.provider] : others)
-      );
-    } catch {
-      // Only the remembered choice is lost.
-    }
-  };
 
   const routingTrouble = routingStatus?.enabled ? routingStatus.last_error : null;
 
@@ -161,7 +133,7 @@ export function ProviderSection({
         <p className={styles.routingTrouble}>Automatic account order is paused: {routingTrouble}</p>
       )}
       <ul className={styles.rows}>
-        {visible.map(({ credential, state }) => (
+        {accounts.map(({ credential, state }) => (
           <AccountRow
             key={credential.key}
             credential={credential}
@@ -181,11 +153,6 @@ export function ProviderSection({
           />
         ))}
       </ul>
-      {hiddenCount > 0 && (
-        <button type="button" className={styles.more} onClick={toggle} aria-expanded={expanded}>
-          {expanded ? 'Show only accounts in use' : `Show ${hiddenCount} more`}
-        </button>
-      )}
     </section>
   );
 }

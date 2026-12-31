@@ -20,18 +20,29 @@ custom features below. Kiwi tests and deploys the result automatically.
   support optional expiration and optional usage caps independently. The gateway
   records usage even when both limits are off.
 - **Overview page** at `/` (`apps/web/src/features/overview`): what is left per
-  provider and account. It lists the accounts serving requests, the next one, and
-  any that need a new sign-in; the rest are one click away. The mark on each bar is
-  the even pace, and a bar turns yellow when it would run out before its reset.
+  provider and account. It lists every enabled account in routing order, each with
+  a pin and a refresh button. The mark on each bar is the even pace, and a bar turns
+  yellow when it would run out before its reset.
   "Sign in again" renews a Claude or Codex login in place: open the provider's
   page, paste the localhost address back. It confirms that the intended account was
   renewed, because CPA saves the login under whichever account the browser used.
-- **Usage page** at `/usage` (`apps/web/src/features/usage`): cost, tokens and
-  requests by provider, model and time, plus requests per day, success rate,
-  latency, and current tokens and requests per minute. It reads
-  `GET /v0/management/usage-metrics` (`internal/service/usagemetrics`), which uses
-  the hourly pricing rollups. `GET /v0/management/usage-metrics/live` lists the
-  accounts that served requests in the last 30 minutes.
+- **Fable allowance** (`internal/worker/fable.go`): every Claude response lists the
+  account's model-scoped weekly allowances in its `Unified-Usage-Scopes` header,
+  whichever model was asked. The worker reads the latest one per account from the
+  usage ledger, so the Fable bar is current even on accounts that serve other
+  models. The allowance has an opaque id, learned from Fable responses. A plan
+  without it, such as Pro, shows no Fable bar.
+- **Usage page** at `/usage` (`apps/web/src/features/usage`): a 90-day heat map
+  (requests, requests at once, cache hits or failures), then for the chosen range
+  requests at once, latency, cache hit rate with savings, failure rate with reasons,
+  and cost, tokens and requests by provider, model and time. It reads these
+  endpoints under `GET /v0/management/usage-metrics` (`internal/service/usagemetrics`):
+  - the path itself: usage per model and time bucket, from the hourly pricing rollups
+  - `/activity`: one entry per hour, including the most requests running at once
+  - `/failures`: failed requests by HTTP status. Statuses are only on raw events, so
+    finished days are kept in memory and read ahead after the first request. Right
+    after a restart, 90 days can take about a minute.
+  - `/live`: the accounts that served requests in the last 30 minutes
 - **Navigation**: Overview and Usage, with every upstream page under Manage. Theme
   overrides live in `apps/web/src/styles/personal.scss`, loaded last.
 - **Missing model prices** (`model_price_fill.go`): every six hours, looks up prices
@@ -57,7 +68,7 @@ custom features below. Kiwi tests and deploys the result automatically.
   The tier comes from the credential's `plan_type` or the file name suffix.
 - Both workers report to `GET /v0/management/routing-priority`, which the
   Overview uses to order accounts.
-- **Manual pin** (`routing_pin.go`): "Use first" on an Overview row puts that
+- **Manual pin** (`routing_pin.go`): the pin on an Overview row puts that
   credential at #1 while the worker keeps ordering the rest. It applies at once
   through `PUT /v0/management/routing-priority/pin` (`DELETE ?provider=` to unpin)
   and is stored in `$USAGE_DATA_DIR/<provider>-routing-pin.json`. A Claude pin ends

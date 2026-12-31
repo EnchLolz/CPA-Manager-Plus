@@ -47,6 +47,38 @@ export interface LiveUsage {
   accounts: LiveAccount[];
 }
 
+/** Every request of one hour, all models together. */
+export interface ActivityHour {
+  start_ms: number;
+  calls: number;
+  failures: number;
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  cost: number;
+  cache_savings: number;
+  latency_sum_ms: number;
+  latency_samples: number;
+  /** Most requests running at the same moment. */
+  peak: number;
+  first_token_sum_ms: number;
+  first_token_samples: number;
+}
+
+export interface Activity {
+  from_ms: number;
+  to_ms: number;
+  cost_unavailable: boolean;
+  /** Oldest first, without the hours nothing happened in. */
+  hours: ActivityHour[];
+}
+
+/** How many requests failed with one HTTP status; 0 means there was none. */
+export interface FailureReason {
+  status: number;
+  count: number;
+}
+
 export interface UsageRequest {
   fromMs: number;
   toMs: number;
@@ -98,6 +130,49 @@ const demoUsage = ({ fromMs, toMs, granularity }: UsageRequest): UsageMetrics =>
   return { from_ms: fromMs, to_ms: toMs, granularity, cost_unavailable: false, rows };
 };
 
+const demoActivity = (fromMs: number, toMs: number): Activity => {
+  const usage = demoUsage({ fromMs, toMs, granularity: 'hour' });
+  const hours = new Map<number, ActivityHour>();
+  for (const row of usage.rows) {
+    // People sleep, and a demo that never does looks made up.
+    if (new Date(row.bucket_ms).getHours() < 7) continue;
+    const hour = hours.get(row.bucket_ms) ?? {
+      start_ms: row.bucket_ms,
+      calls: 0,
+      failures: 0,
+      input_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      cost: 0,
+      cache_savings: 0,
+      latency_sum_ms: 0,
+      latency_samples: 0,
+      peak: 0,
+      first_token_sum_ms: 0,
+      first_token_samples: 0,
+    };
+    hour.calls += row.calls;
+    hour.failures += row.failures;
+    hour.input_tokens += row.input_tokens;
+    hour.cache_read_tokens += row.cache_read_tokens;
+    hour.cache_write_tokens += row.cache_write_tokens;
+    hour.cost += row.cost;
+    hour.cache_savings += row.cache_savings;
+    hour.latency_sum_ms += row.latency_sum_ms;
+    hour.latency_samples += row.latency_samples;
+    hour.peak += 1 + Math.round(row.calls / 40);
+    hour.first_token_sum_ms += row.calls * 1800;
+    hour.first_token_samples += row.calls;
+    hours.set(row.bucket_ms, hour);
+  }
+  return {
+    from_ms: fromMs,
+    to_ms: toMs,
+    cost_unavailable: false,
+    hours: Array.from(hours.values()),
+  };
+};
+
 const demoLive = (): LiveUsage => ({
   window_minutes: 30,
   calls: 160,
@@ -123,12 +198,13 @@ const get = async <T>(
   managementKey: string | null | undefined,
   path: string,
   params?: Record<string, string | number>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeout = 30_000
 ): Promise<T> => {
   const response = await axios.get<T>(
     `${base.replace(/\/+$/, '')}/v0/management/usage-metrics${path}`,
     {
-      timeout: 30_000,
+      timeout,
       headers: managementKey ? { Authorization: `Bearer ${managementKey}` } : undefined,
       params,
       signal,
@@ -166,4 +242,53 @@ export const fetchLiveUsage = async (
 ): Promise<LiveUsage> => {
   if (__DEMO_SITE__ && isDemoMode()) return demoLive();
   return get<LiveUsage>(base, managementKey, '/live', undefined, signal);
+};
+
+/** Requests, caching, failures and speed for every hour with requests. */
+export const fetchActivity = async (
+  base: string,
+  managementKey: string | null | undefined,
+  fromMs: number,
+  toMs: number,
+  signal?: AbortSignal
+): Promise<Activity> => {
+  if (__DEMO_SITE__ && isDemoMode()) return demoActivity(fromMs, toMs);
+  return get<Activity>(
+    base,
+    managementKey,
+    '/activity',
+    {
+      from_ms: fromMs,
+      to_ms: toMs,
+      time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+    },
+    signal
+  );
+};
+
+/** Why requests failed, most common first. The first long range can take a minute. */
+export const fetchFailureReasons = async (
+  base: string,
+  managementKey: string | null | undefined,
+  { fromMs, toMs }: UsageRequest,
+  signal?: AbortSignal
+): Promise<FailureReason[]> => {
+  if (__DEMO_SITE__ && isDemoMode()) {
+    const scale = Math.max(1, Math.round((toMs - fromMs) / (24 * HOUR)));
+    return [
+      { status: 429, count: 21 * scale },
+      { status: 400, count: 12 * scale },
+      { status: 502, count: 6 * scale },
+      { status: 499, count: 3 * scale },
+    ];
+  }
+  const response = await get<{ reasons: FailureReason[] }>(
+    base,
+    managementKey,
+    '/failures',
+    { from_ms: fromMs, to_ms: toMs },
+    signal,
+    90_000
+  );
+  return response.reasons;
 };

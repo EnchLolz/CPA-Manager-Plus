@@ -28,7 +28,9 @@ type claudeQuotaWriter interface {
 // ClaudeQuotaWorker records quota even when no browser is open. It never sends
 // inference requests or changes enabled state. Opt-in reset priority changes only priority metadata.
 type ClaudeQuotaWorker struct {
-	usage         fableReader
+	usage fableReader
+	// fableScope is the id of the Fable allowance in usage-scope headers.
+	fableScope    string
 	config        claudeQuotaConfig
 	writer        claudeQuotaWriter
 	client        *http.Client

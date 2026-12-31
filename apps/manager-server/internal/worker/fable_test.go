@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -83,4 +84,83 @@ func TestFableResponseEvidence(t *testing.T) {
 	if h.Mismatch != 1 || q.Remaining != nil {
 		t.Fatal(q, h)
 	}
+}
+
+// Accounts that only serve other models must still show their Fable allowance.
+func TestFableAllowanceFromAnyModel(t *testing.T) {
+	const now int64 = 1797379200000
+	reset := now/1000 + 86400
+	scopes := func(value string) []byte {
+		header, _ := json.Marshal(map[string][]string{"Anthropic-Ratelimit-Unified-Usage-Scopes": {value}})
+		return header
+	}
+	other := func(used string, resets int64, atLimit bool) store.FableResponse {
+		return store.FableResponse{At: now - 1000, Headers: scopes(fmt.Sprintf(
+			`{"others":{"fable-id":{"utilization":%s,"resets_at":%d,"at_limit":%t}}}`, used, resets, atLimit))}
+	}
+	blocked := func(block string) *FableQuota {
+		return &FableQuota{ObservedAtMS: now - 5000, Block: block, BlockedUntilMS: now + 1000, rejected: true}
+	}
+	for name, tc := range map[string]struct {
+		before    *FableQuota
+		response  store.FableResponse
+		remaining int
+		block     string
+		reset     int64
+	}{
+		"no Fable requests yet":      {nil, other("0.18", reset, false), 82, "", reset * 1000},
+		"used up":                    {nil, other("1.01", reset, true), 0, "weekly", reset * 1000},
+		"idle since the week ended":  {nil, other("0.61", now/1000-60, false), 100, "", 0},
+		"block that has been lifted": {blocked("weekly"), other("0.02", reset, false), 98, "", reset * 1000},
+		"five-hour block stays":      {blocked("session"), other("0.4", reset, false), 60, "session", reset * 1000},
+	} {
+		got := withFableScope(tc.before, tc.response, "fable-id", now)
+		if got.Remaining == nil || *got.Remaining != tc.remaining || got.Block != tc.block || got.ResetMS != tc.reset || got.NotIncluded {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+	if got := withFableScope(blocked("credits"), store.FableResponse{At: now, Headers: scopes(`{"others":{}}`)}, "fable-id", now); !got.NotIncluded || got.Block != "" {
+		t.Errorf("a plan without Fable: %+v", got)
+	}
+	// A rejected Fable request after the last listing is the newer evidence.
+	newer := &FableQuota{ObservedAtMS: now, Block: "weekly"}
+	if got := withFableScope(newer, other("0.1", reset, false), "fable-id", now); got != newer || got.Remaining != nil {
+		t.Errorf("older listing replaced newer evidence: %+v", got)
+	}
+	if got := withFableScope(nil, store.FableResponse{At: now, Headers: []byte("{}")}, "fable-id", now); got != nil {
+		t.Errorf("no listing: %+v", got)
+	}
+}
+
+func TestFableScopeIsLearnedFromFableRequests(t *testing.T) {
+	const now int64 = 1797379200000
+	usage := fakeFableReader{
+		fable: map[string]store.FableResponse{"busy": {At: now - 9000, Status: 200, Headers: []byte(
+			`{"Anthropic-Ratelimit-Unified-Usage-Scopes":"{\"claimed\":{\"usage_scope\":\"new-id\",\"utilization\":0.5,\"resets_at\":1797465600}}"}`)}},
+		scopes: map[string]store.FableResponse{"idle": {At: now - 1000, Headers: []byte(
+			`{"Anthropic-Ratelimit-Unified-Usage-Scopes":"{\"others\":{\"new-id\":{\"utilization\":0.25,\"resets_at\":1797465600}}}"}`)}},
+	}
+	previous := CurrentRoutingStatus()["claude"]
+	defer updateRoutingStatus("claude", func(s *RoutingStatus) { *s = previous })
+	updateRoutingStatus("claude", func(s *RoutingStatus) {
+		*s = RoutingStatus{Enabled: true, Order: []RoutingAccount{{Name: "idle"}, {Name: "busy"}}}
+	})
+	w := ClaudeQuotaWorker{usage: usage, now: func() time.Time { return time.UnixMilli(now) }, resetPriority: true}
+	w.refreshFable(context.Background())
+	idle := CurrentRoutingStatus()["claude"].Order[0].Fable
+	if idle == nil || idle.Remaining == nil || *idle.Remaining != 75 {
+		t.Fatalf("idle account = %+v", idle)
+	}
+}
+
+type fakeFableReader struct {
+	fable, scopes map[string]store.FableResponse
+}
+
+func (f fakeFableReader) LatestFableResponse(_ context.Context, name, _ string, _, _ int64) (store.FableResponse, error) {
+	return f.fable[name], nil
+}
+
+func (f fakeFableReader) LatestUsageScopes(_ context.Context, name, _ string, _, _ int64) (store.FableResponse, error) {
+	return f.scopes[name], nil
 }

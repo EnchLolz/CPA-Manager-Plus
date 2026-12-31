@@ -1,5 +1,4 @@
-import { DropdownMenu, type DropdownMenuItem } from '@/components/ui/DropdownMenu';
-import { IconKey, IconRefreshCw } from '@/components/ui/icons';
+import { IconRefreshCw } from '@/components/ui/icons';
 import {
   formatPlanType,
   formatResetParts,
@@ -7,7 +6,7 @@ import {
   type AccountState,
   type OverviewCredential,
 } from '../model/overviewModel';
-import { IconMore, IconPin, IconPinOff } from './OverviewIcons';
+import { IconPin } from './OverviewIcons';
 import { WindowCell } from './WindowCell';
 import styles from '../OverviewPage.module.scss';
 
@@ -53,51 +52,25 @@ export function AccountRow({
   const plan = formatPlanType(credential.planType);
   const waitSeconds = Math.max(0, Math.ceil(((credential.refreshAtMs ?? 0) - nowMs) / 1000));
 
-  const menu: DropdownMenuItem[] = [];
-  if (pinned) {
-    menu.push({
-      key: 'unpin',
-      label: 'Stop using first',
-      icon: <IconPinOff size={14} />,
-      disabled: pinBusy,
-      onClick: () => onPin(null),
-    });
-  } else if (routing && routing.rank > 1 && (routing.account.used_percent ?? 0) < 100) {
-    menu.push({
-      key: 'pin',
-      label: 'Use first',
-      icon: <IconPin size={14} />,
-      disabled: pinBusy,
-      onClick: () => onPin(routing.account.auth_index),
-    });
-  }
-  if (canRefresh) {
-    menu.push({
-      key: 'refresh',
-      label: waitSeconds > 0 ? `Refresh limits (in ${waitSeconds}s)` : 'Refresh limits',
-      icon: <IconRefreshCw size={14} />,
-      disabled: refreshing || waitSeconds > 0,
-      onClick: onRefresh,
-    });
-  }
-  if (canSignIn) {
-    menu.push({
-      key: 'sign-in',
-      label: 'Sign in again',
-      icon: <IconKey size={14} />,
-      onClick: onSignIn,
-    });
-  }
+  // An account with nothing left cannot serve requests, pinned or not.
+  const canPin = routing !== null && (pinned || (routing.account.used_percent ?? 0) < 100);
+  const pinTitle = pinned
+    ? `Used first${pinEnds ? ` until it resets, ${pinEnds.absolute}` : ''}. Click to unpin.`
+    : canPin
+      ? `Pin: use this account first${routing.account.cycle_end_ms ? ' until its weekly reset' : ''}`
+      : 'Nothing left to use first';
+  const refreshTitle = refreshing
+    ? 'Refreshing limits'
+    : waitSeconds > 0
+      ? `Limits can be refreshed again in ${waitSeconds}s`
+      : 'Refresh limits';
 
   const status = credential.disabled
     ? { text: 'Disabled', title: 'CPA does not send requests to this account.' }
     : live
       ? { text: 'In use', title: `${live.calls} requests in the last 30 minutes` }
       : pinned
-        ? {
-            text: 'Pinned',
-            title: pinEnds ? `Used first until it resets, ${pinEnds.absolute}` : 'Used first',
-          }
+        ? { text: 'Pinned', title: 'New sessions start on this account.' }
         : routing?.rank === 1
           ? { text: 'Next', title: 'New sessions start on this account.' }
           : null;
@@ -119,11 +92,6 @@ export function AccountRow({
               {status.text}
             </span>
           )}
-          {live && pinned && (
-            <span className={styles.pinned} title="Used first">
-              <IconPin size={11} />
-            </span>
-          )}
         </span>
       </div>
       {issue?.signIn ? (
@@ -140,6 +108,11 @@ export function AccountRow({
           {issue && (
             <span className={styles.issue} title={issue.title}>
               {issue.label}
+              {issue.mayNeedSignIn && canSignIn && (
+                <button type="button" onClick={onSignIn}>
+                  Sign in again
+                </button>
+              )}
             </span>
           )}
           {windows.length === 0 ? (
@@ -160,22 +133,37 @@ export function AccountRow({
           )}
         </div>
       )}
-      {menu.length > 0 ? (
-        <DropdownMenu
-          items={menu}
-          ariaLabel={`Actions for ${name}`}
-          triggerIcon={
-            refreshing ? (
-              <IconRefreshCw size={14} className={styles.spin} />
+      <div className={styles.actions}>
+        {routing && (
+          <button
+            type="button"
+            className={styles.iconButton}
+            aria-pressed={pinned}
+            aria-label={`Pin ${name}`}
+            title={pinTitle}
+            disabled={pinBusy || !canPin}
+            onClick={() => onPin(pinned ? null : routing.account.auth_index)}
+          >
+            <IconPin size={16} fill={pinned ? 'currentColor' : 'none'} />
+          </button>
+        )}
+        {canRefresh && (
+          <button
+            type="button"
+            className={styles.iconButton}
+            aria-label={`Refresh limits of ${name}`}
+            title={refreshTitle}
+            disabled={refreshing || waitSeconds > 0}
+            onClick={onRefresh}
+          >
+            {waitSeconds > 0 && !refreshing ? (
+              <span className={styles.wait}>{waitSeconds}s</span>
             ) : (
-              <IconMore size={16} />
-            )
-          }
-          triggerClassName={styles.menuTrigger}
-        />
-      ) : (
-        <span />
-      )}
+              <IconRefreshCw size={16} className={refreshing ? styles.spin : undefined} />
+            )}
+          </button>
+        )}
+      </div>
     </li>
   );
 }

@@ -74,7 +74,7 @@ export const PROVIDER_ORDER = [
 ];
 
 export const MAX_WINDOWS_PER_CREDENTIAL = 3;
-const NO_READING = 'No current reading';
+const NO_READING = 'Not read yet';
 
 const SNAPSHOT_WINDOW_LABELS: Record<string, string> = {
   'five-hour': '5-hour limit',
@@ -226,7 +226,7 @@ export const buildWindowColumns = (credentials: OverviewCredential[]): string[] 
 
 /** A window with neither a reading nor a reason why has nothing to say. */
 export const hasReading = (window: OverviewWindow): boolean =>
-  window.remainingPercent !== null || (Boolean(window.notice) && window.notice !== NO_READING);
+  window.remainingPercent !== null || Boolean(window.notice);
 
 /** The window that best represents "how much of this subscription is left". */
 export const selectHeadlineWindow = (windows: OverviewWindow[]): OverviewWindow | null =>
@@ -243,21 +243,32 @@ export const formatPlanType = (planType: string | null): string | null => {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase();
 };
 
+/** Pro is the one paid Claude plan without a Fable allowance. */
+const planHasFable = (planType: string | null): boolean =>
+  /max|team|enterprise/i.test(planType ?? '');
+
 // Claude's inactive scoped entry can continue reporting zero used while the
-// request itself is rejected. Only request evidence measures included Fable usage.
+// request itself is rejected, so only what requests reported is shown as a number.
 const applyFableEvidence = (
   windows: OverviewWindow[],
   quota: FableQuota | undefined,
+  planType: string | null,
   nowMs: number
 ) => {
   const other = windows.filter(
     (w) => w.id !== 'weekly-scoped-fable' && !(w.modelScoped && /^Fable(?:\s|$)/i.test(w.label))
   );
-  if (!quota && other.length === windows.length) return windows;
+  if (quota?.not_included || (!quota && !planHasFable(planType))) return other;
   const block = (quota?.blocked_until_ms ?? 0) > nowMs ? quota?.block : undefined;
   const resetAtMs = quota?.reset_ms && quota.reset_ms > nowMs ? quota.reset_ms : null;
+  // The allowance starts over when its week ends; the manager confirms it on its next check.
+  const startedOver = quota?.reset_ms !== undefined && resetAtMs === null;
   const remainingPercent =
-    resetAtMs && block !== 'unknown' && block !== 'credits' ? (quota?.remaining ?? null) : null;
+    block === 'unknown' || block === 'credits'
+      ? null
+      : startedOver
+        ? 100
+        : (quota?.remaining ?? null);
   const notice =
     block === 'credits'
       ? 'Credits required'
@@ -306,7 +317,8 @@ export const buildOverviewCredential = (
   fable?: FableQuota
 ): OverviewCredential => {
   const selected = selectDisplayWindows(definitions, nowMs);
-  const windows = row.provider === 'claude' ? applyFableEvidence(selected, fable, nowMs) : selected;
+  const windows =
+    row.provider === 'claude' ? applyFableEvidence(selected, fable, row.planType, nowMs) : selected;
   const headline = selectHeadlineWindow(windows);
   const resets = windows.map((w) => w.resetAtMs).filter((v): v is number => v !== null);
   return {
@@ -359,6 +371,8 @@ export interface QuotaIssue {
   title: string;
   /** Only signing in again fixes it. */
   signIn: boolean;
+  /** Signing in again may fix it, but waiting or refreshing may as well. */
+  mayNeedSignIn?: boolean;
 }
 
 /**
@@ -383,6 +397,7 @@ export const describeQuotaIssue = (
       label: refresh.status === 429 ? 'Refresh rate limited' : 'Refresh failed',
       title: `${refresh.error}. The limits shown are the last known ones.`,
       signIn: false,
+      mayNeedSignIn: refresh.status !== 429,
     };
   }
   if (account?.quota_unknown) {
@@ -572,16 +587,6 @@ export interface AccountState {
   routing: RoutingSlot | null;
   issue: QuotaIssue | null;
 }
-
-/**
- * The accounts worth seeing at a glance: the ones serving requests, the one that
- * is next (or pinned), and the ones that need something from you.
- */
-export const isAccountRelevant = ({ live, routing, issue }: AccountState): boolean =>
-  live !== null ||
-  routing?.rank === 1 ||
-  routing?.account.pinned === true ||
-  issue?.signIn === true;
 
 export interface ResetParts {
   relative: string;

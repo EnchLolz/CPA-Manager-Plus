@@ -25,12 +25,17 @@ const (
 var ErrInvalidRange = errors.New("from_ms must be before to_ms, at most 400 days apart")
 
 type Service struct {
-	store  *store.Store
-	reader *usagehourly.Reader
+	store    *store.Store
+	reader   *usagehourly.Reader
+	failures failureDays
 }
 
 func New(st *store.Store, rollupEnabled bool) *Service {
-	return &Service{store: st, reader: usagehourly.New(st, rollupEnabled, "usage-metrics")}
+	return &Service{
+		store:    st,
+		reader:   usagehourly.New(st, rollupEnabled, "usage-metrics"),
+		failures: failureDays{days: map[int64][]store.FailureCount{}},
+	}
 }
 
 type Params struct {

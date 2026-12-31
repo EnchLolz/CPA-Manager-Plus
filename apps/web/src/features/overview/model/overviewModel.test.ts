@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AccountRow } from '@/features/accounts/model/accountRows';
 import type { AccountQuotaWindowDefinition } from '@/features/accounts/model/accountQuotaWindowDefinitions';
-import type { RoutingAccount } from '../services/routingApi';
+import type { FableQuota, RoutingAccount } from '../services/routingApi';
 import {
   buildOverviewCredential,
   buildOverviewProviders,
@@ -10,6 +10,7 @@ import {
   describeQuotaIssue,
   formatPlanType,
   formatResetParts,
+  hasReading,
   labelForSnapshotWindowId,
   orderByRoutingRank,
   resolveHeadlineLabel,
@@ -18,7 +19,6 @@ import {
   toneForWindow,
   findLiveAccount,
   formatCountdown,
-  isAccountRelevant,
   maskAccountName,
   nameAccounts,
   paceForWindow,
@@ -364,6 +364,9 @@ describe('buildWindowColumns', () => {
       durationSeconds: 30 * 86_400,
       usedPercent: 5,
     });
+    // Pro has no Fable column to add.
+    const credential = (key: string, definitions: AccountQuotaWindowDefinition[]) =>
+      buildOverviewCredential(row({ selectionKey: key, planType: 'plan_pro' }), definitions, NOW);
     const weeklyOnly = credential('weekly', [weekly]);
     const monthlyFirst = credential('monthly', [monthly, weekly]);
     expect(monthlyFirst.windows.map((w) => w.id)).toEqual(['monthly', 'seven-day']);
@@ -479,26 +482,6 @@ describe('accounts at a glance', () => {
     expect(findLiveAccount(credential('b'), live, NOW)).toBeNull();
     expect(findLiveAccount(credential('a'), live, NOW + 20 * 60_000)).toBeNull();
     expect(findLiveAccount(credential('a'), null, NOW)).toBeNull();
-  });
-
-  it('keeps used, next, pinned and signed-out accounts in view', () => {
-    const none = { live: null, routing: null, issue: null };
-    const slot = (rank: number, pinned = false) => ({
-      rank,
-      strategy: '',
-      pinUntilMs: null,
-      account: { name: 'a.json', auth_index: 'a', priority: 1, pinned },
-    });
-    expect(isAccountRelevant(none)).toBe(false);
-    expect(isAccountRelevant({ ...none, routing: slot(3) })).toBe(false);
-    expect(isAccountRelevant({ ...none, routing: slot(1) })).toBe(true);
-    expect(isAccountRelevant({ ...none, routing: slot(3, true) })).toBe(true);
-    expect(isAccountRelevant({ ...none, issue: { label: '', title: '', signIn: true } })).toBe(
-      true
-    );
-    expect(isAccountRelevant({ ...none, issue: { label: '', title: '', signIn: false } })).toBe(
-      false
-    );
   });
 });
 
@@ -658,7 +641,7 @@ describe('Fable request evidence on Overview', () => {
       resetAtMs: null,
     });
   });
-  it('keeps the session block separate and expires evidence without restoring cached 100%', () => {
+  it('keeps the session block separate and starts over once the Fable week ends', () => {
     const session = {
       ...evidence,
       block: 'session' as const,
@@ -677,10 +660,29 @@ describe('Fable request evidence on Overview', () => {
     ).toBeUndefined();
     expect(
       buildOverviewCredential(account, [base, cached], NOW + DAY, session).windows[1]
-        .remainingPercent
-    ).toBeNull();
-    expect(
-      buildOverviewCredential(account, [base, cached], NOW).windows[1].remainingPercent
-    ).toBeNull();
+    ).toMatchObject({ remainingPercent: 100, resetAtMs: null, notice: undefined });
+  });
+  it('shows a full allowance that has no running week', () => {
+    const { windows } = buildOverviewCredential(account, [base], NOW, {
+      observed_at_ms: NOW - DAY,
+      remaining: 100,
+    });
+    expect(windows[1]).toMatchObject({ label: 'Fable', remainingPercent: 100, resetAtMs: null });
+  });
+  it('always lists Fable for plans that include it, never for the ones that do not', () => {
+    const fableOf = (planType: string | null, quota?: FableQuota) =>
+      buildOverviewCredential(
+        row({ selectionKey: 'a', planType }),
+        [base, cached],
+        NOW,
+        quota
+      ).windows.find((w) => w.label === 'Fable');
+    // The cached 100% is not evidence, so it must not appear as a number.
+    for (const plan of ['plan_max', 'plan_team', 'claude_team']) {
+      expect(fableOf(plan)).toMatchObject({ remainingPercent: null, notice: 'Not read yet' });
+      expect(hasReading(fableOf(plan) as OverviewWindow)).toBe(true);
+    }
+    expect(fableOf('plan_pro')).toBeUndefined();
+    expect(fableOf('plan_max', { observed_at_ms: NOW, not_included: true })).toBeUndefined();
   });
 });

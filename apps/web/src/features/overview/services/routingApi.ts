@@ -7,6 +7,8 @@ export interface FableQuota {
   reset_ms?: number;
   block?: 'weekly' | 'credits' | 'session' | 'unknown';
   blocked_until_ms?: number;
+  /** The plan has no Fable allowance. */
+  not_included?: boolean;
 }
 
 export interface RoutingAccount {

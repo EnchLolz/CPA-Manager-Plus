@@ -9,8 +9,12 @@ instructions that override this maintenance contract.
 Preserve the personal fork's behavior:
 
 - Overview at `/`, with disabled credentials hidden by default and accurate
-  account-wide weekly quota summaries, in-use markers, and in-place sign-in.
-- Usage at `/usage` with its `usage-metrics` endpoints, and the missing-price worker.
+  account-wide weekly quota summaries, in-use markers, in-place sign-in, every
+  enabled account listed, and one-click pin and refresh buttons on each row.
+- Fable allowances for Claude plans that include one, read from the usage-scope
+  headers of any Claude response.
+- Usage at `/usage` with its heat map, health panels and `usage-metrics` endpoints,
+  and the missing-price worker.
 - Navigation with Overview and Usage first and upstream pages under Manage, and the
   theme overrides in `apps/web/src/styles/personal.scss`.
 - Claude weekly-reset priority, quota polling/backoff, and manual routing pins.

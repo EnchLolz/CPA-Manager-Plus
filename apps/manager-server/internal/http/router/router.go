@@ -72,6 +72,8 @@ func New(appCtx *app.Context) http.Handler {
 	usageMetricsHandler := usagemetricscontroller.New(appCtx)
 	mux.HandleFunc(usagemetricscontroller.Path, middleware.WithCORS(appCtx.Config, usageMetricsHandler.Handle))
 	mux.HandleFunc(usagemetricscontroller.LivePath, middleware.WithCORS(appCtx.Config, usageMetricsHandler.HandleLive))
+	mux.HandleFunc(usagemetricscontroller.ActivityPath, middleware.WithCORS(appCtx.Config, usageMetricsHandler.HandleActivity))
+	mux.HandleFunc(usagemetricscontroller.FailuresPath, middleware.WithCORS(appCtx.Config, usageMetricsHandler.HandleFailures))
 	mux.HandleFunc("/favicon.ico", panelHandler.Favicon)
 	mux.HandleFunc("/apple-touch-icon.png", panelHandler.AppleTouchIcon)
 	mux.HandleFunc("/", rootHandler(appCtx, usageHandler, modelPriceHandler, apiKeyAliasHandler, accountActionHandler, codexInspectionHandler, dashboardHandler, monitoringHandler, quotaSnapshotHandler, managerConfigHandler, proxyHandler))

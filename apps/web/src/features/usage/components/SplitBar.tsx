@@ -11,16 +11,27 @@ interface SplitBarProps {
   parts: SplitPart[];
   format: (value: number) => string;
   note?: string;
+  tone?: 'ink' | 'accent' | 'bad';
+  /** The first part is the loudest one, instead of the last. */
+  strongestFirst?: boolean;
 }
 
-/** One total split into parts, darkest to lightest in the order given. */
-export function SplitBar({ title, parts, format, note }: SplitBarProps) {
+/** One total split into parts, quiet to loud in the order given. */
+export function SplitBar({
+  title,
+  parts,
+  format,
+  note,
+  tone = 'ink',
+  strongestFirst = false,
+}: SplitBarProps) {
   const total = parts.reduce((sum, part) => sum + part.value, 0);
-  const shades = parts.map((_, i) =>
-    parts.length === 1 ? 1 : 0.24 + (0.76 * i) / (parts.length - 1)
-  );
+  const shades = parts.map((_, i) => {
+    const step = strongestFirst ? parts.length - 1 - i : i;
+    return parts.length === 1 ? 1 : 0.24 + (0.76 * step) / (parts.length - 1);
+  });
   return (
-    <section className={styles.split}>
+    <section className={styles.split} data-tone={tone}>
       <header>
         <h2>{title}</h2>
         {note && <span>{note}</span>}

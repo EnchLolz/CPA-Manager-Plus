@@ -5,7 +5,6 @@ import type { ComposeOption } from 'echarts/core';
 import { EChartsView } from '@/components/charts/EChartsView';
 import { providerColor } from '@/features/overview/providerColors';
 import { useThemeStore } from '@/stores';
-import type { ResolvedTheme } from '@/types';
 import { hexToRgba } from '@/utils/dataPalette';
 import {
   formatBucket,
@@ -15,15 +14,10 @@ import {
   type UsageMetric,
   type UsageRange,
 } from '../model/usageModel';
+import { axisBucket, CHART_CHROME, el } from './chartParts';
 import styles from '../UsagePage.module.scss';
 
 type ChartOption = ComposeOption<LineSeriesOption | GridComponentOption | TooltipComponentOption>;
-
-// Canvas text cannot read CSS variables; these match personal.scss.
-const CHROME: Record<ResolvedTheme, { text: string; grid: string; line: string; page: string }> = {
-  dark: { text: '#858585', grid: 'rgba(255,255,255,0.09)', line: '#a8a8a8', page: '#000000' },
-  light: { text: '#707070', grid: 'rgba(0,0,0,0.08)', line: '#525252', page: '#ffffff' },
-};
 
 /** Short, round labels: 0, $30, $1.5K, 6B. */
 const axisValue = (value: number, metric: UsageMetric): string => {
@@ -32,20 +26,6 @@ const axisValue = (value: number, metric: UsageMetric): string => {
   if (value < 1000) return `${prefix}${Number(value.toFixed(2))}`;
   const text = formatCount(value);
   return `${prefix}${Number(text.slice(0, -1))}${text.slice(-1)}`;
-};
-
-const axisBucket = (bucketMs: number, range: UsageRange, locale: string): string => {
-  const date = new Date(bucketMs);
-  return range === '24h'
-    ? date.toLocaleTimeString(locale, { hour: 'numeric' })
-    : date.toLocaleDateString(locale, { month: 'short', day: 'numeric' });
-};
-
-const el = (className: string, text = '') => {
-  const node = document.createElement('div');
-  node.className = className;
-  node.textContent = text;
-  return node;
 };
 
 interface UsageChartProps {
@@ -70,7 +50,7 @@ export function UsageChart({
   const theme = useThemeStore((state) => state.resolvedTheme);
 
   const option = useMemo<ChartOption>(() => {
-    const chrome = CHROME[theme];
+    const chrome = CHART_CHROME[theme];
     // Six evenly spaced labels at most; the rest is in the tooltip.
     const step = range === '7d' ? 4 : Math.max(1, Math.ceil(buckets.length / 6));
     return {

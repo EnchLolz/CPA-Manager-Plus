@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	Path     = "/v0/management/usage-metrics"
-	LivePath = Path + "/live"
+	Path         = "/v0/management/usage-metrics"
+	LivePath     = Path + "/live"
+	ActivityPath = Path + "/activity"
+	FailuresPath = Path + "/failures"
 )
 
 type Handler struct {
@@ -45,6 +47,22 @@ func (h *Handler) authorized(w http.ResponseWriter, r *http.Request) bool {
 
 // Handle answers GET ?from_ms=&to_ms=&granularity=hour|day&time_zone=.
 func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
+	h.answerRange(w, r, func(p usagemetricssvc.Params) (any, error) { return h.service.Usage(r.Context(), p) })
+}
+
+// HandleActivity answers GET ?from_ms=&to_ms=&time_zone= with one entry per hour.
+func (h *Handler) HandleActivity(w http.ResponseWriter, r *http.Request) {
+	h.answerRange(w, r, func(p usagemetricssvc.Params) (any, error) { return h.service.Activity(r.Context(), p) })
+}
+
+// HandleFailures answers GET ?from_ms=&to_ms= with failed requests by HTTP status.
+func (h *Handler) HandleFailures(w http.ResponseWriter, r *http.Request) {
+	h.answerRange(w, r, func(p usagemetricssvc.Params) (any, error) {
+		return h.service.Failures(r.Context(), p.FromMS, p.ToMS, time.Now().UnixMilli())
+	})
+}
+
+func (h *Handler) answerRange(w http.ResponseWriter, r *http.Request, answer func(usagemetricssvc.Params) (any, error)) {
 	if !h.authorized(w, r) {
 		return
 	}
@@ -53,7 +71,7 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusBadRequest, err)
 		return
 	}
-	result, err := h.service.Usage(r.Context(), params)
+	result, err := answer(params)
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, usagemetricssvc.ErrInvalidRange) {
