@@ -15,8 +15,14 @@ Preserve the personal fork's behavior:
   headers of any Claude response.
 - Usage at `/usage` with its heat map, health panels and `usage-metrics` endpoints,
   and the missing-price worker.
-- Navigation with Overview and Usage first and upstream pages under Manage, and the
-  theme overrides in `apps/web/src/styles/personal.scss`.
+- Navigation with Overview and Usage first and upstream pages under Manage, applied by
+  `apps/web/src/components/layout/personalNav.ts`, and the theme overrides in `apps/web/src/styles/personal.scss`.
+- The un-hosted ("legacy") startup path at the original addresses: the manager image
+  in `bin/personal/Dockerfile`, the single-file panel from
+  `apps/web/vite.manager.config.ts`, and the `adopt-v1-data` command. Report `blocked`
+  if upstream removes that path.
+- Shared keys creating their own table outside `internal/repository/sqlite/migrate.go`,
+  and all CLIProxyAPI calls using `/v8/management`.
 - Claude weekly-reset priority, quota polling/backoff, and manual routing pins.
 - Codex subscription-tier priority and its routing status.
 - Shared access keys, concurrent requests, usage accounting, and gateway routes.

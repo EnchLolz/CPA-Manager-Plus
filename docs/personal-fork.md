@@ -41,13 +41,11 @@ custom features below. Kiwi tests and deploys the result automatically.
   - `/activity`: one entry per hour, including the most requests running at once
   - `/failures`: failed requests by HTTP status
   - `/live`: the accounts that served requests in the last 30 minutes
-- **Navigation**: Overview and Usage, with every upstream page under Manage. Theme
-  overrides live in `apps/web/src/styles/personal.scss`, loaded last.
+- **Navigation** (`components/layout/personalNav.ts`): Overview and Usage, with every
+  upstream page under Manage. It rearranges upstream's finished menu, so new upstream
+  pages appear by themselves. Theme overrides live in `apps/web/src/styles/personal.scss`, loaded last.
 - **Missing model prices** (`model_price_fill.go`): every six hours, looks up prices
   for models used in the last week that have none. Stored prices are never changed.
-- **Current limits query**: `"latest_only": true` on
-  `POST /v0/management/quota-snapshots/query` reads the newest observations instead
-  of ranking the whole history, which took 4 to 14 seconds.
 - **Claude quota worker** (`apps/manager-server/internal/worker/claude_quota.go`):
   polls every Claude credential's usage every five minutes and persists the
   account-wide and model-family weekly windows as quota snapshots. Rejected logins
@@ -76,6 +74,26 @@ custom features below. Kiwi tests and deploys the result automatically.
   dropped. CPA session affinity keeps running sessions on their current account,
   so a pin moves new sessions first.
 - **Account value comparison** in Credential Management.
+
+## How it runs on 2.x
+
+Upstream 2.x has two ways to run. Its hosted Full Web mode puts the console behind
+secret URL prefixes, bundles CLIProxyAPI or connects to one, and starts from a setup
+or upgrade wizard. The fork uses the other one, which keeps the addresses and the
+separate CLIProxyAPI of 1.x: `/management.html`, `/v0/management/...` for the manager's
+own API, and `/share/v1`. Upstream calls it the legacy posture and may remove it in a
+later 2.x. Then the fork has to move to the hosted mode, and `/share/v1` and the
+`routing-priority` and `usage-metrics` endpoints need a place in its allowlists.
+
+- `bin/personal/Dockerfile` builds the manager alone.
+- `apps/web/vite.manager.config.ts` builds the single-file panel with every manager
+  feature. Upstream's own single file, Panel Lite, leaves them out.
+- `cpa-manager-plus adopt-v1-data --db-path PATH` moves a copy of a 1.x database to
+  2.x. The updater runs it on every copied volume; a 2.x database stays as it is.
+  1.x cannot open the result, so rolling back means the old container and its volume.
+- Shared keys create their own table. Upstream's migration must not contain it,
+  because its upgrade tooling verifies the exact set of tables.
+- All calls to CLIProxyAPI use `/v8/management`.
 
 ## Automatic updates on Kiwi
 
@@ -149,8 +167,10 @@ bin/personal/deploy-kiwi.sh
 ```
 
 It builds on Kiwi and switches with the updater's own transactional deploy. Use it
-while the updater skips runs, as it does when upstream's latest release is a major
-version that needs a separate migration.
+while the updater skips runs, as it does when upstream's latest release is a new major
+version. `EVOLVE_DIRECT_MAJOR` in
+`~/.config/systemd/user/cpamp-auto-update.service.d/shared-releases.conf` holds the
+major it follows; change it only after a verified migration.
 
 To trigger a check or disable automatic updates:
 

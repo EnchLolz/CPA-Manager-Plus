@@ -513,6 +513,7 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     if (renderer) {
       await act(async () => {
         renderer?.unmount();
@@ -688,6 +689,8 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
   });
 
   it('clears heatmap date selection cleanly, passes date-level coverage, and forces refresh per active tab', async () => {
+    // The clock is set in UTC, so west of it the day would still be June 30.
+    vi.stubEnv('TZ', 'UTC');
     const dayKey = '2026-07-01';
     const dayCoverage: MonitoringAnalyticsCoverage = {
       ...archivedCoverage,
