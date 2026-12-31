@@ -177,9 +177,15 @@ export function gatewayGroups(): GatewayGroupMeta[] {
       titleKey: 'retryTitle',
       helpKey: 'retryHelp',
       fields: [
-        field('routing.retry.request-retry', 'count', 'countHelp'),
-        field('routing.retry.max-retry-credentials', 'credentials', 'credentialsHelp'),
-        field('routing.retry.max-retry-interval', 'interval', 'intervalHelp'),
+        field('routing.retry.request-retry', 'count', 'countHelp', {
+          keywords: ['request-retry', 'rounds', '轮次', '重试轮次'],
+        }),
+        field('routing.retry.max-retry-credentials', 'credentials', 'credentialsHelp', {
+          keywords: ['max-retry-credentials', 'credentials', '每轮凭据', '凭据上限'],
+        }),
+        field('routing.retry.max-retry-interval', 'interval', 'intervalHelp', {
+          keywords: ['max-retry-interval', 'cooldown', '冷却等待'],
+        }),
       ],
     },
     {
@@ -226,7 +232,17 @@ export function gatewayGroups(): GatewayGroupMeta[] {
       helpKey: 'streamingHelp',
       fields: [
         field('requests.streaming.keepalive-seconds', 'sse', 'sseHelp', { keywords: ['sse'] }),
-        field('requests.streaming.bootstrap-retries', 'bootstrap', 'bootstrapHelp'),
+        field('requests.streaming.bootstrap-retries', 'bootstrap', 'bootstrapHelp', {
+          keywords: [
+            'bootstrap-retries',
+            'bootstrap',
+            'first-byte',
+            'deliverable',
+            '首字节',
+            '流式数据',
+            '流式引导',
+          ],
+        }),
         field(
           'requests.streaming.send-keepalive-before-ft',
           'sendKeepaliveBeforeFt',
