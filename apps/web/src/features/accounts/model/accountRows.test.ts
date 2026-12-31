@@ -3820,4 +3820,134 @@ describe('accountRows', () => {
       source: 'quota_refresh',
     });
   });
+
+  it('separates availabilityBoundaryAtMs from inference_verified and persisted api_query proofs so active accounts stay available in metrics', () => {
+    const lastRefreshMs = Date.parse('2026-12-29T23:56:35Z');
+    const requestStartMs = Date.parse('2026-12-31T04:08:50.426Z');
+    const inferenceVerifiedMs = Date.parse('2026-12-31T04:08:52Z');
+    const persistedSnapshotMs = Date.parse('2026-12-31T04:20:00Z');
+
+    const activeInferenceFile: AuthFileItem = {
+      name: 'codex-active-inference.json',
+      type: 'codex',
+      provider: 'codex',
+      email: 'beimou888@gmail.com',
+      account: 'beimou888@gmail.com',
+      account_id: 'ws-active-inference',
+      auth_index: 'auth-active-inference',
+      status: 'active',
+      disabled: false,
+      unavailable: false,
+      last_refresh: new Date(lastRefreshMs).toISOString(),
+      inference_verified: true,
+      last_inference_verified_at: new Date(inferenceVerifiedMs).toISOString(),
+    };
+    const activeReloadedSnapshotFile: AuthFileItem = {
+      name: 'codex-reloaded-snapshot.json',
+      type: 'codex',
+      provider: 'codex',
+      email: 'seakee23@gmail.com',
+      account: 'seakee23@gmail.com',
+      account_id: 'ws-reloaded-snapshot',
+      auth_index: 'auth-reloaded-snapshot',
+      status: 'active',
+      disabled: false,
+      unavailable: false,
+      last_refresh: new Date(lastRefreshMs).toISOString(),
+    };
+    const idleStaleSnapshotFile: AuthFileItem = {
+      name: 'codex-idle-stale-snapshot.json',
+      type: 'codex',
+      provider: 'codex',
+      email: 'idle@example.com',
+      account: 'idle@example.com',
+      account_id: 'ws-idle-stale',
+      auth_index: 'auth-idle-stale',
+      status: 'active',
+      disabled: false,
+      unavailable: false,
+    };
+
+    const keyInference = getAuthFileSelectionKey(activeInferenceFile);
+    const keyReloaded = getAuthFileSelectionKey(activeReloadedSnapshotFile);
+    const keyIdle = getAuthFileSelectionKey(idleStaleSnapshotFile);
+
+    const makeHeader = (file: AuthFileItem): UsageHeaderSnapshot => ({
+      event_hash: `hdr-${file.auth_index}`,
+      timestamp_ms: requestStartMs,
+      model: 'gpt-6.2-sol',
+      auth_file_snapshot: file.name,
+      auth_index: String(file.auth_index),
+      account_snapshot: String(file.email),
+      auth_account_id_snapshot: String(file.account_id),
+      auth_provider_snapshot: 'codex',
+      header_quota_used_percent: 3,
+      header_quota_plan_type: 'pro',
+      response_metadata: {
+        quota: {
+          plan_type: 'pro',
+          used_percent: 3,
+          summary_window_kind: 'weekly',
+          primary: {
+            used_percent: 3,
+            window_minutes: 10080,
+            reset_at_ms: Date.parse('2027-01-06T02:00:50Z'),
+          },
+        },
+      },
+    });
+    const persistedApiSnapshot: AccountQuotaSnapshotWindow = {
+      provider_window_id: 'weekly',
+      window_kind: 'weekly',
+      window_mode: 'fixed',
+      model_scope_kind: 'family',
+      model_scope_key: 'codex_main',
+      source: 'api_query',
+      observed_at_ms: persistedSnapshotMs,
+      boundary_accuracy: 'exact',
+      duration_seconds: 7 * 24 * 60 * 60,
+      used_percent: 3,
+      remaining_percent: 97,
+      stale: true,
+    };
+
+    const rows = buildAccountRows(
+      [activeInferenceFile, activeReloadedSnapshotFile, idleStaleSnapshotFile],
+      emptyStores(),
+      undefined,
+      {
+        codexHeaderSnapshotBySelectionKey: new Map([
+          [keyInference, makeHeader(activeInferenceFile)],
+          [keyReloaded, makeHeader(activeReloadedSnapshotFile)],
+        ]),
+        quotaSnapshotsBySelectionKey: new Map([
+          [keyReloaded, [persistedApiSnapshot]],
+          [keyIdle, [persistedApiSnapshot]],
+        ]),
+      }
+    );
+
+    expect(rows[0]).toMatchObject({
+      authenticationAtMs: inferenceVerifiedMs,
+      availabilityBoundaryAtMs: lastRefreshMs,
+    });
+    expect(rows[1]).toMatchObject({
+      authenticationAtMs: persistedSnapshotMs,
+      availabilityBoundaryAtMs: lastRefreshMs,
+    });
+    expect(rows[2]).toMatchObject({
+      authenticationAtMs: persistedSnapshotMs,
+      availabilityBoundaryAtMs: 0,
+    });
+
+    const metrics = buildAccountMetrics(rows, {
+      requestEvidenceBySelectionKey: new Map([
+        [keyInference, { latestRequest: { timestamp_ms: requestStartMs, failed: false } }],
+        [keyReloaded, { latestRequest: { timestamp_ms: requestStartMs, failed: false } }],
+      ]),
+    });
+
+    expect(metrics.available).toBe(2);
+    expect(metrics.unconfirmed).toBe(1);
+  });
 });

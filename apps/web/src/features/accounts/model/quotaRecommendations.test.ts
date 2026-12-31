@@ -34,6 +34,7 @@ const makeRow = (overrides: AccountRowOverrides = {}): AccountRow => {
     createdAtMs: null,
     updatedAtMs: null,
     authenticationAtMs: 0,
+    availabilityBoundaryAtMs: 0,
     rawCredentialStatusSuperseded: false,
     quota: {
       status: 'ok',

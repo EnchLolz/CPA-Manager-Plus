@@ -9,7 +9,7 @@ import {
   type AccountGroupedQuotaAvailabilitySummary,
 } from './accountQuotaSummary';
 import type { AccountQuotaWindowKind } from './accountQuotaDisplayWindows';
-import type { QuotaModelScope, QuotaResetAccuracy } from '@/types';
+import type { QuotaModelScope, QuotaObservationSource, QuotaResetAccuracy } from '@/types';
 import {
   buildAccountRecommendation,
   isAccountRecommendationEvidenceSensitive,
@@ -23,11 +23,13 @@ import {
   classifyAccountCredentialStatusEvidence,
   classifyAccountObservedDiagnosticEvidence,
   classifyAccountQuotaRefreshEvidence,
+  getAccountAvailabilityQuotaObservedAtMs,
   getAccountRequestCredentialEvidence,
   getAccountRequestEvidenceDetail,
   getAccountRequestQuotaEvidenceDetail,
   hasAccountNonSpendControlQuotaLimitEvidence,
   hasAccountQuotaLimitEvidence,
+  isAccountAvailabilityQuotaCurrent,
   isAccountCredentialQuotaLimitCurrent,
   isAccountCredentialStatusProblemCurrent,
   isAccountInspectionAuthenticationFailure,
@@ -84,6 +86,11 @@ export interface AccountListQuotaWindowPresentation {
   resetAccuracy: QuotaResetAccuracy;
   groupLabel?: string;
   modelScope?: QuotaModelScope;
+  observationSource?: QuotaObservationSource;
+  observedAtMs?: number | null;
+  quotaProgressObservedAtMs?: number | null;
+  stale?: boolean;
+  availability?: string;
 }
 
 export type AccountListQuotaWindowInput = Omit<
@@ -698,23 +705,11 @@ type AccountAvailableEvidence = {
   source: AccountAvailableEvidenceSource;
   observedAtMs: number | null;
   priority: number;
+  basisLabelKey?: string;
 };
 
 const normalizeAvailableEvidenceTimestamp = (value: number | null | undefined): number | null =>
   typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
-
-const getAvailableQuotaObservedAtMs = (row: AccountRow): number | null =>
-  normalizeAvailableEvidenceTimestamp(
-    row.quota.source === 'observed-header'
-      ? (row.quota.observedQuotaAtMs ?? row.quota.observedAtMs ?? row.quota.fetchedAtMs)
-      : (row.quota.fetchedAtMs ?? row.quota.observedQuotaAtMs ?? row.quota.observedAtMs)
-  );
-
-const hasCurrentAvailableQuotaEvidence = (row: AccountRow): boolean => {
-  if (row.authenticationAtMs <= 0) return true;
-  const observedAtMs = getAvailableQuotaObservedAtMs(row);
-  return observedAtMs !== null && observedAtMs >= row.authenticationAtMs;
-};
 
 const getAvailableQuotaBasisLabelKey = (row: AccountRow): string => {
   if (row.quota.source === 'observed-header') return 'accounts.quota_source_observed_header';
@@ -722,18 +717,115 @@ const getAvailableQuotaBasisLabelKey = (row: AccountRow): string => {
   return 'accounts.quota_source_none';
 };
 
+const getWindowObservationBasisLabelKey = (
+  source: QuotaObservationSource | undefined,
+  row: AccountRow
+): string => {
+  if (source === 'response_header') return 'accounts.quota_source_observed_header';
+  if (source === 'api_query') return 'accounts.quota_source_cache';
+  if (source === 'inspection') return 'accounts.detail_overview_basis_inspection';
+  return getAvailableQuotaBasisLabelKey(row);
+};
+
+const getQuotaWindowProgressObservedAtMs = (
+  window: AccountListQuotaWindowPresentation
+): number | null => {
+  if (window.quotaProgressObservedAtMs !== undefined) {
+    const progressAtMs = normalizeAvailableEvidenceTimestamp(window.quotaProgressObservedAtMs);
+    if (progressAtMs !== null) return progressAtMs;
+    if (window.usedPercent !== null && Number.isFinite(window.usedPercent)) {
+      return null;
+    }
+  }
+  return normalizeAvailableEvidenceTimestamp(window.observedAtMs);
+};
+
+const resolveAvailableQuotaEvidence = (
+  row: AccountRow,
+  quotaWindows: AccountListQuotaWindowPresentation[],
+  antigravityAvailability: AccountGroupedQuotaAvailabilitySummary | null
+): AccountAvailableEvidence | null => {
+  if (!hasKnownAvailableQuota(row, quotaWindows, antigravityAvailability)) {
+    return null;
+  }
+  if (isAccountAvailabilityQuotaCurrent(row)) {
+    return {
+      source: 'quota',
+      observedAtMs: getAccountAvailabilityQuotaObservedAtMs(row),
+      priority: 1,
+      basisLabelKey: getAvailableQuotaBasisLabelKey(row),
+    };
+  }
+  if (row.quota.status !== 'unknown') {
+    return null;
+  }
+  const eligibleWindows = quotaWindows.filter(
+    (window) =>
+      window.stale !== true &&
+      window.availability !== 'inactive' &&
+      window.availability !== 'pending_absent'
+  );
+  if (eligibleWindows.length === 0) {
+    return null;
+  }
+  const boundaryQualifiedWindows = eligibleWindows
+    .map((window) => ({
+      window,
+      remainingPercent:
+        window.remainingPercent !== null && Number.isFinite(window.remainingPercent)
+          ? window.remainingPercent
+          : null,
+      observedAtMs: getQuotaWindowProgressObservedAtMs(window),
+    }))
+    .filter(
+      (entry) =>
+        entry.remainingPercent !== null &&
+        (row.availabilityBoundaryAtMs <= 0 ||
+          (entry.observedAtMs !== null && entry.observedAtMs >= row.availabilityBoundaryAtMs))
+    );
+  if (boundaryQualifiedWindows.length === 0) {
+    return null;
+  }
+  const hasPaygRemaining = hasAvailablePaygWindow(
+    boundaryQualifiedWindows.map((entry) => entry.window)
+  );
+  const qualifyingWindows = boundaryQualifiedWindows.filter(
+    (entry) => !isCoveredBillingWindow(entry.window, hasPaygRemaining)
+  );
+  if (
+    qualifyingWindows.length === 0 ||
+    !qualifyingWindows.every((entry) => (entry.remainingPercent ?? 0) > 0)
+  ) {
+    return null;
+  }
+  const latestQualifying = [...qualifyingWindows].sort((left, right) => {
+    const leftUnknown = left.observedAtMs === null;
+    const rightUnknown = right.observedAtMs === null;
+    if (leftUnknown !== rightUnknown) return leftUnknown ? 1 : -1;
+    return (right.observedAtMs ?? 0) - (left.observedAtMs ?? 0);
+  })[0];
+  return {
+    source: 'quota',
+    observedAtMs: latestQualifying.observedAtMs,
+    priority: 1,
+    basisLabelKey: getWindowObservationBasisLabelKey(latestQualifying.window.observationSource, row),
+  };
+};
+
 const resolveLatestAvailableEvidence = (
   row: AccountRow,
-  hasAvailableQuota: boolean,
+  quotaWindows: AccountListQuotaWindowPresentation[],
+  antigravityAvailability: AccountGroupedQuotaAvailabilitySummary | null,
   requestEvidence: AccountRequestHealthEvidence | null
 ): AccountAvailableEvidence | null => {
   const candidates: AccountAvailableEvidence[] = [];
-  if (hasAvailableQuota && hasCurrentAvailableQuotaEvidence(row)) {
-    candidates.push({
-      source: 'quota',
-      observedAtMs: getAvailableQuotaObservedAtMs(row),
-      priority: 1,
-    });
+  const availableQuotaEvidence = resolveAvailableQuotaEvidence(
+    row,
+    quotaWindows,
+    antigravityAvailability
+  );
+  if (availableQuotaEvidence) {
+    candidates.push(availableQuotaEvidence);
   }
   if (isAccountInspectionHealthyEvidence(row)) {
     candidates.push({
@@ -1127,7 +1219,8 @@ const resolveHealthStatus = (
 
   const availableEvidence = resolveLatestAvailableEvidence(
     row,
-    hasKnownAvailableQuota(row, quotaWindows, antigravityAvailability),
+    quotaWindows,
+    antigravityAvailability,
     requestEvidence
   );
   if (availableEvidence?.source === 'quota') {
@@ -1137,7 +1230,7 @@ const resolveHealthStatus = (
       tooltipParams: { detail: getFirstDetail(row.quota.source, row.quota.resetLabel) },
       reasonKey: 'accounts.health_reason_available',
       reasonTone: 'muted',
-      basisLabelKey: getAvailableQuotaBasisLabelKey(row),
+      basisLabelKey: availableEvidence.basisLabelKey ?? getAvailableQuotaBasisLabelKey(row),
       observedAtMs: availableEvidence.observedAtMs,
     };
   }

@@ -293,11 +293,28 @@ const isInspectionQuotaCredentialEvidence = (row: AccountRow): boolean => {
   );
 };
 
+export const getAccountAvailabilityQuotaObservedAtMs = (row: AccountRow): number | null => {
+  const value =
+    row.quota.source === 'observed-header'
+      ? (row.quota.observedQuotaAtMs ?? row.quota.observedAtMs ?? row.quota.fetchedAtMs)
+      : (row.quota.fetchedAtMs ?? row.quota.observedQuotaAtMs ?? row.quota.observedAtMs);
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+};
+
+export const isAccountAvailabilityQuotaCurrent = (row: AccountRow): boolean => {
+  if (row.quota.status !== 'ok' && row.quota.status !== 'low') {
+    return false;
+  }
+  if (row.availabilityBoundaryAtMs <= 0) return true;
+  const observedAtMs = getAccountAvailabilityQuotaObservedAtMs(row);
+  return observedAtMs !== null && observedAtMs >= row.availabilityBoundaryAtMs;
+};
+
 export const isAccountInspectionHealthyEvidence = (row: AccountRow): boolean => {
   const inspection = row.inspection;
   if (
     !inspection ||
-    (row.authenticationAtMs > 0 && inspection.createdAtMs < row.authenticationAtMs) ||
+    (row.availabilityBoundaryAtMs > 0 && inspection.createdAtMs < row.availabilityBoundaryAtMs) ||
     isAccountInspectionAuthenticationFailure(row) ||
     isInspectionQuotaCredentialEvidence(row)
   ) {
@@ -807,6 +824,19 @@ export const hasAccountQuotaLimitEvidence = (
   row.quota.spendControlReached === true ||
   hasAccountNonSpendControlQuotaLimitEvidence(row, requestEvidenceInput);
 
+const isRequestEvidenceSupersededByBoundary = (
+  row: AccountRow,
+  evidence: Pick<AccountRequestHealthEvidence, 'kind' | 'request'>
+): boolean => {
+  if (evidence.kind === 'success') {
+    return evidence.request.timestamp_ms <= row.availabilityBoundaryAtMs;
+  }
+  if (evidence.kind === 'credential_failure') {
+    return evidence.request.timestamp_ms <= row.authenticationAtMs;
+  }
+  return false;
+};
+
 export const isAccountRequestHealthEvidenceCurrent = (
   row: AccountRow,
   evidence: AccountRequestHealthEvidence | null
@@ -818,10 +848,7 @@ export const isAccountRequestHealthEvidenceCurrent = (
   ) {
     return false;
   }
-  if (
-    (evidence.kind === 'success' || evidence.kind === 'credential_failure') &&
-    evidence.request.timestamp_ms <= row.authenticationAtMs
-  ) {
+  if (isRequestEvidenceSupersededByBoundary(row, evidence)) {
     return false;
   }
   return (
@@ -845,10 +872,7 @@ export const isAccountRequestCredentialEvidenceCurrent = (
   ) {
     return false;
   }
-  if (
-    (credentialEvidence.kind === 'success' || credentialEvidence.kind === 'credential_failure') &&
-    credentialEvidence.request.timestamp_ms <= row.authenticationAtMs
-  ) {
+  if (isRequestEvidenceSupersededByBoundary(row, credentialEvidence)) {
     return false;
   }
   return (

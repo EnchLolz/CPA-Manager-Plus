@@ -6,9 +6,11 @@ import {
   classifyAccountCredentialStatusEvidence,
   classifyAccountQuotaRefreshEvidence,
   classifyAccountRequestEvidence,
+  getAccountAvailabilityQuotaObservedAtMs,
   getAccountRequestCredentialEvidence,
   hasAccountNonSpendControlQuotaLimitEvidence,
   hasAccountQuotaLimitEvidence,
+  isAccountAvailabilityQuotaCurrent,
   isAccountCredentialStatusProblemCurrent,
   isAccountInspectionAuthenticationFailure,
   isAccountInspectionActionable,
@@ -53,6 +55,7 @@ const makeRow = (overrides: Partial<AccountRow> = {}): AccountRow => {
     createdAtMs: null,
     updatedAtMs: null,
     authenticationAtMs: 0,
+    availabilityBoundaryAtMs: 0,
     rawCredentialStatusSuperseded: false,
     quota: {
       status: 'ok',
@@ -348,7 +351,7 @@ describe('accountHealthEvidence', () => {
   });
 
   it('does not use a pre-reauth success request as current authentication proof', () => {
-    const row = makeRow({ authenticationAtMs: 2_000 });
+    const row = makeRow({ authenticationAtMs: 2_000, availabilityBoundaryAtMs: 2_000 });
     const requestEvidence = resolveAccountRequestHealthEvidence({
       latestRequest: makeRequest({ timestamp_ms: 1_000, failed: false }),
     });
@@ -359,7 +362,7 @@ describe('accountHealthEvidence', () => {
   });
 
   it('accepts a post-reauth success request as current authentication proof', () => {
-    const row = makeRow({ authenticationAtMs: 2_000 });
+    const row = makeRow({ authenticationAtMs: 2_000, availabilityBoundaryAtMs: 2_000 });
     const requestEvidence = resolveAccountRequestHealthEvidence({
       latestRequest: makeRequest({ timestamp_ms: 3_000, failed: false }),
     });
@@ -368,8 +371,112 @@ describe('accountHealthEvidence', () => {
     expect(isAccountRequestCredentialEvidenceCurrent(row, requestEvidence)).toBe(true);
   });
 
+  it('keeps post-boundary success, header quota, and healthy inspection valid when dated auth proof is newer', () => {
+    const row = makeRow({
+      authenticationAtMs: 5_000,
+      availabilityBoundaryAtMs: 1_000,
+      quota: {
+        status: 'ok',
+        remainingPercent: 93,
+        usedPercent: 7,
+        resetLabel: 'later',
+        resetAtMs: null,
+        resetAccuracy: 'unknown',
+        planType: 'pro',
+        source: 'observed-header',
+        observedAtMs: 3_000,
+        observedQuotaAtMs: 3_000,
+      },
+      inspection: {
+        source: 'server',
+        action: 'keep',
+        actionReason: 'healthy',
+        actionStatus: 'success',
+        statusCode: 200,
+        usedPercent: 7,
+        isQuota: false,
+        errorKind: 'inference_healthy',
+        runId: 1,
+        resultId: 1,
+        createdAtMs: 3_000,
+        disabled: false,
+      },
+    });
+    const successAtProof = resolveAccountRequestHealthEvidence({
+      latestRequest: makeRequest({ timestamp_ms: 5_000, failed: false }),
+    });
+    const successBeforeProof = resolveAccountRequestHealthEvidence({
+      latestRequest: makeRequest({ timestamp_ms: 3_000, failed: false }),
+    });
+    const stale401BeforeProof = resolveAccountRequestHealthEvidence({
+      latestRequest: makeRequest({ timestamp_ms: 4_000, failed: true, fail_status_code: 401 }),
+    });
+    const preBoundarySuccess = resolveAccountRequestHealthEvidence({
+      latestRequest: makeRequest({ timestamp_ms: 1_000, failed: false }),
+    });
+
+    expect(isAccountRequestHealthEvidenceCurrent(row, successAtProof)).toBe(true);
+    expect(isAccountRequestCredentialEvidenceCurrent(row, successAtProof)).toBe(true);
+    expect(isAccountRequestHealthEvidenceCurrent(row, successBeforeProof)).toBe(true);
+    expect(isAccountRequestCredentialEvidenceCurrent(row, successBeforeProof)).toBe(true);
+    expect(isAccountRequestHealthEvidenceCurrent(row, stale401BeforeProof)).toBe(false);
+    expect(isAccountRequestCredentialEvidenceCurrent(row, stale401BeforeProof)).toBe(false);
+    expect(isAccountRequestHealthEvidenceCurrent(row, preBoundarySuccess)).toBe(false);
+    expect(getAccountAvailabilityQuotaObservedAtMs(row)).toBe(3_000);
+    expect(isAccountAvailabilityQuotaCurrent(row)).toBe(true);
+    expect(isAccountInspectionHealthyEvidence(row)).toBe(true);
+
+    const unknownQuotaRow = makeRow({
+      authenticationAtMs: 5_000,
+      availabilityBoundaryAtMs: 0,
+      quota: {
+        status: 'unknown',
+        remainingPercent: null,
+        usedPercent: null,
+        resetLabel: '-',
+        resetAtMs: null,
+        resetAccuracy: 'unknown',
+        planType: null,
+        source: 'none',
+      },
+    });
+    expect(isAccountAvailabilityQuotaCurrent(unknownQuotaRow)).toBe(false);
+  });
+
+  it('retires a 401 before dated auth proof without reviving an older pre-401 success and keeps a newer 401 actionable', () => {
+    const row = makeRow({
+      authenticationAtMs: 5_000,
+      availabilityBoundaryAtMs: 1_000,
+    });
+    const retired401AfterSuccess = resolveAccountRequestHealthEvidence({
+      recentRequests: [
+        makeRequest({ timestamp_ms: 4_000, failed: true, fail_status_code: 401 }),
+        makeRequest({ timestamp_ms: 3_000, failed: false }),
+      ],
+    });
+    expect(retired401AfterSuccess).toMatchObject({
+      kind: 'credential_failure',
+      request: { timestamp_ms: 4_000 },
+    });
+    expect(isAccountRequestHealthEvidenceCurrent(row, retired401AfterSuccess)).toBe(false);
+    expect(resolveAccountAuthenticationProblemEvidence(row, retired401AfterSuccess)).toBeNull();
+
+    const newer401AfterProof = resolveAccountRequestHealthEvidence({
+      recentRequests: [
+        makeRequest({ timestamp_ms: 6_000, failed: true, fail_status_code: 401 }),
+        makeRequest({ timestamp_ms: 3_000, failed: false }),
+      ],
+    });
+    expect(isAccountRequestHealthEvidenceCurrent(row, newer401AfterProof)).toBe(true);
+    expect(resolveAccountAuthenticationProblemEvidence(row, newer401AfterProof)).toMatchObject({
+      source: 'request',
+      observedAtMs: 6_000,
+      statusCode: 401,
+    });
+  });
+
   it('retains a pre-reauth quota request as current quota evidence', () => {
-    const row = makeRow({ authenticationAtMs: 2_000 });
+    const row = makeRow({ authenticationAtMs: 2_000, availabilityBoundaryAtMs: 2_000 });
     const requestEvidence = resolveAccountRequestHealthEvidence({
       latestRequest: makeRequest({ timestamp_ms: 1_000, failed: true, fail_status_code: 429 }),
     });
@@ -383,7 +490,7 @@ describe('accountHealthEvidence', () => {
   });
 
   it('keeps new transient failures actionable without reviving an old success request', () => {
-    const row = makeRow({ authenticationAtMs: 2_000 });
+    const row = makeRow({ authenticationAtMs: 2_000, availabilityBoundaryAtMs: 2_000 });
     const requestEvidence = resolveAccountRequestHealthEvidence({
       recentRequests: [
         makeRequest({ timestamp_ms: 3_100, failed: true, fail_status_code: 503 }),
@@ -404,7 +511,7 @@ describe('accountHealthEvidence', () => {
   });
 
   it('keeps a new request 401 actionable when an older success precedes recovery', () => {
-    const row = makeRow({ authenticationAtMs: 2_000 });
+    const row = makeRow({ authenticationAtMs: 2_000, availabilityBoundaryAtMs: 2_000 });
     const requestEvidence = resolveAccountRequestHealthEvidence({
       recentRequests: [
         makeRequest({ timestamp_ms: 3_000, failed: true, fail_status_code: 401 }),
@@ -997,6 +1104,7 @@ describe('accountHealthEvidence', () => {
   it('does not treat healthy inspection evidence from before reauthentication as current', () => {
     const row = makeRow({
       authenticationAtMs: 2_000,
+      availabilityBoundaryAtMs: 2_000,
       inspection: {
         source: 'server',
         action: 'keep',
