@@ -145,6 +145,7 @@ import {
   filterSuppressedAccountInspectionResults,
   findAccountRowForInspectionTarget,
   filterAccountRows,
+  getAccountAvailabilityBoundaryAtMs,
   getHandledAccountInspectionResultKeys,
   getPlanOptionLabel,
   getPlanOptionValues,
@@ -4465,15 +4466,25 @@ export function AccountsPage() {
   );
   const getLatestPositiveRequestAtMs = useCallback(
     (file: AuthFileItem): number | null => {
+      const selectionKey = getAuthFileSelectionKey(file);
       const requestEvidence = resolveAccountRequestHealthEvidence(
-        requestEvidenceBySelectionKey.get(getAuthFileSelectionKey(file))
+        requestEvidenceBySelectionKey.get(selectionKey)
       );
       const requestCredentialEvidence = getAccountRequestCredentialEvidence(requestEvidence);
-      return requestCredentialEvidence?.direction === 'positive'
-        ? requestCredentialEvidence.request.timestamp_ms
-        : null;
+      if (requestCredentialEvidence?.direction !== 'positive') return null;
+      if (requestCredentialEvidence.kind === 'success') {
+        const availabilityBoundaryAtMs = getAccountAvailabilityBoundaryAtMs(
+          file,
+          getCredentialEvidenceBoundary(file),
+          credentialStatusBoundaries.get(selectionKey)
+        );
+        if (requestCredentialEvidence.request.timestamp_ms <= availabilityBoundaryAtMs) {
+          return null;
+        }
+      }
+      return requestCredentialEvidence.request.timestamp_ms;
     },
-    [requestEvidenceBySelectionKey]
+    [credentialStatusBoundaries, getCredentialEvidenceBoundary, requestEvidenceBySelectionKey]
   );
   const persistedQuotaAuthAtMsByRowKeyRef = useRef<Map<string, number>>(new Map());
   const persistedQuotaAuthAtMsByRowKey = useMemo(() => {
@@ -15371,6 +15382,12 @@ export function AccountsPage() {
         const mergedWindow: AccountQuotaDisplayWindow = {
           ...definition.display,
           resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs,
+          observationSource: definition.observationSource ?? definition.display.observationSource,
+          observedAtMs: definition.observedAtMs ?? definition.display.observedAtMs,
+          quotaProgressObservedAtMs:
+            definition.quotaProgressObservedAtMs ?? definition.display.quotaProgressObservedAtMs,
+          stale: definition.stale,
+          availability: definition.availability,
         };
         mergedByKey.set(definition.display.key, mergedWindow);
       }
@@ -16741,6 +16758,8 @@ export function AccountsPage() {
       toMs: definition.cycleEndMs,
       observationSource: definition.observationSource,
       observedAtMs: definition.observedAtMs,
+      quotaProgressObservedAtMs:
+        definition.quotaProgressObservedAtMs ?? definition.display.quotaProgressObservedAtMs,
       windowMode: definition.windowMode,
       cycleStartMs: definition.cycleStartMs,
       cycleEndMs: definition.cycleEndMs,

@@ -24,6 +24,7 @@ const makeRow = (overrides: Partial<AccountRow>): AccountRow =>
     projectId: '',
     priority: 0,
     authenticationAtMs: 0,
+    availabilityBoundaryAtMs: 0,
     rawCredentialStatusSuperseded: false,
     quota: {
       status: 'unknown',

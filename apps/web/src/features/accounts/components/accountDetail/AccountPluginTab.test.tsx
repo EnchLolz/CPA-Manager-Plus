@@ -187,6 +187,7 @@ const makeRow = (overrides: Partial<AccountRow> = {}): AccountRow =>
     createdAtMs: null,
     updatedAtMs: null,
     authenticationAtMs: 0,
+    availabilityBoundaryAtMs: 0,
     rawCredentialStatusSuperseded: false,
     quotaProvider: 'wb',
     quotaPluginId: 'wb-plugin',

@@ -32310,5 +32310,327 @@ describe('AccountsPage replacement flows', () => {
 
       await act(async () => renderer.unmount());
     });
+
+    it('keeps active CPA v8 inference_verified and reloaded persisted api_query accounts available while keeping stale-only idle accounts raw', async () => {
+      const lastRefreshMs = Date.parse('2026-12-29T23:56:35Z');
+      const requestStartMs = Date.parse('2026-12-31T04:08:50.426Z');
+      const inferenceVerifiedMs = Date.parse('2026-12-31T04:08:52Z');
+      const persistedApiQueryMs = Date.parse('2026-12-31T04:20:00Z');
+      const resetAtMs = Date.parse('2027-01-06T02:00:50Z');
+
+      const activeV8Seat: AuthFileItem = {
+        name: 'codex-beimou888-pro.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'beimou888@gmail.com',
+        account: 'beimou888@gmail.com',
+        account_id: 'ws-beimou888',
+        auth_index: 'auth-beimou888',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+        plan_type: 'pro',
+        last_refresh: new Date(lastRefreshMs).toISOString(),
+        inference_verified: true,
+        last_inference_verified_at: new Date(inferenceVerifiedMs).toISOString(),
+      };
+      const reloadedPersistedSeat: AuthFileItem = {
+        name: 'codex-seakee23-pro.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'seakee23@gmail.com',
+        account: 'seakee23@gmail.com',
+        account_id: 'ws-seakee23',
+        auth_index: 'auth-seakee23',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+        plan_type: 'pro',
+        last_refresh: new Date(lastRefreshMs).toISOString(),
+      };
+      const idleStaleOnlySeat: AuthFileItem = {
+        name: 'codex-idle-stale-only.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'idle-stale@example.com',
+        account: 'idle-stale@example.com',
+        account_id: 'ws-idle-stale-only',
+        auth_index: 'auth-idle-stale-only',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      };
+
+      const keyV8 = getAuthFileSelectionKey(activeV8Seat);
+      const keyReloaded = getAuthFileSelectionKey(reloadedPersistedSeat);
+      const keyIdle = getAuthFileSelectionKey(idleStaleOnlySeat);
+
+      mocks.files = [activeV8Seat, reloadedPersistedSeat, idleStaleOnlySeat];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.getHeaderSnapshots.mockResolvedValue({
+        generated_at_ms: requestStartMs,
+        from_ms: 0,
+        to_ms: requestStartMs,
+        items: [
+          {
+            event_hash: 'v8-active-hdr',
+            timestamp_ms: requestStartMs,
+            model: CODEX_MAIN_MODEL,
+            auth_file_snapshot: activeV8Seat.name,
+            auth_index: 'auth-beimou888',
+            account_snapshot: 'beimou888@gmail.com',
+            auth_account_id_snapshot: 'ws-beimou888',
+            auth_provider_snapshot: 'codex',
+            header_quota_used_percent: 3,
+            header_quota_plan_type: 'pro',
+            response_metadata: {
+              quota: {
+                plan_type: 'pro',
+                used_percent: 3,
+                summary_window_kind: 'weekly',
+                primary: {
+                  used_percent: 3,
+                  window_minutes: 10080,
+                  reset_at_ms: resetAtMs,
+                },
+              },
+            },
+          },
+          {
+            event_hash: 'reloaded-active-hdr',
+            timestamp_ms: requestStartMs,
+            model: CODEX_MAIN_MODEL,
+            auth_file_snapshot: reloadedPersistedSeat.name,
+            auth_index: 'auth-seakee23',
+            account_snapshot: 'seakee23@gmail.com',
+            auth_account_id_snapshot: 'ws-seakee23',
+            auth_provider_snapshot: 'codex',
+            header_quota_used_percent: 7,
+            header_quota_plan_type: 'pro',
+            response_metadata: {
+              quota: {
+                plan_type: 'pro',
+                used_percent: 7,
+                summary_window_kind: 'weekly',
+                primary: {
+                  used_percent: 7,
+                  window_minutes: 10080,
+                  reset_at_ms: resetAtMs,
+                },
+              },
+            },
+          },
+        ],
+      });
+      mocks.getAccountHistory.mockResolvedValue(
+        makeAccountHistoryResponse([
+          {
+            row_key: keyV8,
+            account_key: 'beimou888@gmail.com',
+            matched: true,
+            total_requests: 10,
+            success_calls: 10,
+            failure_calls: 0,
+            total_tokens: 1_000_000,
+            total_cost: 10,
+            success_rate: 100,
+            first_seen_ms: requestStartMs,
+            last_seen_ms: requestStartMs,
+            latest_request: { timestamp_ms: requestStartMs, failed: false },
+            recent_requests: [{ timestamp_ms: requestStartMs, failed: false }],
+            sync_status: 'ready',
+          },
+          {
+            row_key: keyReloaded,
+            account_key: 'seakee23@gmail.com',
+            matched: true,
+            total_requests: 10,
+            success_calls: 10,
+            failure_calls: 0,
+            total_tokens: 1_000_000,
+            total_cost: 10,
+            success_rate: 100,
+            first_seen_ms: requestStartMs,
+            last_seen_ms: requestStartMs,
+            latest_request: { timestamp_ms: requestStartMs, failed: false },
+            recent_requests: [{ timestamp_ms: requestStartMs, failed: false }],
+            sync_status: 'ready',
+          },
+        ])
+      );
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: persistedApiQueryMs,
+        items: [
+          {
+            row_key: keyReloaded,
+            account_key: keyReloaded,
+            provider: 'codex',
+            windows: [
+              {
+                provider_window_id: 'weekly',
+                window_kind: 'weekly',
+                window_mode: 'fixed',
+                model_scope_kind: 'family',
+                model_scope_key: 'codex_main',
+                source: 'api_query',
+                observed_at_ms: persistedApiQueryMs,
+                boundary_accuracy: 'exact',
+                duration_seconds: 7 * 24 * 60 * 60,
+                used_percent: 7,
+                remaining_percent: 93,
+                stale: true,
+              },
+            ],
+          },
+          {
+            row_key: keyIdle,
+            account_key: keyIdle,
+            provider: 'codex',
+            windows: [
+              {
+                provider_window_id: 'weekly',
+                window_kind: 'weekly',
+                window_mode: 'fixed',
+                model_scope_kind: 'family',
+                model_scope_key: 'codex_main',
+                source: 'api_query',
+                observed_at_ms: persistedApiQueryMs,
+                boundary_accuracy: 'exact',
+                duration_seconds: 7 * 24 * 60 * 60,
+                used_percent: 0,
+                remaining_percent: 100,
+                stale: true,
+              },
+            ],
+          },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      expect(getAccountCardText(renderer, keyV8)).toContain('accounts.health_available');
+      expect(getAccountCardText(renderer, keyV8)).not.toContain('accounts.health_raw');
+      expect(getAccountCardText(renderer, keyReloaded)).toContain('accounts.health_available');
+      expect(getAccountCardText(renderer, keyReloaded)).not.toContain('accounts.health_raw');
+      expect(getAccountCardText(renderer, keyIdle)).toContain('accounts.health_raw');
+      expect(getAccountCardText(renderer, keyIdle)).not.toContain('accounts.health_available');
+
+      await act(async () => renderer.unmount());
+    });
+
+    it('keeps a fresh persisted response_header snapshot available without live quota while keeping stale and pre-refresh snapshots raw', async () => {
+      const observedAtMs = Date.parse('2026-12-31T04:10:00Z');
+      const newerRefreshMs = Date.parse('2026-12-31T05:00:00Z');
+
+      const freshSnapshotSeat: AuthFileItem = {
+        name: 'codex-fresh-snapshot-only.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'fresh-snap@example.com',
+        account: 'fresh-snap@example.com',
+        account_id: 'ws-fresh-snap',
+        auth_index: 'auth-fresh-snap',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      };
+      const preRefreshSnapshotSeat: AuthFileItem = {
+        name: 'codex-prerefresh-snapshot-only.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'prerefresh-snap@example.com',
+        account: 'prerefresh-snap@example.com',
+        account_id: 'ws-prerefresh-snap',
+        auth_index: 'auth-prerefresh-snap',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+        last_refresh: new Date(newerRefreshMs).toISOString(),
+      };
+
+      const keyFresh = getAuthFileSelectionKey(freshSnapshotSeat);
+      const keyPreRefresh = getAuthFileSelectionKey(preRefreshSnapshotSeat);
+      mocks.files = [freshSnapshotSeat, preRefreshSnapshotSeat];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.getHeaderSnapshots.mockResolvedValue({
+        generated_at_ms: observedAtMs,
+        from_ms: 0,
+        to_ms: observedAtMs,
+        items: [],
+      });
+      mocks.getAccountHistory.mockResolvedValue(makeAccountHistoryResponse([]));
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: observedAtMs,
+        items: [
+          {
+            row_key: keyFresh,
+            account_key: keyFresh,
+            provider: 'codex',
+            windows: [
+              {
+                provider_window_id: 'weekly',
+                window_kind: 'weekly',
+                window_mode: 'fixed',
+                model_scope_kind: 'family',
+                model_scope_key: 'codex_main',
+                source: 'response_header',
+                observed_at_ms: observedAtMs,
+                boundary_accuracy: 'exact',
+                duration_seconds: 7 * 24 * 60 * 60,
+                used_percent: 10,
+                remaining_percent: 90,
+                stale: false,
+                availability: 'active',
+              },
+            ],
+          },
+          {
+            row_key: keyPreRefresh,
+            account_key: keyPreRefresh,
+            provider: 'codex',
+            windows: [
+              {
+                provider_window_id: 'weekly',
+                window_kind: 'weekly',
+                window_mode: 'fixed',
+                model_scope_kind: 'family',
+                model_scope_key: 'codex_main',
+                source: 'response_header',
+                observed_at_ms: observedAtMs,
+                boundary_accuracy: 'exact',
+                duration_seconds: 7 * 24 * 60 * 60,
+                used_percent: 10,
+                remaining_percent: 90,
+                stale: false,
+                availability: 'active',
+              },
+            ],
+          },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      expect(getAccountCardText(renderer, keyFresh)).toContain('accounts.health_available');
+      expect(getAccountCardText(renderer, keyFresh)).not.toContain('accounts.health_raw');
+      expect(getAccountCardText(renderer, keyPreRefresh)).toContain('accounts.health_raw');
+      expect(getAccountCardText(renderer, keyPreRefresh)).not.toContain('accounts.health_available');
+
+      await act(async () => renderer.unmount());
+    });
   });
 });
