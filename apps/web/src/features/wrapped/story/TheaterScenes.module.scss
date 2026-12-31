@@ -1656,6 +1656,17 @@
   }
 }
 
+@keyframes scaleLensSwapIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .scaleRingDigits {
   font-size: clamp(54px, 7.6vw, 92px);
   font-weight: 700;
@@ -1666,6 +1677,7 @@
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
+  animation: scaleLensSwapIn 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .scaleRingUnit {
@@ -1675,6 +1687,7 @@
   text-transform: uppercase;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   transition: color 240ms ease;
+  animation: scaleLensSwapIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .scaleLensStack {
@@ -1710,7 +1723,8 @@
   backdrop-filter: blur(10px);
   transition: border-color 180ms ease, color 180ms ease, background 180ms ease, opacity 180ms ease;
 
-  &:hover {
+  &:hover,
+  &[data-preview='true'] {
     color: var(--story-ink);
     border-color: var(--story-border-strong);
   }
@@ -1719,6 +1733,7 @@
     color: var(--story-ink);
     background: var(--story-surface-strong);
     border-color: var(--story-border-strong);
+    box-shadow: 0 0 0 1px var(--story-border-strong);
   }
 
   &:focus-visible {
@@ -1738,16 +1753,25 @@
   }
 }
 
-.scaleRingInsight {
+.scaleRingInsightSlot {
   margin: 4px 0 0;
+  min-height: 46px;
+  max-width: 380px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  animation: flFadeRise 640ms cubic-bezier(0.22, 1, 0.36, 1) 660ms both;
+}
+
+.scaleRingInsight {
+  margin: 0;
   font-size: clamp(13px, 1.35vw, 15px);
   font-weight: 400;
   color: var(--story-ink-secondary);
   line-height: 1.5;
   text-wrap: balance;
-  max-width: 380px;
-  opacity: 0;
-  animation: flFadeRise 640ms cubic-bezier(0.22, 1, 0.36, 1) 660ms both;
+  animation: scaleLensSwapIn 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .scaleRingStats {

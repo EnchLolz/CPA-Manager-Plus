@@ -1,3 +1,4 @@
+import i18n from '@/i18n';
 import { renderHighlightReelBuffer, scheduleHighlightReelScore } from './afterEnterScore';
 import {
   drawSilkCrestOnCanvas,
@@ -507,10 +508,13 @@ function fitEllipsis(ctx: CanvasRenderingContext2D, text: string, maxW: number):
   return `${text.slice(0, cut)}…`;
 }
 
-function formatDateBadge(iso: string, isZh: boolean): string {
+function formatDateBadge(iso: string, lang: string): string {
   const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!m) return iso;
-  return isZh ? `${Number(m[2])}月${Number(m[3])}日` : `${m[2]}/${m[3]}`;
+  const low = lang.toLowerCase();
+  if (low.startsWith('zh')) return `${Number(m[2])}月${Number(m[3])}日`;
+  if (low.startsWith('ru')) return `${m[3]}.${m[2]}`;
+  return `${m[2]}/${m[3]}`;
 }
 
 function drawMicroBarcode(
@@ -744,7 +748,7 @@ export function renderHighlightReelFrame(
   const prep = getPreparedReelData(model, opts);
   const { data, smoothCurve, peakSampleIdx, hourlyNorm } = prep;
   const sprites = getSpriteBank();
-  const isZh = opts.language.toLowerCase().startsWith('zh');
+  const tr = i18n.getFixedT(opts.language);
   const userPal = getReelPalette(data.keycapMaterial);
 
   // Strict 120 BPM pulse (beat every 0.50s)
@@ -943,7 +947,7 @@ export function renderHighlightReelFrame(
     const ky = h * 0.21;
     ctx.fillStyle = '#38bdf8';
     ctx.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillText(isZh ? '01 · 第一盏灯' : '01 · FIRST LIGHT', cx, ky);
+    ctx.fillText(`01 · ${tr('wrapped_story.scene_01_name')}`, cx, ky);
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -961,14 +965,12 @@ export function renderHighlightReelFrame(
     titleGrad.addColorStop(1, '#7dd3fc');
     ctx.fillStyle = titleGrad;
     ctx.font = '800 68px system-ui, -apple-system, sans-serif';
-    ctx.fillText(isZh ? '回车之后' : 'AFTER ENTER', cx, titleY);
+    ctx.fillText(tr('wrapped_story.reel_title_after_enter'), cx, titleY);
 
     ctx.fillStyle = 'rgba(203, 213, 225, 0.84)';
     ctx.font = '500 21px system-ui, -apple-system, sans-serif';
     ctx.fillText(
-      isZh
-        ? `${data.activeDays} 个活跃日 · 每一道光都被记录`
-        : `${data.activeDays} active days · every spark recorded`,
+      tr('wrapped_story.reel_act01_sub', { days: data.activeDays }),
       cx,
       h * 0.34
     );
@@ -1012,12 +1014,8 @@ export function renderHighlightReelFrame(
     ctx.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.fillText(
       splitP < 0.42
-        ? isZh
-          ? '02 · 年度规模'
-          : '02 · ANNUAL SCALE'
-        : isZh
-          ? '03 · 主力阵营'
-          : '03 · TOP ORBITS',
+        ? `02 · ${tr('wrapped_story.scene_02_name')}`
+        : `03 · ${tr('wrapped_story.scene_03_name')}`,
       cx,
       128
     );
@@ -1109,11 +1107,8 @@ export function renderHighlightReelFrame(
     ctx.stroke();
 
     // Center hero metric (honors includeTokens allowlist)
-    const heroNum = data.totalTokensText
-      ? data.totalTokensText
-      : isZh
-        ? `${data.activeDays} 天`
-        : `${data.activeDays}d`;
+    const heroNum =
+      data.totalTokensText ?? tr('wrapped_story.pass_metric_days_val', { days: data.activeDays });
     ctx.textAlign = 'center';
     ctx.fillStyle = '#ffffff';
     ctx.font = '800 52px system-ui, -apple-system, sans-serif';
@@ -1121,12 +1116,8 @@ export function renderHighlightReelFrame(
 
     // Emerald Cache Pill inside/below core
     const heroSub = data.totalTokensText
-      ? isZh
-        ? `缓存免重算 ${data.cachePctText ?? '—'}`
-        : `Cache reuse ${data.cachePctText ?? '—'}`
-      : isZh
-        ? `${data.distinctModels} 种模型`
-        : `${data.distinctModels} models`;
+      ? tr('wrapped_story.proof_cache_primary', { cache: data.cachePctText ?? '—' })
+      : tr('wrapped_story.pass_metric_concurrency_models', { count: data.distinctModels });
     ctx.fillStyle = data.totalTokensText ? '#34d399' : '#bae6fd';
     ctx.font = '600 17px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.fillText(heroSub, cx, ringCy + 42);
@@ -1238,9 +1229,10 @@ export function renderHighlightReelFrame(
       ctx.font = '600 20px system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText(
-        isZh
-          ? `${data.activeDays} 个活跃日 · 横跨 ${data.distinctModels} 种模型`
-          : `${data.activeDays} active days · ${data.distinctModels} models`,
+        tr('wrapped_story.reel_act02_no_cache', {
+          models: data.distinctModels,
+          days: data.activeDays,
+        }),
         cx,
         h * 0.71 + 41
       );
@@ -1272,13 +1264,11 @@ export function renderHighlightReelFrame(
     ctx.textAlign = 'center';
     ctx.fillStyle = '#fbbf24';
     ctx.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillText(isZh ? '04 · 那一天' : '04 · THAT DAY', cx, 146);
+    ctx.fillText(`04 · ${tr('wrapped_story.scene_04_name')}`, cx, 146);
 
     const dayHeadline = data.specialDateText
-      ? formatDateBadge(data.specialDateText, isZh)
-      : isZh
-        ? '最燃的一天'
-        : 'THE PEAK DAY';
+      ? formatDateBadge(data.specialDateText, opts.language)
+      : tr('wrapped_story.reel_act04_title_fallback');
     const titleGrad = ctx.createLinearGradient(cx - 180, 175, cx + 180, 232);
     titleGrad.addColorStop(0, '#fffbeb');
     titleGrad.addColorStop(0.5, '#ffffff');
@@ -1287,18 +1277,16 @@ export function renderHighlightReelFrame(
     ctx.font = '800 58px system-ui, -apple-system, sans-serif';
     ctx.fillText(dayHeadline, cx, 218);
 
+    const ratioDigits = data.peakVsRatioText?.replace(/×/g, '') ?? '';
     const daySub =
       data.peakDayTokensText && data.peakVsRatioText
-        ? isZh
-          ? `${data.peakDayTokensText} Token · 活跃日均值 ${data.peakVsRatioText}`
-          : `${data.peakDayTokensText} Tokens · ${data.peakVsRatioText} avg day`
+        ? tr('wrapped_story.reel_act04_sub_tokens_ratio', {
+            tokens: data.peakDayTokensText,
+            ratio: ratioDigits,
+          })
         : data.peakVsRatioText
-          ? isZh
-            ? `单日强度达活跃日均值 ${data.peakVsRatioText}`
-            : `${data.peakVsRatioText} active day average`
-          : isZh
-            ? '24 小时极光棱柱天际线'
-            : '24-hour silk prism horizon';
+          ? tr('wrapped_story.reel_act04_sub_ratio', { ratio: ratioDigits })
+          : tr('wrapped_story.reel_act04_sub_plain');
     ctx.fillStyle = 'rgba(226, 232, 240, 0.84)';
     ctx.font = '500 20px system-ui, -apple-system, sans-serif';
     ctx.fillText(daySub, cx, 260);
@@ -1599,7 +1587,7 @@ export function renderHighlightReelFrame(
 
       ctx.fillStyle = '#38bdf8';
       ctx.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillText(isZh ? '05 · 同时发生' : '05 · PEAK CONCURRENCY', cx, cy - 126);
+      ctx.fillText(`05 · ${tr('wrapped_story.scene_05_name')}`, cx, cy - 126);
 
       ctx.save();
       ctx.translate(cx, cy + 4);
@@ -1626,11 +1614,7 @@ export function renderHighlightReelFrame(
 
       ctx.fillStyle = 'rgba(224, 242, 254, 0.92)';
       ctx.font = '600 22px system-ui, -apple-system, sans-serif';
-      ctx.fillText(
-        isZh ? '条请求在同一瞬间同时在途' : 'requests in flight simultaneously',
-        cx,
-        cy + 104
-      );
+      ctx.fillText(tr('wrapped_story.reel_act05_sub'), cx, cy + 104);
       ctx.restore();
     }
 
@@ -1793,17 +1777,21 @@ export function renderHighlightReelFrame(
     // 4. Staggered 3-Column Metrics Strip
     const statItems: Array<{ label: string; value: string; accent?: string }> = [
       {
-        label: data.totalTokensText ? (isZh ? '全年 TOKEN' : 'TOKENS') : isZh ? '活跃天数' : 'ACTIVE DAYS',
-        value: data.totalTokensText ?? (isZh ? `${data.activeDays} 天` : `${data.activeDays}d`),
+        label: data.totalTokensText
+          ? tr('wrapped_story.pass_metric_tokens')
+          : tr('wrapped_story.pass_metric_active_days'),
+        value:
+          data.totalTokensText ??
+          tr('wrapped_story.pass_metric_days_val', { days: data.activeDays }),
       },
       {
-        label: isZh ? '输入缓存复用' : 'CACHE REUSE',
+        label: tr('wrapped_story.pass_metric_cache'),
         value: data.cachePctText ?? `${data.distinctModels}`,
         accent: '#34d399',
       },
       {
-        label: isZh ? '瞬时并发峰值' : 'PEAK IN-FLIGHT',
-        value: isZh ? `${data.peakConcurrency} 路` : `${data.peakConcurrency}×`,
+        label: tr('wrapped_story.pass_metric_concurrency'),
+        value: tr('wrapped_story.pass_metric_concurrency_val', { peak: data.peakConcurrency }),
         accent: userPal.secondary,
       },
     ];
@@ -1840,14 +1828,14 @@ export function renderHighlightReelFrame(
         ctx.fillStyle = '#34d399';
         ctx.font = '700 26px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.fillText(
-          isZh ? `缓存省下 -${data.cacheSavingText}` : `Cache saved -${data.cacheSavingText}`,
+          tr('wrapped_story.reel_price_saved', { amount: data.cacheSavingText }),
           cx,
           980
         );
         ctx.fillStyle = 'rgba(203, 213, 225, 0.78)';
         ctx.font = '500 15px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.fillText(
-          isZh ? `公开价估算 ${data.pricingText}` : `Public est. ${data.pricingText}`,
+          tr('wrapped_story.reel_price_est', { amount: data.pricingText }),
           cx,
           1008
         );

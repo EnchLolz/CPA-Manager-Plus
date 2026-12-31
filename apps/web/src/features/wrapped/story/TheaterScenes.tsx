@@ -851,7 +851,9 @@ export function ContextScaleScene({
     };
   }, [model]);
 
-  const displayLens = previewLens ?? scaleLens;
+  // Center hero number & insight follow explicit clicked selection (`scaleLens`) so mouse pass-over
+  // never hijacks text or causes hover-gap layout oscillation; `previewLens` smoothly highlights the 3D ring arc.
+  const displayLens = scaleLens;
 
   const activeHeadline = useMemo(() => {
     const totalFmt = formatCompactTokens(model.totalTokens, i18n.language);
@@ -980,7 +982,7 @@ export function ContextScaleScene({
 
   const renderLensButton = (opt: (typeof allOptions)[number]) => {
     const isSelected = scaleLens === opt.id;
-    const isHovered = previewLens === opt.id;
+    const isHovered = previewLens === opt.id && !isSelected;
     return (
       <button
         key={opt.id}
@@ -988,7 +990,8 @@ export function ContextScaleScene({
         role="tab"
         aria-selected={isSelected}
         className={styles.theaterLensBtn}
-        data-active={isSelected || isHovered ? 'true' : 'false'}
+        data-active={isSelected ? 'true' : 'false'}
+        data-preview={isHovered ? 'true' : 'false'}
         data-selected={isSelected ? 'true' : 'false'}
         data-color={opt.color}
         onPointerEnter={(event) => {
@@ -1017,7 +1020,14 @@ export function ContextScaleScene({
       data-reduced-motion={reducedMotion ? 'true' : 'false'}
       aria-label={t('wrapped_story.scene_02_name')}
       onPointerMove={(event) => {
-        if (event.pointerType !== 'mouse' || (event.target as Element).closest('button')) return;
+        const targetEl = event.target as Element;
+        if (
+          event.pointerType !== 'mouse' ||
+          targetEl.closest('button') ||
+          targetEl.closest('[data-lens-stack="true"]')
+        ) {
+          return;
+        }
         const lens = hitTestRing(event.clientX, event.clientY);
         setHoveredArc(lens);
         onPreviewLensChange(lens);
@@ -1043,15 +1053,21 @@ export function ContextScaleScene({
           onClick={cycleLens}
           aria-label={t('wrapped_story.lens_aria')}
         >
-          <span className={styles.scaleRingDigits}>{activeHeadline.digits}</span>
-          <span className={styles.scaleRingUnit}>{activeHeadline.unit}</span>
+          <span key={`d-${displayLens}`} className={styles.scaleRingDigits}>
+            {activeHeadline.digits}
+          </span>
+          <span key={`u-${displayLens}`} className={styles.scaleRingUnit}>
+            {activeHeadline.unit}
+          </span>
         </button>
 
         {/* Symmetric 3 + 2 pills nested cleanly along the circle's inner chord */}
         <div
           className={styles.scaleLensStack}
+          data-lens-stack="true"
           role="tablist"
           aria-label={t('wrapped_story.lens_aria')}
+          onPointerLeave={() => onPreviewLensChange(null)}
         >
           <div className={styles.lensBar}>{primaryRow.map(renderLensButton)}</div>
           {secondaryRow.length > 0 && (
@@ -1059,8 +1075,12 @@ export function ContextScaleScene({
           )}
         </div>
 
-        {/* Unboxed editorial insight — breathes directly inside the luminous ring */}
-        <p className={styles.scaleRingInsight}>{activeHeadline.sentence}</p>
+        {/* Unboxed editorial insight — fixed 2-line height prevents vertical shift on lens switch */}
+        <div className={styles.scaleRingInsightSlot}>
+          <p key={`s-${displayLens}`} className={styles.scaleRingInsight}>
+            {activeHeadline.sentence}
+          </p>
+        </div>
 
         {/* Hairline 3-column summary (zero nested box-in-box clutter) */}
         <div className={styles.scaleRingStats}>
@@ -2184,7 +2204,7 @@ export interface ObsidianLedgerSceneProps {
   torn: boolean;
   reducedMotion: boolean;
   onTogglePricing: () => void;
-  onTearAndSave: () => void;
+  onTearAndSave: (cardEl: HTMLElement | null) => void;
 }
 
 export function ObsidianLedgerScene({
@@ -2197,6 +2217,7 @@ export function ObsidianLedgerScene({
   onTearAndSave,
 }: ObsidianLedgerSceneProps) {
   const { t, i18n } = useTranslation();
+  const cardHostRef = useRef<HTMLDivElement | null>(null);
   const foilRef = useRef<HTMLDivElement | null>(null);
   const edgeGlintRef = useRef<HTMLDivElement | null>(null);
   const bokehCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -2468,7 +2489,7 @@ export function ObsidianLedgerScene({
         onPointerMove={handlePointerMove}
         onPointerLeave={handlePointerLeave}
       >
-        <div className={styles.ledgerSteadyHost} data-ledger-steady-host="true">
+        <div ref={cardHostRef} className={styles.ledgerSteadyHost} data-ledger-steady-host="true">
           {/* Top laser-aperture emitter strip */}
           <div className={styles.ledgerApertureBar} aria-hidden="true">
             <span className={styles.ledgerApertureLed} />
@@ -2744,11 +2765,11 @@ export function ObsidianLedgerScene({
             data-ledger-save="true"
             onClick={(e) => {
               e.stopPropagation();
-              onTearAndSave();
+              onTearAndSave(cardHostRef.current);
             }}
           >
             {torn
-              ? t('wrapped_story.receipt_save_now')
+              ? t('wrapped_story.receipt_saved_done')
               : t('wrapped_story.ledger_save_cta')}
           </button>
         </div>
@@ -2828,44 +2849,47 @@ export function IdentityStageScene({
     switch (activeRole.id) {
       case 'polyphonic_conductor':
         return {
-          primary: `峰值 ${model.peakConcurrency} 路同时在途`,
-          secondary: `全年 ${totalTokensLabel} Token`,
+          primary: t('wrapped_story.proof_parallel_primary', { peak: model.peakConcurrency }),
+          secondary: t('wrapped_story.proof_tokens_secondary', { tokens: totalTokensLabel }),
         };
       case 'echo_alchemist':
         return {
-          primary: `输入缓存复用 ${cachePctLabel}`,
-          secondary: `免重算 ${cachedTokensLabel} Token`,
+          primary: t('wrapped_story.proof_cache_primary', { cache: cachePctLabel }),
+          secondary: t('wrapped_story.proof_cache_secondary', { cached: cachedTokensLabel }),
         };
       case 'model_curator':
         return {
-          primary: `横跨 ${model.distinctModels} 种模型`,
-          secondary: top3SharePct > 0 ? `Top 3 合占 ${top3SharePct.toFixed(1)}%` : `全年 ${model.activeDays} 活跃日`,
+          primary: t('wrapped_story.proof_curator_primary', { models: model.distinctModels }),
+          secondary:
+            top3SharePct > 0
+              ? t('wrapped_story.proof_curator_top3', { pct: top3SharePct.toFixed(1) })
+              : t('wrapped_story.proof_days_secondary', { days: model.activeDays }),
         };
       case 'scroll_architect':
         return {
-          primary: `长上下文深度对话`,
-          secondary: `全年 ${totalTokensLabel} Token`,
+          primary: t('wrapped_story.proof_scroll_primary'),
+          secondary: t('wrapped_story.proof_tokens_secondary', { tokens: totalTokensLabel }),
         };
       case 'night_navigator':
         return {
-          primary: `深夜高频独行节律`,
-          secondary: `全年 ${model.activeDays} 活跃日`,
+          primary: t('wrapped_story.proof_night_primary'),
+          secondary: t('wrapped_story.proof_days_secondary', { days: model.activeDays }),
         };
       case 'marathon_producer':
         return {
-          primary: `最长连续活跃 ${model.longestStreakDays} 天`,
-          secondary: `全年 ${model.activeDays} 活跃日`,
+          primary: t('wrapped_story.proof_streak_primary', { days: model.longestStreakDays }),
+          secondary: t('wrapped_story.proof_days_secondary', { days: model.activeDays }),
         };
       case 'soloist':
         return {
-          primary: `主力 ${model.topModel?.name ?? '—'}`,
-          secondary: `全年 ${totalTokensLabel} Token`,
+          primary: t('wrapped_story.proof_soloist_primary', { model: model.topModel?.name ?? '—' }),
+          secondary: t('wrapped_story.proof_tokens_secondary', { tokens: totalTokensLabel }),
         };
       case 'opening_guest':
       default:
         return {
-          primary: `全年 ${model.activeDays} 个活跃日`,
-          secondary: `${totalTokensLabel} Token`,
+          primary: t('wrapped_story.proof_days_secondary', { days: model.activeDays }),
+          secondary: t('wrapped_story.proof_tokens_secondary', { tokens: totalTokensLabel }),
         };
     }
   })();
@@ -2994,7 +3018,7 @@ export function IdentityStageScene({
             <span className={styles.identityKicker}>
               <ActBrandKickerPrefix />
               07 · {t('wrapped_story.scene_07_name')}
-              {!isViewingPrimary ? ' · 副徽预览' : ''}
+              {!isViewingPrimary ? ` · ${t('wrapped_story.identity_sub_preview')}` : ''}
             </span>
             <h1 className={styles.crestRoleTitle}>{t(activeRoleKeys.titleKey)}</h1>
             <span className={styles.identityRoleEn}>{activeRole.enSubtitle}</span>
@@ -3034,7 +3058,11 @@ export function IdentityStageScene({
                   >
                     <RoleEmblem roleId={role.id} material={material} size={14} variant="mini" />
                     <span>{t(getRoleI18nKeys(role.id).titleKey)}</span>
-                    {idx === 0 && <span className={styles.crestPrimaryTag}>主徽</span>}
+                    {idx === 0 && (
+                      <span className={styles.crestPrimaryTag}>
+                        {t('wrapped_story.identity_primary_tag')}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -3044,10 +3072,12 @@ export function IdentityStageScene({
           {/* Minimal 24h Circadian Optical Needle Ruler (echoing Act 04 Spires) */}
           <div className={styles.crestRhythmBlock}>
             <div className={styles.crestRhythmMeta}>
-              <span className={styles.crestRhythmLabel}>24H 节律脉冲</span>
+              <span className={styles.crestRhythmLabel}>
+                {t('wrapped_story.identity_rhythm_label')}
+              </span>
               {peakCircadianBand && (
                 <span className={styles.crestRhythmPeak}>
-                  最活跃 {peakCircadianBand.label}
+                  {t('wrapped_story.identity_rhythm_peak', { band: peakCircadianBand.label })}
                 </span>
               )}
             </div>
@@ -3228,8 +3258,7 @@ export function FinaleShareStageScene({
   getReelTimeSec,
   onReplay,
 }: FinaleShareStageSceneProps) {
-  const { t, i18n } = useTranslation();
-  const isZh = i18n.language.toLowerCase().startsWith('zh');
+  const { t } = useTranslation();
   const [mediaMode, setMediaMode] = useState<FinaleMediaMode>('landscape');
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const earnedRoles = useMemo(
@@ -3467,39 +3496,39 @@ export function FinaleShareStageScene({
   }> = [
     {
       id: 'models',
-      label: isZh ? '主力模型' : 'Models',
+      label: t('wrapped_story.finale_toggle_models'),
       active: includeModels,
       onClick: onToggleModels,
     },
     {
       id: 'tokens',
-      label: isZh ? 'Token 体量' : 'Token Volume',
+      label: t('wrapped_story.finale_toggle_tokens'),
       active: includeTokens,
       onClick: onToggleTokens,
     },
     {
       id: 'pricing',
-      label: isZh ? '估算费用与省费' : 'Est. Pricing',
+      label: t('wrapped_story.finale_toggle_pricing'),
       active: includePricing,
       onClick: onTogglePricing,
       visible: model.pricingAvailable && model.estimatedCostUsd !== null,
     },
     {
       id: 'dates',
-      label: isZh ? '巅峰日期' : 'Peak Date',
+      label: t('wrapped_story.finale_toggle_dates'),
       active: includeDates,
       onClick: onToggleDates,
       visible: Boolean(model.peakDayDate),
     },
     {
       id: 'signature',
-      label: isZh ? '个人刻字' : 'Signature',
+      label: t('wrapped_story.finale_toggle_signature'),
       active: includeSignature,
       onClick: onToggleSignature,
     },
     {
       id: 'note',
-      label: isZh ? '那日备注' : 'Memory Note',
+      label: t('wrapped_story.finale_toggle_note'),
       active: includeMemoryNote,
       onClick: onToggleMemoryNote,
       visible: hasMemoryNote,
@@ -3525,7 +3554,7 @@ export function FinaleShareStageScene({
             className={styles.finaleCardFrame}
             data-finale-card-frame="true"
             data-layout={mediaMode}
-            aria-label={isZh ? '点击放大预览' : 'Click to enlarge preview'}
+            aria-label={t('wrapped_story.finale_zoom_hint')}
             onClick={(e) => {
               e.stopPropagation();
               openLightbox();
@@ -3536,16 +3565,12 @@ export function FinaleShareStageScene({
               className={styles.finaleCanvas}
               aria-label={
                 isReel
-                  ? isZh
-                    ? `${model.year} 8 秒高光短视频实时预览`
-                    : `${model.year} 8-second highlight reel live preview`
-                  : isZh
-                    ? `${model.year} 年度黑曜石纪念卡实时预览`
-                    : `${model.year} Annual Obsidian Pass live preview`
+                  ? t('wrapped_story.finale_preview_reel_aria', { year: model.year })
+                  : t('wrapped_story.finale_preview_card_aria', { year: model.year })
               }
             />
             <span className={styles.finaleZoomHint} aria-hidden="true">
-              ⤢ {isZh ? '点击放大预览' : 'Click to enlarge'}
+              ⤢ {t('wrapped_story.finale_zoom_hint')}
             </span>
           </button>
         </div>
@@ -3557,23 +3582,25 @@ export function FinaleShareStageScene({
               08 · {t('wrapped_story.scene_08_name')}
             </span>
             <h1 className={styles.finaleTitle}>
-              {isZh ? '这一年，打包带走。' : 'Take your year with you.'}
+              {t('wrapped_story.finale_studio_title')}
             </h1>
             <p className={styles.finaleSub}>
               {isReel
-                ? isZh
-                  ? '纯本地合成 1–8 幕同源黑曜石 8 秒高光视频与 120 BPM 配乐，点击左侧可放大预览。'
-                  : 'Local 8s obsidian highlight cut matching Acts 01–08 with 120 BPM score.'
-                : isZh
-                  ? '左侧即最终导出的高清黑卡，点击可全屏放大预览，支持一键复制粘贴到群聊或 X。'
-                  : 'Click the pass to zoom full-screen — copy straight to clipboard or save PNG.'}
+                ? t('wrapped_story.finale_studio_sub_reel')
+                : t('wrapped_story.finale_studio_sub_card')}
             </p>
           </div>
 
           {/* Unified Format Switcher: 16:9 Card | 2:3 Card | 8s Video */}
           <div className={styles.finaleRow}>
-            <span className={styles.finaleFieldLabel}>{isZh ? '画幅与形态' : 'FORMAT'}</span>
-            <div className={styles.finaleSegmented} role="group" aria-label={isZh ? '输出形态' : 'Output format'}>
+            <span className={styles.finaleFieldLabel}>
+              {t('wrapped_story.finale_field_format')}
+            </span>
+            <div
+              className={styles.finaleSegmented}
+              role="group"
+              aria-label={t('wrapped_story.finale_format_aria')}
+            >
               <button
                 type="button"
                 className={styles.finaleSegBtn}
@@ -3581,7 +3608,7 @@ export function FinaleShareStageScene({
                 data-active={mediaMode === 'landscape'}
                 onClick={() => handleSwitchMode('landscape')}
               >
-                {isZh ? '横版 16:9' : '16:9 Card'}
+                {t('wrapped_story.finale_format_landscape')}
               </button>
               <button
                 type="button"
@@ -3590,7 +3617,7 @@ export function FinaleShareStageScene({
                 data-active={mediaMode === 'portrait'}
                 onClick={() => handleSwitchMode('portrait')}
               >
-                {isZh ? '竖版 2:3' : '2:3 Card'}
+                {t('wrapped_story.finale_format_portrait')}
               </button>
               <button
                 type="button"
@@ -3599,15 +3626,21 @@ export function FinaleShareStageScene({
                 data-active={mediaMode === 'reel'}
                 onClick={() => handleSwitchMode('reel')}
               >
-                ▶ {isZh ? '8 秒视频' : '8s Video'}
+                ▶ {t('wrapped_story.finale_format_reel')}
               </button>
             </div>
           </div>
 
           {earnedRoles.length > 1 && (
             <div className={styles.finaleRow}>
-              <span className={styles.finaleFieldLabel}>{isZh ? '分享徽章' : 'BADGE'}</span>
-              <div className={styles.finaleBadgeGrid} role="group" aria-label={isZh ? '选择分享徽章' : 'Featured badge'}>
+              <span className={styles.finaleFieldLabel}>
+                {t('wrapped_story.finale_field_badge')}
+              </span>
+              <div
+                className={styles.finaleBadgeGrid}
+                role="group"
+                aria-label={t('wrapped_story.finale_badge_aria')}
+              >
                 {earnedRoles.map((role) => {
                   const isActive = role.id === selectedRoleId;
                   const roleKeys = getRoleI18nKeys(role.id);
@@ -3630,7 +3663,9 @@ export function FinaleShareStageScene({
           )}
 
           <div className={styles.finaleRow}>
-            <span className={styles.finaleFieldLabel}>{isZh ? '色温' : 'FINISH'}</span>
+            <span className={styles.finaleFieldLabel}>
+              {t('wrapped_story.finale_field_finish')}
+            </span>
             <div className={styles.identityMaterials}>
               {(
                 [
@@ -3658,10 +3693,10 @@ export function FinaleShareStageScene({
           <div className={styles.finalePrivacySection}>
             <div className={styles.finalePrivacyHead}>
               <span className={styles.finaleFieldLabel}>
-                {isZh ? '公开字段（实时重排）' : 'PRIVACY FIELDS'}
+                {t('wrapped_story.finale_field_privacy')}
               </span>
               <span className={styles.finalePrivacyHint}>
-                {isZh ? '关掉即隐藏，不留马赛克' : 'Off = cleanly omitted'}
+                {t('wrapped_story.finale_privacy_hint')}
               </span>
             </div>
             <div className={styles.finalePrivacyGrid}>
@@ -3721,16 +3756,10 @@ export function FinaleShareStageScene({
                 onClick={() => void handleCopy()}
               >
                 {copyStatus === 'copied'
-                  ? isZh
-                    ? '✓ 已复制 · 可直接粘贴'
-                    : '✓ Copied to clipboard'
+                  ? t('wrapped_story.finale_copy_done')
                   : copyStatus === 'downloaded'
-                    ? isZh
-                      ? '✓ 已保存高清 PNG'
-                      : '✓ Saved PNG'
-                    : isZh
-                      ? '复制黑卡图片'
-                      : 'Copy Card Image'}
+                    ? t('wrapped_story.finale_copy_downloaded')
+                    : t('wrapped_story.finale_copy_cta')}
               </button>
               <button
                 type="button"
@@ -3738,7 +3767,7 @@ export function FinaleShareStageScene({
                 data-finale-download="true"
                 onClick={handleDownload}
               >
-                ↓ {isZh ? '下载高清 PNG' : 'Save PNG'}
+                ↓ {t('wrapped_story.finale_download_png')}
               </button>
             </div>
           )}
@@ -3751,7 +3780,7 @@ export function FinaleShareStageScene({
               data-finale-replay="true"
               onClick={onReplay}
             >
-              ↻ {t('wrapped_story.finale_replay')}
+              ↻ {t('wrapped_story.finale_replay_story')}
             </button>
           </div>
         </div>
@@ -3764,7 +3793,7 @@ export function FinaleShareStageScene({
           role="dialog"
           aria-modal="true"
           data-finale-lightbox="true"
-          aria-label={isZh ? '放大预览' : 'Enlarged preview'}
+          aria-label={t('wrapped_story.finale_zoom_hint')}
           onClick={(e) => {
             e.stopPropagation();
             if (e.target === e.currentTarget) closeLightbox();
@@ -3795,19 +3824,15 @@ export function FinaleShareStageScene({
                   onClick={() => void handleCopy()}
                 >
                   {copyStatus === 'copied'
-                    ? isZh
-                      ? '✓ 已复制'
-                      : '✓ Copied'
-                    : isZh
-                      ? '复制黑卡图片'
-                      : 'Copy Image'}
+                    ? t('wrapped_story.finale_lightbox_copied')
+                    : t('wrapped_story.finale_lightbox_copy')}
                 </button>
                 <button
                   type="button"
                   className={styles.finaleDownloadBtn}
                   onClick={handleDownload}
                 >
-                  ↓ {isZh ? '下载高清 PNG' : 'Save PNG'}
+                  ↓ {t('wrapped_story.finale_lightbox_download')}
                 </button>
               </>
             )}
@@ -3817,7 +3842,7 @@ export function FinaleShareStageScene({
               data-finale-lightbox-close="true"
               onClick={closeLightbox}
             >
-              ✕ {isZh ? '关闭' : 'Close'}
+              ✕ {t('wrapped_story.finale_lightbox_close')}
             </button>
           </div>
         </div>

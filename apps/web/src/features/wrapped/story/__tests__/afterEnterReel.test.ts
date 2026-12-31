@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import zhCN from '@/i18n/locales/zh-CN.json';
+import zhTW from '@/i18n/locales/zh-TW.json';
+import en from '@/i18n/locales/en.json';
+import ru from '@/i18n/locales/ru.json';
 import type {
   AnalyticsWrappedHighlightsResponse,
   AnalyticsWrappedSummaryResponse,
@@ -324,5 +328,53 @@ describe('afterEnterReel', () => {
       { ...baseOpts, includeDates: true, includeTokens: true }
     );
     expect(dayOptIn.texts.some((s) => s.includes('12月15日'))).toBe(true);
+  });
+
+  it('keeps 100% wrapped_story i18n key parity and compact UI button lengths across all 4 locales', () => {
+    const locales: Record<string, Record<string, string>> = {
+      'zh-CN': zhCN.wrapped_story,
+      'zh-TW': zhTW.wrapped_story,
+      en: en.wrapped_story,
+      ru: ru.wrapped_story,
+    };
+    const baseKeys = Object.keys(locales['zh-CN']).sort();
+
+    // Compact UI pill/button slots that must never overflow on desktop or mobile
+    const compactBudget: Record<string, number> = {
+      prev_act: 10,
+      next_act: 10,
+      save_this_act: 12,
+      mode_auto: 10,
+      mode_manual: 10,
+      pause: 10,
+      resume: 10,
+      lens_total: 10,
+      lens_cache: 12,
+      lens_input: 12,
+      lens_output: 12,
+      lens_reasoning: 12,
+      finale_format_landscape: 14,
+      finale_format_portrait: 14,
+      finale_format_reel: 14,
+      identity_primary_tag: 10,
+    };
+
+    const extractVars = (str: string): string[] =>
+      Array.from(String(str).matchAll(/\{\{(\w+)\}\}/g))
+        .map((m) => m[1])
+        .sort();
+
+    for (const [loc, dict] of Object.entries(locales)) {
+      expect(Object.keys(dict).sort(), `key parity for ${loc}`).toEqual(baseKeys);
+      for (const [k, v] of Object.entries(dict)) {
+        expect(String(v).trim().length, `non-empty ${loc}.${k}`).toBeGreaterThan(0);
+        expect(extractVars(v), `placeholder parity ${loc}.${k}`).toEqual(
+          extractVars(locales['zh-CN'][k])
+        );
+      }
+      for (const [k, maxLen] of Object.entries(compactBudget)) {
+        expect(dict[k].length, `compact UI budget ${loc}.${k}="${dict[k]}"`).toBeLessThanOrEqual(maxLen);
+      }
+    }
   });
 });

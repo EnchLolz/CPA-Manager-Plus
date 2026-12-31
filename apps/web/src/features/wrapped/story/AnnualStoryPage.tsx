@@ -21,7 +21,7 @@ import {
   renderSceneShareCardCanvas,
   type PublicShareOptions,
 } from './afterEnterExport';
-import { captureLiveStoryStage } from './stageScreenshot';
+import { captureFocusedElement, captureLiveStoryStage } from './stageScreenshot';
 import { cpampSymbolColor } from './storyBrandIcons';
 import {
   isReelRecordingSupported,
@@ -134,8 +134,9 @@ export default function AnnualStoryPage() {
   const climaxBloomed = bloomedNonce === climaxEntryNonce && climaxEntryNonce > 0;
   const [slowMo, setSlowMo] = useState(false);
   const [polyphonyHoverModel, setPolyphonyHoverModel] = useState<string | null>(null);
-  const [showReceiptPricing, setShowReceiptPricing] = useState(false);
+  const [showReceiptPricing, setShowReceiptPricing] = useState(true);
   const [receiptTorn, setReceiptTorn] = useState(false);
+  const receiptSavedTimerRef = useRef<number | null>(null);
   const [keycapMaterial, setKeycapMaterial] = useState<KeycapMaterialId>('titanium');
   const [customTitle, setCustomTitle] = useState('');
   const [signaturePlayNonce, setSignaturePlayNonce] = useState(0);
@@ -148,7 +149,7 @@ export default function AnnualStoryPage() {
   >(null);
   const [orbitAngles, setOrbitAngles] = useState({ yaw: 0, pitch: 0 });
 
-  // Act 08 Unified Share Studio State (Sensitive dates & pricing off by default)
+  // Act 08 Unified Share Studio State (All share fields enabled by default; user can toggle any off cleanly)
   const [finaleLightboxOpen, setFinaleLightboxOpen] = useState(false);
   const [finaleReelActive, setFinaleReelActive] = useState(false);
   const [finaleFromIdentity, setFinaleFromIdentity] = useState(false);
@@ -183,8 +184,8 @@ export default function AnnualStoryPage() {
   }, [loading, model]);
   const [includeTokens, setIncludeTokens] = useState(true);
   const [includeModels, setIncludeModels] = useState(true);
-  const [includeDates, setIncludeDates] = useState(false);
-  const [includePricing, setIncludePricing] = useState(false);
+  const [includeDates, setIncludeDates] = useState(true);
+  const [includePricing, setIncludePricing] = useState(true);
   const [includeSignature, setIncludeSignature] = useState(true);
   const [includeMemoryNote, setIncludeMemoryNote] = useState(true);
   const [reelRecording, setReelRecording] = useState(false);
@@ -335,7 +336,7 @@ export default function AnnualStoryPage() {
     setBloomedNonce(-1);
     setSlowMo(false);
     setPolyphonyHoverModel(null);
-    setShowReceiptPricing(false);
+    setShowReceiptPricing(true);
     setReceiptTorn(false);
     setCustomTitle('');
     reelAbortRef.current?.abort();
@@ -346,8 +347,8 @@ export default function AnnualStoryPage() {
     setFinaleLightboxOpen(false);
     setIncludeTokens(true);
     setIncludeModels(true);
-    setIncludeDates(false);
-    setIncludePricing(false);
+    setIncludeDates(true);
+    setIncludePricing(true);
     setIncludeSignature(true);
     setIncludeMemoryNote(true);
   }, []);
@@ -765,8 +766,68 @@ export default function AnnualStoryPage() {
       if (actSavedTimerRef.current !== null) {
         window.clearTimeout(actSavedTimerRef.current);
       }
+      if (receiptSavedTimerRef.current !== null) {
+        window.clearTimeout(receiptSavedTimerRef.current);
+      }
     };
   }, []);
+
+  const handleSaveReceiptCard = useCallback(
+    async (cardEl: HTMLElement | null) => {
+      if (!model || !model.hasData || !shareOptions) return;
+      const filename = `cpamp-${model.year}-receipt.png`;
+      let canvas: HTMLCanvasElement | null = null;
+      const rootEl = concertRootRef.current;
+
+      if (rootEl && cardEl) {
+        try {
+          canvas = await captureFocusedElement({
+            rootEl,
+            targetEl: cardEl,
+            captureWebgl: captureWebglRef.current,
+            paddingPx: 40,
+          });
+        } catch {
+          canvas = null;
+        }
+      }
+
+      if (!canvas && rootEl && stageOverlayRef.current) {
+        try {
+          canvas = await captureLiveStoryStage({
+            rootEl,
+            overlayEl: stageOverlayRef.current,
+            scrimEl: stageScrimRef.current,
+            captureWebgl: captureWebglRef.current,
+          });
+        } catch {
+          canvas = null;
+        }
+      }
+
+      if (!canvas) {
+        let icons = actExportIconsRef.current;
+        if (icons.size === 0) {
+          icons = await preloadPassBrandIcons(model);
+          actExportIconsRef.current = icons;
+        }
+        canvas = document.createElement('canvas');
+        renderSceneShareCardCanvas(canvas, model, 'receipt', shareOptions, icons);
+      }
+
+      downloadCanvasPng(canvas, filename);
+      setReceiptTorn(true);
+      scoreRef.current?.playPaperTear();
+      if (receiptSavedTimerRef.current !== null) {
+        window.clearTimeout(receiptSavedTimerRef.current);
+      }
+      receiptSavedTimerRef.current = window.setTimeout(() => {
+        receiptSavedTimerRef.current = null;
+        setReceiptTorn(false);
+      }, 1800);
+    },
+    [model, shareOptions]
+  );
 
   const handleSaveCurrentAct = useCallback(async () => {
     if (!model || !model.hasData || !shareOptions) return;
@@ -1310,10 +1371,8 @@ export default function AnnualStoryPage() {
                 setShowReceiptPricing((prev) => !prev);
                 scoreRef.current?.playPrinterTick();
               }}
-              onTearAndSave={() => {
-                setReceiptTorn(true);
-                scoreRef.current?.playPaperTear();
-                goToScene(AFTER_ENTER_SCENES.length - 1);
+              onTearAndSave={(cardEl) => {
+                void handleSaveReceiptCard(cardEl);
               }}
             />
           )}

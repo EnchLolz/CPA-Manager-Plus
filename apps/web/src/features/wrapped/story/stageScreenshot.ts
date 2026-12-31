@@ -357,3 +357,111 @@ export async function captureLiveStoryStage(
   drawGradientTextOverlays(ctx, gradientTexts, rootRect, dpr);
   return outCanvas;
 }
+
+export interface CaptureFocusedElementOptions {
+  rootEl: HTMLElement;
+  targetEl: HTMLElement;
+  captureWebgl?: (() => HTMLCanvasElement | null) | null;
+  paddingPx?: number;
+  maxDpr?: number;
+}
+
+/**
+ * Captures a single in-stage card/artifact (e.g. Act 06 Optical Ledger receipt)
+ * composited cleanly over its matching WebGL backdrop crop with balanced obsidian margin.
+ */
+export async function captureFocusedElement(
+  options: CaptureFocusedElementOptions
+): Promise<HTMLCanvasElement> {
+  const { rootEl, targetEl, captureWebgl, paddingPx = 40, maxDpr = 2 } = options;
+  const targetRect = targetEl.getBoundingClientRect();
+  const width = Math.max(1, Math.round(targetRect.width + paddingPx * 2));
+  const height = Math.max(1, Math.round(targetRect.height + paddingPx * 2));
+  const dpr = Math.min(maxDpr, Math.max(1, window.devicePixelRatio || 1));
+  const outW = Math.round(width * dpr);
+  const outH = Math.round(height * dpr);
+
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = outW;
+  outCanvas.height = outH;
+  const ctx = outCanvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('2D canvas context unavailable');
+  }
+
+  const rootCs = window.getComputedStyle(rootEl);
+  ctx.fillStyle = rootCs.backgroundColor || '#03050a';
+  ctx.fillRect(0, 0, outW, outH);
+
+  // Crop the live Three.js backdrop aligned directly behind the focused card
+  const glCanvas =
+    captureWebgl?.() ?? rootEl.querySelector<HTMLCanvasElement>('[class*="stageCanvas"] canvas');
+  if (glCanvas && glCanvas.width > 0 && glCanvas.height > 0) {
+    const glRect = glCanvas.getBoundingClientRect();
+    if (glRect.width > 0 && glRect.height > 0) {
+      const originX = targetRect.left - paddingPx;
+      const originY = targetRect.top - paddingPx;
+      const dx = (glRect.left - originX) * dpr;
+      const dy = (glRect.top - originY) * dpr;
+      ctx.drawImage(glCanvas, dx, dy, glRect.width * dpr, glRect.height * dpr);
+    }
+  }
+
+  const cssText = collectAccessibleCssText();
+  const cssVars = collectResolvedCssVars([document.documentElement, document.body, rootEl]);
+
+  const wrapper = document.createElementNS('http://www.w3.org/1999/xhtml', 'div') as HTMLDivElement;
+  wrapper.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
+  wrapper.className = rootEl.className;
+  const sceneAttr = rootEl.getAttribute('data-story-scene');
+  if (sceneAttr) wrapper.setAttribute('data-story-scene', sceneAttr);
+  const themeAttr = document.documentElement.getAttribute('data-theme');
+  if (themeAttr) wrapper.setAttribute('data-theme', themeAttr);
+  wrapper.setAttribute(
+    'style',
+    `${cssVars};position:relative;width:${width}px;height:${height}px;min-height:${height}px;max-height:${height}px;overflow:hidden;background:transparent;font-family:${rootCs.fontFamily};color:${rootCs.color};`
+  );
+
+  // Clone target element with exact computed dimensions centered inside paddingPx
+  const targetClone = targetEl.cloneNode(true) as HTMLElement;
+  const gradientTexts = syncClonedSubtreeForSnapshot(targetEl, targetClone);
+  targetClone.style.position = 'absolute';
+  targetClone.style.left = `${paddingPx}px`;
+  targetClone.style.top = `${paddingPx}px`;
+  targetClone.style.width = `${targetRect.width}px`;
+  targetClone.style.height = `${targetRect.height}px`;
+  targetClone.style.margin = '0';
+  wrapper.appendChild(targetClone);
+
+  await drawForeignLayerToCanvas(ctx, width, height, outW, outH, wrapper, cssText);
+
+  // Composite any inner 2D canvases (e.g. Optical Ledger rising bokeh canvas) softly on top
+  const innerCanvases = Array.from(targetEl.querySelectorAll('canvas'));
+  for (const c of innerCanvases) {
+    if (c.width === 0 || c.height === 0) continue;
+    const cCs = window.getComputedStyle(c);
+    if (cCs.display === 'none' || cCs.visibility === 'hidden' || Number(cCs.opacity) === 0) continue;
+    const cRect = c.getBoundingClientRect();
+    if (cRect.width <= 0 || cRect.height <= 0) continue;
+    ctx.save();
+    ctx.globalAlpha = Number(cCs.opacity) || 1;
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.drawImage(
+      c,
+      (cRect.left - targetRect.left + paddingPx) * dpr,
+      (cRect.top - targetRect.top + paddingPx) * dpr,
+      cRect.width * dpr,
+      cRect.height * dpr
+    );
+    ctx.restore();
+  }
+
+  const fakeOriginRect = new DOMRect(
+    targetRect.left - paddingPx,
+    targetRect.top - paddingPx,
+    width,
+    height
+  );
+  drawGradientTextOverlays(ctx, gradientTexts, fakeOriginRect, dpr);
+  return outCanvas;
+}

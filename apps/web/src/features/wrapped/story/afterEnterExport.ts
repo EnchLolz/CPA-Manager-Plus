@@ -5,6 +5,7 @@ import {
   type AfterEnterSceneId,
   type KeycapMaterialId,
 } from './storyModel';
+import i18n from '@/i18n';
 import { formatCompactTokens } from '../model/scenes';
 import { buildSilkCrestTopology } from './silkCrestGeometry';
 import { cpampSymbolColor, resolveClientBrand, resolveModelBrand } from './storyBrandIcons';
@@ -579,12 +580,18 @@ function fitTextEllipsis(
   return `${text.slice(0, cut)}…`;
 }
 
-function formatDateShort(iso: string, isZh: boolean): string {
+function formatDateShort(iso: string, lang: string | boolean): string {
   const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!m) return iso;
   const month = Number(m[2]);
   const day = Number(m[3]);
-  return isZh ? `${month}月${day}日` : `${m[2]}/${m[3]}`;
+  if (typeof lang === 'boolean') {
+    return lang ? `${month}月${day}日` : `${m[2]}/${m[3]}`;
+  }
+  const low = lang.toLowerCase();
+  if (low.startsWith('zh')) return `${month}月${day}日`;
+  if (low.startsWith('ru')) return `${m[3]}.${m[2]}`;
+  return `${m[2]}/${m[3]}`;
 }
 
 function drawCircadianMicroRuler(
@@ -656,7 +663,8 @@ export function renderObsidianPassCanvas(
 ): void {
   const data = projectPublicShare(model, opts);
   const theme = getMaterialTheme(data.keycapMaterial);
-  const isZh = opts.language.toLowerCase().startsWith('zh');
+  const t = i18n.getFixedT(opts.language);
+  const callsCompact = data.totalRequests.toLocaleString(opts.language);
 
   if (layout === 'landscape') {
     const W = 1920;
@@ -773,74 +781,63 @@ export function renderObsidianPassCanvas(
       data.totalTokensText
         ? [
             {
-              label: isZh ? '全年累计 TOKEN' : 'ANNUAL TOKENS',
+              label: t('wrapped_story.pass_metric_tokens'),
               value: data.totalTokensText,
-              sub: isZh
-                ? `${data.activeDays} 活跃日 · ${(data.totalRequests / 10000).toFixed(1)}万调用`
-                : `${data.activeDays}d · ${data.totalRequests.toLocaleString('en-US')} reqs`,
+              sub: t('wrapped_story.pass_metric_tokens_sub', {
+                calls: callsCompact,
+                days: data.activeDays,
+              }),
               accent: true,
             },
             {
-              label: isZh ? '输入缓存复用' : 'CACHE REUSE',
+              label: t('wrapped_story.pass_metric_cache'),
               value: data.cachePctText ?? '—',
               sub: data.cachedTokensText
-                ? isZh
-                  ? `免重算 ${data.cachedTokensText}`
-                  : `${data.cachedTokensText} reused`
-                : isZh
-                  ? `连续 ${data.longestStreakDays} 天`
-                  : `${data.longestStreakDays}d streak`,
+                ? t('wrapped_story.pass_metric_cache_saved', { tokens: data.cachedTokensText })
+                : t('wrapped_story.pass_metric_streak_sub', { days: data.longestStreakDays }),
             },
             {
-              label: isZh ? '瞬时并发峰值' : 'PEAK CONCURRENCY',
-              value: isZh ? `${data.peakConcurrency} 路` : `${data.peakConcurrency}×`,
-              sub: isZh ? `横跨 ${data.distinctModels} 种模型` : `${data.distinctModels} models`,
+              label: t('wrapped_story.pass_metric_concurrency'),
+              value: t('wrapped_story.pass_metric_concurrency_val', { peak: data.peakConcurrency }),
+              sub: t('wrapped_story.pass_metric_concurrency_models', { count: data.distinctModels }),
             },
             {
               label: data.specialDateText
-                ? isZh
-                  ? `巅峰单日 · ${formatDateShort(data.specialDateText, true)}`
-                  : `PEAK · ${formatDateShort(data.specialDateText, false)}`
-                : isZh
-                  ? '巅峰单日'
-                  : 'PEAK DAY',
-              value: data.peakDayTokensText ?? `${data.activeDays}d`,
+                ? `${t('wrapped_story.pass_metric_peak_day')} · ${formatDateShort(data.specialDateText, opts.language)}`
+                : t('wrapped_story.pass_metric_peak_day'),
+              value:
+                data.peakDayTokensText ??
+                t('wrapped_story.pass_metric_days_val', { days: data.activeDays }),
               sub: data.peakVsRatioText
-                ? isZh
-                  ? `活跃日均值 ${data.peakVsRatioText}`
-                  : `${data.peakVsRatioText} active avg`
-                : isZh
-                  ? `最长连续 ${data.longestStreakDays} 天`
-                  : `${data.longestStreakDays}d streak`,
+                ? t('wrapped_story.pass_metric_peak_ratio', {
+                    ratio: data.peakVsRatioText.replace(/×/g, ''),
+                  })
+                : t('wrapped_story.pass_metric_streak_sub', { days: data.longestStreakDays }),
             },
           ]
         : [
             {
-              label: isZh ? '活跃营业日' : 'ACTIVE DAYS',
-              value: isZh ? `${data.activeDays} 天` : `${data.activeDays}d`,
-              sub: isZh ? `最长连续 ${data.longestStreakDays} 天` : `${data.longestStreakDays}d streak`,
+              label: t('wrapped_story.pass_metric_active_days'),
+              value: t('wrapped_story.pass_metric_days_val', { days: data.activeDays }),
+              sub: t('wrapped_story.pass_metric_streak_sub', { days: data.longestStreakDays }),
               accent: true,
             },
             {
-              label: isZh ? '瞬时并发峰值' : 'PEAK CONCURRENCY',
-              value: isZh ? `${data.peakConcurrency} 路` : `${data.peakConcurrency}×`,
-              sub: isZh ? '同时在途请求' : 'in-flight peak',
+              label: t('wrapped_story.pass_metric_concurrency'),
+              value: t('wrapped_story.pass_metric_concurrency_val', { peak: data.peakConcurrency }),
+              sub: t('wrapped_story.pass_metric_concurrency_inflight'),
             },
             {
-              label: isZh ? '调用模型谱系' : 'DISTINCT MODELS',
-              value: isZh ? `${data.distinctModels} 种` : `${data.distinctModels}`,
-              sub: isZh ? '年度协作阵容' : 'model lineup',
+              label: t('wrapped_story.pass_metric_models'),
+              value: t('wrapped_story.pass_metric_models_val', { count: data.distinctModels }),
+              sub: t('wrapped_story.pass_metric_models_sub'),
             },
             {
               label: data.specialDateText
-                ? isZh
-                  ? `高光日期`
-                  : 'PEAK DATE'
-                : isZh
-                  ? '最活跃时段'
-                  : 'PEAK WINDOW',
+                ? t('wrapped_story.pass_metric_peak_day')
+                : t('wrapped_story.pass_rhythm_plain'),
               value: data.specialDateText
-                ? formatDateShort(data.specialDateText, isZh)
+                ? formatDateShort(data.specialDateText, opts.language)
                 : data.peakCircadianLabel.slice(0, 5),
               sub: data.peakCircadianLabel,
             },
@@ -880,7 +877,7 @@ export function renderObsidianPassCanvas(
       ctx.textAlign = 'left';
       ctx.fillStyle = 'rgba(148, 163, 184, 0.68)';
       ctx.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillText(isZh ? 'TOP MODELS · 主力模型阵容' : 'TOP MODELS · LINEUP', rx, cy);
+      ctx.fillText(t('wrapped_story.pass_top_models_head'), rx, cy);
       ctx.restore();
       cy += 32;
 
@@ -913,7 +910,7 @@ export function renderObsidianPassCanvas(
         // Call-leader inversion pill
         if (m.isCallLeader) {
           const nw = ctx.measureText(fittedName).width;
-          const tagText = isZh ? '调用 #1' : 'CALLS #1';
+          const tagText = t('wrapped_story.pass_calls_leader_badge');
           const tagX = nameX + nw + 14;
           ctx.font = '600 14px "PingFang SC", ui-monospace, sans-serif';
           const tw = ctx.measureText(tagText).width + 20;
@@ -976,7 +973,7 @@ export function renderObsidianPassCanvas(
         ctx.textAlign = 'left';
         ctx.fillStyle = 'rgba(148, 163, 184, 0.78)';
         ctx.font = '500 15px "PingFang SC", ui-monospace, sans-serif';
-        ctx.fillText(isZh ? '无缓存原价' : 'WITHOUT CACHE', rx + 24, cy + 30);
+        ctx.fillText(t('wrapped_story.pass_price_no_cache'), rx + 24, cy + 30);
         ctx.fillStyle = 'rgba(148, 163, 184, 0.88)';
         ctx.font = '600 26px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.fillText(data.noCacheCostText, rx + 24, cy + 64);
@@ -993,9 +990,9 @@ export function renderObsidianPassCanvas(
         ctx.fillStyle = '#34d399';
         ctx.font = '600 15px "PingFang SC", ui-monospace, sans-serif';
         ctx.fillText(
-          isZh
-            ? `缓存替你挡掉${data.savedPctText ? ` · 省 ${data.savedPctText}` : ''}`
-            : `CACHE SAVED${data.savedPctText ? ` · ${data.savedPctText}` : ''}`,
+          data.savedPctText
+            ? t('wrapped_story.pass_price_saved', { pct: data.savedPctText.replace(/%$/, '') })
+            : t('wrapped_story.pass_metric_cache'),
           rx + rw * 0.5,
           cy + 30
         );
@@ -1006,7 +1003,7 @@ export function renderObsidianPassCanvas(
         ctx.textAlign = 'right';
         ctx.fillStyle = 'rgba(226, 232, 240, 0.74)';
         ctx.font = '500 15px "PingFang SC", ui-monospace, sans-serif';
-        ctx.fillText(isZh ? '公开价估算' : 'LIST-PRICE EST.', rx + rw - 24, cy + 30);
+        ctx.fillText(t('wrapped_story.pass_price_est'), rx + rw - 24, cy + 30);
         ctx.fillStyle = '#f8fafc';
         ctx.font = '700 26px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.fillText(data.pricingText, rx + rw - 24, cy + 64);
@@ -1014,7 +1011,7 @@ export function renderObsidianPassCanvas(
         ctx.textAlign = 'left';
         ctx.fillStyle = 'rgba(226, 232, 240, 0.8)';
         ctx.font = '500 18px "PingFang SC", sans-serif';
-        ctx.fillText(isZh ? '按公开价估算（非实际账单）' : 'List-Price Estimate (Not Actual Bill)', rx + 24, cy + 52);
+        ctx.fillText(t('wrapped_story.pass_price_est_only'), rx + 24, cy + 52);
         ctx.textAlign = 'right';
         ctx.fillStyle = '#34d399';
         ctx.font = '700 30px ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -1031,9 +1028,7 @@ export function renderObsidianPassCanvas(
     ctx.fillStyle = 'rgba(148, 163, 184, 0.66)';
     ctx.font = '600 14px ui-monospace, "PingFang SC", monospace';
     ctx.fillText(
-      isZh
-        ? `24H 节律脉冲 · 最活跃 ${data.peakCircadianLabel}`
-        : `24H RHYTHM · PEAK ${data.peakCircadianLabel}`,
+      t('wrapped_story.pass_rhythm_peak', { band: data.peakCircadianLabel }),
       rx,
       bottomStripY
     );
@@ -1053,7 +1048,7 @@ export function renderObsidianPassCanvas(
       const clientBoxW = rw - 580;
       ctx.fillStyle = 'rgba(148, 163, 184, 0.66)';
       ctx.font = '600 14px ui-monospace, "PingFang SC", monospace';
-      ctx.fillText(isZh ? '主力入口' : 'PRIMARY CLIENT', clientBoxX, bottomStripY);
+      ctx.fillText(t('wrapped_story.pass_primary_client'), clientBoxX, bottomStripY);
 
       const pillY = bottomStripY + 24;
       ctx.fillStyle = 'rgba(255, 255, 255, 0.04)';
@@ -1184,70 +1179,63 @@ export function renderObsidianPassCanvas(
     data.totalTokensText
       ? [
           {
-            label: isZh ? '全年累计 TOKEN' : 'ANNUAL TOKENS',
+            label: t('wrapped_story.pass_metric_tokens'),
             value: data.totalTokensText,
-            sub: isZh
-              ? `${data.activeDays} 活跃日 · ${(data.totalRequests / 10000).toFixed(1)}万调用`
-              : `${data.activeDays}d · ${data.totalRequests.toLocaleString('en-US')} reqs`,
+            sub: t('wrapped_story.pass_metric_tokens_sub', {
+              calls: callsCompact,
+              days: data.activeDays,
+            }),
             accent: true,
           },
           {
-            label: isZh ? '输入缓存复用' : 'CACHE REUSE',
+            label: t('wrapped_story.pass_metric_cache'),
             value: data.cachePctText ?? '—',
             sub: data.cachedTokensText
-              ? isZh
-                ? `免重算 ${data.cachedTokensText}`
-                : `${data.cachedTokensText} reused`
-              : `${data.longestStreakDays}d streak`,
+              ? t('wrapped_story.pass_metric_cache_saved', { tokens: data.cachedTokensText })
+              : t('wrapped_story.pass_metric_streak_sub', { days: data.longestStreakDays }),
           },
           {
-            label: isZh ? '瞬时并发峰值' : 'PEAK CONCURRENCY',
-            value: isZh ? `${data.peakConcurrency} 路` : `${data.peakConcurrency}×`,
-            sub: isZh ? `横跨 ${data.distinctModels} 种模型` : `${data.distinctModels} models`,
+            label: t('wrapped_story.pass_metric_concurrency'),
+            value: t('wrapped_story.pass_metric_concurrency_val', { peak: data.peakConcurrency }),
+            sub: t('wrapped_story.pass_metric_concurrency_models', { count: data.distinctModels }),
           },
           {
             label: data.specialDateText
-              ? isZh
-                ? `巅峰单日 · ${formatDateShort(data.specialDateText, true)}`
-                : `PEAK · ${formatDateShort(data.specialDateText, false)}`
-              : isZh
-                ? '巅峰单日'
-                : 'PEAK DAY',
-            value: data.peakDayTokensText ?? `${data.activeDays}d`,
+              ? `${t('wrapped_story.pass_metric_peak_day')} · ${formatDateShort(data.specialDateText, opts.language)}`
+              : t('wrapped_story.pass_metric_peak_day'),
+            value:
+              data.peakDayTokensText ??
+              t('wrapped_story.pass_metric_days_val', { days: data.activeDays }),
             sub: data.peakVsRatioText
-              ? isZh
-                ? `活跃日均值 ${data.peakVsRatioText}`
-                : `${data.peakVsRatioText} active avg`
-              : `${data.longestStreakDays}d streak`,
+              ? t('wrapped_story.pass_metric_peak_ratio', {
+                  ratio: data.peakVsRatioText.replace(/×/g, ''),
+                })
+              : t('wrapped_story.pass_metric_streak_sub', { days: data.longestStreakDays }),
           },
         ]
       : [
           {
-            label: isZh ? '活跃营业日' : 'ACTIVE DAYS',
-            value: isZh ? `${data.activeDays} 天` : `${data.activeDays}d`,
-            sub: isZh ? `最长连续 ${data.longestStreakDays} 天` : `${data.longestStreakDays}d streak`,
+            label: t('wrapped_story.pass_metric_active_days'),
+            value: t('wrapped_story.pass_metric_days_val', { days: data.activeDays }),
+            sub: t('wrapped_story.pass_metric_streak_sub', { days: data.longestStreakDays }),
             accent: true,
           },
           {
-            label: isZh ? '瞬时并发峰值' : 'PEAK CONCURRENCY',
-            value: isZh ? `${data.peakConcurrency} 路` : `${data.peakConcurrency}×`,
-            sub: isZh ? '同时在途请求' : 'in-flight peak',
+            label: t('wrapped_story.pass_metric_concurrency'),
+            value: t('wrapped_story.pass_metric_concurrency_val', { peak: data.peakConcurrency }),
+            sub: t('wrapped_story.pass_metric_concurrency_inflight'),
           },
           {
-            label: isZh ? '调用模型谱系' : 'DISTINCT MODELS',
-            value: isZh ? `${data.distinctModels} 种` : `${data.distinctModels}`,
-            sub: isZh ? '年度协作阵容' : 'model lineup',
+            label: t('wrapped_story.pass_metric_models'),
+            value: t('wrapped_story.pass_metric_models_val', { count: data.distinctModels }),
+            sub: t('wrapped_story.pass_metric_models_sub'),
           },
           {
             label: data.specialDateText
-              ? isZh
-                ? '高光日期'
-                : 'PEAK DATE'
-              : isZh
-                ? '最活跃时段'
-                : 'PEAK WINDOW',
+              ? t('wrapped_story.pass_metric_peak_day')
+              : t('wrapped_story.pass_rhythm_plain'),
             value: data.specialDateText
-              ? formatDateShort(data.specialDateText, isZh)
+              ? formatDateShort(data.specialDateText, opts.language)
               : data.peakCircadianLabel.slice(0, 5),
             sub: data.peakCircadianLabel,
           },
@@ -1288,7 +1276,7 @@ export function renderObsidianPassCanvas(
     ctx.textAlign = 'left';
     ctx.fillStyle = 'rgba(148, 163, 184, 0.68)';
     ctx.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillText(isZh ? 'TOP MODELS · 主力模型阵容' : 'TOP MODELS · LINEUP', px, cy);
+    ctx.fillText(t('wrapped_story.pass_top_models_head'), px, cy);
     ctx.restore();
     cy += 32;
 
@@ -1317,7 +1305,7 @@ export function renderObsidianPassCanvas(
 
       if (m.isCallLeader) {
         const nw = ctx.measureText(fitted).width;
-        const tagText = isZh ? '调用 #1' : 'CALLS #1';
+        const tagText = t('wrapped_story.pass_calls_leader_badge');
         const tagX = nameX + nw + 12;
         ctx.font = '600 13px "PingFang SC", ui-monospace, sans-serif';
         const tw = ctx.measureText(tagText).width + 18;
@@ -1376,7 +1364,7 @@ export function renderObsidianPassCanvas(
       ctx.textAlign = 'left';
       ctx.fillStyle = 'rgba(148, 163, 184, 0.8)';
       ctx.font = '500 14px "PingFang SC", ui-monospace, sans-serif';
-      ctx.fillText(isZh ? '无缓存原价' : 'NO CACHE', px + 22, cy + 27);
+      ctx.fillText(t('wrapped_story.pass_price_no_cache'), px + 22, cy + 27);
       ctx.font = '600 23px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.fillText(data.noCacheCostText, px + 22, cy + 58);
       const sw = ctx.measureText(data.noCacheCostText).width;
@@ -1391,9 +1379,11 @@ export function renderObsidianPassCanvas(
       ctx.fillStyle = '#34d399';
       ctx.font = '600 14px "PingFang SC", ui-monospace, sans-serif';
       ctx.fillText(
-        isZh
-          ? `缓存省下${data.savedPctText ? ` (${data.savedPctText})` : ''}`
-          : `SAVED${data.savedPctText ? ` (${data.savedPctText})` : ''}`,
+        data.savedPctText
+          ? t('wrapped_story.pass_price_saved_compact', {
+              pct: data.savedPctText.replace(/%$/, ''),
+            })
+          : t('wrapped_story.pass_metric_cache'),
         W * 0.5,
         cy + 27
       );
@@ -1403,7 +1393,7 @@ export function renderObsidianPassCanvas(
       ctx.textAlign = 'right';
       ctx.fillStyle = 'rgba(226, 232, 240, 0.74)';
       ctx.font = '500 14px "PingFang SC", ui-monospace, sans-serif';
-      ctx.fillText(isZh ? '公开价估算' : 'EST. NET', px + pw - 22, cy + 27);
+      ctx.fillText(t('wrapped_story.pass_price_est'), px + pw - 22, cy + 27);
       ctx.fillStyle = '#f8fafc';
       ctx.font = '700 23px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.fillText(data.pricingText, px + pw - 22, cy + 58);
@@ -1411,7 +1401,7 @@ export function renderObsidianPassCanvas(
       ctx.textAlign = 'left';
       ctx.fillStyle = 'rgba(226, 232, 240, 0.8)';
       ctx.font = '500 17px "PingFang SC", sans-serif';
-      ctx.fillText(isZh ? '公开价估算（非实际账单）' : 'List-Price Estimate', px + 22, cy + 47);
+      ctx.fillText(t('wrapped_story.pass_price_est_only'), px + 22, cy + 47);
       ctx.textAlign = 'right';
       ctx.fillStyle = '#34d399';
       ctx.font = '700 26px ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -1428,9 +1418,7 @@ export function renderObsidianPassCanvas(
   ctx.fillStyle = 'rgba(148, 163, 184, 0.66)';
   ctx.font = '600 14px ui-monospace, "PingFang SC", monospace';
   ctx.fillText(
-    isZh
-      ? `24H 节律脉冲 · 最活跃 ${data.peakCircadianLabel}`
-      : `24H RHYTHM · PEAK ${data.peakCircadianLabel}`,
+    t('wrapped_story.pass_rhythm_peak', { band: data.peakCircadianLabel }),
     px,
     rhythmY
   );
@@ -1450,7 +1438,7 @@ export function renderObsidianPassCanvas(
     const cW = pw - 545;
     ctx.fillStyle = 'rgba(148, 163, 184, 0.66)';
     ctx.font = '600 14px ui-monospace, "PingFang SC", monospace';
-    ctx.fillText(isZh ? '主力入口' : 'PRIMARY CLIENT', cX, rhythmY);
+    ctx.fillText(t('wrapped_story.pass_primary_client'), cX, rhythmY);
     const pillY = rhythmY + 24;
     ctx.fillStyle = 'rgba(255, 255, 255, 0.04)';
     ctx.strokeStyle = theme.bezelRgba(0.22);
