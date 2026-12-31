@@ -438,4 +438,64 @@ describe('MultiSelect', () => {
     });
     expect(getTrigger().props['aria-expanded']).toBe(false);
   });
+
+  it('only scrolls highlighted options into view on keyboard navigation, not pointer hover', () => {
+    const { documentStub, cleanup } = installDomStub();
+    cleanupDom = cleanup;
+
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(documentStub, 'getElementById', {
+      configurable: true,
+      value: vi.fn(() => ({ scrollIntoView })),
+    });
+
+    const triggerNode = { focus: vi.fn() };
+    const wrapNode = {
+      getBoundingClientRect: () => ({ left: 0, top: 0, bottom: 32, width: 160, height: 32, right: 160 }),
+      contains: (node: unknown) => node === triggerNode || node === wrapNode,
+    };
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(
+        <MultiSelect
+          id="plan-hover"
+          values={[]}
+          options={OPTIONS}
+          onChange={vi.fn()}
+          allLabel="All plans"
+          ariaLabel="Plan filter"
+        />,
+        {
+          createNodeMock: (element) => {
+            const props = element.props as { id?: string; role?: string } | undefined;
+            if (element.type === 'button' && props?.id === 'plan-hover') return triggerNode;
+            if (element.type === 'div' && !props?.role) return wrapNode;
+            return {};
+          },
+        }
+      );
+    });
+
+    const getTrigger = () =>
+      renderer.root.findByProps({ role: 'combobox', 'aria-label': 'Plan filter' });
+
+    act(() => {
+      getTrigger().props.onClick();
+    });
+    const optionNodes = renderer.root.findAllByProps({ role: 'option' });
+    act(() => {
+      optionNodes[2].props.onMouseEnter();
+    });
+    expect(scrollIntoView).not.toHaveBeenCalled();
+
+    act(() => {
+      getTrigger().props.onKeyDown({
+        key: 'ArrowDown',
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      });
+    });
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+  });
 });

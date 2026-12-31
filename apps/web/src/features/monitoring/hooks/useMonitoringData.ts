@@ -339,11 +339,33 @@ export const resolveMonitoringPresentationSnapshot = ({
     };
   }
 
-  const snapshot = cachedSnapshots.get(scopeKey) ?? lastStableSnapshot;
+  const cached = cachedSnapshots.get(scopeKey);
+  if (cached) {
+    const resolvedCached =
+      cached.filteredRows.length === 0 &&
+      cached.eventsTotalCount === 0 &&
+      lastStableSnapshot &&
+      lastStableSnapshot.filteredRows.length > 0
+        ? {
+            ...cached,
+            filteredRows: lastStableSnapshot.filteredRows,
+            eventsHasMore: lastStableSnapshot.eventsHasMore,
+            eventsLoadingMore: lastStableSnapshot.eventsLoadingMore,
+            eventsRetentionLimited: lastStableSnapshot.eventsRetentionLimited,
+            eventsTotalCount: lastStableSnapshot.eventsTotalCount,
+            eventsLoadedCount: lastStableSnapshot.eventsLoadedCount,
+          }
+        : cached;
+    return {
+      snapshot: resolvedCached,
+      hasPresentationSnapshot: true,
+      usingSnapshotFallback: true,
+    };
+  }
   return {
-    snapshot: snapshot ?? computedSnapshot,
-    hasPresentationSnapshot: Boolean(snapshot),
-    usingSnapshotFallback: Boolean(snapshot),
+    snapshot: lastStableSnapshot ?? computedSnapshot,
+    hasPresentationSnapshot: Boolean(lastStableSnapshot),
+    usingSnapshotFallback: Boolean(lastStableSnapshot),
   };
 };
 
@@ -1234,7 +1256,7 @@ export function useMonitoringData({
         }
         return {
           cachedSnapshots,
-          lastStableSnapshot: cachedSnapshot,
+          lastStableSnapshot: computedPresentationSnapshot,
         };
       });
     });
