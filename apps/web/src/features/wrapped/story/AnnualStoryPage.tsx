@@ -22,7 +22,6 @@ import {
   triggerBlobDownload,
 } from './afterEnterReel';
 import { AfterEnterScoreEngine, type AudioEnergy, type AudioMode } from './afterEnterScore';
-import { cpampSymbolColor } from './storyBrandIcons';
 import {
   AFTER_ENTER_SCENES,
   buildAfterEnterModel,
@@ -140,6 +139,31 @@ export default function AnnualStoryPage() {
   const [finaleLightboxOpen, setFinaleLightboxOpen] = useState(false);
   const [finaleReelActive, setFinaleReelActive] = useState(false);
   const [finaleFromIdentity, setFinaleFromIdentity] = useState(false);
+  const [stageReady, setStageReady] = useState(false);
+  const [revealedFromLoading, setRevealedFromLoading] = useState(false);
+  const loadingStartMsRef = useRef<number | null>(null);
+
+  const handleStageFirstFrame = useCallback(() => {
+    setStageReady(true);
+  }, []);
+
+  useEffect(() => {
+    if (loading && !model) {
+      if (loadingStartMsRef.current === null) {
+        loadingStartMsRef.current = performance.now();
+      }
+      setStageReady(false);
+      setRevealedFromLoading(false);
+      return;
+    }
+    if (model && model.hasData && loadingStartMsRef.current !== null) {
+      const elapsed = performance.now() - loadingStartMsRef.current;
+      loadingStartMsRef.current = null;
+      if (elapsed >= 120) {
+        setRevealedFromLoading(true);
+      }
+    }
+  }, [loading, model]);
   const [includeTokens, setIncludeTokens] = useState(true);
   const [includeModels, setIncludeModels] = useState(true);
   const [includeDates, setIncludeDates] = useState(false);
@@ -746,7 +770,10 @@ export default function AnnualStoryPage() {
           orbitAngles={orbitAngles}
           reducedMotion={reducedMotion}
           suspended={finaleLightboxOpen || (currentScene === 'after_enter' && finaleReelActive)}
+          onFirstFrameReady={handleStageFirstFrame}
           className={`${styles.stageCanvas} ${
+            stageReady ? styles.stageCanvasReady : ''
+          } ${
             currentScene === 'identity' ? styles.stageCanvasInteractive : ''
           }`}
         />
@@ -754,10 +781,15 @@ export default function AnnualStoryPage() {
       <div className={styles.stageScrim} aria-hidden="true" />
       <div className={styles.grainLayer} aria-hidden="true" />
 
-      {/* Top Cinema Progress & Quiet Controls */}
+      {/* Top Cinema Progress & Quiet Controls (progress track height reserved during loading to keep stage center 0px-locked) */}
       <header className={styles.topBar}>
-        {model && model.hasData && (
-          <nav className={styles.progressTrack} aria-label={t('wrapped_story.progress_aria')}>
+        {(loading || (model && model.hasData)) && (
+          <nav
+            className={styles.progressTrack}
+            data-chrome-hidden={loading && !model ? 'true' : 'false'}
+            aria-label={t('wrapped_story.progress_aria')}
+            aria-hidden={loading && !model ? true : undefined}
+          >
             {AFTER_ENTER_SCENES.map((sc) => {
               const state =
                 sc.index < sceneIndex ? 'done' : sc.index === sceneIndex ? 'active' : 'upcoming';
@@ -767,6 +799,7 @@ export default function AnnualStoryPage() {
                   type="button"
                   className={styles.progressSeg}
                   data-state={state}
+                  tabIndex={loading && !model ? -1 : undefined}
                   aria-label={`${String(sc.index).padStart(2, '0')} · ${t(sc.titleKey)}`}
                   aria-current={state === 'active' ? 'step' : undefined}
                   onClick={() => goToScene(sc.index)}
@@ -822,50 +855,7 @@ export default function AnnualStoryPage() {
         </div>
       </header>
 
-      {/* Loading / Error / Empty States */}
-      {loading && !model && (
-        <main className={styles.centerState} role="status" aria-live="polite" aria-busy="true">
-          <div className={styles.stageLoaderOrb} aria-hidden="true">
-            <span className={styles.loaderOrbHalo} />
-            {[styles.loaderRingA, styles.loaderRingB, styles.loaderRingC].map((ringClass, idx) => (
-              <svg
-                key={idx}
-                viewBox="12 4 276 312"
-                fill="none"
-                className={`${styles.loaderHexWave} ${ringClass}`}
-              >
-                <defs>
-                  <linearGradient id={`cpamp-loader-hex-grad-${idx}`} x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stopColor="var(--story-hex-grad-start)" />
-                    <stop offset="52%" stopColor="var(--story-hex-grad-mid)" />
-                    <stop offset="100%" stopColor="var(--story-hex-grad-end)" />
-                  </linearGradient>
-                </defs>
-                <path
-                  d="M136 32 L36 89.7 Q26 95.5 26 107 L26 146 M164 32 L264 89.7 Q274 95.5 274 107 L274 146 M26 174 L26 213 Q26 224.5 36 230.3 L136 288 M274 174 L274 213 Q274 224.5 264 230.3 L164 288"
-                  stroke={`url(#cpamp-loader-hex-grad-${idx})`}
-                  strokeWidth="1.75"
-                  strokeLinecap="round"
-                  vectorEffect="non-scaling-stroke"
-                />
-              </svg>
-            ))}
-            <img src={cpampSymbolColor} alt="" className={styles.loaderOrbSymbol} draggable={false} />
-          </div>
-
-          <div className={styles.loaderWave} aria-hidden="true">
-            <span className={styles.loaderWaveBar} />
-            <span className={styles.loaderWaveBar} />
-            <span className={styles.loaderWaveBar} />
-            <span className={styles.loaderWaveBar} />
-            <span className={styles.loaderWaveBar} />
-          </div>
-
-          <span className={styles.kicker}>CPAMP · {year}</span>
-          <h1 className={styles.loaderHeadline}>{t('wrapped_story.loading_stage')}</h1>
-          <p className={styles.loaderSub}>{t('wrapped_story.loading_sub', { year })}</p>
-        </main>
-      )}
+      {/* Error / Empty States (Loading lives inside the unified Act 00 Overture stage below for 0px anchor continuity) */}
 
       {!loading && error && (
         <main className={styles.centerState} role="alert">
@@ -908,17 +898,21 @@ export default function AnnualStoryPage() {
         </main>
       )}
 
-      {/* MAIN 9-ACT PERFORMANCE STAGE */}
-      {model && model.hasData && (
+      {/* MAIN 9-ACT PERFORMANCE STAGE (mounted continuously across Loading -> Act 00 so the hex core stays 0px-locked) */}
+      {((loading && !model) || (model && model.hasData)) && (
         <main
           ref={stageOverlayRef}
           className={styles.stageOverlay}
           data-lightbox-open={finaleLightboxOpen ? 'true' : undefined}
         >
-          {/* ACT 00 · OVERTURE —《熟悉的人登场》 */}
-          {currentScene === 'overture' && (
+          {/* ACT 00 · OVERTURE — Seamless Pre-Ignition Loading Compass -> Zero-Gravity Constellation */}
+          {((loading && !model) || currentScene === 'overture') && (
             <OvertureCastScene
               model={model}
+              year={year}
+              loading={loading && !model}
+              stageReady={stageReady}
+              revealedFromLoading={revealedFromLoading}
               isLaunching={keycapPress > 0}
               reducedMotion={reducedMotion}
               onStart={handleStartConcert}
@@ -926,7 +920,7 @@ export default function AnnualStoryPage() {
           )}
 
           {/* ACT 01 · FIRST LIGHT (60fps Full-Bleed Liquid Aurora Silk & Magnetic Stardust) */}
-          {currentScene === 'first_light' && (
+          {model && model.hasData && currentScene === 'first_light' && (
             <FirstLightStageScene
               model={model}
               replayNonce={firstLightReplayNonce}
@@ -938,7 +932,7 @@ export default function AnnualStoryPage() {
           )}
 
           {/* ACT 02 · MONUMENTAL SCALE (interactive silk-light attribution ring) */}
-          {currentScene === 'scale' && (
+          {model && model.hasData && currentScene === 'scale' && (
             <ContextScaleScene
               model={model}
               scaleLens={scaleLens}
@@ -955,7 +949,7 @@ export default function AnnualStoryPage() {
           )}
 
           {/* ACT 03 · GUESS THE LEAD (Scheme B: 3D Tilted Concentric Orbital Resonance Tuner) */}
-          {currentScene === 'guess_lead' && (
+          {model && model.hasData && currentScene === 'guess_lead' && (
             <GuessLeadStageScene
               model={model}
               guessedModel={guessedModel}
@@ -1009,7 +1003,7 @@ export default function AnnualStoryPage() {
           )}
 
           {/* ACT 04 · REMEMBER THE DAY — Scheme A: 3D 24-Hour Silk Sundial */}
-          {currentScene === 'remember_day' && (
+          {model && model.hasData && currentScene === 'remember_day' && (
             <PeakDayStageScene
               model={model}
               selectedHour={selectedDayHour}
@@ -1045,7 +1039,7 @@ export default function AnnualStoryPage() {
           )}
 
           {/* ACT 05 · POLYPHONY CLIMAX — 3-Stage Obsidian Silk Singularity Supernova */}
-          {currentScene === 'polyphony' && (
+          {model && model.hasData && currentScene === 'polyphony' && (
             <EnsemblePolyphonyScene
               model={model}
               climaxBloomed={climaxBloomed}
@@ -1079,7 +1073,7 @@ export default function AnnualStoryPage() {
           )}
 
           {/* ACT 06 · OBSIDIAN OPTICAL LEDGER */}
-          {currentScene === 'receipt' && (
+          {model && model.hasData && currentScene === 'receipt' && (
             <ObsidianLedgerScene
               model={model}
               primaryRoleTitle={primaryRoleKeys ? t(primaryRoleKeys.titleKey) : ''}
@@ -1099,7 +1093,7 @@ export default function AnnualStoryPage() {
           )}
 
           {/* ACT 07 · SILK-WOVEN CREST & IDENTITY DOSSIER */}
-          {currentScene === 'identity' && primaryRoleKeys && (
+          {model && model.hasData && currentScene === 'identity' && primaryRoleKeys && (
             <IdentityStageScene
               model={model}
               material={keycapMaterial}
@@ -1130,7 +1124,7 @@ export default function AnnualStoryPage() {
           )}
 
           {/* ACT 08 · AFTER ENTER FINALE — WYSIWYG OBSIDIAN SHARE PASS WORKBENCH */}
-          {currentScene === 'after_enter' && shareOptions && (
+          {model && model.hasData && currentScene === 'after_enter' && shareOptions && (
             <FinaleShareStageScene
               model={model}
               shareOptions={shareOptions}
@@ -1182,13 +1176,18 @@ export default function AnnualStoryPage() {
         </main>
       )}
 
-      {/* Bottom Transport Rail */}
-      {model && model.hasData && (
-        <footer className={styles.bottomBar}>
+      {/* Bottom Transport Rail (height reserved during loading so Act 00 hex core stays 0px-locked) */}
+      {(loading || (model && model.hasData)) && (
+        <footer
+          className={styles.bottomBar}
+          data-chrome-hidden={loading && !model ? 'true' : 'false'}
+          aria-hidden={loading && !model ? true : undefined}
+        >
           <button
             type="button"
             className={styles.quietBtn}
-            disabled={sceneIndex === 0}
+            tabIndex={loading && !model ? -1 : undefined}
+            disabled={(loading && !model) || sceneIndex === 0}
             onClick={() => goToScene(sceneIndex - 1)}
           >
             ← {t('wrapped_story.prev_act')}
@@ -1203,6 +1202,8 @@ export default function AnnualStoryPage() {
               <button
                 type="button"
                 className={styles.quietBtn}
+                tabIndex={loading && !model ? -1 : undefined}
+                disabled={loading && !model}
                 onClick={() => goToScene(sceneIndex + 1)}
               >
                 {t('wrapped_story.next_act')} →

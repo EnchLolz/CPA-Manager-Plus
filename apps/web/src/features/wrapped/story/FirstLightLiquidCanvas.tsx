@@ -261,8 +261,7 @@ export function FirstLightLiquidCanvas({
         exitStartMs = null;
       }
       const exitP = exitStartMs !== null ? clamp((nowMs - exitStartMs) / 510, 0, 1) : 0;
-      const exitEase = exitP * exitP;
-      const ribbonExitFade = 1 - smoothstep(0, 0.85, exitP);
+      const ribbonExitFade = 1 - smoothstep(0, 0.76, exitP);
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, cssW, cssH);
@@ -348,17 +347,6 @@ export function FirstLightLiquidCanvas({
         bladeGrad.addColorStop(1, 'rgba(59, 130, 246, 0)');
         ctx.fillStyle = bladeGrad;
         ctx.fillRect(coreX - bladeHalfW, coreY - 1.1, bladeHalfW * 2, 2.2);
-
-        // Contracting gravitational halo (anticipation before dive!)
-        const ringP = clamp(t / 0.38, 0, 1);
-        if (ringP < 1) {
-          const rCur = lerp(64, 8, ringP * ringP);
-          ctx.strokeStyle = `rgba(147, 197, 253, ${(1 - ringP) * 0.42})`;
-          ctx.lineWidth = 1.15;
-          ctx.beginPath();
-          ctx.arc(coreX, coreY, rCur, 0, Math.PI * 2);
-          ctx.stroke();
-        }
       }
 
       // -------------------------------------------------------------------
@@ -645,23 +633,9 @@ export function FirstLightLiquidCanvas({
           }
         }
 
-        // Act 01 -> Act 02 exit lift: stardust breaks free and spirals inward toward screen center
-        if (exitP > 0) {
-          const vortexCx = cssW * 0.5;
-          const vortexCy = cssH * 0.42;
-          const dx = vortexCx - p.x;
-          const dy = vortexCy - p.y;
-          const ang = Math.atan2(dy, dx);
-          const dist = Math.hypot(dx, dy);
-          const swirlAngle = ang + 0.62 * (1 - exitP * 0.4);
-          const pullR = dist * Math.max(0.06, 1 - exitEase * 0.92);
-          targetX = vortexCx - Math.cos(swirlAngle) * pullR;
-          targetY = vortexCy - Math.sin(swirlAngle) * pullR;
-        }
-
-        // Critically damped spring integration
-        const stiffness = exitP > 0 ? 18 + exitP * 14 : 7.5 + magBoost * 10;
-        const damping = exitP > 0 ? 0.78 : 0.84;
+        // Critically damped spring integration (on Act 01 -> 02 exit, stardust settles gently in place and dissolves cleanly so the solo peak star owns the handoff)
+        const stiffness = 7.5 + magBoost * 10;
+        const damping = 0.84;
         p.vx = (p.vx + (targetX - p.x) * stiffness * dt) * damping;
         p.vy = (p.vy + (targetY - p.y) * stiffness * dt) * damping;
         p.x += p.vx * dt * 6;
@@ -674,7 +648,13 @@ export function FirstLightLiquidCanvas({
             ? lerp(1, magBoost > 0.05 ? 1.35 : 0.44, smoothHoverStrength)
             : 1;
 
-        let alpha = p.alpha * p.awakened * hoverDim * edgeMistFade(p.u) * (1 + pulseProx * 0.7 + magBoost * 0.5);
+        let alpha =
+          p.alpha *
+          p.awakened *
+          hoverDim *
+          edgeMistFade(p.u) *
+          (1 + pulseProx * 0.7 + magBoost * 0.5) *
+          ribbonExitFade;
         if (p.isRising) {
           const riseCycle = ((t * (0.14 + (p.speed % 0.12)) + p.phase) % 1 + 1) % 1;
           alpha *= Math.sin(riseCycle * Math.PI);
@@ -835,10 +815,12 @@ export function FirstLightLiquidCanvas({
     };
   }, [handoffPeakRef, reducedMotion, replayNonce, timeline]);
 
-  return     <canvas
+  return (
+    <canvas
       ref={canvasRef}
       data-first-light-canvas="true"
       className={className}
       aria-hidden="true"
-    />;
+    />
+  );
 }

@@ -230,15 +230,17 @@ export function MonitoringGate({
   children,
   unavailablePath,
   allowStoredData = false,
+  fallback,
 }: {
   children: ReactElement;
   unavailablePath?: string;
   allowStoredData?: boolean;
+  fallback?: ReactElement | null;
 }) {
   const availability = usePanelFeatureAvailability();
 
   if (availability.checking) {
-    return <SplashScreen variant="content" />;
+    return fallback ?? <SplashScreen variant="content" />;
   }
 
   if (availability.requestMonitoringAvailable || (allowStoredData && availability.managerServiceAvailable)) {
@@ -343,7 +345,7 @@ const mainRoutes: RouteObject[] = [
         {
           path: '/annual-review',
           element: (
-            <MonitoringGate allowStoredData>
+            <MonitoringGate allowStoredData fallback={<SplashScreen />}>
               <AnnualReviewPage />
             </MonitoringGate>
           ),
@@ -351,7 +353,7 @@ const mainRoutes: RouteObject[] = [
         {
           path: '/annual-story',
           element: (
-            <MonitoringGate allowStoredData>
+            <MonitoringGate allowStoredData fallback={<SplashScreen />}>
               <AnnualStoryPage />
             </MonitoringGate>
           ),

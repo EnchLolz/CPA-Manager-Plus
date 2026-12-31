@@ -82,11 +82,29 @@ function getDayPeriodKey(hour: number): 'dawn' | 'morning' | 'afternoon' | 'nigh
  * ========================================================================== */
 
 export interface OvertureCastSceneProps {
-  model: AfterEnterModel;
+  model: AfterEnterModel | null;
+  year: number;
+  loading?: boolean;
+  stageReady?: boolean;
+  revealedFromLoading?: boolean;
   isLaunching: boolean;
   reducedMotion: boolean;
   onStart: () => void;
 }
+
+const LOADER_COMPASS_TICKS = Array.from({ length: 72 }, (_, i) => {
+  const angle = (i / 72) * Math.PI * 2;
+  const major = i % 6 === 0;
+  const r0 = 196;
+  const r1 = major ? 204 : 199;
+  return {
+    x1: Number((220 + Math.cos(angle) * r0).toFixed(2)),
+    y1: Number((220 + Math.sin(angle) * r0).toFixed(2)),
+    x2: Number((220 + Math.cos(angle) * r1).toFixed(2)),
+    y2: Number((220 + Math.sin(angle) * r1).toFixed(2)),
+    major,
+  };
+});
 
 function MetricMicroGlyph({ kind }: { kind: MetricGlyphKind }) {
   switch (kind) {
@@ -148,6 +166,10 @@ function ClientTerminalGlyph() {
 
 export function OvertureCastScene({
   model,
+  year,
+  loading = false,
+  stageReady = true,
+  revealedFromLoading = false,
   isLaunching,
   reducedMotion,
   onStart,
@@ -171,32 +193,66 @@ export function OvertureCastScene({
 
   const shards = useMemo(
     () =>
-      buildOvertureShards(model, {
-        lang: i18n.language,
-        t: (key, params) => t(key, params),
-        formatMonthDay: formatMonthDayLocal,
-        getDayPeriodKey,
-      }),
+      model
+        ? buildOvertureShards(model, {
+            lang: i18n.language,
+            t: (key, params) => t(key, params),
+            formatMonthDay: formatMonthDayLocal,
+            getDayPeriodKey,
+          })
+        : [],
     [i18n.language, model, t]
   );
 
   const medallions = useMemo(
-    () => buildOvertureMedallions(model, i18n.language, (key, params) => t(key, params)),
+    () => (model ? buildOvertureMedallions(model, i18n.language, (key, params) => t(key, params)) : []),
     [i18n.language, model, t]
   );
+
+  const isLoadingPhase = loading || !model;
+  const showLoaderCompass = isLoadingPhase || !stageReady;
 
   return (
     <section
       className={styles.overtureStage}
+      data-loading={isLoadingPhase ? 'true' : 'false'}
+      data-just-ignited={!isLoadingPhase && revealedFromLoading ? 'true' : 'false'}
       data-launching={isLaunching ? 'true' : 'false'}
       data-reduced-motion={reducedMotion ? 'true' : 'false'}
       aria-label={t('wrapped_story.scene_00_name')}
+      aria-busy={isLoadingPhase ? true : undefined}
     >
+      {/* Pre-Ignition Celestial Compass SVG: 1:1 matched to the 3D WebGL 72-tick compass and cross-faded out on WebGL first frame */}
+      <div
+        className={styles.overtureLoaderCompass}
+        data-visible={showLoaderCompass ? 'true' : 'false'}
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 440 440" fill="none" className={styles.overtureLoaderCompassSvg}>
+          <circle cx="220" cy="220" r="196" className={styles.overtureLoaderRingOuter} />
+          <g className={styles.overtureLoaderTickGroup}>
+            {LOADER_COMPASS_TICKS.map((tk, idx) => (
+              <line
+                key={idx}
+                x1={tk.x1}
+                y1={tk.y1}
+                x2={tk.x2}
+                y2={tk.y2}
+                className={tk.major ? styles.overtureLoaderTickMajor : styles.overtureLoaderTickMinor}
+              />
+            ))}
+          </g>
+          <circle cx="220" cy="220" r="101.4" className={styles.overtureLoaderRingInner} />
+          <circle cx="220" cy="220" r="196" className={styles.overtureLoaderSweepArc} />
+        </svg>
+      </div>
+
       {/* Calm Autonomous Zero-Gravity Constellation + CPAMP Hexagonal Core */}
       <div className={styles.constellationViewport}>
         <div className={styles.constellation3d}>
           {/* Floating Brand Icons + Orbiting Data Nodes */}
-          <div className={styles.shardOrbitLayer} role="list" aria-label={t('wrapped_story.cast_list_aria')}>
+          {!isLoadingPhase && (
+            <div className={styles.shardOrbitLayer} role="list" aria-label={t('wrapped_story.cast_list_aria')}>
             {medallions.length > 0 && (
               <div className={styles.medallionOrbitGroup}>
                 {medallions.map((med, idx) => {
@@ -350,7 +406,8 @@ export function OvertureCastScene({
               })}
               </div>
             )}
-          </div>
+            </div>
+          )}
 
           {/* Serene CPAMP Hexagonal Core + Year Mark + Minimal Luminous Filament Entry */}
           <div className={styles.overtureCenterpiece}>
@@ -359,9 +416,13 @@ export function OvertureCastScene({
                 type="button"
                 className={styles.overtureHexCoreBtn}
                 data-story-core=""
-                disabled={isLaunching}
-                aria-label={t('wrapped_story.press_enter_cta')}
-                onClick={onStart}
+                disabled={isLaunching || isLoadingPhase}
+                aria-label={
+                  isLoadingPhase
+                    ? t('wrapped_story.loading_stage')
+                    : t('wrapped_story.press_enter_cta')
+                }
+                onClick={isLoadingPhase ? undefined : onStart}
               >
                 <span className={styles.overtureCoreAura} aria-hidden="true" />
                 <svg
@@ -419,23 +480,35 @@ export function OvertureCastScene({
               <div className={styles.cpampHeroEyebrowRow}>
                 <span className={styles.cpampHeroWing} aria-hidden="true" />
                 <h1 className={styles.cpampHeroEyebrow}>
-                  {model.year} · {t('wrapped_story.overture_badge_title')}
+                  {model?.year ?? year} · {t('wrapped_story.overture_badge_title')}
                 </h1>
                 <span className={styles.cpampHeroWing} aria-hidden="true" />
               </div>
 
-              <button
-                type="button"
-                className={styles.overtureFilamentBtn}
-                disabled={isLaunching}
-                onClick={onStart}
-              >
-                <span className={styles.overtureFilamentRow}>
-                  <span>{t('wrapped_story.press_enter_cta')}</span>
-                  <span className={styles.theaterCtaArrow} aria-hidden="true">→</span>
-                </span>
-                <span className={styles.overtureFilamentLine} aria-hidden="true" />
-              </button>
+              <div className={styles.overtureActionSlot}>
+                {isLoadingPhase ? (
+                  <span
+                    className={styles.overtureLoadingStatus}
+                    role="status"
+                    aria-live="polite"
+                  >
+                    {t('wrapped_story.loading_stage')}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className={styles.overtureFilamentBtn}
+                    disabled={isLaunching}
+                    onClick={onStart}
+                  >
+                    <span className={styles.overtureFilamentRow}>
+                      <span>{t('wrapped_story.press_enter_cta')}</span>
+                      <span className={styles.theaterCtaArrow} aria-hidden="true">→</span>
+                    </span>
+                    <span className={styles.overtureFilamentLine} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>

@@ -110,6 +110,131 @@
   }
 }
 
+@keyframes loaderCompassSweep {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes loaderCompassTicksSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(-360deg);
+  }
+}
+
+@keyframes loaderStatusPulse {
+  0%,
+  100% {
+    opacity: 0.54;
+  }
+  50% {
+    opacity: 0.92;
+  }
+}
+
+@keyframes overtureIgniteAura {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.72;
+  }
+  45% {
+    transform: scale(1.18);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0.88;
+  }
+}
+
+@keyframes overtureCtaReveal {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.overtureLoaderCompass {
+  position: fixed;
+  left: 50%;
+  top: 49.2vh;
+  width: 94.04vh;
+  height: 94.04vh;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+  transition: opacity 420ms cubic-bezier(0.22, 1, 0.36, 1);
+
+  &[data-visible='true'] {
+    opacity: 1;
+  }
+}
+
+.overtureLoaderCompassSvg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+
+.overtureLoaderRingOuter {
+  stroke: var(--story-blue);
+  stroke-width: 0.75;
+  opacity: 0.14;
+}
+
+.overtureLoaderTickGroup {
+  transform-origin: 220px 220px;
+  animation: loaderCompassTicksSlow 96s linear infinite;
+}
+
+.overtureLoaderTickMajor {
+  stroke: var(--story-blue);
+  stroke-width: 1.05;
+  opacity: 0.28;
+}
+
+.overtureLoaderTickMinor {
+  stroke: var(--story-blue);
+  stroke-width: 0.75;
+  opacity: 0.16;
+}
+
+.overtureLoaderRingInner {
+  stroke: var(--story-blue);
+  stroke-width: 0.75;
+  stroke-dasharray: 5.5 7.5;
+  opacity: 0.12;
+  transform-origin: 220px 220px;
+  animation: loaderCompassSweep 72s linear infinite;
+}
+
+.overtureLoaderSweepArc {
+  stroke: var(--story-cyan);
+  stroke-width: 1.35;
+  stroke-linecap: round;
+  stroke-dasharray: 185 1050;
+  opacity: 0.74;
+  transform-origin: 220px 220px;
+  animation: loaderCompassSweep 2.4s cubic-bezier(0.45, 0.08, 0.55, 0.92) infinite;
+
+  .overtureStage[data-loading='false'] & {
+    opacity: 0;
+    transition: opacity 280ms ease;
+  }
+}
+
 .overtureStage {
   width: 100%;
   max-width: 1220px;
@@ -623,6 +748,23 @@
   gap: 14px;
 }
 
+.overtureActionSlot {
+  min-height: 44px;
+  display: grid;
+  place-items: center;
+}
+
+.overtureLoadingStatus {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  padding-left: 0.14em;
+  color: var(--story-ink-muted);
+  white-space: nowrap;
+  animation: loaderStatusPulse 2.2s ease-in-out infinite;
+}
+
 .overtureHexCoreBtn {
   position: relative;
   width: 124px;
@@ -668,6 +810,10 @@
   border-radius: 50%;
   background: var(--story-core-aura);
   pointer-events: none;
+
+  .overtureStage[data-just-ignited='true'] & {
+    animation: overtureIgniteAura 580ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
 }
 
 .overtureCoreHexOuter {
@@ -722,7 +868,7 @@
 }
 
 .overtureFilamentBtn {
-  margin-top: 6px;
+  margin-top: 0;
   border: 0;
   background: transparent;
   padding: 6px 16px 8px;
@@ -733,6 +879,10 @@
   gap: 8px;
   color: var(--story-ink);
   transition: color 220ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+
+  .overtureStage[data-just-ignited='true'] & {
+    animation: overtureCtaReveal 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
 
   &:hover:not(:disabled) {
     color: var(--story-blue);
@@ -849,6 +999,12 @@
     transform: none;
     width: 100%;
     gap: 12px;
+  }
+
+  .overtureLoaderCompass {
+    top: 35.7vh;
+    width: 61.97vh;
+    height: 61.97vh;
   }
 
   .overtureHexCoreBtn {
@@ -2550,6 +2706,17 @@
   pointer-events: none;
 }
 
+@keyframes guessCenterReveal {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
 .guessCenterReadout {
   display: flex;
   flex-direction: column;
@@ -2559,6 +2726,7 @@
   text-align: center;
   pointer-events: none;
   text-shadow: 0 2px 18px var(--story-bg);
+  animation: guessCenterReveal 420ms cubic-bezier(0.22, 1, 0.36, 1) 360ms both;
 }
 
 .guessMysteryRing {
