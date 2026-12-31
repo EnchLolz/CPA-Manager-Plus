@@ -2175,196 +2175,146 @@
 }
 
 /* ============================================================================
- * ACT 05 · POLYPHONY —《从独奏进入合奏》
+ * ACT 05 · POLYPHONY — 3-Stage Obsidian Silk Singularity Supernova
  * ========================================================================== */
 
+@keyframes ensembleFadeRise {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ensembleNumeralPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.68);
+    filter: blur(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0);
+  }
+}
+
 .ensembleStage {
+  position: relative;
   width: 100%;
-  max-width: 1000px;
+  max-width: 960px;
+  height: 100%;
+  min-height: 0;
   margin: 0 auto;
+  padding: 8px 24px 12px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: clamp(14px, 2.4vh, 24px);
-  pointer-events: auto;
+  justify-content: space-between;
+  pointer-events: none;
 }
 
 .ensembleHeader {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   text-align: center;
+  padding-top: 2px;
 }
 
 .ensembleTimestamp {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.16em;
-  color: var(--story-amber);
+  letter-spacing: 0.22em;
+  color: var(--story-blue);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-variant-numeric: tabular-nums;
 }
 
-.ensembleHeadline {
-  margin: 0;
-  font-size: clamp(24px, 3.2vw, 42px);
-  font-weight: 600;
-  line-height: 1.22;
-  letter-spacing: -0.02em;
-  color: var(--story-ink);
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: center;
-  gap: 0 10px;
-}
-
-.ensemblePeakNum {
-  font-size: clamp(38px, 5.2vw, 68px);
-  font-weight: 700;
-  line-height: 1;
-  color: var(--story-rose);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-variant-numeric: tabular-nums;
-}
-
-.ensembleBoard {
+.ensembleCenterHero {
+  flex: 1 1 auto;
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-}
-
-.ensembleBoardTop {
-  display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-variant-numeric: tabular-nums;
+  justify-content: center;
+  text-align: center;
 }
 
-.ensembleBoardMeta {
-  color: var(--story-ink-muted);
-}
-
-.ensemblePeakTag {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--story-ink-secondary);
-  transition: color 240ms ease;
-
-  &[data-active='true'] {
-    color: var(--story-rose);
-  }
-}
-
-.ensembleSvg {
-  width: 100%;
-  height: clamp(190px, 33vh, 286px);
-  display: block;
-}
-
-.laneFrameRule {
-  stroke: var(--story-hairline);
-  stroke-width: 1;
-}
-
-.laneGridRule {
-  stroke: var(--story-border);
-  stroke-width: 1;
-  opacity: 0.35;
-  stroke-dasharray: 2 5;
-}
-
-.peakCorridorWaiting {
-  fill: color-mix(in srgb, var(--story-amber) 4%, transparent);
-  transition: fill 260ms ease;
-}
-
-.peakCorridorActive {
-  fill: color-mix(in srgb, var(--story-rose) 8%, transparent);
-  transition: fill 260ms ease;
-}
-
-.laneHitGroup {
-  cursor: pointer;
-}
-
-.laneHitArea {
-  stroke: transparent;
-}
-
-.laneGhost {
-  stroke: var(--story-border);
-  opacity: 0.28;
-}
-
-.laneContextBlue {
-  stroke: var(--story-blue);
-  opacity: 0.58;
-}
-
-.laneActiveRose {
-  stroke: var(--story-rose);
-  opacity: 0.96;
-}
-
-.laneHovered {
-  stroke: var(--story-amber);
-  opacity: 1;
-}
-
-.lanePeakNode {
-  fill: var(--story-ink);
-  stroke: var(--story-rose);
-  stroke-width: 1.4;
-}
-
-.conductorPeakWaiting {
-  stroke: var(--story-amber);
-  stroke-width: 1;
-  opacity: 0.45;
-  stroke-dasharray: 4 4;
-}
-
-.conductorPeakActive {
-  stroke: var(--story-amber);
-  stroke-width: 1.6;
-  opacity: 0.95;
-}
-
-.conductorHead {
-  fill: var(--story-amber);
-}
-
-.sweepLine {
-  stroke: var(--story-ink);
-  stroke-width: 1;
-  opacity: 0.5;
-}
-
-.ensembleAxis {
-  display: flex;
-  justify-content: space-between;
-  font-size: 11px;
-  color: var(--story-ink-muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
-.ensembleFallback {
-  padding: 28px 0;
-}
-
-.ensembleFooter {
+.ensembleBuildBlock {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 10px;
+  padding: 18px 28px;
+  animation: ensembleFadeRise 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ensembleBuildTitle {
+  margin: 0;
+  font-size: clamp(22px, 3vw, 34px);
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: 0.02em;
+  color: var(--story-ink);
+  text-shadow: 0 2px 24px color-mix(in srgb, var(--story-bg) 95%, transparent);
+}
+
+.ensembleBuildSub {
+  margin: 0;
+  font-size: 12.5px;
+  letter-spacing: 0.04em;
+  color: var(--story-ink-muted);
+}
+
+.ensembleBurstBlock {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  max-width: 720px;
+  width: 100%;
+  padding: 20px 18px 14px;
+}
+
+.ensembleNumeralWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: clamp(76px, 12vw, 128px);
+}
+
+.ensembleMonumentNum {
+  margin: 0;
+  font-size: clamp(76px, 11.5vw, 128px);
+  font-weight: 600;
+  line-height: 0.96;
+  letter-spacing: -0.04em;
+  color: var(--story-ink);
+  font-variant-numeric: tabular-nums;
+  text-shadow:
+    0 0 40px color-mix(in srgb, var(--story-blue) 42%, transparent),
+    0 6px 30px color-mix(in srgb, var(--story-bg) 96%, transparent);
+  animation: ensembleNumeralPop 560ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.ensembleCaptionPill {
+  margin: 0;
+  padding: 8px 18px;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--story-blue) 28%, var(--story-border));
+  background: color-mix(in srgb, var(--story-bg) 82%, transparent);
+  backdrop-filter: blur(10px);
+  font-size: clamp(12.5px, 1.35vw, 14px);
+  line-height: 1.5;
+  color: var(--story-ink);
+  box-shadow: 0 8px 28px color-mix(in srgb, var(--story-bg) 68%, transparent);
+  animation: ensembleFadeRise 580ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
 }
 
 .ensembleCastRow {
@@ -2372,19 +2322,38 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 8px 18px;
+  gap: 8px 10px;
+  pointer-events: auto;
+  animation: ensembleFadeRise 580ms cubic-bezier(0.22, 1, 0.36, 1) 190ms both;
 }
 
 .ensembleModelTag {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 11px;
+  gap: 7px;
+  padding: 5px 12px;
   border-radius: 9999px;
   border: 1px solid var(--story-border);
-  background: var(--story-surface);
+  background: color-mix(in srgb, var(--story-bg) 78%, transparent);
+  backdrop-filter: blur(8px);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12px;
+  color: var(--story-ink-secondary);
+  cursor: pointer;
+  transition: border-color 180ms ease, background 180ms ease, color 180ms ease, transform 180ms ease;
+
+  &:hover,
+  &[data-active='true'] {
+    border-color: color-mix(in srgb, var(--story-blue) 64%, var(--story-border));
+    background: color-mix(in srgb, var(--story-blue) 14%, var(--story-bg));
+    color: var(--story-ink);
+    transform: translateY(-1px);
+  }
+
+  &:focus-visible {
+    outline: 1.5px solid var(--story-blue);
+    outline-offset: 2px;
+  }
 }
 
 .ensembleBrandIcon {
@@ -2399,7 +2368,7 @@
 }
 
 .ensembleModelCount {
-  color: var(--story-rose);
+  color: var(--story-blue);
   font-variant-numeric: tabular-nums;
   font-weight: 600;
 }
@@ -2410,26 +2379,56 @@
   align-items: center;
   justify-content: center;
   gap: 10px;
+  pointer-events: auto;
+  animation: ensembleFadeRise 580ms cubic-bezier(0.22, 1, 0.36, 1) 250ms both;
 }
 
 .sampledWhisper {
-  font-size: 12px;
+  font-size: 11px;
   color: var(--story-ink-muted);
+  letter-spacing: 0.02em;
+  animation: ensembleFadeRise 580ms cubic-bezier(0.22, 1, 0.36, 1) 300ms both;
 }
 
 .replayBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border: 1px solid var(--story-border);
-  background: var(--story-surface);
+  background: color-mix(in srgb, var(--story-bg) 78%, transparent);
+  backdrop-filter: blur(8px);
   color: var(--story-ink-secondary);
   font-size: 12px;
   padding: 6px 14px;
   border-radius: 9999px;
   cursor: pointer;
-  transition: border-color 180ms ease, color 180ms ease;
+  transition: border-color 180ms ease, color 180ms ease, background 180ms ease;
 
   &:hover {
-    border-color: var(--story-border-strong);
+    border-color: color-mix(in srgb, var(--story-blue) 56%, var(--story-border));
+    background: color-mix(in srgb, var(--story-blue) 12%, var(--story-bg));
     color: var(--story-ink);
+  }
+
+  &:focus-visible {
+    outline: 1.5px solid var(--story-blue);
+    outline-offset: 2px;
+  }
+}
+
+.ensembleBottomSpacer {
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.ensembleStage[data-reduced-motion='true'] {
+  .ensembleBuildBlock,
+  .ensembleMonumentNum,
+  .ensembleCaptionPill,
+  .ensembleCastRow,
+  .ensembleActions,
+  .sampledWhisper {
+    animation: none;
   }
 }
 
@@ -3137,5 +3136,28 @@
 
   .sundialQuestion {
     font-size: 12px;
+  }
+
+  .ensembleStage {
+    padding: 4px 12px 8px;
+  }
+
+  .ensembleBuildTitle {
+    font-size: 20px;
+  }
+
+  .ensembleMonumentNum {
+    font-size: 68px;
+  }
+
+  .ensembleCaptionPill {
+    padding: 8px 14px;
+    border-radius: var(--radius-md);
+    font-size: 12px;
+  }
+
+  .ensembleModelTag {
+    font-size: 11px;
+    padding: 4px 10px;
   }
 }

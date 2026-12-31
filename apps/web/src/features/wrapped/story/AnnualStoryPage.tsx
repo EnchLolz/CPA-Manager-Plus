@@ -135,6 +135,7 @@ export default function AnnualStoryPage() {
   const [bloomedNonce, setBloomedNonce] = useState(-1);
   const climaxBloomed = bloomedNonce === climaxEntryNonce && climaxEntryNonce > 0;
   const [slowMo, setSlowMo] = useState(false);
+  const [polyphonyHoverModel, setPolyphonyHoverModel] = useState<string | null>(null);
   const [showReceiptPricing, setShowReceiptPricing] = useState(false);
   const [receiptTorn, setReceiptTorn] = useState(false);
   const [keycapMaterial, setKeycapMaterial] = useState<KeycapMaterialId>('prism');
@@ -201,6 +202,7 @@ export default function AnnualStoryPage() {
     setClimaxEntryNonce(0);
     setBloomedNonce(-1);
     setSlowMo(false);
+    setPolyphonyHoverModel(null);
     setShowReceiptPricing(false);
     setReceiptTorn(false);
     setCustomTitle('');
@@ -698,8 +700,16 @@ export default function AnnualStoryPage() {
       className={styles.concertRoot}
       data-story-scene={currentScene}
       data-reduced-motion={reducedMotion ? 'true' : 'false'}
-      onPointerDown={currentScene === 'identity' || currentScene === 'overture' ? onStagePointerDown : undefined}
-      onPointerMove={currentScene === 'identity' || currentScene === 'overture' ? onStagePointerMove : undefined}
+      onPointerDown={
+        currentScene === 'identity' || currentScene === 'overture' || currentScene === 'polyphony'
+          ? onStagePointerDown
+          : undefined
+      }
+      onPointerMove={
+        currentScene === 'identity' || currentScene === 'overture' || currentScene === 'polyphony'
+          ? onStagePointerMove
+          : undefined
+      }
       onPointerUp={onStagePointerUp}
       onPointerCancel={onStagePointerUp}
       onTouchStart={onStageTouchStart}
@@ -735,6 +745,8 @@ export default function AnnualStoryPage() {
           signaturePlayNonce={signaturePlayNonce}
           sampleAudioEnergy={sampleAudioEnergy}
           climaxBloomed={climaxBloomed}
+          climaxEntryNonce={climaxEntryNonce}
+          polyphonyHoverModel={polyphonyHoverModel}
           slowMo={slowMo}
           keycapMaterial={keycapMaterial}
           orbitAngles={orbitAngles}
@@ -1033,7 +1045,7 @@ export default function AnnualStoryPage() {
             />
           )}
 
-          {/* ACT 05 · POLYPHONY CLIMAX —《从独奏进入合奏》 */}
+          {/* ACT 05 · POLYPHONY CLIMAX — 3-Stage Obsidian Silk Singularity Supernova */}
           {currentScene === 'polyphony' && (
             <EnsemblePolyphonyScene
               model={model}
@@ -1041,6 +1053,13 @@ export default function AnnualStoryPage() {
               climaxEntryNonce={climaxEntryNonce}
               slowMo={slowMo}
               reducedMotion={reducedMotion}
+              hoveredModel={polyphonyHoverModel}
+              onHoverModel={(name) => {
+                setPolyphonyHoverModel(name);
+                if (name) {
+                  scoreRef.current?.playModelHoverHint(0);
+                }
+              }}
               onReplaySlow={() => {
                 setSlowMo(true);
                 const nextNonce = climaxNonceRef.current + 1;

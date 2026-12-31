@@ -880,7 +880,9 @@ export function createCosmicHorizonMaterial(): THREE.ShaderMaterial {
 }
 
 /**
- * Curved 3D plasma-comet ribbon shader for Act 05 concurrency peak (tinted by each request's real model color).
+ * Curved 3D silk-glass comet filament shader for Act 05 concurrency peak.
+ * Obsidian silk craft: crisp incandescent inner core, delicate model/amber sheath,
+ * smooth sanctuary fade near the center numeral, and uFocus hover isolation.
  */
 export function createCometRibbonMaterial(
   color: THREE.Color,
@@ -895,10 +897,11 @@ export function createCometRibbonMaterial(
     uniforms: {
       uTime: { value: 0 },
       uColor: { value: color.clone() },
-      uHotColor: { value: new THREE.Color(activeAtPeak ? 0xfff7ed : 0xe0f2fe) },
+      uHotColor: { value: new THREE.Color(activeAtPeak ? 0x7dd3fc : 0x60a5fa) },
       uBloom: { value: 0 },
       uAudio: { value: 0 },
       uActive: { value: activeAtPeak ? 1.0 : 0.0 },
+      uFocus: { value: 1.0 },
       uSeed: { value: seed },
       uProgress: { value: 1.0 },
       uLayerAlpha: { value: 1.0 },
@@ -922,6 +925,7 @@ export function createCometRibbonMaterial(
       uniform float uBloom;
       uniform float uAudio;
       uniform float uActive;
+      uniform float uFocus;
       uniform float uSeed;
       uniform float uProgress;
       uniform float uLayerAlpha;
@@ -937,32 +941,100 @@ export function createCometRibbonMaterial(
         if (t > headPos) discard;
 
         float normT = t / headPos;
-        float rootFade = smoothstep(0.0, 0.14, normT);
-        float headGlow = smoothstep(0.76, 1.0, normT);
-        float headCap = 1.0 - smoothstep(0.955, 1.0, normT) * 0.45;
+        float rootFade = smoothstep(0.0, 0.22, normT);
+        // Taper smoothly to zero at tip so no tube cross-section edge ever shows
+        float tipTaper = 1.0 - smoothstep(0.84, 1.0, normT);
+        float headGlow = smoothstep(0.68, 0.94, normT) * tipTaper;
 
-        float stream = sin(normT * 26.0 - uTime * (6.5 + uActive * 3.0) + uSeed * 12.0) * 0.5 + 0.5;
-        float coreBand = pow(stream, 2.2) * 0.45 + 0.55;
+        // Travelling luminous silk packets flowing outward along the filament
+        float waveA = sin(normT * 22.0 - uTime * (4.4 + uActive * 2.2) + uSeed * 15.0) * 0.5 + 0.5;
+        float waveB = sin(normT * 9.0 - uTime * 2.1 + uSeed * 7.0) * 0.5 + 0.5;
+        float silkFlow = 0.58 + 0.28 * pow(waveA, 2.4) + 0.14 * waveB;
 
         vec3 viewDir = normalize(cameraPosition - vWorldPos);
-        float coreN = pow(clamp(abs(dot(normalize(vNormalW), viewDir)), 0.0, 1.0), 0.7);
+        float ndotv = clamp(abs(dot(normalize(vNormalW), viewDir)), 0.0, 1.0);
+        float innerThread = pow(ndotv, 1.85);
+        float silkSheath = pow(ndotv, 0.68);
 
-        vec3 col = mix(uColor * (0.74 + 0.36 * coreBand), uHotColor, headGlow * (0.58 + uActive * 0.22));
-        col *= (0.68 + uBloom * 0.22 + uAudio * 0.35);
+        // Preserve saturated CPAMP theme blue instead of washing out into pure white
+        vec3 baseTint = uColor * (0.82 + 0.34 * silkFlow);
+        vec3 col = mix(baseTint, uHotColor, clamp(innerThread * 0.38 + headGlow * (0.34 + uActive * 0.14), 0.0, 0.58));
+        col *= (0.70 + uBloom * 0.20 + uAudio * 0.26) * mix(0.45, 1.18, clamp(uFocus, 0.0, 1.35) / 1.35);
 
-        float alpha = rootFade * headCap * (0.28 + 0.72 * pow(normT, 0.85)) * (0.48 + 0.52 * coreN);
-        alpha *= mix(0.28, 0.74, uActive) * uLayerAlpha;
+        float bodyEnv = (0.28 + 0.72 * pow(normT, 0.72)) * (0.38 * silkSheath + 0.62 * innerThread);
+        float alpha = rootFade * tipTaper * bodyEnv * mix(0.24, 0.80, uActive) * clamp(uFocus, 0.16, 1.35) * uLayerAlpha;
         if (alpha <= 0.002) discard;
-        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.9));
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.88));
       }
     `,
   });
 }
 
 /**
- * Volumetric Fresnel plasma supernova star core for Act 05.
+ * Inward-converging 3D warp silk streak shader for Act 05 pre-drop buildup.
+ * Produces crisp golden & ice-white light filaments rushing from the outer cosmos into the singularity.
  */
-export function createSupernovaCoreMaterial(): THREE.ShaderMaterial {
+export function createWarpConvergeMaterial(colorHex: number, seed: number): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    uniforms: {
+      uColor: { value: new THREE.Color(colorHex) },
+      uTime: { value: 0 },
+      uSeed: { value: seed },
+      uOpacity: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      varying vec3 vNormalW;
+      varying vec3 vWorldPos;
+      void main() {
+        vUv = uv;
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        vNormalW = normalize(mat3(modelMatrix) * normal);
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uTime;
+      uniform float uSeed;
+      uniform float uOpacity;
+      varying vec2 vUv;
+      varying vec3 vNormalW;
+      varying vec3 vWorldPos;
+
+      void main() {
+        if (uOpacity <= 0.002) discard;
+        // vUv.x = 0 at outer cosmos, 1 near center singularity
+        float head = fract(uTime * (0.95 + uSeed * 0.55) + uSeed * 3.7);
+        float distBehind = head - vUv.x;
+        float tailLen = 0.36 + uSeed * 0.18;
+        float streak = smoothstep(tailLen, 0.0, distBehind) * step(0.0, distBehind);
+        float tip = smoothstep(0.07, 0.0, distBehind) * step(0.0, distBehind);
+        // Let streaks stream cleanly into the singularity core before fading at the exact heart
+        float centerFade = 1.0 - smoothstep(0.955, 1.0, vUv.x);
+        float outerFade = smoothstep(0.0, 0.10, vUv.x);
+
+        vec3 viewDir = normalize(cameraPosition - vWorldPos);
+        float core = pow(clamp(abs(dot(normalize(vNormalW), viewDir)), 0.0, 1.0), 1.2);
+        // Keep converging & ejecta streaks rich CPAMP theme blue (luminous cyan-sky tip, never washed white)
+        vec3 col = mix(uColor, vec3(0.49, 0.83, 0.99), clamp(tip * 0.58 + core * 0.24, 0.0, 0.64));
+        float alpha = (streak * 0.84 + tip * 0.56) * (0.38 + 0.62 * core) * centerFade * outerFade * uOpacity;
+        if (alpha <= 0.002) discard;
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.85));
+      }
+    `,
+  });
+}
+
+/**
+ * Restrained jewel-like Fresnel star core for Act 05 (leaves crisp contrast for centered numeral).
+ */
+export function createSupernovaCoreMaterial(bloomColorHex = 0xfbbf24): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
@@ -972,9 +1044,9 @@ export function createSupernovaCoreMaterial(): THREE.ShaderMaterial {
       uBloom: { value: 0 },
       uAudio: { value: 0 },
       uLayerAlpha: { value: 1.0 },
-      uInnerColor: { value: new THREE.Color(0xfffbeb) },
-      uOuterColor: { value: new THREE.Color(0x22d3ee) },
-      uGoldColor: { value: new THREE.Color(0xfbbf24) },
+      uInnerColor: { value: new THREE.Color(0xf0f9ff) },
+      uOuterColor: { value: new THREE.Color(0x2563eb) },
+      uGoldColor: { value: new THREE.Color(bloomColorHex) },
     },
     vertexShader: /* glsl */ `
       varying vec3 vNormalW;
@@ -1002,12 +1074,12 @@ export function createSupernovaCoreMaterial(): THREE.ShaderMaterial {
         if (uLayerAlpha <= 0.002) discard;
         vec3 viewDir = normalize(cameraPosition - vWorldPos);
         float ndotv = clamp(abs(dot(normalize(vNormalW), viewDir)), 0.0, 1.0);
-        float core = pow(ndotv, 1.6);
-        float corona = pow(1.0 - ndotv, 2.2);
-        float shimmer = 0.88 + 0.12 * sin(uTime * 7.5 + ndotv * 8.0);
+        float core = pow(ndotv, 2.2);
+        float corona = pow(1.0 - ndotv, 2.6);
+        float shimmer = 0.90 + 0.10 * sin(uTime * 6.0 + ndotv * 7.0);
         vec3 haloTint = mix(uOuterColor, uGoldColor, uBloom);
-        vec3 col = mix(haloTint, uInnerColor, core) * shimmer * (0.68 + uAudio * 0.45);
-        float alpha = clamp((core * 0.62 + corona * 0.32) * (0.35 + 0.45 * uBloom) * uLayerAlpha, 0.0, 0.72);
+        vec3 col = mix(haloTint, uInnerColor, core * 0.72) * shimmer * (0.58 + uAudio * 0.32);
+        float alpha = clamp((core * 0.42 + corona * 0.28) * (0.34 + 0.36 * uBloom) * uLayerAlpha, 0.0, 0.46);
         if (alpha <= 0.002) discard;
         gl_FragColor = vec4(col, alpha);
       }
@@ -1016,7 +1088,120 @@ export function createSupernovaCoreMaterial(): THREE.ShaderMaterial {
 }
 
 /**
- * Iridescent gravitational shockwave ring fired on Act 00->01 burst, Act 03 solo/reveal & Act 05 climax.
+ * Crisp 4-point optical anamorphic star-flare flashed at the exact Act 05 singularity drop.
+ * Replaces flat concentric rings with pure obsidian-cosmos camera lens glint that dissolves cleanly.
+ */
+export function createSingularityFlashMaterial(colorHex = 0x38bdf8): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uColor: { value: new THREE.Color(colorHex) },
+      uOpacity: { value: 0 },
+      uSpread: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      uniform float uSpread;
+      varying vec2 vUv;
+
+      void main() {
+        if (uOpacity <= 0.002) discard;
+        vec2 p = vUv * 2.0 - 1.0;
+        float r = length(p);
+        float edge = 1.0 - smoothstep(0.72, 1.0, r);
+        if (edge <= 0.001) discard;
+
+        // Cinema-grade wide anamorphic blue flare + crisp cross-rays + intense white-sapphire core ignition
+        float hRay = exp(-abs(p.y) * (24.0 + uSpread * 22.0)) * exp(-abs(p.x) * (1.15 + uSpread * 1.1));
+        float vRay = exp(-abs(p.x) * (36.0 + uSpread * 26.0)) * exp(-abs(p.y) * (2.6 + uSpread * 1.7));
+        float diagA = exp(-abs(p.x + p.y) * 24.0) * exp(-r * 3.4) * 0.48;
+        float diagB = exp(-abs(p.x - p.y) * 24.0) * exp(-r * 3.4) * 0.48;
+        float corePin = exp(-r * r * (13.0 + uSpread * 12.0));
+        float softHalo = exp(-r * (3.6 + uSpread * 2.0)) * 0.42;
+
+        float intensity = (hRay * 1.15 + vRay * 0.65 + diagA + diagB + corePin * 1.2 + softHalo) * edge;
+        vec3 col = mix(uColor, vec3(0.92, 0.98, 1.0), clamp(corePin * 0.85 + hRay * 0.48, 0.0, 0.95));
+        float alpha = clamp(intensity * uOpacity, 0.0, 0.98);
+        if (alpha <= 0.002) discard;
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+  });
+}
+
+/**
+ * 3D-tilted ultra-fine silk equatorial shockwave shader for Act 05 climax drop.
+ * Expands in true 3D orbital planes (not flat camera-facing bullseyes) with gossamer
+ * filament shimmer and clean radial falloff for visceral full-screen impact.
+ */
+export function create3DSilkWaveMaterial(colorHex: number, seed: number): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uColor: { value: new THREE.Color(colorHex) },
+      uOpacity: { value: 0 },
+      uTime: { value: 0 },
+      uSeed: { value: seed },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      uniform float uTime;
+      uniform float uSeed;
+      varying vec2 vUv;
+
+      void main() {
+        if (uOpacity <= 0.002) discard;
+        vec2 p = vUv * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 0.99 || r < 0.42) discard;
+
+        float angle = atan(p.y, p.x);
+        float aa = max(fwidth(r), 0.003);
+
+        // High-energy razor-fine silk crest + twin inner harmonic threads + crisp luminous wake
+        float crest = smoothstep(0.014 + aa, 0.0, abs(r - 0.91));
+        float echo = smoothstep(0.008 + aa, 0.0, abs(r - 0.855)) * 0.56;
+        float echo2 = smoothstep(0.006 + aa, 0.0, abs(r - 0.815)) * 0.24;
+        float veil = exp(-pow((r - 0.885) * 15.0, 2.0)) * smoothstep(0.935, 0.875, r) * 0.34;
+
+        // Organic silk sheen variation around the 3D ellipse so it reads like woven light
+        float sheen = 0.64 + 0.36 * pow(0.5 + 0.5 * sin(angle * 3.0 + uSeed * 6.28 + uTime * 2.8), 1.5);
+        float sparkle = pow(0.5 + 0.5 * sin(angle * 23.0 - uTime * 6.0 + uSeed * 11.0), 5.0) * 0.45;
+
+        float raw = (crest * (1.15 + sparkle) + echo + echo2 + veil) * sheen;
+        vec3 col = mix(uColor, vec3(0.90, 0.97, 1.0), clamp(crest * 0.68 + sparkle * 0.55, 0.0, 0.88));
+        float alpha = clamp(raw * uOpacity, 0.0, 0.92);
+        if (alpha <= 0.002) discard;
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+  });
+}
+
+/**
+ * Iridescent silk-edge gravitational shockwave ring fired on Act 05 climax drop.
  */
 export function createShockwaveRingMaterial(colorHex: number): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -1047,21 +1232,22 @@ export function createShockwaveRingMaterial(colorHex: number): THREE.ShaderMater
         vec2 p = vUv * 2.0 - 1.0;
         float r = length(p);
         float aa = max(fwidth(r), 0.004);
-        float fineEdge = smoothstep(0.018 + aa, 0.0, abs(r - 0.89)) * 0.62;
-        float nebulaWake = exp(-pow((r - 0.82) * 10.5, 2.0)) * smoothstep(0.95, 0.85, r) * 0.44;
+        float fineEdge = smoothstep(0.014 + aa, 0.0, abs(r - 0.90)) * 0.78;
+        float innerSilk = smoothstep(0.012 + aa, 0.0, abs(r - 0.855)) * 0.28;
+        float nebulaWake = exp(-pow((r - 0.83) * 13.0, 2.0)) * smoothstep(0.94, 0.86, r) * 0.38;
         float angle = atan(p.y, p.x);
-        float shimmer = 0.88 + 0.12 * sin(angle * 4.0 + uTime * 2.8);
-        vec3 col = mix(uColor, vec3(0.92, 0.97, 1.0), fineEdge * 0.42) * shimmer;
-        float alpha = (fineEdge + nebulaWake) * uOpacity;
+        float shimmer = 0.88 + 0.12 * sin(angle * 5.0 + uTime * 3.0);
+        vec3 col = mix(uColor, vec3(0.96, 0.98, 1.0), fineEdge * 0.55) * shimmer;
+        float alpha = (fineEdge + innerSilk + nebulaWake) * uOpacity;
         if (alpha <= 0.002) discard;
-        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.78));
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.82));
       }
     `,
   });
 }
 
 /**
- * Soft glowing circular bokeh-star / incandescent spark point shader.
+ * Crisp 4-point diamond micro-star spark shader for comet tips.
  */
 export function createSoftSparkMaterial(
   colorHex: number,
@@ -1087,8 +1273,8 @@ export function createSoftSparkMaterial(
       void main() {
         vScale = aScale;
         vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-        float distScale = 240.0 / max(1.0, -mvPos.z);
-        gl_PointSize = clamp(uSize * aScale * (1.0 + uPulse * 0.45) * distScale, 1.5, 42.0);
+        float distScale = 210.0 / max(1.0, -mvPos.z);
+        gl_PointSize = clamp(uSize * aScale * (1.0 + uPulse * 0.36) * distScale, 2.0, 26.0);
         gl_Position = projectionMatrix * mvPos;
       }
     `,
@@ -1102,10 +1288,13 @@ export function createSoftSparkMaterial(
         vec2 c = gl_PointCoord - 0.5;
         float d = length(c) * 2.0;
         if (d > 1.0) discard;
-        float core = exp(-d * d * 7.0);
-        float halo = pow(1.0 - d, 2.2) * 0.55;
-        vec3 col = mix(uColor, vec3(1.0, 0.99, 0.96), core * 0.72);
-        float alpha = (core + halo) * uOpacity * clamp(0.6 + vScale * 0.4, 0.4, 1.2);
+        float core = exp(-d * d * 18.0);
+        float crossX = exp(-abs(c.y) * 26.0) * exp(-abs(c.x) * 6.5) * 0.52;
+        float crossY = exp(-abs(c.x) * 26.0) * exp(-abs(c.y) * 6.5) * 0.52;
+        float halo = pow(1.0 - d, 3.0) * 0.34;
+        float star = core + crossX + crossY + halo;
+        vec3 col = mix(uColor, vec3(1.0, 0.99, 0.95), clamp(core * 0.85 + (crossX + crossY) * 0.45, 0.0, 1.0));
+        float alpha = star * uOpacity * clamp(0.65 + vScale * 0.35, 0.4, 1.15);
         if (alpha <= 0.002) discard;
         gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
       }

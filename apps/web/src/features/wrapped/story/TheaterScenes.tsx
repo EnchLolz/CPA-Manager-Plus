@@ -1847,6 +1847,8 @@ export interface EnsemblePolyphonySceneProps {
   climaxEntryNonce: number;
   slowMo: boolean;
   reducedMotion: boolean;
+  hoveredModel: string | null;
+  onHoverModel: (modelName: string | null) => void;
   onReplaySlow: () => void;
   onNormalSpeed: () => void;
 }
@@ -1857,356 +1859,191 @@ export function EnsemblePolyphonyScene({
   climaxEntryNonce,
   slowMo,
   reducedMotion,
+  hoveredModel,
+  onHoverModel,
   onReplaySlow,
   onNormalSpeed,
 }: EnsemblePolyphonySceneProps) {
   const { t, i18n } = useTranslation();
-  const [sweepFrac, setSweepFrac] = useState<number>(reducedMotion ? 1 : 0);
-  const [hoveredLaneId, setHoveredLaneId] = useState<number | null>(null);
-  const sweepRafRef = useRef<number | null>(null);
+  const [displayPeak, setDisplayPeak] = useState<number>(
+    reducedMotion || climaxBloomed ? model.peakConcurrency : 1
+  );
+  const countRafRef = useRef<number | null>(null);
 
-  const ensemble = useMemo(() => {
-    const winStart = model.burstWindowStartMs;
-    const winEnd = model.burstWindowEndMs;
-    const winMs = Math.max(1000, winEnd - winStart);
-    const peakFrac =
-      winStart > 0 && model.peakConcurrencyAtMs >= winStart && model.peakConcurrencyAtMs <= winEnd
-        ? (model.peakConcurrencyAtMs - winStart) / winMs
-        : 0.5;
-
-    const lanes = model.burstTracks.map((tr, idx) => {
-      const start = Math.max(0, Math.min(0.995, tr.offsetMs / winMs));
-      const end = Math.max(start + 0.008, Math.min(1, (tr.offsetMs + tr.durationMs) / winMs));
-      return {
-        id: idx,
-        lane: tr.lane,
-        start,
-        end,
-        durationSec: Math.max(0.1, tr.durationMs / 1000),
-        model: tr.model,
-        activeAtPeak: tr.activeAtPeak,
-        failed: tr.failed,
-      };
-    });
-
-    const laneCount = Math.max(1, model.burstLaneCount);
-    const peakTracks = lanes.filter((l) => l.activeAtPeak);
+  const castModels = useMemo(() => {
+    const peakTracks = model.burstTracks.filter((tr) => tr.activeAtPeak);
+    const source = peakTracks.length > 0 ? peakTracks : model.burstTracks;
     const byModel = new Map<string, number>();
-    for (const tr of peakTracks.length > 0 ? peakTracks : lanes) {
+    for (const tr of source) {
       byModel.set(tr.model, (byModel.get(tr.model) ?? 0) + 1);
     }
-    const castModels = Array.from(byModel.entries())
+    return Array.from(byModel.entries())
       .map(([name, count]) => ({ name, count, brand: resolveModelBrand(name) }))
       .sort((a, b) => b.count - a.count)
       .slice(0, 5);
+  }, [model.burstTracks]);
 
-    return {
-      winMs,
-      peakFrac,
-      lanes,
-      laneCount,
-      castModels,
-      windowSeconds: Math.round(winMs / 1000),
-    };
-  }, [model]);
-
-  // Drive snappy playhead sweep synced to buildup -> climax peak (~1.45s normal, 2.6s slow replay)
+  // Crisp numeral count-up synchronized with the shockwave burst impact
   useEffect(() => {
-    if (reducedMotion) {
-      return undefined;
+    if (countRafRef.current !== null) {
+      window.cancelAnimationFrame(countRafRef.current);
+      countRafRef.current = null;
     }
-    if (sweepRafRef.current !== null) {
-      window.cancelAnimationFrame(sweepRafRef.current);
-      sweepRafRef.current = null;
+    if (!climaxBloomed) return undefined;
+    if (reducedMotion || model.peakConcurrency <= 1) {
+      const id = window.requestAnimationFrame(() => setDisplayPeak(model.peakConcurrency));
+      countRafRef.current = id;
+      return () => {
+        window.cancelAnimationFrame(id);
+        countRafRef.current = null;
+      };
     }
 
     const startTime = performance.now();
-    const toPeakMs = slowMo ? 2600 : 1450;
-    const afterPeakMs = slowMo ? 2400 : 1150;
-    const peakF = Math.max(0.12, Math.min(0.88, ensemble.peakFrac));
-
+    const durMs = slowMo ? 780 : 420;
+    const target = Math.max(1, model.peakConcurrency);
     const tick = (now: number) => {
-      const elapsed = now - startTime;
-      let frac: number;
-      if (elapsed <= toPeakMs) {
-        const p = elapsed / toPeakMs;
-        // Slight ease-in-out building into the exact peak chord
-        const eased = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
-        frac = eased * peakF;
+      const p = Math.min(1, (now - startTime) / durMs);
+      const eased = 1 - Math.pow(1 - p, 3);
+      setDisplayPeak(Math.max(1, Math.round(1 + (target - 1) * eased)));
+      if (p < 1) {
+        countRafRef.current = window.requestAnimationFrame(tick);
       } else {
-        const p = Math.min(1, (elapsed - toPeakMs) / afterPeakMs);
-        const eased = 1 - Math.pow(1 - p, 2);
-        frac = peakF + eased * (1 - peakF);
-      }
-      setSweepFrac(frac);
-      if (frac < 0.999) {
-        sweepRafRef.current = window.requestAnimationFrame(tick);
-      } else {
-        sweepRafRef.current = null;
+        countRafRef.current = null;
       }
     };
-
-    sweepRafRef.current = window.requestAnimationFrame(tick);
+    countRafRef.current = window.requestAnimationFrame(tick);
     return () => {
-      if (sweepRafRef.current !== null) {
-        window.cancelAnimationFrame(sweepRafRef.current);
-        sweepRafRef.current = null;
+      if (countRafRef.current !== null) {
+        window.cancelAnimationFrame(countRafRef.current);
+        countRafRef.current = null;
       }
     };
-  }, [climaxEntryNonce, ensemble.peakFrac, reducedMotion, slowMo]);
-
-  // If reducedMotion or Opus audio clock triggers bloom early, ensure sweep immediately reaches/crosses peak
-  const effectiveSweep = reducedMotion
-    ? 1
-    : climaxBloomed
-      ? Math.max(sweepFrac, ensemble.peakFrac + 0.01)
-      : sweepFrac;
-  const reachedPeak = climaxBloomed || effectiveSweep >= ensemble.peakFrac - 0.005;
-
-  // Live active count at current sweep position (or real observed peak once settled)
-  const liveActiveCount = useMemo(() => {
-    if (ensemble.lanes.length === 0) return model.peakConcurrency;
-    if (reachedPeak && effectiveSweep >= 0.95) return model.peakConcurrency;
-    let c = 0;
-    for (const lane of ensemble.lanes) {
-      if (lane.start <= effectiveSweep && lane.end >= effectiveSweep) c += 1;
-    }
-    return reachedPeak ? Math.max(c, model.peakConcurrency) : c;
-  }, [effectiveSweep, ensemble.lanes, model.peakConcurrency, reachedPeak]);
+  }, [climaxBloomed, climaxEntryNonce, model.peakConcurrency, reducedMotion, slowMo]);
 
   const peakClock = model.peakConcurrencyAtMs
     ? formatClockFromMsLocal(model.peakConcurrencyAtMs, model.timezone, i18n.language)
     : t('wrapped_story.scene_05_name');
 
-  const viewW = 960;
-  const viewH = 264;
-  const padX = 16;
-  const padY = 18;
-  const plotW = viewW - padX * 2;
-  const plotH = viewH - padY * 2;
-  const laneStep = plotH / Math.max(1, ensemble.laneCount);
-  const barStroke = Math.max(1.8, Math.min(4.2, laneStep * 0.56));
-  const peakX = padX + ensemble.peakFrac * plotW;
-  const sweepX = padX + effectiveSweep * plotW;
+  const minuteTotal = Math.max(
+    model.peakConcurrency,
+    model.burstStartedCount || model.burstOverlappingCount || model.burstTracks.length
+  );
+
+  const activePeakCount = climaxBloomed ? displayPeak : 1;
 
   return (
     <section
       className={styles.ensembleStage}
-      data-bloomed={reachedPeak ? 'true' : 'false'}
+      data-bloomed={climaxBloomed ? 'true' : 'false'}
+      data-reduced-motion={reducedMotion ? 'true' : 'false'}
       aria-label={t('wrapped_story.scene_05_name')}
     >
-      <div className={styles.ensembleHeader}>
+      {/* Top quiet timestamp kicker (mirrors Acts 01–04) */}
+      <header className={styles.ensembleHeader}>
         <span className={styles.ensembleTimestamp}>05 · {peakClock}</span>
-        <h1 className={styles.ensembleHeadline}>
-          {model.peakConcurrency > 1 ? (
-            <>
-              <span>{t('wrapped_story.ensemble_headline_prefix')}</span>
-              <span className={styles.ensemblePeakNum}>
-                {reachedPeak ? model.peakConcurrency : Math.max(1, liveActiveCount)}
-              </span>
-              <span>{t('wrapped_story.ensemble_headline_suffix')}</span>
-            </>
-          ) : (
-            t('wrapped_story.polyphony_serial_desc')
-          )}
-        </h1>
-      </div>
+      </header>
 
-      {/* Real Multi-Lane Horizontal Ensemble Timeline */}
-      {ensemble.lanes.length > 0 ? (
-        <div className={styles.ensembleBoard} onPointerLeave={() => setHoveredLaneId(null)}>
-          <div className={styles.ensembleBoardTop}>
-            <span className={styles.ensembleBoardMeta}>
-              {(() => {
-                const hl = hoveredLaneId !== null ? ensemble.lanes.find((l) => l.id === hoveredLaneId) : null;
-                if (hl) {
-                  return `${hl.model} · ${t('wrapped_story.ensemble_lane_duration', {
-                    sec: hl.durationSec.toFixed(1),
-                  })}${hl.activeAtPeak ? ` · ${t('wrapped_story.remember_peak_badge')}` : ''}`;
-                }
-                return t('wrapped_story.ensemble_window_meta', {
-                  seconds: ensemble.windowSeconds,
-                  total: model.burstOverlappingCount || ensemble.lanes.length,
-                });
-              })()}
-            </span>
-            <span className={styles.ensemblePeakTag} data-active={reachedPeak ? 'true' : 'false'}>
-              <span className={styles.semanticDot} data-color="rose" aria-hidden="true" />
-              <span>
-                {t('wrapped_story.ensemble_peak_tag', { peak: model.peakConcurrency })}
-              </span>
-            </span>
+      {/* Center singularity focal hero over the 3D silk starburst */}
+      <div className={styles.ensembleCenterHero}>
+        {!climaxBloomed ? (
+          <div className={styles.ensembleBuildBlock} key={`build-${climaxEntryNonce}`}>
+            <h1 className={styles.ensembleBuildTitle}>{t('wrapped_story.polyphony_building')}</h1>
+            <p className={styles.ensembleBuildSub}>{t('wrapped_story.polyphony_speed_note')}</p>
           </div>
+        ) : (
+          <div className={styles.ensembleBurstBlock} key={`burst-${climaxEntryNonce}`}>
+            <div className={styles.ensembleNumeralWrap}>
+              <h1 className={styles.ensembleMonumentNum} data-peak-number="true">
+                {activePeakCount}
+              </h1>
+            </div>
 
-          <svg
-            className={styles.ensembleSvg}
-            viewBox={`0 0 ${viewW} ${viewH}`}
-            role="img"
-            aria-label={t('wrapped_story.ensemble_aria', {
-              peak: model.peakConcurrency,
-              lanes: ensemble.lanes.length,
-            })}
-          >
-            {/* Subtle luminous peak corridor band around conductor line */}
-            <rect
-              x={Math.max(padX, peakX - 28)}
-              y={padY}
-              width={56}
-              height={plotH}
-              className={reachedPeak ? styles.peakCorridorActive : styles.peakCorridorWaiting}
-            />
+            <p className={styles.ensembleCaptionPill}>
+              {model.peakConcurrency > 1
+                ? t('wrapped_story.polyphony_peak_desc', {
+                    peak: model.peakConcurrency,
+                    started: minuteTotal.toLocaleString(i18n.language),
+                  })
+                : t('wrapped_story.polyphony_serial_desc')}
+            </p>
 
-            {/* Subtle horizontal lane rails */}
-            <line x1={padX} y1={padY} x2={viewW - padX} y2={padY} className={styles.laneFrameRule} />
-            <line
-              x1={padX}
-              y1={viewH - padY}
-              x2={viewW - padX}
-              y2={viewH - padY}
-              className={styles.laneFrameRule}
-            />
-            {[0.25, 0.5, 0.75].map((tick) => (
-              <line
-                key={tick}
-                x1={padX + tick * plotW}
-                y1={padY}
-                x2={padX + tick * plotW}
-                y2={viewH - padY}
-                className={styles.laneGridRule}
-              />
-            ))}
-
-            {/* Real Request Lanes */}
-            {ensemble.lanes.map((lane) => {
-              const y = padY + (lane.lane + 0.5) * laneStep;
-              const x1 = padX + lane.start * plotW;
-              const fullX2 = padX + lane.end * plotW;
-              const visibleX2 = Math.min(fullX2, sweepX);
-              const started = effectiveSweep >= lane.start;
-              const ignitedPeak = lane.activeAtPeak && reachedPeak;
-              const isHoveredLane = hoveredLaneId === lane.id;
-
-              return (
-                <g
-                  key={lane.id}
-                  className={styles.laneHitGroup}
-                  onPointerEnter={() => setHoveredLaneId(lane.id)}
-                >
-                  <line
-                    x1={x1}
-                    y1={y}
-                    x2={fullX2}
-                    y2={y}
-                    strokeWidth={Math.max(8, laneStep)}
-                    className={styles.laneHitArea}
-                  />
-                  <line
-                    x1={x1}
-                    y1={y}
-                    x2={fullX2}
-                    y2={y}
-                    strokeWidth={Math.max(1, barStroke * 0.45)}
-                    className={styles.laneGhost}
-                  />
-                  {started && visibleX2 > x1 + 0.5 && (
-                    <line
-                      x1={x1}
-                      y1={y}
-                      x2={visibleX2}
-                      y2={y}
-                      strokeWidth={
-                        isHoveredLane
-                          ? barStroke * 1.45
-                          : ignitedPeak
-                            ? barStroke
-                            : Math.max(1.4, barStroke * 0.72)
-                      }
-                      strokeLinecap="round"
-                      className={
-                        isHoveredLane
-                          ? styles.laneHovered
-                          : ignitedPeak
-                            ? styles.laneActiveRose
-                            : styles.laneContextBlue
-                      }
-                    />
-                  )}
-                  {ignitedPeak && (
-                    <circle
-                      cx={peakX}
-                      cy={y}
-                      r={Math.max(2.0, Math.min(3.4, laneStep * 0.36))}
-                      className={styles.lanePeakNode}
-                    />
-                  )}
-                </g>
-              );
-            })}
-
-            {/* Amber Conductor Line at Exact Real Peak Timestamp */}
-            <line
-              x1={peakX}
-              y1={4}
-              x2={peakX}
-              y2={viewH - 4}
-              className={reachedPeak ? styles.conductorPeakActive : styles.conductorPeakWaiting}
-            />
-            <circle cx={peakX} cy={6} r={3.5} className={styles.conductorHead} />
-
-            {/* Moving Playhead while sweeping */}
-            {effectiveSweep < 0.995 && (
-              <line
-                x1={sweepX}
-                y1={padY}
-                x2={sweepX}
-                y2={viewH - padY}
-                className={styles.sweepLine}
-              />
+            {castModels.length > 0 && (
+              <div
+                className={styles.ensembleCastRow}
+                aria-label={t('wrapped_story.polyphony_models_aria')}
+                onPointerLeave={() => onHoverModel(null)}
+              >
+                {castModels.map((item) => {
+                  const isActive = hoveredModel === item.name;
+                  return (
+                    <button
+                      key={item.name}
+                      type="button"
+                      className={styles.ensembleModelTag}
+                      data-polyphony-model={item.name}
+                      data-active={isActive ? 'true' : 'false'}
+                      onPointerEnter={() => onHoverModel(item.name)}
+                      onFocus={() => onHoverModel(item.name)}
+                      onBlur={() => onHoverModel(null)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onHoverModel(isActive ? null : item.name);
+                      }}
+                    >
+                      {item.brand.iconUrl && (
+                        <img
+                          src={item.brand.iconUrl}
+                          alt=""
+                          className={styles.ensembleBrandIcon}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className={styles.ensembleModelName}>{item.name}</span>
+                      <span className={styles.ensembleModelCount}>×{item.count}</span>
+                    </button>
+                  );
+                })}
+              </div>
             )}
-          </svg>
 
-          <div className={styles.ensembleAxis}>
-            <span>0s</span>
-            <span>{Math.round(ensemble.windowSeconds / 2)}s</span>
-            <span>{ensemble.windowSeconds}s</span>
-          </div>
-        </div>
-      ) : (
-        <div className={styles.ensembleFallback}>
-          <p className={styles.dayNoHourly}>{t('wrapped_story.ensemble_no_traces')}</p>
-        </div>
-      )}
+            <div className={styles.ensembleActions}>
+              <button
+                type="button"
+                className={styles.replayBtn}
+                data-polyphony-replay="true"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onHoverModel(null);
+                  onReplaySlow();
+                }}
+              >
+                <span aria-hidden="true">↻</span>
+                <span>{t('wrapped_story.polyphony_replay_slow')}</span>
+              </button>
+              {slowMo && (
+                <button
+                  type="button"
+                  className={styles.replayBtn}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onNormalSpeed();
+                  }}
+                >
+                  {t('wrapped_story.polyphony_normal_speed')}
+                </button>
+              )}
+            </div>
 
-      {/* Participating Real Models with Brand Icons + Replay Control */}
-      <div className={styles.ensembleFooter}>
-        {ensemble.castModels.length > 0 && (
-          <div className={styles.ensembleCastRow} aria-label={t('wrapped_story.polyphony_models_aria')}>
-            {ensemble.castModels.map((item) => (
-              <span key={item.name} className={styles.ensembleModelTag}>
-                {item.brand.iconUrl && (
-                  <img src={item.brand.iconUrl} alt="" className={styles.ensembleBrandIcon} aria-hidden="true" />
-                )}
-                <span className={styles.ensembleModelName}>{item.name}</span>
-                <span className={styles.ensembleModelCount}>×{item.count}</span>
-              </span>
-            ))}
+            {model.burstSampled && (
+              <span className={styles.sampledWhisper}>{t('wrapped_story.polyphony_sampled_note')}</span>
+            )}
           </div>
         )}
-
-        <div className={styles.ensembleActions}>
-          {model.burstSampled && (
-            <span className={styles.sampledWhisper}>{t('wrapped_story.polyphony_sampled_note')}</span>
-          )}
-          <button type="button" className={styles.replayBtn} onClick={onReplaySlow}>
-            {t('wrapped_story.polyphony_replay_slow')}
-          </button>
-          {slowMo && (
-            <button type="button" className={styles.replayBtn} onClick={onNormalSpeed}>
-              {t('wrapped_story.polyphony_normal_speed')}
-            </button>
-          )}
-        </div>
       </div>
+
+      {/* Bottom spacer keeps optical center balanced above transport bar */}
+      <div className={styles.ensembleBottomSpacer} aria-hidden="true" />
     </section>
   );
 }

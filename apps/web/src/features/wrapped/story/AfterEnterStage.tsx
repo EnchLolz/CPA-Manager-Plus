@@ -14,14 +14,17 @@ import {
   createOrbitalArcMaterial,
   createPrecisionLaserMaterial,
   createPrismBeamMaterial,
+  create3DSilkWaveMaterial,
   createRingStardustMaterial,
   createShockwaveRingMaterial,
   createSingularityCoreMaterial,
+  createSingularityFlashMaterial,
   createHorizonAxisMaterial,
   createSoftSparkMaterial,
   createSundialNeedleMaterial,
   createSupernovaCoreMaterial,
   createTheaterWashMaterial,
+  createWarpConvergeMaterial,
   createWarpStarfieldMaterial,
 } from './afterEnterShaders';
 import type {
@@ -89,6 +92,10 @@ export interface AfterEnterStageProps {
   sampleAudioEnergy?: (out: AudioEnergy) => AudioEnergy;
   /** True when Act 05 climax drop has exploded into the 3D Comet Supernova */
   climaxBloomed: boolean;
+  /** Act 05: incremented on each entry or replay to reset the inward warp buildup cleanly */
+  climaxEntryNonce?: number;
+  /** Act 05: optional hovered model filter highlighting its matching 3D silk streams */
+  polyphonyHoverModel?: string | null;
   /** True while user holds slow-motion on Act 05 */
   slowMo: boolean;
   /** Active collectible finish in Act 07 / 08 */
@@ -1539,87 +1546,271 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     }
 
     // =========================================================================
-    // ACT 05 (POLYPHONY): PURE OBSIDIAN REAL-MODEL 6-COLOR COMET SUPERNOVA
+    // ACT 05 (POLYPHONY): 3-STAGE OBSIDIAN SILK SINGULARITY SUPERNOVA
+    // Stage 1: Inward warp convergence -> Stage 2: Shockwave burst -> Stage 3: Living 3D silk crown
     // =========================================================================
     const burstGroup = new THREE.Group();
     scene3d.add(burstGroup);
 
-    const supernovaCoreGeo = track(new THREE.SphereGeometry(0.9, 32, 32));
-    const supernovaCoreMat = track(createSupernovaCoreMaterial());
+    const supernovaCoreGeo = track(new THREE.SphereGeometry(0.76, 32, 32));
+    const supernovaCoreMat = track(createSupernovaCoreMaterial(0x38bdf8));
     const supernovaCore = new THREE.Mesh(supernovaCoreGeo, supernovaCoreMat);
     burstGroup.add(supernovaCore);
 
-    const shockRings: Array<{ mesh: THREE.Mesh; mat: THREE.ShaderMaterial; delay: number }> = [];
-    const shockGeo = track(new THREE.PlaneGeometry(2.2, 2.2));
-    [CPAMP_PRISM.amber, CPAMP_PRISM.rose, CPAMP_PRISM.cyan].forEach((hex, idx) => {
-      const sMat = track(createShockwaveRingMaterial(hex));
-      const sMesh = new THREE.Mesh(shockGeo, sMat);
-      sMesh.visible = false;
-      burstGroup.add(sMesh);
-      shockRings.push({ mesh: sMesh, mat: sMat, delay: idx * 0.16 });
+    // Stage 1: 42 curved inward-rushing theme-blue & ice-white warp streaks flowing straight INTO the core
+    const warpStreakGroup = new THREE.Group();
+    burstGroup.add(warpStreakGroup);
+    const warpStreaks: Array<{ mat: THREE.ShaderMaterial }> = [];
+    const WARP_STREAK_COUNT = 42;
+    for (let i = 0; i < WARP_STREAK_COUNT; i++) {
+      const goldenAng = i * 2.399963229728653;
+      const phi = Math.acos(1 - (2 * (i + 0.5)) / WARP_STREAK_COUNT);
+      const dir = new THREE.Vector3(
+        Math.sin(phi) * Math.cos(goldenAng),
+        Math.cos(phi) * 0.72,
+        Math.sin(phi) * Math.sin(goldenAng)
+      ).normalize();
+      const tang = new THREE.Vector3(-dir.z, 0.22, dir.x).normalize();
+      const bend = (i % 2 === 0 ? 1 : -1) * (0.42 + hash01(i, 61) * 0.72);
+      const outerR = 8.4 + hash01(i, 62) * 3.8;
+      const wp0 = dir.clone().multiplyScalar(outerR);
+      const wp1 = dir.clone().multiplyScalar(outerR * 0.54).addScaledVector(tang, bend * 0.62);
+      const wp2 = dir.clone().multiplyScalar(1.65).addScaledVector(tang, bend * 0.26);
+      const wp3 = dir.clone().multiplyScalar(0.02);
+      const wCurve = new THREE.CatmullRomCurve3([wp0, wp1, wp2, wp3]);
+      const wGeo = track(new THREE.TubeGeometry(wCurve, 24, i % 3 === 0 ? 0.020 : 0.014, 5, false));
+      const wHex = i % 3 === 0 ? 0x38bdf8 : i % 3 === 1 ? 0x3b82f6 : 0x2563eb;
+      const wMat = track(createWarpConvergeMaterial(wHex, hash01(i, 63)));
+      warpStreakGroup.add(new THREE.Mesh(wGeo, wMat));
+      warpStreaks.push({ mat: wMat });
+    }
+
+    // Stage 2: High-impact anamorphic ignition flare + tri-axial 3D silk shockwaves + 32 light-speed ejecta rays
+    const flashGeo = track(new THREE.PlaneGeometry(14.0, 7.2));
+    const flashMat = track(createSingularityFlashMaterial(0x38bdf8));
+    const flashMesh = new THREE.Mesh(flashGeo, flashMat);
+    flashMesh.visible = false;
+    flashMesh.renderOrder = 4;
+    burstGroup.add(flashMesh);
+
+    const silkWaveGeo = track(new THREE.PlaneGeometry(2.2, 2.2));
+    const silkWaves: Array<{
+      mesh: THREE.Mesh;
+      mat: THREE.ShaderMaterial;
+      delay: number;
+      dur: number;
+      maxScale: number;
+      rot: [number, number, number];
+    }> = [];
+    (
+      [
+        { hex: 0x38bdf8, delay: 0.0, dur: 1.38, maxScale: 14.8, rot: [-1.14, 0.24, 0.16], seed: 0.15 },
+        { hex: 0x60a5fa, delay: 0.09, dur: 1.50, maxScale: 13.6, rot: [0.88, -0.62, -0.34], seed: 0.68 },
+        { hex: 0x2563eb, delay: 0.19, dur: 1.62, maxScale: 16.2, rot: [0.34, 1.02, 0.52], seed: 0.41 },
+      ] as const
+    ).forEach((spec) => {
+      const mat = track(create3DSilkWaveMaterial(spec.hex, spec.seed));
+      const mesh = new THREE.Mesh(silkWaveGeo, mat);
+      mesh.rotation.set(spec.rot[0], spec.rot[1], spec.rot[2]);
+      mesh.visible = false;
+      mesh.renderOrder = 3;
+      burstGroup.add(mesh);
+      silkWaves.push({
+        mesh,
+        mat,
+        delay: spec.delay,
+        dur: spec.dur,
+        maxScale: spec.maxScale,
+        rot: [spec.rot[0], spec.rot[1], spec.rot[2]],
+      });
     });
 
+    // 32 transient light-speed radial shock rays that blast out past the screen edges at t=0..0.68s
+    const speedRayGroup = new THREE.Group();
+    burstGroup.add(speedRayGroup);
+    const speedRays: Array<{ mesh: THREE.Mesh; mat: THREE.ShaderMaterial; delay: number; speed: number }> = [];
+    const SPEED_RAY_COUNT = 32;
+    for (let i = 0; i < SPEED_RAY_COUNT; i++) {
+      const ang = i * 2.399963229728653 + 0.4;
+      const phi = Math.acos(1 - (2 * (i + 0.5)) / SPEED_RAY_COUNT);
+      const rDir = new THREE.Vector3(
+        Math.sin(phi) * Math.cos(ang) * 1.32,
+        Math.cos(phi) * 0.84,
+        Math.min(0.45, Math.sin(phi) * Math.sin(ang) * 0.48)
+      ).normalize();
+      const rayCurve = new THREE.LineCurve3(
+        rDir.clone().multiplyScalar(0.18),
+        rDir.clone().multiplyScalar(11.5 + hash01(i, 81) * 4.5)
+      );
+      const rayGeo = track(new THREE.TubeGeometry(rayCurve, 8, i % 3 === 0 ? 0.018 : 0.011, 4, false));
+      const rayHex = i % 3 === 0 ? 0xe0f2fe : i % 2 === 0 ? 0x38bdf8 : 0x60a5fa;
+      const rayMat = track(createWarpConvergeMaterial(rayHex, hash01(i, 82)));
+      const rayMesh = new THREE.Mesh(rayGeo, rayMat);
+      rayMesh.visible = false;
+      speedRayGroup.add(rayMesh);
+      speedRays.push({
+        mesh: rayMesh,
+        mat: rayMat,
+        delay: hash01(i, 83) * 0.08,
+        speed: 1.55 + hash01(i, 84) * 0.65,
+      });
+    }
+
     interface BurstCometItem {
+      mesh: THREE.Mesh;
       mat: THREE.ShaderMaterial;
       headSprite: THREE.Points;
       headMat: THREE.ShaderMaterial;
       curve: THREE.CatmullRomCurve3;
       activeAtPeak: boolean;
+      modelName: string;
+      focusSmooth: number;
       delay: number;
     }
 
     const burstComets: BurstCometItem[] = [];
     const traces = initModel.burstTracks.slice(0, 72);
-    const burstCount = Math.max(24, traces.length);
+    const isSerialOnly = initModel.peakConcurrency <= 1;
+    const burstCount = isSerialOnly ? 10 : Math.max(24, Math.min(72, traces.length || initModel.peakConcurrency));
+    const themeRoyalSilk = new THREE.Color(0x2563eb);
+    const themeCyanSilk = new THREE.Color(0x38bdf8);
+    const themeAzureSilk = new THREE.Color(0x3b82f6);
+
+    // Distribute activeAtPeak streams on their own uniform 360° Fibonacci sphere
+    // so chronological sorting in burstTracks never clusters golden ribbons in one hemisphere.
+    const activeFlags = Array.from({ length: burstCount }, (_, i) => {
+      const tr = traces[i];
+      return isSerialOnly ? i === 0 : tr ? tr.activeAtPeak : i < Math.max(8, initModel.peakConcurrency);
+    });
+    const activeTotal = Math.max(1, activeFlags.filter(Boolean).length);
+    const contextTotal = Math.max(1, burstCount - activeTotal);
+    let activeOrdinal = 0;
+    let contextOrdinal = 0;
 
     for (let i = 0; i < burstCount; i++) {
       const trace = traces[i];
-      const activeAtPeak = trace ? trace.activeAtPeak : i < Math.max(8, initModel.peakConcurrency);
-      const goldenAngle = i * 2.399963229728653;
-      const phi = Math.acos(1 - (2 * (i + 0.5)) / burstCount);
+      const activeAtPeak = activeFlags[i];
+      const slotIdx = activeAtPeak ? activeOrdinal++ : contextOrdinal++;
+      const slotTotal = activeAtPeak ? activeTotal : contextTotal;
+      const goldenAngle = (slotIdx + (activeAtPeak ? 0 : 0.5)) * 2.399963229728653;
+      const phi = Math.acos(1 - (2 * (slotIdx + 0.5)) / slotTotal);
+      // Wide cinematic starburst spread — keep z restrained so no filament pokes into the camera lens
       const dir = new THREE.Vector3(
-        Math.sin(phi) * Math.cos(goldenAngle),
-        Math.cos(phi) * 0.85,
-        Math.sin(phi) * Math.sin(goldenAngle)
+        Math.sin(phi) * Math.cos(goldenAngle) * 1.24,
+        Math.cos(phi) * 0.76,
+        Math.min(0.46, Math.sin(phi) * Math.sin(goldenAngle) * 0.54)
       ).normalize();
 
-      const len = activeAtPeak ? 4.9 + hash01(i, 11) * 3.8 : 2.8 + hash01(i, 12) * 2.5;
-      const tangent = new THREE.Vector3(-dir.z, 0.25, dir.x).normalize();
+      const len = activeAtPeak ? 5.2 + hash01(i, 11) * 3.2 : 3.0 + hash01(i, 12) * 2.0;
+      const tangent = new THREE.Vector3(-dir.z, 0.24, dir.x).normalize();
       const bitangent = new THREE.Vector3().crossVectors(dir, tangent).normalize();
-      const swirl = (activeAtPeak ? 0.92 : 1.32) * (i % 2 === 0 ? 1 : -1);
+      const swirl = (activeAtPeak ? 1.05 : 1.38) * (i % 2 === 0 ? 1 : -1);
 
-      const p0 = dir.clone().multiplyScalar(0.18);
-      const p1 = dir.clone().multiplyScalar(len * 0.34).addScaledVector(tangent, swirl * 0.45);
-      const p2 = dir.clone().multiplyScalar(len * 0.72).addScaledVector(tangent, swirl * 0.72).addScaledVector(bitangent, swirl * 0.28);
-      const p3 = dir.clone().multiplyScalar(len).addScaledVector(tangent, swirl * 0.35);
+      // Start outside the soft r=0.58 center numeral sanctuary
+      const p0 = dir.clone().multiplyScalar(0.58);
+      const p1 = dir.clone().multiplyScalar(len * 0.34).addScaledVector(tangent, swirl * 0.52);
+      const p2 = dir
+        .clone()
+        .multiplyScalar(len * 0.72)
+        .addScaledVector(tangent, swirl * 0.86)
+        .addScaledVector(bitangent, swirl * 0.34);
+      const p3 = dir.clone().multiplyScalar(len).addScaledVector(tangent, swirl * 0.42);
 
       const curve = new THREE.CatmullRomCurve3([p0, p1, p2, p3]);
-      const tubeGeo = track(new THREE.TubeGeometry(curve, 24, activeAtPeak ? 0.026 : 0.014, 6, false));
+      const tubeGeo = track(new THREE.TubeGeometry(curve, 28, activeAtPeak ? 0.021 : 0.012, 6, false));
 
-      // Color each comet strictly by its REAL model color from burstTracks!
-      const colorHex = trace
-        ? new THREE.Color(trace.colorHex).getHex()
-        : CPAMP_SPECTRUM_HEX[i % CPAMP_SPECTRUM_HEX.length];
-      const mat = track(createCometRibbonMaterial(new THREE.Color(colorHex), activeAtPeak, hash01(i, 17)));
+      // Saturated CPAMP theme-blue silk palette (electric royal blue -> sky cyan)
+      const blueBase = i % 3 === 0 ? themeCyanSilk : i % 3 === 1 ? themeAzureSilk : themeRoyalSilk;
+      const ribbonCol = activeAtPeak
+        ? blueBase.clone().lerp(themeCyanSilk, hash01(i, 19) * 0.32)
+        : new THREE.Color(0x1d4ed8).lerp(themeRoyalSilk, 0.45);
+
+      const mat = track(createCometRibbonMaterial(ribbonCol, activeAtPeak, hash01(i, 17)));
       const mesh = new THREE.Mesh(tubeGeo, mat);
+      mesh.visible = false;
       burstGroup.add(mesh);
 
       const headGeo = track(new THREE.BufferGeometry());
       headGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([p3.x, p3.y, p3.z]), 3));
-      headGeo.setAttribute('aScale', new THREE.BufferAttribute(new Float32Array([activeAtPeak ? 1.2 : 0.72]), 1));
-      const headMat = track(createSoftSparkMaterial(colorHex, activeAtPeak ? 0.65 : 0.38, activeAtPeak ? 0.78 : 0.36));
+      headGeo.setAttribute('aScale', new THREE.BufferAttribute(new Float32Array([activeAtPeak ? 1.05 : 0.62]), 1));
+      const headMat = track(
+        createSoftSparkMaterial(ribbonCol.getHex(), activeAtPeak ? 0.52 : 0.32, activeAtPeak ? 0.82 : 0.36)
+      );
       const headSprite = new THREE.Points(headGeo, headMat);
+      headSprite.visible = false;
       burstGroup.add(headSprite);
 
       burstComets.push({
+        mesh,
         mat,
         headSprite,
         headMat,
         curve,
         activeAtPeak,
-        delay: (i % 14) * 0.022,
+        modelName: trace?.model ?? '',
+        focusSmooth: 1.0,
+        delay: (i % 14) * 0.024,
       });
     }
+
+    // Stage 2–3: 320 crisp 3D diamond micro-stardust sparks exploding in a spherical shock-shell
+    const BURST_DUST_COUNT = 320;
+    const burstDustDirs: Array<{
+      dx: number;
+      dy: number;
+      dz: number;
+      rShell: number;
+      rMax: number;
+      isShell: boolean;
+      phase: number;
+      speed: number;
+      baseAlpha: number;
+    }> = [];
+    const burstDustPosArr = new Float32Array(BURST_DUST_COUNT * 3);
+    const burstDustColArr = new Float32Array(BURST_DUST_COUNT * 3);
+    const burstDustSizeArr = new Float32Array(BURST_DUST_COUNT);
+    const burstDustAlphaArr = new Float32Array(BURST_DUST_COUNT);
+    const burstDustTmpCol = new THREE.Color();
+    for (let i = 0; i < BURST_DUST_COUNT; i++) {
+      const ang = i * 2.399963229728653;
+      const phi = Math.acos(1 - (2 * (i + 0.5)) / BURST_DUST_COUNT);
+      const isShell = i < 140;
+      const dx = Math.sin(phi) * Math.cos(ang) * (isShell ? 1.28 : 1.22);
+      const dy = Math.cos(phi) * (isShell ? 0.86 : 0.80);
+      const dz = Math.min(0.55, Math.sin(phi) * Math.sin(ang) * 0.68);
+      const rShell = 0.25 + hash01(i, 74) * 0.35;
+      const rMax = isShell ? 4.8 + hash01(i, 75) * 4.6 : 2.6 + hash01(i, 75) * 5.6;
+      burstDustDirs.push({
+        dx,
+        dy,
+        dz,
+        rShell,
+        rMax,
+        isShell,
+        phase: hash01(i, 76) * Math.PI * 2,
+        speed: 0.75 + hash01(i, 77) * 1.65,
+        baseAlpha: isShell ? 0.52 + hash01(i, 78) * 0.44 : 0.26 + hash01(i, 78) * 0.50,
+      });
+      burstDustPosArr[i * 3] = dx * rShell;
+      burstDustPosArr[i * 3 + 1] = dy * rShell;
+      burstDustPosArr[i * 3 + 2] = dz * rShell;
+      burstDustTmpCol.setHex(i % 4 === 0 ? 0xe0f2fe : i % 2 === 0 ? 0x38bdf8 : 0x60a5fa);
+      burstDustColArr[i * 3] = burstDustTmpCol.r;
+      burstDustColArr[i * 3 + 1] = burstDustTmpCol.g;
+      burstDustColArr[i * 3 + 2] = burstDustTmpCol.b;
+      burstDustSizeArr[i] = isShell ? 2.2 + hash01(i, 79) * 3.8 : 1.5 + hash01(i, 79) * 3.6;
+      burstDustAlphaArr[i] = 0;
+    }
+    const burstDustGeo = track(new THREE.BufferGeometry());
+    const burstDustPosAttr = new THREE.BufferAttribute(burstDustPosArr, 3);
+    const burstDustAlphaAttr = new THREE.BufferAttribute(burstDustAlphaArr, 1);
+    burstDustGeo.setAttribute('position', burstDustPosAttr);
+    burstDustGeo.setAttribute('aColor', new THREE.BufferAttribute(burstDustColArr, 3));
+    burstDustGeo.setAttribute('aSize', new THREE.BufferAttribute(burstDustSizeArr, 1));
+    burstDustGeo.setAttribute('aAlpha', burstDustAlphaAttr);
+    const burstDustMat = track(createRingStardustMaterial());
+    const burstDustPts = new THREE.Points(burstDustGeo, burstDustMat);
+    burstGroup.add(burstDustPts);
 
     // =========================================================================
     // ACT 06 (RECEIPT): CLEAN HORIZONTAL ATTRIBUTION LIGHT-RIBBONS
@@ -1740,7 +1931,9 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     let sundialAlpha = initScene === 'remember_day' ? 1 : 0;
     let prevSundialPulseNonce = propsRef.current.sundialPulseNonce ?? 0;
     let sundialPulseAge = 10;
-    let burstAlpha = 0;
+    let prevClimaxEntryNonce = propsRef.current.climaxEntryNonce ?? 0;
+    let warpConvergeAge = 0;
+    let burstAlpha = initScene === 'polyphony' ? 1 : 0;
     let receiptAlpha = initScene === 'receipt' ? 1 : 0;
     let horizonAlpha = isTheaterScene(initScene) ? 0 : 0.62;
     let attrRotZ = 0;
@@ -1853,6 +2046,17 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         sundialPulseAge = 0;
       }
 
+      // Act 05 climax entry / slow-mo replay reset
+      if ((cur.climaxEntryNonce ?? 0) !== prevClimaxEntryNonce) {
+        prevClimaxEntryNonce = cur.climaxEntryNonce ?? 0;
+        warpConvergeAge = 0;
+        burstAge = 0;
+        prevBloomed = false;
+        burstComets.forEach((bc) => {
+          bc.mat.uniforms.uProgress.value = 0.04;
+        });
+      }
+
       // Act 07 signature replay 8-band cascade trigger
       if ((cur.signaturePlayNonce ?? 0) !== prevSigNonce) {
         prevSigNonce = cur.signaturePlayNonce ?? 0;
@@ -1897,17 +2101,28 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
               ? Math.max(0, (now - scaleIntroStartMs) / 1000)
               : 10.0
           : 0;
+      const detonationSpike =
+        cur.scene === 'polyphony' && cur.climaxBloomed && !cur.reducedMotion && burstAge < 1.05
+          ? Math.exp(-burstAge * 4.8)
+          : 0;
+      const buildupPull =
+        cur.scene === 'polyphony' && !cur.climaxBloomed && !cur.reducedMotion
+          ? THREE.MathUtils.clamp(warpConvergeAge / 1.48, 0, 1)
+          : 0;
+
       if (bloomPass) {
-        const extraClimax = cur.scene === 'polyphony' && cur.climaxBloomed ? 0.06 : 0;
+        const extraClimax =
+          cur.scene === 'polyphony' && cur.climaxBloomed ? 0.08 + detonationSpike * 0.92 : 0;
         const extraCollapse = cur.scene === 'overture' ? collapseProgress * 0.03 : 0;
         const extraAudio = smoothAudio.bass * 0.06;
         const targetStrength = cur.reducedMotion
           ? Math.min(0.28, rig.bloomStrength)
           : rig.bloomStrength + extraClimax + extraCollapse + extraAudio;
-        bloomPass.strength += (targetStrength - bloomPass.strength) * camDamp;
+        const bloomDamp = detonationSpike > 0.2 ? Math.min(1, rawDt * 18) : camDamp;
+        bloomPass.strength += (targetStrength - bloomPass.strength) * bloomDamp;
       }
 
-      // Smooth cinematic camera glide
+      // Smooth cinematic camera glide + Act 05 dolly-zoom implosion & concussion recoil
       targetCamPos.set(...rig.pos);
       targetLookVec.set(...rig.look);
       let targetFov = rig.fov;
@@ -1924,23 +2139,41 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           targetCamPos.y += Math.cos(elapsed * 0.12) * 0.06;
         } else if (cur.scene === 'polyphony') {
           if (cur.climaxBloomed) {
-            const a = elapsed * 0.28;
-            const r = 11.2 - smoothAudio.bass * 0.42;
-            targetCamPos.set(Math.sin(a) * r, 1.6 + Math.sin(a * 0.65) * 1.0, Math.cos(a) * r);
-            targetLookVec.set(0, 0, 0);
+            const a = elapsed * 0.2 + smoothedYaw * 0.85;
+            const recoilPush = burstAge < 1.2 ? Math.sin(Math.min(1, burstAge / 0.11) * (Math.PI * 0.5)) * Math.exp(-burstAge * 3.2) * 1.85 : 0;
+            const r = 11.4 + recoilPush - smoothAudio.bass * 0.36;
+            // Damped high-frequency concussion micro-shake on exact drop impact (0..0.42s)
+            const shakeEnv = burstAge < 0.44 ? Math.exp(-burstAge * 8.8) * 0.18 : 0;
+            const shakeX = Math.sin(burstAge * 68.0) * shakeEnv;
+            const shakeY = Math.cos(burstAge * 54.0 + 1.1) * shakeEnv * 0.78;
+            targetCamPos.set(
+              Math.sin(a) * r + shakeX,
+              0.95 + Math.sin(a * 0.65) * 0.55 + smoothedPitch * 1.6 + shakeY,
+              Math.cos(a) * r
+            );
+            targetLookVec.set(shakeX * 0.35, -0.1 + shakeY * 0.35, 0);
+            // Dolly-zoom FOV punch: snaps wide open on detonation, breathes smoothly back
+            targetFov = rig.fov + detonationSpike * 13.5;
           } else {
-            targetCamPos.x = Math.sin(elapsed * 0.85) * 0.6;
-            targetCamPos.y = Math.cos(elapsed * 0.65) * 0.42;
+            // Calm, steady pre-drop approach (saves the big kinetic contrast for the detonation)
+            targetCamPos.set(
+              Math.sin(elapsed * 0.65) * 0.32,
+              0.35 + Math.cos(elapsed * 0.55) * 0.22,
+              THREE.MathUtils.lerp(13.4, 11.2, buildupPull)
+            );
+            targetLookVec.set(0, 0, 0);
           }
         } else if (cur.scene === 'after_enter') {
           targetCamPos.x += Math.sin(elapsed * 0.18) * 0.65;
         }
       }
-      camera.position.lerp(targetCamPos, camDamp);
-      currentLook.lerp(targetLookVec, camDamp);
+      const posDamp = detonationSpike > 0.25 ? Math.min(1, rawDt * 14) : camDamp;
+      camera.position.lerp(targetCamPos, posDamp);
+      currentLook.lerp(targetLookVec, posDamp);
       camera.lookAt(currentLook);
       if (Math.abs(camera.fov - targetFov) > 0.04) {
-        camera.fov += (targetFov - camera.fov) * camDamp;
+        const fovDamp = detonationSpike > 0.2 ? Math.min(1, rawDt * 16) : camDamp;
+        camera.fov += (targetFov - camera.fov) * fovDamp;
         camera.updateProjectionMatrix();
       }
 
@@ -1955,7 +2188,11 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       const targetStarOpacity =
         cur.scene === 'overture'
           ? THREE.MathUtils.lerp(0.36, 0.44, collapseProgress)
-          : cur.scene === 'first_light' || cur.scene === 'scale' || cur.scene === 'guess_lead' || cur.scene === 'remember_day'
+          : cur.scene === 'first_light' ||
+              cur.scene === 'scale' ||
+              cur.scene === 'guess_lead' ||
+              cur.scene === 'remember_day' ||
+              cur.scene === 'polyphony'
             ? 0.34
             : inTheater
               ? 0.13
@@ -1973,7 +2210,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       signalAttrAlpha += (0 - signalAttrAlpha) * fadeDamp;
       duelAlpha += ((cur.scene === 'guess_lead' ? 1 : 0) - duelAlpha) * fadeDamp;
       sundialAlpha += ((cur.scene === 'remember_day' ? 1 : 0) - sundialAlpha) * fadeDamp;
-      burstAlpha += (0 - burstAlpha) * fadeDamp;
+      burstAlpha += ((cur.scene === 'polyphony' ? 1 : 0) - burstAlpha) * fadeDamp;
       receiptAlpha += ((cur.scene === 'receipt' ? 1 : 0) - receiptAlpha) * fadeDamp;
       horizonAlpha += ((inTheater ? 0 : 0.56) - horizonAlpha) * fadeDamp;
 
@@ -2003,21 +2240,11 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           targetTheaterA.lerp(selectedWashColor.setHex(CPAMP_PRISM.amber), 0.24);
         }
       } else if (cur.scene === 'polyphony') {
-        const burstWin = Math.max(1, cur.model.burstWindowEndMs - cur.model.burstWindowStartMs);
-        const peakFrac =
-          cur.model.burstWindowStartMs > 0 && cur.model.peakConcurrencyAtMs > 0
-            ? Math.max(0.08, Math.min(0.92, (cur.model.peakConcurrencyAtMs - cur.model.burstWindowStartMs) / burstWin))
-            : 0.5;
-        targetSpotX = 0.15 + peakFrac * 0.7;
-        targetSpotY = 0.5;
-        targetConeMode = 2;
-        if (cur.climaxBloomed) {
-          targetTheaterA.setHex(CPAMP_PRISM.rose);
-          targetTheaterB.setHex(CPAMP_PRISM.amber);
-        } else {
-          targetTheaterA.setHex(CPAMP_PRISM.blue);
-          targetTheaterB.setHex(CPAMP_PRISM.rose);
-        }
+        targetSpotX = 0.5;
+        targetSpotY = 0.50;
+        targetConeMode = 3;
+        targetTheaterA.setHex(cur.climaxBloomed ? 0x38bdf8 : 0x2563eb);
+        targetTheaterB.setHex(0x1d4ed8);
       }
 
       const spotDamp = cur.reducedMotion ? 0.65 : 1 - Math.exp(-5.4 * rawDt);
@@ -2041,7 +2268,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         theaterWashMat.uniforms.uSpotX.value = spotX;
         theaterWashMat.uniforms.uSpotY.value = spotY;
         theaterWashMat.uniforms.uConeMode.value = coneMode;
-        theaterWashMat.uniforms.uBurst.value = 0;
+        theaterWashMat.uniforms.uBurst.value = detonationSpike * 0.85;
         theaterWashMat.uniforms.uAudio.value = smoothAudio.overall;
       }
 
@@ -2054,13 +2281,13 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
             : cur.scene === 'guess_lead' || (cur.scene === 'scale' && activeLens === 'reasoning')
               ? CPAMP_PRISM.violet
               : cur.scene === 'polyphony'
-                ? CPAMP_PRISM.rose
+                ? 0x38bdf8
                 : CPAMP_PRISM.blue
       );
 
-      // Update Warp Starfield + Horizon
+      // Update Warp Starfield + Horizon (spike starfield warp on Act 05 detonation!)
       starMat.uniforms.uTime.value = elapsed;
-      starMat.uniforms.uWarp.value = warpPulse;
+      starMat.uniforms.uWarp.value = Math.max(warpPulse, detonationSpike * 1.15);
       starMat.uniforms.uAudioHigh.value = smoothAudio.high;
       starMat.uniforms.uOpacity.value = starOpacity;
       stars.rotation.y = elapsed * 0.01 + smoothedYaw * 0.05;
@@ -2811,7 +3038,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       }
 
       // -----------------------------------------------------------------------
-      // ACT 05: PURE OBSIDIAN REAL-MODEL 6-COLOR COMET SUPERNOVA
+      // ACT 05: 3-STAGE OBSIDIAN SILK SINGULARITY SUPERNOVA
       // -----------------------------------------------------------------------
       burstGroup.visible = burstAlpha > 0.004;
       if (burstGroup.visible) {
@@ -2819,60 +3046,168 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           burstAge = 0;
         } else if (!cur.climaxBloomed) {
           burstAge = 0;
+          warpConvergeAge += dt;
         }
         prevBloomed = cur.climaxBloomed;
         if (cur.climaxBloomed) burstAge += dt;
 
         const bloomVal = cur.climaxBloomed ? 1.0 : 0.0;
-        burstGroup.rotation.y += dt * (cur.climaxBloomed ? 0.16 : 0.34);
-        burstGroup.scale.setScalar(0.86 + 0.14 * burstAlpha);
+        burstGroup.rotation.y += dt * (cur.climaxBloomed ? 0.12 : 0.28);
+        burstGroup.scale.setScalar(0.88 + 0.12 * burstAlpha);
 
+        // Stage 1: calm theme-blue silk streaks flowing smoothly into the charging core
+        const warpVisibleAlpha = cur.reducedMotion
+          ? 0
+          : cur.climaxBloomed
+            ? Math.max(0, 1 - burstAge / 0.26) * burstAlpha
+            : THREE.MathUtils.smoothstep(warpConvergeAge, 0, 0.25) * burstAlpha;
+        warpStreakGroup.visible = warpVisibleAlpha > 0.005;
+        if (warpStreakGroup.visible) {
+          warpStreaks.forEach((ws) => {
+            ws.mat.uniforms.uTime.value = elapsed * 1.15;
+            ws.mat.uniforms.uOpacity.value = warpVisibleAlpha * 0.86;
+          });
+        }
+
+        const chargePulse = cur.climaxBloomed ? 0 : buildupPull * 0.16;
+        const coreScale = cur.climaxBloomed
+          ? (0.64 + detonationSpike * 0.58) + smoothAudio.bass * 0.16
+          : (0.36 + chargePulse) + smoothAudio.bass * 0.16;
         supernovaCoreMat.uniforms.uTime.value = elapsed;
         supernovaCoreMat.uniforms.uBloom.value += (bloomVal - (supernovaCoreMat.uniforms.uBloom.value as number)) * camDamp;
-        supernovaCoreMat.uniforms.uAudio.value = smoothAudio.bass;
+        supernovaCoreMat.uniforms.uAudio.value = smoothAudio.bass + chargePulse * 1.4 + detonationSpike * 1.8;
         supernovaCoreMat.uniforms.uLayerAlpha.value = burstAlpha;
-        supernovaCore.scale.setScalar((cur.climaxBloomed ? 0.7 : 0.54) + smoothAudio.bass * 0.24);
+        supernovaCore.scale.setScalar(coreScale);
 
-        shockRings.forEach((sr) => {
-          const ringT = burstAge - sr.delay;
-          if (cur.climaxBloomed && !cur.reducedMotion && ringT > 0 && ringT < 1.8) {
-            const norm = ringT / 1.8;
-            const ease = 1 - Math.pow(1 - norm, 3);
-            sr.mesh.visible = true;
-            sr.mesh.lookAt(camera.position);
-            sr.mesh.scale.setScalar(0.7 + ease * 8.6);
-            sr.mat.uniforms.uOpacity.value = Math.pow(1 - norm, 1.8) * 0.55 * burstAlpha;
-            sr.mat.uniforms.uTime.value = elapsed;
+        // Stage 2: High-impact wide anamorphic star-flare ignition (peaks at 0.04s, dissolves by 0.72s)
+        if (cur.climaxBloomed && !cur.reducedMotion && burstAge >= 0 && burstAge < 0.72) {
+          const norm = burstAge / 0.72;
+          const rise = THREE.MathUtils.smoothstep(burstAge, 0, 0.036);
+          const fall = Math.pow(1 - norm, 2.0);
+          flashMesh.visible = true;
+          flashMesh.lookAt(camera.position);
+          flashMesh.scale.setScalar(0.95 + (1 - Math.pow(1 - norm, 3.2)) * 1.35);
+          flashMat.uniforms.uOpacity.value = rise * fall * 1.0 * burstAlpha;
+          flashMat.uniforms.uSpread.value = norm;
+        } else {
+          flashMesh.visible = false;
+        }
+
+        // Stage 2: Tri-axial 3D-tilted razor silk shockwaves sweeping across the full viewport
+        silkWaves.forEach((sw, idx) => {
+          const waveT = burstAge - sw.delay;
+          if (cur.climaxBloomed && !cur.reducedMotion && waveT > 0 && waveT < sw.dur) {
+            const norm = waveT / sw.dur;
+            const ease = 1 - Math.pow(1 - norm, 3.6);
+            sw.mesh.visible = true;
+            sw.mesh.rotation.set(
+              sw.rot[0] + norm * (idx === 0 ? 0.16 : idx === 1 ? -0.14 : 0.12),
+              sw.rot[1] + norm * (idx === 0 ? 0.24 : idx === 1 ? -0.20 : 0.18),
+              sw.rot[2]
+            );
+            sw.mesh.scale.setScalar(0.38 + ease * sw.maxScale);
+            sw.mat.uniforms.uOpacity.value = Math.pow(1 - norm, 1.35) * 0.90 * burstAlpha;
+            sw.mat.uniforms.uTime.value = elapsed;
           } else {
-            sr.mesh.visible = false;
+            sw.mesh.visible = false;
           }
         });
 
-        burstComets.forEach((bc) => {
-          let targetProgress = 0.16;
-          if (cur.climaxBloomed) {
-            if (cur.reducedMotion) {
-              targetProgress = 1.0;
+        // Stage 2: 32 light-speed radial shock rays blasting past the screen edges (t=0..0.68s)
+        const raysActive = cur.climaxBloomed && !cur.reducedMotion && burstAge >= 0 && burstAge < 0.76;
+        speedRayGroup.visible = raysActive;
+        if (raysActive) {
+          speedRays.forEach((sr) => {
+            const rt = burstAge - sr.delay;
+            if (rt > 0 && rt < 0.64) {
+              const rn = rt / 0.64;
+              sr.mesh.visible = true;
+              sr.mat.uniforms.uTime.value = rt * sr.speed;
+              sr.mat.uniforms.uOpacity.value = Math.sin(rn * Math.PI) * Math.pow(1 - rn, 0.85) * 0.95 * burstAlpha;
             } else {
-              const localT = Math.max(0, burstAge - bc.delay);
-              targetProgress = Math.min(1.0, 0.14 + (1 - Math.pow(1 - Math.min(1, localT / 1.15), 3)) * 0.86);
+              sr.mesh.visible = false;
             }
+          });
+        }
+
+        const hoverFilter = cur.polyphonyHoverModel ?? null;
+        const focusDamp = cur.reducedMotion ? 0.5 : 1 - Math.exp(-9.0 * rawDt);
+        burstComets.forEach((bc) => {
+          if (!cur.climaxBloomed) {
+            // Keep all outward starburst tubes completely hidden during Stage 1 convergence
+            // so zero stub cylinders protrude from the singularity sphere.
+            bc.mesh.visible = false;
+            bc.headSprite.visible = false;
+            bc.mat.uniforms.uProgress.value = 0.04;
+            bc.mat.uniforms.uLayerAlpha.value = 0;
+            bc.headMat.uniforms.uOpacity.value = 0;
+            return;
+          }
+
+          bc.mesh.visible = true;
+          bc.headSprite.visible = true;
+
+          let targetProgress = 1.0;
+          if (!cur.reducedMotion) {
+            const localT = Math.max(0, burstAge - bc.delay * 0.72);
+            targetProgress = Math.min(1.0, 0.04 + (1 - Math.pow(1 - Math.min(1, localT / 0.96), 3.6)) * 0.96);
           }
           const curProg = bc.mat.uniforms.uProgress.value as number;
-          const nextProg = curProg + (targetProgress - curProg) * (cur.reducedMotion ? 0.4 : 0.16);
+          const nextProg = curProg + (targetProgress - curProg) * (cur.reducedMotion ? 0.45 : 0.18);
+
+          const matchesHover = hoverFilter && bc.modelName === hoverFilter;
+          const targetFocus = hoverFilter ? (matchesHover ? 1.32 : 0.22) : 1.0;
+          bc.focusSmooth += (targetFocus - bc.focusSmooth) * focusDamp;
+
           bc.mat.uniforms.uProgress.value = nextProg;
           bc.mat.uniforms.uTime.value = elapsed;
           bc.mat.uniforms.uBloom.value = bloomVal;
           bc.mat.uniforms.uAudio.value = smoothAudio.overall;
+          bc.mat.uniforms.uFocus.value = bc.focusSmooth;
           bc.mat.uniforms.uLayerAlpha.value = burstAlpha;
 
           bc.curve.getPoint(Math.max(0.05, Math.min(1.0, nextProg)), headPt);
           const posAttr = bc.headSprite.geometry.attributes.position as THREE.BufferAttribute;
           posAttr.setXYZ(0, headPt.x, headPt.y, headPt.z);
           posAttr.needsUpdate = true;
-          bc.headMat.uniforms.uPulse.value = smoothAudio.high;
-          bc.headMat.uniforms.uOpacity.value = (bc.activeAtPeak ? 0.78 : 0.36) * burstAlpha;
+          bc.headMat.uniforms.uPulse.value = smoothAudio.high + (matchesHover ? 0.35 : 0);
+          bc.headMat.uniforms.uOpacity.value =
+            (bc.activeAtPeak ? 0.86 : 0.32) *
+            burstAlpha *
+            THREE.MathUtils.clamp(bc.focusSmooth, 0.18, 1.3);
         });
+
+        // Stage 2-3: 3D spherical diamond stardust shock-shell bursting outward & settling into living cosmos
+        burstDustMat.uniforms.uPixelRatio.value = renderer.getPixelRatio();
+        burstDustMat.uniforms.uLayerAlpha.value = burstAlpha;
+        const shellEase = cur.climaxBloomed
+          ? cur.reducedMotion
+            ? 1
+            : 1 - Math.pow(1 - Math.min(1, burstAge / 1.05), 4)
+          : 0;
+        const ambientEase = cur.climaxBloomed
+          ? cur.reducedMotion
+            ? 1
+            : 1 - Math.pow(1 - Math.min(1, burstAge / 1.55), 3)
+          : 0;
+        const shellSurgeBoost =
+          cur.climaxBloomed && !cur.reducedMotion && burstAge < 1.15
+            ? 1.0 + Math.pow(1 - burstAge / 1.15, 2) * 0.55
+            : 1.0;
+        for (let i = 0; i < burstDustDirs.length; i++) {
+          const bd = burstDustDirs[i];
+          const easeP = bd.isShell ? shellEase : ambientEase;
+          const rCur = THREE.MathUtils.lerp(bd.rShell, bd.rMax, easeP);
+          const drift = cur.reducedMotion ? 0 : Math.sin(elapsed * 0.42 + bd.phase) * 0.16;
+          burstDustPosArr[i * 3] = bd.dx * (rCur + drift);
+          burstDustPosArr[i * 3 + 1] = bd.dy * (rCur + drift * 0.7);
+          burstDustPosArr[i * 3 + 2] = bd.dz * (rCur + drift);
+          const twinkle = cur.reducedMotion ? 0.82 : 0.48 + 0.52 * Math.sin(elapsed * (1.2 + bd.speed) + bd.phase);
+          const boost = bd.isShell ? shellSurgeBoost : 1.0;
+          burstDustAlphaArr[i] = cur.climaxBloomed ? Math.min(1.0, bd.baseAlpha * twinkle * 0.90 * boost) : 0;
+        }
+        burstDustPosAttr.needsUpdate = true;
+        burstDustAlphaAttr.needsUpdate = true;
       }
 
       // -----------------------------------------------------------------------
