@@ -125,6 +125,8 @@ export interface AfterEnterStageProps {
   suspended?: boolean;
   /** Fired once right after the first painted frame so the page can fade WebGL in without a blank flash */
   onFirstFrameReady?: () => void;
+  /** Synchronous frame capture hook (renders current composer frame on demand without preserveDrawingBuffer overhead) */
+  captureWebglRef?: RefObject<(() => HTMLCanvasElement | null) | null>;
   className?: string;
 }
 
@@ -1332,6 +1334,19 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     const localRay = new THREE.Ray();
     const ringPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
     const localHit = new THREE.Vector3();
+    const captureWebglRef = propsRef.current.captureWebglRef;
+    if (captureWebglRef) {
+      captureWebglRef.current = () => {
+        if (!renderer) return null;
+        if (composer) {
+          composer.render();
+        } else {
+          renderer.render(scene3d, camera);
+        }
+        return renderer.domElement;
+      };
+    }
+
     const ringHitRef = propsRef.current.scaleRingHitRef;
     if (ringHitRef) {
       ringHitRef.current = (clientX, clientY) => {
@@ -4421,6 +4436,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       window.cancelAnimationFrame(rafId);
       window.removeEventListener('resize', handleResize);
       ro?.disconnect();
+      if (captureWebglRef) captureWebglRef.current = null;
       if (ringHitRef) ringHitRef.current = null;
       if (guessHitRef) guessHitRef.current = null;
       if (sundialHitRef) sundialHitRef.current = null;

@@ -1,7 +1,13 @@
-import type { AfterEnterModel, AfterEnterRoleId, AfterEnterSceneId, KeycapMaterialId } from './storyModel';
+import {
+  STAGE_MODEL_COLORS,
+  type AfterEnterModel,
+  type AfterEnterRoleId,
+  type AfterEnterSceneId,
+  type KeycapMaterialId,
+} from './storyModel';
 import { formatCompactTokens } from '../model/scenes';
 import { buildSilkCrestTopology } from './silkCrestGeometry';
-import { resolveClientBrand, resolveModelBrand } from './storyBrandIcons';
+import { cpampSymbolColor, resolveClientBrand, resolveModelBrand } from './storyBrandIcons';
 
 export type ExportArtifactKind = 'keycap_card' | 'receipt' | 'concert_poster' | 'scene_snapshot';
 export type PassLayoutKind = 'landscape' | 'portrait';
@@ -263,7 +269,8 @@ export async function preloadPassBrandIcons(
   model: AfterEnterModel
 ): Promise<Map<string, HTMLImageElement>> {
   const urls = new Set<string>();
-  for (const m of model.models.slice(0, 3)) {
+  if (cpampSymbolColor) urls.add(cpampSymbolColor);
+  for (const m of model.models.slice(0, 5)) {
     const u = resolveModelBrand(m.name).iconUrl;
     if (u) urls.add(u);
   }
@@ -1519,14 +1526,1100 @@ export function renderConcertPosterCanvas(
   renderObsidianPassCanvas(canvas, model, opts, 'landscape');
 }
 
+// ============================================================================
+// Bespoke Per-Act Cinema Still Renderer (Acts 00–07, 1920x1080 Obsidian Silk-Light)
+// ============================================================================
+
+function drawCpampHexMark(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  theme: MaterialTheme,
+  iconMap?: Map<string, HTMLImageElement>
+): void {
+  const brandImg = getCachedIcon(cpampSymbolColor, iconMap);
+  if (brandImg) {
+    const h = radius * 2;
+    const w = h * (brandImg.naturalWidth / Math.max(1, brandImg.naturalHeight));
+    ctx.save();
+    ctx.drawImage(brandImg, cx - w * 0.5, cy - h * 0.5, w, h);
+    ctx.restore();
+    return;
+  }
+  // Crisp vector hex fallback (e.g. headless test canvas without decoded SVG image)
+  ctx.save();
+  ctx.strokeStyle = theme.secondary;
+  ctx.lineWidth = Math.max(1.5, radius * 0.14);
+  ctx.beginPath();
+  for (let i = 0; i < 6; i += 1) {
+    const a = -Math.PI * 0.5 + (i * Math.PI) / 3;
+    const x = cx + Math.cos(a) * radius * 0.92;
+    const y = cy + Math.sin(a) * radius * 0.92;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.stroke();
+  ctx.fillStyle = theme.core;
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius * 0.24, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawActEditorialHeader(
+  ctx: CanvasRenderingContext2D,
+  W: number,
+  actIdx: number,
+  actTitle: string,
+  theme: MaterialTheme,
+  iconMap?: Map<string, HTMLImageElement>,
+  accentColor?: string
+): void {
+  const padX = 96;
+  const topY = 82;
+  ctx.save();
+  drawCpampHexMark(ctx, padX + 12, topY + 2, 12, theme, iconMap);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.font = '600 18px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.fillStyle = 'rgba(226, 232, 240, 0.86)';
+  ctx.fillText('CPAMP', padX + 34, topY + 2);
+
+  ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
+  ctx.fillText('·', padX + 104, topY + 2);
+
+  ctx.fillStyle = accentColor || theme.secondary;
+  ctx.fillText(`${String(actIdx).padStart(2, '0')} · ${actTitle}`, padX + 124, topY + 2);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = 'rgba(148, 163, 184, 0.56)';
+  ctx.font = '500 16px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.fillText(`ACT ${String(actIdx).padStart(2, '0')} / 08`, W - padX, topY + 2);
+  ctx.restore();
+}
+
+function drawActBrandColophonFooter(
+  ctx: CanvasRenderingContext2D,
+  W: number,
+  H: number,
+  year: number,
+  scopeLabel: string,
+  theme: MaterialTheme,
+  iconMap?: Map<string, HTMLImageElement>
+): void {
+  const padX = 96;
+  const footY = H - 72;
+  ctx.save();
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+  ctx.fillRect(padX, footY - 28, W - padX * 2, 1);
+
+  drawCpampHexMark(ctx, padX + 11, footY + 3, 11, theme, iconMap);
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.font = '600 16px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.fillStyle = 'rgba(241, 245, 249, 0.88)';
+  ctx.fillText('CPAMP', padX + 32, footY + 3);
+
+  ctx.font = '500 15px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.fillStyle = 'rgba(148, 163, 184, 0.62)';
+  ctx.fillText(`·  AFTER ENTER  ·  ${year}  ·  ${scopeLabel}`, padX + 102, footY + 3);
+
+  drawPrecisionBarcode(ctx, W - padX - 210, footY - 10, 210, 22, theme.bezelRgba(0.72));
+  ctx.restore();
+}
+
+function drawCelestialCompass(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  theme: MaterialTheme
+): void {
+  ctx.save();
+  // Ambient aura
+  const aura = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius * 1.45);
+  aura.addColorStop(0, theme.glowRgba(0.2));
+  aura.addColorStop(0.55, theme.secondaryRgba(0.06));
+  aura.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = aura;
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius * 1.45, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Outer faint ring
+  ctx.strokeStyle = theme.bezelRgba(0.18);
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // 72 precision ticks
+  for (let i = 0; i < 72; i += 1) {
+    const a = (i / 72) * Math.PI * 2 - Math.PI * 0.5;
+    const isCardinal = i % 18 === 0;
+    const isMajor = i % 6 === 0;
+    const len = isCardinal ? 14 : isMajor ? 9 : 5;
+    const r0 = radius - len;
+    ctx.strokeStyle = isCardinal
+      ? theme.secondaryRgba(0.78)
+      : isMajor
+        ? theme.bezelRgba(0.42)
+        : theme.bezelRgba(0.18);
+    ctx.lineWidth = isCardinal ? 1.8 : 1;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * r0, cy + Math.sin(a) * r0);
+    ctx.lineTo(cx + Math.cos(a) * radius, cy + Math.sin(a) * radius);
+    ctx.stroke();
+  }
+
+  // Inner dashed ring
+  ctx.strokeStyle = theme.secondaryRgba(0.26);
+  ctx.lineWidth = 1.1;
+  ctx.setLineDash([4, 7]);
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius * 0.72, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+function drawRoundedIconChip(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  iconUrl: string | null,
+  fallbackColor: string,
+  iconMap?: Map<string, HTMLImageElement>
+): void {
+  const img = getCachedIcon(iconUrl, iconMap);
+  if (img) {
+    ctx.save();
+    ctx.drawImage(img, x, y, size, size);
+    ctx.restore();
+    return;
+  }
+  ctx.save();
+  ctx.fillStyle = fallbackColor;
+  ctx.beginPath();
+  ctx.arc(x + size * 0.5, y + size * 0.5, size * 0.32, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function formatActClock(ms: number, isZh: boolean): string {
+  if (!ms || !Number.isFinite(ms)) return isZh ? '峰值时刻' : 'PEAK MOMENT';
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+export function renderSceneShareCardCanvas(
+  canvas: HTMLCanvasElement,
+  model: AfterEnterModel,
+  sceneId: AfterEnterSceneId,
+  opts: PublicShareOptions,
+  iconMap?: Map<string, HTMLImageElement>
+): void {
+  if (sceneId === 'after_enter') {
+    renderObsidianPassCanvas(canvas, model, opts, 'landscape', iconMap);
+    return;
+  }
+
+  const data = projectPublicShare(model, opts);
+  const theme = getMaterialTheme(data.keycapMaterial);
+  const isZh = opts.language.toLowerCase().startsWith('zh');
+  const W = 1920;
+  const H = 1080;
+
+  if (canvas.width !== W) canvas.width = W;
+  if (canvas.height !== H) canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  paintObsidianCardBackdrop(ctx, W, H, theme);
+
+  const actNamesZh: Record<AfterEnterSceneId, string> = {
+    overture: '开场',
+    first_light: '第一盏灯',
+    scale: '年度规模',
+    guess_lead: '年度主角',
+    remember_day: '那一天',
+    polyphony: '同时发生',
+    receipt: '年度小票',
+    identity: '年度信物',
+    after_enter: '回车之后',
+  };
+  const actNamesEn: Record<AfterEnterSceneId, string> = {
+    overture: 'OVERTURE',
+    first_light: 'FIRST LIGHT',
+    scale: 'ANNUAL SCALE',
+    guess_lead: 'THE LEAD',
+    remember_day: 'THAT DAY',
+    polyphony: 'SIMULTANEOUS',
+    receipt: 'OPTICAL LEDGER',
+    identity: 'ANNUAL CREST',
+    after_enter: 'AFTER ENTER',
+  };
+  const actTitle = isZh ? actNamesZh[sceneId] : actNamesEn[sceneId];
+  const scopeLabel = model.isInstanceScope
+    ? isZh
+      ? '全部汇总'
+      : 'INSTANCE'
+    : model.scopeLabel || (isZh ? '全部汇总' : 'INSTANCE');
+
+  if (sceneId === 'overture') {
+    drawActEditorialHeader(ctx, W, 0, actTitle, theme, iconMap);
+    const cx = W * 0.5;
+    const cy = H * 0.49;
+    drawCelestialCompass(ctx, cx, cy, 240, theme);
+    drawCpampHexMark(ctx, cx, cy - 20, 62, theme, iconMap);
+
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '600 22px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = 'rgba(241, 245, 249, 0.92)';
+    ctx.fillText(`— ${data.year} · CPAMP —`, cx, cy + 72);
+
+    ctx.font = '700 44px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(isZh ? '回车之后' : 'AFTER ENTER', cx, cy + 134);
+
+    ctx.font = '500 20px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.78)';
+    ctx.fillText(
+      isZh ? '这一年你与模型共同点亮的每一刻' : 'Every luminous moment co-authored with your models',
+      cx,
+      cy + 182
+    );
+
+    // 4 floating borderless constellation shards
+    const shards: Array<{ x: number; y: number; value: string; label: string; align: CanvasTextAlign }> = [
+      {
+        x: 240,
+        y: 340,
+        value: `${data.activeDays}${isZh ? ' 天' : ' d'}`,
+        label: isZh ? '点亮天数' : 'ACTIVE DAYS',
+        align: 'left',
+      },
+      {
+        x: W - 240,
+        y: 340,
+        value: data.totalTokensText || `${data.totalRequests.toLocaleString()}`,
+        label: data.totalTokensText
+          ? isZh
+            ? '年度吞吐'
+            : 'TOTAL TOKENS'
+          : isZh
+            ? '年度调用'
+            : 'TOTAL CALLS',
+        align: 'right',
+      },
+      {
+        x: 240,
+        y: 670,
+        value: `${data.peakConcurrency}×`,
+        label: isZh ? '峰值并发' : 'PEAK CONCURRENCY',
+        align: 'left',
+      },
+      {
+        x: W - 240,
+        y: 670,
+        value: data.roleTitle,
+        label: isZh ? '年度信物' : 'ANNUAL IDENTITY',
+        align: 'right',
+      },
+    ];
+    for (const s of shards) {
+      ctx.textAlign = s.align;
+      ctx.font = '700 40px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(fitTextEllipsis(ctx, s.value, 380), s.x, s.y);
+      ctx.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = theme.secondaryRgba(0.75);
+      ctx.fillText(s.label, s.x, s.y + 38);
+    }
+
+    // Bare floating brand icons along bottom arc if models allowed
+    if (data.models.length > 0) {
+      const icons = data.models.slice(0, 3);
+      const startX = cx - ((icons.length - 1) * 56) * 0.5;
+      icons.forEach((m, idx) => {
+        drawRoundedIconChip(
+          ctx,
+          startX + idx * 56 - 16,
+          cy + 224,
+          32,
+          m.iconUrl,
+          STAGE_MODEL_COLORS[idx % STAGE_MODEL_COLORS.length],
+          iconMap
+        );
+      });
+    }
+    ctx.restore();
+  } else if (sceneId === 'first_light') {
+    drawActEditorialHeader(ctx, W, 1, actTitle, theme, iconMap, '#38bdf8');
+    const heroText =
+      opts.includeDates && model.firstDate
+        ? formatDateShort(model.firstDate, isZh)
+        : `${data.year}`;
+
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 84px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(heroText, W * 0.5, 224);
+
+    ctx.font = '500 24px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(203, 213, 225, 0.84)';
+    ctx.fillText(
+      isZh
+        ? `${data.activeDays} 个活跃日  ·  最长连续 ${data.longestStreakDays} 天  ·  ${data.distinctModels} 款模型同行`
+        : `${data.activeDays} active days  ·  ${data.longestStreakDays}-day streak  ·  ${data.distinctModels} models`,
+      W * 0.5,
+      298
+    );
+
+    // 365-day silk star-mountain + mirror reflection
+    const chartLeft = 140;
+    const chartRight = W - 140;
+    const chartW = chartRight - chartLeft;
+    const baseY = 696;
+    const maxRise = 260;
+
+    // Build smooth 72-bucket profile from real cityTowers
+    const bins = new Array<number>(72).fill(0);
+    let peakBin = 0;
+    let peakBinVal = 0;
+    for (const pt of model.cityTowers) {
+      const idx = Math.min(71, Math.max(0, Math.floor((pt.dayIndex / 366) * 72)));
+      bins[idx] = Math.max(bins[idx], pt.heightNorm);
+      if (pt.isPeak || bins[idx] > peakBinVal) {
+        if (bins[idx] >= peakBinVal) {
+          peakBinVal = bins[idx];
+          peakBin = idx;
+        }
+      }
+    }
+
+    // Horizon line
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(chartLeft, baseY);
+    ctx.lineTo(chartRight, baseY);
+    ctx.stroke();
+
+    // Smooth ridge polygon + glow stroke
+    const pts = bins.map((v, i) => ({
+      x: chartLeft + (i / 71) * chartW,
+      y: baseY - Math.max(4, v * maxRise),
+    }));
+
+    const fillGrad = ctx.createLinearGradient(0, baseY - maxRise, 0, baseY);
+    fillGrad.addColorStop(0, 'rgba(56, 189, 248, 0.42)');
+    fillGrad.addColorStop(0.65, 'rgba(59, 130, 246, 0.14)');
+    fillGrad.addColorStop(1, 'rgba(59, 130, 246, 0)');
+
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, baseY);
+    for (let i = 0; i < pts.length; i += 1) {
+      const p = pts[i];
+      if (i === 0) ctx.lineTo(p.x, p.y);
+      else {
+        const prev = pts[i - 1];
+        const mx = (prev.x + p.x) * 0.5;
+        ctx.quadraticCurveTo(prev.x, prev.y, mx, (prev.y + p.y) * 0.5);
+      }
+    }
+    ctx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y);
+    ctx.lineTo(pts[pts.length - 1].x, baseY);
+    ctx.closePath();
+    ctx.fillStyle = fillGrad;
+    ctx.fill();
+
+    // Upper luminous silk ridge
+    const lineGrad = ctx.createLinearGradient(chartLeft, 0, chartRight, 0);
+    lineGrad.addColorStop(0, '#3b82f6');
+    lineGrad.addColorStop(0.5, '#38bdf8');
+    lineGrad.addColorStop(1, '#fbbf24');
+    ctx.strokeStyle = lineGrad;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      if (i === 0) ctx.moveTo(p.x, p.y);
+      else {
+        const prev = pts[i - 1];
+        ctx.quadraticCurveTo(prev.x, prev.y, (prev.x + p.x) * 0.5, (prev.y + p.y) * 0.5);
+      }
+    });
+    ctx.stroke();
+
+    // Mirror reflection below horizon
+    const reflGrad = ctx.createLinearGradient(0, baseY, 0, baseY + 120);
+    reflGrad.addColorStop(0, 'rgba(56, 189, 248, 0.16)');
+    reflGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, baseY);
+    pts.forEach((p) => {
+      const dy = (baseY - p.y) * 0.42;
+      ctx.lineTo(p.x, baseY + dy);
+    });
+    ctx.lineTo(pts[pts.length - 1].x, baseY);
+    ctx.closePath();
+    ctx.fillStyle = reflGrad;
+    ctx.fill();
+
+    // Peak star beacon
+    const peakPt = pts[peakBin] || pts[pts.length - 1];
+    drawDiamondFlare(ctx, peakPt.x, peakPt.y, 44, {
+      ...theme,
+      primary: '#f59e0b',
+      secondary: '#fcd34d',
+      core: '#fffbeb',
+      glowRgba: (a) => `rgba(245, 158, 11, ${a})`,
+      secondaryRgba: (a) => `rgba(252, 211, 77, ${a})`,
+      bezelRgba: (a) => `rgba(253, 230, 138, ${a})`,
+    });
+
+    // Month axis markers
+    ctx.font = '500 15px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
+    const months = ['JAN', 'MAR', 'MAY', 'JUL', 'SEP', 'NOV', 'DEC'];
+    months.forEach((mLabel, i) => {
+      const mx = chartLeft + (i / (months.length - 1)) * chartW;
+      ctx.textAlign = i === 0 ? 'left' : i === months.length - 1 ? 'right' : 'center';
+      ctx.fillText(mLabel, mx, baseY + 132);
+    });
+    ctx.restore();
+  } else if (sceneId === 'scale') {
+    drawActEditorialHeader(ctx, W, 2, actTitle, theme, iconMap, '#38bdf8');
+    const cx = W * 0.5;
+    const cy = 485;
+    const R = 250;
+
+    drawCelestialCompass(ctx, cx, cy, R + 42, theme);
+
+    // Segmented silk attribution ring
+    const total = Math.max(1, model.totalTokens);
+    const segs = [
+      { ratio: model.cacheReadTokens / total, color: '#34d399', label: isZh ? '缓存命中' : 'CACHE' },
+      { ratio: model.regularOutputTokens / total, color: '#38bdf8', label: isZh ? '常规输出' : 'OUTPUT' },
+      { ratio: model.reasoningTokens / total, color: '#a78bfa', label: isZh ? '深度思考' : 'REASONING' },
+      {
+        ratio: Math.max(
+          0.02,
+          (total - model.cacheReadTokens - model.regularOutputTokens - model.reasoningTokens) / total
+        ),
+        color: '#fbbf24',
+        label: isZh ? '直接输入' : 'INPUT',
+      },
+    ];
+    let angle = -Math.PI * 0.5;
+    ctx.save();
+    for (const s of segs) {
+      const span = Math.max(0.06, s.ratio * Math.PI * 2 - 0.04);
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 16;
+      ctx.lineCap = 'round';
+      ctx.shadowColor = s.color;
+      ctx.shadowBlur = 18;
+      ctx.beginPath();
+      ctx.arc(cx, cy, R, angle, angle + span);
+      ctx.stroke();
+      angle += s.ratio * Math.PI * 2;
+    }
+    ctx.shadowBlur = 0;
+
+    // Center hero metric
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const centerVal = data.totalTokensText || `${data.totalRequests.toLocaleString()}`;
+    const centerSub = data.totalTokensText
+      ? isZh
+        ? '年度总 Token 吞吐'
+        : 'ANNUAL TOTAL TOKENS'
+      : isZh
+        ? '年度总请求次数'
+        : 'ANNUAL REQUESTS';
+    ctx.font = '700 72px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(centerVal, cx, cy - 16);
+    ctx.font = '600 18px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.8)';
+    ctx.fillText(centerSub, cx, cy + 44);
+
+    if (data.cachePctText) {
+      ctx.font = '600 22px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+      ctx.fillStyle = '#34d399';
+      ctx.fillText(
+        isZh ? `缓存命中率 ${data.cachePctText}` : `Cache Hit ${data.cachePctText}`,
+        cx,
+        cy + 88
+      );
+    }
+
+    // Bottom 4-column telemetry row
+    const stats = [
+      {
+        label: isZh ? '活跃天数' : 'ACTIVE DAYS',
+        value: `${data.activeDays}${isZh ? ' 天' : ' d'}`,
+        color: '#38bdf8',
+      },
+      {
+        label: isZh ? '累计请求' : 'REQUESTS',
+        value: data.totalRequests.toLocaleString(),
+        color: '#a78bfa',
+      },
+      {
+        label: isZh ? '缓存命中率' : 'CACHE HIT',
+        value: data.cachePctText || `${Math.round(model.cacheHitRatio * 100)}%`,
+        color: '#34d399',
+      },
+      {
+        label: isZh ? '调用模型' : 'MODELS',
+        value: `${data.distinctModels}`,
+        color: '#fbbf24',
+      },
+    ];
+    const rowY = 865;
+    const colW = (W - 280) / 4;
+    stats.forEach((st, i) => {
+      const sx = 140 + colW * (i + 0.5);
+      ctx.font = '700 34px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(st.value, sx, rowY);
+      ctx.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = st.color;
+      ctx.fillText(st.label, sx, rowY + 34);
+    });
+    ctx.restore();
+  } else if (sceneId === 'guess_lead') {
+    drawActEditorialHeader(ctx, W, 3, actTitle, theme, iconMap, '#a78bfa');
+
+    // Left: 3D tilted triple-orbit gyroscope
+    const cx = 560;
+    const cy = 530;
+    ctx.save();
+    const orbitSpecs = [
+      { rx: 290, ry: 112, rot: -0.34, color: STAGE_MODEL_COLORS[0] },
+      { rx: 235, ry: 96, rot: 0.28, color: STAGE_MODEL_COLORS[1] },
+      { rx: 175, ry: 74, rot: -0.82, color: STAGE_MODEL_COLORS[2] },
+    ];
+    orbitSpecs.forEach((orb, idx) => {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(orb.rot);
+      ctx.strokeStyle = orb.color;
+      ctx.globalAlpha = idx === 0 ? 0.78 : 0.48;
+      ctx.lineWidth = idx === 0 ? 2.6 : 1.8;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, orb.rx, orb.ry, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      // Orbiting star node
+      const a = 0.55 + idx * 1.95;
+      const nx = Math.cos(a) * orb.rx;
+      const ny = Math.sin(a) * orb.ry;
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#ffffff';
+      ctx.shadowColor = orb.color;
+      ctx.shadowBlur = 18;
+      ctx.beginPath();
+      ctx.arc(nx, ny, idx === 0 ? 7 : 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+    drawDiamondFlare(ctx, cx, cy, 42, theme, 0.9);
+    ctx.restore();
+
+    // Right: Top 3 Model Roster (respecting includeModels allowlist)
+    const rightX = 980;
+    const rightW = W - rightX - 110;
+    ctx.save();
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 44px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(
+      data.models.length > 0
+        ? isZh
+          ? '这一年的主角阵容'
+          : 'THE LEAD CAST'
+        : isZh
+          ? `${data.distinctModels} 款模型协奏`
+          : `${data.distinctModels} MODELS IN ENSEMBLE`,
+      rightX,
+      250
+    );
+
+    if (data.models.length > 0) {
+      data.models.slice(0, 3).forEach((m, idx) => {
+        const cardY = 345 + idx * 172;
+        const cardH = 140;
+        const accent = STAGE_MODEL_COLORS[idx % STAGE_MODEL_COLORS.length];
+
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.56)';
+        ctx.strokeStyle = idx === 0 ? 'rgba(56, 189, 248, 0.45)' : 'rgba(255, 255, 255, 0.1)';
+        ctx.lineWidth = idx === 0 ? 1.6 : 1;
+        ctx.beginPath();
+        ctx.roundRect(rightX, cardY, rightW, cardH, 18);
+        ctx.fill();
+        ctx.stroke();
+
+        drawRoundedIconChip(ctx, rightX + 26, cardY + 34, 42, m.iconUrl, accent, iconMap);
+
+        ctx.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillStyle = accent;
+        ctx.fillText(`RANK 0${idx + 1}`, rightX + 86, cardY + 38);
+
+        ctx.font = '700 28px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(fitTextEllipsis(ctx, m.name, rightW - 220), rightX + 86, cardY + 74);
+
+        ctx.textAlign = 'right';
+        ctx.font = '700 32px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(`${Math.round(m.sharePct)}%`, rightX + rightW - 28, cardY + 62);
+        ctx.textAlign = 'left';
+
+        // Share bar
+        const barX = rightX + 86;
+        const barW = rightW - 116;
+        const barY = cardY + 108;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+        ctx.beginPath();
+        ctx.roundRect(barX, barY, barW, 6, 3);
+        ctx.fill();
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        ctx.roundRect(barX, barY, Math.max(12, barW * (Math.min(100, m.sharePct) / 100)), 6, 3);
+        ctx.fill();
+      });
+    } else {
+      ctx.font = '500 24px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+      ctx.fillStyle = 'rgba(203, 213, 225, 0.8)';
+      ctx.fillText(
+        isZh
+          ? '模型明细已按隐私设置隐藏，保留年度协奏轮廓。'
+          : 'Model names omitted per privacy allowlist.',
+        rightX,
+        355
+      );
+      ctx.font = '700 56px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+      ctx.fillStyle = theme.secondary;
+      ctx.fillText(`${data.distinctModels} ${isZh ? '款模型' : 'Models'}`, rightX, 465);
+    }
+    ctx.restore();
+  } else if (sceneId === 'remember_day') {
+    drawActEditorialHeader(ctx, W, 4, actTitle, theme, iconMap, '#fbbf24');
+    const heroDay =
+      opts.includeDates && model.peakDayDate
+        ? formatDateShort(model.peakDayDate, isZh)
+        : isZh
+          ? '年度峰值日'
+          : 'PEAK DAY';
+
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 80px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(heroDay, W * 0.5, 220);
+
+    const subParts: string[] = [];
+    if (data.peakDayTokensText) {
+      subParts.push(isZh ? `单日 ${data.peakDayTokensText}` : `${data.peakDayTokensText} tokens`);
+    }
+    if (data.peakVsRatioText) {
+      subParts.push(isZh ? `日均 ${data.peakVsRatioText}` : `${data.peakVsRatioText} daily avg`);
+    }
+    subParts.push(
+      isZh
+        ? `最热时段 ${String(model.peakDayHourPeak).padStart(2, '0')}:00`
+        : `Peak hour ${String(model.peakDayHourPeak).padStart(2, '0')}:00`
+    );
+    ctx.font = '500 24px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(253, 230, 138, 0.85)';
+    ctx.fillText(subParts.join('  ·  '), W * 0.5, 294);
+
+    // 24H vertical silk spires + mirror reflection
+    const hours =
+      model.hasPeakDayHourly && model.peakDayHourly.length === 24
+        ? model.peakDayHourly
+        : model.hourlyTotals.length === 24
+          ? model.hourlyTotals
+          : new Array<number>(24).fill(1);
+    const maxH = Math.max(1, ...hours);
+    const left = 180;
+    const right = W - 180;
+    const step = (right - left) / 23;
+    const baseY = 716;
+    const maxSpire = 290;
+
+    ctx.strokeStyle = 'rgba(253, 230, 138, 0.2)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(left - 24, baseY);
+    ctx.lineTo(right + 24, baseY);
+    ctx.stroke();
+
+    hours.forEach((val, h) => {
+      const x = left + h * step;
+      const norm = val / maxH;
+      const spireH = Math.max(12, norm * maxSpire);
+      const isPeakH = h === model.peakDayHourPeak;
+
+      const grad = ctx.createLinearGradient(x, baseY - spireH, x, baseY);
+      if (isPeakH) {
+        grad.addColorStop(0, '#fffbeb');
+        grad.addColorStop(0.35, '#fbbf24');
+        grad.addColorStop(1, 'rgba(245, 158, 11, 0.14)');
+      } else {
+        grad.addColorStop(0, '#38bdf8');
+        grad.addColorStop(0.55, 'rgba(59, 130, 246, 0.45)');
+        grad.addColorStop(1, 'rgba(59, 130, 246, 0.06)');
+      }
+      ctx.fillStyle = grad;
+      const bw = isPeakH ? 12 : 6;
+      ctx.beginPath();
+      ctx.roundRect(x - bw * 0.5, baseY - spireH, bw, spireH, bw * 0.5);
+      ctx.fill();
+
+      // Soft mirror reflection
+      const reflH = spireH * 0.36;
+      const rGrad = ctx.createLinearGradient(x, baseY, x, baseY + reflH);
+      rGrad.addColorStop(0, isPeakH ? 'rgba(251, 191, 36, 0.26)' : 'rgba(56, 189, 248, 0.16)');
+      rGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = rGrad;
+      ctx.fillRect(x - bw * 0.4, baseY + 2, bw * 0.8, reflH);
+
+      if (isPeakH) {
+        drawDiamondFlare(ctx, x, baseY - spireH, 42, {
+          ...theme,
+          primary: '#f59e0b',
+          secondary: '#fcd34d',
+          core: '#fffbeb',
+          glowRgba: (a) => `rgba(245, 158, 11, ${a})`,
+          secondaryRgba: (a) => `rgba(252, 211, 77, ${a})`,
+          bezelRgba: (a) => `rgba(253, 230, 138, ${a})`,
+        });
+      }
+
+      if (h % 3 === 0 || h === 23) {
+        ctx.font = `${isPeakH ? 600 : 500} 15px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        ctx.fillStyle = isPeakH ? '#fde68a' : 'rgba(148, 163, 184, 0.55)';
+        ctx.fillText(String(h).padStart(2, '0'), x, baseY + 124);
+      }
+    });
+    ctx.restore();
+  } else if (sceneId === 'polyphony') {
+    const peakClock = formatActClock(model.peakConcurrencyAtMs, isZh);
+    drawActEditorialHeader(ctx, W, 5, `${actTitle} · ${peakClock}`, theme, iconMap, '#38bdf8');
+
+    const cx = W * 0.5;
+    const cy = 505;
+    ctx.save();
+    // Theme-blue tri-axial 3D singularity ellipses
+    const rings = [
+      { rx: 380, ry: 120, rot: -0.26, color: '#3b82f6', alpha: 0.62 },
+      { rx: 330, ry: 108, rot: 0.34, color: '#38bdf8', alpha: 0.72 },
+      { rx: 280, ry: 95, rot: -0.94, color: '#93c5fd', alpha: 0.5 },
+    ];
+    for (const r of rings) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(r.rot);
+      ctx.strokeStyle = r.color;
+      ctx.globalAlpha = r.alpha;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, r.rx, r.ry, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Horizontal sapphire anamorphic flare blade
+    const blade = ctx.createLinearGradient(cx - 560, cy, cx + 560, cy);
+    blade.addColorStop(0, 'rgba(56, 189, 248, 0)');
+    blade.addColorStop(0.32, 'rgba(59, 130, 246, 0.22)');
+    blade.addColorStop(0.5, 'rgba(224, 242, 254, 0.85)');
+    blade.addColorStop(0.68, 'rgba(59, 130, 246, 0.22)');
+    blade.addColorStop(1, 'rgba(56, 189, 248, 0)');
+    ctx.fillStyle = blade;
+    ctx.fillRect(cx - 560, cy - 2.5, 1120, 5);
+
+    // Core bloom behind numeral
+    const halo = ctx.createRadialGradient(cx, cy, 0, cx, cy, 240);
+    halo.addColorStop(0, 'rgba(56, 189, 248, 0.36)');
+    halo.addColorStop(0.5, 'rgba(59, 130, 246, 0.14)');
+    halo.addColorStop(1, 'rgba(3, 5, 10, 0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 240, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Giant concurrency peak numeral
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 176px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = '#f8fafc';
+    ctx.shadowColor = 'rgba(56, 189, 248, 0.6)';
+    ctx.shadowBlur = 32;
+    ctx.fillText(`${data.peakConcurrency}`, cx, cy - 10);
+    ctx.shadowBlur = 0;
+
+    ctx.font = '600 26px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(226, 232, 240, 0.9)';
+    ctx.fillText(
+      isZh
+        ? `${data.peakConcurrency} 个请求在同一秒并肩奔跑`
+        : `${data.peakConcurrency} requests running in unison`,
+      cx,
+      cy + 124
+    );
+
+    ctx.font = '500 18px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.78)';
+    ctx.fillText(
+      isZh
+        ? `${data.distinctModels} 款模型  ·  ${data.totalRequests.toLocaleString()} 次全年请求  ·  ${data.activeDays} 个活跃日`
+        : `${data.distinctModels} models  ·  ${data.totalRequests.toLocaleString()} requests  ·  ${data.activeDays} active days`,
+      cx,
+      850
+    );
+    ctx.restore();
+  } else if (sceneId === 'receipt') {
+    drawActEditorialHeader(ctx, W, 6, actTitle, theme, iconMap, '#34d399');
+
+    // Centered Holographic Obsidian Optical Ledger Card
+    const cardW = 1120;
+    const cardH = 740;
+    const cardX = (W - cardW) * 0.5;
+    const cardY = 166;
+    ctx.save();
+    ctx.fillStyle = 'rgba(10, 16, 30, 0.88)';
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(cardX, cardY, cardW, cardH, 24);
+    ctx.fill();
+    ctx.stroke();
+
+    // Top laser emitter bar
+    const topBar = ctx.createLinearGradient(cardX + 180, cardY, cardX + cardW - 180, cardY);
+    topBar.addColorStop(0, 'rgba(56, 189, 248, 0)');
+    topBar.addColorStop(0.5, '#38bdf8');
+    topBar.addColorStop(1, 'rgba(56, 189, 248, 0)');
+    ctx.fillStyle = topBar;
+    ctx.fillRect(cardX + 180, cardY, cardW - 360, 3);
+
+    const innerX = cardX + 64;
+    const innerR = cardX + cardW - 64;
+
+    // Header inside ledger
+    drawCpampHexMark(ctx, innerX + 14, cardY + 56, 14, theme, iconMap);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.font = '600 18px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillText(`CPAMP OPTICAL LEDGER · ${data.year}`, innerX + 38, cardY + 56);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
+    ctx.fillText(data.receiptDept, innerR, cardY + 56);
+
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+    ctx.fillRect(innerX, cardY + 94, cardW - 128, 1);
+
+    // Primary Ledger Rows
+    const rows: Array<{ label: string; value: string; accent?: string }> = [
+      {
+        label: isZh ? '年度活跃' : 'ACTIVE DAYS',
+        value: `${data.activeDays}${isZh ? ' 天' : ' days'} · ${data.totalRequests.toLocaleString()} ${isZh ? '次调用' : 'calls'}`,
+      },
+      {
+        label: isZh ? '峰值并发' : 'PEAK CONCURRENCY',
+        value: `${data.peakConcurrency}×`,
+        accent: '#38bdf8',
+      },
+    ];
+    if (data.totalTokensText) {
+      rows.push({
+        label: isZh ? '年度吞吐' : 'TOTAL TOKENS',
+        value: data.totalTokensText,
+        accent: '#f8fafc',
+      });
+    }
+    if (data.cachePctText) {
+      rows.push({
+        label: isZh ? '缓存命中率' : 'CACHE EFFICIENCY',
+        value: data.cachePctText,
+        accent: '#34d399',
+      });
+    }
+    if (data.pricingText) {
+      rows.push({
+        label: isZh ? '估算费用' : 'ESTIMATED COST',
+        value: data.cacheSavingText
+          ? `${data.pricingText} (${isZh ? '缓存省下' : 'saved'} ${data.cacheSavingText})`
+          : data.pricingText,
+        accent: '#fbbf24',
+      });
+    }
+
+    rows.forEach((row, idx) => {
+      const ry = cardY + 148 + idx * 62;
+      ctx.textAlign = 'left';
+      ctx.font = '500 20px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.85)';
+      ctx.fillText(row.label, innerX, ry);
+
+      ctx.textAlign = 'right';
+      ctx.font = '700 24px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = row.accent || '#f8fafc';
+      ctx.fillText(row.value, innerR, ry);
+    });
+
+    // Top models section if allowed
+    const modTopY = cardY + 480;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+    ctx.fillRect(innerX, modTopY - 22, cardW - 128, 1);
+
+    if (data.models.length > 0) {
+      const colW = (cardW - 128) / Math.min(3, data.models.length);
+      data.models.slice(0, 3).forEach((m, i) => {
+        const mx = innerX + i * colW;
+        drawRoundedIconChip(
+          ctx,
+          mx,
+          modTopY + 6,
+          28,
+          m.iconUrl,
+          STAGE_MODEL_COLORS[i % STAGE_MODEL_COLORS.length],
+          iconMap
+        );
+        ctx.textAlign = 'left';
+        ctx.font = '600 18px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(fitTextEllipsis(ctx, m.name, colW - 44), mx + 38, modTopY + 16);
+        ctx.font = '500 15px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillStyle = STAGE_MODEL_COLORS[i % STAGE_MODEL_COLORS.length];
+        ctx.fillText(`${Math.round(m.sharePct)}%`, mx + 38, modTopY + 42);
+      });
+    } else {
+      ctx.textAlign = 'left';
+      ctx.font = '600 20px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText(`${data.roleTitle}  ·  ${data.receiptPunchline}`, innerX, modTopY + 24);
+    }
+
+    // Ledger bottom role stamp & barcode
+    ctx.textAlign = 'left';
+    ctx.font = '700 28px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(data.roleTitle, innerX, cardY + cardH - 86);
+    ctx.font = '500 17px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.78)';
+    ctx.fillText(fitTextEllipsis(ctx, data.receiptPunchline, 640), innerX, cardY + cardH - 48);
+    drawPrecisionBarcode(ctx, innerR - 220, cardY + cardH - 86, 220, 42, 'rgba(191, 219, 254, 0.76)');
+    ctx.restore();
+  } else {
+    // Act 07 · Identity — Left 3D Silk-Woven Crest + Right Editorial Dossier
+    drawActEditorialHeader(ctx, W, 7, actTitle, theme, iconMap);
+
+    const leftCx = 520;
+    const crestCy = 528;
+    drawCelestialCompass(ctx, leftCx, crestCy, 256, theme);
+    drawSilkCrestOnCanvas(ctx, leftCx, crestCy, 226, data.roleId, data.keycapMaterial);
+
+    const rightX = 910;
+    const rightW = W - rightX - 110;
+    ctx.save();
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+
+    ctx.font = '600 18px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = theme.secondary;
+    ctx.fillText(data.roleEnSubtitle.toUpperCase(), rightX, 272);
+
+    ctx.font = '700 66px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(fitTextEllipsis(ctx, data.roleTitle, rightW), rightX, 344);
+
+    ctx.font = '500 26px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(203, 213, 225, 0.88)';
+    ctx.fillText(fitTextEllipsis(ctx, data.roleTagline, rightW), rightX, 418);
+
+    // Circadian 8-band rhythm ruler
+    ctx.font = '600 15px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
+    ctx.fillText(
+      isZh
+        ? `24H 创作节律 · 最活跃 ${data.peakCircadianLabel}`
+        : `24H RHYTHM · PEAK ${data.peakCircadianLabel}`,
+      rightX,
+      504
+    );
+    drawCircadianMicroRuler(
+      ctx,
+      rightX,
+      528,
+      rightW,
+      126,
+      data.circadianIntensities,
+      data.peakCircadianBucket,
+      theme
+    );
+
+    // Sub-role pills & optional custom signature
+    if (data.subRoleTitles.length > 0) {
+      let px = rightX;
+      const py = 708;
+      ctx.font = '600 17px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+      for (const title of data.subRoleTitles.slice(0, 3)) {
+        const tw = ctx.measureText(title).width + 32;
+        if (px + tw > rightX + rightW) break;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.7)';
+        ctx.strokeStyle = theme.bezelRgba(0.28);
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.roundRect(px, py - 20, tw, 40, 20);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(226, 232, 240, 0.9)';
+        ctx.fillText(title, px + 16, py + 1);
+        px += tw + 12;
+      }
+    }
+
+    if (data.customTitle) {
+      ctx.font = '600 22px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = theme.bezelRgba(0.84);
+      ctx.fillText(fitTextEllipsis(ctx, `— ${data.customTitle}`, rightW), rightX, 788);
+    }
+    ctx.restore();
+  }
+
+  drawActBrandColophonFooter(ctx, W, H, data.year, scopeLabel, theme, iconMap);
+}
+
 export function renderArtifactToCanvas(
   canvas: HTMLCanvasElement,
   kind: ExportArtifactKind,
   model: AfterEnterModel,
   opts: PublicShareOptions,
-  _sceneId: AfterEnterSceneId
+  sceneId: AfterEnterSceneId
 ): void {
-  if (kind === 'concert_poster') {
+  if (kind === 'scene_snapshot') {
+    renderSceneShareCardCanvas(canvas, model, sceneId, opts);
+  } else if (kind === 'concert_poster') {
     renderObsidianPassCanvas(canvas, model, opts, 'landscape');
   } else {
     renderObsidianPassCanvas(canvas, model, opts, 'portrait');

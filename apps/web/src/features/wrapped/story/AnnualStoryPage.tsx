@@ -15,7 +15,14 @@ import {
   OvertureCastScene,
   PeakDayStageScene,
 } from './TheaterScenes';
-import type { PublicShareOptions } from './afterEnterExport';
+import {
+  downloadCanvasPng,
+  preloadPassBrandIcons,
+  renderSceneShareCardCanvas,
+  type PublicShareOptions,
+} from './afterEnterExport';
+import { captureLiveStoryStage } from './stageScreenshot';
+import { cpampSymbolColor } from './storyBrandIcons';
 import {
   isReelRecordingSupported,
   recordHighlightReelVideo,
@@ -78,10 +85,16 @@ export default function AnnualStoryPage() {
     return buildAfterEnterModel(snapshot.snapshot_id, snapshot.summary, snapshot.highlights ?? null);
   }, [snapshot]);
 
-  // Director Playback State
+  // Director Playback State (default manual flipping so viewers read each act at their own pace)
   const [sceneIndex, setSceneIndex] = useState(0);
-  const [autoPlay, setAutoPlay] = useState(true);
+  const [autoPlay, setAutoPlay] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const [actSavedNonce, setActSavedNonce] = useState(0);
+  const actSavedTimerRef = useRef<number | null>(null);
+  const actExportIconsRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const concertRootRef = useRef<HTMLDivElement | null>(null);
+  const stageScrimRef = useRef<HTMLDivElement | null>(null);
+  const captureWebglRef = useRef<(() => HTMLCanvasElement | null) | null>(null);
   const [audioMode, setAudioMode] = useState<AudioMode>('full');
   const [keycapPress, setKeycapPress] = useState(0);
   const [scaleLens, setScaleLens] = useState<ScaleLens>('total');
@@ -141,7 +154,11 @@ export default function AnnualStoryPage() {
   const [finaleFromIdentity, setFinaleFromIdentity] = useState(false);
   const [stageReady, setStageReady] = useState(false);
   const [revealedFromLoading, setRevealedFromLoading] = useState(false);
+  const [chromeReceded, setChromeReceded] = useState(false);
   const loadingStartMsRef = useRef<number | null>(null);
+  const chromeHoverCountRef = useRef(0);
+  const chromeFocusWithinRef = useRef(false);
+  const chromeIdleTimerRef = useRef<number | null>(null);
 
   const handleStageFirstFrame = useCallback(() => {
     setStageReady(true);
@@ -186,7 +203,100 @@ export default function AnnualStoryPage() {
   const replayTimerRef = useRef<number | null>(null);
 
   const currentScene: AfterEnterSceneId = AFTER_ENTER_SCENES[sceneIndex]?.id ?? 'overture';
+  const currentSceneMeta = AFTER_ENTER_SCENES[sceneIndex] ?? AFTER_ENTER_SCENES[0];
   const selectedDayHour = userSelectedDayHour ?? model?.peakDayHourPeak ?? 0;
+
+  const isAutoAdvancing =
+    Boolean(model?.hasData) &&
+    autoPlay &&
+    !isPaused &&
+    !finaleLightboxOpen &&
+    !showMemoryInput &&
+    sceneIndex > 0 &&
+    sceneIndex < AFTER_ENTER_SCENES.length - 1 &&
+    !(
+      currentScene === 'guess_lead' &&
+      (guessHoverModel !== null || (!guessedModel && (model?.ticketCandidates.length ?? 0) > 1))
+    ) &&
+    !(currentScene === 'first_light' && isFirstLightInteracting) &&
+    !(currentScene === 'scale' && (scalePreviewLens !== null || scaleLens !== 'total'));
+
+  const canAutoRecedeChrome =
+    Boolean(model?.hasData) &&
+    !loading &&
+    !isPaused &&
+    !finaleLightboxOpen &&
+    !showMemoryInput &&
+    !reducedMotion &&
+    currentScene !== 'after_enter';
+
+  useEffect(() => {
+    if (chromeIdleTimerRef.current !== null) {
+      window.clearTimeout(chromeIdleTimerRef.current);
+      chromeIdleTimerRef.current = null;
+    }
+    setChromeReceded(false);
+    if (!canAutoRecedeChrome) return undefined;
+
+    const scheduleIdle = () => {
+      if (chromeIdleTimerRef.current !== null) {
+        window.clearTimeout(chromeIdleTimerRef.current);
+      }
+      chromeIdleTimerRef.current = window.setTimeout(() => {
+        chromeIdleTimerRef.current = null;
+        if (chromeHoverCountRef.current === 0 && !chromeFocusWithinRef.current) {
+          setChromeReceded(true);
+        }
+      }, 3000);
+    };
+
+    const onActivity = () => {
+      setChromeReceded(false);
+      scheduleIdle();
+    };
+
+    scheduleIdle();
+    window.addEventListener('pointermove', onActivity, { passive: true });
+    window.addEventListener('pointerdown', onActivity, { passive: true });
+    window.addEventListener('keydown', onActivity, { passive: true });
+    window.addEventListener('touchstart', onActivity, { passive: true });
+    return () => {
+      if (chromeIdleTimerRef.current !== null) {
+        window.clearTimeout(chromeIdleTimerRef.current);
+        chromeIdleTimerRef.current = null;
+      }
+      window.removeEventListener('pointermove', onActivity);
+      window.removeEventListener('pointerdown', onActivity);
+      window.removeEventListener('keydown', onActivity);
+      window.removeEventListener('touchstart', onActivity);
+    };
+  }, [canAutoRecedeChrome, sceneIndex]);
+
+  const handleChromeMouseEnter = useCallback(() => {
+    chromeHoverCountRef.current += 1;
+    setChromeReceded(false);
+  }, []);
+
+  const handleChromeMouseLeave = useCallback(() => {
+    chromeHoverCountRef.current = Math.max(0, chromeHoverCountRef.current - 1);
+  }, []);
+
+  const handleChromeFocusCapture = useCallback((ev: React.FocusEvent<HTMLElement>) => {
+    const isKeyboardFocus =
+      ev.target instanceof Element &&
+      typeof ev.target.matches === 'function' &&
+      ev.target.matches(':focus-visible');
+    if (isKeyboardFocus) {
+      chromeFocusWithinRef.current = true;
+      setChromeReceded(false);
+    }
+  }, []);
+
+  const handleChromeBlurCapture = useCallback((ev: React.FocusEvent<HTMLElement>) => {
+    if (!ev.currentTarget.contains(ev.relatedTarget as Node | null)) {
+      chromeFocusWithinRef.current = false;
+    }
+  }, []);
 
   const resetInteractiveForScope = useCallback(() => {
     if (startTimerRef.current !== null) {
@@ -639,6 +749,68 @@ export default function AnnualStoryPage() {
     ]
   );
 
+  useEffect(() => {
+    if (!model?.hasData) return;
+    let active = true;
+    void preloadPassBrandIcons(model).then((map) => {
+      if (active) actExportIconsRef.current = map;
+    });
+    return () => {
+      active = false;
+    };
+  }, [model]);
+
+  useEffect(() => {
+    return () => {
+      if (actSavedTimerRef.current !== null) {
+        window.clearTimeout(actSavedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleSaveCurrentAct = useCallback(async () => {
+    if (!model || !model.hasData || !shareOptions) return;
+    const actNum = String(sceneIndex).padStart(2, '0');
+    const filename = `cpamp-${model.year}-act-${actNum}-${currentScene}.png`;
+
+    let canvas: HTMLCanvasElement | null = null;
+    const rootEl = concertRootRef.current;
+    const overlayEl = stageOverlayRef.current;
+    if (rootEl && overlayEl) {
+      try {
+        canvas = await captureLiveStoryStage({
+          rootEl,
+          overlayEl,
+          scrimEl: stageScrimRef.current,
+          captureWebgl: captureWebglRef.current,
+        });
+      } catch {
+        canvas = null;
+      }
+    }
+
+    if (!canvas) {
+      let icons = actExportIconsRef.current;
+      if (icons.size === 0) {
+        icons = await preloadPassBrandIcons(model);
+        actExportIconsRef.current = icons;
+      }
+      canvas = document.createElement('canvas');
+      renderSceneShareCardCanvas(canvas, model, currentScene, shareOptions, icons);
+    }
+
+    downloadCanvasPng(canvas, filename);
+    scoreRef.current?.playKeycapUp();
+    setActSavedNonce((n) => n + 1);
+    if (actSavedTimerRef.current !== null) {
+      window.clearTimeout(actSavedTimerRef.current);
+    }
+    actSavedTimerRef.current = window.setTimeout(() => {
+      actSavedTimerRef.current = null;
+      setActSavedNonce(0);
+    }, 1600);
+  }, [currentScene, model, sceneIndex, shareOptions]);
+
   const handleBackToReport = useCallback(() => {
     const qs = searchParams.toString();
     navigate(qs ? `/annual-review?${qs}` : '/annual-review');
@@ -710,6 +882,7 @@ export default function AnnualStoryPage() {
 
   return (
     <div
+      ref={concertRootRef}
       className={styles.concertRoot}
       data-story-scene={currentScene}
       data-reduced-motion={reducedMotion ? 'true' : 'false'}
@@ -771,6 +944,7 @@ export default function AnnualStoryPage() {
           reducedMotion={reducedMotion}
           suspended={finaleLightboxOpen || (currentScene === 'after_enter' && finaleReelActive)}
           onFirstFrameReady={handleStageFirstFrame}
+          captureWebglRef={captureWebglRef}
           className={`${styles.stageCanvas} ${
             stageReady ? styles.stageCanvasReady : ''
           } ${
@@ -778,11 +952,18 @@ export default function AnnualStoryPage() {
           }`}
         />
       )}
-      <div className={styles.stageScrim} aria-hidden="true" />
+      <div ref={stageScrimRef} className={styles.stageScrim} aria-hidden="true" />
       <div className={styles.grainLayer} aria-hidden="true" />
 
-      {/* Top Cinema Progress & Quiet Controls (progress track height reserved during loading to keep stage center 0px-locked) */}
-      <header className={styles.topBar}>
+      {/* Top Cinema HUD: Silk Hairline Timeline + Unified Obsidian Control Dock (height reserved during loading) */}
+      <header
+        className={styles.topBar}
+        data-chrome-receded={chromeReceded ? 'true' : 'false'}
+        onMouseEnter={handleChromeMouseEnter}
+        onMouseLeave={handleChromeMouseLeave}
+        onFocusCapture={handleChromeFocusCapture}
+        onBlurCapture={handleChromeBlurCapture}
+      >
         {(loading || (model && model.hasData)) && (
           <nav
             className={styles.progressTrack}
@@ -793,17 +974,34 @@ export default function AnnualStoryPage() {
             {AFTER_ENTER_SCENES.map((sc) => {
               const state =
                 sc.index < sceneIndex ? 'done' : sc.index === sceneIndex ? 'active' : 'upcoming';
+              const isActSweeping = state === 'active' && isAutoAdvancing && !reducedMotion;
+              const segLabel = `${String(sc.index).padStart(2, '0')} · ${t(sc.titleKey)}`;
+              const segDurationMs = Math.max(4000, Math.round(sc.durationSec * 1000));
               return (
                 <button
                   key={sc.id}
                   type="button"
                   className={styles.progressSeg}
                   data-state={state}
+                  data-sweeping={isActSweeping ? 'true' : 'false'}
                   tabIndex={loading && !model ? -1 : undefined}
-                  aria-label={`${String(sc.index).padStart(2, '0')} · ${t(sc.titleKey)}`}
+                  aria-label={segLabel}
                   aria-current={state === 'active' ? 'step' : undefined}
                   onClick={() => goToScene(sc.index)}
-                />
+                >
+                  <span className={styles.progressSegRail} aria-hidden="true">
+                    {state === 'active' && (
+                      <span
+                        key={`${sc.id}-${sceneIndex}-${isActSweeping ? 'auto' : 'static'}`}
+                        className={styles.progressSegFill}
+                        style={isActSweeping ? { animationDuration: `${segDurationMs}ms` } : undefined}
+                      />
+                    )}
+                  </span>
+                  <span className={styles.progressSegTip} aria-hidden="true">
+                    {segLabel}
+                  </span>
+                </button>
               );
             })}
           </nav>
@@ -812,45 +1010,73 @@ export default function AnnualStoryPage() {
         <div className={styles.topControls}>
           <div className={styles.topLeft}>
             <button type="button" className={styles.quietBtn} onClick={() => navigate(-1)}>
-              ← {t('wrapped_story.back')}
+              <span className={styles.quietArrow} aria-hidden="true">←</span>
+              <span>{t('wrapped_story.back')}</span>
             </button>
+            <span className={styles.topDivider} aria-hidden="true" />
             <span className={styles.scopeTitle}>
-              {year} · {model?.isInstanceScope ? t('wrapped_story.scope_instance') : model?.scopeLabel || t('wrapped_story.scope_instance')}
+              <img src={cpampSymbolColor} alt="" className={styles.scopeBrandHex} aria-hidden="true" />
+              <span className={styles.scopeBrandWord}>CPAMP</span>
+              <span className={styles.scopeMeta}>
+                · {year} · {model?.isInstanceScope ? t('wrapped_story.scope_instance') : model?.scopeLabel || t('wrapped_story.scope_instance')}
+              </span>
             </span>
           </div>
 
           <div className={styles.topRight}>
             {model && model.hasData && (
-              <>
+              <div className={styles.topControlDock} role="group" aria-label={t('wrapped_story.progress_aria')}>
                 <button
                   type="button"
-                  className={styles.audioChip}
+                  className={styles.dockBtn}
                   data-active={audioMode !== 'mute' ? 'true' : 'false'}
+                  data-audio-mode={audioMode}
                   onClick={cycleAudioMode}
                 >
-                  {audioMode === 'full'
-                    ? t('wrapped_story.audio_full')
-                    : audioMode === 'sfx'
-                      ? t('wrapped_story.audio_sfx')
-                      : t('wrapped_story.audio_mute')}
+                  <span className={styles.audioEq} data-mode={audioMode} aria-hidden="true">
+                    <span className={styles.audioEqBar} />
+                    <span className={styles.audioEqBar} />
+                    <span className={styles.audioEqBar} />
+                  </span>
+                  <span>
+                    {(audioMode === 'full'
+                      ? t('wrapped_story.audio_full')
+                      : audioMode === 'sfx'
+                        ? t('wrapped_story.audio_sfx')
+                        : t('wrapped_story.audio_mute')
+                    ).replace(/^[♫♪×🔇]\s*/u, '')}
+                  </span>
                 </button>
+
                 {sceneIndex > 0 && sceneIndex < AFTER_ENTER_SCENES.length - 1 && (
-                  <button type="button" className={styles.quietBtn} onClick={togglePause}>
-                    {isPaused ? t('wrapped_story.resume') : t('wrapped_story.pause')}
-                  </button>
+                  <>
+                    <span className={styles.dockSep} aria-hidden="true" />
+                    <button
+                      type="button"
+                      className={styles.dockBtn}
+                      data-active={isPaused ? 'true' : 'false'}
+                      onClick={togglePause}
+                    >
+                      <span className={styles.dockGlyph} aria-hidden="true">
+                        {isPaused ? '▶' : '❚❚'}
+                      </span>
+                      <span>{isPaused ? t('wrapped_story.resume') : t('wrapped_story.pause')}</span>
+                    </button>
+                  </>
                 )}
+
+                <span className={styles.dockSep} aria-hidden="true" />
                 <button
                   type="button"
-                  className={styles.quietBtn}
+                  className={styles.dockBtn}
+                  data-active={autoPlay ? 'true' : 'false'}
                   onClick={() => setAutoPlay((v) => !v)}
                 >
-                  {autoPlay ? t('wrapped_story.mode_auto') : t('wrapped_story.mode_manual')}
+                  <span className={styles.dockAutoDot} data-on={autoPlay ? 'true' : 'false'} aria-hidden="true" />
+                  <span>{autoPlay ? t('wrapped_story.mode_auto') : t('wrapped_story.mode_manual')}</span>
                 </button>
-              </>
+              </div>
             )}
-            <button type="button" className={styles.quietBtn} onClick={handleBackToReport}>
-              {t('wrapped_story.open_report')}
-            </button>
           </div>
         </div>
       </header>
@@ -1176,38 +1402,108 @@ export default function AnnualStoryPage() {
         </main>
       )}
 
-      {/* Bottom Transport Rail (height reserved during loading so Act 00 hex core stays 0px-locked) */}
+      {/* Bottom Centered Obsidian Cinema Transport Console (height reserved during loading so Act 00 hex core stays 0px-locked) */}
       {(loading || (model && model.hasData)) && (
         <footer
           className={styles.bottomBar}
           data-chrome-hidden={loading && !model ? 'true' : 'false'}
+          data-chrome-receded={chromeReceded ? 'true' : 'false'}
           aria-hidden={loading && !model ? true : undefined}
+          onMouseEnter={handleChromeMouseEnter}
+          onMouseLeave={handleChromeMouseLeave}
+          onFocusCapture={handleChromeFocusCapture}
+          onBlurCapture={handleChromeBlurCapture}
         >
-          <button
-            type="button"
-            className={styles.quietBtn}
-            tabIndex={loading && !model ? -1 : undefined}
-            disabled={(loading && !model) || sceneIndex === 0}
-            onClick={() => goToScene(sceneIndex - 1)}
-          >
-            ← {t('wrapped_story.prev_act')}
-          </button>
+          <div className={styles.transportPill}>
+            <button
+              type="button"
+              className={styles.transportBtn}
+              data-dir="prev"
+              tabIndex={loading && !model ? -1 : undefined}
+              disabled={(loading && !model) || sceneIndex === 0}
+              aria-label={t('wrapped_story.prev_act')}
+              onClick={() => goToScene(sceneIndex - 1)}
+            >
+              <span className={styles.transportArrow} aria-hidden="true">←</span>
+              <span className={styles.transportBtnLabel}>{t('wrapped_story.prev_act')}</span>
+            </button>
 
-          <span className={styles.stepCounter}>
-            {String(sceneIndex).padStart(2, '0')} / {String(AFTER_ENTER_SCENES.length - 1).padStart(2, '0')}
-          </span>
+            <span className={styles.dockSep} aria-hidden="true" />
 
-          <div className={styles.topRight}>
+            <div className={styles.transportCenter}>
+              <span className={styles.transportIndex}>
+                {String(sceneIndex).padStart(2, '0')}
+              </span>
+              <span className={styles.transportDot} aria-hidden="true">·</span>
+              <span className={styles.transportChapter}>{t(currentSceneMeta.titleKey)}</span>
+              <span className={styles.transportTotal}>
+                / {String(AFTER_ENTER_SCENES.length - 1).padStart(2, '0')}
+              </span>
+            </div>
+
+            <span className={styles.dockSep} aria-hidden="true" />
+
+            <button
+              type="button"
+              className={styles.transportBtn}
+              data-dir="next"
+              tabIndex={loading && !model ? -1 : undefined}
+              disabled={(loading && !model) || sceneIndex >= AFTER_ENTER_SCENES.length - 1}
+              aria-label={t('wrapped_story.next_act')}
+              onClick={() => goToScene(sceneIndex + 1)}
+            >
+              <span className={styles.transportBtnLabel}>{t('wrapped_story.next_act')}</span>
+              <span className={styles.transportArrow} aria-hidden="true">→</span>
+            </button>
+
             {sceneIndex < AFTER_ENTER_SCENES.length - 1 && (
-              <button
-                type="button"
-                className={styles.quietBtn}
-                tabIndex={loading && !model ? -1 : undefined}
-                disabled={loading && !model}
-                onClick={() => goToScene(sceneIndex + 1)}
-              >
-                {t('wrapped_story.next_act')} →
-              </button>
+              <>
+                <span className={styles.dockSep} aria-hidden="true" />
+                <button
+                  type="button"
+                  className={styles.transportSaveBtn}
+                  data-saved={actSavedNonce > 0 ? 'true' : 'false'}
+                  tabIndex={loading && !model ? -1 : undefined}
+                  disabled={(loading && !model) || !model?.hasData}
+                  aria-label={t('wrapped_story.save_this_act')}
+                  title={t('wrapped_story.save_this_act')}
+                  onClick={() => void handleSaveCurrentAct()}
+                >
+                  <svg
+                    className={styles.transportSaveIcon}
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    {actSavedNonce > 0 ? (
+                      <path
+                        d="M3.2 8.4L6.5 11.6L12.8 4.8"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    ) : (
+                      <>
+                        <path
+                          d="M8 2.5V10.2M8 10.2L4.8 7.1M8 10.2L11.2 7.1"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                        <path
+                          d="M3 12.8H13"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                        />
+                      </>
+                    )}
+                  </svg>
+                  <span className={styles.transportSaveLabel}>{t('wrapped_story.save_this_act')}</span>
+                </button>
+              </>
             )}
           </div>
         </footer>

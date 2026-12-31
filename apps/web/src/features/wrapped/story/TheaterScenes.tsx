@@ -35,6 +35,16 @@ import {
 } from './afterEnterReel';
 import styles from './TheaterScenes.module.scss';
 
+function ActBrandKickerPrefix() {
+  return (
+    <span className={styles.actBrandPrefix}>
+      <img src={cpampSymbolColor} alt="" className={styles.actBrandHex} aria-hidden="true" />
+      <span>CPAMP</span>
+      <span className={styles.actBrandSep} aria-hidden="true">·</span>
+    </span>
+  );
+}
+
 function formatMonthDayLocal(dateStr: string, lang: string): string {
   const parts = dateStr.split('-').map(Number);
   if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) return dateStr;
@@ -617,6 +627,7 @@ export function FirstLightStageScene({
       {/* Beat 1 (0.95s) & Beat 3 (4.25s): Sculptural Opening Header */}
       <header className={styles.firstLightHeader}>
         <span className={styles.firstLightKicker}>
+          <ActBrandKickerPrefix />
           01 · {t('wrapped_story.scene_01_name')}
         </span>
         <div className={styles.firstLightDateWrap}>
@@ -1020,7 +1031,10 @@ export function ContextScaleScene({
       }}
     >
       <div className={styles.scaleRingCenter}>
-        <span className={styles.scaleKicker}>02 · {t('wrapped_story.scene_02_name')}</span>
+        <span className={styles.scaleKicker}>
+          <ActBrandKickerPrefix />
+          02 · {t('wrapped_story.scene_02_name')}
+        </span>
         <button
           type="button"
           className={styles.scaleRingHeroBtn}
@@ -1288,7 +1302,10 @@ export function GuessLeadStageScene({
       </svg>
 
       <header className={styles.guessHeader}>
-        <span className={styles.scaleKicker}>03 · {t('wrapped_story.scene_03_name')}</span>
+        <span className={styles.scaleKicker}>
+          <ActBrandKickerPrefix />
+          03 · {t('wrapped_story.scene_03_name')}
+        </span>
         <h1 className={styles.guessTitle}>{titleText}</h1>
         {subtitleText && <p className={styles.guessSub}>{subtitleText}</p>}
       </header>
@@ -1716,7 +1733,10 @@ export function PeakDayStageScene({
 
       {/* Top Editorial Header (same breathing rhythm as Acts 02 & 03) */}
       <header className={styles.sundialHeader}>
-        <span className={styles.dayKicker}>04 · {t('wrapped_story.scene_04_name')}</span>
+        <span className={styles.dayKicker}>
+          <ActBrandKickerPrefix />
+          04 · {t('wrapped_story.scene_04_name')}
+        </span>
         <div className={styles.sundialTitleRow}>
           <h1 className={styles.sundialDateTitle}>{dateLabel}</h1>
           {model.peakVsOtherActiveRatio !== null && (
@@ -2040,7 +2060,10 @@ export function EnsemblePolyphonyScene({
     >
       {/* Top quiet timestamp kicker (mirrors Acts 01–04) */}
       <header className={styles.ensembleHeader}>
-        <span className={styles.ensembleTimestamp}>05 · {peakClock}</span>
+        <span className={styles.ensembleTimestamp}>
+          <ActBrandKickerPrefix />
+          05 · {peakClock}
+        </span>
       </header>
 
       {/* Center singularity focal hero over the 3D silk starburst */}
@@ -2969,6 +2992,7 @@ export function IdentityStageScene({
         <div className={styles.crestDossier} data-crest-dossier="true">
           <div ref={dossierHeadRef} className={styles.crestDossierHead}>
             <span className={styles.identityKicker}>
+              <ActBrandKickerPrefix />
               07 · {t('wrapped_story.scene_07_name')}
               {!isViewingPrimary ? ' · 副徽预览' : ''}
             </span>

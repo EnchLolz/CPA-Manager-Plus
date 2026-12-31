@@ -1233,7 +1233,31 @@
   pointer-events: auto;
 }
 
+.actBrandPrefix {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-right: 6px;
+  color: var(--story-ink-secondary);
+  opacity: 0.78;
+}
+
+.actBrandHex {
+  width: 11px;
+  height: 12px;
+  display: block;
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+
+.actBrandSep {
+  opacity: 0.55;
+}
+
 .firstLightKicker {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
   font-weight: 600;
@@ -1575,6 +1599,9 @@
 }
 
 .scaleKicker {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
   font-weight: 600;
@@ -1947,6 +1974,9 @@
 }
 
 .dayKicker {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
   font-weight: 600;
@@ -2402,6 +2432,9 @@
 }
 
 .ensembleTimestamp {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.22em;
@@ -4366,6 +4399,8 @@
 }
 
 .identityKicker {
+  display: inline-flex;
+  align-items: center;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.2em;

@@ -3,14 +3,17 @@ import type {
   AnalyticsWrappedHighlightsResponse,
   AnalyticsWrappedSummaryResponse,
 } from '@/services/api/usageService';
-import type { PublicShareOptions } from '../afterEnterExport';
+import {
+  renderSceneShareCardCanvas,
+  type PublicShareOptions,
+} from '../afterEnterExport';
 import {
   REEL_DURATION_SEC,
   REEL_HEIGHT,
   REEL_WIDTH,
   renderHighlightReelFrame,
 } from '../afterEnterReel';
-import { buildAfterEnterModel } from '../storyModel';
+import { AFTER_ENTER_SCENES, buildAfterEnterModel } from '../storyModel';
 
 function makeFixtureModel() {
   const summary: AnalyticsWrappedSummaryResponse = {
@@ -280,5 +283,46 @@ describe('afterEnterReel', () => {
       includeTokens: true,
     });
     expect(optedIn.texts.some((s) => s.includes('534.6'))).toBe(true);
+  });
+
+  it('renders bespoke 1920x1080 scene share cards for every act with CPAMP branding and allowlist privacy', () => {
+    const model = makeFixtureModel();
+    for (const scene of AFTER_ENTER_SCENES) {
+      const { ctx, texts } = makeMockCtx();
+      const canvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ctx,
+      } as unknown as HTMLCanvasElement;
+
+      renderSceneShareCardCanvas(canvas, model, scene.id, baseOpts);
+
+      expect(canvas.width).toBe(1920);
+      expect(canvas.height).toBe(1080);
+      expect(texts.some((s) => s.toUpperCase().includes('CPAMP'))).toBe(true);
+      expect(texts.some((s) => s.includes('gemini-4-neon-xhigh'))).toBe(false);
+      expect(texts.some((s) => s.includes('534.6'))).toBe(false);
+      expect(texts.some((s) => s.includes('18,799'))).toBe(false);
+      expect(texts.some((s) => s.includes('12月15日'))).toBe(false);
+    }
+
+    // Opted-in privacy fields appear cleanly on their respective scenes
+    const leadOptIn = makeMockCtx();
+    renderSceneShareCardCanvas(
+      { width: 0, height: 0, getContext: () => leadOptIn.ctx } as unknown as HTMLCanvasElement,
+      model,
+      'guess_lead',
+      { ...baseOpts, includeModels: true }
+    );
+    expect(leadOptIn.texts.some((s) => s.includes('gemini-4-neon-xhigh'))).toBe(true);
+
+    const dayOptIn = makeMockCtx();
+    renderSceneShareCardCanvas(
+      { width: 0, height: 0, getContext: () => dayOptIn.ctx } as unknown as HTMLCanvasElement,
+      model,
+      'remember_day',
+      { ...baseOpts, includeDates: true, includeTokens: true }
+    );
+    expect(dayOptIn.texts.some((s) => s.includes('12月15日'))).toBe(true);
   });
 });
