@@ -11480,6 +11480,60 @@ if [ "$#" -gt 0 ]; then
   shift
 fi
 
+_cpamp_should_dispatch_user_mode() {
+  local cmd="$1"
+  shift
+  local explicit_user_mode=0
+  local target_home="${home_dir}"
+  local arg prev_is_home=0
+  for arg in "$@"; do
+    if [ "${prev_is_home}" -eq 1 ]; then
+      target_home="${arg}"
+      prev_is_home=0
+      continue
+    fi
+    case "${arg}" in
+      --user-mode) explicit_user_mode=1 ;;
+      --home) prev_is_home=1 ;;
+      --home=*) target_home="${arg#--home=}" ;;
+    esac
+  done
+  if [ "${explicit_user_mode}" -eq 1 ]; then
+    return 0
+  fi
+  if [ "${cmd}" != "help" ] && [ "${cmd}" != "-h" ] && [ "${cmd}" != "--help" ] && [ "${cmd}" != "_check-bash-slot-state" ]; then
+    if [ -e "${target_home}/.cpamp-user-mode.json" ] || [ -L "${target_home}/.cpamp-user-mode.json" ] || \
+       [ -e "${target_home}/.cpamp-user-mode-instance" ] || [ -L "${target_home}/.cpamp-user-mode-instance" ]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+if _cpamp_should_dispatch_user_mode "${command}" "$@"; then
+  if [ "$(id -u)" -eq 0 ]; then
+    echo "[cpamp-user-mode] ERROR: Refusing to run user-mode operation as root (uid 0 / sudo). Run as the owning non-root user account." >&2
+    exit 1
+  fi
+  _user_mode_lib=""
+  for _candidate in \
+    "${script_dir}/bin/cpamp-user-mode.sh" \
+    "${script_dir}/cpamp-user-mode.sh"; do
+    if [ -f "${_candidate}" ] && [ ! -L "${_candidate}" ]; then
+      _user_mode_lib="${_candidate}"
+      break
+    fi
+  done
+  if [ -z "${_user_mode_lib}" ]; then
+    echo "Refusing user-mode operation: missing cpamp-user-mode.sh helper module." >&2
+    exit 1
+  fi
+  # shellcheck source=/dev/null
+  . "${_user_mode_lib}"
+  cpamp_user_mode_main "${command}" "$@"
+  exit $?
+fi
+
 case "${command}" in
   _check-bash-slot-state)
     _check_bash_slot_state "$@"

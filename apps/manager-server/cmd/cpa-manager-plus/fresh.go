@@ -74,6 +74,11 @@ func runFreshInitialize(ctx context.Context, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if cfg.IsLinuxUserExternal() {
+		if guardErr := verifyLinuxUserExternalDatabaseReadOnly(ctx, paths.Database); guardErr != nil {
+			return guardErr
+		}
+	}
 	opened, err := fresh.Open(ctx, paths, fresh.OpenOptions{Initialize: true, AdminKey: cfg.AdminKey, DataKey: cfg.DataKey})
 	if err != nil {
 		if classified, ok := fresh.ClassifyInitializeRefusal(ctx, paths.Database, err); ok {
@@ -338,8 +343,10 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	st := freshstore.New(opened.DB)
 	settings := setting.New(opened.DB, opened.Protector)
 	closeCtx, closeCancel := context.WithCancel(context.Background())
+	routingSvc := freshrouting.New(st, driver)
+	routingSvc.SetDeploymentProfile(cfg.DeploymentProfile)
 	a := &freshApplication{
-		cfg: cfg, store: st, authority: fresh.New(st), routing: freshrouting.New(st, driver),
+		cfg: cfg, store: st, authority: fresh.New(st), routing: routingSvc,
 		protector:       opened.Protector,
 		runtimeSettings: settings, runtimeJournal: newFreshRuntimeJournal(opened.DB),
 		rejection:   newExternalRejection(opened.DB),
@@ -774,7 +781,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	a.fixed = freshbootstrap.Handler{Authority: a.authority, Routing: a.routing, Current: a.current,
 		Shell: httpapi.BootstrapWebHandlerWithEdgeAuth(cfg.EdgeAuthSameOriginCookies), Strategy: http.HandlerFunc(a.fixedStrategy), Runtime: http.HandlerFunc(a.fixedRuntime),
 		Adoption: http.HandlerFunc(a.fixedAdoption), Artifact: http.HandlerFunc(a.fixedArtifact),
-		Upgrade: a.upgradeWizard}
+		Upgrade: a.upgradeWizard, DeploymentProfile: cfg.DeploymentProfile}
 	return a
 }
 
@@ -1659,6 +1666,10 @@ func (a *freshApplication) executeStrategy(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	if a.cfg.IsLinuxUserExternal() && request.Strategy != bootstrap.ConnectExternal {
+		writeFreshStrategyError(w, &freshstrategy.Blocker{Code: "strategy_not_supported_in_deployment_profile"})
+		return
+	}
 	// A valid Fresh claim session is the whole trust anchor of an adoption: the
 	// host operator who ran `initialize` alone holds this handoff, so an
 	// authenticated strategy request is the operator's own intent and needs no
@@ -1960,10 +1971,14 @@ func freshPublicOriginFromEnv() string {
 }
 
 func freshDriver(cfg config.Config) freshrouting.Driver {
+	controlToken := freshrouting.IngressControlTokenFromEnv()
+	if (cfg.IsLinuxUserExternal() || freshrouting.IngressControlTokenRequiredFromEnv()) && controlToken == "" {
+		return nil
+	}
 	driver, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{
 		IngressControlURL: strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_URL")),
 		PublicOrigin:      freshPublicOriginFromEnv(),
-		ControlToken:      freshrouting.IngressControlTokenFromEnv(),
+		ControlToken:      controlToken,
 	})
 	if err != nil {
 		return nil
@@ -1999,12 +2014,23 @@ func serveExistingFresh(ctx context.Context, cfg config.Config, paths sqliterepo
 	if err := validateFreshHostAuthority(cfg); err != nil {
 		return nil, err
 	}
+	if cfg.IsLinuxUserExternal() {
+		if err := verifyLinuxUserExternalDatabaseReadOnly(ctx, paths.Database); err != nil {
+			return nil, err
+		}
+	}
 	// H-2: Pre-engage process write hold & startup write freeze BEFORE
 	// fresh.Open runs SQLite migrations or startup reconciliation writes.
 	updatecheck.PreEngageActivationWriteHoldIfPending(paths.Database)
 	opened, err := fresh.Open(ctx, paths, fresh.OpenOptions{AdminKey: cfg.AdminKey, DataKey: cfg.DataKey})
 	if err != nil {
 		return nil, err
+	}
+	if cfg.IsLinuxUserExternal() {
+		if err := validateFreshOpForLinuxUserExternal(opened.Record.Operation); err != nil {
+			_ = opened.Close()
+			return nil, err
+		}
 	}
 	app := newFreshApplication(opened, cfg, freshDriver(cfg))
 	// Workers started by an in-process completion must use the host lifetime,

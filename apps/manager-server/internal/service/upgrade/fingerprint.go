@@ -63,8 +63,10 @@ type manifestEntry struct {
 // sourceFingerprint is the deterministic manifest of a source tree: relative
 // path, size and content digest of every data file, in lexical order.
 type sourceFingerprint struct {
-	Digest string
-	Bytes  int64
+	Digest         string
+	Bytes          int64
+	DatabaseSize   int64
+	DatabaseSHA256 string
 }
 
 // symlinkedSourceFile is one covered source file the shared file policy refused
@@ -106,6 +108,10 @@ type SourceTreeMetadata struct {
 // beforeIdentifySourceTreePass2 is a nil-by-default test hook invoked between
 // Pass 1 (entry enumeration) and Pass 2 (non-following identity/stamp reads).
 var beforeIdentifySourceTreePass2 func()
+
+// identifyChangeStamp reads the metadata change stamp for IdentifySourceTree.
+// Tests may override it to exercise filesystems without change timestamps.
+var identifyChangeStamp = copyinmarker.ChangeStamp
 
 func IdentifySourceTree(ctx context.Context, root string) (SourceTreeMetadata, error) {
 	if err := ctx.Err(); err != nil {
@@ -175,7 +181,7 @@ func IdentifySourceTree(ctx context.Context, root string) (SourceTreeMetadata, e
 			}
 			return SourceTreeMetadata{}, err
 		}
-		changeStamp, err := copyinmarker.ChangeStamp(fullPath)
+		changeStamp, err := identifyChangeStamp(fullPath)
 		if err != nil {
 			if errors.Is(err, copyinmarker.ErrSymlink) {
 				return SourceTreeMetadata{}, &symlinkedSourceFile{name: entry.relative}
@@ -279,7 +285,7 @@ func fingerprintSource(ctx context.Context, root string) (sourceFingerprint, err
 	sort.Slice(entries, func(i, j int) bool { return entries[i].relative < entries[j].relative })
 
 	manifest := sha256.New()
-	var total int64
+	var fingerprint sourceFingerprint
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return sourceFingerprint{}, err
@@ -311,10 +317,15 @@ func fingerprintSource(ctx context.Context, root string) (sourceFingerprint, err
 			return sourceFingerprint{}, err
 		}
 		if !entry.uncopied {
-			total += entry.size
+			fingerprint.Bytes += entry.size
+		}
+		if !entry.directory && entry.relative == databaseFileName {
+			fingerprint.DatabaseSize = entry.size
+			fingerprint.DatabaseSHA256 = content
 		}
 	}
-	return sourceFingerprint{Digest: hex.EncodeToString(manifest.Sum(nil)), Bytes: total}, nil
+	fingerprint.Digest = hex.EncodeToString(manifest.Sum(nil))
+	return fingerprint, nil
 }
 
 func collectArchiveEntries(ctx context.Context, root string, archivesRoot string) ([]manifestEntry, error) {

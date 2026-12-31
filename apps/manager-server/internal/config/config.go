@@ -53,6 +53,7 @@ type Config struct {
 	RuntimeTokenFile                   string
 	RuntimeDataDir                     string
 	RuntimeJournalPath                 string
+	DeploymentProfile                  string
 	PublicOrigin                       string
 	BackfillReaderSocket               string
 	CollectorMode                      string
@@ -223,6 +224,7 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 		RuntimeTokenFile:             strings.TrimSpace(os.Getenv("CPAMP_RUNTIME_TOKEN_FILE")),
 		RuntimeDataDir:               resolveRuntimeEnvPath(os.Getenv("CPAMP_RUNTIME_DATA_DIR")),
 		RuntimeJournalPath:           resolveRuntimeEnvPath(os.Getenv("CPAMP_RUNTIME_JOURNAL_PATH")),
+		DeploymentProfile:            strings.TrimSpace(os.Getenv("CPAMP_DEPLOYMENT_PROFILE")),
 		PublicOrigin:                 strings.TrimSpace(os.Getenv("CPAMP_PUBLIC_ORIGIN")),
 		BackfillReaderSocket:         strings.TrimSpace(os.Getenv("CPAMP_BACKFILL_READER_SOCKET")),
 		CollectorMode:                normalizeCollectorMode(env("USAGE_COLLECTOR_MODE", stringFallback(cfgFile.CollectorMode, "auto"))),
@@ -271,10 +273,24 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 	}, nil
 }
 
+// DeploymentProfileLinuxUserExternal marks an explicitly configured Linux
+// user-mode External-only deployment (Manager + Ingress without Runtime
+// Supervisor or managed CPA lifecycle).
+const DeploymentProfileLinuxUserExternal = "linux-user-external"
+
+// IsLinuxUserExternal reports whether this Manager process is explicitly
+// constrained to the Linux user-mode External-only deployment profile.
+func (c Config) IsLinuxUserExternal() bool {
+	return strings.EqualFold(strings.TrimSpace(c.DeploymentProfile), DeploymentProfileLinuxUserExternal)
+}
+
 // EmbeddedRuntimeConfigured reports only whether the private deployment
 // transport is wired. It does not read the token file or infer product desired
 // state from Runtime availability.
 func (c Config) EmbeddedRuntimeConfigured() bool {
+	if c.IsLinuxUserExternal() {
+		return false
+	}
 	return strings.TrimSpace(c.RuntimeURL) != "" && strings.TrimSpace(c.RuntimeTokenFile) != ""
 }
 

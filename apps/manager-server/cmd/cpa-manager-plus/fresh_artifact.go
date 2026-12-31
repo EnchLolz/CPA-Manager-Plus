@@ -113,5 +113,11 @@ func (a *freshApplication) artifactRuntime(op bootstrap.FreshOperation) artifact
 }
 
 func (a *freshApplication) runtimeArtifact(w http.ResponseWriter, r *http.Request, op bootstrap.FreshOperation, resource string) {
+	if a.cfg.IsLinuxUserExternal() {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		writeFreshJSON(w, freshArtifactErrorResponse{Code: "runtime_artifact_unsupported_in_deployment_profile"})
+		return
+	}
 	artifactproxy.ServeResource(w, r, a.artifactRuntime(op), resource)
 }

@@ -42,5 +42,8 @@ func runLauncherEntrypointWindows(args []string, environ []string) error {
 	if opts.Mode == LauncherModeDocker {
 		return errors.New("docker mode is only supported on linux")
 	}
+	if opts.Mode == LauncherModeNativeUser {
+		return errors.New("native-user mode is only supported on linux")
+	}
 	return runNativeLauncherWindows(opts, args, environ)
 }

@@ -37,6 +37,7 @@ export type MonitoringCenterUiState = {
   selectedModel: string;
   selectedChannel: string;
   selectedApiKeyHash: string;
+  selectedApiKeyHashes?: string[];
   selectedHeaderTraceId: string;
   selectedStatus: MonitoringCenterStatusFilter;
   apiKeyPageSize: number;
@@ -84,6 +85,18 @@ const normalizeString = (value: unknown, fallback = ''): string =>
 const normalizeSelectValue = (value: unknown): string => {
   const normalized = normalizeString(value, 'all').trim();
   return normalized || 'all';
+};
+
+export const normalizeMonitoringApiKeyHashes = (values: unknown): string[] => {
+  if (!Array.isArray(values)) return [];
+  return Array.from(
+    new Set(
+      values
+        .filter((value): value is string => typeof value === 'string')
+        .map((value) => value.trim().toLowerCase())
+        .filter((value) => Boolean(value) && value !== 'all' && value !== '__no_matching_api_key_id__')
+    )
+  );
 };
 
 const normalizePageSize = (
@@ -140,6 +153,14 @@ export const normalizeMonitoringCenterUiState = (value: unknown): MonitoringCent
       resolvedTimeRange = DEFAULT_MONITORING_TIME_RANGE;
     }
   }
+  const selectedApiKeyHashes = normalizeMonitoringApiKeyHashes(record.selectedApiKeyHashes);
+  const normalizedPrimaryHash = normalizeSelectValue(record.selectedApiKeyHash);
+  const selectedApiKeyHash =
+    normalizedPrimaryHash === '__no_matching_api_key_id__'
+      ? 'all'
+      : selectedApiKeyHashes.length > 0
+        ? selectedApiKeyHashes[0]
+        : normalizedPrimaryHash;
   return {
     activeDataTab: normalizeMonitoringDataTab(record.activeDataTab),
     timeRange: resolvedTimeRange,
@@ -151,7 +172,8 @@ export const normalizeMonitoringCenterUiState = (value: unknown): MonitoringCent
     selectedProvider: normalizeSelectValue(record.selectedProvider),
     selectedModel: normalizeSelectValue(record.selectedModel),
     selectedChannel: normalizeSelectValue(record.selectedChannel),
-    selectedApiKeyHash: normalizeSelectValue(record.selectedApiKeyHash),
+    selectedApiKeyHash,
+    ...(selectedApiKeyHashes.length > 0 ? { selectedApiKeyHashes } : {}),
     // Trace IDs are high-cardinality diagnostics. Keep URL-driven exact filters
     // supported at runtime, but do not persist hidden trace filters across visits.
     selectedHeaderTraceId: defaults.selectedHeaderTraceId,

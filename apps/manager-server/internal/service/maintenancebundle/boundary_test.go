@@ -568,6 +568,59 @@ func TestBoundarySQLiteURIWithSpecialNames(t *testing.T) {
 	}
 }
 
+func TestBoundaryReadbackRejectsCorruptStaging(t *testing.T) {
+	for _, operation := range []string{"create", "restore"} {
+		for _, when := range []string{"copy", "after-sync"} {
+			t.Run(operation+"/"+when, func(t *testing.T) {
+				ctx := context.Background()
+				l, root, lock := fixture(t)
+				dest := filepath.Join(root, "result")
+				corrupt := func(path string) {
+					data, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					data[0] ^= 1 // Same size: only the contents differ.
+					put(t, path, data)
+				}
+				reachedReadback := false
+				h := createHooks{at: func(phase string) {
+					if phase == "before-publication" {
+						reachedReadback = true
+						if when == "after-sync" {
+							r := operationRecord(t, dest)
+							corrupt(filepath.Join(operationRoot(dest), stagingPrefix+r.ID, "config"))
+						}
+					}
+				}}
+				if when == "copy" {
+					h.copy = func(ctx context.Context, from, to string) error {
+						if err := copyFile(ctx, from, to); err != nil {
+							return err
+						}
+						if filepath.Base(to) == "config" {
+							corrupt(to)
+						}
+						return nil
+					}
+				}
+				var err error
+				if operation == "create" {
+					_, err = create(ctx, l, dest, lock, h)
+				} else {
+					bundle, _ := mustCreate(t, l, root, lock)
+					_, err = restoreNew(ctx, bundle, dest, h)
+				}
+				if !reachedReadback || err == nil || err.Error() != "Manager bundle contents changed" {
+					t.Fatalf("expected rejection at post-sync readback, reached=%t: %v", reachedReadback, err)
+				}
+				noPublished(t, root, dest)
+				assertNoStaging(t, dest)
+			})
+		}
+	}
+}
+
 func TestBoundaryManifestAndJournalTamperFailClosed(t *testing.T) {
 	for _, kind := range []string{"staged-manifest", "journal-id", "journal-destination", "changed-committed-target"} {
 		t.Run(kind, func(t *testing.T) {

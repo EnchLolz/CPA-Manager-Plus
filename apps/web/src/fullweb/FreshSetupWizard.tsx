@@ -184,13 +184,51 @@ export function FreshSetupWizard({
   const [operation, setOperation] = useState(initialOperation);
   // A resumed installation keeps the strategy it recorded, including an
   // adoption whose flow owns the rest of the journey.
-  const [strategy, setStrategy] = useState<Strategy>(
-    initialOperation.strategy?.strategy === 'connect_external'
-      ? 'connect_external'
-      : initialOperation.strategy?.strategy === 'adopt_existing'
-        ? 'adopt_existing'
-        : 'new_managed'
+  const allStrategies: readonly Strategy[] = ['new_managed', 'adopt_existing', 'connect_external'];
+  const allowedFromOperation = (op: FreshOperation): readonly Strategy[] => {
+    if (Array.isArray(op.allowedStrategies) && op.allowedStrategies.length > 0) {
+      const filtered = allStrategies.filter((item) => op.allowedStrategies!.includes(item));
+      if (filtered.length > 0) return filtered;
+    }
+    if (op.deploymentProfile === 'linux-user-external') {
+      return ['connect_external'];
+    }
+    return allStrategies;
+  };
+  const [strategy, setStrategy] = useState<Strategy>(() => {
+    const allowed = allowedFromOperation(initialOperation);
+    if (
+      initialOperation.strategy?.strategy === 'connect_external' &&
+      allowed.includes('connect_external')
+    ) {
+      return 'connect_external';
+    }
+    if (
+      initialOperation.strategy?.strategy === 'adopt_existing' &&
+      allowed.includes('adopt_existing')
+    ) {
+      return 'adopt_existing';
+    }
+    if (
+      initialOperation.strategy?.strategy === 'new_managed' &&
+      allowed.includes('new_managed')
+    ) {
+      return 'new_managed';
+    }
+    return allowed[0];
+  });
+  const availableStrategies = useMemo(
+    () => allowedFromOperation(operation),
+    [operation.allowedStrategies, operation.deploymentProfile]
   );
+  const isUserExternalProfile =
+    operation.deploymentProfile === 'linux-user-external' ||
+    (availableStrategies.length === 1 && availableStrategies[0] === 'connect_external');
+  useEffect(() => {
+    if (!availableStrategies.includes(strategy)) {
+      setStrategy(availableStrategies[0]);
+    }
+  }, [availableStrategies, strategy]);
   const [step, setStep] = useState(initialOperation.strategy?.strategy ? 3 : 0);
   const [key, setKey] = useState('');
   const [visible, setVisible] = useState(false);
@@ -943,7 +981,12 @@ export function FreshSetupWizard({
           )}
           {step === 0 && (
             <div>
-              {(['new_managed', 'adopt_existing', 'connect_external'] as const).map((value) => (
+              {isUserExternalProfile && (
+                <p role="status" className="alert alert-info" data-testid="user-external-mode-notice">
+                  {j('userExternalModeNotice')}
+                </p>
+              )}
+              {availableStrategies.map((value) => (
                 <button
                   type="button"
                   key={value}

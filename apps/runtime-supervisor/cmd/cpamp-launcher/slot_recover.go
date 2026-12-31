@@ -55,6 +55,9 @@ func runSlotRecovery(args, environ []string, hooks launcherRuntimeHooks) error {
 	if err != nil {
 		return err
 	}
+	if opts.Mode == LauncherModeNativeUser {
+		return errors.New("slot-recover is not supported in --mode=native-user; use stop, offline upgrade, or backup recovery")
+	}
 	if opts.ShowHelp || (opts.Mode == LauncherModeDocker && (opts.HomeDir != "" || !explicitDockerRecovery(options))) {
 		return fmt.Errorf("expected %s or %s", slotRecoveryUsage, dockerRecoveryUsage)
 	}

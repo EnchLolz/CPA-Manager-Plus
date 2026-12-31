@@ -878,7 +878,7 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
       await Promise.resolve();
     });
     expect(latestResult?.apiKeyResolutionFailed).toBe(false);
-    expect(latestResult?.filters.apiKeyId).toBe('');
+    expect(latestResult?.filters.apiKeyId).toBeUndefined();
     expect(latestResult?.filters.apiKeyHash).toBe('all');
     expect(latestResult?.filters.apiKeyHashes).toBeUndefined();
   });
@@ -1051,6 +1051,46 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
     expect(latestResult?.filters.model).toBe('gemini');
   });
 
+  it('clears a manual selection when navigating to the bare analytics URL', async () => {
+    await mount(['/usage-analytics?api_key_hashes=hash_prod&api_key_hashes=hash_dev']);
+    await act(async () => {
+      navigateFn?.('/usage-analytics');
+      await Promise.resolve();
+    });
+    expect(latestResult?.filters.apiKeyHash).toBe('all');
+    expect(latestResult?.filters.apiKeyHashes).toBeUndefined();
+  });
+
+  it('preserves manual multi-hash scope in requests and URL, then clears it', async () => {
+    await mount(['/usage-analytics?api_key_hashes=hash_prod&api_key_hashes=hash_dev']);
+    expect(latestResult?.filters.apiKeyHashes).toEqual(['hash_prod', 'hash_dev']);
+    const hashes = ['hash_prod', 'hash_dev'];
+    const cubeCalls = useMonitoringAnalyticsCubeMock.mock.calls;
+    const clientCalls = useMonitoringAnalyticsClientsMock.mock.calls;
+    const telemetryCalls = useMonitoringAnalyticsTelemetryMock.mock.calls;
+    expect(cubeCalls[cubeCalls.length - 1]?.[0].filters?.api_key_hashes).toEqual(hashes);
+    expect(clientCalls[clientCalls.length - 1]?.[0].filters?.api_key_hashes).toEqual(hashes);
+    expect(telemetryCalls[telemetryCalls.length - 1]?.[0].filters?.api_key_hashes).toEqual(hashes);
+    expect(new URLSearchParams(latestLocation.search).getAll('api_key_hashes')).toEqual(hashes);
+    await act(async () => {
+      latestResult?.setActiveTab('rhythm');
+      await Promise.resolve();
+    });
+    const heatmap = [...useMonitoringAnalyticsMock.mock.calls].reverse()
+      .find((call) => call[0].include?.heatmap && call[0].include?.summary)?.[0];
+    expect(heatmap?.filters?.api_key_hashes).toEqual(hashes);
+    await act(async () => {
+      latestResult?.resetFilters();
+      await Promise.resolve();
+    });
+    expect(latestResult?.filters.apiKeyHashes).toBeUndefined();
+    expect(new URLSearchParams(latestLocation.search).has('api_key_hashes')).toBe(false);
+    const latestCubeCalls = useMonitoringAnalyticsCubeMock.mock.calls;
+    expect(latestCubeCalls[latestCubeCalls.length - 1]?.[0].filters?.api_key_hashes).toBeUndefined();
+    const stored = JSON.parse(memoryStorage.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}');
+    expect(stored.filters.apiKeyHashes).toBeUndefined();
+  });
+
   it('forwards apiKeyHash/apiKeyHashes server-side in cube requests and exposes stale-scope + Rhythm transition contract', async () => {
     useMonitoringAnalyticsCubeMock.mockImplementation(() => ({
       enabled: true,
@@ -1093,10 +1133,52 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
       .reverse()
       .find((call) => call[0].include?.heatmap && call[0].include?.summary)?.[0];
     expect(heatmapCall?.keepPreviousData).toBe(true);
-    expect(heatmapCall?.securityScopeKey).toBe(latestResult?.analyticsSecurityScopeKey);
+    expect(heatmapCall?.securityScopeKey).toBe(JSON.stringify(['', '']));
     expect(latestResult?.heatmapDataStale).toBe(true);
     expect(latestResult?.activeDataStale).toBe(true);
     expect(latestResult?.isTransitioning).toBe(true);
     expect(latestResult?.heatmapLoaded).toBe(true);
+  });
+
+  it('keeps query securityScopeKey stable across interactive multi-key toggles while isolating apiKeyId boundaries', async () => {
+    await mount(['/usage-analytics']);
+    const initialSecurityKey =
+      useMonitoringAnalyticsCubeMock.mock.calls[useMonitoringAnalyticsCubeMock.mock.calls.length - 1]?.[0]
+        .securityScopeKey;
+
+    await act(async () => {
+      latestResult?.setFilters({
+        apiKeyHash: 'hash_prod',
+        apiKeyHashes: ['hash_prod'],
+      });
+      await Promise.resolve();
+    });
+    const oneKeySecurityKey =
+      useMonitoringAnalyticsCubeMock.mock.calls[useMonitoringAnalyticsCubeMock.mock.calls.length - 1]?.[0]
+        .securityScopeKey;
+    expect(oneKeySecurityKey).toBe(initialSecurityKey);
+
+    await act(async () => {
+      latestResult?.setFilters({
+        apiKeyHash: 'hash_prod',
+        apiKeyHashes: ['hash_prod', 'hash_dev'],
+      });
+      await Promise.resolve();
+    });
+    const twoKeySecurityKey =
+      useMonitoringAnalyticsCubeMock.mock.calls[useMonitoringAnalyticsCubeMock.mock.calls.length - 1]?.[0]
+        .securityScopeKey;
+    expect(twoKeySecurityKey).toBe(initialSecurityKey);
+    expect(latestResult?.analyticsSecurityScopeKey).toContain('hash_dev');
+
+    await act(async () => {
+      latestResult?.setFilters({ apiKeyId: 'key-isolated-1' });
+      await Promise.resolve();
+    });
+    const apiKeyIdSecurityKey =
+      useMonitoringAnalyticsCubeMock.mock.calls[useMonitoringAnalyticsCubeMock.mock.calls.length - 1]?.[0]
+        .securityScopeKey;
+    expect(apiKeyIdSecurityKey).not.toBe(initialSecurityKey);
+    expect(apiKeyIdSecurityKey).toContain('key-isolated-1');
   });
 });

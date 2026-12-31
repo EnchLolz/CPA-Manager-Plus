@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,34 +33,67 @@ const (
 )
 
 type config struct {
-	addr            string
-	managerURL      *url.URL
-	gatewayURL      *url.URL
-	controlAddr     string
-	controlToken    string
-	shutdownTimeout time.Duration
+	addr                string
+	managerURL          *url.URL
+	gatewayURL          *url.URL
+	controlAddr         string
+	controlListenFD     int
+	controlToken        string
+	requireControlToken bool
+	disableGateway      bool
+	shutdownTimeout     time.Duration
 }
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "--version", "-version", "version":
+			_, _ = fmt.Fprintln(os.Stdout, "cpamp-ingress")
+			return
+		case "-h", "--help", "help":
+			_, _ = fmt.Fprintln(os.Stdout, "Usage: cpamp-ingress [--version|--help]")
+			return
+		}
+	}
 	cfg, err := loadConfig(os.Getenv)
 	if err != nil {
 		log.Fatalf("configure CPAMP Ingress: %v", err)
 	}
 	logger := log.New(os.Stderr, "cpamp-ingress: ", log.LstdFlags)
 	fresh := &ingress.FreshRoutes{}
-	authoritySignal := managerFreshAuthoritySignal(cfg.managerURL)
+	authorityToken := ""
+	if cfg.requireControlToken {
+		authorityToken = cfg.controlToken
+	}
+	authoritySignal := managerFreshAuthoritySignalWithToken(cfg.managerURL, authorityToken)
 	authority := func(ctx context.Context) (ingress.FreshAuthority, error) {
 		reply, _, err := authoritySignal(ctx)
 		return reply, err
 	}
 	posture := managerPreFreshPosture(authoritySignal)
-	handler := ingress.NewFreshHandler(fresh, cfg.managerURL, cfg.gatewayURL, logger, func(ctx context.Context) bool {
+	legacyGateway := func(ctx context.Context) bool {
+		if cfg.disableGateway {
+			return false
+		}
 		return posture(ctx) == ingress.PreFreshLegacyGateway
-	})
-	handler.EnablePreFreshPosture(posture)
-	// Fresh Gateway traffic opens only on a current, consistently bound private
-	// Manager admission answer. Legacy 204 passthrough above is unchanged.
-	handler.EnableFreshGatewayAdmission(ingress.NewGatewayAdmitter(fresh, authority, ingress.DefaultGatewayAdmissionTTL).Admitted)
+	}
+	handler := ingress.NewFreshHandler(fresh, cfg.managerURL, cfg.gatewayURL, logger, legacyGateway)
+	if cfg.disableGateway {
+		handler.EnablePreFreshPosture(func(ctx context.Context) ingress.PreFreshPosture {
+			if posture(ctx) == ingress.PreFreshBootstrap {
+				return ingress.PreFreshBootstrap
+			}
+			return ingress.PreFreshPendingClosed
+		})
+		handler.EnableFreshGatewayAdmission(func(context.Context) bool {
+			return false
+		})
+	} else {
+		handler.EnablePreFreshPosture(posture)
+		// Fresh Gateway traffic opens only on a current, consistently bound private
+		// Manager admission answer. Legacy 204 passthrough above is unchanged.
+		handler.EnableFreshGatewayAdmission(ingress.NewGatewayAdmitter(fresh, authority, ingress.DefaultGatewayAdmissionTTL).Admitted)
+	}
 	s2a, s2b := os.Getenv("CPAMP_PRIVATE_S2A_CHAT") == "1", os.Getenv("CPAMP_PRIVATE_S2B_CHAT") == "1"
 	if s2a && s2b {
 		logger.Fatal("conflicting private chat profiles")
@@ -79,9 +113,10 @@ func main() {
 	control := &http.Server{
 		Addr: cfg.controlAddr,
 		Handler: fresh.ControlHandlerWithOptions(freshRoutingOnly(authority), ingress.ControlHandlerOptions{
-			DrainToken:   cfg.controlToken,
-			RoutingToken: cfg.controlToken,
-			OnDrain:      triggerDrain,
+			DrainToken:              cfg.controlToken,
+			RoutingToken:            cfg.controlToken,
+			RequireTokenForLoopback: cfg.requireControlToken,
+			OnDrain:                 triggerDrain,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       30 * time.Second,
@@ -95,8 +130,23 @@ func main() {
 		MaxHeaderBytes:    1 << 20,
 	}
 
+	var controlListener net.Listener
+	if cfg.controlListenFD > 0 {
+		ln, err := inheritedControlListener(cfg.controlListenFD)
+		if err != nil {
+			logger.Fatalf("configure inherited control listener: %v", err)
+		}
+		controlListener = ln
+	}
+
 	result := make(chan error, 2)
-	go func() { result <- control.ListenAndServe() }()
+	go func() {
+		if controlListener != nil {
+			result <- control.Serve(controlListener)
+			return
+		}
+		result <- control.ListenAndServe()
+	}()
 	go func() {
 		logger.Printf("listening on %s", cfg.addr)
 		result <- server.ListenAndServe()
@@ -135,8 +185,23 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 	if controlAddr == "" {
 		controlAddr = defaultIngressControlAddr
 	}
-	controlToken := strings.TrimSpace(getenv("CPAMP_INGRESS_CONTROL_TOKEN"))
-	if err := validateControlAddrAuth(controlAddr, controlToken); err != nil {
+	controlToken, err := loadControlToken(getenv)
+	if err != nil {
+		return config{}, err
+	}
+	requireControlToken, err := parseStrictBoolEnv("CPAMP_INGRESS_CONTROL_REQUIRE_TOKEN", getenv("CPAMP_INGRESS_CONTROL_REQUIRE_TOKEN"))
+	if err != nil {
+		return config{}, err
+	}
+	disableGateway, err := parseStrictBoolEnv("CPAMP_INGRESS_DISABLE_GATEWAY", getenv("CPAMP_INGRESS_DISABLE_GATEWAY"))
+	if err != nil {
+		return config{}, err
+	}
+	controlListenFD, err := parseControlListenFD(getenv("CPAMP_INGRESS_CONTROL_LISTEN_FD"))
+	if err != nil {
+		return config{}, err
+	}
+	if err := validateControlAddrAuthWithRequirement(controlAddr, controlToken, requireControlToken); err != nil {
 		return config{}, err
 	}
 	shutdownTimeout, err := parseShutdownTimeout(getenv("CPAMP_INGRESS_SHUTDOWN_TIMEOUT"))
@@ -144,13 +209,68 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 		return config{}, err
 	}
 	return config{
-		addr:            addr,
-		managerURL:      managerURL,
-		gatewayURL:      gatewayURL,
-		controlAddr:     controlAddr,
-		controlToken:    controlToken,
-		shutdownTimeout: shutdownTimeout,
+		addr:                addr,
+		managerURL:          managerURL,
+		gatewayURL:          gatewayURL,
+		controlAddr:         controlAddr,
+		controlListenFD:     controlListenFD,
+		controlToken:        controlToken,
+		requireControlToken: requireControlToken,
+		disableGateway:      disableGateway,
+		shutdownTimeout:     shutdownTimeout,
 	}, nil
+}
+
+func parseStrictBoolEnv(name, raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "0", "false":
+		return false, nil
+	case "1", "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s must be 0, 1, true, or false (got %q)", name, raw)
+	}
+}
+
+func parseControlListenFD(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	fd, err := strconv.Atoi(trimmed)
+	if err != nil || fd < 3 {
+		return 0, fmt.Errorf("CPAMP_INGRESS_CONTROL_LISTEN_FD must be an inherited file descriptor >= 3 (got %q)", raw)
+	}
+	return fd, nil
+}
+
+func inheritedControlListener(fd int) (net.Listener, error) {
+	f := os.NewFile(uintptr(fd), "cpamp-ingress-control-listener")
+	if f == nil {
+		return nil, fmt.Errorf("invalid inherited control listener fd %d", fd)
+	}
+	defer f.Close()
+	ln, err := net.FileListener(f)
+	if err != nil {
+		return nil, fmt.Errorf("adopt inherited control listener fd %d: %w", fd, err)
+	}
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || tcpAddr.IP == nil || !tcpAddr.IP.IsLoopback() {
+		_ = ln.Close()
+		return nil, fmt.Errorf("inherited control listener must be a loopback TCP socket (got %v)", ln.Addr())
+	}
+	return ln, nil
+}
+
+func loadControlToken(getenv func(string) string) (string, error) {
+	if token := strings.TrimSpace(getenv("CPAMP_INGRESS_CONTROL_TOKEN")); token != "" {
+		return token, nil
+	}
+	tokenFile := strings.TrimSpace(getenv("CPAMP_INGRESS_CONTROL_TOKEN_FILE"))
+	if tokenFile == "" {
+		return "", nil
+	}
+	return readPrivateControlTokenFile(tokenFile)
 }
 
 // validateControlAddrAuth fails closed when the private routing control
@@ -160,14 +280,21 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 // bind must be paired with CPAMP_INGRESS_CONTROL_TOKEN so a network peer cannot
 // read or project the Fresh routing authority.
 func validateControlAddrAuth(controlAddr, controlToken string) error {
-	if strings.TrimSpace(controlToken) != "" {
-		return nil
-	}
+	return validateControlAddrAuthWithRequirement(controlAddr, controlToken, false)
+}
+
+func validateControlAddrAuthWithRequirement(controlAddr, controlToken string, requireTokenForLoopback bool) error {
 	host, _, err := net.SplitHostPort(controlAddr)
 	if err != nil {
 		// An unparseable address would be rejected by ListenAndServe anyway;
 		// fail closed here rather than guessing whether it is loopback.
 		return fmt.Errorf("CPAMP_INGRESS_CONTROL_ADDR must be a host:port address: %q", controlAddr)
+	}
+	if strings.TrimSpace(controlToken) != "" {
+		return nil
+	}
+	if requireTokenForLoopback {
+		return errors.New("CPAMP_INGRESS_CONTROL_TOKEN or CPAMP_INGRESS_CONTROL_TOKEN_FILE is required when CPAMP_INGRESS_CONTROL_REQUIRE_TOKEN is enabled")
 	}
 	if isLoopbackControlHost(host) {
 		return nil
@@ -380,6 +507,10 @@ func managerFreshAuthority(managerURL *url.URL) func(context.Context) (ingress.F
 }
 
 func managerFreshAuthoritySignal(managerURL *url.URL) func(context.Context) (ingress.FreshAuthority, bool, error) {
+	return managerFreshAuthoritySignalWithToken(managerURL, "")
+}
+
+func managerFreshAuthoritySignalWithToken(managerURL *url.URL, bearerToken string) func(context.Context) (ingress.FreshAuthority, bool, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	client := &http.Client{
@@ -394,6 +525,7 @@ func managerFreshAuthoritySignal(managerURL *url.URL) func(context.Context) (ing
 	endpoint.RawPath = ""
 	endpoint.RawQuery = ""
 	endpoint.Fragment = ""
+	token := strings.TrimSpace(bearerToken)
 	return func(ctx context.Context) (ingress.FreshAuthority, bool, error) {
 		var payload struct {
 			ingress.FreshAuthority
@@ -404,6 +536,9 @@ func managerFreshAuthoritySignal(managerURL *url.URL) func(context.Context) (ing
 			return ingress.FreshAuthority{}, false, err
 		}
 		req.Header.Set("Cache-Control", "no-store")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
 		res, err := client.Do(req)
 		if err != nil {
 			return ingress.FreshAuthority{}, false, err

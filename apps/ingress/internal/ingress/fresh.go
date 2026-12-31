@@ -321,9 +321,10 @@ func hasIngressControlByte(s string) bool {
 // ControlHandlerOptions configures optional authenticated control endpoints
 // mounted on the private loopback control listener.
 type ControlHandlerOptions struct {
-	DrainToken   string
-	RoutingToken string
-	OnDrain      func()
+	DrainToken              string
+	RoutingToken            string
+	RequireTokenForLoopback bool
+	OnDrain                 func()
 }
 
 // ControlHandler is mounted only on a separate private listener. It holds no
@@ -373,10 +374,12 @@ func (f *FreshRoutes) ControlHandlerWithOptions(authority func(context.Context) 
 			return
 		}
 		// Loopback peers keep the historical local probe contract (native
-		// launcher and upgrade scripts). Any other peer must present the shared
+		// launcher and upgrade scripts) unless RequireTokenForLoopback is set
+		// (for example, shared-host user-mode instances). Any non-loopback peer
+		// or any peer under RequireTokenForLoopback must present the shared
 		// control token: an unset token refuses the peer outright instead of
-		// admitting an unauthenticated remote read or projection.
-		if !isLoopbackRemoteAddr(r.RemoteAddr) {
+		// admitting an unauthenticated read or projection.
+		if opts.RequireTokenForLoopback || !isLoopbackRemoteAddr(r.RemoteAddr) {
 			if routingToken == "" {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return

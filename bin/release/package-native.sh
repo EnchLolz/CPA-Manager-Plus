@@ -636,11 +636,13 @@ PY
     linux)
       cp "${native_script_src}/cpamp-native-launcher" "${package_dir}/bin/cpamp-native-launcher"
       cp "${native_script_src}/cpamp-native-launcher" "${package_dir}/cpamp-native-launcher"
+      cp "${native_script_src}/cpamp-user-mode.sh" "${package_dir}/bin/cpamp-user-mode.sh"
       cp "${native_script_src}/cpampctl.sh" "${package_dir}/cpampctl"
       cp "${native_script_src}/cpamp.service" "${package_dir}/cpamp.service"
       chmod 0755 \
         "${package_dir}/bin/cpamp-native-launcher" \
         "${package_dir}/cpamp-native-launcher" \
+        "${package_dir}/bin/cpamp-user-mode.sh" \
         "${package_dir}/cpampctl"
       chmod 0644 "${package_dir}/cpamp.service"
       ;;

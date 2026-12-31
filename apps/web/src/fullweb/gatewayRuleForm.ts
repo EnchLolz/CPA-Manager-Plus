@@ -1,6 +1,6 @@
 import { isRecord } from '../utils/helpers';
-import { configurationText as c } from '../i18n/configurationWorkspace';
 import type { GatewayFamilyMeta } from './gatewayCatalog';
+import { formatPayloadRuleSummaryText } from './gatewayPayloadRules';
 import { isWideInteger, parseGatewayJSON, stringifyGatewayJSON } from './gatewayRuleJSON';
 
 export type RuleConditionKind = 'headers' | 'match' | 'not-match' | 'exist' | 'not-exist';
@@ -471,28 +471,5 @@ export function parseRuleText(source: string, family: GatewayFamilyMeta): RuleRe
 }
 
 export function ruleSummary(rule: unknown, family: GatewayFamilyMeta): string {
-  const object = isRecord(rule) ? rule : {};
-  const models = Array.isArray(object.models)
-    ? object.models
-        .map((model) => (isRecord(model) && typeof model.name === 'string' ? model.name : '?'))
-        .join(', ')
-    : '?';
-  if (family.replace) {
-    const target = isRecord(object.target) ? object.target : {};
-    const scope = target.all === true
-      ? c('ruleReplaceAll')
-      : Array.isArray(target.positions)
-        ? `#${target.positions.join(',')}`
-        : 'user';
-    const count = Array.isArray(object.replacements) ? object.replacements.length : 0;
-    return `${models} · ${scope} (${count})`;
-  }
-  const params = family.filter
-    ? Array.isArray(object.params)
-      ? object.params.length
-      : 0
-    : isRecord(object.params)
-      ? Object.keys(object.params).length
-      : 0;
-  return `${models} · ${c(family.filter ? 'rulePathCount' : 'ruleParamCount', params)}`;
+  return formatPayloadRuleSummaryText(rule, family);
 }

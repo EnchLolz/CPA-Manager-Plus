@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	bootstrap "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/setting"
@@ -193,9 +194,12 @@ type Options struct {
 	// BundleDir is the backup destination. CopyIn only; an existing verified
 	// bundle is reused instead of recreated.
 	BundleDir string
-	// Lock is the caller's held 1.x ownership fence. CopyIn and Reconcile
-	// require the lock bound to the source database; Preflight acquires its own.
+	// Lock is the caller's held exclusive 1.x ownership fence. CopyIn and
+	// Reconcile require the lock bound to the source database.
 	Lock *processlock.Lock
+	// PreflightEvidence lets CopyIn reuse checks from PreflightWithExclusiveLock
+	// while Lock is still held. Without it CopyIn qualifies the source itself.
+	PreflightEvidence *PreflightEvidence
 	// TargetLock is the caller's held v2 data-root process lock, bound to the
 	// store under TargetRoot. Reconcile requires it for the whole run: the step
 	// writes the store, and a live Manager or a second reconciliation must not
@@ -244,9 +248,15 @@ const (
 	observationSnapshotOpen     = "snapshot-open"
 	observationFingerprintAfter = "fingerprint-after"
 	observationSchema           = "schema"
+	observationQuickCheck       = "quick-check"
 	observationDisk             = "disk"
 	observationCPA              = "cpa"
 	observationParity           = "parity"
+
+	observationCopyInEntryFingerprint = "copy-in-entry-fingerprint"
+	observationCopyInEntryCompat      = "copy-in-entry-compat"
+	observationCopyInPreflightReuse   = "copy-in-preflight-reuse"
+	observationCopyInVerifyAfter      = "copy-in-verify-after"
 )
 
 func (o Options) observed(event string) {
@@ -329,10 +339,60 @@ type Report struct {
 	Ready            bool     `json:"ready"`
 }
 
-// Preflight inspects the source without writing to it. A returned error is
-// reserved for unusable input (missing root, cancelled context); every source
-// condition is expressed as a blocked report.
+func newPreflightReport() Report {
+	return Report{
+		SourceKind:    SourceKindUnknown,
+		SourceVersion: VersionUnknown,
+		Checks:        []Check{},
+		ParityGaps:    ParityGaps{AffectedDates: []string{}},
+		MissingTables: []string{},
+		Blocked:       []string{},
+	}
+}
+
+// PreflightEvidence binds successful source checks to the exact exclusive
+// ownership fence used for preflight. It is not a substitute for that fence
+// or for CopyIn's final source verification.
+type PreflightEvidence struct {
+	lock                   *processlock.Lock
+	sourceRoot             string
+	databasePath           string
+	declaredVersion        string
+	historyMode            model.UpgradeHistoryMode
+	fingerprint            sourceFingerprint
+	sourceMeta             SourceTreeMetadata
+	sourceDBStamp          immutableSnapshotStamp
+	sourceDBImmutable      bool
+	schema                 sourceSchema
+	resolvedVersion        string
+	requiresArchives       bool
+	quickChecked           bool
+	deferredGuardsVerified bool
+}
+
+// Preflight inspects the source without writing to it, using a shared lock so
+// other observers can run at the same time. A returned error is reserved for
+// unusable input (missing root, cancelled context); every source condition is
+// expressed as a blocked report.
 func Preflight(ctx context.Context, options Options) (Report, error) {
+	return preflightSource(ctx, options, nil, nil, nil)
+}
+
+// PreflightWithExclusiveLock runs preflight under the caller's existing
+// exclusive fence. It neither acquires nor closes it. A failed acquisition
+// (nil lock with non-nil lockErr) produces the usual blocked report without
+// inspecting source contents. Only a ready report yields evidence for CopyIn.
+func PreflightWithExclusiveLock(ctx context.Context, options Options, lock *processlock.Lock, lockErr error) (Report, *PreflightEvidence, error) {
+	var evidence PreflightEvidence
+	report, err := preflightSource(ctx, options, lock, lockErr, &evidence)
+	if err != nil || !report.Ready || !evidence.quickChecked {
+		return report, nil, err
+	}
+	return report, &evidence, nil
+}
+
+// A non-nil evidence destination selects caller-owned exclusive preflight.
+func preflightSource(ctx context.Context, options Options, lock *processlock.Lock, lockErr error, evidence *PreflightEvidence) (Report, error) {
 	root, err := resolveLegacyRoot(options.LegacyRoot)
 	if err != nil {
 		return Report{}, err
@@ -355,14 +415,7 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	report := Report{
-		SourceKind:    SourceKindUnknown,
-		SourceVersion: VersionUnknown,
-		Checks:        []Check{},
-		ParityGaps:    ParityGaps{AffectedDates: []string{}},
-		MissingTables: []string{},
-		Blocked:       []string{},
-	}
+	report := newPreflightReport()
 	block := func(code string) {
 		for _, existing := range report.Blocked {
 			if existing == code {
@@ -413,38 +466,45 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 	}
 
 	databasePath := filepath.Join(root, databaseFileName)
-	// An absent database and an empty one without a populated regular WAL are the
-	// same operator condition: the file the credential read applies its policy to
-	// holds nothing to read.
-	databaseMissing := isDatabaseFileMissingOrEmpty(databasePath)
-
-	// A scratch copy inside the source root would write the whole database back
-	// into the tree this command promises to preserve, and one inside the target
-	// root would leave upgrade scratch in the volume the copy is measured
-	// against. Both are refused before a single directory is created. This is a
-	// path question only: nothing under the source root is opened to answer it.
-	scratchErr := ValidateScratchDirWithBackup(scratchBase, root, targetDir, bundleDir)
-
-	// The fence is taken before anything under the source root is read: the
-	// existing read-only lock is acquired first and held until every observation
-	// and the private snapshot cleanup have finished. A busy source therefore
-	// costs one non-blocking lock attempt, not a full-tree fingerprint, and no
-	// digest can be reported from outside the fence.
+	// Hold the fence through every source read and private snapshot cleanup.
+	// An unavailable fence never falls back to an unfenced observation.
 	options.observed(observationLock)
-	lock, lockErr := processlock.AcquireExistingReadOnly(databasePath)
-	if lockErr == nil {
-		defer func() { _ = lock.Close() }()
+	if evidence == nil {
+		lock, lockErr = processlock.AcquireExistingShared(databasePath)
+		if lockErr == nil {
+			defer func() { _ = lock.Close() }()
+		}
+	} else {
+		if (lock == nil) == (lockErr == nil) {
+			return Report{}, fmt.Errorf("preflight requires exactly one of an exclusive source lock or its acquisition error: %w", processlock.ErrLocked)
+		}
+		if lock != nil {
+			if err := requireSourceLock(lock, databasePath); err != nil {
+				return Report{}, err
+			}
+		}
 	}
 	fenced := lockErr == nil
+	// An absent database and an empty one without a populated regular WAL are
+	// the same operator condition. A busy fence already identifies the condition
+	// without even inspecting the data files' metadata here.
+	databaseMissing := !errors.Is(lockErr, processlock.ErrLocked) && isDatabaseFileMissingOrEmpty(databasePath)
+
+	// Refuse scratch inside the source, target or backup before creating a
+	// snapshot directory. This check does not read any source file contents.
+	scratchErr := ValidateScratchDirWithBackup(scratchBase, root, targetDir, bundleDir)
 	if databaseMissing &&
-		!errors.Is(lockErr, processlock.ErrLocked) &&
 		!errors.Is(lockErr, processlock.ErrHardLinked) &&
 		!errors.Is(lockErr, processlock.ErrSymlinkedDatabase) {
 		report.SourceKind = SourceKindMissingDatabase
 	}
 	var before sourceFingerprint
+	var beforeMeta SourceTreeMetadata
+	var beforeMetaErr error
 	var fingerprintErr error
 	var snapshot *Snapshot
+	var snapshotStamp immutableSnapshotStamp
+	var snapshotImmutable bool
 	var openErr error
 	var afterFingerprintErr error
 	if fenced {
@@ -457,6 +517,13 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 		if fingerprintErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return Report{}, ctxErr
+			}
+		} else if evidence != nil && !databaseMissing {
+			beforeMeta, beforeMetaErr = IdentifySourceTree(ctx, root)
+			if beforeMetaErr != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return Report{}, ctxErr
+				}
 			}
 		}
 		switch {
@@ -488,6 +555,10 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 	}
 	if snapshot != nil {
 		defer func() { _ = closeSnapshot() }()
+		if snapshot.Immutable() {
+			snapshotImmutable = true
+			snapshotStamp = snapshot.immutableStamp
+		}
 		options.observed(observationSnapshotOpen)
 		if options.afterCopy != nil {
 			options.afterCopy()
@@ -516,6 +587,7 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 	if snapshot != nil {
 		options.observed(observationSchema)
 		reportProgressStage(options.Progress, StagePreflightSchema)
+		options.observed(observationQuickCheck)
 		if err := quickCheckSource(ctx, snapshot.DB()); err != nil {
 			openErr = err
 		} else if schema, err = readSourceSchema(ctx, snapshot.DB()); err != nil {
@@ -536,7 +608,7 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 	// source is never inspected, not even for a version string.
 	readable := fenced && openErr == nil
 
-	// 1. Source stopped and exclusively ours, plus read-only integrity. One
+	// 1. Source stopped with a held fence, plus read-only integrity. One
 	// condition, one code: a missing database, a linked one, a live writer and an
 	// ownership marker that cannot be inspected are four different things for the
 	// operator, and the credential read names the same two file conditions.
@@ -669,7 +741,7 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 	} else if historyMode == model.UpgradeHistoryModeDeferred {
 		report.ParityGaps = ParityGaps{
 			Applicable:    false,
-			Reason:        "deferred history mode requires empty archive tables and skips archived-source parity gap detection",
+			Reason:        deferredParityNotApplicable,
 			AffectedDates: []string{},
 		}
 		report.Checks = append(report.Checks, Check{
@@ -701,17 +773,7 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 			})
 		default:
 			report.ParityGaps = gaps
-			status := StatusPass
-			if gaps.any() {
-				status = StatusGap
-			}
-			detail := fmt.Sprintf("deletedEventRefs=%d missingProjection=%d mismatchedProjection=%d staleProjection=%d pastWatermark=%d coverageDaysWithGaps=%d",
-				gaps.DeletedEventRefs, gaps.MissingProjection, gaps.MismatchedProjection, gaps.StaleProjection,
-				gaps.PastWatermark, gaps.CoverageDaysWithGaps)
-			if !gaps.ProjectionStateUsable && gaps.ProjectionStateReason != "" {
-				detail += "; projection state unusable: " + gaps.ProjectionStateReason
-			}
-			report.Checks = append(report.Checks, Check{Name: CheckParity, Status: status, Detail: detail})
+			report.Checks = append(report.Checks, parityCheck(gaps))
 		}
 	}
 
@@ -723,6 +785,7 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 		effectiveBundleForMode = DefaultBundleDirectory(targetDir)
 	}
 	var snapshotDB *sql.DB
+	var deferredGuardsVerified bool
 	if readable && snapshot != nil {
 		snapshotDB = snapshot.DB()
 	}
@@ -751,6 +814,7 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 		})
 		block(CodeSourceUnreadable)
 	} else if includeModeCheck {
+		deferredGuardsVerified = historyMode == model.UpgradeHistoryModeDeferred && snapshotDB != nil && modeCheck.Status == StatusPass
 		report.Checks = append(report.Checks, modeCheck)
 		for _, code := range modeCodes {
 			block(code)
@@ -795,8 +859,98 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 		}
 	}
 
+	if evidence != nil && len(report.Blocked) == 0 {
+		blockCheck := func(name, code, detail string) {
+			for i, check := range report.Checks {
+				if check.Name == name {
+					report.Checks[i] = Check{Name: name, Status: StatusBlocked, Code: code, Detail: detail}
+					break
+				}
+			}
+			block(code)
+		}
+		if err := lock.Validate(); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				if _, statErr := os.Lstat(lock.Path()); os.IsNotExist(statErr) {
+					err = processlock.ErrNoExistingLock
+				}
+			}
+			code, detail := ownershipFailureOf(false, err, nil)
+			blockCheck(CheckSourceOwnership, code, detail)
+			return report, nil
+		}
+		endMeta, endMetaErr := IdentifySourceTree(ctx, root)
+		if err := ctx.Err(); err != nil {
+			return Report{}, err
+		}
+		if metaErr := errors.Join(beforeMetaErr, endMetaErr); metaErr != nil {
+			code, detail := CodeSourceChanged, "source files changed during preflight"
+			if !errors.Is(metaErr, ErrSourceChanged) {
+				code, detail = fingerprintFailure(metaErr, "source file metadata could not be verified: ")
+			}
+			blockCheck(CheckFingerprint, code, detail)
+			return report, nil
+		}
+		if beforeMeta.Uncacheable != endMeta.Uncacheable || (!beforeMeta.Uncacheable && beforeMeta.Key != endMeta.Key) {
+			blockCheck(CheckFingerprint, CodeSourceChanged, "source files changed during preflight")
+			return report, nil
+		}
+		// Only mint reusable evidence when metadata stamps are available (and,
+		// in deferred mode, when the read snapshot was opened immutably so
+		// CopyIn can bind its own snapshot to the exact preflight state). When
+		// stamps are unavailable on the host filesystem, report Ready without
+		// evidence so CopyIn transparently runs full entry verification.
+		canMint := !beforeMeta.Uncacheable && !endMeta.Uncacheable && endMeta.Key != "" &&
+			(historyMode != model.UpgradeHistoryModeDeferred || (deferredGuardsVerified && snapshotImmutable && before.DatabaseSHA256 != ""))
+		if canMint {
+			canonicalRoot, err := canonicalPathStrict(root)
+			if err != nil {
+				return Report{}, fmt.Errorf("resolve the 1.x source root: %w", err)
+			}
+			declared, _ := bootstrap.ParseUpgradeSourceRelease(options.DeclaredVersion)
+			*evidence = PreflightEvidence{
+				lock:                   lock,
+				sourceRoot:             canonicalRoot,
+				databasePath:           lock.DatabasePath(),
+				declaredVersion:        declared.Canonical,
+				historyMode:            historyMode,
+				fingerprint:            before,
+				sourceMeta:             endMeta,
+				sourceDBStamp:          snapshotStamp,
+				sourceDBImmutable:      snapshotImmutable,
+				schema:                 schema,
+				resolvedVersion:        report.SourceVersion,
+				requiresArchives:       schema.requiresArchives,
+				quickChecked:           true,
+				deferredGuardsVerified: deferredGuardsVerified,
+			}
+		}
+	}
 	report.Ready = len(report.Blocked) == 0
 	return report, nil
+}
+
+const deferredParityNotApplicable = "deferred history mode requires empty archive tables and skips archived-source parity gap detection"
+
+func parityCheck(gaps ParityGaps) Check {
+	if !gaps.Applicable {
+		return Check{Name: CheckParity, Status: StatusNotApplicable, Detail: "parity not applicable: " + gaps.Reason}
+	}
+	status := StatusPass
+	if gaps.any() {
+		status = StatusGap
+	}
+	detail := fmt.Sprintf("deletedEventRefs=%d missingProjection=%d mismatchedProjection=%d staleProjection=%d pastWatermark=%d coverageDaysWithGaps=%d",
+		gaps.DeletedEventRefs, gaps.MissingProjection, gaps.MismatchedProjection, gaps.StaleProjection,
+		gaps.PastWatermark, gaps.CoverageDaysWithGaps)
+	if !gaps.ProjectionStateUsable && gaps.ProjectionStateReason != "" {
+		detail += "; projection state unusable: " + gaps.ProjectionStateReason
+	}
+	return Check{Name: CheckParity, Status: status, Detail: detail}
+}
+
+func sourceTreeMetadataChanged(before, after SourceTreeMetadata) bool {
+	return before.Uncacheable || after.Uncacheable || before.Key != after.Key
 }
 
 func (g ParityGaps) any() bool {
@@ -804,7 +958,7 @@ func (g ParityGaps) any() bool {
 		g.PastWatermark > 0 || g.CoverageDaysWithGaps > 0
 }
 
-// ownershipCheck reports the exclusivity and integrity observation.
+// ownershipCheck reports the ownership fence and integrity observation.
 func ownershipCheck(databaseMissing bool, lockErr, openErr error) Check {
 	check := Check{Name: CheckSourceOwnership, Status: StatusPass}
 	if code, detail := ownershipFailureOf(databaseMissing, lockErr, openErr); code != "" {

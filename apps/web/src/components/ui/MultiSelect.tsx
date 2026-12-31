@@ -106,9 +106,11 @@ export function MultiSelect({
     setOpen(false);
   }
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
+  const highlightSourceRef = useRef<'keyboard' | 'pointer'>('pointer');
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
   const [dropdownStyle, setDropdownStyle] = useState<CSSProperties | null>(null);
   const isOpen = open && !disabled && isRouteActive;
   const selectedSet = useMemo(() => new Set(values), [values]);
@@ -127,19 +129,52 @@ export function MultiSelect({
     triggerRef.current?.focus();
   }, []);
 
+  const updatePosition = useCallback(() => {
+    if (!wrapRef.current || typeof window === 'undefined') return;
+    const next = resolveDropdownStyle(wrapRef.current);
+    setDropdownStyle((prev) =>
+      prev &&
+      prev.top === next.top &&
+      prev.bottom === next.bottom &&
+      prev.left === next.left &&
+      prev.minWidth === next.minWidth &&
+      prev.maxWidth === next.maxWidth &&
+      prev.maxHeight === next.maxHeight
+        ? prev
+        : next
+    );
+  }, []);
+
+  const schedulePositionUpdate = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    if (typeof window.requestAnimationFrame !== 'function') {
+      updatePosition();
+      return;
+    }
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+    }
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = null;
+      updatePosition();
+    });
+  }, [updatePosition]);
+
   const openDropdown = useCallback(
-    (initialIndex?: number) => {
+    (initialIndex?: number, source: 'keyboard' | 'pointer' = 'pointer') => {
       if (disabled || !isRouteActive) return;
       if (typeof document !== 'undefined') {
         document.dispatchEvent(new CustomEvent(SELECT_OPEN_EVENT, { detail: selectId }));
       }
       const firstSelectedOptionIndex = options.findIndex((opt) => selectedSet.has(opt.value));
       const fallbackIndex = firstSelectedOptionIndex >= 0 ? firstSelectedOptionIndex + 1 : 0;
+      highlightSourceRef.current = source;
       setHighlightedIndex(initialIndex ?? fallbackIndex);
+      updatePosition();
       setOpen(true);
       focusTrigger();
     },
-    [disabled, focusTrigger, isRouteActive, options, selectId, selectedSet]
+    [disabled, focusTrigger, isRouteActive, options, selectId, selectedSet, updatePosition]
   );
 
   const closeDropdown = useCallback(
@@ -152,15 +187,32 @@ export function MultiSelect({
     [focusTrigger]
   );
 
-  const updatePosition = useCallback(() => {
-    if (!wrapRef.current || typeof window === 'undefined') return;
-    setDropdownStyle(resolveDropdownStyle(wrapRef.current));
-  }, []);
-
   useLayoutEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      if (rafRef.current !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      return;
+    }
     updatePosition();
-  }, [isOpen, updatePosition, options.length]);
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' && wrapRef.current
+        ? new ResizeObserver(() => {
+            schedulePositionUpdate();
+          })
+        : null;
+    if (resizeObserver && wrapRef.current) {
+      resizeObserver.observe(wrapRef.current);
+    }
+    return () => {
+      resizeObserver?.disconnect();
+      if (rafRef.current !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [isOpen, options.length, schedulePositionUpdate, updatePosition]);
 
   useEffect(() => {
     if (!isOpen || typeof document === 'undefined' || typeof window === 'undefined') return;
@@ -193,25 +245,33 @@ export function MultiSelect({
       }
     };
 
+    const handleViewportScroll = (event: Event) => {
+      const target = event.target as Node | null;
+      if (target && dropdownRef.current?.contains(target)) return;
+      schedulePositionUpdate();
+    };
+
     document.addEventListener('mousedown', handlePointerDown);
     document.addEventListener('focusin', handleFocusIn);
     document.addEventListener('keydown', handleDocumentKeyDown, true);
     document.addEventListener(SELECT_OPEN_EVENT, handleOtherSelectOpen);
-    window.addEventListener('resize', updatePosition);
-    window.addEventListener('scroll', updatePosition, true);
+    window.addEventListener('resize', schedulePositionUpdate);
+    window.addEventListener('scroll', handleViewportScroll, true);
 
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('focusin', handleFocusIn);
       document.removeEventListener('keydown', handleDocumentKeyDown, true);
       document.removeEventListener(SELECT_OPEN_EVENT, handleOtherSelectOpen);
-      window.removeEventListener('resize', updatePosition);
-      window.removeEventListener('scroll', updatePosition, true);
+      window.removeEventListener('resize', schedulePositionUpdate);
+      window.removeEventListener('scroll', handleViewportScroll, true);
     };
-  }, [closeDropdown, isOpen, selectId, updatePosition]);
+  }, [closeDropdown, isOpen, schedulePositionUpdate, selectId]);
 
   useEffect(() => {
-    if (!isOpen || typeof document === 'undefined') return;
+    if (!isOpen || highlightSourceRef.current !== 'keyboard' || typeof document === 'undefined') {
+      return;
+    }
     const highlightedEl = document.getElementById(
       `${selectId}-option-${resolvedHighlightedIndex}`
     );
@@ -241,6 +301,7 @@ export function MultiSelect({
 
   const handleOptionClick = useCallback(
     (optionValue: string, itemIndex: number) => {
+      highlightSourceRef.current = 'pointer';
       setHighlightedIndex(itemIndex);
       toggleOption(optionValue);
       focusTrigger();
@@ -257,6 +318,7 @@ export function MultiSelect({
   const moveHighlight = useCallback(
     (direction: 1 | -1) => {
       if (totalItemCount === 0) return;
+      highlightSourceRef.current = 'keyboard';
       setHighlightedIndex((resolvedHighlightedIndex + direction + totalItemCount) % totalItemCount);
     },
     [resolvedHighlightedIndex, totalItemCount]
@@ -270,7 +332,7 @@ export function MultiSelect({
         case 'ArrowDown':
           event.preventDefault();
           if (!isOpen) {
-            openDropdown();
+            openDropdown(undefined, 'keyboard');
             return;
           }
           moveHighlight(1);
@@ -278,7 +340,7 @@ export function MultiSelect({
         case 'ArrowUp':
           event.preventDefault();
           if (!isOpen) {
-            openDropdown(totalItemCount - 1);
+            openDropdown(totalItemCount - 1, 'keyboard');
             return;
           }
           moveHighlight(-1);
@@ -286,18 +348,20 @@ export function MultiSelect({
         case 'Home':
           if (!isOpen) return;
           event.preventDefault();
+          highlightSourceRef.current = 'keyboard';
           setHighlightedIndex(0);
           return;
         case 'End':
           if (!isOpen) return;
           event.preventDefault();
+          highlightSourceRef.current = 'keyboard';
           setHighlightedIndex(totalItemCount - 1);
           return;
         case 'Enter':
         case ' ': {
           event.preventDefault();
           if (!isOpen) {
-            openDropdown();
+            openDropdown(undefined, 'keyboard');
             return;
           }
           if (resolvedHighlightedIndex === 0) {
@@ -360,8 +424,12 @@ export function MultiSelect({
           .filter(Boolean)
           .join(' ')}
         onMouseDown={handleOptionMouseDown}
-        onMouseEnter={() => setHighlightedIndex(0)}
+        onMouseEnter={() => {
+          highlightSourceRef.current = 'pointer';
+          setHighlightedIndex(0);
+        }}
         onClick={() => {
+          highlightSourceRef.current = 'pointer';
           setHighlightedIndex(0);
           selectAll();
         }}
@@ -397,7 +465,10 @@ export function MultiSelect({
               .filter(Boolean)
               .join(' ')}
             onMouseDown={handleOptionMouseDown}
-            onMouseEnter={() => setHighlightedIndex(itemIndex)}
+            onMouseEnter={() => {
+              highlightSourceRef.current = 'pointer';
+              setHighlightedIndex(itemIndex);
+            }}
             onClick={() => handleOptionClick(option.value, itemIndex)}
           >
             <span

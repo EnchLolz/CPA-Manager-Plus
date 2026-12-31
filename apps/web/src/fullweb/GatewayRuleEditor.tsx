@@ -8,7 +8,6 @@ import {
   VALUE_TYPES,
   formToRule,
   parseRuleText,
-  ruleSummary,
   ruleToForm,
   type RuleConditionKind,
   type RuleConditionRow,
@@ -17,6 +16,7 @@ import {
   type RuleParamType,
   type RuleValueType,
 } from './gatewayRuleForm';
+import { PayloadRuleRow } from './PayloadRuleDisplay';
 import { stringifyGatewayJSON } from './gatewayRuleJSON';
 
 // One payload rule family editor. The structured form and the advanced JSON view
@@ -44,16 +44,23 @@ export function GatewayRuleEditor({
   family,
   rules,
   readOnly,
+  initialExpandedIndex,
   onCancel,
   onApply,
 }: {
   family: GatewayFamilyMeta;
   rules: unknown[];
   readOnly: boolean;
+  initialExpandedIndex?: number | null;
   onCancel: () => void;
   onApply: (rules: unknown[]) => void;
 }) {
   const [list, setList] = useState<unknown[]>(() => rules.map((rule) => structuredClone(rule)));
+  const [expanded, setExpanded] = useState<Record<number, boolean>>(() =>
+    typeof initialExpandedIndex === 'number' && initialExpandedIndex >= 0
+      ? { [initialExpandedIndex]: true }
+      : {}
+  );
   const [editing, setEditing] = useState<number | null>(null);
   const [form, setForm] = useState<RuleForm | null>(null);
   const [jsonText, setJsonText] = useState('');
@@ -136,6 +143,7 @@ export function GatewayRuleEditor({
   }
 
   function move(from: number, to: number) {
+    setExpanded({});
     setList((current) => {
       if (to < 0 || to >= current.length) return current;
       const next = [...current];
@@ -146,6 +154,7 @@ export function GatewayRuleEditor({
   }
 
   function copy(index: number) {
+    setExpanded({});
     setList((current) => {
       const next = [...current];
       next.splice(index + 1, 0, structuredClone(current[index]));
@@ -158,15 +167,16 @@ export function GatewayRuleEditor({
       <button type="button" className="btn btn-secondary" data-testid="rule-close" onClick={onCancel}>
         {c('ruleCancel')}
       </button>
-      <button
-        type="button"
-        className="btn btn-primary"
-        data-testid="rule-save"
-        disabled={readOnly}
-        onClick={() => onApply(list)}
-      >
-        {c('ruleSaveDraft')}
-      </button>
+      {readOnly ? null : (
+        <button
+          type="button"
+          className="btn btn-primary"
+          data-testid="rule-save"
+          onClick={() => onApply(list)}
+        >
+          {c('ruleSaveDraft')}
+        </button>
+      )}
     </>
   ) : (
     <>
@@ -214,53 +224,68 @@ export function GatewayRuleEditor({
         {!editorOpen && (
           <div className="rule-list" data-testid="rule-list">
             {list.map((rule, index) => (
-              <div className="rule-summary" key={index} data-testid={'rule-' + index}>
-                <div className="rule-summary-main">
-                  <span className="badge">{index + 1}</span>
-                  <strong className="rule-summary-text">{ruleSummary(rule, family)}</strong>
-                </div>
-                <div className="actions">
-                  <button
-                    className="btn btn-secondary btn-sm"
-                    data-testid={'rule-edit-' + index}
-                    disabled={readOnly}
-                    onClick={() => startEdit(index)}
-                  >
-                    {c('ruleEdit')}
-                  </button>
-                  <button
-                    className="btn btn-secondary btn-sm"
-                    data-testid={'rule-copy-' + index}
-                    disabled={readOnly}
-                    onClick={() => copy(index)}
-                  >
-                    {c('ruleCopy')}
-                  </button>
-                  <button
-                    className="btn btn-secondary btn-sm"
-                    data-testid={'rule-up-' + index}
-                    disabled={readOnly || index === 0}
-                    onClick={() => move(index, index - 1)}
-                  >
-                    {c('ruleMoveUp')}
-                  </button>
-                  <button
-                    className="btn btn-secondary btn-sm"
-                    data-testid={'rule-down-' + index}
-                    disabled={readOnly || index === list.length - 1}
-                    onClick={() => move(index, index + 1)}
-                  >
-                    {c('ruleMoveDown')}
-                  </button>
-                  <button
-                    className="btn btn-secondary btn-sm"
-                    data-testid={'rule-remove-' + index}
-                    disabled={readOnly}
-                    onClick={() => setList((current) => current.filter((_, at) => at !== index))}
-                  >
-                    {c('ruleRemove')}
-                  </button>
-                </div>
+              <div className="rule-summary-row" key={index} data-testid={'rule-' + index}>
+                <PayloadRuleRow
+                  rule={rule}
+                  family={family}
+                  index={index}
+                  expanded={Boolean(expanded[index])}
+                  onToggleExpand={() =>
+                    setExpanded((current) => ({ ...current, [index]: !current[index] }))
+                  }
+                  testIdPrefix="rule-editor"
+                  actions={
+                    readOnly ? null : (
+                      <div className="actions">
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          data-testid={'rule-edit-' + index}
+                          onClick={() => startEdit(index)}
+                        >
+                          {c('ruleEdit')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          data-testid={'rule-copy-' + index}
+                          onClick={() => copy(index)}
+                        >
+                          {c('ruleCopy')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          data-testid={'rule-up-' + index}
+                          disabled={index === 0}
+                          onClick={() => move(index, index - 1)}
+                        >
+                          {c('ruleMoveUp')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          data-testid={'rule-down-' + index}
+                          disabled={index === list.length - 1}
+                          onClick={() => move(index, index + 1)}
+                        >
+                          {c('ruleMoveDown')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          data-testid={'rule-remove-' + index}
+                          onClick={() => {
+                            setExpanded({});
+                            setList((current) => current.filter((_, at) => at !== index));
+                          }}
+                        >
+                          {c('ruleRemove')}
+                        </button>
+                      </div>
+                    )
+                  }
+                />
               </div>
             ))}
             {!list.length && (
@@ -268,20 +293,23 @@ export function GatewayRuleEditor({
                 {c('ruleEmpty')}
               </p>
             )}
-            <button
-              className="btn btn-secondary"
-              data-testid="rule-add"
-              disabled={readOnly}
-              onClick={() => startEdit(null)}
-            >
-              {c('ruleAdd')}
-            </button>
+            {readOnly ? null : (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                data-testid="rule-add"
+                onClick={() => startEdit(null)}
+              >
+                {c('ruleAdd')}
+              </button>
+            )}
           </div>
         )}
         {editorOpen && form && (
           <div className="rule-form">
             <div className="editor-modes" role="group" aria-label={c('ruleMode')}>
               <button
+                type="button"
                 className="btn btn-secondary btn-sm"
                 aria-pressed={mode === 'structured'}
                 data-testid="rule-mode-structured"
@@ -290,6 +318,7 @@ export function GatewayRuleEditor({
                 {c('ruleStructured')}
               </button>
               <button
+                type="button"
                 className="btn btn-secondary btn-sm"
                 aria-pressed={mode === 'json'}
                 data-testid="rule-mode-json"

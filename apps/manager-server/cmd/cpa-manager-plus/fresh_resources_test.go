@@ -452,6 +452,11 @@ func TestLegacyBridgePathAllowlistCoversExistingReadAndAuthFlows(t *testing.T) {
 		{resource: "v8/management/reload", method: http.MethodPost, allowed: false},
 		{resource: "v0/management/model-prices/runtime-models", method: http.MethodGet, allowed: true},
 		{resource: "v0/management/model-prices/runtime-models", method: http.MethodPost, allowed: false},
+		{resource: "v0/management/model-prices/candidates", method: http.MethodGet, allowed: true},
+		{resource: "v0/management/model-prices/candidates", method: http.MethodPost, allowed: false},
+		{resource: "v0/management/model-prices/association", method: http.MethodPut, allowed: true},
+		{resource: "v0/management/model-prices/association", method: http.MethodGet, allowed: false},
+		{resource: "v0/management/model-prices/association", method: http.MethodPost, allowed: false},
 		{resource: "v0/management/workbuddy/status", method: http.MethodGet, allowed: true},
 		{resource: "v0/management/workbuddy/status", method: http.MethodPost, allowed: true},
 		{resource: "v8/management/plugin-routes/workbuddy/status", method: http.MethodGet, allowed: true},
@@ -583,6 +588,117 @@ func TestFreshCanonicalModelPricesSyncUsesDefaultSources(t *testing.T) {
 		payload.Prices["litellm-only"].Source != "litellm" ||
 		payload.Prices["openrouter-only"].Source != "openrouter" {
 		t.Fatalf("synced prices = %#v", payload.Prices)
+	}
+}
+
+func TestFreshCanonicalModelPricesCandidatesAndAssociation(t *testing.T) {
+	modelsDevServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"openai": {
+				"models": {
+					"gpt-5.2": {"name": "GPT-5.2", "cost": {"input": 2.5, "output": 10}},
+					"gpt-5-mini": {"name": "GPT-5 Mini", "cost": {"input": 0.25, "output": 2}}
+				}
+			}
+		}`))
+	}))
+	t.Cleanup(modelsDevServer.Close)
+
+	oldModelsDev := freshModelsDevModelPriceSyncURL
+	freshModelsDevModelPriceSyncURL = modelsDevServer.URL
+	t.Cleanup(func() {
+		freshModelsDevModelPriceSyncURL = oldModelsDev
+	})
+
+	app := newInstallationTestApplication(t)
+	markFreshProductComplete(t, app)
+
+	// Seed an existing price row first so association has an expected snapshot.
+	syncReq := httptest.NewRequest(
+		http.MethodPost,
+		currentInstallManagementAPIV2Prefix+"cpamp/v0/management/model-prices/sync",
+		strings.NewReader(`{"models":["gpt-5.2"]}`),
+	)
+	syncReq.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+	syncReq.Header.Set("Content-Type", "application/json")
+	syncRes := httptest.NewRecorder()
+	app.canonicalAPI(syncRes, syncReq)
+	if syncRes.Code != http.StatusOK {
+		t.Fatalf("seed sync returned %d: %s", syncRes.Code, syncRes.Body.String())
+	}
+	var seeded struct {
+		Prices map[string]json.RawMessage `json:"prices"`
+	}
+	if err := json.Unmarshal(syncRes.Body.Bytes(), &seeded); err != nil {
+		t.Fatalf("decode sync response: %v", err)
+	}
+	if len(seeded.Prices["gpt-5.2"]) == 0 {
+		t.Fatalf("missing seeded gpt-5.2 price: %s", syncRes.Body.String())
+	}
+
+	// 1. Query models.dev candidates through canonical Full Web bridge
+	candReq := httptest.NewRequest(
+		http.MethodGet,
+		currentInstallManagementAPIV2Prefix+"cpamp/v0/management/model-prices/candidates?model=gpt-5.2&q=gpt-5-mini",
+		nil,
+	)
+	candReq.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+	candRes := httptest.NewRecorder()
+	app.canonicalAPI(candRes, candReq)
+	if candRes.Code != http.StatusOK {
+		t.Fatalf("model-prices/candidates returned %d: %s", candRes.Code, candRes.Body.String())
+	}
+	var candPayload struct {
+		Candidates []struct {
+			SourceModelID string                 `json:"sourceModelId"`
+			Price         map[string]any         `json:"price"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(candRes.Body.Bytes(), &candPayload); err != nil {
+		t.Fatalf("decode candidates response: %v", err)
+	}
+	if len(candPayload.Candidates) != 1 || candPayload.Candidates[0].SourceModelID != "openai/gpt-5-mini" {
+		t.Fatalf("candidates = %+v; body = %s", candPayload.Candidates, candRes.Body.String())
+	}
+
+	// 2. Pin association through canonical Full Web bridge
+	chosenPrice := candPayload.Candidates[0].Price
+	chosenPrice["associationMode"] = "pinned"
+	pinBody, err := json.Marshal(map[string]any{
+		"model":    "gpt-5.2",
+		"expected": seeded.Prices["gpt-5.2"],
+		"price":    chosenPrice,
+	})
+	if err != nil {
+		t.Fatalf("marshal pin body: %v", err)
+	}
+	pinReq := httptest.NewRequest(
+		http.MethodPut,
+		currentInstallManagementAPIV2Prefix+"cpamp/v0/management/model-prices/association",
+		bytes.NewReader(pinBody),
+	)
+	pinReq.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+	pinReq.Header.Set("Content-Type", "application/json")
+	pinRes := httptest.NewRecorder()
+	app.canonicalAPI(pinRes, pinReq)
+	if pinRes.Code != http.StatusOK {
+		t.Fatalf("model-prices/association pin returned %d: %s", pinRes.Code, pinRes.Body.String())
+	}
+	var pinPayload struct {
+		Prices map[string]struct {
+			Source          string  `json:"source"`
+			SourceModelID   string  `json:"sourceModelId"`
+			AssociationMode string  `json:"associationMode"`
+			Prompt          float64 `json:"prompt"`
+		} `json:"prices"`
+	}
+	if err := json.Unmarshal(pinRes.Body.Bytes(), &pinPayload); err != nil {
+		t.Fatalf("decode association response: %v", err)
+	}
+	entry := pinPayload.Prices["gpt-5.2"]
+	if entry.Source != "models.dev" || entry.SourceModelID != "openai/gpt-5-mini" || entry.AssociationMode != "pinned" || entry.Prompt != 0.25 {
+		t.Fatalf("pinned price = %+v", entry)
 	}
 }
 

@@ -10,9 +10,10 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
-	modelpricesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/modelprice"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshconfig"
+	modelpricesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/modelprice"
 )
 
 type Handler struct {
@@ -49,19 +50,62 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 			response.Error(w, http.StatusInternalServerError, err)
 			return
 		}
-		response.JSON(w, http.StatusOK, map[string]any{"prices": prices})
+		response.JSON(w, http.StatusOK, map[string]any{
+			"prices":   prices,
+			"revision": model.ModelPriceTableRevision(prices),
+		})
 	case path == "/v0/management/model-prices" && r.Method == http.MethodPut:
 		var req modelpricesvc.UpdateRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			response.Error(w, http.StatusBadRequest, err)
 			return
 		}
-		prices, err := h.App.ModelPriceService.Replace(r.Context(), req.Prices)
+		prices, err := h.App.ModelPriceService.ReplaceWithRevision(r.Context(), req.Prices, req.ExpectedRevision)
 		if err != nil {
 			response.Error(w, modelPriceMutationStatus(err, http.StatusBadRequest), err)
 			return
 		}
-		response.JSON(w, http.StatusOK, map[string]any{"prices": prices})
+		response.JSON(w, http.StatusOK, map[string]any{
+			"prices":   prices,
+			"revision": model.ModelPriceTableRevision(prices),
+		})
+	case path == "/v0/management/model-prices/association" && r.Method == http.MethodPut:
+		var req modelpricesvc.UpdateAssociationRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			response.Error(w, http.StatusBadRequest, err)
+			return
+		}
+		prices, err := h.App.ModelPriceService.UpdateAssociation(r.Context(), req)
+		if err != nil {
+			if writeExternalGateError(w, err) {
+				return
+			}
+			status := modelPriceMutationStatus(err, response.ModelPriceErrorStatus(err))
+			if status == http.StatusInternalServerError {
+				status = http.StatusBadRequest
+			}
+			response.Error(w, status, err)
+			return
+		}
+		response.JSON(w, http.StatusOK, map[string]any{
+			"prices":   prices,
+			"revision": model.ModelPriceTableRevision(prices),
+		})
+	case path == "/v0/management/model-prices/candidates" && r.Method == http.MethodGet:
+		modelID := strings.TrimSpace(r.URL.Query().Get("model"))
+		if modelID == "" {
+			response.Error(w, http.StatusBadRequest, errors.New("model is required"))
+			return
+		}
+		result, err := h.App.ModelPriceService.LookupCandidates(r.Context(), modelID, r.URL.Query().Get("q"))
+		if err != nil {
+			if writeExternalGateError(w, err) {
+				return
+			}
+			response.Error(w, response.ModelPriceErrorStatus(err), err)
+			return
+		}
+		response.JSON(w, http.StatusOK, result)
 	case path == "/v0/management/model-prices/sync" && r.Method == http.MethodPost:
 		var req modelpricesvc.SyncRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -83,7 +127,9 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 }
 
 func modelPriceMutationStatus(err error, fallback int) int {
-	if errors.Is(err, modelpricesvc.ErrStructureChangeAfterRawDeletion) {
+	if errors.Is(err, modelpricesvc.ErrStructureChangeAfterRawDeletion) ||
+		errors.Is(err, modelpricesvc.ErrAssociationConflict) ||
+		errors.Is(err, modelpricesvc.ErrCandidateStale) {
 		return http.StatusConflict
 	}
 	return fallback

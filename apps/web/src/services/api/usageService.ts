@@ -40,6 +40,8 @@ const USAGE_SERVICE_ERROR_CODES = new Set([
   'api_key_alias_duplicate',
   'model_price_sync_failed',
   'model_price_structure_locked_by_usage_archive',
+  'model_price_association_conflict',
+  'model_price_candidate_stale',
   'management_rejected',
   'target_moved',
   'external_management_key_rejected',
@@ -675,6 +677,7 @@ export interface CodexInspectionActionOverride {
 
 export interface ModelPricesResponse {
   prices: Record<string, ModelPrice>;
+  revision?: string;
 }
 
 export interface ModelPriceUsageStat {
@@ -3277,6 +3280,22 @@ export const usageServiceApi = {
     });
   },
 
+  lookupModelPriceCandidates: async (
+    base: string,
+    model: string,
+    query: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<ModelPriceSyncCandidateSet> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.get<ModelPriceSyncCandidateSet>(
+        buildUrl(base, '/v0/management/model-prices/candidates'),
+        { params: { model, q: query }, headers: authHeaders(managementKey), signal }
+      );
+      return response.data;
+    });
+  },
+
   getModelPrices: async (base: string, managementKey?: string): Promise<ModelPricesResponse> => {
     return withUsageServiceError(async () => {
       const response = await usageAxios.get<ModelPricesResponse>(
@@ -3329,12 +3348,34 @@ export const usageServiceApi = {
   saveModelPrices: async (
     base: string,
     prices: Record<string, ModelPrice>,
+    managementKey?: string,
+    expectedRevision?: string
+  ): Promise<ModelPricesResponse> => {
+    return withUsageServiceError(async () => {
+      const payload = expectedRevision ? { prices, expectedRevision } : { prices };
+      const response = await usageAxios.put<ModelPricesResponse>(
+        buildUrl(base, '/v0/management/model-prices'),
+        payload,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
+      return response.data;
+    });
+  },
+
+  updateModelPriceAssociation: async (
+    base: string,
+    model: string,
+    price: ModelPrice,
+    expected: ModelPrice,
     managementKey?: string
   ): Promise<ModelPricesResponse> => {
     return withUsageServiceError(async () => {
       const response = await usageAxios.put<ModelPricesResponse>(
-        buildUrl(base, '/v0/management/model-prices'),
-        { prices },
+        buildUrl(base, '/v0/management/model-prices/association'),
+        { model, price, expected },
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),

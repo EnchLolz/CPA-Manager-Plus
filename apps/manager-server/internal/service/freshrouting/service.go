@@ -5,6 +5,7 @@ package freshrouting
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
@@ -85,13 +86,25 @@ type Driver interface {
 	Verify(context.Context, State) error
 }
 type Service struct {
-	store  freshstore.Store
-	driver Driver
-	mu     sync.Mutex
+	store             freshstore.Store
+	driver            Driver
+	deploymentProfile string
+	mu                sync.Mutex
 }
 
 func New(store freshstore.Store, driver Driver) *Service {
 	return &Service{store: store, driver: driver}
+}
+
+// SetDeploymentProfile records an optional host deployment profile (for
+// example "linux-user-external") projected onto OperationDocument views.
+func (s *Service) SetDeploymentProfile(profile string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.deploymentProfile = profile
+	s.mu.Unlock()
 }
 
 func (s *Service) Prepare(ctx context.Context, id bootstrap.FreshIdentity, target string) (bootstrap.FreshOperation, error) {
@@ -321,6 +334,10 @@ func (s *Service) activate(ctx context.Context, id bootstrap.FreshIdentity, vali
 			return r.Operation, err
 		}
 	}
+	if strings.EqualFold(strings.TrimSpace(s.deploymentProfile), ProfileLinuxUserExternal) &&
+		(strings.TrimSpace(r.Operation.Routing.InferenceTarget) != "" || r.Operation.Routing.SharedEntry) {
+		return r.Operation, ErrConflict
+	}
 	if !r.Operation.ProductComplete && !r.Operation.Routing.Committed {
 		if err := validateIntentForStrategy(r.Operation.Strategy.Strategy, AccessIntent{
 			Target:          r.Operation.Routing.Target,
@@ -470,6 +487,10 @@ func (s *Service) Restore(ctx context.Context) error {
 	}
 	if r.Operation.Validate() != nil || s.driver == nil {
 		return ErrBlocked
+	}
+	if strings.EqualFold(strings.TrimSpace(s.deploymentProfile), ProfileLinuxUserExternal) &&
+		(strings.TrimSpace(r.Operation.Routing.InferenceTarget) != "" || r.Operation.Routing.SharedEntry) {
+		return ErrConflict
 	}
 	wanted := StateFor(r.Operation)
 	actual, err := s.driver.Inspect(ctx)

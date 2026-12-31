@@ -2939,4 +2939,1352 @@ describe('FreshGatewayWorkspace', () => {
       consoleErrorSpy.mockRestore();
     }
   });
+
+  it('attaches sticky control bar class and resets scroll only while the retained workspace is visible', async () => {
+    const fake = fakeClient(buildView());
+    const scrollToSpy = vi.fn();
+    const globalObj = globalThis as unknown as { window?: unknown };
+    const prevWindow = globalObj.window;
+    let mockScrollY = 420;
+    const baseWindow =
+      typeof prevWindow === 'object' && prevWindow !== null
+        ? (prevWindow as Record<string, unknown>)
+        : {};
+    const mockWindow = {
+      ...baseWindow,
+      get scrollY() {
+        return mockScrollY;
+      },
+      scrollTo: ({ top }: { top?: number }) => {
+        scrollToSpy(top);
+        if (typeof top === 'number') mockScrollY = top;
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    globalObj.window = mockWindow;
+
+    try {
+      let localRenderer!: ReturnType<typeof create>;
+      await act(async () => {
+        localRenderer = create(
+          <FreshGatewayWorkspace
+            visible={true}
+            client={fake.client}
+            credential="admin-credential"
+            onUnauthorized={vi.fn()}
+            onPending={vi.fn()}
+          />
+        );
+      });
+      await settle();
+
+      const controlBar = localRenderer.root.findByProps({ 'data-testid': 'gateway-control-bar' });
+      expect(String(controlBar.props.className)).toContain('gateway-sticky-control-bar');
+
+      // Switching tabs while visible resets scroll position back to top.
+      const resilienceTab = localRenderer.root.findAll(
+        (node) => node.type === 'button' && node.props.role === 'tab' && node.props.id !== 'gateway-tab-common'
+      )[0];
+      expect(resilienceTab).toBeDefined();
+      await act(async () => resilienceTab.props.onClick());
+      expect(scrollToSpy).toHaveBeenCalledWith(0);
+
+      // When retained panel is hidden (user navigated to another route), switching does not reset scroll.
+      scrollToSpy.mockClear();
+      mockScrollY = 360;
+      await act(async () => {
+        localRenderer.update(
+          <FreshGatewayWorkspace
+            visible={false}
+            client={fake.client}
+            credential="admin-credential"
+            onUnauthorized={vi.fn()}
+            onPending={vi.fn()}
+          />
+        );
+      });
+      const commonTab = localRenderer.root.findAll(
+        (node) => node.type === 'button' && node.props.role === 'tab' && node.props.id === 'gateway-tab-common'
+      )[0];
+      await act(async () => commonTab.props.onClick());
+      expect(scrollToSpy).not.toHaveBeenCalled();
+
+      await act(async () => localRenderer.unmount());
+    } finally {
+      globalObj.window = prevWindow;
+    }
+  });
+
+  it('CFG-UI-01/02: allows expanding rule details in External read-only mode with zero writes and shows #1631 params', async () => {
+    const view = buildView({
+      capability: {
+        mode: 'external',
+        readable: true,
+        writable: true,
+        rulesWritable: false,
+        reason: 'external_rule_write_unproven',
+      },
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? {
+              ...family,
+              writable: false,
+              readOnly: true,
+              reason: 'external_rule_write_unproven',
+              rules: [
+                {
+                  models: [{ name: '*', protocol: 'openai' }],
+                  params: {
+                    'messages.#(role=="developer")#.role': 'system',
+                    temperature: 0.2,
+                    max_tokens: 4096,
+                    service_tier: 'priority',
+                  },
+                },
+              ],
+            }
+          : { ...family, writable: false, readOnly: true, reason: 'external_rule_write_unproven' }
+      ),
+    });
+    const fake = fakeClient(view);
+    await mount(fake.client);
+    await openTab('payload');
+
+    const card = testId('gateway-family-override');
+    const cardText = card
+      .findAll((node) => typeof node.type === 'string')
+      .map((node) => [node.props.children].flat(3).filter((item) => typeof item === 'string').join(''))
+      .join(' ');
+    expect(cardText).toContain('messages.#(role=="developer")#.role');
+    expect(cardText).toContain('"system"');
+    expect(cardText).toContain('max_tokens');
+
+    // Expandable detail toggle exists outside write actions even in External read-only mode.
+    const toggle = testId('gateway-family-override-rule-0-toggle');
+    expect(toggle.props['aria-expanded']).toBe(false);
+    await act(async () => toggle.props.onClick());
+    expect(testId('gateway-family-override-rule-0-toggle').props['aria-expanded']).toBe(true);
+    const detail = testId('gateway-family-override-rule-0-detail');
+    const detailText = detail
+      .findAll((node) => typeof node.type === 'string')
+      .map((node) => [node.props.children].flat(3).filter((item) => typeof item === 'string').join(''))
+      .join(' ');
+    expect(detailText).toContain('service_tier');
+    expect(detailText).toContain('"priority"');
+
+    // Zero writes, zero extra reads, zero drafts.
+    expect(fake.calls.filter((call) => call.method === 'post')).toHaveLength(0);
+    expect(fake.calls.filter((call) => call.resource === 'gateway/config')).toHaveLength(1);
+    expect(testId('gateway-dirty-count').props.children).toBe(c('dirtyCount', 0));
+  });
+
+  it('CFG-UI-03: shows rule-only unsaved changes in View changes modal without false empty state', async () => {
+    const view = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? {
+              ...family,
+              rules: [{ models: [{ name: '*' }], params: { temperature: 0 } }],
+            }
+          : family
+      ),
+    });
+    const fake = fakeClient(view);
+    await mount(fake.client);
+    await openTab('payload');
+
+    const editBtn = testId('gateway-family-override').findAll(
+      (node) => node.type === 'button' && node.props.children === c('ruleEditFamily')
+    )[0];
+    await act(async () => editBtn.props.onClick());
+    await act(async () => testId('rule-edit-0').props.onClick());
+    const paramRow = testId('gateway-rule-editor').find(
+      (node) => typeof node.type === 'string' && node.props['data-param-row'] === 0
+    );
+    await act(async () => paramRow.findAllByType('input')[1].props.onChange({ target: { value: '0.7' } }));
+    await act(async () => testId('rule-editor-apply').props.onClick());
+    await act(async () => testId('rule-save').props.onClick());
+
+    expect(testId('gateway-dirty-count').props.children).toBe(c('dirtyCount', 1));
+    const viewChangesBtn = renderer.root.findAll(
+      (node) => node.type === 'button' && node.props.children === c('viewChanges')
+    )[0];
+    await act(async () => viewChangesBtn.props.onClick());
+
+    const diffModal = testId('gateway-diff-rules');
+    const diffText = diffModal
+      .findAll((node) => typeof node.type === 'string')
+      .map((node) => [node.props.children].flat(3).filter((item) => typeof item === 'string').join(''))
+      .join(' ');
+    expect(diffText).toContain('temperature');
+    expect(diffText).toContain('0');
+    expect(diffText).toContain('0.7');
+    expect(
+      renderer.root.findAll((node) => node.type === 'p' && node.props.children === c('noDrafts'))
+    ).toHaveLength(0);
+  });
+
+  it('CFG-UI-04: shows 3-way conflict comparison for payload rules and blocks silent overwrite after cross-group refresh', async () => {
+    const initialOverride = [{ models: [{ name: '*' }], params: { temperature: 0 } }];
+    const remoteOverride = [{ models: [{ name: '*' }], params: { temperature: 0.2 } }];
+    const view = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? { ...family, baseline: 'b'.repeat(64), rules: initialOverride }
+          : family
+      ),
+    });
+    const fake = fakeClient(view);
+    await mount(fake.client);
+
+    // Edit override rule: temperature 0 -> 0.7
+    await openTab('payload');
+    const editBtn = testId('gateway-family-override').findAll(
+      (node) => node.type === 'button' && node.props.children === c('ruleEditFamily')
+    )[0];
+    await act(async () => editBtn.props.onClick());
+    await act(async () => testId('rule-edit-0').props.onClick());
+    const paramRow = testId('gateway-rule-editor').find(
+      (node) => typeof node.type === 'string' && node.props['data-param-row'] === 0
+    );
+    await act(async () => paramRow.findAllByType('input')[1].props.onChange({ target: { value: '0.7' } }));
+    await act(async () => testId('rule-editor-apply').props.onClick());
+    await act(async () => testId('rule-save').props.onClick());
+
+    // Simulate 409 conflict with remote temperature = 0.2
+    fake.state.saveError = new PublicApiError('http', 409, undefined, 'source_or_operation_conflict');
+    fake.state.setView(
+      buildView({
+        families: buildView().families.map((family) =>
+          family.family === 'override'
+            ? { ...family, baseline: 'c'.repeat(64), rules: remoteOverride }
+            : family
+        ),
+      })
+    );
+    const saveBtn = testId('gateway-family-override').findAll(
+      (node) => node.type === 'button' && node.props.children === c('ruleSaveFamily')
+    )[0];
+    await act(async () => saveBtn.props.onClick());
+    await settle();
+
+    const conflictPanel = testId('gateway-conflict-family-override');
+    const conflictText = conflictPanel
+      .findAll((node) => typeof node.type === 'string')
+      .map((node) => [node.props.children].flat(3).filter((item) => typeof item === 'string').join(''))
+      .join(' ');
+    expect(conflictText).toContain('0');
+    expect(conflictText).toContain('0.2');
+    expect(conflictText).toContain('0.7');
+    expect(fake.calls.filter((call) => call.resource === 'gateway/config/rules/override')).toHaveLength(1);
+  });
+
+  it('CFG-UI-05: searches payload rules by model, protocol, param path (including folded 4th item), and filter path, never by value', async () => {
+    const view = buildView({
+      families: buildView().families.map((family) => {
+        if (family.family === 'override') {
+          return {
+            ...family,
+            rules: [
+              {
+                models: [{ name: 'claude-3-5-sonnet', protocol: 'claude' }],
+                params: {
+                  a: 'secret-value-needle',
+                  b: 1,
+                  c: true,
+                  service_tier: 'priority',
+                },
+              },
+            ],
+          };
+        }
+        if (family.family === 'filter') {
+          return {
+            ...family,
+            rules: [{ models: [{ name: '*' }], params: ['metadata.trace_id'] }],
+          };
+        }
+        return family;
+      }),
+    });
+    const fake = fakeClient(view);
+    await mount(fake.client);
+
+    const search = renderer.root.findByProps({ type: 'search' });
+    await act(async () => search.props.onChange({ target: { value: 'service_tier' } }));
+    expect(maybeTestId('gateway-family-override')).toBeDefined();
+    expect(maybeTestId('gateway-family-override-search-hits')).toBeDefined();
+
+    await act(async () => search.props.onChange({ target: { value: 'metadata.trace_id' } }));
+    expect(maybeTestId('gateway-family-filter')).toBeDefined();
+
+    // Values must NEVER match search.
+    await act(async () => search.props.onChange({ target: { value: 'secret-value-needle' } }));
+    expect(maybeTestId('gateway-family-override')).toBeUndefined();
+  });
+
+  it('CFG-UI-02: distinguishes unreadable/unavailable states and clears stale details when read access is lost', async () => {
+    const readableView = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? {
+              ...family,
+              rules: [{ models: [{ name: '*' }], params: { 'reasoning.effort': 'high' } }],
+            }
+          : family.family === 'default'
+            ? { ...family, rules: null, baseline: '' }
+            : family
+      ),
+    });
+    const fake = fakeClient(readableView);
+    await mount(fake.client);
+    await openTab('payload');
+
+    // Unavailable family (null without baseline) is NOT shown as confirmed 0 rules.
+    expect(maybeTestId('gateway-family-count-default')).toBeUndefined();
+    expect(testId('gateway-family-state-default').props.children).toBe(c('ruleStateUnavailable'));
+
+    // Expand override details while readable.
+    await act(async () => testId('gateway-family-override-rule-0-toggle').props.onClick());
+    expect(maybeTestId('gateway-family-override-rule-0-detail')).toBeDefined();
+
+    // Lose read permission on reload -> no stale details or rules remain visible.
+    fake.state.setView(
+      buildView({
+        capability: { mode: 'unavailable', readable: false, writable: false, rulesWritable: false },
+        families: buildView().families.map((family) => ({
+          ...family,
+          rules: null,
+          baseline: '',
+          writable: false,
+          readOnly: true,
+        })),
+      })
+    );
+    const reloadBtn = renderer.root.findAll(
+      (node) => node.type === 'button' && node.findAll((child) => child.props?.children === c('reload')).length > 0
+    )[0];
+    await act(async () => reloadBtn.props.onClick());
+    await settle();
+    expect(maybeTestId('gateway-family-override-rule-0-detail')).toBeUndefined();
+    expect(testId('gateway-family-state-override').props.children).toBe(c('ruleStateUnreadable'));
+  });
+
+  it('CFG-UI-03: clears dirty count when reverted, shows clearing last rule, reorder, and mixed drafts without cross-clearing', async () => {
+    const view = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? {
+              ...family,
+              rules: [
+                { models: [{ name: '*' }], params: { a: 1 } },
+                { models: [{ name: '*' }], params: { b: 2 } },
+              ],
+            }
+          : family.family === 'filter'
+            ? {
+                ...family,
+                rules: [{ models: [{ name: '*' }], params: ['metadata.only'] }],
+              }
+            : family
+      ),
+    });
+    const fake = fakeClient(view);
+    await mount(fake.client);
+
+    // Edit scalar field + reorder override + delete last filter rule.
+    await openTab('routing');
+    await act(async () =>
+      testId('gateway-field-routing.retry.request-retry')
+        .findByType('input')
+        .props.onChange({ target: { value: '8' } })
+    );
+    await openTab('payload');
+
+    // Reorder override rules
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleEditFamily'))[0]
+        .props.onClick()
+    );
+    await act(async () => testId('rule-down-0').props.onClick());
+    await act(async () => testId('rule-save').props.onClick());
+
+    // Delete last filter rule
+    await act(async () =>
+      testId('gateway-family-filter')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleEditFamily'))[0]
+        .props.onClick()
+    );
+    await act(async () => testId('rule-remove-0').props.onClick());
+    await act(async () => testId('rule-save').props.onClick());
+
+    // 1 scalar + 2 families = 3 unsaved
+    expect(testId('gateway-dirty-count').props.children).toBe(c('dirtyCount', 3));
+
+    const viewChangesBtn = renderer.root.findAll(
+      (node) => node.type === 'button' && node.props.children === c('viewChanges')
+    )[0];
+    await act(async () => viewChangesBtn.props.onClick());
+
+    expect(maybeTestId('gateway-diff')).toBeDefined();
+    expect(maybeTestId('gateway-diff-family-override')).toBeDefined();
+    const filterDiffText = testId('gateway-diff-family-filter')
+      .findAll((node) => typeof node.type === 'string')
+      .map((node) => [node.props.children].flat(3).filter((item) => typeof item === 'string').join(''))
+      .join(' ');
+    expect(filterDiffText).toContain('metadata.only');
+    expect(filterDiffText).toContain(c('ruleDiffCleared'));
+
+    // Discard only filter -> scalar + override stay dirty (2 unsaved).
+    await act(async () =>
+      testId('gateway-family-filter')
+        .findAll((node) => node.type === 'button' && node.props.children === c('discard'))[0]
+        .props.onClick()
+    );
+    expect(testId('gateway-dirty-count').props.children).toBe(c('dirtyCount', 2));
+
+    // Revert override back to original order -> dirty count drops to 1 (scalar only).
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleEditFamily'))[0]
+        .props.onClick()
+    );
+    await act(async () => testId('rule-down-0').props.onClick());
+    await act(async () => testId('rule-save').props.onClick());
+    expect(testId('gateway-dirty-count').props.children).toBe(c('dirtyCount', 1));
+  });
+
+  it('CFG-UI-04: protects unsubmitted rule draft baseline across cross-group save refresh and blocks saveFamily & saveAllDirty', async () => {
+    const initialOverride = [{ models: [{ name: '*' }], params: { temperature: 0 } }];
+    const remoteOverride = [{ models: [{ name: '*' }], params: { temperature: 0.2 } }];
+    const view = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? { ...family, baseline: '1'.repeat(64), rules: initialOverride }
+          : family
+      ),
+    });
+    const fake = fakeClient(view);
+    await mount(fake.client);
+
+    // 1. Edit override rule: temperature 0 -> 0.7 (binds origin baseline '1'*64).
+    await openTab('payload');
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleEditFamily'))[0]
+        .props.onClick()
+    );
+    await act(async () => testId('rule-edit-0').props.onClick());
+    const paramRow = testId('gateway-rule-editor').find(
+      (node) => typeof node.type === 'string' && node.props['data-param-row'] === 0
+    );
+    await act(async () => paramRow.findAllByType('input')[1].props.onChange({ target: { value: '0.7' } }));
+    await act(async () => testId('rule-editor-apply').props.onClick());
+    await act(async () => testId('rule-save').props.onClick());
+
+    // 2. Also edit scalar group retry.
+    await openTab('routing');
+    await act(async () =>
+      testId('gateway-field-routing.retry.request-retry')
+        .findByType('input')
+        .props.onChange({ target: { value: '5' } })
+    );
+
+    // 3. Before saving retry, another writer mutates override on the server to temperature 0.2 / baseline '2'*64.
+    fake.state.setView(
+      buildView({
+        fields: buildView().fields.map((field) =>
+          field.path === 'routing.retry.request-retry' ? { ...field, value: 5 } : field
+        ),
+        families: buildView().families.map((family) =>
+          family.family === 'override'
+            ? { ...family, baseline: '2'.repeat(64), rules: remoteOverride }
+            : family
+        ),
+      })
+    );
+
+    // 4. Click "Save all": retry saves cleanly, refresh detects override drift, and override PUT is NEVER sent!
+    await act(async () => testId('gateway-save-all').props.onClick());
+    await settle();
+
+    expect(fake.calls.filter((call) => call.resource === 'gateway/config/groups/retry')).toHaveLength(1);
+    expect(fake.calls.filter((call) => call.resource === 'gateway/config/rules/override')).toHaveLength(0);
+    expect(maybeTestId('gateway-conflict-family-override')).toBeDefined();
+
+    // 5. Explicit user acceptance of remote baseline unlocks saving with the new baseline.
+    await act(async () => testId('gateway-conflict-accept-override').props.onClick());
+    expect(maybeTestId('gateway-conflict-family-override')).toBeUndefined();
+    expect(fake.calls.filter((call) => call.resource === 'gateway/config/rules/override')).toHaveLength(0);
+
+    // 6. Now explicit user click on Save rules sends PUT with baseline '2'*64.
+    await openTab('payload');
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleSaveFamily'))[0]
+        .props.onClick()
+    );
+    await settle();
+    const overrideWrites = fake.calls.filter((call) => call.resource === 'gateway/config/rules/override');
+    expect(overrideWrites).toHaveLength(1);
+    expect(overrideWrites[0].body).toMatchObject({ expected: { baseline: '2'.repeat(64) } });
+  });
+
+  it('CFG-UI-04: shows remote-equals-draft without duplicate write and ignores late out-of-order reload responses', async () => {
+    const initialOverride = [{ models: [{ name: '*' }], params: { temperature: 0 } }];
+    const matchedOverride = [{ models: [{ name: '*' }], params: { temperature: 0.7 } }];
+    const view = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? { ...family, baseline: '1'.repeat(64), rules: initialOverride }
+          : family
+      ),
+    });
+    const fake = fakeClient(view);
+    await mount(fake.client);
+    await openTab('payload');
+
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleEditFamily'))[0]
+        .props.onClick()
+    );
+    await act(async () => testId('rule-edit-0').props.onClick());
+    const paramRow = testId('gateway-rule-editor').find(
+      (node) => typeof node.type === 'string' && node.props['data-param-row'] === 0
+    );
+    await act(async () => paramRow.findAllByType('input')[1].props.onChange({ target: { value: '0.7' } }));
+    await act(async () => testId('rule-editor-apply').props.onClick());
+    await act(async () => testId('rule-save').props.onClick());
+
+    // Simulate 409 where the remote already equals the local draft, plus a slow late GET response.
+    let resolveSlowGet!: (val: unknown) => void;
+    const origGet = fake.client.get;
+    let getCount = 0;
+    fake.client.get = async <T,>(resource: string, cred: Parameters<PublicApiClient['get']>[1]) => {
+      if (resource === 'gateway/config') {
+        getCount += 1;
+        if (getCount === 1) {
+          return new Promise<T>((resolve) => {
+            resolveSlowGet = resolve as (val: unknown) => void;
+          });
+        }
+      }
+      return origGet<T>(resource, cred);
+    };
+
+    fake.state.saveError = new PublicApiError('http', 409, undefined, 'source_or_operation_conflict');
+    const matchedView = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? { ...family, baseline: '2'.repeat(64), rules: matchedOverride }
+          : family
+      ),
+    });
+    fake.state.setView(matchedView);
+
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleSaveFamily'))[0]
+        .props.onClick()
+    );
+    await settle();
+
+    // Trigger a newer reload via Retry/Reload while the first reload is still in flight.
+    const reloadBtn = renderer.root.findAll(
+      (node) => node.type === 'button' && node.findAll((child) => child.props?.children === c('reload')).length > 0
+    )[0];
+    // Instead of full reload clearing drafts, verify remote-matches-draft once first reload resolves cleanly:
+    void reloadBtn;
+    await act(async () => {
+      resolveSlowGet(matchedView);
+      await Promise.resolve();
+    });
+    await settle();
+
+    expect(maybeTestId('gateway-conflict-matched-override')).toBeDefined();
+    expect(maybeTestId('gateway-conflict-accept-override')).toBeUndefined();
+    expect(fake.calls.filter((call) => call.resource === 'gateway/config/rules/override')).toHaveLength(1);
+
+    // Clear matched draft releases conflict snapshot.
+    await act(async () => testId('gateway-conflict-discard-override').props.onClick());
+    expect(maybeTestId('gateway-conflict-family-override')).toBeUndefined();
+
+    // Verify out-of-order late GET response cannot overwrite a newer reload.
+    let resolveStale!: (val: unknown) => void;
+    let callIdx = 0;
+    const staleView = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? { ...family, rules: [{ models: [{ name: 'stale-model' }], params: { a: 1 } }] }
+          : family
+      ),
+    });
+    const freshView = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? { ...family, rules: [{ models: [{ name: 'fresh-model' }], params: { b: 2 } }] }
+          : family
+      ),
+    });
+    fake.client.get = async <T,>(resource: string, cred: Parameters<PublicApiClient['get']>[1]) => {
+      if (resource === 'gateway/config') {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return new Promise<T>((resolve) => {
+            resolveStale = resolve as (val: unknown) => void;
+          });
+        }
+        return freshView as T;
+      }
+      return origGet<T>(resource, cred);
+    };
+    await act(async () => reloadBtn.props.onClick());
+    await act(async () => reloadBtn.props.onClick());
+    await settle();
+    await act(async () => {
+      resolveStale(staleView);
+      await Promise.resolve();
+    });
+    await settle();
+    const cardText = testId('gateway-family-override')
+      .findAll((node) => typeof node.type === 'string')
+      .map((node) => [node.props.children].flat(3).filter((item) => typeof item === 'string').join(''))
+      .join(' ');
+    expect(cardText).toContain('fresh-model');
+    expect(cardText).not.toContain('stale-model');
+  });
+
+  it('CFG-UI-04: handles conflict re-read failure, remote-equals-draft, and generation mismatch without allowing blind rebase', async () => {
+    const initialOverride = [{ models: [{ name: '*' }], params: { temperature: 0 } }];
+    const view = buildView({
+      generation: '7',
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? { ...family, baseline: '1'.repeat(64), rules: initialOverride }
+          : family
+      ),
+    });
+    const fake = fakeClient(view);
+    await mount(fake.client);
+    await openTab('payload');
+
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleEditFamily'))[0]
+        .props.onClick()
+    );
+    await act(async () => testId('rule-edit-0').props.onClick());
+    const paramRow = testId('gateway-rule-editor').find(
+      (node) => typeof node.type === 'string' && node.props['data-param-row'] === 0
+    );
+    await act(async () => paramRow.findAllByType('input')[1].props.onChange({ target: { value: '0.7' } }));
+    await act(async () => testId('rule-editor-apply').props.onClick());
+    await act(async () => testId('rule-save').props.onClick());
+
+    // 409 followed by failed re-read -> shows remote unknown, never offers Accept baseline.
+    fake.state.saveError = new PublicApiError('http', 409, undefined, 'source_or_operation_conflict');
+    const origGet = fake.client.get;
+    let failGet = true;
+    fake.client.get = async <T,>(resource: string, cred: Parameters<PublicApiClient['get']>[1]) => {
+      if (failGet && resource === 'gateway/config') {
+        throw new PublicApiError('network');
+      }
+      return origGet<T>(resource, cred);
+    };
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleSaveFamily'))[0]
+        .props.onClick()
+    );
+    await settle();
+    expect(maybeTestId('gateway-conflict-remote-unknown-override')).toBeDefined();
+    expect(maybeTestId('gateway-conflict-accept-override')).toBeUndefined();
+
+    // Retry reload succeeds with generation mismatch -> blocks rebase, only allows discard.
+    failGet = false;
+    fake.state.saveError = null;
+    fake.state.setView(
+      buildView({
+        generation: '9',
+        families: buildView().families.map((family) =>
+          family.family === 'override'
+            ? { ...family, baseline: '3'.repeat(64), rules: [{ models: [{ name: '*' }], params: { temperature: 0.5 } }] }
+            : family
+        ),
+      })
+    );
+    await act(async () => testId('gateway-conflict-retry-override').props.onClick());
+    await settle();
+    expect(testId('gateway-conflict-reason-override').props.children).toBe(c('ruleConflictTargetChanged'));
+    expect(maybeTestId('gateway-conflict-accept-override')).toBeUndefined();
+
+    // Discard releases snapshot & draft cleanly.
+    await act(async () => testId('gateway-conflict-discard-override').props.onClick());
+    expect(maybeTestId('gateway-conflict-family-override')).toBeUndefined();
+    expect(testId('gateway-dirty-count').props.children).toBe(c('dirtyCount', 0));
+  });
+
+  it('CFG-UI-05: locates folded rule match with original index, updates on draft removal, and combines with changedOnly', async () => {
+    const view = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? {
+              ...family,
+              rules: [
+                { models: [{ name: 'gpt-4' }], params: { temperature: 0.1 } },
+                {
+                  models: [{ name: 'claude-3-5-sonnet', protocol: 'claude' }],
+                  params: { a: 1, b: 2, c: 3, service_tier: 'priority' },
+                },
+              ],
+            }
+          : family
+      ),
+    });
+    const fake = fakeClient(view);
+    await mount(fake.client);
+
+    const search = renderer.root.findByProps({ type: 'search' });
+    await act(async () => search.props.onChange({ target: { value: 'service_tier' } }));
+
+    // Only rule #2 (original index 1) matches, with folded parameter indicator.
+    expect(maybeTestId('gateway-family-override-rule-0')).toBeUndefined();
+    expect(maybeTestId('gateway-family-override-rule-1')).toBeDefined();
+    expect(maybeTestId('gateway-family-override-rule-1-folded-hit')).toBeDefined();
+
+    // Clicking locate chip expands rule #2 directly.
+    await act(async () => testId('gateway-family-override-locate-1').props.onClick());
+    expect(maybeTestId('gateway-family-override-rule-1-detail')).toBeDefined();
+
+    // Combining with changedOnly hides clean override family.
+    const changedToggle = renderer.root.findByProps({ type: 'checkbox' });
+    await act(async () => changedToggle.props.onChange({ target: { checked: true } }));
+    expect(maybeTestId('gateway-family-override')).toBeUndefined();
+
+    // Turn off changedOnly, remove service_tier from rule #2 in draft -> match disappears immediately.
+    await act(async () => changedToggle.props.onChange({ target: { checked: false } }));
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleEditFamily'))[0]
+        .props.onClick()
+    );
+    await act(async () => testId('rule-edit-1').props.onClick());
+    const fourthRow = testId('gateway-rule-editor').find(
+      (node) => typeof node.type === 'string' && node.props['data-param-row'] === 3
+    );
+    await act(async () =>
+      fourthRow
+        .findAllByType('button')
+        .find((btn) => btn.props.children === c('ruleRemove'))!
+        .props.onClick()
+    );
+    await act(async () => testId('rule-editor-apply').props.onClick());
+    await act(async () => testId('rule-save').props.onClick());
+    expect(maybeTestId('gateway-family-override')).toBeUndefined();
+
+    // Clearing search restores both rules in original order (#1, #2).
+    await act(async () => search.props.onChange({ target: { value: '' } }));
+    await openTab('payload');
+    expect(maybeTestId('gateway-family-override-rule-0')).toBeDefined();
+    expect(maybeTestId('gateway-family-override-rule-1')).toBeDefined();
+  });
+
+  it('CFG-UI-04 P1-1: binds editor origin at open time so concurrent background refresh cannot attach new baseline to stale modal rules', async () => {
+    const initialView = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? {
+              ...family,
+              baseline: '1'.repeat(64),
+              rules: [{ models: [{ name: '*' }], params: { temperature: 0 } }],
+            }
+          : family
+      ),
+    });
+    const fake = fakeClient(initialView);
+    await mount(fake.client);
+    await openTab('payload');
+
+    // Start a reload that stays pending while the user opens Edit rules on the old card.
+    let resolvePendingGet!: (val: unknown) => void;
+    const pendingGet = new Promise<unknown>((resolve) => {
+      resolvePendingGet = resolve;
+    });
+    const origGet = fake.client.get;
+    let interceptOnce = true;
+    fake.client.get = async <T,>(resource: string, cred: Parameters<PublicApiClient['get']>[1]) => {
+      if (interceptOnce && resource === 'gateway/config') {
+        interceptOnce = false;
+        return pendingGet as Promise<T>;
+      }
+      return origGet<T>(resource, cred);
+    };
+
+    const reloadBtn = renderer.root.findAll(
+      (node) => node.type === 'button' && node.findAll((child) => child.props?.children === c('reload')).length > 0
+    )[0];
+    await act(async () => {
+      reloadBtn.props.onClick();
+    });
+
+    // While a destructive ordinary Reload is in flight, Edit rules is gated off
+    // so users cannot open an editor whose work would be wiped when Reload resolves.
+    const editBtnDuringReload = testId('gateway-family-override').findAll(
+      (node) => node.type === 'button' && node.props.children === c('ruleEditFamily')
+    )[0];
+    expect(editBtnDuringReload.props.disabled).toBe(true);
+    await act(async () => editBtnDuringReload.props.onClick());
+    expect(maybeTestId('gateway-rule-editor')).toBeUndefined();
+
+    // Background GET resolves with remotely updated rules (temperature 0.2, baseline '2'*64).
+    const updatedView = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? {
+              ...family,
+              baseline: '2'.repeat(64),
+              rules: [{ models: [{ name: '*' }], params: { temperature: 0.2 } }],
+            }
+          : family
+      ),
+    });
+    await act(async () => {
+      resolvePendingGet(updatedView);
+      await Promise.resolve();
+    });
+    await settle();
+
+    // Now test the keepDrafts=true race: edit scalar retry, start saveGroup (pending GET),
+    // open override editor while saveGroup is in flight, let remote override advance to '3'*64,
+    // then apply override modal -> must detect drift and block blind overwrite!
+    await openTab('routing');
+    await act(async () =>
+      testId('gateway-field-routing.retry.request-retry')
+        .findByType('input')
+        .props.onChange({ target: { value: '6' } })
+    );
+
+    let resolvePostSaveGet!: (val: unknown) => void;
+    const pendingPostSaveGet = new Promise<unknown>((resolve) => {
+      resolvePostSaveGet = resolve;
+    });
+    let interceptPostSave = true;
+    fake.client.get = async <T,>(resource: string, cred: Parameters<PublicApiClient['get']>[1]) => {
+      if (interceptPostSave && resource === 'gateway/config') {
+        interceptPostSave = false;
+        return pendingPostSaveGet as Promise<T>;
+      }
+      return origGet<T>(resource, cred);
+    };
+
+    const saveRetryBtn = testId('gateway-group-retry').findAll(
+      (node) => node.type === 'button' && node.props.children === c('groupSave')
+    )[0];
+    await act(async () => {
+      saveRetryBtn.props.onClick();
+    });
+    await openTab('payload');
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleEditFamily'))[0]
+        .props.onClick()
+    );
+
+    // Post-save GET delivers remote override moved to baseline '3'*64 / temperature 0.4.
+    const movedView = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? {
+              ...family,
+              baseline: '3'.repeat(64),
+              rules: [{ models: [{ name: '*' }], params: { temperature: 0.4 } }],
+            }
+          : family
+      ),
+    });
+    await act(async () => {
+      resolvePostSaveGet(movedView);
+      await Promise.resolve();
+    });
+    await settle();
+
+    // Edit in still-open modal and click Save to draft -> must immediately surface conflict and NOT send PUT!
+    await act(async () => testId('rule-edit-0').props.onClick());
+    const paramRow = testId('gateway-rule-editor').find(
+      (node) => typeof node.type === 'string' && node.props['data-param-row'] === 0
+    );
+    await act(async () => paramRow.findAllByType('input')[1].props.onChange({ target: { value: '0.7' } }));
+    await act(async () => testId('rule-editor-apply').props.onClick());
+    await act(async () => testId('rule-save').props.onClick());
+
+    expect(maybeTestId('gateway-conflict-family-override')).toBeDefined();
+    expect(fake.calls.filter((call) => call.resource === 'gateway/config/rules/override')).toHaveLength(0);
+  });
+
+  it('CFG-UI-02/04 P1-2/3/4: preserves drafts on transient config_read_unavailable, clears details on external rejection, invalidates stale conflict on failed refresh, and retains journaled original_operation_unknown', async () => {
+    const view = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? {
+              ...family,
+              baseline: '1'.repeat(64),
+              rules: [{ models: [{ name: '*' }], params: { temperature: 0 } }],
+            }
+          : family
+      ),
+    });
+    const fake = fakeClient(view);
+    await mount(fake.client);
+    await openTab('payload');
+
+    // Stage an override draft.
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleEditFamily'))[0]
+        .props.onClick()
+    );
+    await act(async () => testId('rule-edit-0').props.onClick());
+    const paramRow = testId('gateway-rule-editor').find(
+      (node) => typeof node.type === 'string' && node.props['data-param-row'] === 0
+    );
+    await act(async () => paramRow.findAllByType('input')[1].props.onChange({ target: { value: '0.7' } }));
+    await act(async () => testId('rule-editor-apply').props.onClick());
+    await act(async () => testId('rule-save').props.onClick());
+
+    // P1-4: 409 original_operation_unknown carrying THIS request's journaled unknown operation + failed follow-up GET.
+    const origPost = fake.client.post;
+    const origGet = fake.client.get;
+    let capturedReqId = '';
+    fake.client.post = async <T,>(
+      resource: string,
+      body: Parameters<PublicApiClient['post']>[1],
+      cred: Parameters<PublicApiClient['post']>[2]
+    ) => {
+      if (resource === 'gateway/config/rules/override' && body && typeof body === 'object' && 'requestId' in body) {
+        capturedReqId = String(body.requestId);
+        throw new PublicApiError(
+          'http',
+          409,
+          {
+            requestId: capturedReqId,
+            group: 'rules',
+            target: 'family',
+            prefix: 'requests.payload.override',
+            state: 'unknown',
+          },
+          'original_operation_unknown'
+        );
+      }
+      return origPost<T>(resource, body, cred);
+    };
+    fake.client.get = async <T,>(resource: string, cred: Parameters<PublicApiClient['get']>[1]) => {
+      if (resource === 'gateway/config') {
+        throw new PublicApiError('network');
+      }
+      return origGet<T>(resource, cred);
+    };
+
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleSaveFamily'))[0]
+        .props.onClick()
+    );
+    await settle();
+
+    // Must retain reconcile button and keep Save rules locked even though follow-up GET failed!
+    expect(maybeTestId('gateway-family-reconcile-override')).toBeDefined();
+    const reconcileBtns = testId('gateway-family-reconcile-override').findAll(
+      (node) => node.type === 'button' && node.props.children === c('groupQueryOriginal')
+    );
+    expect(reconcileBtns).toHaveLength(1);
+    const saveOverrideBtn = testId('gateway-family-override').findAll(
+      (node) => node.type === 'button' && node.props.children === c('ruleSaveFamily')
+    )[0];
+    expect(saveOverrideBtn.props.disabled).toBe(true);
+
+    // P1-3 (R2): Stage a newer draft (0.8) while the 0.7 operation is unknown, then reconcile 0.7 as persisted -> 0.8 survives!
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleEditFamily'))[0]
+        .props.onClick()
+    );
+    await act(async () => testId('rule-edit-0').props.onClick());
+    const paramRowNew = testId('gateway-rule-editor').find(
+      (node) => typeof node.type === 'string' && node.props['data-param-row'] === 0
+    );
+    await act(async () => paramRowNew.findAllByType('input')[1].props.onChange({ target: { value: '0.8' } }));
+    await act(async () => testId('rule-editor-apply').props.onClick());
+    await act(async () => testId('rule-save').props.onClick());
+
+    // Set matching persisted family operation on fake.state.operation so POST .../reconcile
+    // exercises matchesScope === true for requests.payload.override!
+    expect(capturedReqId).not.toBe('');
+    fake.client.post = origPost;
+    fake.client.get = origGet;
+    fake.state.operation = {
+      requestId: capturedReqId,
+      group: 'rules',
+      target: 'family',
+      prefix: 'requests.payload.override',
+      state: 'persisted',
+    };
+    fake.state.setView(
+      buildView({
+        families: buildView().families.map((family) =>
+          family.family === 'override'
+            ? {
+                ...family,
+                baseline: '2'.repeat(64),
+                rules: [{ models: [{ name: '*' }], params: { temperature: 0.7 } }],
+              }
+            : family
+        ),
+      })
+    );
+    const activeReconcileBtn = testId('gateway-family-reconcile-override').findAll(
+      (node) => node.type === 'button' && node.props.children === c('groupQueryOriginal')
+    )[0];
+    await act(async () => activeReconcileBtn.props.onClick());
+    await settle();
+    expect(
+      fake.calls.some(
+        (call) =>
+          call.method === 'post' &&
+          call.resource === `gateway/config/operations/${capturedReqId}/reconcile`
+      )
+    ).toBe(true);
+    // The newer 0.8 draft must NOT have been wiped by reconciling 0.7!
+    expect(testId('gateway-dirty-count').props.children).toBe(c('dirtyCount', 1));
+    const overrideAfterReconcile = testId('gateway-family-override')
+      .findAll((node) => typeof node.type === 'string')
+      .map((node) => [node.props.children].flat(3).filter((item) => typeof item === 'string').join(''))
+      .join(' ');
+    expect(overrideAfterReconcile).toContain('0.8');
+
+    // P1-2a: Transient HTTP 200 config_read_unavailable during unrelated save preserves staged draft across failure AND recovery Reload!
+    fake.client.post = origPost;
+    await act(async () => testId('gateway-conflict-accept-override').props.onClick());
+    await openTab('routing');
+    await act(async () =>
+      testId('gateway-field-routing.retry.request-retry')
+        .findByType('input')
+        .props.onChange({ target: { value: '5' } })
+    );
+    let returnTransientUnavailable = true;
+    fake.client.get = async <T,>(resource: string, cred: Parameters<PublicApiClient['get']>[1]) => {
+      if (returnTransientUnavailable && resource === 'gateway/config') {
+        return buildView({
+          capability: {
+            mode: 'managed',
+            readable: false,
+            writable: false,
+            rulesWritable: false,
+            reason: 'config_read_unavailable',
+          },
+          families: buildView().families.map((family) => ({
+            ...family,
+            rules: null,
+            baseline: '',
+            writable: false,
+            readOnly: true,
+          })),
+        }) as T;
+      }
+      return origGet<T>(resource, cred);
+    };
+    const saveRetryBtn = testId('gateway-group-retry').findAll(
+      (node) => node.type === 'button' && node.props.children === c('groupSave')
+    )[0];
+    await act(async () => saveRetryBtn.props.onClick());
+    await settle();
+    await openTab('payload');
+    expect(testId('gateway-family-state-override').props.children).toBe(c('ruleStateUnavailable'));
+
+    // Recover via ordinary Reload button -> staged 0.8 draft survives recovery!
+    returnTransientUnavailable = false;
+    const reloadBtn = renderer.root.findAll(
+      (node) => node.type === 'button' && node.findAll((child) => child.props?.children === c('reload')).length > 0
+    )[0];
+    await act(async () => reloadBtn.props.onClick());
+    await settle();
+    expect(testId('gateway-dirty-count').props.children).toBe(c('dirtyCount', 1));
+    await act(async () => testId('gateway-family-override-rule-0-toggle').props.onClick());
+    expect(maybeTestId('gateway-family-override-rule-0-detail')).toBeDefined();
+
+    // P1-2b: Revoked External key returns HTTP 409 external_management_key_rejected -> old expanded details cleared!
+    fake.client.get = async <T,>(resource: string, cred: Parameters<PublicApiClient['get']>[1]) => {
+      if (resource === 'gateway/config') {
+        throw new PublicApiError('http', 409, undefined, 'external_management_key_rejected');
+      }
+      return origGet<T>(resource, cred);
+    };
+    await act(async () => reloadBtn.props.onClick());
+    await settle();
+    expect(maybeTestId('gateway-family-override-rule-0-detail')).toBeUndefined();
+  });
+
+  it('CFG-UI-04 P1-3: invalidates previously loaded remote conflict snapshot if a later unrelated save refresh fails', async () => {
+    const view = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? { ...family, baseline: '1'.repeat(64), rules: [{ models: [{ name: '*' }], params: { temperature: 0 } }] }
+          : family
+      ),
+    });
+    const fake = fakeClient(view);
+    await mount(fake.client);
+    await openTab('payload');
+
+    // Stage override edit (0 -> 0.7) and hit 409 so remote B (0.2) is loaded into conflict.
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleEditFamily'))[0]
+        .props.onClick()
+    );
+    await act(async () => testId('rule-edit-0').props.onClick());
+    const paramRow = testId('gateway-rule-editor').find(
+      (node) => typeof node.type === 'string' && node.props['data-param-row'] === 0
+    );
+    await act(async () => paramRow.findAllByType('input')[1].props.onChange({ target: { value: '0.7' } }));
+    await act(async () => testId('rule-editor-apply').props.onClick());
+    await act(async () => testId('rule-save').props.onClick());
+
+    fake.state.saveError = new PublicApiError('http', 409, undefined, 'source_or_operation_conflict');
+    fake.state.setView(
+      buildView({
+        families: buildView().families.map((family) =>
+          family.family === 'override'
+            ? { ...family, baseline: '2'.repeat(64), rules: [{ models: [{ name: '*' }], params: { temperature: 0.2 } }] }
+            : family
+        ),
+      })
+    );
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleSaveFamily'))[0]
+        .props.onClick()
+    );
+    await settle();
+    expect(maybeTestId('gateway-conflict-accept-override')).toBeDefined();
+
+    // Now edit & save unrelated scalar group retry, whose post-save GET fails!
+    fake.state.saveError = null;
+    await openTab('routing');
+    await act(async () =>
+      testId('gateway-field-routing.retry.request-retry')
+        .findByType('input')
+        .props.onChange({ target: { value: '4' } })
+    );
+    const origGet = fake.client.get;
+    fake.client.get = async <T,>(resource: string, cred: Parameters<PublicApiClient['get']>[1]) => {
+      if (resource === 'gateway/config') {
+        throw new PublicApiError('network');
+      }
+      return origGet<T>(resource, cred);
+    };
+    const saveRetryBtn = testId('gateway-group-retry').findAll(
+      (node) => node.type === 'button' && node.props.children === c('groupSave')
+    )[0];
+    await act(async () => saveRetryBtn.props.onClick());
+    await settle();
+
+    // Previously loaded remote B must now be invalidated as unknown; Accept button must be gone!
+    expect(maybeTestId('gateway-conflict-remote-unknown-override')).toBeDefined();
+    expect(maybeTestId('gateway-conflict-accept-override')).toBeUndefined();
+  });
+
+  it('CFG-UI-04 R3: preserves local draft when reconciling another tab unknown operation and when first ordinary Reload returns transient config_read_unavailable', async () => {
+    const baseView = buildView({
+      families: buildView().families.map((family) =>
+        family.family === 'override'
+          ? {
+              ...family,
+              baseline: '1'.repeat(64),
+              rules: [{ models: [{ name: '*' }], params: { temperature: 0 } }],
+            }
+          : family
+      ),
+    });
+    const fake = fakeClient(baseView);
+    await mount(fake.client);
+    await openTab('payload');
+
+    // Stage local override draft 0.8 WITHOUT submitting it in this tab.
+    await act(async () =>
+      testId('gateway-family-override')
+        .findAll((node) => node.type === 'button' && node.props.children === c('ruleEditFamily'))[0]
+        .props.onClick()
+    );
+    await act(async () => testId('rule-edit-0').props.onClick());
+    const paramRow = testId('gateway-rule-editor').find(
+      (node) => typeof node.type === 'string' && node.props['data-param-row'] === 0
+    );
+    await act(async () => paramRow.findAllByType('input')[1].props.onChange({ target: { value: '0.8' } }));
+    await act(async () => testId('rule-editor-apply').props.onClick());
+    await act(async () => testId('rule-save').props.onClick());
+
+    // 1. First-failure ordinary Reload returning HTTP 200 config_read_unavailable must preserve the staged 0.8 draft!
+    const origGet = fake.client.get;
+    let transientFirstReload = true;
+    fake.client.get = async <T,>(resource: string, cred: Parameters<PublicApiClient['get']>[1]) => {
+      if (transientFirstReload && resource === 'gateway/config') {
+        transientFirstReload = false;
+        return buildView({
+          capability: {
+            mode: 'managed',
+            readable: false,
+            writable: false,
+            rulesWritable: false,
+            reason: 'config_read_unavailable',
+          },
+          families: buildView().families.map((family) => ({
+            ...family,
+            rules: null,
+            baseline: '',
+            writable: false,
+            readOnly: true,
+          })),
+        }) as T;
+      }
+      return origGet<T>(resource, cred);
+    };
+    const reloadBtn = renderer.root.findAll(
+      (node) => node.type === 'button' && node.findAll((child) => child.props?.children === c('reload')).length > 0
+    )[0];
+    await act(async () => reloadBtn.props.onClick());
+    await settle();
+    expect(testId('gateway-family-state-override').props.children).toBe(c('ruleStateUnavailable'));
+
+    // Recovery Reload restores healthy view AND preserves the 0.8 draft!
+    await act(async () => reloadBtn.props.onClick());
+    await settle();
+    expect(testId('gateway-dirty-count').props.children).toBe(c('dirtyCount', 1));
+
+    // 2. Cross-tab unknown operation exposed via unrelated scalar save's keepDrafts GET:
+    // Reconciling tab B's persisted 0.7 operation must NOT delete tab A's local 0.8 draft!
+    await openTab('routing');
+    await act(async () =>
+      testId('gateway-field-routing.retry.request-retry')
+        .findByType('input')
+        .props.onChange({ target: { value: '6' } })
+    );
+    fake.state.setView(
+      buildView({
+        families: buildView().families.map((family) =>
+          family.family === 'override'
+            ? {
+                ...family,
+                baseline: '1'.repeat(64),
+                rules: [{ models: [{ name: '*' }], params: { temperature: 0 } }],
+                operation: {
+                  requestId: 'tab-b-unknown-req-1',
+                  group: 'rules',
+                  target: 'family',
+                  prefix: 'requests.payload.override',
+                  state: 'unknown',
+                },
+              }
+            : family
+        ),
+      })
+    );
+    const saveRetryBtn = testId('gateway-group-retry').findAll(
+      (node) => node.type === 'button' && node.props.children === c('groupSave')
+    )[0];
+    await act(async () => saveRetryBtn.props.onClick());
+    await settle();
+    await openTab('payload');
+
+    // Tab B's operation settles as persisted (temperature: 0.7, baseline '2'*64)
+    // via POST /gateway/config/operations/tab-b-unknown-req-1/reconcile.
+    fake.state.operation = {
+      requestId: 'tab-b-unknown-req-1',
+      group: 'rules',
+      target: 'family',
+      prefix: 'requests.payload.override',
+      state: 'persisted',
+    };
+    fake.state.setView(
+      buildView({
+        families: buildView().families.map((family) =>
+          family.family === 'override'
+            ? {
+                ...family,
+                baseline: '2'.repeat(64),
+                rules: [{ models: [{ name: '*' }], params: { temperature: 0.7 } }],
+              }
+            : family
+        ),
+      })
+    );
+    const reconcileBtn = testId('gateway-family-reconcile-override').findAll(
+      (node) => node.type === 'button' && node.props.children === c('groupQueryOriginal')
+    )[0];
+    await act(async () => reconcileBtn.props.onClick());
+    await settle();
+
+    // Assert real POST .../reconcile was issued and Tab A's local 0.8 draft survived with 3-way conflict against 0.7!
+    expect(
+      fake.calls.some(
+        (call) =>
+          call.method === 'post' &&
+          call.resource === 'gateway/config/operations/tab-b-unknown-req-1/reconcile'
+      )
+    ).toBe(true);
+    expect(testId('gateway-dirty-count').props.children).toBe(c('dirtyCount', 1));
+    expect(maybeTestId('gateway-conflict-family-override')).toBeDefined();
+    const draftText = testId('gateway-conflict-draft-override')
+      .findAll((node) => typeof node.type === 'string')
+      .map((node) => [node.props.children].flat(3).filter((item) => typeof item === 'string').join(''))
+      .join(' ');
+    expect(draftText).toContain('0.8');
+
+    // 3. External key rejection on scalar save immediately invalidates payload rule
+    // expansion and searchability (no stale payload details stay visible behind blocker).
+    await act(async () => testId('gateway-conflict-discard-override').props.onClick());
+    await act(async () => testId('gateway-family-override-rule-0-toggle').props.onClick());
+    expect(maybeTestId('gateway-family-override-rule-0-detail')).toBeDefined();
+
+    await openTab('routing');
+    await act(async () =>
+      testId('gateway-field-routing.retry.request-retry')
+        .findByType('input')
+        .props.onChange({ target: { value: '7' } })
+    );
+    fake.state.saveError = new PublicApiError('http', 409, undefined, 'external_management_key_rejected');
+    await act(async () =>
+      testId('gateway-group-retry')
+        .findAll((node) => node.type === 'button' && node.props.children === c('groupSave'))[0]
+        .props.onClick()
+    );
+    await settle();
+    expect(maybeTestId('external-blocker-key_rejected')).toBeDefined();
+    await openTab('payload');
+    expect(maybeTestId('gateway-family-override-rule-0-detail')).toBeUndefined();
+    expect(maybeTestId('gateway-family-override-rule-0-toggle')).toBeUndefined();
+    expect(testId('gateway-family-state-override').props.children).toBe(c('ruleStateUnreadable'));
+
+    // Dismissing the blocker banner without a fresh authorized GET must NOT re-expose stale payload rules or search!
+    await act(async () => testId('external-blocker-dismiss').props.onClick());
+    expect(maybeTestId('gateway-family-override-rule-0-toggle')).toBeUndefined();
+    expect(testId('gateway-family-state-override').props.children).toBe(c('ruleStateUnreadable'));
+    const searchInput = renderer.root.findByProps({ type: 'search' });
+    await act(async () => searchInput.props.onChange({ target: { value: 'temperature' } }));
+    expect(maybeTestId('gateway-family-override-search-hits')).toBeUndefined();
+
+    // After authority is restored, clicking Reload recovers cleanly and clears revocation!
+    await act(async () => searchInput.props.onChange({ target: { value: '' } }));
+    fake.state.saveError = null;
+    fake.client.get = origGet;
+    const recoveryReloadBtn = renderer.root.findAll(
+      (node) => node.type === 'button' && node.findAll((child) => child.props?.children === c('reload')).length > 0
+    )[0];
+    expect(recoveryReloadBtn.props.disabled).toBeFalsy();
+    await act(async () => recoveryReloadBtn.props.onClick());
+    await settle();
+    expect(maybeTestId('gateway-family-override-rule-0-toggle')).toBeDefined();
+  });
 });
