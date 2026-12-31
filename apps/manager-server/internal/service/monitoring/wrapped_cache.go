@@ -16,6 +16,7 @@ import (
 const (
 	wrappedCacheMaxEntries = 32
 	wrappedCacheTTL        = 10 * time.Minute
+	wrappedCacheLiveTTL    = 2 * time.Minute
 )
 
 type wrappedCacheEntry struct {
@@ -61,8 +62,15 @@ func (c *wrappedCache) acquire(ctx context.Context) (func(), error) {
 var errWrappedFlightInterrupted = errors.New("wrapped query interrupted")
 
 func (c *wrappedCache) Do(ctx context.Context, key string, fn func(context.Context) (any, error)) (any, error) {
+	return c.DoWithTTL(ctx, key, wrappedCacheTTL, fn)
+}
+
+func (c *wrappedCache) DoWithTTL(ctx context.Context, key string, ttl time.Duration, fn func(context.Context) (any, error)) (any, error) {
 	if c == nil || key == "" {
 		return fn(ctx)
+	}
+	if ttl <= 0 {
+		ttl = wrappedCacheTTL
 	}
 	now := time.Now()
 
@@ -84,7 +92,7 @@ func (c *wrappedCache) Do(ctx context.Context, key string, fn func(context.Conte
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				return c.Do(ctx, key, fn)
+				return c.DoWithTTL(ctx, key, ttl, fn)
 			}
 			return flight.val, flight.err
 		case <-ctx.Done():
@@ -108,7 +116,7 @@ func (c *wrappedCache) Do(ctx context.Context, key string, fn func(context.Conte
 			if len(c.entries) >= wrappedCacheMaxEntries {
 				c.evictOldestLocked(finished)
 			}
-			c.entries[key] = &wrappedCacheEntry{key: key, value: val, expiresAt: finished.Add(wrappedCacheTTL), lastUsed: finished}
+			c.entries[key] = &wrappedCacheEntry{key: key, value: val, expiresAt: finished.Add(ttl), lastUsed: finished}
 		}
 	}()
 	val, err = fn(ctx)

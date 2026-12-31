@@ -2415,6 +2415,7 @@ export interface AnalyticsTelemetryResponse {
 }
 
 const USAGE_SERVICE_TIMEOUT_MS = 30 * 1000;
+const WRAPPED_SERVICE_TIMEOUT_MS = 60 * 1000;
 const USAGE_SERVICE_TRANSFER_TIMEOUT_MS = 60 * 1000;
 const USAGE_IMPORT_CHUNK_TIMEOUT_MS = 5 * 60 * 1000;
 const CODEX_INSPECTION_RUN_TIMEOUT_MS = 10 * 60 * 1000;
@@ -3994,7 +3995,7 @@ export const monitoringAnalyticsApi = {
         buildUrl(base, '/v0/management/monitoring/analytics/wrapped/summary'),
         request,
         {
-          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          timeout: WRAPPED_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
           signal,
         }
@@ -4013,7 +4014,7 @@ export const monitoringAnalyticsApi = {
         buildUrl(base, '/v0/management/monitoring/analytics/wrapped/highlights'),
         request,
         {
-          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          timeout: WRAPPED_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
           signal,
         }
@@ -4032,7 +4033,7 @@ export const monitoringAnalyticsApi = {
         buildUrl(base, '/v0/management/monitoring/analytics/wrapped/story'),
         request,
         {
-          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          timeout: WRAPPED_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
           signal,
         }

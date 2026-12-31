@@ -27,6 +27,8 @@ const (
 	maxWrappedSpanMS             = int64(366 * 24 * time.Hour / time.Millisecond)
 	maxWrappedConcurrencySamples = 2_000_000
 	wrappedRawFallbackRowLimit   = 250_000
+	wrappedAnalyticsQueryTimeout = 45 * time.Second
+	wrappedHighlightsScanBudget  = 18 * time.Second
 	wrappedMinReignDays          = 10
 	wrappedReignSmoothHalfWindow = 7
 )
@@ -464,7 +466,7 @@ func (s *Service) resolveSafeAPIKeyScopeLabel(ctx context.Context, apiKeyHash st
 // AnalyticsWrappedSummary builds the annual review summary primarily from the
 // persistent hourly analytics cube (zero raw-table scan when the cube is ready).
 func (s *Service) AnalyticsWrappedSummary(ctx context.Context, req WrappedRequest) (*WrappedSummaryResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, defaultAnalyticsQueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, wrappedAnalyticsQueryTimeout)
 	defer cancel()
 
 	now := time.Now()
@@ -512,29 +514,37 @@ func (s *Service) computeWrappedSummary(ctx context.Context, tx *sql.Tx, win res
 		priceRev = fingerprintModelPrices(prices)
 	}
 
-	firstStoredMS, err := wrappedFirstStoredTx(ctx, tx, win.apiKeyHash, cube)
-	if err != nil {
-		return nil, err
-	}
 	rawCoverage, err := s.store.UsageArchives.RawCoverageBoundsTx(ctx, tx, win.fromMS, win.toMS)
 	if err != nil {
 		return nil, err
 	}
 
 	partialBucket := win.fromMS%cubeHourMS != 0 || win.toMS%cubeHourMS != 0
-	useCube := cube.Usable && ((cube.Ready && !partialBucket && !win.subhourOffset) || rawCoverage.RawDeletedEventCount > 0)
+	// A healthy ready cube whose watermark trails only newly arrived live events
+	// (between background CatchUp ticks) must stay on the cube + live TTL cache
+	// rather than abandoning the cube for a multi-second raw fallback scan.
+	cubeBuiltAndReady := cube.Ready || (cube.Usable && cube.Status == "ready" && cube.WatermarkEventID > 0)
+	useCube := cube.Usable && ((cubeBuiltAndReady && !partialBucket && !win.subhourOffset) || rawCoverage.RawDeletedEventCount > 0)
 	cacheKey := ""
-	// Raw events may be updated without changing their latest ID. Only a ready
-	// cube-only response can be reused using its durable state as the revision.
-	if useCube && cube.Ready && !partialBucket {
-		var first int64
-		if firstStoredMS != nil {
-			first = *firstStoredMS
+	cacheTTL := wrappedCacheTTL
+	// Key ready cube-backed summaries by durable structural state, price revision,
+	// and archive coverage (omitting per-request volatile TargetEventID/UpdatedAtMS)
+	// so active-year traffic benefits from bounded short-TTL caching without
+	// thrashing on every incoming request, while price edits and archive deletions
+	// still invalidate immediately.
+	if useCube && cubeBuiltAndReady && !partialBucket {
+		if win.toMS > now.UnixMilli() {
+			cacheTTL = wrappedCacheLiveTTL
 		}
-		cacheKey = fmt.Sprintf("%#v|%d|%d|%d|%s|%s|%s|%q|%#v|%s", cube, first, win.fromMS, win.toMS,
-			win.mode, win.tzName, win.apiKeyHash, win.scopeLabel, rawCoverage, priceRev)
+		cacheKey = fmt.Sprintf("summary|%s|%s|%d|%t|%d|%d|%s|%s|%s|%q|%#v|%s",
+			cube.StructureRevision, cube.Status, cube.BaselineFloorEventID, cube.HistoricalBandingPartial,
+			win.fromMS, win.toMS, win.mode, win.tzName, win.apiKeyHash, win.scopeLabel, rawCoverage, priceRev)
 	}
-	value, err := s.wrappedCache.Do(ctx, cacheKey, func(ctx context.Context) (any, error) {
+	value, err := s.wrappedCache.DoWithTTL(ctx, cacheKey, cacheTTL, func(ctx context.Context) (any, error) {
+		firstStoredMS, err := wrappedFirstStoredTx(ctx, tx, win.apiKeyHash, cube)
+		if err != nil {
+			return nil, err
+		}
 		return s.assembleWrappedWindowTx(ctx, tx, win, now, cube, useCube, rawCoverage, firstStoredMS, prices, pricingUnavailable, priceRev)
 	})
 	if err != nil {
@@ -1447,7 +1457,7 @@ func computeWrappedModelReigns(
 // substitutions) inside a single read-only SQLite snapshot with explicit
 // retention truncation disclosure.
 func (s *Service) AnalyticsWrappedHighlights(ctx context.Context, req WrappedRequest) (*WrappedHighlightsResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, defaultAnalyticsQueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, wrappedAnalyticsQueryTimeout)
 	defer cancel()
 
 	now := time.Now()
@@ -1469,7 +1479,7 @@ func (s *Service) AnalyticsWrappedHighlights(ctx context.Context, req WrappedReq
 // AnalyticsWrappedStory returns a frozen, single-transaction snapshot combining
 // summary and raw highlights for the interactive annual story experience.
 func (s *Service) AnalyticsWrappedStory(ctx context.Context, req WrappedRequest) (*WrappedStoryResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, defaultAnalyticsQueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, wrappedAnalyticsQueryTimeout)
 	defer cancel()
 
 	now := time.Now()
@@ -1546,36 +1556,27 @@ func (s *Service) computeWrappedHighlightsTx(ctx context.Context, tx *sql.Tx, wi
 		return nil, err
 	}
 
-	// Fast covering-index fingerprint (~20ms on multi-GB SQLite) using
-	// idx_usage_events_timestamp (which implicitly includes rowid/id) for
-	// bounded LRU + singleflight caching across repeated story/highlights opens.
-	// Always keyed over the full window so api_key_hash scope never triggers an
-	// extra table scan before the cache lookup.
-	var fpCount, fpMinTS, fpMaxID int64
-	if err := tx.QueryRowContext(
-		ctx,
-		`select count(*), coalesce(min(timestamp_ms), 0), coalesce(max(id), 0) from usage_events where timestamp_ms >= ? and timestamp_ms < ?`,
-		win.fromMS,
-		win.toMS,
-	).Scan(&fpCount, &fpMinTS, &fpMaxID); err != nil {
-		return nil, err
+	// Key highlights by window, scope, peak-day clue target, and archive coverage
+	// with a shorter TTL for active windows and standard TTL for closed historical
+	// years. Avoids scanning the timestamp index on every cache hit and prevents
+	// per-request cache busting on high-throughput live instances while still
+	// invalidating immediately on retention/archive coverage changes.
+	cacheTTL := wrappedCacheTTL
+	if win.toMS > now.UnixMilli() {
+		cacheTTL = wrappedCacheLiveTTL
 	}
-
 	cacheKey := fmt.Sprintf(
-		"highlights|%d|%d|%s|%s|%s|%q|%d|%d|%d|%#v",
+		"highlights|%d|%d|%s|%s|%s|%q|%#v",
 		win.fromMS,
 		win.toMS,
 		win.mode,
 		win.tzName,
 		win.apiKeyHash,
 		peakDayDate,
-		fpCount,
-		fpMinTS,
-		fpMaxID,
 		rawCoverage,
 	)
 
-	cached, err := s.wrappedCache.Do(ctx, cacheKey, func(ctx context.Context) (any, error) {
+	cached, err := s.wrappedCache.DoWithTTL(ctx, cacheKey, cacheTTL, func(ctx context.Context) (any, error) {
 		return s.assembleWrappedHighlightsTx(ctx, tx, win, now, peakDayDate, rawCoverage)
 	})
 	if err != nil {
@@ -1586,16 +1587,19 @@ func (s *Service) computeWrappedHighlightsTx(ctx context.Context, tx *sql.Tx, wi
 
 func (s *Service) assembleWrappedHighlightsTx(ctx context.Context, tx *sql.Tx, win resolvedWrappedWindow, now time.Time, peakDayDate string, rawCoverage store.UsageArchiveRawCoverage) (*WrappedHighlightsResponse, error) {
 	isTruncated := rawCoverage.RawDeletedEventCount > 0
-	bundle, err := usageeventrepo.QueryWrappedHighlightsBundleTx(
+	bundle, err := usageeventrepo.QueryWrappedHighlightsBundleWithOptionsTx(
 		ctx,
 		tx,
 		win.fromMS,
 		win.toMS,
 		win.apiKeyHash,
 		win.loc,
-		maxWrappedConcurrencySamples,
-		clientCategoryRawPrefixCandidates,
-		peakDayDate,
+		usageeventrepo.WrappedHighlightsScanOptions{
+			MaxConcurrencySamples:      maxWrappedConcurrencySamples,
+			ClientPrefixCandidateLimit: clientCategoryRawPrefixCandidates,
+			PeakDayDate:                peakDayDate,
+			MaxScanDuration:            wrappedHighlightsScanBudget,
+		},
 	)
 	if err != nil {
 		return nil, err
@@ -1746,7 +1750,8 @@ func (s *Service) assembleWrappedHighlightsTx(ctx context.Context, tx *sql.Tx, w
 			mode = "raw_incomplete"
 		}
 	}
-	if rawHighlights.Concurrency.TruncatedByWorkLimit {
+	truncatedByWorkLimit := bundle.TruncatedByWorkLimit || rawHighlights.Concurrency.TruncatedByWorkLimit
+	if truncatedByWorkLimit {
 		limitations = append(limitations, "concurrency_scan_work_limit_reached")
 	}
 	if rawCoverage.Incomplete {
@@ -1762,7 +1767,7 @@ func (s *Service) assembleWrappedHighlightsTx(ctx context.Context, tx *sql.Tx, w
 		RetainedRequests:       retainedRequests,
 		RetentionStartMS:       retentionStartMS,
 		IsTruncatedByRetention: isTruncated,
-		TruncatedByWorkLimit:   rawHighlights.Concurrency.TruncatedByWorkLimit,
+		TruncatedByWorkLimit:   truncatedByWorkLimit,
 		Incomplete:             rawCoverage.Incomplete,
 		Limitations:            limitations,
 	}

@@ -120,11 +120,22 @@ type WrappedRawHighlights struct {
 // highlights, and optional peak-day clues computed in one streaming scan of
 // usage_events so multi-GB databases avoid repeated full-year table scans.
 type WrappedHighlightsBundle struct {
-	RetainedRequests int64
-	FirstRetainedMS  *int64
-	Clients          []ClientCategoryAggregate
-	Highlights       WrappedRawHighlights
-	PeakDayClues     *WrappedPeakDayCluesRow
+	RetainedRequests     int64
+	FirstRetainedMS      *int64
+	TruncatedByWorkLimit bool
+	Clients              []ClientCategoryAggregate
+	Highlights           WrappedRawHighlights
+	PeakDayClues         *WrappedPeakDayCluesRow
+}
+
+// WrappedHighlightsScanOptions bounds single-pass raw usage_events scanning so
+// multi-million-row databases degrade gracefully instead of hitting HTTP timeouts.
+type WrappedHighlightsScanOptions struct {
+	MaxConcurrencySamples      int
+	ClientPrefixCandidateLimit int
+	PeakDayDate                string
+	MaxScanDuration            time.Duration
+	MaxScanRows                int64
 }
 
 type int64MinHeap []int64
@@ -185,6 +196,40 @@ func QueryWrappedHighlightsBundleTx(
 	clientPrefixCandidateLimit int,
 	peakDayDate string,
 ) (WrappedHighlightsBundle, error) {
+	return QueryWrappedHighlightsBundleWithOptionsTx(
+		ctx,
+		tx,
+		fromMS,
+		toMS,
+		apiKeyHash,
+		loc,
+		WrappedHighlightsScanOptions{
+			MaxConcurrencySamples:      maxConcurrencySamples,
+			ClientPrefixCandidateLimit: clientPrefixCandidateLimit,
+			PeakDayDate:                peakDayDate,
+		},
+	)
+}
+
+// QueryWrappedHighlightsBundleWithOptionsTx runs the single-pass streaming scan
+// over retained usage_events with optional wall-clock and row work budgets so
+// ultra-large databases return partial highlights cleanly instead of timing out.
+func QueryWrappedHighlightsBundleWithOptionsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	fromMS int64,
+	toMS int64,
+	apiKeyHash string,
+	loc *time.Location,
+	opts WrappedHighlightsScanOptions,
+) (WrappedHighlightsBundle, error) {
+	maxConcurrencySamples := opts.MaxConcurrencySamples
+	clientPrefixCandidateLimit := opts.ClientPrefixCandidateLimit
+	peakDayDate := opts.PeakDayDate
+	var scanDeadline time.Time
+	if opts.MaxScanDuration > 0 {
+		scanDeadline = time.Now().Add(opts.MaxScanDuration)
+	}
 	if loc == nil {
 		loc = time.UTC
 	}
@@ -281,11 +326,22 @@ func QueryWrappedHighlightsBundleTx(
 	heap.Init(activeEnds)
 
 	var rowCount int
+	var truncatedByScanBudget bool
 	for rows.Next() {
 		rowCount++
+		if opts.MaxScanRows > 0 && retainedRequests >= opts.MaxScanRows {
+			truncatedByScanBudget = true
+			truncated = true
+			break
+		}
 		if rowCount&1023 == 0 {
 			if err := ctx.Err(); err != nil {
 				return WrappedHighlightsBundle{}, err
+			}
+			if !scanDeadline.IsZero() && time.Now().After(scanDeadline) {
+				truncatedByScanBudget = true
+				truncated = true
+				break
 			}
 		}
 
@@ -455,8 +511,11 @@ func QueryWrappedHighlightsBundleTx(
 	if err := rows.Err(); err != nil {
 		return WrappedHighlightsBundle{}, err
 	}
+	// Close cursor explicitly before running bounded PeakMinuteBurst lookup in the same tx.
+	_ = rows.Close()
 
 	bundle.RetainedRequests = retainedRequests
+	bundle.TruncatedByWorkLimit = truncatedByScanBudget || truncated
 	if hasFirstRetained {
 		v := firstRetainedMS
 		bundle.FirstRetainedMS = &v

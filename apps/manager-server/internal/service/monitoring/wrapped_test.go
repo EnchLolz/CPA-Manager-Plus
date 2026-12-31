@@ -2,12 +2,15 @@ package monitoring
 
 import (
 	"context"
+	"database/sql"
 	"math"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	usageeventrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
 
@@ -540,5 +543,134 @@ func TestAnalyticsWrappedStoryCrossWindowBurst(t *testing.T) {
 	}
 	if clues.PeakWindowStart > 7 || clues.PeakWindowEnd < 8 {
 		t.Fatalf("PeakDayClues window = %d..%d, expected covering hour 7", clues.PeakWindowStart, clues.PeakWindowEnd)
+	}
+}
+
+func TestWrappedAPIKeyIndexCacheStabilityAndScanBudget(t *testing.T) {
+	ctx := context.Background()
+	db := newMonitoringTestStore(t)
+	if err := sqliterepo.RunDerivedStartupMaintenance(ctx, db.SQLDB()); err != nil {
+		t.Fatalf("RunDerivedStartupMaintenance: %v", err)
+	}
+
+	// 1. Verify (api_key_hash, timestamp_ms) index exists and is selected by SQLite planner.
+	var planDetail string
+	rows, err := db.SQLDB().QueryContext(ctx, `
+		explain query plan
+		select timestamp_ms, failed from usage_events
+		where timestamp_ms >= 1000 and timestamp_ms < 2000 and api_key_hash = 'abc'
+		order by timestamp_ms asc, id asc
+	`)
+	if err != nil {
+		t.Fatalf("explain query plan: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan explain: %v", err)
+		}
+		planDetail += detail + "\n"
+	}
+	if !strings.Contains(planDetail, "idx_usage_events_api_key_ts") {
+		t.Fatalf("expected query plan to use idx_usage_events_api_key_ts, got:\n%s", planDetail)
+	}
+
+	// 2. Verify active-year cache does NOT bust when a new event arrives (TTL-bounded stability).
+	nowYear := time.Now().UTC().Year()
+	base := time.Date(nowYear, time.January, 15, 10, 0, 0, 0, time.UTC)
+	lat := int64(2500)
+	keyHash := strings.Repeat("a", 64)
+	seedEvents := make([]usage.Event, 0, 6)
+	for i := 0; i < 6; i++ {
+		ev := monitoringEvent(
+			"cache-ev-"+string(rune('a'+i)),
+			base.Add(time.Duration(i)*time.Second).UnixMilli(),
+			"gemini-4-neon-xhigh",
+			"auth-1",
+			"src-1",
+			false,
+			100,
+			50,
+			0,
+			0,
+			150,
+			&lat,
+		)
+		ev.APIKeyHash = keyHash
+		seedEvents = append(seedEvents, ev)
+	}
+	if _, err := db.UsageEvents.InsertBatch(ctx, seedEvents); err != nil {
+		t.Fatalf("InsertBatch seed: %v", err)
+	}
+	if _, err := db.UsageCube.CatchUp(ctx, 1000, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("CatchUp: %v", err)
+	}
+
+	svc := New(db, false)
+	req := WrappedRequest{Mode: WrappedModeCalendarYear, Year: nowYear, Timezone: "UTC"}
+	story1, err := svc.AnalyticsWrappedStory(ctx, req)
+	if err != nil {
+		t.Fatalf("AnalyticsWrappedStory #1: %v", err)
+	}
+	if story1.Summary.Totals.Requests != 6 || story1.Highlights.Coverage.RetainedRequests != 6 {
+		t.Fatalf("story #1 counts = summary:%d highlights:%d, want 6/6",
+			story1.Summary.Totals.Requests, story1.Highlights.Coverage.RetainedRequests)
+	}
+
+	// Insert 1 fresh event WITHOUT running CatchUp yet (simulating live write ahead
+	// of background cube tick): live TTL cache must hold steady without falling back to raw scan.
+	extra := monitoringEvent("cache-ev-live", base.Add(30*time.Second).UnixMilli(), "gemini-4-neon-xhigh", "auth-1", "src-1", false, 100, 50, 0, 0, 150, &lat)
+	extra.APIKeyHash = keyHash
+	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{extra}); err != nil {
+		t.Fatalf("InsertBatch extra: %v", err)
+	}
+	story2, err := svc.AnalyticsWrappedStory(ctx, req)
+	if err != nil {
+		t.Fatalf("AnalyticsWrappedStory #2 (pre-catchup): %v", err)
+	}
+	if story2.Summary != story1.Summary || story2.Highlights != story1.Highlights {
+		t.Fatalf("expected active-year live TTL cache hit even before cube CatchUp ticks")
+	}
+	// After CatchUp catches up, active-year TTL cache should still stay warm.
+	if _, err := db.UsageCube.CatchUp(ctx, 1000, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("CatchUp extra: %v", err)
+	}
+	story3, err := svc.AnalyticsWrappedStory(ctx, req)
+	if err != nil {
+		t.Fatalf("AnalyticsWrappedStory #3 (post-catchup): %v", err)
+	}
+	if story3.Summary != story1.Summary || story3.Highlights != story1.Highlights {
+		t.Fatalf("expected active-year live TTL cache hit without per-request cache busting")
+	}
+
+	// 3. Verify graceful truncation when scan row budget is reached (never errors out).
+	tx, err := db.SQLDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer tx.Rollback()
+	fromMS := time.Date(nowYear, time.January, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	toMS := time.Date(nowYear+1, time.January, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	bundle, err := usageeventrepo.QueryWrappedHighlightsBundleWithOptionsTx(
+		ctx,
+		tx,
+		fromMS,
+		toMS,
+		"",
+		time.UTC,
+		usageeventrepo.WrappedHighlightsScanOptions{
+			MaxConcurrencySamples:      1000,
+			ClientPrefixCandidateLimit: 4,
+			MaxScanRows:                3,
+		},
+	)
+	if err != nil {
+		t.Fatalf("QueryWrappedHighlightsBundleWithOptionsTx: %v", err)
+	}
+	if !bundle.TruncatedByWorkLimit || bundle.RetainedRequests != 3 {
+		t.Fatalf("expected graceful truncation at 3 rows, got truncated=%v retained=%d",
+			bundle.TruncatedByWorkLimit, bundle.RetainedRequests)
 	}
 }
