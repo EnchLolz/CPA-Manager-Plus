@@ -9,6 +9,7 @@ import {
 import { AccountsPage } from '@/pages/AccountsPage';
 import { DashboardPage } from '@/pages/DashboardPage';
 import { OverviewPage } from '@/pages/OverviewPage';
+import { UsagePage } from '@/pages/UsagePage';
 import { AiProvidersPage } from '@/pages/AiProvidersPage';
 import { AiProvidersClaudeEditLayout } from '@/pages/AiProvidersClaudeEditLayout';
 import { AiProvidersClaudeEditPage } from '@/pages/AiProvidersClaudeEditPage';
@@ -123,6 +124,7 @@ function LogsGate({ children }: { children: ReactElement }) {
 
 const mainRoutes: RouteObject[] = [
   { path: '/', element: <OverviewPage /> },
+  { path: '/usage', element: <UsagePage /> },
   { path: '/dashboard', element: <DashboardPage /> },
   { path: '/settings', element: <Navigate to="/config" replace /> },
   { path: '/api-keys', element: <Navigate to="/config" replace /> },

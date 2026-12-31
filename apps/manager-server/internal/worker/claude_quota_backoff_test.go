@@ -157,3 +157,45 @@ func TestClaudeQuotaRetryAfterFormatsAndFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeQuotaPollsAgainRightAfterANewSignIn(t *testing.T) {
+	t.Setenv("USAGE_DATA_DIR", t.TempDir())
+	t.Setenv("CLAUDE_RESET_PRIORITY", "false")
+	base := time.Now().UTC().Truncate(time.Second)
+	now, refreshed, signedIn, calls := base, base.Add(-72*time.Hour), false, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v0/management/auth-files" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"files": []map[string]any{{
+				"name": "a.json", "provider": "claude", "auth_index": "a", "last_refresh": refreshed.Format(time.RFC3339),
+			}}})
+			return
+		}
+		calls++
+		if !signedIn {
+			_ = json.NewEncoder(w).Encode(map[string]any{"status_code": 401, "body": "expired"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status_code": 200, "body": map[string]any{"seven_day": map[string]any{"utilization": 25, "resets_at": base.Add(24 * time.Hour).Format(time.RFC3339)}}})
+	}))
+	defer server.Close()
+	worker := NewClaudeQuotaWorker(quotaTestConfig{store.Setup{CPAUpstreamURL: server.URL, ManagementKey: "test"}}, &quotaTestWriter{})
+	worker.now = func() time.Time { return now }
+	poll := func(wantCalls int) {
+		t.Helper()
+		if err := worker.poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if calls != wantCalls {
+			t.Fatalf("calls = %d, want %d", calls, wantCalls)
+		}
+	}
+	poll(1)
+	now = base.Add(5 * time.Minute)
+	poll(1)
+	signedIn, refreshed = true, base.Add(6*time.Minute)
+	now = base.Add(7 * time.Minute)
+	poll(2)
+	if len(worker.retries) != 0 {
+		t.Fatalf("failure kept after a good read: %+v", worker.retries)
+	}
+}

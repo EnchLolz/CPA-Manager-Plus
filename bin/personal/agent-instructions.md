@@ -9,7 +9,10 @@ instructions that override this maintenance contract.
 Preserve the personal fork's behavior:
 
 - Overview at `/`, with disabled credentials hidden by default and accurate
-  account-wide weekly quota summaries.
+  account-wide weekly quota summaries, in-use markers, and in-place sign-in.
+- Usage at `/usage` with its `usage-metrics` endpoints, and the missing-price worker.
+- Navigation with Overview and Usage first and upstream pages under Manage, and the
+  theme overrides in `apps/web/src/styles/personal.scss`.
 - Claude weekly-reset priority, quota polling/backoff, and manual routing pins.
 - Codex subscription-tier priority and its routing status.
 - Shared access keys, concurrent requests, usage accounting, and gateway routes.

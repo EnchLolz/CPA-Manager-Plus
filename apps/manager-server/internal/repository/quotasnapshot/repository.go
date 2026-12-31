@@ -52,6 +52,7 @@ type CyclePlanEvidence struct {
 type Repository interface {
 	InsertObservationWrites(ctx context.Context, writes []model.AccountQuotaObservationWrite) error
 	ListCandidates(ctx context.Context, accountKey, provider string, limit int) ([]model.AccountQuotaSnapshot, error)
+	ListRecentCandidates(ctx context.Context, accountKey, provider string, limit int) ([]model.AccountQuotaSnapshot, error)
 	ListWindowStates(ctx context.Context, accountKey, provider string) ([]model.AccountQuotaWindowState, error)
 	ListLegacyCodexWorkspaceWindowStates(ctx context.Context, accountKey, provider string) ([]model.AccountQuotaWindowState, error)
 	ListCyclePlanEvidence(ctx context.Context, cycleIDs []int64) (map[int64]CyclePlanEvidence, error)
@@ -512,6 +513,10 @@ func codexWindowFamilyRole(providerWindowID string) (string, string, bool) {
 }
 
 func (r *repository) ListCandidates(ctx context.Context, accountKey, provider string, limit int) ([]model.AccountQuotaSnapshot, error) {
+	return r.listCandidates(ctx, accountKey, provider, limit, "", "")
+}
+
+func (r *repository) listCandidates(ctx context.Context, accountKey, provider string, limit int, access, extraWhere string, extraArgs ...any) ([]model.AccountQuotaSnapshot, error) {
 	if limit <= 0 {
 		limit = defaultCandidateLimit
 	}
@@ -545,7 +550,7 @@ func (r *repository) ListCandidates(ctx context.Context, accountKey, provider st
 			), source
 			order by observed_at_ms desc, id desc
 		) as source_rank
-		from account_quota_snapshots
+		from account_quota_snapshots `+access+`
 		where account_key = ? and provider = ?
 			and `+excludeLegacyCodexWorkspaceSnapshotSQL("")+`
 			and (observation_id is null or (
@@ -555,6 +560,7 @@ func (r *repository) ListCandidates(ctx context.Context, accountKey, provider st
 						and observation.lifecycle_applied = 1
 				)
 			))
+			`+extraWhere+`
 	)
 	select
 		id, coalesce(observation_id, 0), coalesce(logical_window_id, 0),
@@ -571,7 +577,7 @@ func (r *repository) ListCandidates(ctx context.Context, accountKey, provider st
 	where source_rank <= ?
 	order by case window_availability when 'active' then 0 when 'pending_absent' then 1 else 2 end,
 		source_rank, observed_at_ms desc, id desc
-	limit ?`, strings.TrimSpace(accountKey), strings.TrimSpace(provider), candidateRowsPerSource, limit)
+	limit ?`, append(append([]any{strings.TrimSpace(accountKey), strings.TrimSpace(provider)}, extraArgs...), candidateRowsPerSource, limit)...)
 	if err != nil {
 		return nil, err
 	}

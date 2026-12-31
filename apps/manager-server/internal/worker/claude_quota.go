@@ -115,7 +115,7 @@ func (w *ClaudeQuotaWorker) poll(ctx context.Context) error {
 		if !strings.EqualFold(file.Provider, "claude") || file.AuthIndex == "" {
 			continue
 		}
-		if retry := w.retries[file.AuthIndex]; retry.Until.After(w.now()) {
+		if w.retries[file.AuthIndex].waiting(file, w.now()) {
 			continue
 		}
 		// Disabled accounts may still consume quota outside the proxy and are useful

@@ -31,6 +31,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	bootstrapservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrap"
 	collectorservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usagemetrics"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/worker"
 )
@@ -290,6 +291,10 @@ func runServer() {
 		codexInspectionWorker.Start(ctx)
 		worker.NewClaudeQuotaWorker(serverApp.AppContext().ManagerConfigService, serverApp.AppContext().QuotaSnapshotService).Start(ctx, serverApp.AppContext().Store)
 		worker.NewCodexTierPriorityWorker(serverApp.AppContext().ManagerConfigService).Start(ctx)
+		worker.NewModelPriceFillWorker(
+			usagemetrics.New(db, cfg.DashboardHourlyRollupEnabled),
+			serverApp.AppContext().ModelPriceService,
+		).Start(ctx)
 		accountHistoryRollupWorker.Start(ctx)
 		usageDerivedRollupWorker.Start(ctx)
 		if usageHourlyAggregateWorker != nil {

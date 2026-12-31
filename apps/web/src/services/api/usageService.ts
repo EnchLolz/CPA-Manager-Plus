@@ -4277,7 +4277,7 @@ export const accountQuotaSnapshotApi = {
     base: string,
     managementKey: string | undefined,
     accounts: AccountQuotaSnapshotQueryAccount[],
-    options: { nowMs?: number; includeInactive?: boolean } = {},
+    options: { nowMs?: number; includeInactive?: boolean; latestOnly?: boolean } = {},
     signal?: AbortSignal
   ): Promise<AccountQuotaSnapshotQueryResponse> => {
     if (__DEMO_SITE__ && isDemoMode()) {
@@ -4301,6 +4301,7 @@ export const accountQuotaSnapshotApi = {
           accounts,
           now_ms: options.nowMs,
           include_inactive: options.includeInactive,
+          ...(options.latestOnly ? { latest_only: true } : {}),
         },
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,

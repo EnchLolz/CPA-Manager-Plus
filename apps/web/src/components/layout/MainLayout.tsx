@@ -10,12 +10,13 @@ import {
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
+import { HeaderMenu } from './HeaderMenu';
 import { PageTransition } from '@/components/common/PageTransition';
 import { DatabaseMaintenanceBanner } from '@/components/common/DatabaseMaintenanceBanner';
 import { DatabaseMaintenanceProvider } from '@/components/common/DatabaseMaintenanceContext';
 import { MainRoutes } from '@/router/MainRoutes';
 import {
-  IconGithub,
+  IconChevronDown,
   IconSidebarAuthFiles,
   IconSidebarConfig,
   IconSidebarDashboard,
@@ -27,20 +28,14 @@ import {
   IconSidebarProviders,
   IconSidebarSystem,
   IconSidebarUsage,
+  IconSlidersHorizontal,
 } from '@/components/ui/icons';
 import {
   CPAMP_SYMBOL_COLOR_PNG_URL,
   CPAMP_WORDMARK_COLOR_PNG_URL,
   CPAMP_WORDMARK_ON_DARK_PNG_URL,
 } from '@/assets/brand';
-import {
-  useAuthStore,
-  useConfigStore,
-  useLanguageStore,
-  useNotificationStore,
-  useThemeStore,
-  useVisualEffectsStore,
-} from '@/stores';
+import { useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
 import { pluginsApi } from '@/services/api';
 import {
   collectPluginResourceEntries,
@@ -53,15 +48,15 @@ import {
 import { triggerHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { getDemoLogoutPath, prefixRouteBase, stripRouteBase } from '@/features/demo/demoMode';
-import { LANGUAGE_LABEL_KEYS, LANGUAGE_ORDER, STORAGE_KEY_SIDEBAR } from '@/utils/constants';
-import { isSupportedLanguage } from '@/utils/language';
-import type { Theme, VisualEffectsMode } from '@/types';
+import { STORAGE_KEY_SIDEBAR } from '@/utils/constants';
 
 const SIDEBAR_ICON_SIZE = 20;
-const GITHUB_REPOSITORY_URL = 'https://github.com/seakee/CPA-Manager-Plus';
+const STORAGE_KEY_MANAGE_OPEN = 'personal.nav.manageOpen';
 
 const sidebarIcons: Record<string, ReactNode> = {
   overview: <IconSidebarQuota size={SIDEBAR_ICON_SIZE} />,
+  usage: <IconSidebarUsage size={SIDEBAR_ICON_SIZE} />,
+  manage: <IconSlidersHorizontal size={SIDEBAR_ICON_SIZE} />,
   dashboard: <IconSidebarDashboard size={SIDEBAR_ICON_SIZE} />,
   aiProviders: <IconSidebarProviders size={SIDEBAR_ICON_SIZE} />,
   authFiles: <IconSidebarAuthFiles size={SIDEBAR_ICON_SIZE} />,
@@ -122,90 +117,7 @@ const headerIcons = {
       <path d="m13 9 3 3-3 3" />
     </svg>
   ),
-  language: (
-    <svg {...headerIconProps}>
-      <circle cx="12" cy="12" r="10" />
-      <path d="M2 12h20" />
-      <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
-    </svg>
-  ),
-  sun: (
-    <svg {...headerIconProps}>
-      <circle cx="12" cy="12" r="4" />
-      <path d="M12 2v2" />
-      <path d="M12 20v2" />
-      <path d="m4.93 4.93 1.41 1.41" />
-      <path d="m17.66 17.66 1.41 1.41" />
-      <path d="M2 12h2" />
-      <path d="M20 12h2" />
-      <path d="m6.34 17.66-1.41 1.41" />
-      <path d="m19.07 4.93-1.41 1.41" />
-    </svg>
-  ),
-  moon: (
-    <svg {...headerIconProps}>
-      <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z" />
-    </svg>
-  ),
-  autoTheme: (
-    <svg {...headerIconProps}>
-      <rect x="4" y="5" width="16" height="11" rx="2" />
-      <path d="M8 21h8" />
-      <path d="M12 16v5" />
-      <path d="M9 11a3 3 0 0 1 5.2-2" />
-      <path d="M14.5 7v2h-2" />
-      <path d="M15 11a3 3 0 0 1-5.2 2" />
-      <path d="M9.5 15v-2h2" />
-    </svg>
-  ),
-  visualEffectsFull: (
-    <svg {...headerIconProps}>
-      <path d="m12 3 1.85 5.15L19 10l-5.15 1.85L12 17l-1.85-5.15L5 10l5.15-1.85L12 3z" />
-      <path d="M5 3v4" />
-      <path d="M3 5h4" />
-      <path d="M19 17v4" />
-      <path d="M17 19h4" />
-    </svg>
-  ),
-  visualEffectsReduced: (
-    <svg {...headerIconProps}>
-      <path d="M4 14a8 8 0 0 1 16 0" />
-      <path d="M12 14l4-5" />
-      <path d="M8 14h8" />
-      <path d="M5 19h14" />
-    </svg>
-  ),
-  logout: (
-    <svg {...headerIconProps}>
-      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-      <path d="m16 17 5-5-5-5" />
-      <path d="M21 12H9" />
-    </svg>
-  ),
 };
-
-const THEME_OPTIONS: Array<{
-  key: Theme;
-  labelKey: string;
-  icon: ReactNode;
-}> = [
-  { key: 'auto', labelKey: 'theme.auto', icon: headerIcons.autoTheme },
-  { key: 'white', labelKey: 'theme.white', icon: headerIcons.sun },
-  { key: 'dark', labelKey: 'theme.dark', icon: headerIcons.moon },
-];
-
-const VISUAL_EFFECTS_OPTIONS: Array<{
-  key: VisualEffectsMode;
-  labelKey: string;
-  icon: ReactNode;
-}> = [
-  { key: 'full', labelKey: 'visual_effects.full', icon: headerIcons.visualEffectsFull },
-  {
-    key: 'reduced',
-    labelKey: 'visual_effects.reduced',
-    icon: headerIcons.visualEffectsReduced,
-  },
-];
 
 function PluginSidebarIcon({ src }: { src: string }) {
   const [failed, setFailed] = useState(false);
@@ -248,13 +160,6 @@ function MainLayoutContent({ routeBase = '', demoMode = false }: MainLayoutProps
   const clearCache = useConfigStore((state) => state.clearCache);
   const featureAvailability = usePanelFeatureAvailability();
 
-  const theme = useThemeStore((state) => state.theme);
-  const setTheme = useThemeStore((state) => state.setTheme);
-  const visualEffectsMode = useVisualEffectsStore((state) => state.mode);
-  const setVisualEffectsMode = useVisualEffectsStore((state) => state.setMode);
-  const language = useLanguageStore((state) => state.language);
-  const setLanguage = useLanguageStore((state) => state.setLanguage);
-
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try {
@@ -263,14 +168,15 @@ function MainLayoutContent({ routeBase = '', demoMode = false }: MainLayoutProps
       return false;
     }
   });
-  const [languageMenuOpen, setLanguageMenuOpen] = useState(false);
-  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
-  const [visualEffectsMenuOpen, setVisualEffectsMenuOpen] = useState(false);
+  const [manageOpen, setManageOpen] = useState(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEY_MANAGE_OPEN) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [pluginResources, setPluginResources] = useState<PluginResourceEntry[]>([]);
   const contentRef = useRef<HTMLDivElement | null>(null);
-  const languageMenuRef = useRef<HTMLDivElement | null>(null);
-  const themeMenuRef = useRef<HTMLDivElement | null>(null);
-  const visualEffectsMenuRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
 
   const fullBrandName = 'CPA Manager Plus';
@@ -345,129 +251,6 @@ function MainLayoutContent({ routeBase = '', demoMode = false }: MainLayoutProps
   }, []);
 
   useEffect(() => {
-    if (!languageMenuOpen) {
-      return;
-    }
-
-    const handlePointerDown = (event: MouseEvent) => {
-      if (!languageMenuRef.current?.contains(event.target as Node)) {
-        setLanguageMenuOpen(false);
-      }
-    };
-
-    const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setLanguageMenuOpen(false);
-      }
-    };
-
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleEscape);
-
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleEscape);
-    };
-  }, [languageMenuOpen]);
-
-  useEffect(() => {
-    if (!themeMenuOpen) {
-      return;
-    }
-
-    const handlePointerDown = (event: MouseEvent) => {
-      if (!themeMenuRef.current?.contains(event.target as Node)) {
-        setThemeMenuOpen(false);
-      }
-    };
-
-    const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setThemeMenuOpen(false);
-      }
-    };
-
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleEscape);
-
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleEscape);
-    };
-  }, [themeMenuOpen]);
-
-  useEffect(() => {
-    if (!visualEffectsMenuOpen) {
-      return;
-    }
-
-    const handlePointerDown = (event: MouseEvent) => {
-      if (!visualEffectsMenuRef.current?.contains(event.target as Node)) {
-        setVisualEffectsMenuOpen(false);
-      }
-    };
-
-    const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setVisualEffectsMenuOpen(false);
-      }
-    };
-
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleEscape);
-
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleEscape);
-    };
-  }, [visualEffectsMenuOpen]);
-
-  const toggleLanguageMenu = useCallback(() => {
-    setLanguageMenuOpen((prev) => !prev);
-    setThemeMenuOpen(false);
-    setVisualEffectsMenuOpen(false);
-  }, []);
-
-  const toggleThemeMenu = useCallback(() => {
-    setThemeMenuOpen((prev) => !prev);
-    setLanguageMenuOpen(false);
-    setVisualEffectsMenuOpen(false);
-  }, []);
-
-  const toggleVisualEffectsMenu = useCallback(() => {
-    setVisualEffectsMenuOpen((prev) => !prev);
-    setLanguageMenuOpen(false);
-    setThemeMenuOpen(false);
-  }, []);
-
-  const handleThemeSelect = useCallback(
-    (nextTheme: Theme) => {
-      setTheme(nextTheme);
-      setThemeMenuOpen(false);
-    },
-    [setTheme]
-  );
-
-  const handleVisualEffectsSelect = useCallback(
-    (nextMode: VisualEffectsMode) => {
-      setVisualEffectsMode(nextMode);
-      setVisualEffectsMenuOpen(false);
-    },
-    [setVisualEffectsMode]
-  );
-
-  const handleLanguageSelect = useCallback(
-    (nextLanguage: string) => {
-      if (!isSupportedLanguage(nextLanguage)) {
-        return;
-      }
-      setLanguage(nextLanguage);
-      setLanguageMenuOpen(false);
-    },
-    [setLanguage]
-  );
-
-  useEffect(() => {
     fetchConfig().catch(() => {
       // ignore initial failure; login flow会提示
     });
@@ -518,6 +301,12 @@ function MainLayoutContent({ routeBase = '', demoMode = false }: MainLayoutProps
     shortLabel: 'Overview',
     icon: sidebarIcons.overview,
     exact: true,
+  };
+  const usageNavItem: NavItem = {
+    path: '/usage',
+    label: 'Usage',
+    shortLabel: 'Usage',
+    icon: sidebarIcons.usage,
   };
   const dashboardNavItem: NavItem = {
     path: '/dashboard',
@@ -580,9 +369,10 @@ function MainLayoutContent({ routeBase = '', demoMode = false }: MainLayoutProps
         icon: <PluginSidebarIcon src={resolvePluginAssetURL(resource.pluginLogo, apiBase)} />,
       }))
     : [];
-  const navSections: NavItem[][] = [
+  // Personal fork: two pages to look at, and everything agents manage behind one row.
+  const primaryNavItems: NavItem[] = [overviewNavItem, usageNavItem];
+  const manageNavSections: NavItem[][] = [
     [
-      overviewNavItem,
       dashboardNavItem,
       ...(usageAnalyticsNavItem ? [usageAnalyticsNavItem] : []),
       ...(monitoringNavItem ? [monitoringNavItem] : []),
@@ -631,7 +421,7 @@ function MainLayoutContent({ routeBase = '', demoMode = false }: MainLayoutProps
       },
     ],
   ].filter((section) => section.length > 0);
-  const navItems = navSections.flat();
+  const navItems = [...primaryNavItems, ...manageNavSections.flat()];
   const navOrder = navItems.map((item) => item.path);
   const getRouteOrder = (pathname: string) => {
     const trimmedPath =
@@ -719,6 +509,31 @@ function MainLayoutContent({ routeBase = '', demoMode = false }: MainLayoutProps
     [...navItems]
       .sort((a, b) => b.path.length - a.path.length)
       .find((item) => matchesNavPath(item, currentPath)) ?? null;
+  const manageActive = activeNavItem !== null && !primaryNavItems.includes(activeNavItem);
+  const toggleManage = () => {
+    const next = !manageOpen;
+    setManageOpen(next);
+    try {
+      localStorage.setItem(STORAGE_KEY_MANAGE_OPEN, String(next));
+    } catch {
+      /* ignore storage failures */
+    }
+  };
+  const renderNavItem = (item: NavItem) => (
+    <NavLink
+      key={item.path}
+      to={prefixRouteBase(item.path, routeBase)}
+      end={item.path === '/' || item.exact}
+      className={({ isActive }) =>
+        `nav-item ${isActive || matchesNavPath(item, currentPath) ? 'active' : ''}`
+      }
+      onClick={() => setSidebarOpen(false)}
+      title={item.label}
+    >
+      <span className="nav-icon">{item.icon}</span>
+      {showSidebarLabels && <span className="nav-label">{item.label}</span>}
+    </NavLink>
+  );
   const standaloneRouteLabel =
     currentPath === '/accounts' ? t('nav.accounts', { defaultValue: t('accounts.title') }) : null;
   const currentRouteLabel = activeNavItem?.label ?? standaloneRouteLabel ?? fullBrandName;
@@ -783,149 +598,7 @@ function MainLayoutContent({ routeBase = '', demoMode = false }: MainLayoutProps
               {headerIcons.refresh}
             </Button>
 
-            <a
-              className="btn btn-ghost btn-sm"
-              href={GITHUB_REPOSITORY_URL}
-              target="_blank"
-              rel="noreferrer"
-              title={t('header.open_github')}
-              aria-label={t('header.open_github')}
-            >
-              <span>
-                <IconGithub size={16} />
-              </span>
-            </a>
-
-            <div
-              className={`language-menu ${languageMenuOpen ? 'open' : ''}`}
-              ref={languageMenuRef}
-            >
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={toggleLanguageMenu}
-                title={t('language.switch')}
-                aria-label={t('language.switch')}
-                aria-haspopup="menu"
-                aria-expanded={languageMenuOpen}
-              >
-                {headerIcons.language}
-              </Button>
-              {languageMenuOpen && (
-                <div
-                  className="notification entering language-menu-popover"
-                  role="menu"
-                  aria-label={t('language.switch')}
-                >
-                  {LANGUAGE_ORDER.map((lang) => (
-                    <button
-                      key={lang}
-                      type="button"
-                      className={`language-menu-option ${language === lang ? 'active' : ''}`}
-                      onClick={() => handleLanguageSelect(lang)}
-                      role="menuitemradio"
-                      aria-checked={language === lang}
-                    >
-                      <span>{t(LANGUAGE_LABEL_KEYS[lang])}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className={`theme-menu ${themeMenuOpen ? 'open' : ''}`} ref={themeMenuRef}>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={toggleThemeMenu}
-                title={t('theme.switch')}
-                aria-label={t('theme.switch')}
-                aria-haspopup="menu"
-                aria-expanded={themeMenuOpen}
-              >
-                {theme === 'auto'
-                  ? headerIcons.autoTheme
-                  : theme === 'dark'
-                    ? headerIcons.moon
-                    : headerIcons.sun}
-              </Button>
-              {themeMenuOpen && (
-                <div
-                  className="notification entering theme-menu-popover"
-                  role="menu"
-                  aria-label={t('theme.switch')}
-                >
-                  {THEME_OPTIONS.map((option) => (
-                    <button
-                      key={option.key}
-                      type="button"
-                      className={`theme-option ${theme === option.key ? 'active' : ''}`}
-                      onClick={() => handleThemeSelect(option.key)}
-                      role="menuitemradio"
-                      aria-checked={theme === option.key}
-                      title={t(option.labelKey)}
-                      aria-label={t(option.labelKey)}
-                    >
-                      <span className="theme-option-icon">{option.icon}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div
-              className={`visual-effects-menu ${visualEffectsMenuOpen ? 'open' : ''}`}
-              ref={visualEffectsMenuRef}
-            >
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={toggleVisualEffectsMenu}
-                title={t('visual_effects.switch')}
-                aria-label={t('visual_effects.switch')}
-                aria-haspopup="menu"
-                aria-expanded={visualEffectsMenuOpen}
-              >
-                {visualEffectsMode === 'full'
-                  ? headerIcons.visualEffectsFull
-                  : headerIcons.visualEffectsReduced}
-              </Button>
-              {visualEffectsMenuOpen && (
-                <div
-                  className="notification entering visual-effects-menu-popover"
-                  role="menu"
-                  aria-label={t('visual_effects.switch')}
-                >
-                  {VISUAL_EFFECTS_OPTIONS.map((option) => (
-                    <button
-                      key={option.key}
-                      type="button"
-                      className={`visual-effects-option ${
-                        visualEffectsMode === option.key ? 'active' : ''
-                      }`}
-                      onClick={() => handleVisualEffectsSelect(option.key)}
-                      role="menuitemradio"
-                      aria-checked={visualEffectsMode === option.key}
-                      title={t(option.labelKey)}
-                      aria-label={t(option.labelKey)}
-                    >
-                      <span className="visual-effects-option-icon">{option.icon}</span>
-                      <span className="visual-effects-option-label">{t(option.labelKey)}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={handleLogout}
-              title={t('header.logout')}
-              aria-label={t('header.logout')}
-            >
-              {headerIcons.logout}
-            </Button>
+            <HeaderMenu onLogout={handleLogout} />
           </div>
         </div>
       </header>
@@ -968,26 +641,29 @@ function MainLayoutContent({ routeBase = '', demoMode = false }: MainLayoutProps
           </div>
 
           <div className="nav-section">
-            {navSections.map((section, sectionIndex) => (
-              <div className="nav-menu-section" key={`nav-section-${sectionIndex}`}>
-                {sectionIndex > 0 && <div className="nav-menu-divider" aria-hidden="true" />}
-                {section.map((item) => (
-                  <NavLink
-                    key={item.path}
-                    to={prefixRouteBase(item.path, routeBase)}
-                    end={item.path === '/' || item.exact}
-                    className={({ isActive }) =>
-                      `nav-item ${isActive || matchesNavPath(item, currentPath) ? 'active' : ''}`
-                    }
-                    onClick={() => setSidebarOpen(false)}
-                    title={item.label}
-                  >
-                    <span className="nav-icon">{item.icon}</span>
-                    {showSidebarLabels && <span className="nav-label">{item.label}</span>}
-                  </NavLink>
+            <div className="nav-menu-section">{primaryNavItems.map(renderNavItem)}</div>
+            <div className="nav-menu-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className={`nav-item nav-manage ${manageActive && !manageOpen ? 'active' : ''}`}
+              onClick={toggleManage}
+              aria-expanded={manageOpen}
+              title="Manage"
+            >
+              <span className="nav-icon">{sidebarIcons.manage}</span>
+              {showSidebarLabels && <span className="nav-label">Manage</span>}
+              <IconChevronDown size={14} />
+            </button>
+            {manageOpen && (
+              <div className="nav-manage-items">
+                {manageNavSections.map((section, sectionIndex) => (
+                  <div className="nav-menu-section" key={`nav-section-${sectionIndex}`}>
+                    {sectionIndex > 0 && <div className="nav-menu-divider" aria-hidden="true" />}
+                    {section.map(renderNavItem)}
+                  </div>
                 ))}
               </div>
-            ))}
+            )}
           </div>
         </aside>
 

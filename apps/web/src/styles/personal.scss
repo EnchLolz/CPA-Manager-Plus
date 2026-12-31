@@ -1,0 +1,183 @@
+/**
+ * Personal fork theme: flat surfaces and hairlines instead of tinted glass.
+ * Loaded last, so it only overrides upstream tokens and leaves their files alone.
+ */
+@use './variables.scss' as *;
+
+:root,
+[data-theme='white'] {
+  --app-bg: #ffffff;
+  --app-bg-gradient: none;
+  --app-surface: #ffffff;
+  --app-surface-strong: #ffffff;
+  --app-surface-muted: #f3f3f3;
+  --app-border: rgba(0, 0, 0, 0.1);
+  --app-border-strong: rgba(0, 0, 0, 0.18);
+  --app-text-primary: #171717;
+  --app-text-regular: #525252;
+  --app-text-muted: #707070;
+  --glass-bg: #ffffff;
+  --glass-bg-secondary: #f7f7f7;
+  --glass-border: rgba(0, 0, 0, 0.1);
+  --glass-backdrop-filter: none;
+  --glass-filter: none;
+  --surface-subtle: #f7f7f7;
+  --surface-subtle-hover: #f0f0f0;
+  --surface-subtle-strong: #e9e9e9;
+  --border-subtle: rgba(0, 0, 0, 0.1);
+  --app-input-bg: #ffffff;
+  --sidebar-width: 228px;
+  --sidebar-bg-color: #fafafa;
+  --sidebar-logo-bg-color: transparent;
+  --sidebar-hover-bg-color: rgba(0, 0, 0, 0.05);
+  --sidebar-shadow: none;
+  --bg-quinary: #ffffff;
+  --floating-surface: #ffffff;
+  --floating-shadow: 0 12px 32px rgba(0, 0, 0, 0.12);
+
+  --ink: #171717;
+  --ink-inverse: #ffffff;
+  --gauge-track: rgba(0, 0, 0, 0.08);
+  --status-warn: #8a6100;
+  --status-bad: #bf1840;
+  --status-warn-fill: #e3b008;
+  --status-bad-fill: #cf1f48;
+}
+
+[data-theme='dark'] {
+  --app-bg: #000000;
+  --app-bg-gradient: none;
+  --app-surface: #0f0f0f;
+  --app-surface-strong: #161616;
+  --app-surface-muted: #1a1a1a;
+  --app-border: rgba(255, 255, 255, 0.11);
+  --app-border-strong: rgba(255, 255, 255, 0.2);
+  --app-text-primary: #ededed;
+  --app-text-regular: #a8a8a8;
+  --app-text-muted: #858585;
+  --glass-bg: #0a0a0a;
+  --glass-bg-secondary: #161616;
+  --glass-border: rgba(255, 255, 255, 0.11);
+  --surface-subtle: #141414;
+  --surface-subtle-hover: #1c1c1c;
+  --surface-subtle-strong: #242424;
+  --border-subtle: rgba(255, 255, 255, 0.11);
+  --app-input-bg: #0f0f0f;
+  --sidebar-bg-color: #000000;
+  --sidebar-logo-bg-color: transparent;
+  --sidebar-hover-bg-color: rgba(255, 255, 255, 0.07);
+  --sidebar-shadow: none;
+  --bg-quinary: #0a0a0a;
+  --floating-surface: #161616;
+  --floating-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+
+  --ink: #ededed;
+  --ink-inverse: #000000;
+  --gauge-track: rgba(255, 255, 255, 0.12);
+  --status-warn: #f3cc45;
+  --status-bad: #ff7a90;
+  --status-warn-fill: #f3cc45;
+  --status-bad-fill: #ff4766;
+}
+
+.app-background__shape {
+  display: none;
+}
+
+.navbar {
+  background: var(--app-bg);
+  border-bottom-color: transparent;
+}
+
+.app-breadcrumb {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+// Navigation: quiet rows, the current page marked by weight and a flat fill.
+.sidebar .nav-item {
+  height: 36px;
+  margin: 1px 10px;
+  padding: 0 10px;
+  font-size: 14px;
+  font-weight: 500;
+
+  &:hover,
+  &.active {
+    background: var(--sidebar-hover-bg-color);
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  &.active {
+    font-weight: 600;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: -2px;
+  }
+}
+
+.sidebar .nav-icon svg,
+.sidebar .nav-icon img {
+  width: 18px;
+  height: 18px;
+}
+
+.nav-manage {
+  width: calc(100% - 20px);
+  border: 0;
+  text-align: left;
+  font-family: inherit;
+
+  .nav-label {
+    flex: 1;
+  }
+
+  > svg {
+    flex: 0 0 auto;
+    transition: transform 0.15s ease;
+  }
+
+  &[aria-expanded='true'] > svg {
+    transform: rotate(180deg);
+  }
+}
+
+.sidebar.collapsed .nav-manage {
+  width: calc(100% - 16px);
+
+  > svg {
+    display: none;
+  }
+}
+
+.sidebar .nav-manage-items .nav-menu-divider {
+  height: 0;
+  margin: 6px 0;
+  background: none;
+}
+
+@media (max-width: $breakpoint-mobile) {
+  :root,
+  [data-theme='white'] {
+    --sidebar-bg-color: #ffffff;
+    --sidebar-logo-bg-color: transparent;
+  }
+
+  [data-theme='dark'] {
+    --sidebar-bg-color: #0a0a0a;
+    --sidebar-logo-bg-color: transparent;
+  }
+
+  .sidebar.collapsed .nav-manage {
+    width: calc(100% - 20px);
+
+    > svg {
+      display: block;
+    }
+  }
+}

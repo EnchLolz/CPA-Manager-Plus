@@ -142,6 +142,9 @@ type QueryRequest struct {
 	Accounts        []QueryAccount `json:"accounts"`
 	NowMS           int64          `json:"now_ms,omitempty"`
 	IncludeInactive bool           `json:"include_inactive,omitempty"`
+	// LatestOnly reads current limits from the newest observations instead of
+	// ranking each account's whole history. Personal fork addition.
+	LatestOnly bool `json:"latest_only,omitempty"`
 }
 
 type FieldSource struct {
@@ -513,7 +516,11 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 		if !ok {
 			return QueryResponse{}, errors.New("account identity is required")
 		}
-		candidates, err := s.store.QuotaSnapshots.ListCandidates(ctx, accountKey, provider, maxSnapshotsPerQuery)
+		listCandidates := s.store.QuotaSnapshots.ListCandidates
+		if req.LatestOnly {
+			listCandidates = s.store.QuotaSnapshots.ListRecentCandidates
+		}
+		candidates, err := listCandidates(ctx, accountKey, provider, maxSnapshotsPerQuery)
 		if err != nil {
 			return QueryResponse{}, err
 		}

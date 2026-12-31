@@ -1,53 +1,59 @@
 #!/usr/bin/env bash
-# Deploy a personal image tag to kiwi, keeping the existing volume and env.
-#   bin/personal/deploy-kiwi.sh ench-v1.14.2-1
-#   bin/personal/deploy-kiwi.sh --local ench-v1.14.2-1   # build here, ship over ssh (no GHCR)
+# Build the pushed personal branch on Kiwi and deploy it now, for changes that
+# should not wait for the next upstream release:
+#   bin/personal/deploy-kiwi.sh
+#
+# The switch itself is the installed updater's own deploy(): it copies the live
+# data volume, keeps the environment and bindings, checks health, and restores
+# the previous container if the new one fails.
 set -euo pipefail
 
 host="${KIWI_HOST:-kiwi}"
-image="${KIWI_IMAGE:-ghcr.io/enchlolz/cpa-manager-plus}"   # override to roll back to a local tag
-container="cpa-manager-plus"
-bind="${KIWI_BIND:-100.79.242.61}"
-local_build=false
-if [[ "${1:-}" == "--local" ]]; then local_build=true; shift; fi
-tag="${1:?usage: deploy-kiwi.sh [--local] <tag>}"
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-if $local_build; then
-  repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-  echo ">> building ${image}:${tag} for linux/amd64"
-  docker buildx build --platform linux/amd64 -f "$repo_root/Dockerfile.manager-server" \
-    --build-arg "VERSION=${tag}" --build-arg "SOURCE_COMMIT=$(git -C "$repo_root" rev-parse HEAD)" \
-    -t "${image}:${tag}" --load "$repo_root"
-  echo ">> shipping image to ${host}"
-  docker save "${image}:${tag}" | gzip | ssh "$host" 'gunzip | docker load'
-else
-  echo ">> pulling ${image}:${tag} on ${host}"
-  ssh "$host" "docker pull ${image}:${tag}"
+git fetch --quiet origin personal
+sha="$(git rev-parse HEAD)"
+if [[ "$sha" != "$(git rev-parse origin/personal)" ]]; then
+  echo "HEAD is not origin/personal. Push first, so Kiwi runs what the branch says." >&2
+  exit 1
 fi
+version="ench-$(git describe --tags --abbrev=0 --match 'v*' "$sha")"
+image="cpa-manager-plus:auto-${sha:0:12}"
 
-echo ">> recreating ${container}"
-ssh "$host" bash -s -- "$container" "$image" "$tag" "$bind" <<'REMOTE'
-set -euo pipefail
-container="$1"; image="$2"; tag="$3"; bind="$4"
-previous="$(docker inspect --format '{{.Config.Image}}' "$container" 2>/dev/null || true)"
-docker rm -f "$container" >/dev/null 2>&1 || true
-docker run -d --name "$container" --restart unless-stopped \
-  -p "${bind}:18317:18317" \
-  -v cpa-manager-plus-data:/data \
-  -e HTTP_ADDR=0.0.0.0:18317 \
-  -e USAGE_DATA_DIR=/data \
-  -e USAGE_DB_PATH=/data/usage.sqlite \
-  -e CLAUDE_RESET_PRIORITY=true \
-  -e CODEX_TIER_PRIORITY=true \
-  -e CODEX_TIER_ORDER=plus,pro,promax \
-  "${image}:${tag}" >/dev/null
-for _ in $(seq 1 30); do
-  if curl -fsS "http://${bind}:18317/health" >/dev/null 2>&1; then
-    echo "healthy: ${image}:${tag} (previous: ${previous:-none})"; exit 0
-  fi
-  sleep 1
-done
-echo "container did not become healthy; last logs:" >&2
-docker logs --tail 40 "$container" >&2
-exit 1
-REMOTE
+echo ">> building ${image} (${version}) on ${host}"
+git archive "$sha" | ssh "$host" docker build --quiet -f Dockerfile.manager-server \
+  --build-arg "VERSION=${version}" --build-arg "SOURCE_COMMIT=${sha}" \
+  --label "org.opencontainers.image.revision=${sha}" \
+  --label "org.opencontainers.image.version=${version}" \
+  -t "$image" -
+
+echo ">> deploying"
+ssh "$host" python3 -I - "$image" "$sha" <<'PYTHON'
+import fcntl
+import importlib.util
+import os
+from pathlib import Path
+import sys
+
+image, sha = sys.argv[1:]
+state = Path.home() / '.local/state/cpamp-auto-update'
+os.environ.setdefault('CPAMP_REPO', str(state / 'repo'))
+spec = importlib.util.spec_from_file_location('cpamp_updater', state / 'auto-update.py')
+updater = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(updater)
+
+with (state / 'lock').open('w') as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit('The updater is running. Try again when it has finished.')
+    updater.recover()
+    smoke = updater.NAME + '-smoke'
+    updater.docker('rm', '-f', smoke, check=False)
+    try:
+        updater.docker('run', '-d', '--name', smoke, '--network', 'none', image)
+        updater.healthy(smoke, stable=2)
+    finally:
+        updater.docker('rm', '-f', smoke, check=False)
+    updater.deploy(image, sha)
+PYTHON

@@ -1,0 +1,77 @@
+.root {
+  position: relative;
+  display: inline-flex;
+}
+
+.panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 10050;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 232px;
+  padding: 8px;
+  border: 1px solid var(--app-border-strong);
+  border-radius: 12px;
+  background: var(--floating-surface);
+  box-shadow: var(--floating-shadow);
+  font-size: 13px;
+
+  button,
+  select {
+    height: 34px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    cursor: pointer;
+
+    &:hover {
+      color: var(--ink);
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--color-primary);
+      outline-offset: -2px;
+    }
+  }
+}
+
+.themes {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--surface-subtle);
+
+  button {
+    flex: 1;
+    height: 28px;
+
+    &[aria-pressed='true'] {
+      background: var(--surface-subtle-strong);
+      color: var(--ink);
+    }
+  }
+}
+
+.panel .language {
+  padding: 0 8px;
+
+  option {
+    background: var(--floating-surface);
+    color: var(--ink);
+  }
+}
+
+.panel .logout {
+  padding: 0 11px;
+  text-align: left;
+
+  &:hover {
+    background: var(--surface-subtle-hover);
+  }
+}

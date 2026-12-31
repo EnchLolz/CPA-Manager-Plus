@@ -11,12 +11,18 @@ import {
   formatPlanType,
   formatResetParts,
   labelForSnapshotWindowId,
-  maskCredentialName,
   orderByRoutingRank,
   resolveHeadlineLabel,
   selectDisplayWindows,
   sortCredentials,
-  toneForRemaining,
+  toneForWindow,
+  findLiveAccount,
+  formatCountdown,
+  isAccountRelevant,
+  maskAccountName,
+  nameAccounts,
+  paceForWindow,
+  type OverviewWindow,
 } from './overviewModel';
 
 const NOW = Date.UTC(2026, 8, 10, 12, 0, 0);
@@ -267,7 +273,7 @@ describe('sortCredentials / buildOverviewProviders', () => {
     expect(claude.remainingPercent).toBe(150);
     expect(claude.capacityPercent).toBe(200);
     expect(claude.nextResetAtMs).toBe(NOW + DAY);
-    expect(claude.segments.map((s) => s.remainingPercent)).toEqual([60, 90]);
+    expect(claude.segments.map((s) => s.window?.remainingPercent)).toEqual([60, 90]);
   });
 
   it('summarizes Claude by the account weekly limit, not a scoped model limit', () => {
@@ -301,7 +307,7 @@ describe('sortCredentials / buildOverviewProviders', () => {
     expect(claude.headlineLabel).toBe('7-day limit');
     expect(claude.remainingPercent).toBe(15);
     expect(claude.credentials.map((c) => c.key)).toEqual(['open', 'exhausted']);
-    expect(claude.segments.map((s) => s.remainingPercent)).toEqual([15, 0]);
+    expect(claude.segments.map((s) => s.window?.remainingPercent)).toEqual([15, 0]);
   });
 });
 
@@ -384,12 +390,15 @@ describe('describeQuotaIssue', () => {
         quota_error_status: 401,
       })
     );
-    expect(issue?.label).toBe('sign-in expired');
+    expect(issue).toMatchObject({ label: 'Sign-in expired', signIn: true });
     expect(issue?.title).toContain('provider HTTP 401');
   });
 
   it('flags an unknown quota but not a rate-limited read with a current quota', () => {
-    expect(describeQuotaIssue(account({ quota_unknown: true }))?.label).toBe('quota unknown');
+    expect(describeQuotaIssue(account({ quota_unknown: true }))).toMatchObject({
+      label: 'Limit unknown',
+      signIn: false,
+    });
     expect(
       describeQuotaIssue(
         account({ quota_error: 'provider HTTP 429', quota_error_status: 429, used_percent: 10 })
@@ -397,15 +406,116 @@ describe('describeQuotaIssue', () => {
     ).toBeNull();
     expect(describeQuotaIssue(account({}))).toBeNull();
   });
+
+  it('asks for a new sign-in when a manual refresh is rejected, routed or not', () => {
+    const rejected = { error: 'HTTP 401', status: 401 };
+    expect(describeQuotaIssue(null, rejected)?.signIn).toBe(true);
+    expect(describeQuotaIssue(account({}), rejected)?.signIn).toBe(true);
+    expect(describeQuotaIssue(null, { error: 'timeout', status: null })).toMatchObject({
+      label: 'Refresh failed',
+      signIn: false,
+    });
+  });
+});
+
+describe('pace and tone', () => {
+  const week = (remainingPercent: number | null, resetInDays: number | null): OverviewWindow => ({
+    id: 'seven-day',
+    label: '7-day limit',
+    remainingPercent,
+    resetAtMs: resetInDays === null ? null : NOW + resetInDays * DAY,
+    durationSeconds: 604_800,
+    modelScoped: false,
+    billing: false,
+    stale: false,
+  });
+
+  it('measures how much of the window is still to come', () => {
+    expect(paceForWindow(week(50, 3.5), NOW)).toBe(50);
+    expect(paceForWindow(week(50, null), NOW)).toBeNull();
+    expect(paceForWindow({ ...week(50, 3.5), durationSeconds: null }, NOW)).toBeNull();
+    expect(paceForWindow({ ...week(50, 3.5), billing: true }, NOW)).toBeNull();
+  });
+
+  it('colors quota by whether it lasts until the reset, not by how much is left', () => {
+    // 37% with five hours to go is plenty; 60% with six days to go is not.
+    expect(toneForWindow(week(37, 5 / 24), NOW)).toBe('ok');
+    expect(toneForWindow(week(60, 6), NOW)).toBe('fast');
+    expect(toneForWindow(week(5, 0.1), NOW)).toBe('low');
+    expect(toneForWindow(week(0, 3), NOW)).toBe('out');
+    expect(toneForWindow(week(null, 3), NOW)).toBe('none');
+    expect(toneForWindow(week(100, null), NOW)).toBe('ok');
+  });
+});
+
+describe('accounts at a glance', () => {
+  const credential = (selectionKey: string, overrides: Partial<AccountRow> = {}) =>
+    buildOverviewCredential(row({ selectionKey, ...overrides }), [], NOW);
+
+  it('names accounts by their email and tells same-named ones apart', () => {
+    const accounts = [
+      credential('claude-52aa2655-jo@one.com', { planType: 'team' }),
+      credential('claude-3c53bcdc-jo@one.com', { planType: 'max' }),
+      credential('claude-0db9a0c2-sam@one.com'),
+      credential('claude-0db9a0c2-sam@two.com'),
+      credential('codex-5552f23c-jo@one.com-pro', { provider: 'codex' }),
+      credential('kimi-1784357897531', { provider: 'kimi' }),
+    ];
+    expect(Array.from(nameAccounts(accounts).values())).toEqual([
+      'jo',
+      'jo',
+      'sam@one.com',
+      'sam@two.com',
+      'jo',
+      '1784357897531',
+    ]);
+    expect(maskAccountName('nathan')).toBe('n•••');
+  });
+
+  it('marks an account in use only while requests are recent', () => {
+    const account = { auth_file: 'a.json', auth_index: 'a', calls: 4, last_seen_ms: NOW - 60_000 };
+    const live = { window_minutes: 30, calls: 4, tokens: 9, accounts: [account] };
+    expect(findLiveAccount(credential('a'), live, NOW)).toBe(account);
+    expect(findLiveAccount(credential('b'), live, NOW)).toBeNull();
+    expect(findLiveAccount(credential('a'), live, NOW + 20 * 60_000)).toBeNull();
+    expect(findLiveAccount(credential('a'), null, NOW)).toBeNull();
+  });
+
+  it('keeps used, next, pinned and signed-out accounts in view', () => {
+    const none = { live: null, routing: null, issue: null };
+    const slot = (rank: number, pinned = false) => ({
+      rank,
+      strategy: '',
+      pinUntilMs: null,
+      account: { name: 'a.json', auth_index: 'a', priority: 1, pinned },
+    });
+    expect(isAccountRelevant(none)).toBe(false);
+    expect(isAccountRelevant({ ...none, routing: slot(3) })).toBe(false);
+    expect(isAccountRelevant({ ...none, routing: slot(1) })).toBe(true);
+    expect(isAccountRelevant({ ...none, routing: slot(3, true) })).toBe(true);
+    expect(isAccountRelevant({ ...none, issue: { label: '', title: '', signIn: true } })).toBe(
+      true
+    );
+    expect(isAccountRelevant({ ...none, issue: { label: '', title: '', signIn: false } })).toBe(
+      false
+    );
+  });
 });
 
 describe('formatting helpers', () => {
-  it('masks the account part of a credential file name', () => {
-    expect(maskCredentialName('claude-team@example.dev.json')).toBe('claude-t•••@e•••.dev.json');
-    expect(maskCredentialName('codex-5552f23c-nathan@gmail.com-pro.json')).toBe(
-      'codex-5•••@g•••.com-pro.json'
-    );
-    expect(maskCredentialName('kimi-1784357897531.json')).toBe('kimi-1784357897531.json');
+  it('counts down in the two largest units', () => {
+    const at = (ms: number) => formatCountdown(NOW + ms, NOW);
+    expect([at(45 * 60_000), at(5 * HOUR + 12 * 60_000), at(11 * HOUR)]).toEqual([
+      '45m',
+      '5h 12m',
+      '11h',
+    ]);
+    expect([at(3 * DAY + 4 * HOUR), at(7 * DAY), at(20_000), at(-1)]).toEqual([
+      '3d 4h',
+      '7d',
+      '1m',
+      '0m',
+    ]);
   });
 
   it('formats relative and absolute reset parts', () => {
@@ -444,13 +554,6 @@ describe('formatting helpers', () => {
     expect(formatPlanType('team')).toBe('Team');
     expect(formatPlanType('')).toBeNull();
     expect(formatPlanType(null)).toBeNull();
-  });
-
-  it('maps remaining percent to a tone', () => {
-    expect(toneForRemaining(null)).toBe('none');
-    expect(toneForRemaining(75)).toBe('good');
-    expect(toneForRemaining(30)).toBe('warn');
-    expect(toneForRemaining(5)).toBe('bad');
   });
 
   it('labels known snapshot windows and humanizes unknown ids', () => {

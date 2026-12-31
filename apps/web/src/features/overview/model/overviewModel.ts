@@ -8,9 +8,14 @@
 import type { AccountRow } from '@/features/accounts/model/accountRows';
 import type { AccountQuotaWindowDefinition } from '@/features/accounts/model/accountQuotaWindowDefinitions';
 import { getAccountQuotaSemanticGroup } from '@/features/accounts/model/accountQuotaDisplayWindows';
+import type { LiveAccount, LiveUsage } from '@/features/usage/services/usageMetricsApi';
 import type { FableQuota, RoutingAccount, RoutingStatusByProvider } from '../services/routingApi';
 
-export type OverviewTone = 'good' | 'warn' | 'bad' | 'none';
+/**
+ * `fast`: at this rate the limit runs out before it resets. `low`: under 10%
+ * left. `out`: nothing left.
+ */
+export type OverviewTone = 'ok' | 'fast' | 'low' | 'out' | 'none';
 
 export interface OverviewWindow {
   notice?: string;
@@ -42,7 +47,7 @@ export interface OverviewCredential {
 
 export interface OverviewSegment {
   key: string;
-  remainingPercent: number | null;
+  window: OverviewWindow | null;
 }
 
 export interface OverviewProvider {
@@ -69,6 +74,7 @@ export const PROVIDER_ORDER = [
 ];
 
 export const MAX_WINDOWS_PER_CREDENTIAL = 3;
+const NO_READING = 'No current reading';
 
 const SNAPSHOT_WINDOW_LABELS: Record<string, string> = {
   'five-hour': '5-hour limit',
@@ -218,6 +224,10 @@ export const buildWindowColumns = (credentials: OverviewCredential[]): string[] 
   return keepsRowOrder ? columns : null;
 };
 
+/** A window with neither a reading nor a reason why has nothing to say. */
+export const hasReading = (window: OverviewWindow): boolean =>
+  window.remainingPercent !== null || (Boolean(window.notice) && window.notice !== NO_READING);
+
 /** The window that best represents "how much of this subscription is left". */
 export const selectHeadlineWindow = (windows: OverviewWindow[]): OverviewWindow | null =>
   windows.length ? [...windows].sort(byHeadlinePreference)[0] : null;
@@ -256,7 +266,7 @@ const applyFableEvidence = (
         : block === 'unknown'
           ? 'Rate limited'
           : remainingPercent === null
-            ? 'No current reading'
+            ? NO_READING
             : undefined;
   const fable: OverviewWindow = {
     id: 'weekly-scoped-fable',
@@ -347,6 +357,8 @@ export interface RoutingSlot {
 export interface QuotaIssue {
   label: string;
   title: string;
+  /** Only signing in again fixes it. */
+  signIn: boolean;
 }
 
 /**
@@ -354,18 +366,30 @@ export interface QuotaIssue {
  * rejected login needs a new sign-in, and an unknown quota changes the rank.
  * A rate-limited read while the last observation is still current does not.
  */
-export const describeQuotaIssue = (account: RoutingAccount): QuotaIssue | null => {
-  const last = account.quota_error ? ` Last check: ${account.quota_error}.` : '';
-  if (account.quota_error_status === 401) {
+export const describeQuotaIssue = (
+  account: RoutingAccount | null,
+  refresh: { error: string | null; status: number | null } = { error: null, status: null }
+): QuotaIssue | null => {
+  if (account?.quota_error_status === 401 || refresh.status === 401) {
+    const detail = refresh.status === 401 ? refresh.error : account?.quota_error;
     return {
-      label: 'sign-in expired',
-      title: `The provider rejected this login. Sign in again to use it.${last}`,
+      label: 'Sign-in expired',
+      title: `The provider rejected this login. Sign in again to use it.${detail ? ` Last check: ${detail}.` : ''}`,
+      signIn: true,
     };
   }
-  if (account.quota_unknown) {
+  if (refresh.error) {
     return {
-      label: 'quota unknown',
-      title: `No current weekly quota, so routing ranks this account after accounts with quota left.${last}`,
+      label: refresh.status === 429 ? 'Refresh rate limited' : 'Refresh failed',
+      title: `${refresh.error}. The limits shown are the last known ones.`,
+      signIn: false,
+    };
+  }
+  if (account?.quota_unknown) {
+    return {
+      label: 'Limit unknown',
+      title: `No current weekly limit, so this account is used after the ones with quota left.${account.quota_error ? ` Last check: ${account.quota_error}.` : ''}`,
+      signIn: false,
     };
   }
   return null;
@@ -452,9 +476,7 @@ export const buildOverviewProviders = (credentials: OverviewCredential[]): Overv
         : null,
       capacityPercent: withHeadline.length * 100,
       nextResetAtMs: resets.length ? Math.min(...resets) : null,
-      segments: sorted
-        .filter((c) => !c.disabled)
-        .map((c) => ({ key: c.key, remainingPercent: c.headline?.remainingPercent ?? null })),
+      segments: sorted.filter((c) => !c.disabled).map((c) => ({ key: c.key, window: c.headline })),
       windowColumns: buildWindowColumns(sorted),
     };
   });
@@ -467,24 +489,99 @@ export const buildOverviewProviders = (credentials: OverviewCredential[]): Overv
   );
 };
 
-export const toneForRemaining = (remainingPercent: number | null): OverviewTone => {
-  if (remainingPercent === null) return 'none';
-  if (remainingPercent >= 50) return 'good';
-  if (remainingPercent >= 20) return 'warn';
-  return 'bad';
+/** How far behind an even pace a window may fall before it is worth a color. */
+const PACE_TOLERANCE_PERCENT = 10;
+const LOW_PERCENT = 10;
+
+/**
+ * Share of the window still to come, 0 to 100. Using quota evenly would leave
+ * exactly this much, so quota left above it is spare. Null without a running window.
+ */
+export const paceForWindow = (window: OverviewWindow, nowMs = Date.now()): number | null => {
+  if (window.resetAtMs === null || !window.durationSeconds || window.billing) return null;
+  return clamp(((window.resetAtMs - nowMs) / (window.durationSeconds * 1000)) * 100);
 };
 
-/** `claude-team@example.dev.json` -> `claude-t•••@e•••.dev.json`. */
-export const maskCredentialName = (name: string): string =>
-  name.replace(
-    /([^@\s/]+)@([^.\s/]+)((?:\.[^.\s/]+)*)/g,
-    (_m, local: string, domain: string, rest: string) => {
-      const localPrefix = local.includes('-')
-        ? local.slice(0, local.indexOf('-') + 2)
-        : local.slice(0, 1);
-      return `${localPrefix}•••@${domain.slice(0, 1)}•••${rest}`;
-    }
+export const toneForWindow = (window: OverviewWindow, nowMs = Date.now()): OverviewTone => {
+  const { remainingPercent } = window;
+  if (remainingPercent === null) return 'none';
+  if (remainingPercent < 0.5) return 'out';
+  if (remainingPercent < LOW_PERCENT) return 'low';
+  const pace = paceForWindow(window, nowMs);
+  return pace !== null && remainingPercent < pace - PACE_TOLERANCE_PERCENT ? 'fast' : 'ok';
+};
+
+const SHORT_WINDOW_LABELS: Record<string, string> = {
+  '7-day limit': 'Weekly',
+  'Weekly limit': 'Weekly',
+  '5-hour limit': '5-hour',
+};
+export const shortWindowLabel = (label: string): string => SHORT_WINDOW_LABELS[label] ?? label;
+
+const EMAIL = /([^@\s/]+)@([^@\s/]+)/;
+
+/**
+ * The email's name, which is how people know their accounts:
+ * `claude-52aa2655-jo@example.com.json` -> `jo`. The domain is added only when
+ * another account of the provider has the same name and plan.
+ */
+export const nameAccounts = (credentials: OverviewCredential[]): Map<string, string> => {
+  const parts = credentials.map((credential) => {
+    const raw = credential.raw.raw as { email?: unknown } | undefined;
+    const base = credential.fileName.replace(/\.json$/i, '');
+    const prefix = new RegExp(`^${credential.provider}-(?:[0-9a-f]{8}-)?`, 'i');
+    const source =
+      typeof raw?.email === 'string' && raw.email ? raw.email : base.replace(prefix, '');
+    const match = EMAIL.exec(source);
+    return {
+      credential,
+      short: match ? match[1] : source,
+      full: match ? `${match[1]}@${match[2]}` : base,
+    };
+  });
+  const identity = (part: (typeof parts)[number]) =>
+    [part.credential.provider, part.short, formatPlanType(part.credential.planType)].join('\n');
+  const seen = new Map<string, number>();
+  for (const part of parts) seen.set(identity(part), (seen.get(identity(part)) ?? 0) + 1);
+  return new Map(
+    parts.map((part) => [
+      part.credential.key,
+      (seen.get(identity(part)) ?? 0) > 1 ? part.full : part.short,
+    ])
   );
+};
+
+/** `nathan@example.com` -> `n•••`, for sharing the screen. */
+export const maskAccountName = (name: string): string => `${name.slice(0, 1)}•••`;
+
+/** Requests this recent mean the account is in use right now. */
+const IN_USE_MS = 10 * 60_000;
+
+export const findLiveAccount = (
+  credential: OverviewCredential,
+  live: LiveUsage | null,
+  nowMs = Date.now()
+): LiveAccount | null =>
+  live?.accounts.find(
+    (account) =>
+      account.auth_file === credential.fileName && nowMs - account.last_seen_ms <= IN_USE_MS
+  ) ?? null;
+
+export interface AccountState {
+  live: LiveAccount | null;
+  routing: RoutingSlot | null;
+  issue: QuotaIssue | null;
+}
+
+/**
+ * The accounts worth seeing at a glance: the ones serving requests, the one that
+ * is next (or pinned), and the ones that need something from you.
+ */
+export const isAccountRelevant = ({ live, routing, issue }: AccountState): boolean =>
+  live !== null ||
+  routing?.rank === 1 ||
+  routing?.account.pinned === true ||
+  issue?.signIn === true;
 
 export interface ResetParts {
   relative: string;
@@ -522,5 +619,15 @@ export const formatResetParts = (
   return { relative, absolute };
 };
 
+/** Time until a reset in its two largest units: `45m`, `5h 12m`, `3d 4h`. */
+export const formatCountdown = (atMs: number, nowMs = Date.now()): string => {
+  const minutes = Math.max(0, Math.ceil((atMs - nowMs) / MINUTE));
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return minutes % 60 > 0 ? `${hours}h ${minutes % 60}m` : `${hours}h`;
+  return `${minutes}m`;
+};
+
 export const formatPercentValue = (value: number | null): string =>
-  value === null ? '--' : `${Math.round(value)}%`;
+  value === null ? '-' : `${Math.round(value)}%`;

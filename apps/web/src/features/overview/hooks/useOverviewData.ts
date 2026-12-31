@@ -48,12 +48,11 @@ import {
   buildProviderCredentialTaskPlan,
   runProviderCredentialTaskPlan,
 } from '@/utils/quota/providerRefreshScheduler';
+import { fetchLiveUsage, type LiveUsage } from '@/features/usage/services/usageMetricsApi';
 import {
   buildOverviewCredential,
-  buildOverviewProviders,
   labelForSnapshotWindowId,
   type OverviewCredential,
-  type OverviewProvider,
 } from '../model/overviewModel';
 import {
   fetchRoutingStatus,
@@ -117,24 +116,27 @@ export const canRefreshProvider = (provider: string): boolean => provider in REF
 export interface OverviewData {
   nowMs: number;
   loading: boolean;
+  /** Stored limits were read at least once. */
+  limitsLoaded: boolean;
   error: string | null;
-  providers: OverviewProvider[];
   credentials: OverviewCredential[];
   refreshing: ReadonlySet<string>;
-  refreshingAll: boolean;
-  lastLoadedAtMs: number | null;
   routing: RoutingStatusByProvider;
+  /** Accounts that served requests recently, or null when unknown. */
+  live: LiveUsage | null;
   /** Provider whose routing pin is being changed, if any. */
   pinningProvider: string | null;
-  reload: () => Promise<void>;
+  /** Reads the account list again after a sign-in changed a credential. */
+  completeSignIn: (credential: OverviewCredential) => Promise<void>;
   /** Pins a credential first for its provider, or clears the pin with null. */
   pinRouting: (provider: string, authIndex: string | null) => Promise<void>;
   refreshCredential: (credential: OverviewCredential) => Promise<void>;
-  refreshAll: () => Promise<void>;
 }
 
+const POLL_INTERVAL_MS = 30_000;
+
 export function useOverviewData(): OverviewData {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const managementKey = useAuthStore((state) => state.managementKey);
   const availability = usePanelFeatureAvailability();
   const stores = useQuotaStore(
@@ -152,10 +154,10 @@ export function useOverviewData(): OverviewData {
   const [files, setFiles] = useState<AuthFileItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [limitsLoaded, setLimitsLoaded] = useState(false);
   const [snapshots, setSnapshots] = useState<Map<string, AccountQuotaSnapshotWindow[]>>(new Map());
   const [refreshing, setRefreshing] = useState<Set<string>>(new Set());
-  const [refreshingAll, setRefreshingAll] = useState(false);
-  const [lastLoadedAtMs, setLastLoadedAtMs] = useState<number | null>(null);
+  const [live, setLive] = useState<LiveUsage | null>(null);
   const [routing, setRouting] = useState<RoutingStatusByProvider>({});
   const [pinningProvider, setPinningProvider] = useState<string | null>(null);
   const requestSeq = useRef(0);
@@ -177,8 +179,10 @@ export function useOverviewData(): OverviewData {
       const response = await accountQuotaSnapshotApi.query(
         managerBase,
         managementKey ?? undefined,
-        accounts
+        accounts,
+        { latestOnly: true }
       );
+      setLimitsLoaded(true);
       setSnapshots(new Map(response.items.map((item) => [item.row_key, item.windows])));
     },
     [managerBase, managementKey]
@@ -197,20 +201,37 @@ export function useOverviewData(): OverviewData {
     }
   }, [managerBase, managementKey]);
 
-  // Re-read the manager's in-memory observations without calling the provider.
+  const loadLive = useCallback(async () => {
+    if (!managerBase) return;
+    try {
+      setLive(await fetchLiveUsage(managerBase, managementKey));
+    } catch {
+      // Without it accounts are not marked as in use; the limits still show.
+      setLive(null);
+    }
+  }, [managerBase, managementKey]);
+
+  // Re-read what the manager already observed, without calling any provider.
+  const filesRef = useRef(files);
   useEffect(() => {
-    const interval = window.setInterval(() => {
-      if (!document.hidden) void loadRouting();
-    }, 30000);
-    const visible = () => {
-      if (!document.hidden) void loadRouting();
+    filesRef.current = files;
+  }, [files]);
+  useEffect(() => {
+    const poll = () => {
+      if (document.hidden) return;
+      void loadRouting();
+      void loadLive();
+      loadSnapshots(buildAccountRows(filesRef.current, useQuotaStore.getState())).catch(() => {
+        // Keep the last limits; the next poll or a manual refresh reports trouble.
+      });
     };
-    document.addEventListener('visibilitychange', visible);
+    const interval = window.setInterval(poll, POLL_INTERVAL_MS);
+    document.addEventListener('visibilitychange', poll);
     return () => {
       window.clearInterval(interval);
-      document.removeEventListener('visibilitychange', visible);
+      document.removeEventListener('visibilitychange', poll);
     };
-  }, [loadRouting]);
+  }, [loadLive, loadRouting, loadSnapshots]);
 
   const pinRouting = useCallback(
     async (provider: string, authIndex: string | null) => {
@@ -229,6 +250,8 @@ export function useOverviewData(): OverviewData {
   );
 
   const reload = useCallback(async () => {
+    // The manager's address is not known yet; loading now would find no limits.
+    if (availability.checking) return;
     const seq = ++requestSeq.current;
     setLoading(true);
     try {
@@ -237,22 +260,20 @@ export function useOverviewData(): OverviewData {
       const nextFiles = response.files ?? [];
       setFiles(nextFiles);
       const rows = buildAccountRows(nextFiles, useQuotaStore.getState());
-      const results = await Promise.allSettled([loadSnapshots(rows), loadRouting()]);
+      const results = await Promise.allSettled([loadSnapshots(rows), loadRouting(), loadLive()]);
       if (seq !== requestSeq.current) return;
       const snapshotFailure = results[0].status === 'rejected' ? results[0].reason : null;
       setError(
         snapshotFailure ? `Snapshot history unavailable: ${errorMessage(snapshotFailure)}` : null
       );
-      const loadedAt = Date.now();
-      setLastLoadedAtMs(loadedAt);
-      setNowMs(loadedAt);
+      setNowMs(Date.now());
     } catch (loadError) {
       if (seq !== requestSeq.current) return;
       setError(errorMessage(loadError));
     } finally {
       if (seq === requestSeq.current) setLoading(false);
     }
-  }, [loadRouting, loadSnapshots]);
+  }, [availability.checking, loadLive, loadRouting, loadSnapshots]);
 
   useEffect(() => {
     void reload();
@@ -278,6 +299,14 @@ export function useOverviewData(): OverviewData {
       }
     },
     [t]
+  );
+
+  const completeSignIn = useCallback(
+    async (credential: OverviewCredential) => {
+      await reload();
+      await refreshCredential(credential);
+    },
+    [refreshCredential, reload]
   );
 
   const translateQuotaWindowLabel = useCallback(
@@ -330,22 +359,15 @@ export function useOverviewData(): OverviewData {
     });
   }, [nowMs, routing, rows, snapshots, stores, t, translateQuotaWindowLabel]);
 
-  const providers = useMemo(() => buildOverviewProviders(credentials), [credentials]);
-
   const refreshAll = useCallback(async () => {
-    setRefreshingAll(true);
-    try {
-      const tasks = buildProviderCredentialTaskPlan(
-        credentials.filter((c) => !c.disabled && canRefreshProvider(c.provider)),
-        { getProviderKey: (c) => c.provider, getCredentialKey: (c) => c.key }
-      );
-      await runProviderCredentialTaskPlan(tasks, { perProviderConcurrency: 1 }, ({ item }) =>
-        refreshCredential(item)
-      );
-      await reload();
-    } finally {
-      setRefreshingAll(false);
-    }
+    const tasks = buildProviderCredentialTaskPlan(
+      credentials.filter((c) => !c.disabled && canRefreshProvider(c.provider)),
+      { getProviderKey: (c) => c.provider, getCredentialKey: (c) => c.key }
+    );
+    await runProviderCredentialTaskPlan(tasks, { perProviderConcurrency: 1 }, ({ item }) =>
+      refreshCredential(item)
+    );
+    await reload();
   }, [credentials, refreshCredential, reload]);
 
   useHeaderRefresh(refreshAll);
@@ -353,22 +375,18 @@ export function useOverviewData(): OverviewData {
   // Page loads read persisted observations. Only an explicit refresh queries
   // providers; repeated browser reloads must not consume their request limits.
 
-  void i18n;
-
   return {
     nowMs,
     loading,
+    limitsLoaded,
     error,
-    providers,
     credentials,
     refreshing,
-    refreshingAll,
-    lastLoadedAtMs,
     routing,
+    live,
     pinningProvider,
-    reload,
+    completeSignIn,
     pinRouting,
     refreshCredential,
-    refreshAll,
   };
 }

@@ -19,12 +19,30 @@ custom features below. Kiwi tests and deploys the result automatically.
   a revocable key for selected models on `/share/v1`. The panel and management API
   support optional expiration and optional usage caps independently. The gateway
   records usage even when both limits are off.
-- **Overview page** at `/` (`apps/web/src/features/overview`): per-provider remaining
-  quota, per-credential windows, reset times, and the live Claude routing order.
-  Dashboard moved to `/dashboard`.
+- **Overview page** at `/` (`apps/web/src/features/overview`): what is left per
+  provider and account. It lists the accounts serving requests, the next one, and
+  any that need a new sign-in; the rest are one click away. The mark on each bar is
+  the even pace, and a bar turns yellow when it would run out before its reset.
+  "Sign in again" renews a Claude or Codex login in place: open the provider's
+  page, paste the localhost address back. It confirms that the intended account was
+  renewed, because CPA saves the login under whichever account the browser used.
+- **Usage page** at `/usage` (`apps/web/src/features/usage`): cost, tokens and
+  requests by provider, model and time, plus requests per day, success rate,
+  latency, and current tokens and requests per minute. It reads
+  `GET /v0/management/usage-metrics` (`internal/service/usagemetrics`), which uses
+  the hourly pricing rollups. `GET /v0/management/usage-metrics/live` lists the
+  accounts that served requests in the last 30 minutes.
+- **Navigation**: Overview and Usage, with every upstream page under Manage. Theme
+  overrides live in `apps/web/src/styles/personal.scss`, loaded last.
+- **Missing model prices** (`model_price_fill.go`): every six hours, looks up prices
+  for models used in the last week that have none. Stored prices are never changed.
+- **Current limits query**: `"latest_only": true` on
+  `POST /v0/management/quota-snapshots/query` reads the newest observations instead
+  of ranking the whole history, which took 4 to 14 seconds.
 - **Claude quota worker** (`apps/manager-server/internal/worker/claude_quota.go`):
   polls every Claude credential's usage every five minutes and persists the
-  account-wide and model-family weekly windows as quota snapshots.
+  account-wide and model-family weekly windows as quota snapshots. Rejected logins
+  back off for up to an hour, but a renewed credential is read on the next poll.
 - **Reset-priority routing** (`claude_reset_priority.go`): when
   `CLAUDE_RESET_PRIORITY=true`, enabled Claude credentials get CPA `priority`
   values using a two-class laxity and Max flush policy. Five-hour-capped
@@ -38,7 +56,7 @@ custom features below. Kiwi tests and deploys the result automatically.
   `CODEX_TIER_ORDER=plus,pro,promax`, so the Plus subscription is spent first.
   The tier comes from the credential's `plan_type` or the file name suffix.
 - Both workers report to `GET /v0/management/routing-priority`, which the
-  Overview shows as a collapsed line under each provider heading.
+  Overview uses to order accounts.
 - **Manual pin** (`routing_pin.go`): "Use first" on an Overview row puts that
   credential at #1 while the worker keeps ordering the rest. It applies at once
   through `PUT /v0/management/routing-priority/pin` (`DELETE ?provider=` to unpin)
@@ -114,6 +132,16 @@ atomically together with the resolver files after successful validation. Its
 `CPAMP_REPO` points at the separate checkout. Both units are in `bin/personal/`.
 To install or refresh the agent configuration on Kiwi, run
 `bash bin/personal/install-agent.sh` from that checkout while the updater is idle.
+
+To deploy a pushed `personal` commit without waiting for an upstream release:
+
+```bash
+bin/personal/deploy-kiwi.sh
+```
+
+It builds on Kiwi and switches with the updater's own transactional deploy. Use it
+while the updater skips runs, as it does when upstream's latest release is a major
+version that needs a separate migration.
 
 To trigger a check or disable automatic updates:
 

@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
 )
 
 // claudeQuotaRetry is a credential's latest quota failure. Until is set when the
@@ -21,6 +23,30 @@ type claudeQuotaRetry struct {
 	Failures int       `json:"failures"`
 	Error    string    `json:"error,omitempty"`
 	Status   int       `json:"status,omitempty"`
+	FailedAt time.Time `json:"failed_at,omitzero"`
+}
+
+// waiting reports whether the next attempt must still wait. A rejected sign-in
+// stops waiting as soon as the credential changes, so signing in again takes
+// effect on the next poll instead of after the backoff.
+func (r claudeQuotaRetry) waiting(file cpaauthfiles.File, now time.Time) bool {
+	if !r.Until.After(now) {
+		return false
+	}
+	if r.Status != http.StatusUnauthorized && r.Status != http.StatusForbidden {
+		return true
+	}
+	raw, _ := file.Raw["last_refresh"].(string)
+	refreshed, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return true
+	}
+	failedAt := r.FailedAt
+	if failedAt.IsZero() {
+		// Saved before FailedAt existed: the longest backoff bounds the failure.
+		failedAt = r.Until.Add(-time.Hour)
+	}
+	return !refreshed.After(failedAt)
 }
 
 // claudeQuotaDeferredError is a failure that retrying soon cannot fix: a rate
@@ -61,6 +87,7 @@ func (w *ClaudeQuotaWorker) recordQuotaFailure(index string, err error) {
 		retry.Status = failed.Status
 	}
 	retry.Error = err.Error()
+	retry.FailedAt = w.now()
 	w.retries[index] = retry
 }
 

@@ -24,6 +24,7 @@ import (
 	systemcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/system"
 	updatecheckcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/updatecheck"
 	usagecontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/usage"
+	usagemetricscontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/usagemetrics"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	sharedkeyservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/sharedkey"
@@ -68,6 +69,9 @@ func New(appCtx *app.Context) http.Handler {
 	mux.HandleFunc("/management.html", panelHandler.ManagementHTML)
 	mux.HandleFunc(routingprioritycontroller.Path, middleware.WithCORS(appCtx.Config, routingPriorityHandler.Handle))
 	mux.HandleFunc(routingprioritycontroller.PinPath, middleware.WithCORS(appCtx.Config, routingPriorityHandler.HandlePin))
+	usageMetricsHandler := usagemetricscontroller.New(appCtx)
+	mux.HandleFunc(usagemetricscontroller.Path, middleware.WithCORS(appCtx.Config, usageMetricsHandler.Handle))
+	mux.HandleFunc(usagemetricscontroller.LivePath, middleware.WithCORS(appCtx.Config, usageMetricsHandler.HandleLive))
 	mux.HandleFunc("/favicon.ico", panelHandler.Favicon)
 	mux.HandleFunc("/apple-touch-icon.png", panelHandler.AppleTouchIcon)
 	mux.HandleFunc("/", rootHandler(appCtx, usageHandler, modelPriceHandler, apiKeyAliasHandler, accountActionHandler, codexInspectionHandler, dashboardHandler, monitoringHandler, quotaSnapshotHandler, managerConfigHandler, proxyHandler))
