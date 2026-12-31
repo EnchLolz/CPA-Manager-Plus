@@ -9,7 +9,6 @@ import {
   createAttributionArcMaterial,
   createCometRibbonMaterial,
   createCosmicHorizonMaterial,
-  createLightNeedleMaterial,
   createMachinedGlassPrismMaterial,
   createOrbitalTunerTrackMaterial,
   createOrbitalArcMaterial,
@@ -18,7 +17,9 @@ import {
   createRingStardustMaterial,
   createShockwaveRingMaterial,
   createSingularityCoreMaterial,
+  createHorizonAxisMaterial,
   createSoftSparkMaterial,
+  createSundialNeedleMaterial,
   createSupernovaCoreMaterial,
   createTheaterWashMaterial,
   createWarpStarfieldMaterial,
@@ -63,8 +64,23 @@ export interface AfterEnterStageProps {
   soloPulseNonce?: number;
   /** Act 03: incremented when user clicks the 3-orbit ensemble resonance chord button */
   guessEnsembleNonce?: number;
-  /** Act 04: selected hour 0..23 on peak day card — glides 3D 24h sundial beam */
+  /** Act 04: selected hour 0..23 on peak day — locks 3D 24h silk sundial needle */
   selectedDayHour?: number;
+  /** Act 04: hovered hour 0..23 (synced between 3D 24h sundial and right scrubber) */
+  hoveredDayHour?: number | null;
+  /** Act 04: incremented on hour click to emit radial golden resonance ripple */
+  sundialPulseNonce?: number;
+  /** Act 04: left/top sundial arena DOM rect so the 3D 24h silk sundial aligns cleanly */
+  sundialArenaRef?: RefObject<HTMLDivElement | null>;
+  /** Act 04: 3D tilted-plane raycast hit-tester returning hovered hour 0..23 or null */
+  sundialHitRef?: RefObject<((x: number, y: number) => number | null) | null>;
+  /** Act 04: 60fps imperative screen-space projection for active needle tip tether + 4 cardinals */
+  sundialAnchorRef?: RefObject<
+    ((payload: {
+      tip: { x: number; y: number; color: string } | null;
+      cardinals: Array<{ hour: number; x: number; y: number }>;
+    } | null) => void) | null
+  >;
   /** Act 06: true when user reveals public pricing estimate on receipt */
   receiptPricingRevealed?: boolean;
   /** Act 07: incremented when user replays the 8-band circadian audio signature */
@@ -170,49 +186,49 @@ const SCENE_RIGS: Record<AfterEnterSceneId, SceneCameraTarget> = {
     bloomStrength: 0.24,
   },
   remember_day: {
-    pos: [0, 1.1, 13.4],
-    look: [0, 0.2, 0],
+    pos: [0, 0.14, 10.65],
+    look: [0, 0.14, -0.8],
     fov: 42,
-    bgHex: 0x100b07,
-    fogHex: 0x150e09,
-    fogDensity: 0.024,
-    bloomStrength: 0.26,
-  },
-  polyphony: {
-    pos: [0, 0.55, 13.2],
-    look: [0, 0, -2.0],
-    fov: 52,
-    bgHex: 0x05040e,
-    fogHex: 0x080616,
-    fogDensity: 0.022,
-    bloomStrength: 0.4,
-  },
-  receipt: {
-    pos: [0, 0.5, 12.6],
-    look: [0, 0, 0],
-    fov: 42,
-    bgHex: 0x040b12,
-    fogHex: 0x06101a,
-    fogDensity: 0.026,
+    bgHex: 0x03050a,
+    fogHex: 0x03050a,
+    fogDensity: 0.014,
     bloomStrength: 0.24,
   },
+  polyphony: {
+    pos: [0, 0.45, 12.8],
+    look: [0, 0, -2.0],
+    fov: 48,
+    bgHex: 0x03050a,
+    fogHex: 0x03050a,
+    fogDensity: 0.016,
+    bloomStrength: 0.28,
+  },
+  receipt: {
+    pos: [0, 0.4, 12.6],
+    look: [0, 0, 0],
+    fov: 42,
+    bgHex: 0x03050a,
+    fogHex: 0x03050a,
+    fogDensity: 0.018,
+    bloomStrength: 0.20,
+  },
   identity: {
-    pos: [0, 1.1, 11.4],
-    look: [0, -0.1, 0],
+    pos: [0, 0.32, 12.6],
+    look: [0, 0.18, 0],
     fov: 39,
-    bgHex: 0x040814,
-    fogHex: 0x040814,
-    fogDensity: 0.022,
-    bloomStrength: 0.32,
+    bgHex: 0x03050a,
+    fogHex: 0x03050a,
+    fogDensity: 0.016,
+    bloomStrength: 0.26,
   },
   after_enter: {
-    pos: [0, 1.15, 12.2],
-    look: [0, 0.15, 0],
+    pos: [0, 0.22, 12.8],
+    look: [0, 0.10, 0],
     fov: 40,
-    bgHex: 0x040711,
-    fogHex: 0x050a18,
-    fogDensity: 0.021,
-    bloomStrength: 0.32,
+    bgHex: 0x03050a,
+    fogHex: 0x03050a,
+    fogDensity: 0.016,
+    bloomStrength: 0.26,
   },
 };
 
@@ -915,14 +931,15 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
 
     initModel.signatureSlots.forEach((slot, idx) => {
       const hex = CIRCADIAN_8_HEX[slot.bucket % CIRCADIAN_8_HEX.length];
-      const radius = 1.9 + idx * 0.24;
-      const arcSpan = 0.24 + slot.intensity * 0.55;
+      const radius = 1.54 + idx * 0.145;
+      const arcSpan = 0.24 + slot.intensity * 0.52;
       const phase = idx / 8 + slot.noteDegree * 0.05;
-      const speed = (idx % 2 === 0 ? 1 : -1) * (0.08 + slot.intensity * 0.14);
-      const tiltX = 0.28 + (idx % 4) * 0.26;
-      const tiltY = (idx * Math.PI) / 4;
+      const speed = (idx % 2 === 0 ? 1 : -1) * (0.075 + slot.intensity * 0.12);
+      // Keep every orbit gracefully tilted away from edge-on PI/2 so no vertical white laser slashes across text
+      const tiltX = 0.44 + (idx % 4) * 0.16;
+      const tiltY = (idx % 2 === 0 ? 1 : -1) * (0.24 + (idx % 3) * 0.18);
 
-      const geo = track(new THREE.TorusGeometry(radius, 0.011 + slot.intensity * 0.01, 8, 96));
+      const geo = track(new THREE.TorusGeometry(radius, 0.009 + slot.intensity * 0.008, 8, 96));
       const mat = track(createOrbitalArcMaterial(hex, arcSpan, phase, speed));
       const mesh = new THREE.Mesh(geo, mat);
       mesh.rotation.set(tiltX, tiltY, idx * 0.35);
@@ -1343,72 +1360,183 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     }
 
     // =========================================================================
-    // ACT 04 (REMEMBER THE DAY): INTERACTIVE 24-HOUR CELESTIAL SUNDIAL ARCH
+    // ACT 04 (REMEMBER THE DAY · SCHEME 1): 3D 24-HOUR LUMINOUS HORIZON SPIRES
+    // Uncoils Act 03's rings into 24 vertical silk light-blades + obsidian mirror
+    // reflections along a glowing horizon axis on the right half of the stage.
     // =========================================================================
+    const HORIZON_SPAN = 6.2;
+    const HORIZON_HALF = HORIZON_SPAN * 0.5;
     const sundialGroup = new THREE.Group();
-    sundialGroup.position.set(0, -0.95, -1.5);
+    sundialGroup.position.set(1.5, -0.42, SCALE_RING_Z);
+    sundialGroup.visible = false;
     scene3d.add(sundialGroup);
 
-    const ARCH_R = 4.45;
-    const archRailGeo = track(new THREE.TorusGeometry(ARCH_R, 0.016, 8, 96, Math.PI));
-    const archRailMat = track(createOrbitalArcMaterial(CPAMP_PRISM.amber, 0.92, 0, 0.02));
-    const archRail = new THREE.Mesh(archRailGeo, archRailMat);
-    sundialGroup.add(archRail);
+    // 7.045 * 0.88 = 6.20, aligning UV [0.06, 0.94] pixel-exact to hour 0..23 [-3.10, +3.10]
+    const horizonAxisGeo = track(new THREE.PlaneGeometry(HORIZON_SPAN / 0.88, 1.35));
+    const sundialDiscMat = track(createHorizonAxisMaterial());
+    const sundialDisc = new THREE.Mesh(horizonAxisGeo, sundialDiscMat);
+    sundialGroup.add(sundialDisc);
 
-    const hourNeedleGeo = track(new THREE.BoxGeometry(0.065, 1.0, 0.065));
-    const sundialNeedles: Array<{
+    // 24 vertical silk spires rising above the horizon + soft inverted mirror reflections below
+    const sundialNeedleGeo = track(new THREE.PlaneGeometry(0.56, 1.0));
+    interface SundialSpireItem {
       pivot: THREE.Group;
       mesh: THREE.Mesh;
       mat: THREE.ShaderMaterial;
+      reflMesh: THREE.Mesh;
+      reflMat: THREE.ShaderMaterial;
       hour: number;
+      xPos: number;
+      norm: number;
       baseLen: number;
-    }> = [];
+      lenSmooth: number;
+      activeSmooth: number;
+      focusSmooth: number;
+      isPeak: boolean;
+      colorCss: string;
+    }
 
+    const sundialNeedles: SundialSpireItem[] = [];
     const maxPeakDayH = Math.max(1, ...initModel.peakDayHourly);
+    const peakHourIdx = Math.max(0, Math.min(23, initModel.peakDayHourPeak));
+    sundialDiscMat.uniforms.uPeakU.value = peakHourIdx / 23;
+
     for (let hour = 0; hour < 24; hour++) {
-      // 00:00 on left (PI) -> 12:00 at top (PI/2) -> 23:00 on right (0)
-      const angle = Math.PI * (1 - hour / 23);
+      const uFrac = hour / 23;
+      const xPos = -HORIZON_HALF + uFrac * HORIZON_SPAN;
       const val = initModel.hasPeakDayHourly ? initModel.peakDayHourly[hour] ?? 0 : 0;
-      const norm = val > 0 ? Math.pow(val / maxPeakDayH, 0.65) : 0;
-      const isPeakH = initModel.hasPeakDayHourly && hour === initModel.peakDayHourPeak && val > 0;
-      const baseLen = val > 0 ? 0.28 + norm * 1.15 : 0.12;
-      const hex = isPeakH ? CPAMP_PRISM.amber : val > 0 ? CPAMP_PRISM.rose : CPAMP_PRISM.blue;
+      const norm = val > 0 ? Math.pow(val / maxPeakDayH, 0.72) : 0;
+      const isPeak = initModel.hasPeakDayHourly && hour === peakHourIdx && val > 0;
+      const baseLen = val > 0 ? 0.54 + norm * 2.52 : 0.24;
+      const colorA = isPeak ? CPAMP_PRISM.amber : val > 0 ? CPAMP_PRISM.blue : 0x3b4d71;
+      const colorB = isPeak ? 0xfef3c7 : norm > 0.55 ? CPAMP_PRISM.amber : CPAMP_PRISM.cyan;
+      const colorCss = isPeak ? '#fbbf24' : norm > 0.55 ? '#f59e0b' : '#60a5fa';
 
       const pivot = new THREE.Group();
-      pivot.position.set(Math.cos(angle) * ARCH_R, Math.sin(angle) * ARCH_R, 0);
-      pivot.rotation.z = angle - Math.PI / 2;
+      pivot.position.set(xPos, 0, 0.02 + (isPeak ? 0.08 : norm * 0.04));
       sundialGroup.add(pivot);
 
-      const mat = track(createLightNeedleMaterial(hex, isPeakH));
-      const mesh = new THREE.Mesh(hourNeedleGeo, mat);
+      const mat = track(createSundialNeedleMaterial(colorA, colorB));
+      mat.uniforms.uPeak.value = isPeak ? 1 : 0;
+      mat.uniforms.uIntensity.value = norm;
+      mat.uniforms.uReflection.value = 0;
+
+      const mesh = new THREE.Mesh(sundialNeedleGeo, mat);
       mesh.position.y = baseLen * 0.5;
       mesh.scale.y = baseLen;
       pivot.add(mesh);
 
-      sundialNeedles.push({ pivot, mesh, mat, hour, baseLen });
+      const reflMat = track(createSundialNeedleMaterial(colorA, colorB));
+      reflMat.uniforms.uPeak.value = isPeak ? 1 : 0;
+      reflMat.uniforms.uIntensity.value = norm;
+      reflMat.uniforms.uReflection.value = 1;
+
+      const reflMesh = new THREE.Mesh(sundialNeedleGeo, reflMat);
+      reflMesh.rotation.z = Math.PI;
+      reflMesh.position.y = -baseLen * 0.18;
+      reflMesh.scale.y = baseLen * 0.36;
+      pivot.add(reflMesh);
+
+      sundialNeedles.push({
+        pivot,
+        mesh,
+        mat,
+        reflMesh,
+        reflMat,
+        hour,
+        xPos,
+        norm,
+        baseLen,
+        lenSmooth: baseLen,
+        activeSmooth: isPeak ? 1 : 0,
+        focusSmooth: isPeak ? 1.15 : 0.68,
+        isPeak,
+        colorCss,
+      });
     }
 
-    // Interactive warm spotlight beam locking to selectedDayHour (0..23)
-    const sunBeaconPivot = new THREE.Group();
-    sundialGroup.add(sunBeaconPivot);
-    const sunRayGeo = track(new THREE.PlaneGeometry(5.2, 0.72));
-    const sunRayMat = track(createPrismBeamMaterial(CPAMP_PRISM.amber, 0.52));
-    const sunRayMesh = new THREE.Mesh(sunRayGeo, sunRayMat);
-    sunRayMesh.position.set(-2.6, 0, -0.05);
-    sunBeaconPivot.add(sunRayMesh);
+    // Rising optical stardust motes floating gently across the luminous 24h spire skyline
+    const SUNDIAL_DUST_COUNT = 120;
+    const sundialDustPosArr = new Float32Array(SUNDIAL_DUST_COUNT * 3);
+    const sundialDustColorArr = new Float32Array(SUNDIAL_DUST_COUNT * 3);
+    const sundialDustSizeArr = new Float32Array(SUNDIAL_DUST_COUNT);
+    const sundialDustAlphaArr = new Float32Array(SUNDIAL_DUST_COUNT);
+    const sundialDustMeta: Array<{
+      baseX: number;
+      baseY: number;
+      zOff: number;
+      riseSpeed: number;
+      phase: number;
+      baseAlpha: number;
+    }> = [];
+    const tmpSunDustCol = new THREE.Color();
+    for (let i = 0; i < SUNDIAL_DUST_COUNT; i++) {
+      const baseX = (hash01(i, 701) - 0.5) * (HORIZON_SPAN + 0.6);
+      const baseY = hash01(i, 702) * 3.1;
+      const zOff = (hash01(i, 703) - 0.5) * 0.28;
+      const riseSpeed = 0.06 + hash01(i, 704) * 0.14;
+      const phase = hash01(i, 705) * Math.PI * 2;
+      const baseAlpha = 0.18 + hash01(i, 706) * 0.42;
+      sundialDustMeta.push({ baseX, baseY, zOff, riseSpeed, phase, baseAlpha });
+      tmpSunDustCol.setHex(i % 3 === 0 ? CPAMP_PRISM.amber : i % 2 === 0 ? CPAMP_PRISM.cyan : CPAMP_PRISM.blue);
+      sundialDustColorArr[i * 3] = tmpSunDustCol.r;
+      sundialDustColorArr[i * 3 + 1] = tmpSunDustCol.g;
+      sundialDustColorArr[i * 3 + 2] = tmpSunDustCol.b;
+      sundialDustSizeArr[i] = 1.5 + hash01(i, 707) * 2.5;
+      sundialDustAlphaArr[i] = baseAlpha;
+    }
+    const sundialDustGeo = track(new THREE.BufferGeometry());
+    const sundialDustPosAttr = new THREE.BufferAttribute(sundialDustPosArr, 3);
+    const sundialDustAlphaAttr = new THREE.BufferAttribute(sundialDustAlphaArr, 1);
+    sundialDustGeo.setAttribute('position', sundialDustPosAttr);
+    sundialDustGeo.setAttribute('aColor', new THREE.BufferAttribute(sundialDustColorArr, 3));
+    sundialDustGeo.setAttribute('aSize', new THREE.BufferAttribute(sundialDustSizeArr, 1));
+    sundialDustGeo.setAttribute('aAlpha', sundialDustAlphaAttr);
+    const sundialDustMat = track(createRingStardustMaterial());
+    const sundialDustPts = new THREE.Points(sundialDustGeo, sundialDustMat);
+    sundialGroup.add(sundialDustPts);
 
-    const sunDotGeo = track(new THREE.SphereGeometry(0.11, 14, 14));
-    const sunDotMat = track(
-      new THREE.MeshBasicMaterial({
-        color: CPAMP_PRISM.amber,
-        transparent: true,
-        opacity: 0.95,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    const sunDot = new THREE.Mesh(sunDotGeo, sunDotMat);
-    sunBeaconPivot.add(sunDot);
+    // 3D tilted-plane raycast hit-testing for direct hover/click on any of the 24 vertical spires
+    const sundialRaycaster = new THREE.Raycaster();
+    const sundialPointerNdc = new THREE.Vector2();
+    const sundialPlane = new THREE.Plane();
+    const sundialPlaneNormal = new THREE.Vector3();
+    const sundialPlanePoint = new THREE.Vector3();
+    const sundialHitWorld = new THREE.Vector3();
+    const sundialHitLocal = new THREE.Vector3();
+    const sundialProjVec = new THREE.Vector3();
+    const sundialUnprojA = new THREE.Vector3();
+    const sundialUnprojB = new THREE.Vector3();
+    const sundialCardVec = new THREE.Vector3();
+
+    const sundialHitRef = propsRef.current.sundialHitRef;
+    if (sundialHitRef) {
+      sundialHitRef.current = (clientX, clientY) => {
+        if (!sundialGroup.visible || sundialAlpha < 0.16) return null;
+        const rect = host.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return null;
+        sundialPointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+        sundialPointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+        sundialGroup.updateMatrixWorld();
+        sundialPlaneNormal.set(0, 0, 1).transformDirection(sundialGroup.matrixWorld).normalize();
+        sundialPlanePoint.set(0, 0, 0).applyMatrix4(sundialGroup.matrixWorld);
+        sundialPlane.setFromNormalAndCoplanarPoint(sundialPlaneNormal, sundialPlanePoint);
+        sundialRaycaster.setFromCamera(sundialPointerNdc, camera);
+        if (!sundialRaycaster.ray.intersectPlane(sundialPlane, sundialHitWorld)) return null;
+        sundialHitLocal.copy(sundialHitWorld);
+        sundialGroup.worldToLocal(sundialHitLocal);
+        if (
+          sundialHitLocal.x < -HORIZON_HALF - 0.38 ||
+          sundialHitLocal.x > HORIZON_HALF + 0.38 ||
+          sundialHitLocal.y < -0.75 ||
+          sundialHitLocal.y > 3.45
+        ) {
+          return null;
+        }
+        const frac = (sundialHitLocal.x + HORIZON_HALF) / HORIZON_SPAN;
+        return THREE.MathUtils.clamp(Math.round(frac * 23), 0, 23);
+      };
+    }
 
     // =========================================================================
     // ACT 05 (POLYPHONY): PURE OBSIDIAN REAL-MODEL 6-COLOR COMET SUPERNOVA
@@ -1607,13 +1735,16 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
 
     let scaleIntroStartMs = initScene === 'scale' ? performance.now() : -1;
     let duelIntroStartMs = initScene === 'guess_lead' ? performance.now() : -1;
+    let sundialIntroStartMs = initScene === 'remember_day' ? performance.now() : -1;
     let duelAlpha = initScene === 'guess_lead' ? 1 : 0;
-    let sundialAlpha = 0;
+    let sundialAlpha = initScene === 'remember_day' ? 1 : 0;
+    let prevSundialPulseNonce = propsRef.current.sundialPulseNonce ?? 0;
+    let sundialPulseAge = 10;
     let burstAlpha = 0;
     let receiptAlpha = initScene === 'receipt' ? 1 : 0;
     let horizonAlpha = isTheaterScene(initScene) ? 0 : 0.62;
     let attrRotZ = 0;
-    let smoothedHourAngle = Math.PI * (1 - (propsRef.current.selectedDayHour ?? initModel.peakDayHourPeak) / 23);
+    let smoothedHourU = (propsRef.current.selectedDayHour ?? initModel.peakDayHourPeak) / 23;
 
     const rawAudio: AudioEnergy = { bass: 0, mid: 0, high: 0, overall: 0, active: false };
     const smoothAudio: AudioEnergy = { bass: 0, mid: 0, high: 0, overall: 0, active: false };
@@ -1666,11 +1797,16 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         if (cur.scene === 'guess_lead') {
           duelIntroStartMs = performance.now();
         }
+        if (cur.scene === 'remember_day') {
+          sundialIntroStartMs = performance.now();
+          sundialPulseAge = 0;
+        }
         if (!cur.reducedMotion) {
           const isCalmHandoff =
             (prevScene === 'overture' && cur.scene === 'first_light') ||
             (prevScene === 'first_light' && cur.scene === 'scale') ||
-            (prevScene === 'scale' && cur.scene === 'guess_lead');
+            (prevScene === 'scale' && cur.scene === 'guess_lead') ||
+            (prevScene === 'guess_lead' && cur.scene === 'remember_day');
           if (!isCalmHandoff) {
             warpPulse = Math.min(0.85, warpPulse + 0.48);
             lensWaveAge = 0;
@@ -1709,6 +1845,12 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         duelOrbs.forEach((orb) => {
           orb.pulseAge = -orb.rankIdx * 0.22;
         });
+      }
+
+      // Act 04 sundial lock sonic ripple trigger
+      if ((cur.sundialPulseNonce ?? 0) !== prevSundialPulseNonce) {
+        prevSundialPulseNonce = cur.sundialPulseNonce ?? 0;
+        sundialPulseAge = 0;
       }
 
       // Act 07 signature replay 8-band cascade trigger
@@ -1813,7 +1955,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       const targetStarOpacity =
         cur.scene === 'overture'
           ? THREE.MathUtils.lerp(0.36, 0.44, collapseProgress)
-          : cur.scene === 'first_light' || cur.scene === 'scale' || cur.scene === 'guess_lead'
+          : cur.scene === 'first_light' || cur.scene === 'scale' || cur.scene === 'guess_lead' || cur.scene === 'remember_day'
             ? 0.34
             : inTheater
               ? 0.13
@@ -1830,7 +1972,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       attrAlpha += ((scaleRingReady ? 1 : 0) - attrAlpha) * (scaleRingReady ? 1 - Math.exp(-6.5 * rawDt) : fadeDamp);
       signalAttrAlpha += (0 - signalAttrAlpha) * fadeDamp;
       duelAlpha += ((cur.scene === 'guess_lead' ? 1 : 0) - duelAlpha) * fadeDamp;
-      sundialAlpha += (0 - sundialAlpha) * fadeDamp;
+      sundialAlpha += ((cur.scene === 'remember_day' ? 1 : 0) - sundialAlpha) * fadeDamp;
       burstAlpha += (0 - burstAlpha) * fadeDamp;
       receiptAlpha += ((cur.scene === 'receipt' ? 1 : 0) - receiptAlpha) * fadeDamp;
       horizonAlpha += ((inTheater ? 0 : 0.56) - horizonAlpha) * fadeDamp;
@@ -1843,7 +1985,8 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         cur.scene === 'overture' ||
         cur.scene === 'first_light' ||
         cur.scene === 'scale' ||
-        cur.scene === 'guess_lead'
+        cur.scene === 'guess_lead' ||
+        cur.scene === 'remember_day'
       ) {
         targetSpotX = 0.5 + Math.sin(elapsed * 0.16) * 0.03;
         targetSpotY = cur.scene === 'overture' ? 0.52 : 0.72;
@@ -1856,15 +1999,9 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         } else if (cur.scene === 'guess_lead' && isDuelRevealed) {
           const winnerOrb = duelOrbs.find((o) => o.isWinner);
           if (winnerOrb) targetTheaterA.lerp(selectedWashColor.setHex(winnerOrb.colorHex), 0.1);
+        } else if (cur.scene === 'remember_day') {
+          targetTheaterA.lerp(selectedWashColor.setHex(CPAMP_PRISM.amber), 0.24);
         }
-      } else if (cur.scene === 'remember_day') {
-        const hourNorm = Math.max(0, Math.min(23, cur.selectedDayHour ?? cur.model.peakDayHourPeak)) / 23;
-        // Map 0..23 horizontally onto the stage's 24h timeline footprint (~0.16..0.84)
-        targetSpotX = 0.16 + hourNorm * 0.68;
-        targetSpotY = 0.48;
-        targetConeMode = 1;
-        targetTheaterA.setHex(CPAMP_PRISM.amber);
-        targetTheaterB.setHex(CPAMP_PRISM.blue);
       } else if (cur.scene === 'polyphony') {
         const burstWin = Math.max(1, cur.model.burstWindowEndMs - cur.model.burstWindowStartMs);
         const peakFrac =
@@ -1968,15 +2105,15 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
 
         const targetCoreY =
           cur.scene === 'after_enter'
-            ? -0.18 + Math.sin(elapsed * 0.9) * 0.04
+            ? -0.08 + Math.sin(elapsed * 0.85) * 0.03
             : cur.scene === 'identity'
-              ? -0.4 + Math.sin(elapsed * 1.1) * 0.04
+              ? -0.14 + Math.sin(elapsed * 1.0) * 0.03
               : -0.04 + Math.sin(elapsed * 0.95) * 0.03;
         const baseScale =
           cur.scene === 'after_enter'
-            ? 0.76
+            ? 0.62
             : cur.scene === 'identity'
-              ? 0.68
+              ? 0.56
               : 0.96 * (1 + collapseProgress * 0.12);
 
         coreGroup.position.y += (targetCoreY + (1 - coreAlpha) * 0.28 - coreGroup.position.y) * camDamp;
@@ -2498,38 +2635,179 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       }
 
       // -----------------------------------------------------------------------
-      // ACT 04: INTERACTIVE 24-HOUR CELESTIAL SUNDIAL ARCH
+      // ACT 04 (SCHEME 1): RIGHT-ANCHORED 3D 24-HOUR LUMINOUS HORIZON SPIRES
       // -----------------------------------------------------------------------
       sundialGroup.visible = sundialAlpha > 0.004;
       if (sundialGroup.visible) {
-        const selHour = Math.max(0, Math.min(23, cur.selectedDayHour ?? cur.model.peakDayHourPeak));
-        const targetAngle = Math.PI * (1 - selHour / 23);
-        smoothedHourAngle += (targetAngle - smoothedHourAngle) * camDamp;
+        const sunDamp = cur.reducedMotion ? 0.45 : 1 - Math.exp(-8.0 * rawDt);
+        const sundialIntroAge =
+          cur.reducedMotion || sundialIntroStartMs < 0 ? 10 : Math.max(0, (now - sundialIntroStartMs) / 1000);
+        if (sundialPulseAge < 2.0) sundialPulseAge += rawDt;
 
-        archRailMat.uniforms.uTime.value = elapsed;
-        archRailMat.uniforms.uLayerAlpha.value = sundialAlpha * 0.55;
+        const hostRect = host.getBoundingClientRect();
+        const isNarrow = hostRect.width > 0 && hostRect.width < 760;
+
+        let arenaCenterX = isNarrow ? 0 : 1.72;
+        let arenaCenterY = isNarrow ? 0.58 : -0.1;
+        let arenaWidth = isNarrow ? 5.6 : 6.6;
+        let arenaHeight = isNarrow ? 3.4 : 5.4;
+
+        const sArenaEl = cur.sundialArenaRef?.current;
+        if (sArenaEl && hostRect.width > 0 && hostRect.height > 0) {
+          const arenaRect = sArenaEl.getBoundingClientRect();
+          if (arenaRect.width > 40 && arenaRect.height > 40) {
+            camera.updateMatrixWorld();
+            sundialProjVec.set(0, 0, SCALE_RING_Z).project(camera);
+            const ndcZ = sundialProjVec.z;
+            const leftNdc = ((arenaRect.left - hostRect.left) / hostRect.width) * 2 - 1;
+            const rightNdc = ((arenaRect.right - hostRect.left) / hostRect.width) * 2 - 1;
+            const topNdc = 1 - ((arenaRect.top - hostRect.top) / hostRect.height) * 2;
+            const botNdc = 1 - ((arenaRect.bottom - hostRect.top) / hostRect.height) * 2;
+            sundialUnprojA.set(leftNdc, topNdc, ndcZ).unproject(camera);
+            sundialUnprojB.set(rightNdc, botNdc, ndcZ).unproject(camera);
+            arenaCenterX = (sundialUnprojA.x + sundialUnprojB.x) * 0.5;
+            arenaCenterY = (sundialUnprojA.y + sundialUnprojB.y) * 0.5;
+            arenaWidth = Math.max(1.4, sundialUnprojB.x - sundialUnprojA.x);
+            arenaHeight = Math.max(1.2, sundialUnprojA.y - sundialUnprojB.y);
+          }
+        }
+
+        const selHour = Math.max(0, Math.min(23, cur.selectedDayHour ?? cur.model.peakDayHourPeak));
+        const hovHour = cur.hoveredDayHour !== null && cur.hoveredDayHour !== undefined
+          ? Math.max(0, Math.min(23, cur.hoveredDayHour))
+          : null;
+        const activeHour = hovHour ?? selHour;
+
+        const targetHourU = activeHour / 23;
+        smoothedHourU += (targetHourU - smoothedHourU) * sunDamp;
+
+        // Place horizon baseline at ~24% above bottom of arena so tall vertical spires
+        // soar into the upper 74% while obsidian reflections shimmer below.
+        const targetHorizonY = arenaCenterY - arenaHeight * (isNarrow ? 0.24 : 0.27);
+        const maxScaleX = (arenaWidth * (isNarrow ? 0.92 : 0.94)) / (HORIZON_SPAN + 0.65);
+        const maxScaleY = (arenaHeight * (isNarrow ? 0.72 : 0.74)) / 3.42;
+        const targetScale = THREE.MathUtils.clamp(Math.min(maxScaleX, maxScaleY), 0.36, 1.18);
+
+        // Subtle architectural 3D perspective facing the viewer (breaks the circular motif!)
+        const targetRotX = (isNarrow ? 0.05 : 0.09) + (cur.reducedMotion ? 0 : Math.sin(elapsed * 0.3) * 0.014);
+        const targetRotY = (isNarrow ? 0 : -0.18) + (cur.reducedMotion ? 0 : Math.cos(elapsed * 0.24) * 0.022);
+        const targetRotZ = 0;
+
+        if (sundialIntroAge < 0.05 && !cur.reducedMotion) {
+          sundialGroup.position.set(arenaCenterX, targetHorizonY, SCALE_RING_Z);
+          sundialGroup.rotation.set(0.24, -0.34, 0);
+          sundialGroup.scale.setScalar(targetScale * 0.94);
+        } else {
+          sundialGroup.position.x += (arenaCenterX - sundialGroup.position.x) * sunDamp;
+          sundialGroup.position.y += (targetHorizonY - sundialGroup.position.y) * sunDamp;
+          sundialGroup.rotation.x += (targetRotX - sundialGroup.rotation.x) * sunDamp;
+          sundialGroup.rotation.y += (targetRotY - sundialGroup.rotation.y) * sunDamp;
+          sundialGroup.rotation.z += (targetRotZ - sundialGroup.rotation.z) * sunDamp;
+          const nextS = sundialGroup.scale.x + (targetScale - sundialGroup.scale.x) * sunDamp;
+          sundialGroup.scale.setScalar(nextS);
+        }
+
+        const pulseP = !cur.reducedMotion && sundialPulseAge >= 0 && sundialPulseAge < 1.25 ? sundialPulseAge / 1.25 : 0;
+        sundialDiscMat.uniforms.uTime.value = cur.reducedMotion ? 0 : elapsed;
+        sundialDiscMat.uniforms.uOpacity.value = sundialAlpha;
+        sundialDiscMat.uniforms.uActiveU.value = smoothedHourU;
+        sundialDiscMat.uniforms.uHoverActive.value = hovHour !== null ? 1.0 : 0.35;
+        sundialDiscMat.uniforms.uPulseWave.value = pulseP;
+        sundialDiscMat.uniforms.uAudioBass.value = smoothAudio.bass;
+
+        let activeTipAnchor: { x: number; y: number; color: string } | null = null;
+        sundialGroup.updateMatrixWorld();
 
         sundialNeedles.forEach((sn) => {
-          const isSel = sn.hour === selHour;
-          sn.mat.uniforms.uSelected.value = isSel ? 1.0 : 0.0;
-          sn.mat.uniforms.uAudioBass.value = smoothAudio.bass;
-          sn.mat.uniforms.uLayerAlpha.value = sundialAlpha;
-          const targetLen = sn.baseLen * (isSel ? 1.38 : 1.0);
-          sn.mesh.scale.y += (targetLen - sn.mesh.scale.y) * camDamp;
-          sn.mesh.position.y = sn.mesh.scale.y * 0.5;
+          const isAct = sn.hour === activeHour;
+          const targetAct = isAct ? 1 : 0;
+          sn.activeSmooth += (targetAct - sn.activeSmooth) * sunDamp;
+
+          const targetFocus = isAct
+            ? 1.26
+            : sn.isPeak
+              ? hovHour !== null
+                ? 0.56
+                : 0.84
+              : sn.norm > 0
+                ? 0.46 + sn.norm * 0.30
+                : 0.24;
+          sn.focusSmooth += (targetFocus - sn.focusSmooth) * sunDamp;
+
+          // Sweep-unfold from left (00:00) to right (23:00) on scene entry
+          const bloom = cur.reducedMotion
+            ? 1
+            : THREE.MathUtils.smoothstep(sundialIntroAge - (sn.hour / 24) * 0.46, 0, 0.38);
+          const targetLen = sn.baseLen * (isAct ? 1.12 : 1.0) * (0.12 + 0.88 * bloom);
+          sn.lenSmooth += (targetLen - sn.lenSmooth) * sunDamp;
+
+          sn.mesh.scale.y = sn.lenSmooth;
+          sn.mesh.position.y = sn.lenSmooth * 0.5;
+
+          const reflLen = Math.max(0.14, sn.lenSmooth * 0.35);
+          sn.reflMesh.scale.y = reflLen;
+          sn.reflMesh.position.y = -reflLen * 0.5;
+
+          sn.mat.uniforms.uTime.value = cur.reducedMotion ? 0 : elapsed;
+          sn.mat.uniforms.uOpacity.value = sundialAlpha * bloom;
+          sn.mat.uniforms.uActive.value = sn.activeSmooth;
+          sn.mat.uniforms.uFocus.value = sn.focusSmooth;
+          sn.mat.uniforms.uPulseWave.value = isAct ? pulseP : 0;
+
+          sn.reflMat.uniforms.uTime.value = cur.reducedMotion ? 0 : elapsed;
+          sn.reflMat.uniforms.uOpacity.value = sundialAlpha * bloom;
+          sn.reflMat.uniforms.uActive.value = sn.activeSmooth;
+          sn.reflMat.uniforms.uFocus.value = sn.focusSmooth;
+          sn.reflMat.uniforms.uPulseWave.value = isAct ? pulseP : 0;
+
+          if (isAct && hostRect.width > 0 && hostRect.height > 0) {
+            sundialCardVec
+              .set(sn.xPos, sn.lenSmooth * 0.78, sn.pivot.position.z)
+              .applyMatrix4(sundialGroup.matrixWorld)
+              .project(camera);
+            activeTipAnchor = {
+              x: hostRect.left + (sundialCardVec.x * 0.5 + 0.5) * hostRect.width,
+              y: hostRect.top + (-sundialCardVec.y * 0.5 + 0.5) * hostRect.height,
+              color: sn.colorCss,
+            };
+          }
         });
 
-        // Position spotlight beacon smoothly along the 24h arch pointing inward toward the calendar card
-        sunBeaconPivot.position.set(
-          Math.cos(smoothedHourAngle) * ARCH_R,
-          Math.sin(smoothedHourAngle) * ARCH_R,
-          0.1
-        );
-        sunBeaconPivot.rotation.z = smoothedHourAngle;
-        sunRayMat.uniforms.uTime.value = elapsed;
-        sunRayMat.uniforms.uAudio.value = smoothAudio.overall;
-        sunRayMat.uniforms.uLayerAlpha.value = sundialAlpha * 0.72;
-        sunDotMat.opacity = sundialAlpha * 0.95;
+        // Project 5 precision horizon timestamps (00 / 06 / 12 / 18 / 23) cleanly below the silk baseline
+        const cardinals: Array<{ hour: number; x: number; y: number }> = [];
+        if (hostRect.width > 0 && hostRect.height > 0) {
+          for (const h of [0, 6, 12, 18, 23]) {
+            const xH = -HORIZON_HALF + (h / 23) * HORIZON_SPAN;
+            sundialCardVec
+              .set(xH, -0.44, 0.04)
+              .applyMatrix4(sundialGroup.matrixWorld)
+              .project(camera);
+            cardinals.push({
+              hour: h,
+              x: hostRect.left + (sundialCardVec.x * 0.5 + 0.5) * hostRect.width,
+              y: hostRect.top + (-sundialCardVec.y * 0.5 + 0.5) * hostRect.height,
+            });
+          }
+        }
+        cur.sundialAnchorRef?.current?.({ tip: activeTipAnchor, cardinals });
+
+        // Animate gentle rising ambient stardust across the luminous 24h skyline
+        sundialDustMat.uniforms.uPixelRatio.value = renderer.getPixelRatio();
+        sundialDustMat.uniforms.uLayerAlpha.value = sundialAlpha;
+        for (let i = 0; i < sundialDustMeta.length; i++) {
+          const dm = sundialDustMeta[i];
+          const yCycle = cur.reducedMotion ? dm.baseY : (dm.baseY + elapsed * dm.riseSpeed) % 3.2;
+          sundialDustPosArr[i * 3] = dm.baseX + (cur.reducedMotion ? 0 : Math.sin(elapsed * 0.55 + dm.phase) * 0.08);
+          sundialDustPosArr[i * 3 + 1] = yCycle - 0.1;
+          sundialDustPosArr[i * 3 + 2] = dm.zOff;
+          const heightFade = THREE.MathUtils.smoothstep(yCycle, 0, 0.4) * (1 - THREE.MathUtils.smoothstep(yCycle, 2.4, 3.2));
+          const twinkle = cur.reducedMotion ? 0.8 : 0.48 + 0.52 * Math.sin(elapsed * 1.4 + dm.phase);
+          sundialDustAlphaArr[i] = dm.baseAlpha * twinkle * heightFade;
+        }
+        sundialDustPosAttr.needsUpdate = true;
+        sundialDustAlphaAttr.needsUpdate = true;
+      } else {
+        cur.sundialAnchorRef?.current?.(null);
       }
 
       // -----------------------------------------------------------------------
@@ -2607,7 +2885,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           rb.mat.uniforms.uTime.value = elapsed + idx * 0.4;
           rb.mat.uniforms.uSurge.value = rb.isGoldAccent ? pricingBoost : pricingBoost * 0.35;
           rb.mat.uniforms.uAudio.value = smoothAudio.mid;
-          rb.mat.uniforms.uLayerAlpha.value = receiptAlpha * 0.68;
+          rb.mat.uniforms.uLayerAlpha.value = receiptAlpha * 0.36;
         });
       }
 
@@ -2642,6 +2920,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       ro?.disconnect();
       if (ringHitRef) ringHitRef.current = null;
       if (guessHitRef) guessHitRef.current = null;
+      if (sundialHitRef) sundialHitRef.current = null;
       disposables.forEach((d) => d.dispose());
       composer?.dispose();
       renderer?.dispose();

@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { formatCompactTokens } from '../model/scenes';
 import type { ScaleLensId } from './AfterEnterStage';
 import type { AfterEnterModel } from './storyModel';
-import { cpampSymbolColor, resolveModelBrand } from './storyBrandIcons';
+import { cpampSymbolColor, resolveClientBrand, resolveModelBrand } from './storyBrandIcons';
 import { FirstLightLiquidCanvas } from './FirstLightLiquidCanvas';
 import { buildFirstLightTimeline, nearestFirstLightDay, type FirstLightNeedle } from './firstLightTimeline';
 import {
@@ -1409,8 +1409,18 @@ export function GuessLeadStageScene({
 export interface PeakDayStageSceneProps {
   model: AfterEnterModel;
   selectedHour: number;
+  hoveredHour: number | null;
   memoryNote: string;
   showMemoryInput: boolean;
+  arenaRef: RefObject<HTMLDivElement | null>;
+  anchorRef: RefObject<
+    ((payload: {
+      tip: { x: number; y: number; color: string } | null;
+      cardinals: Array<{ hour: number; x: number; y: number }>;
+    } | null) => void) | null
+  >;
+  hitTestSundial: (x: number, y: number) => number | null;
+  onHoverHour: (hour: number | null) => void;
   onSelectHour: (hour: number) => void;
   onChangeMemoryNote: (val: string) => void;
   onToggleMemoryInput: (open: boolean) => void;
@@ -1419,25 +1429,49 @@ export interface PeakDayStageSceneProps {
 export function PeakDayStageScene({
   model,
   selectedHour,
+  hoveredHour,
   memoryNote,
   showMemoryInput,
+  arenaRef,
+  anchorRef,
+  hitTestSundial,
+  onHoverHour,
   onSelectHour,
   onChangeMemoryNote,
   onToggleMemoryInput,
 }: PeakDayStageSceneProps) {
   const { t, i18n } = useTranslation();
+  const [orbHoveredHour, setOrbHoveredHour] = useState<number | null>(null);
+  const stageRef = useRef<HTMLElement | null>(null);
+  const lensAnchorRef = useRef<HTMLDivElement | null>(null);
+  const tetherLineRef = useRef<SVGPolylineElement | null>(null);
+  const tetherDotRef = useRef<SVGCircleElement | null>(null);
+  const cardinalRefs = useRef<Record<number, HTMLSpanElement | null>>({});
 
   const peakVal = useMemo(
     () => (model.hasPeakDayHourly ? Math.max(1, ...model.peakDayHourly) : 1),
     [model.hasPeakDayHourly, model.peakDayHourly]
   );
+  const hourlySum = useMemo(
+    () => (model.hasPeakDayHourly ? model.peakDayHourly.reduce((acc, v) => acc + Math.max(0, v), 0) : 0),
+    [model.hasPeakDayHourly, model.peakDayHourly]
+  );
 
-  const selectedVal = model.hasPeakDayHourly ? (model.peakDayHourly[selectedHour] ?? 0) : 0;
-  const selectedHourLabel = `${String(selectedHour).padStart(2, '0')}:00`;
-  const selectedReadout =
+  const activeHour = hoveredHour ?? selectedHour;
+  const activeVal = model.hasPeakDayHourly ? (model.peakDayHourly[activeHour] ?? 0) : 0;
+  const activeHourLabel = `${String(activeHour).padStart(2, '0')}:00`;
+  const nextHourLabel = `${String((activeHour + 1) % 24).padStart(2, '0')}:00`;
+  const peakHourLabel = `${String(model.peakDayHourPeak).padStart(2, '0')}:00`;
+  const isViewingPeak = activeHour === model.peakDayHourPeak;
+  const activeSharePct = hourlySum > 0 && activeVal > 0 ? (activeVal / hourlySum) * 100 : 0;
+  const activeBarPct = activeVal > 0 ? Math.max(6, Math.round((activeVal / peakVal) * 100)) : 0;
+
+  const activeCompactVal =
     model.peakDayHourlyBasis === 'calls'
-      ? `${selectedVal.toLocaleString(i18n.language)} ${t('wrapped_story.calls_unit')}`
-      : formatCompactTokens(selectedVal, i18n.language);
+      ? activeVal.toLocaleString(i18n.language)
+      : formatCompactTokens(activeVal, i18n.language);
+  const activeUnitLabel =
+    model.peakDayHourlyBasis === 'calls' ? t('wrapped_story.calls_unit') : 'Token';
 
   const dateLabel = model.peakDayDate
     ? formatMonthDayLocal(model.peakDayDate, i18n.language)
@@ -1448,160 +1482,353 @@ export function PeakDayStageScene({
     ? `wrapped_story.remember_stage_q_instance_${periodKey}`
     : `wrapped_story.remember_stage_q_personal_${periodKey}`;
 
-  const activeXPercent = ((selectedHour + 0.5) / 24) * 100;
+  const peakDayClues = model.peakDayClues;
+  const clientBrand = useMemo(
+    () => (peakDayClues?.topClientLabel ? resolveClientBrand('', peakDayClues.topClientLabel) : null),
+    [peakDayClues]
+  );
+  const modelCostars = useMemo(
+    () =>
+      (peakDayClues?.topModels ?? []).map((name) => ({
+        name,
+        brand: resolveModelBrand(name),
+      })),
+    [peakDayClues]
+  );
+
+  // 60fps imperative SVG optical tether + projected 4-cardinal astronomical rim stamps (00/06/12/18)
+  useEffect(() => {
+    anchorRef.current = (payload) => {
+      const lineEl = tetherLineRef.current;
+      const dotEl = tetherDotRef.current;
+      const stageEl = stageRef.current;
+      const lensEl = lensAnchorRef.current;
+      const arenaEl = arenaRef.current;
+
+      if (!payload || !stageEl) {
+        if (lineEl) lineEl.style.opacity = '0';
+        if (dotEl) dotEl.style.opacity = '0';
+        return;
+      }
+
+      const stageRect = stageEl.getBoundingClientRect();
+
+      if (arenaEl) {
+        const arenaRect = arenaEl.getBoundingClientRect();
+        for (const c of payload.cardinals) {
+          const el = cardinalRefs.current[c.hour];
+          if (!el) continue;
+          const cx = c.x - arenaRect.left;
+          const cy = c.y - arenaRect.top;
+          el.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0) translate(-50%, -50%)`;
+          el.style.opacity = '1';
+        }
+      }
+
+      if (!lineEl || !dotEl || !lensEl || !payload.tip) {
+        if (lineEl) lineEl.style.opacity = '0';
+        if (dotEl) dotEl.style.opacity = '0';
+        return;
+      }
+
+      const lensRect = lensEl.getBoundingClientRect();
+      // Left-to-right optical tether: lens card right edge -> glowing diamond tip of right 3D spire
+      const x1 = lensRect.right - stageRect.left + 6;
+      const y1 = lensRect.top + 28 - stageRect.top;
+      const x3 = payload.tip.x - stageRect.left;
+      const y3 = payload.tip.y - stageRect.top;
+      if (x3 - x1 < 18 || lensRect.right > stageRect.left + stageRect.width * 0.62) {
+        lineEl.style.opacity = '0';
+        dotEl.style.opacity = '0';
+        return;
+      }
+      const x2 = x1 + Math.min(46, Math.max(16, (x3 - x1) * 0.22));
+      lineEl.setAttribute(
+        'points',
+        `${x1.toFixed(1)},${y1.toFixed(1)} ${x2.toFixed(1)},${y1.toFixed(1)} ${x3.toFixed(1)},${y3.toFixed(1)}`
+      );
+      lineEl.setAttribute('stroke', payload.tip.color);
+      lineEl.style.opacity = '0.62';
+      dotEl.setAttribute('cx', x1.toFixed(1));
+      dotEl.setAttribute('cy', y1.toFixed(1));
+      dotEl.setAttribute('fill', payload.tip.color);
+      dotEl.style.opacity = '0.9';
+    };
+    return () => {
+      anchorRef.current = null;
+    };
+  }, [anchorRef, arenaRef]);
+
+  const handleStagePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      if (e.pointerType !== 'mouse') return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-sundial-index="true"]')) {
+        if (orbHoveredHour !== null) setOrbHoveredHour(null);
+        return;
+      }
+      const hit = hitTestSundial(e.clientX, e.clientY);
+      if (hit !== orbHoveredHour) {
+        setOrbHoveredHour(hit);
+        onHoverHour(hit);
+      }
+    },
+    [hitTestSundial, onHoverHour, orbHoveredHour]
+  );
+
+  const handleStagePointerLeave = useCallback(() => {
+    setOrbHoveredHour(null);
+    onHoverHour(null);
+  }, [onHoverHour]);
+
+  const handleStageClick = useCallback(
+    (e: React.MouseEvent<HTMLElement>) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, input, [data-sundial-index="true"]')) return;
+      const hit = hitTestSundial(e.clientX, e.clientY);
+      if (hit !== null) {
+        onSelectHour(hit);
+      }
+    },
+    [hitTestSundial, onSelectHour]
+  );
 
   return (
-    <section className={styles.dayStage} aria-label={t('wrapped_story.scene_04_name')}>
-      {/* Monumental Date + Selected Hour */}
-      <div className={styles.dayHero}>
-        <span className={styles.theaterKicker}>04 · {t('wrapped_story.scene_04_name')}</span>
-        <div className={styles.dayDateRow}>
-          <h1 className={styles.dayDateHuge}>{dateLabel}</h1>
-          {model.hasPeakDayHourly && (
-            <span className={styles.dayHourHuge}>{selectedHourLabel}</span>
+    <section
+      ref={stageRef}
+      className={styles.sundialStage}
+      data-sundial-hover={orbHoveredHour !== null ? String(orbHoveredHour) : undefined}
+      aria-label={t('wrapped_story.scene_04_name')}
+      onPointerMove={handleStagePointerMove}
+      onPointerLeave={handleStagePointerLeave}
+      onClick={handleStageClick}
+    >
+      {/* 60fps imperative optical lead-line linking active 3D needle star-tip -> right lens */}
+      <svg className={styles.sundialTetherSvg} aria-hidden="true">
+        <polyline
+          ref={tetherLineRef}
+          className={styles.sundialTetherLine}
+          fill="none"
+          strokeWidth="1.2"
+          strokeDasharray="3 3"
+        />
+        <circle ref={tetherDotRef} className={styles.sundialTetherDot} r="3" />
+      </svg>
+
+      {/* Top Editorial Header (same breathing rhythm as Acts 02 & 03) */}
+      <header className={styles.sundialHeader}>
+        <span className={styles.dayKicker}>04 · {t('wrapped_story.scene_04_name')}</span>
+        <div className={styles.sundialTitleRow}>
+          <h1 className={styles.sundialDateTitle}>{dateLabel}</h1>
+          {model.peakVsOtherActiveRatio !== null && (
+            <span className={styles.sundialRatioBadge}>
+              ×{model.peakVsOtherActiveRatio}
+            </span>
           )}
         </div>
-        <p className={styles.dayFactLine}>
-          {model.hasPeakDayHourly ? (
-            <>
-              <strong className={styles.amberStrong}>{selectedReadout}</strong>
-              {' · '}
-              {model.peakVsOtherActiveRatio !== null
-                ? t('wrapped_story.remember_stage_day_total_ratio', {
-                    tokens: formatCompactTokens(model.peakDayTokens, i18n.language),
-                    ratio: model.peakVsOtherActiveRatio,
-                  })
-                : t('wrapped_story.remember_stage_day_total', {
-                    tokens: formatCompactTokens(model.peakDayTokens, i18n.language),
-                  })}
-            </>
-          ) : (
-            t('wrapped_story.remember_day_simple', {
-              tokens: formatCompactTokens(model.peakDayTokens, i18n.language),
-            })
-          )}
+        <p className={styles.sundialSubtitle}>
+          {model.peakVsOtherActiveRatio !== null
+            ? t('wrapped_story.remember_stage_day_total_ratio', {
+                tokens: formatCompactTokens(model.peakDayTokens, i18n.language),
+                ratio: model.peakVsOtherActiveRatio,
+              })
+            : t('wrapped_story.remember_stage_day_total', {
+                tokens: formatCompactTokens(model.peakDayTokens, i18n.language),
+              })}
         </p>
-      </div>
+      </header>
 
-      {/* Unified 24-Hour Horizontal Stage (Directly beneath WebGL Amber Spotlight Cone) */}
-      {model.hasPeakDayHourly ? (
-        <div className={styles.hourStageWrap}>
-          {/* Anchored Floating Hour Callout synced to active column */}
-          <div className={styles.hourCalloutTrack} aria-hidden="true">
+      {/* Split Borderless Workspace: Left Transparent Telemetry | Right 3D 24h Luminous Spires */}
+      <div className={styles.sundialWorkspace}>
+        {/* Left (Desktop) / Bottom (Mobile): Transparent Telemetry + Brand Co-Stars */}
+        <div className={styles.sundialIndexCol} data-sundial-index="true">
+          {/* Row 1: Active Hour Lens (Origin for Left -> Right 60fps Optical Tether) */}
+          {model.hasPeakDayHourly ? (
             <div
-              className={styles.hourCalloutBadge}
-              style={{ left: `${Math.max(9, Math.min(91, activeXPercent))}%` }}
+              ref={lensAnchorRef}
+              className={styles.sundialHourLens}
+              data-peak={isViewingPeak ? 'true' : 'false'}
             >
-              <span>{selectedHourLabel}</span>
-              <span className={styles.hourCalloutDot}>·</span>
-              <span>{selectedReadout}</span>
-            </div>
-          </div>
+              <div className={styles.sundialLensTop}>
+                <span className={styles.sundialLensWindow}>
+                  {activeHourLabel} – {nextHourLabel}
+                </span>
+                {isViewingPeak ? (
+                  <span className={styles.dayPeakPill}>{t('wrapped_story.remember_peak_badge')}</span>
+                ) : (
+                  <button
+                    type="button"
+                    className={styles.dayReturnPeakBtn}
+                    onClick={() => {
+                      onHoverHour(null);
+                      onSelectHour(model.peakDayHourPeak);
+                    }}
+                  >
+                    {t('wrapped_story.remember_back_to_peak', { hour: peakHourLabel })}
+                  </button>
+                )}
+              </div>
 
-          <div
-            className={styles.hourColumns}
-            role="group"
-            aria-label={t('wrapped_story.day_wave_aria')}
-          >
-            {model.peakDayHourly.map((val, hour) => {
-              const heightPct = val > 0 ? Math.max(8, Math.round((val / peakVal) * 100)) : 0;
-              const isSelected = selectedHour === hour;
-              const isPeak = hour === model.peakDayHourPeak && val > 0;
-              return (
+              <div className={styles.sundialLensMetricRow}>
+                <strong className={styles.sundialLensValue}>
+                  {activeCompactVal} <span className={styles.sundialLensUnit}>{activeUnitLabel}</span>
+                </strong>
+                <span className={styles.sundialLensShare}>
+                  {activeVal > 0
+                    ? `${activeSharePct.toFixed(1)}%`
+                    : t('wrapped_story.remember_hour_silent')}
+                </span>
+              </div>
+
+              <div className={styles.sundialLensBarTrack} aria-hidden="true">
+                <div
+                  className={styles.sundialLensBarFill}
+                  style={{ width: `${activeBarPct}%` }}
+                />
+              </div>
+
+              {/* Precision 24-tick interactive micro-scrubber (keyboard + touch + mouse) */}
+              <div
+                className={styles.sundialTickScrubber}
+                role="group"
+                aria-label={t('wrapped_story.day_wave_aria')}
+                onPointerLeave={() => onHoverHour(null)}
+              >
+                {model.peakDayHourly.map((val, hour) => {
+                  const hPct = val > 0 ? Math.max(18, Math.round((val / peakVal) * 100)) : 12;
+                  const isAct = activeHour === hour;
+                  const isSel = selectedHour === hour;
+                  const isPk = hour === model.peakDayHourPeak && val > 0;
+                  return (
+                    <button
+                      key={hour}
+                      type="button"
+                      className={styles.sundialTickBtn}
+                      data-active={isAct ? 'true' : 'false'}
+                      data-selected={isSel ? 'true' : 'false'}
+                      data-peak={isPk ? 'true' : 'false'}
+                      data-empty={val <= 0 ? 'true' : 'false'}
+                      aria-pressed={isSel}
+                      aria-label={`${String(hour).padStart(2, '0')}:00 · ${
+                        model.peakDayHourlyBasis === 'calls'
+                          ? `${val.toLocaleString(i18n.language)} ${t('wrapped_story.calls_unit')}`
+                          : formatCompactTokens(val, i18n.language)
+                      }`}
+                      onPointerEnter={(e) => {
+                        if (e.pointerType === 'mouse') onHoverHour(hour);
+                      }}
+                      onClick={() => onSelectHour(hour)}
+                    >
+                      <span
+                        className={styles.sundialTickFill}
+                        style={{ height: `${hPct}%` }}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+              <div className={styles.sundialTickAxis} aria-hidden="true">
+                <span>00</span>
+                <span>06</span>
+                <span>12</span>
+                <span>18</span>
+                <span>23</span>
+              </div>
+            </div>
+          ) : (
+            <p className={styles.dayNoHourly}>{t('wrapped_story.remember_day_no_hourly')}</p>
+          )}
+
+          {/* Row 2: Transparent Hairline Co-Stars with Brand Icons */}
+          {peakDayClues && (
+            <div className={styles.sundialClues} aria-label={t('wrapped_story.remember_clues_aria')}>
+              {peakDayClues.topClientLabel && (
+                <div className={styles.sundialClueRow}>
+                  <span className={styles.costarRole}>{t('wrapped_story.remember_clue_client')}</span>
+                  <span className={styles.costarChip}>
+                    {clientBrand?.iconUrl && (
+                      <img src={clientBrand.iconUrl} alt="" className={styles.costarIcon} aria-hidden="true" />
+                    )}
+                    <span className={styles.costarNameClient}>{peakDayClues.topClientLabel}</span>
+                  </span>
+                </div>
+              )}
+              {modelCostars.length > 0 && (
+                <div className={styles.sundialClueRow}>
+                  <span className={styles.costarRole}>{t('wrapped_story.remember_clue_model_single')}</span>
+                  <span className={styles.sundialClueModels}>
+                    {modelCostars.map(({ name, brand }) => (
+                      <span key={name} className={styles.costarChip}>
+                        {brand.iconUrl && (
+                          <img src={brand.iconUrl} alt="" className={styles.costarIcon} aria-hidden="true" />
+                        )}
+                        <span className={styles.costarNameModel}>{name}</span>
+                      </span>
+                    ))}
+                  </span>
+                </div>
+              )}
+              {peakDayClues.calls > 0 && (
+                <div className={styles.sundialClueRow}>
+                  <span className={styles.costarRole}>{t('wrapped_story.remember_clue_calls')}</span>
+                  <span className={styles.costarNameStat}>
+                    {peakDayClues.calls.toLocaleString(i18n.language)}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Row 3: Quiet Emotional Question + Optional Memory Note */}
+          <div className={styles.sundialFooter}>
+            <p className={styles.sundialQuestion}>{t(questionKey)}</p>
+            {!showMemoryInput ? (
+              <button
+                type="button"
+                className={styles.dayNoteTrigger}
+                onClick={() => onToggleMemoryInput(true)}
+              >
+                {memoryNote ? `“${memoryNote}”` : t('wrapped_story.remember_write_cta')}
+              </button>
+            ) : (
+              <div className={styles.dayNoteForm}>
+                <input
+                  type="text"
+                  className={styles.dayNoteInput}
+                  maxLength={80}
+                  value={memoryNote}
+                  placeholder={t('wrapped_story.remember_input_placeholder')}
+                  onChange={(e) => onChangeMemoryNote(e.target.value)}
+                />
                 <button
-                  key={hour}
                   type="button"
-                  className={styles.hourColBtn}
-                  data-selected={isSelected ? 'true' : 'false'}
-                  data-peak={isPeak ? 'true' : 'false'}
-                  data-empty={val <= 0 ? 'true' : 'false'}
-                  aria-pressed={isSelected}
-                  aria-label={`${String(hour).padStart(2, '0')}:00 · ${
-                    model.peakDayHourlyBasis === 'calls'
-                      ? `${val.toLocaleString(i18n.language)} ${t('wrapped_story.calls_unit')}`
-                      : formatCompactTokens(val, i18n.language)
-                  }`}
-                  onClick={() => onSelectHour(hour)}
+                  className={styles.dayNoteTrigger}
+                  onClick={() => onToggleMemoryInput(false)}
                 >
-                  <span className={styles.hourBeamGuide} aria-hidden="true" />
-                  <span
-                    className={styles.hourBarFill}
-                    style={{ height: val > 0 ? `${heightPct}%` : '2px' }}
-                    aria-hidden="true"
-                  />
+                  {t('wrapped_story.done')}
                 </button>
-              );
-            })}
-          </div>
-
-          <div className={styles.hourAxis}>
-            <span>00:00</span>
-            <span>06:00</span>
-            <span>12:00</span>
-            <span>18:00</span>
-            <span>23:00</span>
+              </div>
+            )}
           </div>
         </div>
-      ) : (
-        <p className={styles.dayNoHourly}>{t('wrapped_story.remember_day_no_hourly')}</p>
-      )}
 
-      {/* Real Co-Stars: Client (OMP) & Day's Models as Stage Protagonists */}
-      {model.peakDayClues && (
-        <div className={styles.dayCostars} aria-label={t('wrapped_story.remember_clues_aria')}>
-          {model.peakDayClues.topClientLabel && (
-            <div className={styles.costarItem}>
-              <span className={styles.costarRole}>{t('wrapped_story.remember_clue_client')}</span>
-              <span className={styles.costarNameClient}>{model.peakDayClues.topClientLabel}</span>
-            </div>
-          )}
-          {model.peakDayClues.topModels.map((modelName) => (
-            <div key={modelName} className={styles.costarItem}>
-              <span className={styles.costarRole}>{t('wrapped_story.remember_clue_model_single')}</span>
-              <span className={styles.costarNameModel}>{modelName}</span>
-            </div>
-          ))}
-          {model.peakDayClues.calls > 0 && (
-            <div className={styles.costarItem}>
-              <span className={styles.costarRole}>{t('wrapped_story.remember_clue_calls')}</span>
-              <span className={styles.costarNameStat}>
-                {model.peakDayClues.calls.toLocaleString(i18n.language)}
-              </span>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Quiet Emotional Question + Lightweight Optional Note */}
-      <div className={styles.dayPromptFooter}>
-        <p className={styles.dayQuestion}>{t(questionKey)}</p>
-        {!showMemoryInput ? (
-          <button
-            type="button"
-            className={styles.dayNoteTrigger}
-            onClick={() => onToggleMemoryInput(true)}
-          >
-            {memoryNote ? `“${memoryNote}”` : t('wrapped_story.remember_write_cta')}
-          </button>
-        ) : (
-          <div className={styles.dayNoteForm}>
-            <input
-              type="text"
-              className={styles.dayNoteInput}
-              maxLength={80}
-              value={memoryNote}
-              placeholder={t('wrapped_story.remember_input_placeholder')}
-              onChange={(e) => onChangeMemoryNote(e.target.value)}
-            />
-            <button
-              type="button"
-              className={styles.dayNoteTrigger}
-              onClick={() => onToggleMemoryInput(false)}
+        {/* Right (Desktop) / Top (Mobile): Frameless 3D 24-Hour Luminous Horizon Spires */}
+        <div ref={arenaRef} className={styles.sundialArena} data-sundial-arena="true">
+          {[0, 6, 12, 18, 23].map((h) => (
+            <span
+              key={h}
+              ref={(el) => {
+                cardinalRefs.current[h] = el;
+              }}
+              className={styles.sundialCardinal}
+              data-active={activeHour === h ? 'true' : 'false'}
+              aria-hidden="true"
             >
-              {t('wrapped_story.done')}
-            </button>
-          </div>
-        )}
+              {String(h).padStart(2, '0')}
+            </span>
+          ))}
+        </div>
       </div>
     </section>
   );
@@ -1635,6 +1862,7 @@ export function EnsemblePolyphonyScene({
 }: EnsemblePolyphonySceneProps) {
   const { t, i18n } = useTranslation();
   const [sweepFrac, setSweepFrac] = useState<number>(reducedMotion ? 1 : 0);
+  const [hoveredLaneId, setHoveredLaneId] = useState<number | null>(null);
   const sweepRafRef = useRef<number | null>(null);
 
   const ensemble = useMemo(() => {
@@ -1654,6 +1882,7 @@ export function EnsemblePolyphonyScene({
         lane: tr.lane,
         start,
         end,
+        durationSec: Math.max(0.1, tr.durationMs / 1000),
         model: tr.model,
         activeAtPeak: tr.activeAtPeak,
         failed: tr.failed,
@@ -1667,7 +1896,7 @@ export function EnsemblePolyphonyScene({
       byModel.set(tr.model, (byModel.get(tr.model) ?? 0) + 1);
     }
     const castModels = Array.from(byModel.entries())
-      .map(([name, count]) => ({ name, count }))
+      .map(([name, count]) => ({ name, count, brand: resolveModelBrand(name) }))
       .sort((a, b) => b.count - a.count)
       .slice(0, 5);
 
@@ -1681,7 +1910,7 @@ export function EnsemblePolyphonyScene({
     };
   }, [model]);
 
-  // Drive smooth playhead sweep synced to buildup -> climax peak
+  // Drive snappy playhead sweep synced to buildup -> climax peak (~1.45s normal, 2.6s slow replay)
   useEffect(() => {
     if (reducedMotion) {
       return undefined;
@@ -1692,9 +1921,8 @@ export function EnsemblePolyphonyScene({
     }
 
     const startTime = performance.now();
-    // Buildup lasts ~3.2s normal (or 2.5s slow replay) to reach exact peakFrac, then glides to 1.0
-    const toPeakMs = slowMo ? 2600 : 3200;
-    const afterPeakMs = slowMo ? 2800 : 1800;
+    const toPeakMs = slowMo ? 2600 : 1450;
+    const afterPeakMs = slowMo ? 2400 : 1150;
     const peakF = Math.max(0.12, Math.min(0.88, ensemble.peakFrac));
 
     const tick = (now: number) => {
@@ -1786,13 +2014,21 @@ export function EnsemblePolyphonyScene({
 
       {/* Real Multi-Lane Horizontal Ensemble Timeline */}
       {ensemble.lanes.length > 0 ? (
-        <div className={styles.ensembleBoard}>
+        <div className={styles.ensembleBoard} onPointerLeave={() => setHoveredLaneId(null)}>
           <div className={styles.ensembleBoardTop}>
             <span className={styles.ensembleBoardMeta}>
-              {t('wrapped_story.ensemble_window_meta', {
-                seconds: ensemble.windowSeconds,
-                total: model.burstOverlappingCount || ensemble.lanes.length,
-              })}
+              {(() => {
+                const hl = hoveredLaneId !== null ? ensemble.lanes.find((l) => l.id === hoveredLaneId) : null;
+                if (hl) {
+                  return `${hl.model} · ${t('wrapped_story.ensemble_lane_duration', {
+                    sec: hl.durationSec.toFixed(1),
+                  })}${hl.activeAtPeak ? ` · ${t('wrapped_story.remember_peak_badge')}` : ''}`;
+                }
+                return t('wrapped_story.ensemble_window_meta', {
+                  seconds: ensemble.windowSeconds,
+                  total: model.burstOverlappingCount || ensemble.lanes.length,
+                });
+              })()}
             </span>
             <span className={styles.ensemblePeakTag} data-active={reachedPeak ? 'true' : 'false'}>
               <span className={styles.semanticDot} data-color="rose" aria-hidden="true" />
@@ -1811,6 +2047,15 @@ export function EnsemblePolyphonyScene({
               lanes: ensemble.lanes.length,
             })}
           >
+            {/* Subtle luminous peak corridor band around conductor line */}
+            <rect
+              x={Math.max(padX, peakX - 28)}
+              y={padY}
+              width={56}
+              height={plotH}
+              className={reachedPeak ? styles.peakCorridorActive : styles.peakCorridorWaiting}
+            />
+
             {/* Subtle horizontal lane rails */}
             <line x1={padX} y1={padY} x2={viewW - padX} y2={padY} className={styles.laneFrameRule} />
             <line
@@ -1836,14 +2081,25 @@ export function EnsemblePolyphonyScene({
               const y = padY + (lane.lane + 0.5) * laneStep;
               const x1 = padX + lane.start * plotW;
               const fullX2 = padX + lane.end * plotW;
-              // Progressive reveal behind the playhead sweep
               const visibleX2 = Math.min(fullX2, sweepX);
               const started = effectiveSweep >= lane.start;
               const ignitedPeak = lane.activeAtPeak && reachedPeak;
+              const isHoveredLane = hoveredLaneId === lane.id;
 
               return (
-                <g key={lane.id}>
-                  {/* Ghost track showing real position before playhead arrives */}
+                <g
+                  key={lane.id}
+                  className={styles.laneHitGroup}
+                  onPointerEnter={() => setHoveredLaneId(lane.id)}
+                >
+                  <line
+                    x1={x1}
+                    y1={y}
+                    x2={fullX2}
+                    y2={y}
+                    strokeWidth={Math.max(8, laneStep)}
+                    className={styles.laneHitArea}
+                  />
                   <line
                     x1={x1}
                     y1={y}
@@ -1852,24 +2108,34 @@ export function EnsemblePolyphonyScene({
                     strokeWidth={Math.max(1, barStroke * 0.45)}
                     className={styles.laneGhost}
                   />
-                  {/* Illuminated active execution span */}
                   {started && visibleX2 > x1 + 0.5 && (
                     <line
                       x1={x1}
                       y1={y}
                       x2={visibleX2}
                       y2={y}
-                      strokeWidth={ignitedPeak ? barStroke : Math.max(1.4, barStroke * 0.7)}
+                      strokeWidth={
+                        isHoveredLane
+                          ? barStroke * 1.45
+                          : ignitedPeak
+                            ? barStroke
+                            : Math.max(1.4, barStroke * 0.72)
+                      }
                       strokeLinecap="round"
-                      className={ignitedPeak ? styles.laneActiveRose : styles.laneContextBlue}
+                      className={
+                        isHoveredLane
+                          ? styles.laneHovered
+                          : ignitedPeak
+                            ? styles.laneActiveRose
+                            : styles.laneContextBlue
+                      }
                     />
                   )}
-                  {/* Exact peak intersection node forming the vertical 32-voice chord */}
                   {ignitedPeak && (
                     <circle
                       cx={peakX}
                       cy={y}
-                      r={Math.max(1.9, Math.min(3.4, laneStep * 0.34))}
+                      r={Math.max(2.0, Math.min(3.4, laneStep * 0.36))}
                       className={styles.lanePeakNode}
                     />
                   )}
@@ -1911,12 +2177,15 @@ export function EnsemblePolyphonyScene({
         </div>
       )}
 
-      {/* Participating Real Models + Replay Control */}
+      {/* Participating Real Models with Brand Icons + Replay Control */}
       <div className={styles.ensembleFooter}>
         {ensemble.castModels.length > 0 && (
           <div className={styles.ensembleCastRow} aria-label={t('wrapped_story.polyphony_models_aria')}>
             {ensemble.castModels.map((item) => (
               <span key={item.name} className={styles.ensembleModelTag}>
+                {item.brand.iconUrl && (
+                  <img src={item.brand.iconUrl} alt="" className={styles.ensembleBrandIcon} aria-hidden="true" />
+                )}
                 <span className={styles.ensembleModelName}>{item.name}</span>
                 <span className={styles.ensembleModelCount}>×{item.count}</span>
               </span>

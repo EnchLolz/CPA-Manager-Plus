@@ -1724,120 +1724,248 @@
  * ACT 04 · REMEMBER THE DAY —《突然认出那一天》
  * ========================================================================== */
 
-.dayStage {
+.sundialStage {
+  position: relative;
   width: 100%;
-  max-width: 980px;
+  max-width: 1120px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: clamp(16px, 2.8vh, 26px);
+  gap: clamp(12px, 2vh, 20px);
   pointer-events: auto;
+
+  &[data-sundial-hover] {
+    cursor: pointer;
+  }
 }
 
-.dayHero {
+.sundialTetherSvg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+  z-index: 2;
+}
+
+.sundialTetherLine {
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+.sundialTetherDot {
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+.sundialHeader {
+  position: relative;
+  z-index: 3;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   text-align: center;
+  max-width: 720px;
 }
 
-.dayDateRow {
+.dayKicker {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.24em;
+  text-transform: uppercase;
+  color: var(--story-amber);
+}
+
+.sundialTitleRow {
   display: inline-flex;
-  flex-wrap: wrap;
   align-items: baseline;
   justify-content: center;
-  gap: 10px 22px;
+  gap: 12px;
 }
 
-.dayDateHuge {
+.sundialDateTitle {
   margin: 0;
-  font-size: clamp(44px, 6.4vw, 82px);
+  font-size: clamp(32px, 4.4vw, 54px);
   font-weight: 700;
-  line-height: 1.02;
+  line-height: 1.04;
   letter-spacing: -0.03em;
   color: var(--story-ink);
   font-variant-numeric: tabular-nums;
 }
 
-.dayHourHuge {
-  font-size: clamp(32px, 4.6vw, 60px);
-  font-weight: 700;
-  line-height: 1.02;
-  letter-spacing: -0.02em;
-  color: var(--story-amber);
+.sundialRatioBadge {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--story-amber);
+  border: 1px solid color-mix(in srgb, var(--story-amber) 42%, transparent);
+  background: color-mix(in srgb, var(--story-amber) 10%, transparent);
+  border-radius: 9999px;
+  padding: 2px 10px;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
-.dayFactLine {
-  margin: 2px 0 0;
-  font-size: clamp(14px, 1.55vw, 18px);
-  line-height: 1.5;
+.sundialSubtitle {
+  margin: 0;
+  font-size: clamp(13px, 1.35vw, 15px);
+  line-height: 1.48;
   color: var(--story-ink-secondary);
   font-variant-numeric: tabular-nums;
 }
 
-.amberStrong {
-  color: var(--story-amber);
-  font-weight: 600;
-}
-
-.hourStageWrap {
+.sundialWorkspace {
+  position: relative;
+  z-index: 3;
   width: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: minmax(310px, 0.84fr) minmax(340px, 1.24fr);
+  align-items: center;
+  gap: clamp(20px, 3.8vw, 52px);
+  min-height: clamp(360px, 50vh, 490px);
 }
 
-.hourCalloutTrack {
+.sundialArena {
   position: relative;
   width: 100%;
-  height: 26px;
+  height: clamp(350px, 48vh, 470px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
 }
 
-.hourCalloutBadge {
+.sundialCardinal {
   position: absolute;
   top: 0;
-  transform: translateX(-50%);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
-  border-radius: 9999px;
-  background: var(--story-surface-strong);
-  border: 1px solid color-mix(in srgb, var(--story-amber) 58%, transparent);
-  color: var(--story-amber);
-  font-size: 12px;
-  font-weight: 600;
+  left: 0;
+  opacity: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: var(--story-ink-muted);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  transition: left 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+  transition: color 180ms ease;
+
+  &[data-active='true'] {
+    color: var(--story-amber);
+  }
 }
 
-.hourCalloutDot {
-  opacity: 0.6;
-}
-
-.hourColumns {
+.sundialIndexCol {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
   width: 100%;
-  height: clamp(128px, 21vh, 184px);
+  max-width: 430px;
+  justify-self: end;
+}
+
+.sundialHourLens {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 18px 12px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--story-amber) 26%, var(--story-border));
+  background: color-mix(in srgb, var(--story-bg) 52%, transparent);
+  backdrop-filter: blur(10px);
+
+  &::before {
+    content: '';
+    position: absolute;
+    right: 0;
+    top: 10px;
+    bottom: 10px;
+    width: 2.5px;
+    border-radius: 9999px;
+    background: var(--story-amber);
+    box-shadow: 0 0 12px color-mix(in srgb, var(--story-amber) 55%, transparent);
+  }
+}
+
+.sundialLensTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.sundialLensWindow {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--story-ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.sundialLensMetricRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.sundialLensValue {
+  font-size: clamp(20px, 2.2vw, 26px);
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  color: var(--story-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.sundialLensUnit {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--story-ink-muted);
+}
+
+.sundialLensShare {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--story-amber);
+  font-variant-numeric: tabular-nums;
+}
+
+.sundialLensBarTrack {
+  width: 100%;
+  height: 3px;
+  border-radius: 9999px;
+  background: var(--story-hairline);
+  overflow: hidden;
+}
+
+.sundialLensBarFill {
+  height: 100%;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, var(--story-blue), var(--story-amber));
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sundialTickScrubber {
   display: grid;
   grid-template-columns: repeat(24, minmax(0, 1fr));
-  gap: clamp(3px, 0.6vw, 8px);
+  gap: 3px;
+  height: 30px;
   align-items: end;
-  padding-bottom: 2px;
-  border-bottom: 1px solid var(--story-hairline);
+  padding-top: 4px;
 }
 
-.hourColBtn {
-  position: relative;
+.sundialTickBtn {
   height: 100%;
   border: 0;
-  background: transparent;
   padding: 0;
+  background: transparent;
   cursor: pointer;
   display: flex;
   align-items: flex-end;
@@ -1845,58 +1973,108 @@
 
   &:focus-visible {
     outline: 1px solid var(--story-amber);
-    outline-offset: 2px;
+    outline-offset: 1px;
     border-radius: 6px;
   }
 }
 
-.hourBeamGuide {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--story-amber) 52%, transparent), transparent);
-  opacity: 0;
-  transition: opacity 220ms ease;
-
-  .hourColBtn[data-selected='true'] & {
-    opacity: 1;
-  }
-}
-
-.hourBarFill {
+.sundialTickFill {
   width: 100%;
-  max-width: 20px;
-  border-radius: 6px 6px 0 0;
-  background: color-mix(in srgb, var(--story-blue) 48%, transparent);
-  transition: background 220ms ease, transform 220ms ease, opacity 220ms ease;
+  max-width: 6px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--story-blue) 45%, transparent);
+  transition: background 150ms ease, box-shadow 150ms ease, transform 150ms ease;
 
-  .hourColBtn[data-empty='true'] & {
+  .sundialTickBtn[data-empty='true'] & {
     background: var(--story-border);
-    opacity: 0.45;
+    opacity: 0.35;
   }
 
-  .hourColBtn:hover & {
-    background: color-mix(in srgb, var(--story-blue) 84%, var(--story-ink));
-  }
-
-  .hourColBtn[data-peak='true'] & {
+  .sundialTickBtn[data-peak='true'] & {
     background: color-mix(in srgb, var(--story-amber) 72%, transparent);
   }
 
-  .hourColBtn[data-selected='true'] & {
+  .sundialTickBtn:hover &,
+  .sundialTickBtn[data-active='true'] & {
     background: var(--story-amber);
-    box-shadow: 0 0 22px color-mix(in srgb, var(--story-amber) 56%, transparent);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--story-amber) 65%, transparent);
   }
 }
 
-.hourAxis {
+.sundialTickAxis {
   display: flex;
   justify-content: space-between;
-  font-size: 11px;
-  color: var(--story-ink-muted);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: var(--story-ink-muted);
   font-variant-numeric: tabular-nums;
+}
+
+.sundialClues {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 2px;
+  border-top: 1px solid var(--story-hairline);
+  border-bottom: 1px solid var(--story-hairline);
+}
+
+.sundialClueRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sundialClueModels {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px 12px;
+}
+
+.sundialFooter {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.sundialQuestion {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--story-ink-secondary);
+}
+
+.dayPeakPill {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--story-amber);
+  border: 1px solid color-mix(in srgb, var(--story-amber) 45%, transparent);
+  background: color-mix(in srgb, var(--story-amber) 10%, transparent);
+  border-radius: 9999px;
+  padding: 2px 9px;
+  white-space: nowrap;
+}
+
+.dayReturnPeakBtn {
+  border: 1px solid var(--story-border-strong);
+  background: transparent;
+  color: var(--story-ink-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  border-radius: 9999px;
+  padding: 2px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 180ms ease, color 180ms ease;
+
+  &:hover {
+    border-color: var(--story-amber);
+    color: var(--story-amber);
+  }
 }
 
 .dayNoHourly {
@@ -1905,34 +2083,38 @@
   color: var(--story-ink-muted);
 }
 
-.dayCostars {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 12px 28px;
-  padding: 12px 20px;
-  border-top: 1px solid var(--story-hairline);
-  border-bottom: 1px solid var(--story-hairline);
-}
-
-.costarItem {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 8px;
-}
-
 .costarRole {
   font-size: 11px;
   color: var(--story-ink-muted);
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.costarModelsRow {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.costarChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.costarIcon {
+  width: 15px;
+  height: 15px;
+  object-fit: contain;
+  flex-shrink: 0;
 }
 
 .costarNameClient,
 .costarNameModel,
 .costarNameStat {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: clamp(14px, 1.5vw, 18px);
+  font-size: clamp(13px, 1.35vw, 15.5px);
   font-weight: 600;
   color: var(--story-ink);
 }
@@ -2099,19 +2281,42 @@
   stroke-dasharray: 2 5;
 }
 
+.peakCorridorWaiting {
+  fill: color-mix(in srgb, var(--story-amber) 4%, transparent);
+  transition: fill 260ms ease;
+}
+
+.peakCorridorActive {
+  fill: color-mix(in srgb, var(--story-rose) 8%, transparent);
+  transition: fill 260ms ease;
+}
+
+.laneHitGroup {
+  cursor: pointer;
+}
+
+.laneHitArea {
+  stroke: transparent;
+}
+
 .laneGhost {
   stroke: var(--story-border);
-  opacity: 0.25;
+  opacity: 0.28;
 }
 
 .laneContextBlue {
   stroke: var(--story-blue);
-  opacity: 0.56;
+  opacity: 0.58;
 }
 
 .laneActiveRose {
   stroke: var(--story-rose);
   opacity: 0.96;
+}
+
+.laneHovered {
+  stroke: var(--story-amber);
+  opacity: 1;
 }
 
 .lanePeakNode {
@@ -2172,10 +2377,21 @@
 
 .ensembleModelTag {
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
   gap: 6px;
+  padding: 4px 11px;
+  border-radius: 9999px;
+  border: 1px solid var(--story-border);
+  background: var(--story-surface);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12px;
+}
+
+.ensembleBrandIcon {
+  width: 14px;
+  height: 14px;
+  object-fit: contain;
+  flex-shrink: 0;
 }
 
 .ensembleModelName {
@@ -2858,5 +3074,68 @@
 
   .guessMetricsText {
     font-size: 11px;
+  }
+
+  .sundialStage {
+    gap: 8px;
+  }
+
+  .sundialHeader {
+    gap: 4px;
+  }
+
+  .sundialDateTitle {
+    font-size: 26px;
+  }
+
+  .sundialSubtitle {
+    font-size: 11.5px;
+  }
+
+  .sundialWorkspace {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(176px, 31vh) auto;
+    gap: 10px;
+    min-height: 0;
+  }
+
+  .sundialArena {
+    order: 1;
+    height: auto;
+    min-height: 172px;
+    max-height: 214px;
+  }
+
+  .sundialIndexCol {
+    order: 2;
+    justify-self: stretch;
+    max-width: 100%;
+    gap: 10px;
+  }
+
+  .sundialHourLens {
+    padding: 11px 12px 10px 14px;
+    gap: 7px;
+  }
+
+  .sundialLensValue {
+    font-size: 19px;
+  }
+
+  .sundialTickScrubber {
+    height: 24px;
+  }
+
+  .sundialClues {
+    padding: 8px 2px;
+    gap: 7px;
+  }
+
+  .sundialFooter {
+    gap: 6px;
+  }
+
+  .sundialQuestion {
+    font-size: 12px;
   }
 }

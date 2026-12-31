@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -115,6 +116,17 @@ type WrappedRawHighlights struct {
 	PeakMinuteBurst       *WrappedPeakMinuteBurstRow
 }
 
+// WrappedHighlightsBundle returns retained counts, client categories, raw
+// highlights, and optional peak-day clues computed in one streaming scan of
+// usage_events so multi-GB databases avoid repeated full-year table scans.
+type WrappedHighlightsBundle struct {
+	RetainedRequests int64
+	FirstRetainedMS  *int64
+	Clients          []ClientCategoryAggregate
+	Highlights       WrappedRawHighlights
+	PeakDayClues     *WrappedPeakDayCluesRow
+}
+
 type int64MinHeap []int64
 
 func (h int64MinHeap) Len() int           { return len(h) }
@@ -141,11 +153,46 @@ func QueryWrappedRawHighlightsTx(
 	loc *time.Location,
 	maxConcurrencySamples int,
 ) (WrappedRawHighlights, error) {
+	bundle, err := QueryWrappedHighlightsBundleTx(
+		ctx,
+		tx,
+		fromMS,
+		toMS,
+		apiKeyHash,
+		loc,
+		maxConcurrencySamples,
+		0,
+		"",
+	)
+	if err != nil {
+		return WrappedRawHighlights{}, err
+	}
+	return bundle.Highlights, nil
+}
+
+// QueryWrappedHighlightsBundleTx computes retained counts, client categories,
+// raw highlights, and optional peak-day clues in a single ordered streaming scan
+// over usage_events (never reading raw_json or fail_body), followed only by the
+// bounded 60-second peak-minute burst lookup.
+func QueryWrappedHighlightsBundleTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	fromMS int64,
+	toMS int64,
+	apiKeyHash string,
+	loc *time.Location,
+	maxConcurrencySamples int,
+	clientPrefixCandidateLimit int,
+	peakDayDate string,
+) (WrappedHighlightsBundle, error) {
 	if loc == nil {
 		loc = time.UTC
 	}
-	result := WrappedRawHighlights{
-		SubstitutionPairs: []WrappedSubstitutionPairRow{},
+	bundle := WrappedHighlightsBundle{
+		Clients: []ClientCategoryAggregate{},
+		Highlights: WrappedRawHighlights{
+			SubstitutionPairs: []WrappedSubstitutionPairRow{},
+		},
 	}
 
 	baseConds := []string{"timestamp_ms >= ?", "timestamp_ms < ?"}
@@ -154,241 +201,413 @@ func QueryWrappedRawHighlightsTx(
 		baseConds = append(baseConds, "api_key_hash = ?")
 		baseArgs = append(baseArgs, trimmed)
 	}
-	whereSuccess := strings.Join(append(append([]string(nil), baseConds...), "failed = 0"), " and ")
 
-	analyticsModelExpr := usageidentity.SQLRequestAnalyticsModelExpression("model", "requested_model")
-	requestedModelExpr := "lower(trim(" + analyticsModelExpr + "))"
-
-	// 1. Longest single successful request (top-1 only).
-	longestQuery := fmt.Sprintf(`select
-		timestamp_ms,
-		latency_ms,
-		coalesce(ttft_ms, 0),
-		%s,
-		coalesce(output_tokens, 0),
-		coalesce(reasoning_tokens, 0)
-	from usage_events
-	where %s and latency_ms > 0
-	order by latency_ms desc, timestamp_ms asc
-	limit 1`, analyticsModelExpr, whereSuccess)
-	var longest WrappedLongestRequestRow
-	err := tx.QueryRowContext(ctx, longestQuery, baseArgs...).Scan(
-		&longest.TimestampMS,
-		&longest.LatencyMS,
-		&longest.TTFTMS,
-		&longest.Model,
-		&longest.OutputTokens,
-		&longest.ReasoningTokens,
-	)
-	if err == nil {
-		result.LongestRequest = &longest
-	} else if err != sql.ErrNoRows {
-		return WrappedRawHighlights{}, err
+	// Optional single-day bounds for peak-day clues computed inline during the scan.
+	trimmedPeakDate := strings.TrimSpace(peakDayDate)
+	var hasPeakDay bool
+	var peakDayStartMS, peakDayEndMS int64
+	if trimmedPeakDate != "" {
+		if parsedDay, err := time.ParseInLocation("2006-01-02", trimmedPeakDate, loc); err == nil {
+			peakDayStartMS = max(fromMS, parsedDay.UnixMilli())
+			peakDayEndMS = min(toMS, parsedDay.AddDate(0, 0, 1).UnixMilli())
+			hasPeakDay = peakDayEndMS > peakDayStartMS
+		}
 	}
 
-	// 1b. First successful request in the retained window (top-1 indexed scan).
-	firstQuery := fmt.Sprintf(`select
+	scanQuery := fmt.Sprintf(`select
 		timestamp_ms,
-		%s,
+		failed,
+		coalesce(latency_ms, 0),
+		coalesce(ttft_ms, 0),
 		coalesce(input_tokens, 0),
 		coalesce(output_tokens, 0),
-		coalesce(total_tokens, 0)
+		coalesce(reasoning_tokens, 0),
+		coalesce(total_tokens, 0),
+		coalesce(model, ''),
+		coalesce(requested_model, ''),
+		coalesce(response_model, ''),
+		coalesce(reasoning_effort, ''),
+		coalesce(client_category, ''),
+		coalesce(user_agent, '')
 	from usage_events
 	where %s
-	order by timestamp_ms asc, id asc
-	limit 1`, analyticsModelExpr, whereSuccess)
-	var firstRow WrappedMomentRow
-	if err := tx.QueryRowContext(ctx, firstQuery, baseArgs...).Scan(
-		&firstRow.TimestampMS,
-		&firstRow.Model,
-		&firstRow.InputTokens,
-		&firstRow.OutputTokens,
-		&firstRow.TotalTokens,
-	); err == nil {
-		result.FirstRequest = &firstRow
-	} else if err != sql.ErrNoRows {
-		return WrappedRawHighlights{}, err
-	}
-
-	// 1c. Largest single successful request by total_tokens (top-1).
-	biggestQuery := fmt.Sprintf(`select
-		timestamp_ms,
-		%s,
-		coalesce(input_tokens, 0),
-		coalesce(output_tokens, 0),
-		coalesce(total_tokens, 0)
-	from usage_events
-	where %s and total_tokens > 0
-	order by total_tokens desc, timestamp_ms asc
-	limit 1`, analyticsModelExpr, whereSuccess)
-	var biggestRow WrappedMomentRow
-	if err := tx.QueryRowContext(ctx, biggestQuery, baseArgs...).Scan(
-		&biggestRow.TimestampMS,
-		&biggestRow.Model,
-		&biggestRow.InputTokens,
-		&biggestRow.OutputTokens,
-		&biggestRow.TotalTokens,
-	); err == nil {
-		result.BiggestRequest = &biggestRow
-	} else if err != sql.ErrNoRows {
-		return WrappedRawHighlights{}, err
-	}
-
-	// 2. Request-side reasoning_effort distribution over retained successful events.
-	effortQuery := fmt.Sprintf(`select
-		count(*),
-		coalesce(sum(case when trim(coalesce(reasoning_effort, '')) != '' then 1 else 0 end), 0),
-		coalesce(sum(case when lower(trim(coalesce(reasoning_effort, ''))) in ('high', 'xhigh', 'max') then 1 else 0 end), 0),
-		coalesce(sum(case when trim(coalesce(reasoning_effort, '')) != '' then coalesce(total_tokens, 0) else 0 end), 0),
-		coalesce(sum(case when lower(trim(coalesce(reasoning_effort, ''))) in ('high', 'xhigh', 'max') then coalesce(total_tokens, 0) else 0 end), 0)
-	from usage_events
-	where %s`, whereSuccess)
-	if err := tx.QueryRowContext(ctx, effortQuery, baseArgs...).Scan(
-		&result.Effort.TotalSuccessRequests,
-		&result.Effort.ObservedRequests,
-		&result.Effort.TopEffortRequests,
-		&result.Effort.ObservedTokens,
-		&result.Effort.TopEffortTokens,
-	); err != nil {
-		return WrappedRawHighlights{}, err
-	}
-
-	// 3. Model substitutions (requested != actual resolved/response model).
-	actualModelExpr := "lower(trim(" + usageidentity.SQLAnalyticsModelExpression("response_model") + "))"
-	substCond := fmt.Sprintf("%s and %s != '' and %s != '' and %s != %s",
-		whereSuccess, actualModelExpr, requestedModelExpr, requestedModelExpr, actualModelExpr)
-	totalSubstQuery := fmt.Sprintf(`select count(*) from usage_events where %s`, substCond)
-	if err := tx.QueryRowContext(ctx, totalSubstQuery, baseArgs...).Scan(&result.TotalSubstitutedCalls); err != nil {
-		return WrappedRawHighlights{}, err
-	}
-	if result.TotalSubstitutedCalls > 0 {
-		pairsQuery := fmt.Sprintf(`select
-			%s as req_model,
-			%s as actual_model,
-			count(*) as calls
-		from usage_events
-		where %s
-		group by req_model, actual_model
-		order by calls desc, req_model asc, actual_model asc
-		limit %d`, requestedModelExpr, actualModelExpr, substCond, maxWrappedSubstitutionPairs)
-		rows, err := tx.QueryContext(ctx, pairsQuery, baseArgs...)
-		if err != nil {
-			return WrappedRawHighlights{}, err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var pair WrappedSubstitutionPairRow
-			if err := rows.Scan(&pair.RequestedModel, &pair.ActualModel, &pair.Calls); err != nil {
-				return WrappedRawHighlights{}, err
-			}
-			result.SubstitutionPairs = append(result.SubstitutionPairs, pair)
-		}
-		if err := rows.Err(); err != nil {
-			return WrappedRawHighlights{}, err
-		}
-	}
-
-	// 4. Streaming min-heap peak concurrency (O(K) memory where K = peak active)
-	// plus single-pass late-night (00:00-05:29 local clock) watermark detection.
-	concQuery := fmt.Sprintf(`select timestamp_ms, latency_ms, failed
-	from usage_events
-	where %s and latency_ms > 0
 	order by timestamp_ms asc, id asc`, strings.Join(baseConds, " and "))
-	concRows, err := tx.QueryContext(ctx, concQuery, baseArgs...)
+
+	rows, err := tx.QueryContext(ctx, scanQuery, baseArgs...)
 	if err != nil {
-		return WrappedRawHighlights{}, err
+		return WrappedHighlightsBundle{}, err
 	}
-	defer concRows.Close()
+	defer rows.Close()
+
+	type clientBucket struct {
+		agg      ClientCategoryAggregate
+		uaCounts map[string]int64
+	}
+	type substPairKey struct {
+		req    string
+		actual string
+	}
+
+	const maxUniqueUAsPerCategory = 2048
+	collectClients := clientPrefixCandidateLimit >= 0
+	clientBuckets := make(map[string]*clientBucket, 12)
+	substCounts := make(map[substPairKey]int64, 16)
+
+	var (
+		retainedRequests     int64
+		firstRetainedMS      int64
+		hasFirstRetained     bool
+		longest              *WrappedLongestRequestRow
+		firstRow             *WrappedMomentRow
+		biggestRow           *WrappedMomentRow
+		latestNightRow       *WrappedMomentRow
+		bestNightMins        = -1
+		bestNightTS          int64
+		effort               WrappedEffortSummaryRow
+		totalSubstituted     int64
+		sampled              int64
+		peak                 int
+		peakAtMS             int64
+		maxObservedLatencyMS int64
+		truncated            bool
+
+		peakDayCalls       int64
+		peakDayHourly      [24]int64
+		peakDayModelTokens = make(map[string]int64, 16)
+		peakDayClients     = make(map[string]int64, 8)
+	)
 
 	activeEnds := &int64MinHeap{}
 	heap.Init(activeEnds)
-	var sampled int64
-	peak := 0
-	var peakAtMS int64
-	var maxObservedLatencyMS int64
-	truncated := false
-	bestNightMins := -1
-	var bestNightTS int64
-	for concRows.Next() {
-		if err := ctx.Err(); err != nil {
-			return WrappedRawHighlights{}, err
+
+	var rowCount int
+	for rows.Next() {
+		rowCount++
+		if rowCount&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return WrappedHighlightsBundle{}, err
+			}
 		}
-		if maxConcurrencySamples > 0 && sampled >= int64(maxConcurrencySamples) {
-			truncated = true
-			break
+
+		var (
+			tsMS, latencyMS, ttftMS                     int64
+			inputTok, outputTok, reasoningTok, totalTok int64
+			failedInt                                   int
+			modelRaw, reqModelRaw, respModelRaw         string
+			effortRaw, clientCatRaw, uaRaw              string
+		)
+		if err := rows.Scan(
+			&tsMS,
+			&failedInt,
+			&latencyMS,
+			&ttftMS,
+			&inputTok,
+			&outputTok,
+			&reasoningTok,
+			&totalTok,
+			&modelRaw,
+			&reqModelRaw,
+			&respModelRaw,
+			&effortRaw,
+			&clientCatRaw,
+			&uaRaw,
+		); err != nil {
+			return WrappedHighlightsBundle{}, err
 		}
-		var startMS, latencyMS int64
-		var failed int
-		if err := concRows.Scan(&startMS, &latencyMS, &failed); err != nil {
-			return WrappedRawHighlights{}, err
+
+		retainedRequests++
+		if !hasFirstRetained {
+			hasFirstRetained = true
+			firstRetainedMS = tsMS
 		}
-		if failed == 0 {
-			lt := time.UnixMilli(startMS).In(loc)
-			mins := lt.Hour()*60 + lt.Minute()
-			if mins >= 0 && mins < 5*60+30 {
-				if mins > bestNightMins || (mins == bestNightMins && startMS > bestNightTS) {
-					bestNightMins = mins
-					bestNightTS = startMS
+
+		category := strings.ToLower(strings.TrimSpace(clientCatRaw))
+		if category == "" {
+			category = "unknown"
+		}
+		if collectClients {
+			b := clientBuckets[category]
+			if b == nil {
+				b = &clientBucket{
+					agg: ClientCategoryAggregate{Category: category},
+				}
+				if clientPrefixCandidateLimit > 0 {
+					b.uaCounts = make(map[string]int64, 16)
+				}
+				clientBuckets[category] = b
+			}
+			b.agg.Calls++
+			if failedInt != 0 {
+				b.agg.FailedCalls++
+			}
+			b.agg.TotalTokens += totalTok
+			if latencyMS > 0 {
+				b.agg.LatencySumMS += latencyMS
+				b.agg.LatencySamples++
+			}
+			if clientPrefixCandidateLimit > 0 {
+				if ua := strings.TrimSpace(uaRaw); ua != "" {
+					if _, exists := b.uaCounts[ua]; exists || len(b.uaCounts) < maxUniqueUAsPerCategory {
+						b.uaCounts[ua]++
+					}
 				}
 			}
 		}
-		if latencyMS <= 0 {
-			continue
+
+		if failedInt == 0 {
+			analyticsModel := usageidentity.AnalyticsModelForRequest(modelRaw, reqModelRaw)
+			if firstRow == nil {
+				firstRow = &WrappedMomentRow{
+					TimestampMS:  tsMS,
+					Model:        analyticsModel,
+					InputTokens:  inputTok,
+					OutputTokens: outputTok,
+					TotalTokens:  totalTok,
+				}
+			}
+			if latencyMS > 0 && (longest == nil || latencyMS > longest.LatencyMS) {
+				longest = &WrappedLongestRequestRow{
+					TimestampMS:     tsMS,
+					LatencyMS:       latencyMS,
+					TTFTMS:          ttftMS,
+					Model:           analyticsModel,
+					OutputTokens:    outputTok,
+					ReasoningTokens: reasoningTok,
+				}
+			}
+			if totalTok > 0 && (biggestRow == nil || totalTok > biggestRow.TotalTokens) {
+				biggestRow = &WrappedMomentRow{
+					TimestampMS:  tsMS,
+					Model:        analyticsModel,
+					InputTokens:  inputTok,
+					OutputTokens: outputTok,
+					TotalTokens:  totalTok,
+				}
+			}
+
+			lt := time.UnixMilli(tsMS).In(loc)
+			mins := lt.Hour()*60 + lt.Minute()
+			if mins >= 0 && mins < 5*60+30 {
+				if mins > bestNightMins || (mins == bestNightMins && tsMS > bestNightTS) {
+					bestNightMins = mins
+					bestNightTS = tsMS
+					latestNightRow = &WrappedMomentRow{
+						TimestampMS:  tsMS,
+						Model:        analyticsModel,
+						InputTokens:  inputTok,
+						OutputTokens: outputTok,
+						TotalTokens:  totalTok,
+					}
+				}
+			}
+
+			effort.TotalSuccessRequests++
+			if eff := strings.ToLower(strings.TrimSpace(effortRaw)); eff != "" {
+				effort.ObservedRequests++
+				effort.ObservedTokens += totalTok
+				if eff == "high" || eff == "xhigh" || eff == "max" {
+					effort.TopEffortRequests++
+					effort.TopEffortTokens += totalTok
+				}
+			}
+
+			if respModelRaw != "" {
+				reqLower := strings.ToLower(strings.TrimSpace(analyticsModel))
+				actualLower := strings.ToLower(strings.TrimSpace(usageidentity.AnalyticsModel(respModelRaw)))
+				if reqLower != "" && actualLower != "" && reqLower != actualLower {
+					totalSubstituted++
+					substCounts[substPairKey{req: reqLower, actual: actualLower}]++
+				}
+			}
+
+			if hasPeakDay && tsMS >= peakDayStartMS && tsMS < peakDayEndMS {
+				peakDayCalls++
+				if mTrim := strings.TrimSpace(analyticsModel); mTrim != "" {
+					peakDayModelTokens[mTrim] += totalTok
+				}
+				if h := lt.Hour(); h >= 0 && h < 24 {
+					peakDayHourly[h] += max(totalTok, int64(1))
+				}
+				peakDayClients[category]++
+			}
 		}
-		latencyMS = min(latencyMS, toMS-startMS)
-		if latencyMS > maxObservedLatencyMS {
-			maxObservedLatencyMS = latencyMS
-		}
-		sampled++
-		for activeEnds.Len() > 0 && (*activeEnds)[0] <= startMS {
-			heap.Pop(activeEnds)
-		}
-		heap.Push(activeEnds, startMS+latencyMS)
-		if activeEnds.Len() > peak {
-			peak = activeEnds.Len()
-			peakAtMS = startMS
+
+		if latencyMS > 0 {
+			if maxConcurrencySamples > 0 && sampled >= int64(maxConcurrencySamples) {
+				truncated = true
+			} else {
+				cappedLat := min(latencyMS, toMS-tsMS)
+				if cappedLat > maxObservedLatencyMS {
+					maxObservedLatencyMS = cappedLat
+				}
+				sampled++
+				for activeEnds.Len() > 0 && (*activeEnds)[0] <= tsMS {
+					heap.Pop(activeEnds)
+				}
+				heap.Push(activeEnds, tsMS+cappedLat)
+				if activeEnds.Len() > peak {
+					peak = activeEnds.Len()
+					peakAtMS = tsMS
+				}
+			}
 		}
 	}
-	if err := concRows.Err(); err != nil {
-		return WrappedRawHighlights{}, err
-	}
-	result.Concurrency = WrappedConcurrencyResult{
-		Peak:                 peak,
-		PeakAtMS:             peakAtMS,
-		SampledRequests:      sampled,
-		TruncatedByWorkLimit: truncated,
+	if err := rows.Err(); err != nil {
+		return WrappedHighlightsBundle{}, err
 	}
 
-	if bestNightTS > 0 {
-		nightArgs := append(append([]any(nil), baseArgs...), bestNightTS)
-		nightQuery := fmt.Sprintf(`select
-			timestamp_ms,
-			%s,
-			coalesce(input_tokens, 0),
-			coalesce(output_tokens, 0),
-			coalesce(total_tokens, 0)
-		from usage_events
-		where %s and timestamp_ms = ?
-		order by id asc
-		limit 1`, analyticsModelExpr, whereSuccess)
-		var nightRow WrappedMomentRow
-		if err := tx.QueryRowContext(ctx, nightQuery, nightArgs...).Scan(
-			&nightRow.TimestampMS,
-			&nightRow.Model,
-			&nightRow.InputTokens,
-			&nightRow.OutputTokens,
-			&nightRow.TotalTokens,
-		); err == nil {
-			result.LatestNightRequest = &nightRow
-		} else if err != sql.ErrNoRows {
-			return WrappedRawHighlights{}, err
+	bundle.RetainedRequests = retainedRequests
+	if hasFirstRetained {
+		v := firstRetainedMS
+		bundle.FirstRetainedMS = &v
+	}
+
+	if collectClients && len(clientBuckets) > 0 {
+		clients := make([]ClientCategoryAggregate, 0, len(clientBuckets))
+		for _, b := range clientBuckets {
+			if clientPrefixCandidateLimit > 0 && len(b.uaCounts) > 0 {
+				type uaFreq struct {
+					ua  string
+					cnt int64
+				}
+				list := make([]uaFreq, 0, len(b.uaCounts))
+				for ua, cnt := range b.uaCounts {
+					list = append(list, uaFreq{ua: ua, cnt: cnt})
+				}
+				sort.Slice(list, func(i, j int) bool {
+					if list[i].cnt != list[j].cnt {
+						return list[i].cnt > list[j].cnt
+					}
+					return list[i].ua < list[j].ua
+				})
+				limit := min(clientPrefixCandidateLimit, len(list))
+				samples := make([]string, 0, limit)
+				for i := 0; i < limit; i++ {
+					samples = append(samples, list[i].ua)
+				}
+				b.agg.UserAgentSamples = samples
+			}
+			clients = append(clients, b.agg)
+		}
+		sort.Slice(clients, func(i, j int) bool {
+			if clients[i].Calls != clients[j].Calls {
+				return clients[i].Calls > clients[j].Calls
+			}
+			return clients[i].Category < clients[j].Category
+		})
+		bundle.Clients = clients
+	}
+
+	pairs := make([]WrappedSubstitutionPairRow, 0, min(len(substCounts), maxWrappedSubstitutionPairs))
+	if len(substCounts) > 0 {
+		allPairs := make([]WrappedSubstitutionPairRow, 0, len(substCounts))
+		for k, cnt := range substCounts {
+			allPairs = append(allPairs, WrappedSubstitutionPairRow{
+				RequestedModel: k.req,
+				ActualModel:    k.actual,
+				Calls:          cnt,
+			})
+		}
+		sort.Slice(allPairs, func(i, j int) bool {
+			if allPairs[i].Calls != allPairs[j].Calls {
+				return allPairs[i].Calls > allPairs[j].Calls
+			}
+			if allPairs[i].RequestedModel != allPairs[j].RequestedModel {
+				return allPairs[i].RequestedModel < allPairs[j].RequestedModel
+			}
+			return allPairs[i].ActualModel < allPairs[j].ActualModel
+		})
+		if len(allPairs) > maxWrappedSubstitutionPairs {
+			allPairs = allPairs[:maxWrappedSubstitutionPairs]
+		}
+		pairs = allPairs
+	}
+
+	result := WrappedRawHighlights{
+		LongestRequest:        longest,
+		FirstRequest:          firstRow,
+		LatestNightRequest:    latestNightRow,
+		BiggestRequest:        biggestRow,
+		Effort:                effort,
+		TotalSubstitutedCalls: totalSubstituted,
+		SubstitutionPairs:     pairs,
+		Concurrency: WrappedConcurrencyResult{
+			Peak:                 peak,
+			PeakAtMS:             peakAtMS,
+			SampledRequests:      sampled,
+			TruncatedByWorkLimit: truncated,
+		},
+	}
+
+	if hasPeakDay && peakDayCalls > 0 {
+		type modelTok struct {
+			name string
+			tok  int64
+		}
+		mList := make([]modelTok, 0, len(peakDayModelTokens))
+		for mName, tok := range peakDayModelTokens {
+			mList = append(mList, modelTok{name: mName, tok: tok})
+		}
+		sort.Slice(mList, func(i, j int) bool {
+			if mList[i].tok != mList[j].tok {
+				return mList[i].tok > mList[j].tok
+			}
+			return mList[i].name < mList[j].name
+		})
+		topModels := make([]string, 0, 2)
+		for i := 0; i < min(2, len(mList)); i++ {
+			topModels = append(topModels, mList[i].name)
+		}
+
+		bestStart := 0
+		var bestSum int64 = -1
+		for h := 0; h < 24; h++ {
+			sum := peakDayHourly[h]
+			if h+1 < 24 {
+				sum += peakDayHourly[h+1]
+			}
+			if sum > bestSum {
+				bestSum = sum
+				bestStart = h
+			}
+		}
+
+		type catCalls struct {
+			cat   string
+			calls int64
+		}
+		cList := make([]catCalls, 0, len(peakDayClients))
+		for cat, cnt := range peakDayClients {
+			cList = append(cList, catCalls{cat: cat, calls: cnt})
+		}
+		sort.Slice(cList, func(i, j int) bool {
+			if cList[i].calls != cList[j].calls {
+				return cList[i].calls > cList[j].calls
+			}
+			return cList[i].cat < cList[j].cat
+		})
+		topClient := ""
+		for _, c := range cList {
+			if c.cat != "" && c.cat != "other" && c.cat != "unknown" {
+				topClient = c.cat
+				break
+			}
+		}
+		if topClient == "" && len(cList) > 0 {
+			topClient = cList[0].cat
+		}
+
+		bundle.PeakDayClues = &WrappedPeakDayCluesRow{
+			Date:            trimmedPeakDate,
+			TopClient:       topClient,
+			TopModels:       topModels,
+			PeakWindowStart: bestStart,
+			PeakWindowEnd:   min(24, bestStart+2),
+			Calls:           peakDayCalls,
 		}
 	}
 
-	// 5. Bounded 60-second de-identified micro-window overlapping peak concurrency.
-	// Uses an exact lookback bound from maxObservedLatencyMS so requests that
-	// started before winStart and remained in-flight across [winStart, winEnd)
-	// are faithfully included with continues_before / active_at_peak flags.
+	// Bounded 60-second de-identified micro-window overlapping peak concurrency.
 	if peak > 0 && peakAtMS > 0 {
 		winStart := max(fromMS, peakAtMS-15_000)
 		winEnd := min(toMS, winStart+60_000)
@@ -412,6 +631,7 @@ func QueryWrappedRawHighlightsTx(
 			overlapArgs = append(overlapArgs, trimmed)
 		}
 		whereOverlap := strings.Join(overlapConds, " and ")
+		analyticsModelExpr := usageidentity.SQLRequestAnalyticsModelExpression("model", "requested_model")
 
 		const maxBurstScan = 4000
 		const maxBurstTraces = 120
@@ -428,7 +648,7 @@ func QueryWrappedRawHighlightsTx(
 		limit %d`, analyticsModelExpr, whereOverlap, maxBurstScan+1)
 		traceRows, err := tx.QueryContext(ctx, traceQuery, overlapArgs...)
 		if err != nil {
-			return WrappedRawHighlights{}, err
+			return WrappedHighlightsBundle{}, err
 		}
 		defer traceRows.Close()
 
@@ -448,7 +668,7 @@ func QueryWrappedRawHighlightsTx(
 			var modelName string
 			var failedInt int
 			if err := traceRows.Scan(&tsMS, &latMS, &ttftMS, &modelName, &outTok, &failedInt); err != nil {
-				return WrappedRawHighlights{}, err
+				return WrappedHighlightsBundle{}, err
 			}
 			if latMS <= 0 {
 				continue
@@ -492,7 +712,7 @@ func QueryWrappedRawHighlightsTx(
 			}
 		}
 		if err := traceRows.Err(); err != nil {
-			return WrappedRawHighlights{}, err
+			return WrappedHighlightsBundle{}, err
 		}
 
 		// Prioritize true peak-concurrent participants first, then evenly
@@ -536,7 +756,8 @@ func QueryWrappedRawHighlightsTx(
 		}
 	}
 
-	return result, nil
+	bundle.Highlights = result
+	return bundle, nil
 }
 
 // QueryWrappedPeakDayCluesTx extracts privacy-safe memory clues for one local

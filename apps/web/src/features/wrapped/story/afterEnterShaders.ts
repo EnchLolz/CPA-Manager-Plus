@@ -1235,22 +1235,22 @@ export function createTheaterWashMaterial(): THREE.ShaderMaterial {
           * smoothstep(0.08, 0.96, p.y) * 0.42;
         vec3 mode0Col = uColorA * (poolA * 0.22 + curtain * 0.18) + uColorB * (poolB * 0.14);
 
-        // Mode 1: Focused volumetric overhead Amber spotlight cone tracking selected hour (Act 04)
+        // Mode 1: Sculpted obsidian overhead Amber spotlight shaft tracking active hour (Act 04)
         float downDist = clamp(1.02 - p.y, 0.0, 1.0);
-        float coneHalfWidth = 0.025 + downDist * 0.19;
+        float coneHalfWidth = 0.014 + downDist * 0.105;
         float dxCone = abs(p.x - uSpotX);
-        float coneBeam = exp(-pow(dxCone / max(0.02, coneHalfWidth), 2.0) * 1.85)
-          * smoothstep(0.08, 0.56, p.y)
-          * (1.0 - smoothstep(0.92, 1.0, p.y) * 0.35);
-        float floorGlow = exp(-pow((p.x - uSpotX) * 4.2, 2.0))
-          * exp(-pow((p.y - 0.38) * 5.4, 2.0)) * 0.72;
-        vec3 mode1Col = uColorA * (coneBeam * 0.28 + floorGlow * 0.26)
-          + uColorB * exp(-pow((p.y - 0.42) * 3.8, 2.0)) * 0.06;
+        float coneBeam = exp(-pow(dxCone / max(0.014, coneHalfWidth), 2.0) * 2.1)
+          * smoothstep(0.16, 0.62, p.y)
+          * (1.0 - smoothstep(0.9, 1.0, p.y) * 0.45);
+        float floorGlow = exp(-pow((p.x - uSpotX) * 5.4, 2.0))
+          * exp(-pow((p.y - 0.42) * 6.0, 2.0)) * 0.64;
+        vec3 mode1Col = uColorA * (coneBeam * 0.11 + floorGlow * 0.12)
+          + uColorB * exp(-pow((p.y - 0.44) * 5.2, 2.0)) * 0.018;
 
-        // Mode 2: Horizontal ensemble stage wash + vertical conductor glow (Act 05)
-        float band = exp(-pow((p.y - 0.48) * 3.4, 2.0)) * (0.55 + 0.45 * exp(-pow((p.x - uSpotX) * 2.0, 2.0)));
-        float conductor = exp(-pow((p.x - uSpotX) * 9.5, 2.0)) * smoothstep(0.14, 0.86, p.y) * 0.34;
-        vec3 mode2Col = uColorA * (band * 0.20) + uColorB * (conductor * 0.24);
+        // Mode 2: Crisp obsidian stage horizon + razor vertical conductor shaft at peak (Act 05)
+        float band = exp(-pow((p.y - 0.48) * 4.6, 2.0)) * (0.35 + 0.65 * exp(-pow((p.x - uSpotX) * 3.0, 2.0)));
+        float conductor = exp(-pow((p.x - uSpotX) * 14.0, 2.0)) * smoothstep(0.18, 0.84, p.y) * 0.42;
+        vec3 mode2Col = uColorA * (band * 0.055) + uColorB * (conductor * 0.16);
 
         // Mode 3: CPAMP wide soft obsidian dome wash + radial nebula + sapphire-cyan scatter ring (Act 00)
         float down3 = clamp(1.06 - p.y, 0.0, 1.0);
@@ -1350,6 +1350,214 @@ export function createSingularityCoreMaterial(): THREE.ShaderMaterial {
         vec3 col = mix(tint, vec3(0.95, 0.98, 1.0), clamp(core * 0.72 + crossFlare * 0.4 + anamorphic * 0.5, 0.0, 0.92));
         float edgeMask = 1.0 - smoothstep(0.84, 1.0, r);
         float alpha = clamp((core * 0.92 + halo + crossFlare) * edgeMask + anamorphic * (1.0 - smoothstep(0.88, 1.0, abs(p.x))), 0.0, 0.92) * uOpacity;
+        if (alpha <= 0.002) discard;
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+  });
+}
+
+/**
+ * Act 04 (Scheme 1): 3D Silk Horizon Optical Axis Shader.
+ * Pure AdditiveBlending baseline beneath the 24 vertical luminous spires:
+ * razor-fine silk horizon filament, 24 graduated optical ticks, sweeping active-hour
+ * spotlight pool, obsidian mirror sheen below the line, and click shockwave ripple.
+ */
+export function createHorizonAxisMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uTime: { value: 0 },
+      uOpacity: { value: 0 },
+      uActiveU: { value: 0.5 }, // normalized [0..1] x position of active hour along the 24 spires
+      uPeakU: { value: 0.5 },   // normalized [0..1] x position of peak hour
+      uHoverActive: { value: 0 },
+      uPulseWave: { value: 0 },
+      uAudioBass: { value: 0 },
+      uColorBlue: { value: new THREE.Color(0x60a5fa) },
+      uColorCyan: { value: new THREE.Color(0x22d3ee) },
+      uColorAmber: { value: new THREE.Color(0xfbbf24) },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+      uniform float uTime;
+      uniform float uOpacity;
+      uniform float uActiveU;
+      uniform float uPeakU;
+      uniform float uHoverActive;
+      uniform float uPulseWave;
+      uniform float uAudioBass;
+      uniform vec3 uColorBlue;
+      uniform vec3 uColorCyan;
+      uniform vec3 uColorAmber;
+      varying vec2 vUv;
+
+      void main() {
+        if (uOpacity <= 0.002) discard;
+        // Horizontal span maps [0.06, 0.94] -> hour 0..23
+        float u = vUv.x;
+        float y = (vUv.y - 0.5) * 2.0; // -1 below horizon, 0 on horizon line, +1 above
+
+        float edgeX = smoothstep(0.0, 0.055, u) * (1.0 - smoothstep(0.945, 1.0, u));
+        float edgeY = 1.0 - smoothstep(0.76, 1.0, abs(y));
+
+        // 1. Primary silk horizon baseline at y = 0
+        float flow = 0.86 + 0.14 * sin(u * 14.0 - uTime * 1.4);
+        float coreLine = exp(-pow(y / 0.026, 2.0)) * 0.72 * flow;
+        float softHalo = exp(-pow(y / 0.15, 2.0)) * 0.16;
+        // Subtle dark-glass reflection mist below horizon (y < 0)
+        float mirrorFloor = smoothstep(0.04, -0.06, y) * exp(-abs(y) * 2.8) * 0.09;
+
+        // 2. 24 precision optical ticks along [0.06, 0.94]
+        float normU = (u - 0.06) / 0.88;
+        float inSpan = step(0.0, normU) * step(normU, 1.0);
+        float hourCoord = normU * 23.0;
+        float tickDist = abs(fract(hourCoord + 0.5) - 0.5);
+        float tickMask = smoothstep(0.09, 0.02, tickDist) * inSpan;
+        float tickY = smoothstep(-0.22, -0.05, y) * (1.0 - smoothstep(0.02, 0.09, y));
+        float minorTick = tickMask * tickY * 0.36;
+
+        // 3. Sweeping active-hour luminous spotlight on the horizon
+        float activeU = 0.06 + uActiveU * 0.88;
+        float dAct = abs(u - activeU);
+        float activePool = exp(-pow(dAct / 0.072, 2.0)) * exp(-pow(y / 0.14, 2.0)) * (0.48 + uHoverActive * 0.32);
+        float activeNode = exp(-pow(dAct / 0.014, 2.0)) * exp(-pow(y / 0.055, 2.0)) * 0.96;
+
+        // 4. Permanent quiet amber anchor at peak hour
+        float peakU = 0.06 + uPeakU * 0.88;
+        float peakMark = exp(-pow(abs(u - peakU) / 0.022, 2.0)) * exp(-pow(y / 0.09, 2.0)) * 0.44;
+
+        // 5. Outward horizontal sonic shockwave along horizon when locking an hour
+        float pulseWave = 0.0;
+        if (uPulseWave > 0.001 && uPulseWave < 0.999) {
+          float waveDist = abs(dAct - uPulseWave * 0.52);
+          float fade = sin(uPulseWave * 3.1415926) * (1.0 - uPulseWave * 0.35);
+          pulseWave = exp(-pow(waveDist / 0.024, 2.0)) * exp(-pow(y / 0.09, 2.0)) * fade * 0.78;
+        }
+
+        vec3 baseTint = mix(uColorBlue, uColorCyan, 0.42 + 0.25 * u);
+        vec3 col = baseTint * (coreLine * 0.78 + softHalo + mirrorFloor + minorTick);
+        col += mix(uColorCyan, vec3(0.96, 0.98, 1.0), 0.6) * (coreLine * 0.26);
+        col += mix(uColorAmber, vec3(1.0, 0.96, 0.86), 0.36) * (activePool + activeNode + peakMark + pulseWave);
+
+        float alpha = clamp(
+          (coreLine + softHalo + mirrorFloor + minorTick + activePool + activeNode + peakMark + pulseWave)
+          * edgeX * edgeY * (1.0 + uAudioBass * 0.14),
+          0.0,
+          0.95
+        ) * uOpacity;
+        if (alpha <= 0.002) discard;
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+  });
+}
+
+/**
+ * Act 04 (Scheme 1): 3D Vertical Silk-Glass Luminous Spire Shader.
+ * Each of the 24 hours rises vertically from the silk horizon as a tapered
+ * laser-fine filament terminating in a star-core orb (+ diamond flare when active),
+ * with an optional soft obsidian mirror reflection below the horizon (uReflection = 1).
+ */
+export function createSundialNeedleMaterial(colorHex: number, accentHex: number): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uTime: { value: 0 },
+      uOpacity: { value: 0 },
+      uActive: { value: 0 },     // 1 when hovered or locked selected hour
+      uPeak: { value: 0 },       // 1 when this hour is the day's peak hour
+      uIntensity: { value: 0.5 }, // normalized 0..1 volume for this hour
+      uFocus: { value: 1 },      // dimming factor for non-active spires
+      uPulseWave: { value: 0 },
+      uReflection: { value: 0 }, // 1 for soft inverted obsidian mirror reflection below horizon
+      uColorA: { value: new THREE.Color(colorHex) },
+      uColorB: { value: new THREE.Color(accentHex) },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+      uniform float uTime;
+      uniform float uOpacity;
+      uniform float uActive;
+      uniform float uPeak;
+      uniform float uIntensity;
+      uniform float uFocus;
+      uniform float uPulseWave;
+      uniform float uReflection;
+      uniform vec3 uColorA;
+      uniform vec3 uColorB;
+      varying vec2 vUv;
+
+      void main() {
+        if (uOpacity <= 0.002) discard;
+        // x in [-1, 1] across width, y in [0, 1] from horizon root to outer star tip
+        float x = vUv.x * 2.0 - 1.0;
+        float y = vUv.y;
+
+        // Soft edge envelope guarantees zero rectangular quad clipping at any glow level
+        float edgeFade = (1.0 - smoothstep(0.56, 0.98, abs(x)))
+          * smoothstep(0.0, 0.05, y)
+          * (1.0 - smoothstep(0.88, 0.99, y));
+
+        // Laser-fine tapered silk spire from horizon root y=0.02 to star tip y=0.78
+        float tipY = 0.78;
+        float alongMask = smoothstep(0.01, 0.11, y) * (1.0 - smoothstep(tipY, 0.89, y));
+        float widthScale = mix(0.16, 0.075, y) * (1.0 + uActive * 0.34 + uPeak * 0.15) * (1.0 + uReflection * 0.52);
+        float coreBeam = exp(-pow(x / max(0.022, widthScale * 0.32), 2.0)) * alongMask;
+        float silkHalo = exp(-pow(x / max(0.075, widthScale * 1.48), 2.0)) * alongMask * 0.44;
+
+        // Traveling luminous silk pulse along active or peak spires
+        float shimmer = 0.86 + 0.14 * sin(y * 10.0 - uTime * (2.0 + uActive * 2.4 + uPeak * 1.2));
+
+        // Glowing star-core orb at spire tip (suppressed in mirror reflection)
+        vec2 dp = vec2(x * 1.65, (y - tipY) * 2.9);
+        float tipDist = length(dp);
+        float tipSize = mix(0.12, 0.21, uIntensity) * (1.0 + uActive * 0.38 + uPeak * 0.16);
+        float tipCore = exp(-pow(tipDist / max(0.04, tipSize * 0.42), 2.0)) * (1.0 - uReflection * 0.84);
+        float tipHalo = exp(-tipDist / max(0.07, tipSize * 1.35)) * 0.46 * (1.0 - uReflection * 0.74);
+
+        // Crisp 4-point astronomical diamond flare on active or peak upper spire
+        float flareStrength = clamp(uActive * 0.96 + uPeak * 0.40, 0.0, 1.05) * (1.0 - uReflection);
+        float fX = exp(-abs(dp.y) * 22.0) * exp(-abs(dp.x) * 4.2);
+        float fY = exp(-abs(dp.x) * 22.0) * exp(-abs(dp.y) * 4.2);
+        float flare = (fX + fY) * flareStrength * 0.58;
+
+        // Click resonance flash rising along the locked spire
+        float waveBoost = 0.0;
+        if (uPulseWave > 0.001 && uPulseWave < 0.999) {
+          float w = exp(-pow((y - uPulseWave) / 0.15, 2.0)) * sin(uPulseWave * 3.1415926);
+          waveBoost = w * exp(-x * x * 9.0) * 0.74 * (1.0 - uReflection * 0.65);
+        }
+
+        // Reflection fades smoothly into deep obsidian glass as it descends away from horizon
+        float reflAtten = mix(1.0, (1.0 - smoothstep(0.04, 0.85, y)) * 0.42, uReflection);
+
+        vec3 baseTint = mix(uColorA, uColorB, clamp(y * 0.68 + uActive * 0.38 + uPeak * 0.25, 0.0, 1.0));
+        float whiteHot = clamp((coreBeam * (0.48 + uActive * 0.34) + tipCore * 0.86 + flare * 0.5 + waveBoost * 0.4) * (1.0 - uReflection * 0.6), 0.0, 0.94);
+        vec3 col = mix(baseTint, vec3(0.98, 0.99, 1.0), whiteHot);
+
+        float energy = (coreBeam * (0.76 + uIntensity * 0.44) + silkHalo + tipCore * 0.96 + tipHalo * (0.42 + uIntensity * 0.42) + flare + waveBoost) * shimmer * reflAtten;
+        float alpha = clamp(energy * uFocus * edgeFade, 0.0, 0.96) * uOpacity;
         if (alpha <= 0.002) discard;
         gl_FragColor = vec4(col, alpha);
       }

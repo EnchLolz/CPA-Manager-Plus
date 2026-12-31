@@ -118,6 +118,17 @@ export default function AnnualStoryPage() {
   const guessTetherRef = useRef<((anchor: { x: number; y: number; color: string } | null) => void) | null>(null);
   const lastHoverAuditionRef = useRef<{ name: string | null; at: number }>({ name: null, at: 0 });
   const [userSelectedDayHour, setUserSelectedDayHour] = useState<number | null>(null);
+  const [hoveredDayHour, setHoveredDayHour] = useState<number | null>(null);
+  const [sundialPulseNonce, setSundialPulseNonce] = useState(0);
+  const sundialArenaRef = useRef<HTMLDivElement | null>(null);
+  const sundialHitRef = useRef<((x: number, y: number) => number | null) | null>(null);
+  const sundialAnchorRef = useRef<
+    ((payload: {
+      tip: { x: number; y: number; color: string } | null;
+      cardinals: Array<{ hour: number; x: number; y: number }>;
+    } | null) => void) | null
+  >(null);
+  const lastSundialChimeRef = useRef<{ hour: number | null; at: number }>({ hour: null, at: 0 });
   const [showMemoryInput, setShowMemoryInput] = useState(false);
   const [memoryNote, setMemoryNote] = useState('');
   const [climaxEntryNonce, setClimaxEntryNonce] = useState(0);
@@ -182,6 +193,8 @@ export default function AnnualStoryPage() {
     setGuessEnsembleNonce(0);
     setSignaturePlayNonce(0);
     setUserSelectedDayHour(null);
+    setHoveredDayHour(null);
+    setSundialPulseNonce(0);
     setShowMemoryInput(false);
     setMemoryNote('');
     climaxBloomedNonceRef.current = -1;
@@ -263,7 +276,7 @@ export default function AnnualStoryPage() {
           setBloomedNonce(nextNonce);
           scoreRef.current?.triggerClimaxDropNow();
         },
-        reducedMotion ? 350 : 3260
+        reducedMotion ? 300 : 1520
       );
       return () => {
         window.clearTimeout(startTimer);
@@ -380,6 +393,7 @@ export default function AnnualStoryPage() {
       setIsFirstLightInteracting(false);
       setScalePreviewLens(null);
       setGuessHoverModel(null);
+      setHoveredDayHour(null);
       if (clamped > 0) {
         scoreRef.current?.unlockAndStart(AFTER_ENTER_SCENES[clamped].id);
       }
@@ -712,6 +726,11 @@ export default function AnnualStoryPage() {
           soloPulseNonce={soloPulseNonce}
           guessEnsembleNonce={guessEnsembleNonce}
           selectedDayHour={selectedDayHour}
+          hoveredDayHour={hoveredDayHour}
+          sundialPulseNonce={sundialPulseNonce}
+          sundialArenaRef={sundialArenaRef}
+          sundialHitRef={sundialHitRef}
+          sundialAnchorRef={sundialAnchorRef}
           receiptPricingRevealed={showReceiptPricing}
           signaturePlayNonce={signaturePlayNonce}
           sampleAudioEnergy={sampleAudioEnergy}
@@ -978,15 +997,35 @@ export default function AnnualStoryPage() {
             />
           )}
 
-          {/* ACT 04 · REMEMBER THE DAY —《突然认出那一天》 */}
+          {/* ACT 04 · REMEMBER THE DAY — Scheme A: 3D 24-Hour Silk Sundial */}
           {currentScene === 'remember_day' && (
             <PeakDayStageScene
               model={model}
               selectedHour={selectedDayHour}
+              hoveredHour={hoveredDayHour}
               memoryNote={memoryNote}
               showMemoryInput={showMemoryInput}
+              arenaRef={sundialArenaRef}
+              anchorRef={sundialAnchorRef}
+              hitTestSundial={(x, y) => sundialHitRef.current?.(x, y) ?? null}
+              onHoverHour={(hour) => {
+                setHoveredDayHour(hour);
+                if (hour !== null) {
+                  const now = performance.now();
+                  if (
+                    lastSundialChimeRef.current.hour !== hour &&
+                    now - lastSundialChimeRef.current.at > 140
+                  ) {
+                    lastSundialChimeRef.current = { hour, at: now };
+                    scoreRef.current?.playModelHoverHint(hour % 3);
+                  }
+                } else {
+                  lastSundialChimeRef.current.hour = null;
+                }
+              }}
               onSelectHour={(hour) => {
                 setUserSelectedDayHour(hour);
+                setSundialPulseNonce((n) => n + 1);
                 scoreRef.current?.playKeycapUp();
               }}
               onChangeMemoryNote={setMemoryNote}
@@ -1023,7 +1062,8 @@ export default function AnnualStoryPage() {
 
           {/* ACT 06 · THERMAL RECEIPT */}
           {currentScene === 'receipt' && (
-            <section className={`${styles.sceneFrame} ${styles.sceneFrameInteractive}`}>
+            <section className={`${styles.sceneFrame} ${styles.sceneFrameInteractive} ${styles.receiptScene}`}>
+              <span className={styles.kicker}>06 · {t('wrapped_story.scene_06_name')}</span>
               <div className={styles.printerDock}>
                 <div className={styles.printerSlot}>
                   <span className={styles.printerLed} />
@@ -1060,10 +1100,10 @@ export default function AnnualStoryPage() {
                   <hr className={styles.receiptDash} />
                   {model.models.slice(0, 3).map((m, idx) => (
                     <div key={m.name} className={styles.receiptRow}>
-                      <span>
-                        0{idx + 1} {m.name.length > 22 ? `${m.name.slice(0, 21)}…` : m.name}
+                      <span className={styles.receiptModelCell}>
+                        0{idx + 1} {m.name}
                       </span>
-                      <span>{m.share_pct.toFixed(1)}%</span>
+                      <span className={styles.receiptPctCell}>{m.share_pct.toFixed(1)}%</span>
                     </div>
                   ))}
                   {showReceiptPricing && model.pricingAvailable && model.estimatedCostUsd !== null && (
@@ -1095,16 +1135,18 @@ export default function AnnualStoryPage() {
                 </div>
 
                 <div className={styles.receiptActions}>
-                  {model.pricingAvailable && !showReceiptPricing && (
+                  {model.pricingAvailable && (
                     <button
                       type="button"
                       className={styles.ghostBtn}
                       onClick={() => {
-                        setShowReceiptPricing(true);
+                        setShowReceiptPricing((prev) => !prev);
                         scoreRef.current?.playPrinterTick();
                       }}
                     >
-                      {t('wrapped_story.receipt_reveal_price')}
+                      {showReceiptPricing
+                        ? t('wrapped_story.receipt_hide_price')
+                        : t('wrapped_story.receipt_reveal_price')}
                     </button>
                   )}
                   <button
@@ -1125,7 +1167,7 @@ export default function AnnualStoryPage() {
             </section>
           )}
 
-          {/* ACT 07 · IDENTITY KEYCAP */}
+          {/* ACT 07 · IDENTITY HALO */}
           {currentScene === 'identity' && primaryRoleKeys && (
             <section className={`${styles.sceneFrame} ${styles.identityLayout}`}>
               <div className={styles.identityHeader}>
@@ -1151,6 +1193,11 @@ export default function AnnualStoryPage() {
               </div>
 
               <div className={styles.identityFooter}>
+                {customTitle.trim() && (
+                  <div className={styles.engravedPlate} aria-live="polite">
+                    <span>{customTitle.trim()}</span>
+                  </div>
+                )}
                 <div className={styles.keycapControlDock}>
                   {(
                     [
@@ -1169,7 +1216,8 @@ export default function AnnualStoryPage() {
                         scoreRef.current?.playLaserEtch();
                       }}
                     >
-                      {t(key)}
+                      <span className={styles.materialSwatch} data-mat={mat} aria-hidden="true" />
+                      <span>{t(key)}</span>
                     </button>
                   ))}
                   <input
@@ -1213,6 +1261,9 @@ export default function AnnualStoryPage() {
                     ? `“${memoryNote.trim()}”`
                     : t('wrapped_story.finale_headline')}
                 </h1>
+                {customTitle.trim() && (
+                  <span className={styles.engravedKeepsake}>{customTitle.trim()}</span>
+                )}
                 <p className={styles.subStatement}>
                   {t('wrapped_story.finale_summary', {
                     days: model.activeDays,
@@ -1222,45 +1273,47 @@ export default function AnnualStoryPage() {
                 </p>
               </div>
 
-              <div className={styles.finaleDock}>
+              <div className={styles.finaleDockWrap}>
+                <div className={styles.finaleDock}>
+                  <button
+                    type="button"
+                    className={styles.enterPrimaryBtn}
+                    onClick={() => setExportKind('keycap_card')}
+                  >
+                    {t('wrapped_story.finale_collect_keycap')}
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.ghostBtn}
+                    onClick={() => setExportKind('highlight_reel')}
+                  >
+                    ▶ {t('wrapped_story.finale_reel')}
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.ghostBtn}
+                    onClick={() => setExportKind('concert_poster')}
+                  >
+                    {t('wrapped_story.finale_poster')}
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.ghostBtn}
+                    onClick={() => setExportKind('receipt')}
+                  >
+                    {t('wrapped_story.finale_receipt')}
+                  </button>
+                </div>
                 <button
                   type="button"
-                  className={styles.enterPrimaryBtn}
-                  onClick={() => setExportKind('keycap_card')}
-                >
-                  {t('wrapped_story.finale_collect_keycap')}
-                </button>
-                <button
-                  type="button"
-                  className={styles.ghostBtn}
-                  onClick={() => setExportKind('highlight_reel')}
-                >
-                  ▶ {t('wrapped_story.finale_reel')}
-                </button>
-                <button
-                  type="button"
-                  className={styles.ghostBtn}
-                  onClick={() => setExportKind('concert_poster')}
-                >
-                  {t('wrapped_story.finale_poster')}
-                </button>
-                <button
-                  type="button"
-                  className={styles.ghostBtn}
-                  onClick={() => setExportKind('receipt')}
-                >
-                  {t('wrapped_story.finale_receipt')}
-                </button>
-                <button
-                  type="button"
-                  className={styles.ghostBtn}
+                  className={styles.finaleReplayLink}
                   onClick={() => {
                     setGuessedModel(null);
                     setBloomedNonce(-1);
                     goToScene(0);
                   }}
                 >
-                  {t('wrapped_story.finale_replay')}
+                  ↻ {t('wrapped_story.finale_replay')}
                 </button>
               </div>
             </section>
@@ -1302,14 +1355,15 @@ export default function AnnualStoryPage() {
                 {t('wrapped_story.save_this_act')}
               </button>
             )}
-            <button
-              type="button"
-              className={styles.quietBtn}
-              disabled={sceneIndex >= AFTER_ENTER_SCENES.length - 1}
-              onClick={() => goToScene(sceneIndex + 1)}
-            >
-              {t('wrapped_story.next_act')} →
-            </button>
+            {sceneIndex < AFTER_ENTER_SCENES.length - 1 && (
+              <button
+                type="button"
+                className={styles.quietBtn}
+                onClick={() => goToScene(sceneIndex + 1)}
+              >
+                {t('wrapped_story.next_act')} →
+              </button>
+            )}
           </div>
         </footer>
       )}

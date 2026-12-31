@@ -1545,36 +1545,48 @@ func (s *Service) computeWrappedHighlightsTx(ctx context.Context, tx *sql.Tx, wi
 	if err != nil {
 		return nil, err
 	}
-	isTruncated := rawCoverage.RawDeletedEventCount > 0
-	query := `select count(*), min(timestamp_ms) from usage_events where timestamp_ms >= ? and timestamp_ms < ?`
-	args := []any{win.fromMS, win.toMS}
-	if win.apiKeyHash != "" {
-		query += ` and api_key_hash = ?`
-		args = append(args, win.apiKeyHash)
-	}
-	var retainedRequests int64
-	var firstRetained sql.NullInt64
-	if err := tx.QueryRowContext(ctx, query, args...).Scan(&retainedRequests, &firstRetained); err != nil {
-		return nil, err
-	}
-	var retentionStartMS, factRequests *int64
-	if firstRetained.Valid {
-		retentionStartMS = &firstRetained.Int64
-	}
-	if win.apiKeyHash == "" || !isTruncated {
-		total := retainedRequests + rawCoverage.RawDeletedEventCount
-		factRequests = &total
-	}
-	clientFilter := store.AnalyticsFilter{FromMS: win.fromMS, ToMS: win.toMS, IncludeFailed: true}
-	if win.apiKeyHash != "" {
-		clientFilter.APIKeyHashes = []string{win.apiKeyHash}
-	}
-	clientRows, err := usageeventrepo.QueryClientCategoriesTx(ctx, tx, clientFilter, clientCategoryRawPrefixCandidates)
-	if err != nil {
+
+	// Fast covering-index fingerprint (~20ms on multi-GB SQLite) using
+	// idx_usage_events_timestamp (which implicitly includes rowid/id) for
+	// bounded LRU + singleflight caching across repeated story/highlights opens.
+	// Always keyed over the full window so api_key_hash scope never triggers an
+	// extra table scan before the cache lookup.
+	var fpCount, fpMinTS, fpMaxID int64
+	if err := tx.QueryRowContext(
+		ctx,
+		`select count(*), coalesce(min(timestamp_ms), 0), coalesce(max(id), 0) from usage_events where timestamp_ms >= ? and timestamp_ms < ?`,
+		win.fromMS,
+		win.toMS,
+	).Scan(&fpCount, &fpMinTS, &fpMaxID); err != nil {
 		return nil, err
 	}
 
-	rawHighlights, err := usageeventrepo.QueryWrappedRawHighlightsTx(
+	cacheKey := fmt.Sprintf(
+		"highlights|%d|%d|%s|%s|%s|%q|%d|%d|%d|%#v",
+		win.fromMS,
+		win.toMS,
+		win.mode,
+		win.tzName,
+		win.apiKeyHash,
+		peakDayDate,
+		fpCount,
+		fpMinTS,
+		fpMaxID,
+		rawCoverage,
+	)
+
+	cached, err := s.wrappedCache.Do(ctx, cacheKey, func(ctx context.Context) (any, error) {
+		return s.assembleWrappedHighlightsTx(ctx, tx, win, now, peakDayDate, rawCoverage)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return cached.(*WrappedHighlightsResponse), nil
+}
+
+func (s *Service) assembleWrappedHighlightsTx(ctx context.Context, tx *sql.Tx, win resolvedWrappedWindow, now time.Time, peakDayDate string, rawCoverage store.UsageArchiveRawCoverage) (*WrappedHighlightsResponse, error) {
+	isTruncated := rawCoverage.RawDeletedEventCount > 0
+	bundle, err := usageeventrepo.QueryWrappedHighlightsBundleTx(
 		ctx,
 		tx,
 		win.fromMS,
@@ -1582,34 +1594,32 @@ func (s *Service) computeWrappedHighlightsTx(ctx context.Context, tx *sql.Tx, wi
 		win.apiKeyHash,
 		win.loc,
 		maxWrappedConcurrencySamples,
+		clientCategoryRawPrefixCandidates,
+		peakDayDate,
 	)
 	if err != nil {
 		return nil, err
 	}
 
+	retainedRequests := bundle.RetainedRequests
+	retentionStartMS := bundle.FirstRetainedMS
+	var factRequests *int64
+	if win.apiKeyHash == "" || !isTruncated {
+		total := retainedRequests + rawCoverage.RawDeletedEventCount
+		factRequests = &total
+	}
+	clientRows := bundle.Clients
+	rawHighlights := bundle.Highlights
+
 	var peakDayClues *WrappedPeakDayClues
-	if peakDayDate != "" {
-		cluesRow, cluesErr := usageeventrepo.QueryWrappedPeakDayCluesTx(
-			ctx,
-			tx,
-			peakDayDate,
-			win.fromMS,
-			win.toMS,
-			win.apiKeyHash,
-			win.loc,
-		)
-		if cluesErr != nil {
-			return nil, cluesErr
-		}
-		if cluesRow != nil {
-			peakDayClues = &WrappedPeakDayClues{
-				Date:            cluesRow.Date,
-				TopClient:       cluesRow.TopClient,
-				TopModels:       cluesRow.TopModels,
-				PeakWindowStart: cluesRow.PeakWindowStart,
-				PeakWindowEnd:   cluesRow.PeakWindowEnd,
-				Calls:           cluesRow.Calls,
-			}
+	if bundle.PeakDayClues != nil {
+		peakDayClues = &WrappedPeakDayClues{
+			Date:            bundle.PeakDayClues.Date,
+			TopClient:       bundle.PeakDayClues.TopClient,
+			TopModels:       bundle.PeakDayClues.TopModels,
+			PeakWindowStart: bundle.PeakDayClues.PeakWindowStart,
+			PeakWindowEnd:   bundle.PeakDayClues.PeakWindowEnd,
+			Calls:           bundle.PeakDayClues.Calls,
 		}
 	}
 

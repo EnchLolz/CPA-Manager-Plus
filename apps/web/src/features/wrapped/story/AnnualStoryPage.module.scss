@@ -536,9 +536,12 @@
   color: var(--story-ink-secondary);
   font-size: 12px;
   font-weight: 500;
-  padding: 7px 15px;
+  padding: 7px 14px;
   border-radius: 9999px;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   backdrop-filter: blur(16px);
   transition: border-color 180ms ease, color 180ms ease, background-color 180ms ease, transform 180ms ease;
 
@@ -828,9 +831,13 @@
  * ACT 06 · THERMAL PRINTER RECEIPT (Jazz Sync + Tear-Off)
  * ========================================================================== */
 
+.receiptScene {
+  gap: 12px;
+}
+
 .printerDock {
   width: 100%;
-  max-width: 440px;
+  max-width: 432px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -865,19 +872,33 @@
 }
 
 .receiptPaper {
+  position: relative;
   width: 92%;
   background: var(--story-receipt-paper);
   color: var(--story-receipt-ink);
-  padding: 22px 24px 20px;
-  border-radius: 0 0 6px 6px;
+  padding: 20px 24px 24px;
+  border-radius: 0;
   box-shadow: var(--story-receipt-shadow);
   font-family: ui-monospace, SFMono-Regular, Menlo, 'PingFang SC', monospace;
   text-align: left;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
   animation: receiptFeed 780ms cubic-bezier(0.22, 1, 0.36, 1) both;
   transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+
+  &::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -7px;
+    height: 8px;
+    background:
+      linear-gradient(135deg, var(--story-receipt-paper) 50%, transparent 50%) 0 0 / 12px 8px repeat-x,
+      linear-gradient(225deg, var(--story-receipt-paper) 50%, transparent 50%) 0 0 / 12px 8px repeat-x;
+    pointer-events: none;
+  }
 
   &[data-torn='true'] {
     transform: translateY(14px) rotate(-1.4deg);
@@ -917,13 +938,27 @@
 .receiptRow {
   display: flex;
   justify-content: space-between;
-  gap: 10px;
+  align-items: baseline;
+  gap: 12px;
   font-size: 12px;
   line-height: 1.45;
 }
 
+.receiptModelCell {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.receiptPctCell {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
 .receiptRowStrong {
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .receiptStamp {
@@ -954,7 +989,7 @@
   flex-wrap: wrap;
   justify-content: center;
   gap: 10px;
-  margin-top: 14px;
+  margin-top: 18px;
 }
 
 /* ============================================================================
@@ -963,20 +998,24 @@
 
 .identityLayout {
   justify-content: space-between;
-  min-height: min(74dvh, 640px);
+  height: 100%;
+  min-height: min(76dvh, 660px);
+  padding: 2px 0 6px;
 }
 
 .identityHeader {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
 }
 
 .roleTitle {
   margin: 0;
-  font-size: clamp(34px, 5.2vw, 60px);
+  font-size: clamp(32px, 4.6vw, 52px);
   font-weight: 700;
+  line-height: 1.08;
+  letter-spacing: -0.025em;
   color: var(--story-ink);
 }
 
@@ -1034,13 +1073,76 @@
   }
 }
 
+.materialSwatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+
+  &[data-mat='titanium'] {
+    background: var(--story-blue);
+  }
+
+  &[data-mat='amber'] {
+    background: var(--story-amber);
+  }
+
+  &[data-mat='prism'] {
+    background: var(--story-cyan);
+  }
+}
+
+.engravedPlate {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  color: var(--story-accent);
+  padding: 4px 14px;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--story-accent) 42%, transparent);
+  background: var(--story-surface);
+  backdrop-filter: blur(10px);
+}
+
+.engravedKeepsake {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  color: var(--story-accent);
+}
+
+.finaleDockWrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  pointer-events: auto;
+}
+
 .finaleDock {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 12px;
-  margin-top: 10px;
+  gap: 10px;
   pointer-events: auto;
+}
+
+.finaleReplayLink {
+  border: 0;
+  background: transparent;
+  color: var(--story-ink-muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  padding: 4px 10px;
+  cursor: pointer;
+  transition: color 180ms ease;
+
+  &:hover {
+    color: var(--story-ink);
+  }
 }
 
 .ghostBtn {
