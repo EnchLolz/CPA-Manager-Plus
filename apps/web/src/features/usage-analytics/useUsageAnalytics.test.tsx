@@ -1133,10 +1133,52 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
       .reverse()
       .find((call) => call[0].include?.heatmap && call[0].include?.summary)?.[0];
     expect(heatmapCall?.keepPreviousData).toBe(true);
-    expect(heatmapCall?.securityScopeKey).toBe(latestResult?.analyticsSecurityScopeKey);
+    expect(heatmapCall?.securityScopeKey).toBe(JSON.stringify(['', '']));
     expect(latestResult?.heatmapDataStale).toBe(true);
     expect(latestResult?.activeDataStale).toBe(true);
     expect(latestResult?.isTransitioning).toBe(true);
     expect(latestResult?.heatmapLoaded).toBe(true);
+  });
+
+  it('keeps query securityScopeKey stable across interactive multi-key toggles while isolating apiKeyId boundaries', async () => {
+    await mount(['/usage-analytics']);
+    const initialSecurityKey =
+      useMonitoringAnalyticsCubeMock.mock.calls[useMonitoringAnalyticsCubeMock.mock.calls.length - 1]?.[0]
+        .securityScopeKey;
+
+    await act(async () => {
+      latestResult?.setFilters({
+        apiKeyHash: 'hash_prod',
+        apiKeyHashes: ['hash_prod'],
+      });
+      await Promise.resolve();
+    });
+    const oneKeySecurityKey =
+      useMonitoringAnalyticsCubeMock.mock.calls[useMonitoringAnalyticsCubeMock.mock.calls.length - 1]?.[0]
+        .securityScopeKey;
+    expect(oneKeySecurityKey).toBe(initialSecurityKey);
+
+    await act(async () => {
+      latestResult?.setFilters({
+        apiKeyHash: 'hash_prod',
+        apiKeyHashes: ['hash_prod', 'hash_dev'],
+      });
+      await Promise.resolve();
+    });
+    const twoKeySecurityKey =
+      useMonitoringAnalyticsCubeMock.mock.calls[useMonitoringAnalyticsCubeMock.mock.calls.length - 1]?.[0]
+        .securityScopeKey;
+    expect(twoKeySecurityKey).toBe(initialSecurityKey);
+    expect(latestResult?.analyticsSecurityScopeKey).toContain('hash_dev');
+
+    await act(async () => {
+      latestResult?.setFilters({ apiKeyId: 'key-isolated-1' });
+      await Promise.resolve();
+    });
+    const apiKeyIdSecurityKey =
+      useMonitoringAnalyticsCubeMock.mock.calls[useMonitoringAnalyticsCubeMock.mock.calls.length - 1]?.[0]
+        .securityScopeKey;
+    expect(apiKeyIdSecurityKey).not.toBe(initialSecurityKey);
+    expect(apiKeyIdSecurityKey).toContain('key-isolated-1');
   });
 });

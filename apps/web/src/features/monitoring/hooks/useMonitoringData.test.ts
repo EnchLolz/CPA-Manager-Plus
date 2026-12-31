@@ -1102,4 +1102,23 @@ describe('resolveMonitoringPresentationSnapshot', () => {
     expect(result.hasPresentationSnapshot).toBe(true);
     expect(result.usingSnapshotFallback).toBe(false);
   });
+
+  it('retains event rows from lastStableSnapshot when a stripped cached scope is used during transition', () => {
+    const computed = createPresentationSnapshot('computed-transition');
+    const stable = createPresentationSnapshot('stable-all');
+    const strippedCached = withoutMonitoringSnapshotEvents(createPresentationSnapshot('cached-key'));
+    const result = resolveMonitoringPresentationSnapshot({
+      computedSnapshot: computed,
+      scopeKey: 'key-1',
+      dataStale: true,
+      cachedSnapshots: new Map([['key-1', strippedCached]]),
+      lastStableSnapshot: stable,
+    });
+
+    expect(result.hasPresentationSnapshot).toBe(true);
+    expect(result.usingSnapshotFallback).toBe(true);
+    expect(result.snapshot.summary).toBe(strippedCached.summary);
+    expect(result.snapshot.filteredRows).toBe(stable.filteredRows);
+    expect(result.snapshot.eventsTotalCount).toBe(stable.eventsTotalCount);
+  });
 });
