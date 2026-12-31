@@ -123,20 +123,36 @@ func TestAnalyticsClientsGroupingSanitizationAndRetentionTruncation(t *testing.T
 	}
 }
 
-func TestAnalyticsClientsOmitsUnrecognizedPrefixes(t *testing.T) {
+func TestAnalyticsClientsSanitizesStructuralPrefixesAndOmitsUnsafeSamples(t *testing.T) {
 	ctx := t.Context()
 	db := newMonitoringTestStore(t)
 	from := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
-	ev := monitoringEvent("private-agent", from, "gpt-5", "a1", "s1", false, 10, 5, 0, 0, 15, nil)
-	ev.UserAgent = "private-tenant/1.0 private-device"
-	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{ev}); err != nil {
+	ev1 := monitoringEvent("custom-agent", from, "gpt-5", "a1", "s1", false, 10, 5, 0, 0, 15, nil)
+	ev1.UserAgent = "custom-client/1.0 (private-device) Bearer sk-secret-1234567890abcdef"
+	ev2 := monitoringEvent("unsafe-only", from+1000, "gpt-5", "a1", "s1", false, 10, 5, 0, 0, 15, nil)
+	ev2.UserAgent = "Bearer sk-secret-1234567890abcdef alice@example.com"
+	ev3 := monitoringEvent("codex-desktop", from+2000, "gpt-5", "a1", "s1", false, 10, 5, 0, 0, 15, nil)
+	ev3.UserAgent = "Codex Desktop/26.803.41515 (Mac OS 26.5.2; arm64)"
+	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{ev1, ev2, ev3}); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := New(db, false).AnalyticsClients(ctx, AnalyticsClientsRequest{FromMS: from, ToMS: from + cubeHourMS})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Categories) != 1 || resp.Categories[0].Category != "other" || len(resp.Categories[0].RawPrefixes) != 0 {
-		t.Fatalf("categories = %+v, want canonical fallback and no raw prefixes", resp.Categories)
+	if len(resp.Categories) != 2 {
+		t.Fatalf("categories = %+v, want 2 categories", resp.Categories)
+	}
+	byCat := make(map[string]AnalyticsClientCategoryRow, len(resp.Categories))
+	for _, row := range resp.Categories {
+		byCat[row.Category] = row
+	}
+	other := byCat["other"]
+	if other.Calls != 2 || len(other.RawPrefixes) != 1 || other.RawPrefixes[0] != "custom-client/1.0" {
+		t.Fatalf("other category = %+v, want 2 calls and [custom-client/1.0]", other)
+	}
+	codex := byCat["codex-cli"]
+	if codex.Calls != 1 || len(codex.RawPrefixes) != 1 || codex.RawPrefixes[0] != "Codex Desktop/26.803.41515" {
+		t.Fatalf("codex-cli category = %+v, want 1 call and [Codex Desktop/26.803.41515]", codex)
 	}
 }

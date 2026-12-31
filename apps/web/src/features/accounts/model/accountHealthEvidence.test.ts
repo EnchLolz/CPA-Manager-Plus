@@ -6,9 +6,14 @@ import {
   classifyAccountCredentialStatusEvidence,
   classifyAccountQuotaRefreshEvidence,
   classifyAccountRequestEvidence,
+  evaluateAccountQuotaWindowEvidence,
+  filterEligibleAccountQuotaWindows,
+  getAccountAvailabilityQuotaObservedAtMs,
   getAccountRequestCredentialEvidence,
+  getQuotaWindowProgressObservedAtMs,
   hasAccountNonSpendControlQuotaLimitEvidence,
   hasAccountQuotaLimitEvidence,
+  isAccountAvailabilityQuotaCurrent,
   isAccountCredentialStatusProblemCurrent,
   isAccountInspectionAuthenticationFailure,
   isAccountInspectionActionable,
@@ -53,6 +58,7 @@ const makeRow = (overrides: Partial<AccountRow> = {}): AccountRow => {
     createdAtMs: null,
     updatedAtMs: null,
     authenticationAtMs: 0,
+    availabilityBoundaryAtMs: 0,
     rawCredentialStatusSuperseded: false,
     quota: {
       status: 'ok',
@@ -348,7 +354,7 @@ describe('accountHealthEvidence', () => {
   });
 
   it('does not use a pre-reauth success request as current authentication proof', () => {
-    const row = makeRow({ authenticationAtMs: 2_000 });
+    const row = makeRow({ authenticationAtMs: 2_000, availabilityBoundaryAtMs: 2_000 });
     const requestEvidence = resolveAccountRequestHealthEvidence({
       latestRequest: makeRequest({ timestamp_ms: 1_000, failed: false }),
     });
@@ -359,7 +365,7 @@ describe('accountHealthEvidence', () => {
   });
 
   it('accepts a post-reauth success request as current authentication proof', () => {
-    const row = makeRow({ authenticationAtMs: 2_000 });
+    const row = makeRow({ authenticationAtMs: 2_000, availabilityBoundaryAtMs: 2_000 });
     const requestEvidence = resolveAccountRequestHealthEvidence({
       latestRequest: makeRequest({ timestamp_ms: 3_000, failed: false }),
     });
@@ -368,8 +374,112 @@ describe('accountHealthEvidence', () => {
     expect(isAccountRequestCredentialEvidenceCurrent(row, requestEvidence)).toBe(true);
   });
 
+  it('keeps post-boundary success, header quota, and healthy inspection valid when dated auth proof is newer', () => {
+    const row = makeRow({
+      authenticationAtMs: 5_000,
+      availabilityBoundaryAtMs: 1_000,
+      quota: {
+        status: 'ok',
+        remainingPercent: 93,
+        usedPercent: 7,
+        resetLabel: 'later',
+        resetAtMs: null,
+        resetAccuracy: 'unknown',
+        planType: 'pro',
+        source: 'observed-header',
+        observedAtMs: 3_000,
+        observedQuotaAtMs: 3_000,
+      },
+      inspection: {
+        source: 'server',
+        action: 'keep',
+        actionReason: 'healthy',
+        actionStatus: 'success',
+        statusCode: 200,
+        usedPercent: 7,
+        isQuota: false,
+        errorKind: 'inference_healthy',
+        runId: 1,
+        resultId: 1,
+        createdAtMs: 3_000,
+        disabled: false,
+      },
+    });
+    const successAtProof = resolveAccountRequestHealthEvidence({
+      latestRequest: makeRequest({ timestamp_ms: 5_000, failed: false }),
+    });
+    const successBeforeProof = resolveAccountRequestHealthEvidence({
+      latestRequest: makeRequest({ timestamp_ms: 3_000, failed: false }),
+    });
+    const stale401BeforeProof = resolveAccountRequestHealthEvidence({
+      latestRequest: makeRequest({ timestamp_ms: 4_000, failed: true, fail_status_code: 401 }),
+    });
+    const preBoundarySuccess = resolveAccountRequestHealthEvidence({
+      latestRequest: makeRequest({ timestamp_ms: 1_000, failed: false }),
+    });
+
+    expect(isAccountRequestHealthEvidenceCurrent(row, successAtProof)).toBe(true);
+    expect(isAccountRequestCredentialEvidenceCurrent(row, successAtProof)).toBe(true);
+    expect(isAccountRequestHealthEvidenceCurrent(row, successBeforeProof)).toBe(true);
+    expect(isAccountRequestCredentialEvidenceCurrent(row, successBeforeProof)).toBe(true);
+    expect(isAccountRequestHealthEvidenceCurrent(row, stale401BeforeProof)).toBe(false);
+    expect(isAccountRequestCredentialEvidenceCurrent(row, stale401BeforeProof)).toBe(false);
+    expect(isAccountRequestHealthEvidenceCurrent(row, preBoundarySuccess)).toBe(false);
+    expect(getAccountAvailabilityQuotaObservedAtMs(row)).toBe(3_000);
+    expect(isAccountAvailabilityQuotaCurrent(row)).toBe(true);
+    expect(isAccountInspectionHealthyEvidence(row)).toBe(true);
+
+    const unknownQuotaRow = makeRow({
+      authenticationAtMs: 5_000,
+      availabilityBoundaryAtMs: 0,
+      quota: {
+        status: 'unknown',
+        remainingPercent: null,
+        usedPercent: null,
+        resetLabel: '-',
+        resetAtMs: null,
+        resetAccuracy: 'unknown',
+        planType: null,
+        source: 'none',
+      },
+    });
+    expect(isAccountAvailabilityQuotaCurrent(unknownQuotaRow)).toBe(false);
+  });
+
+  it('retires a 401 before dated auth proof without reviving an older pre-401 success and keeps a newer 401 actionable', () => {
+    const row = makeRow({
+      authenticationAtMs: 5_000,
+      availabilityBoundaryAtMs: 1_000,
+    });
+    const retired401AfterSuccess = resolveAccountRequestHealthEvidence({
+      recentRequests: [
+        makeRequest({ timestamp_ms: 4_000, failed: true, fail_status_code: 401 }),
+        makeRequest({ timestamp_ms: 3_000, failed: false }),
+      ],
+    });
+    expect(retired401AfterSuccess).toMatchObject({
+      kind: 'credential_failure',
+      request: { timestamp_ms: 4_000 },
+    });
+    expect(isAccountRequestHealthEvidenceCurrent(row, retired401AfterSuccess)).toBe(false);
+    expect(resolveAccountAuthenticationProblemEvidence(row, retired401AfterSuccess)).toBeNull();
+
+    const newer401AfterProof = resolveAccountRequestHealthEvidence({
+      recentRequests: [
+        makeRequest({ timestamp_ms: 6_000, failed: true, fail_status_code: 401 }),
+        makeRequest({ timestamp_ms: 3_000, failed: false }),
+      ],
+    });
+    expect(isAccountRequestHealthEvidenceCurrent(row, newer401AfterProof)).toBe(true);
+    expect(resolveAccountAuthenticationProblemEvidence(row, newer401AfterProof)).toMatchObject({
+      source: 'request',
+      observedAtMs: 6_000,
+      statusCode: 401,
+    });
+  });
+
   it('retains a pre-reauth quota request as current quota evidence', () => {
-    const row = makeRow({ authenticationAtMs: 2_000 });
+    const row = makeRow({ authenticationAtMs: 2_000, availabilityBoundaryAtMs: 2_000 });
     const requestEvidence = resolveAccountRequestHealthEvidence({
       latestRequest: makeRequest({ timestamp_ms: 1_000, failed: true, fail_status_code: 429 }),
     });
@@ -383,7 +493,7 @@ describe('accountHealthEvidence', () => {
   });
 
   it('keeps new transient failures actionable without reviving an old success request', () => {
-    const row = makeRow({ authenticationAtMs: 2_000 });
+    const row = makeRow({ authenticationAtMs: 2_000, availabilityBoundaryAtMs: 2_000 });
     const requestEvidence = resolveAccountRequestHealthEvidence({
       recentRequests: [
         makeRequest({ timestamp_ms: 3_100, failed: true, fail_status_code: 503 }),
@@ -404,7 +514,7 @@ describe('accountHealthEvidence', () => {
   });
 
   it('keeps a new request 401 actionable when an older success precedes recovery', () => {
-    const row = makeRow({ authenticationAtMs: 2_000 });
+    const row = makeRow({ authenticationAtMs: 2_000, availabilityBoundaryAtMs: 2_000 });
     const requestEvidence = resolveAccountRequestHealthEvidence({
       recentRequests: [
         makeRequest({ timestamp_ms: 3_000, failed: true, fail_status_code: 401 }),
@@ -997,6 +1107,7 @@ describe('accountHealthEvidence', () => {
   it('does not treat healthy inspection evidence from before reauthentication as current', () => {
     const row = makeRow({
       authenticationAtMs: 2_000,
+      availabilityBoundaryAtMs: 2_000,
       inspection: {
         source: 'server',
         action: 'keep',
@@ -1732,5 +1843,140 @@ describe('accountHealthEvidence', () => {
     expect(isAccountQuotaRefreshProblemCurrent(staleQuotaRefreshAuth)).toBe(false);
     expect(isAccountQuotaRefreshProblemCurrent(newerQuotaRefreshAuth)).toBe(true);
     expect(isAccountQuotaRefreshProblemCurrent(undatedQuotaRefreshAuth)).toBe(true);
+  });
+
+  it('evaluates quota window evidence consistently across stale, payg, grouped, scoped, and metadata-only cases', () => {
+    const t1 = Date.parse('2026-12-31T04:00:00Z');
+    const t2 = Date.parse('2026-12-31T05:00:00Z');
+
+    // 0% used (100% remaining) is valid available evidence, not missing data
+    expect(
+      evaluateAccountQuotaWindowEvidence(
+        { provider: 'codex', planType: 'pro', availabilityBoundaryAtMs: t1 },
+        [
+          {
+            key: 'weekly',
+            kind: 'weekly',
+            remainingPercent: 100,
+            usedPercent: 0,
+            modelScope: { kind: 'family', key: 'codex_main', complete: true },
+            observationSource: 'api_query',
+            observedAtMs: t2,
+            quotaProgressObservedAtMs: t2,
+            stale: false,
+            availability: 'active',
+          },
+        ]
+      )
+    ).toMatchObject({
+      state: 'available',
+      observedAtMs: t2,
+      observationSource: 'api_query',
+      low: false,
+    });
+
+    // Codex non-main scoped window alone cannot confirm whole-account availability
+    expect(
+      evaluateAccountQuotaWindowEvidence(
+        { provider: 'codex', planType: 'pro', availabilityBoundaryAtMs: 0 },
+        [
+          {
+            key: 'codex-spark-weekly',
+            kind: 'weekly',
+            remainingPercent: 100,
+            usedPercent: 0,
+            modelScope: { kind: 'models', models: ['gpt-5.3-codex-spark'], complete: true },
+            observationSource: 'response_header',
+            observedAtMs: t2,
+            quotaProgressObservedAtMs: t2,
+            stale: false,
+            availability: 'active',
+          },
+        ]
+      )
+    ).toBeNull();
+
+    // PAYG window with remaining quota covers an exhausted billing window
+    expect(
+      evaluateAccountQuotaWindowEvidence(
+        { provider: 'xai', planType: 'SuperGrok', availabilityBoundaryAtMs: 0 },
+        [
+          {
+            key: 'monthly-billing',
+            kind: 'billing',
+            remainingPercent: 0,
+            usedPercent: 100,
+            observationSource: 'api_query',
+            observedAtMs: t2,
+            quotaProgressObservedAtMs: t2,
+            stale: false,
+            availability: 'active',
+          },
+          {
+            key: 'on-demand',
+            kind: 'payg',
+            remainingPercent: 60,
+            usedPercent: 40,
+            observationSource: 'api_query',
+            observedAtMs: t2,
+            quotaProgressObservedAtMs: t2,
+            stale: false,
+            availability: 'active',
+          },
+        ]
+      )
+    ).toMatchObject({
+      state: 'available',
+      low: false,
+    });
+
+    // Unconfirmed / free xAI plan ignores quota windows
+    expect(
+      filterEligibleAccountQuotaWindows(
+        { provider: 'xai', planType: 'free', availabilityBoundaryAtMs: 0 },
+        [
+          {
+            key: 'weekly',
+            kind: 'weekly',
+            remainingPercent: 90,
+            usedPercent: 10,
+            observationSource: 'api_query',
+            observedAtMs: t2,
+            stale: false,
+            availability: 'active',
+          },
+        ]
+      )
+    ).toEqual([]);
+
+    // Remaining-only window uses quotaObservedAtMs and ignores newer metadata observedAtMs
+    expect(
+      getQuotaWindowProgressObservedAtMs({
+        remainingPercent: 80,
+        usedPercent: null,
+        observedAtMs: t2,
+        quotaObservedAtMs: t1,
+        quotaProgressObservedAtMs: null,
+      })
+    ).toBe(t1);
+    expect(
+      evaluateAccountQuotaWindowEvidence(
+        { provider: 'kimi', planType: null, availabilityBoundaryAtMs: t2 },
+        [
+          {
+            key: 'weekly',
+            kind: 'weekly',
+            remainingPercent: 80,
+            usedPercent: null,
+            observationSource: 'api_query',
+            observedAtMs: t2 + 60_000,
+            quotaObservedAtMs: t1,
+            quotaProgressObservedAtMs: null,
+            stale: false,
+            availability: 'active',
+          },
+        ]
+      )
+    ).toBeNull();
   });
 });

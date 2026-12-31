@@ -201,10 +201,10 @@ func CostForModelCandidatesWithServiceTier(modelNames []string, serviceTier stri
 	return cost
 }
 
-// CostForModelCandidatesWithServiceTierMatched computes the cost like
-// CostForModelCandidatesWithServiceTier and reports whether any candidate or
-// built-in model price matched.
-func CostForModelCandidatesWithServiceTierMatched(modelNames []string, serviceTier string, tokens ModelTokens, prices map[string]model.ModelPrice) (float64, bool) {
+// resolveCandidatePrice picks the behavior model (first non-empty candidate)
+// and the first matching rate entry across explicit PricingModel, candidates,
+// and built-in GPT-5.6 fallbacks.
+func resolveCandidatePrice(modelNames []string, tokens ModelTokens, prices map[string]model.ModelPrice) (string, model.ModelPrice, bool) {
 	seen := map[string]bool{}
 	candidates := make([]string, 0, len(modelNames))
 	for _, modelName := range modelNames {
@@ -221,7 +221,7 @@ func CostForModelCandidatesWithServiceTierMatched(modelNames []string, serviceTi
 	}
 	if pricingModel := strings.TrimSpace(tokens.PricingModel); pricingModel != "" {
 		if price, ok := prices[pricingModel]; ok {
-			return costForPriceWithServiceTier(behaviorModel, serviceTier, tokens, price), true
+			return behaviorModel, price, true
 		}
 	}
 	for _, modelName := range candidates {
@@ -229,16 +229,72 @@ func CostForModelCandidatesWithServiceTierMatched(modelNames []string, serviceTi
 		if !ok {
 			continue
 		}
-		return costForPriceWithServiceTier(behaviorModel, serviceTier, tokens, price), true
+		return behaviorModel, price, true
 	}
 	for _, modelName := range candidates {
 		price, ok := officialGPT56Price(modelName)
 		if !ok {
 			continue
 		}
-		return costForPriceWithServiceTier(behaviorModel, serviceTier, tokens, price), true
+		return behaviorModel, price, true
 	}
-	return 0, false
+	return behaviorModel, model.ModelPrice{}, false
+}
+
+// CostForModelCandidatesWithServiceTierMatched computes the cost like
+// CostForModelCandidatesWithServiceTier and reports whether any candidate or
+// built-in model price matched.
+func CostForModelCandidatesWithServiceTierMatched(modelNames []string, serviceTier string, tokens ModelTokens, prices map[string]model.ModelPrice) (float64, bool) {
+	behaviorModel, price, ok := resolveCandidatePrice(modelNames, tokens, prices)
+	if !ok {
+		return 0, false
+	}
+	return costForPriceWithServiceTier(behaviorModel, serviceTier, tokens, price), true
+}
+
+// CacheNetSavingForModelCandidatesWithServiceTierMatched estimates the net dollar
+// delta between a counterfactual uncached execution (all cache-read and
+// cache-creation tokens billed at standard input prompt rates under the same
+// context band and service tier) and the actual billed cost. Positive values
+// indicate net savings after deducting any cache-creation premium; negative
+// values indicate that cache write surcharges exceeded cache read discounts.
+func CacheNetSavingForModelCandidatesWithServiceTierMatched(modelNames []string, serviceTier string, tokens ModelTokens, prices map[string]model.ModelPrice) (float64, bool) {
+	behaviorModel, price, ok := resolveCandidatePrice(modelNames, tokens, prices)
+	if !ok {
+		return 0, false
+	}
+	cached := maxInt64(tokens.CachedTokens, 0)
+	cacheRead := maxInt64(tokens.CacheReadTokens, 0)
+	cacheCreation := maxInt64(tokens.CacheCreationTokens, 0)
+	if cached == 0 && cacheRead == 0 && cacheCreation == 0 {
+		return 0, true
+	}
+
+	actualCost := costForPriceWithServiceTier(behaviorModel, serviceTier, tokens, price)
+
+	noCacheTokens := tokens
+	noCacheTokens.InputTokens = maxInt64(maxInt64(tokens.InputTokens, 0), cached+cacheRead+cacheCreation)
+	noCacheTokens.CachedTokens = 0
+	noCacheTokens.CacheReadTokens = 0
+	noCacheTokens.CacheCreationTokens = 0
+
+	longCacheTotal := maxInt64(tokens.LongCachedTokens, 0) +
+		maxInt64(tokens.LongCacheReadTokens, 0) +
+		maxInt64(tokens.LongCacheCreationTokens, 0)
+	noCacheTokens.LongInputTokens = maxInt64(maxInt64(tokens.LongInputTokens, 0), longCacheTotal)
+	noCacheTokens.LongCachedTokens = 0
+	noCacheTokens.LongCacheReadTokens = 0
+	noCacheTokens.LongCacheCreationTokens = 0
+
+	noCacheCost := costForPriceWithServiceTier(behaviorModel, serviceTier, noCacheTokens, price)
+	return noCacheCost - actualCost, true
+}
+
+// CacheNetSavingForModelWithServiceTier computes CacheNetSavingForModelCandidatesWithServiceTierMatched
+// for a single model name.
+func CacheNetSavingForModelWithServiceTier(modelName string, serviceTier string, tokens ModelTokens, prices map[string]model.ModelPrice) float64 {
+	saving, _ := CacheNetSavingForModelCandidatesWithServiceTierMatched([]string{modelName}, serviceTier, tokens, prices)
+	return saving
 }
 
 // SumCost folds CostForModel over a slice of (model, tokens) tuples.

@@ -15,6 +15,7 @@ const makeRow = (overrides: Partial<AccountRow>): AccountRow =>
     provider: 'codex',
     authIndex: 'auth-1',
     authenticationAtMs: 0,
+    availabilityBoundaryAtMs: 0,
     rawCredentialStatusSuperseded: false,
     raw: {
       account: 'codex@example.com',

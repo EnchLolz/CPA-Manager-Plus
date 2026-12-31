@@ -83,6 +83,9 @@ const normalizeBoundary = (value: unknown): AccountCredentialEvidenceBoundary | 
     fallbackCooldownAtMs: readTimestamp(record.fallbackCooldownAtMs),
     fallbackCooldownBaselinePending: readBoolean(record.fallbackCooldownBaselinePending),
     authenticationAtMs: readTimestamp(record.authenticationAtMs),
+    ...(readTimestamp(record.availabilityAtMs) > 0
+      ? { availabilityAtMs: readTimestamp(record.availabilityAtMs) }
+      : {}),
     rawStatusAtMs: readTimestamp(record.rawStatusAtMs),
     rawStatusMessages: Array.isArray(record.rawStatusMessages)
       ? record.rawStatusMessages
@@ -153,6 +156,7 @@ const getBoundaryUpdatedAtMs = (boundary: AccountCredentialEvidenceBoundary): nu
     boundary.fallbackActionAtMs,
     boundary.fallbackCooldownAtMs,
     boundary.authenticationAtMs ?? 0,
+    boundary.availabilityAtMs ?? 0,
     boundary.rawStatusAtMs
   );
 

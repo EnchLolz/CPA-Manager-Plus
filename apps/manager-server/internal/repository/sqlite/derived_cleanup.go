@@ -148,6 +148,7 @@ var derivedIndexStatements = []struct {
 	{"idx_usage_events_ts_latency_ttft_cover", "usage_events", `create index if not exists idx_usage_events_ts_latency_ttft_cover on usage_events(timestamp_ms, latency_ms, ttft_ms)`},
 	{"idx_usage_events_failed_ts", "usage_events", `create index if not exists idx_usage_events_failed_ts on usage_events(timestamp_ms, fail_status_code, fail_code) where failed = 1`},
 	{"idx_usage_events_ts_client_cat", "usage_events", `create index if not exists idx_usage_events_ts_client_cat on usage_events(timestamp_ms, client_category)`},
+	{"idx_usage_events_api_key_ts", "usage_events", `create index if not exists idx_usage_events_api_key_ts on usage_events(api_key_hash, timestamp_ms)`},
 	{"idx_usage_events_request_id", "usage_events", `create index if not exists idx_usage_events_request_id on usage_events(request_id)`},
 	{"idx_usage_events_model", "usage_events", `create index if not exists idx_usage_events_model on usage_events(model)`},
 	{"idx_usage_events_auth_index", "usage_events", `create index if not exists idx_usage_events_auth_index on usage_events(auth_index)`},

@@ -33,9 +33,11 @@ import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/i18n';
+import type { PluginListEntry } from '@/types';
 import enLocale from '@/i18n/locales/en.json';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
 import { PluginInstallGateModal } from './components/PluginInstallGateModal';
+import { PluginReinstallConfirmModal } from './components/PluginReinstallConfirmModal';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { PluginsPage } from './PluginsPage';
 
@@ -614,69 +616,121 @@ describe('PluginsPage installed view features', () => {
 
     act(() => {
       deleteItem?.onClick?.();
-      reinstallItem?.onClick?.();
     });
 
-    expect(mocks.showConfirmation).toHaveBeenCalledTimes(2);
+    expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
     expect(mocks.showConfirmation.mock.calls[0]?.[0]?.message).toContain('OAuth & Plugin');
-    expect(mocks.showConfirmation.mock.calls[1]?.[0]?.message).toContain('OAuth & Plugin');
 
-    // A non-official store entry must open the install gate BEFORE deleting the
-    // installed plugin, so a gate decline leaves the plugin in place.
+    // A non-official matched store entry must open the destructive reinstall
+    // modal first (with decoded title) and then the third-party install gate
+    // BEFORE deleting the installed plugin, so a gate decline leaves it intact.
     mocks.showConfirmation.mockClear();
     mocks.deletePlugin.mockClear();
     mocks.storeInstall.mockClear();
-    const nonOfficialStoreEntries: Array<Record<string, unknown>> = [
-      {
-        storeId: 'thirdparty/oauth-plugin',
-        sourceId: 'third-party',
-        sourceName: 'Third Party',
-        sourceUrl: 'https://example.com/source',
-        id: 'oauth-plugin',
-        installed: true,
-        installedVersion: '1.0.0',
-        repository: 'thirdparty/oauth-plugin',
-        name: 'OAuth &amp; Plugin',
-        version: '1.0.0',
-        description: '',
-        author: 'Third Party',
-        installType: 'registry',
-        authRequired: false,
-        authConfigured: false,
-        platforms: [],
-        logo: '',
-        homepage: '',
-        license: '',
-        tags: [],
-        path: '',
-        configured: true,
-        registered: true,
-        enabled: true,
-        effectiveEnabled: true,
-        updateAvailable: false,
+    const nonOfficialStoreEntry: Record<string, unknown> = {
+      storeId: 'thirdparty/oauth-plugin',
+      sourceId: 'third-party',
+      sourceName: 'Third Party',
+      sourceUrl: 'https://example.com/source',
+      id: 'oauth-plugin',
+      installed: true,
+      installedVersion: '1.0.0',
+      installedSourceId: 'third-party',
+      installSourceStatus: 'matched',
+      repository: 'thirdparty/oauth-plugin',
+      name: 'OAuth &amp; Plugin',
+      version: '1.0.0',
+      description: '',
+      author: 'Third Party',
+      installType: 'registry',
+      authRequired: false,
+      authConfigured: false,
+      platforms: [],
+      logo: '',
+      homepage: '',
+      license: '',
+      tags: [],
+      path: '',
+      configured: true,
+      registered: true,
+      enabled: true,
+      effectiveEnabled: true,
+      updateAvailable: false,
+    };
+    const thirdPartyStoreBefore = {
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      sources: [{ id: 'third-party', name: 'Third Party', url: 'https://example.com/source' }],
+      sourceErrors: [],
+      plugins: [nonOfficialStoreEntry],
+    };
+    const thirdPartyStoreAfterDelete = {
+      ...thirdPartyStoreBefore,
+      plugins: [
+        {
+          ...nonOfficialStoreEntry,
+          installed: false,
+          configured: false,
+          registered: false,
+          installSourceStatus: '',
+        },
+      ],
+    };
+    const thirdPartyLocalPlugin = {
+      ...baseInstalledPlugin,
+      metadata: {
+        ...baseInstalledPlugin.metadata,
+        githubRepository: 'https://github.com/thirdparty/oauth-plugin',
       },
-    ];
-    mocks.storeList.mockResolvedValue({ plugins: nonOfficialStoreEntries });
+    };
+    mocks.catalog.plugins = [thirdPartyLocalPlugin];
+    await act(async () => {
+      renderer?.unmount();
+    });
+    await renderInstalled();
+    mocks.storeList
+      .mockResolvedValueOnce(thirdPartyStoreBefore)
+      .mockResolvedValueOnce(thirdPartyStoreBefore)
+      .mockResolvedValueOnce(thirdPartyStoreAfterDelete);
+    mocks.pluginsList
+      .mockResolvedValueOnce({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        plugins: [thirdPartyLocalPlugin],
+      })
+      .mockResolvedValueOnce({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        plugins: [],
+      })
+      .mockResolvedValue({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        plugins: [thirdPartyLocalPlugin],
+      });
 
     const reinstallMenu = renderer!.root
       .findByType(DropdownMenu)
       .props.items.find((item: { key: string }) => item.key === 'reinstall');
-    act(() => {
-      reinstallMenu?.onClick?.();
-    });
-    const confirmCalls = mocks.showConfirmation.mock.calls;
-    const confirmCall = confirmCalls[confirmCalls.length - 1]?.[0];
-    expect(confirmCall).toBeTruthy();
     await act(async () => {
-      await confirmCall?.onConfirm?.();
+      await reinstallMenu?.onClick?.();
       await flushPromises();
     });
-    // The gate modal opened and the installed plugin was NOT deleted yet.
+    const reinstallConfirmModal = renderer!.root.findByType(PluginReinstallConfirmModal);
+    expect(reinstallConfirmModal.props.open).toBe(true);
+    expect(reinstallConfirmModal.props.pluginName).toBe('OAuth & Plugin');
+    expect(reinstallConfirmModal.props.thirdPartyFollowUp).toBe(true);
+
+    // Proceeding from reinstall confirm opens the third-party gate without deleting yet.
+    await act(async () => {
+      await reinstallConfirmModal.props.onConfirm();
+      await flushPromises();
+    });
     expect(mocks.deletePlugin).not.toHaveBeenCalled();
     expect(mocks.storeInstall).not.toHaveBeenCalled();
     expect(renderer!.root.findByType(PluginInstallGateModal).props.open).toBe(true);
-    // Gate confirmation hands off to executeReinstallPlugin, which deletes and
-    // reinstalls the non-official entry.
+    // Gate confirmation hands off to executeReinstallPlugin, which verifies,
+    // deletes, verifies post-delete, and reinstalls with pinned version.
     await act(async () => {
       await renderer!.root.findByType(PluginInstallGateModal).props.onConfirm();
       await flushPromises();
@@ -689,52 +743,110 @@ describe('PluginsPage installed view features', () => {
       'oauth-plugin',
       expect.objectContaining({
         sourceId: 'third-party',
+        version: '1.0.0',
         requestScope: expect.objectContaining({ managementKey: 'secret' }),
       })
     );
 
     // A trusted CPAMP official entry (cpamp source + cpamp-hq repository) must
-    // skip the gate and reinstall directly, matching the Plugin Store page.
+    // skip the gate and reinstall directly after the destructive confirmation.
     mocks.deletePlugin.mockClear();
     mocks.storeInstall.mockClear();
-    mocks.showConfirmation.mockClear();
-    mocks.storeList.mockResolvedValue({
+    mocks.storeList.mockReset();
+    mocks.pluginsList.mockReset();
+    const trustedEntry = {
+      ...nonOfficialStoreEntry,
+      storeId: 'cpamp:oauth-plugin',
+      sourceId: 'cpamp',
+      sourceName: 'CPAMP Plugins Store',
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      isCpamp: true,
+      isCpampRepository: true,
+      installedSourceId: 'cpamp',
+      installSourceStatus: 'matched',
+      repository: 'https://github.com/cpamp-hq/oauth-plugin',
+    };
+    const trustedStoreBefore = {
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      sources: [{ id: 'cpamp', name: 'CPAMP Plugins Store', url: '', isCpamp: true }],
+      sourceErrors: [],
+      plugins: [trustedEntry],
+    };
+    const trustedStoreAfterDelete = {
+      ...trustedStoreBefore,
       plugins: [
         {
-          ...nonOfficialStoreEntries[0],
-          storeId: 'cpamp:oauth-plugin',
-          sourceId: 'cpamp',
-          sourceName: 'CPAMP Plugins Store',
-          sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
-          isCpamp: true,
-          isCpampRepository: true,
-          repository: 'https://github.com/cpamp-hq/oauth-plugin',
+          ...trustedEntry,
+          installed: false,
+          configured: false,
+          registered: false,
+          installSourceStatus: '',
         },
       ],
+    };
+    // Re-mount cleanly so cached storeSnapshot from the third-party test doesn't stick.
+    const trustedLocalPlugin = {
+      ...baseInstalledPlugin,
+      metadata: {
+        ...baseInstalledPlugin.metadata,
+        githubRepository: 'https://github.com/cpamp-hq/oauth-plugin',
+      },
+    };
+    mocks.catalog.plugins = [trustedLocalPlugin];
+    await act(async () => {
+      renderer?.unmount();
     });
+    mocks.storeList
+      .mockResolvedValueOnce(trustedStoreBefore)
+      .mockResolvedValueOnce(trustedStoreBefore)
+      .mockResolvedValueOnce(trustedStoreAfterDelete);
+    mocks.pluginsList
+      .mockResolvedValueOnce({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        plugins: [trustedLocalPlugin],
+      })
+      .mockResolvedValueOnce({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        plugins: [],
+      })
+      .mockResolvedValue({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        plugins: [trustedLocalPlugin],
+      });
+    await renderInstalled();
+
     const trustedReinstallMenu = renderer!.root
       .findByType(DropdownMenu)
       .props.items.find((item: { key: string }) => item.key === 'reinstall');
-    act(() => {
-      trustedReinstallMenu?.onClick?.();
-    });
-    const trustedConfirmCalls = mocks.showConfirmation.mock.calls;
-    const trustedConfirm = trustedConfirmCalls[trustedConfirmCalls.length - 1]?.[0];
-    expect(trustedConfirm).toBeTruthy();
     await act(async () => {
-      await trustedConfirm?.onConfirm?.();
+      await trustedReinstallMenu?.onClick?.();
+      await flushPromises();
+    });
+    const trustedModal = renderer!.root.findByType(PluginReinstallConfirmModal);
+    expect(trustedModal.props.open).toBe(true);
+    expect(trustedModal.props.thirdPartyFollowUp).toBe(false);
+    await act(async () => {
+      await trustedModal.props.onConfirm();
       await flushPromises();
     });
     expect(mocks.deletePlugin).toHaveBeenCalledWith(
       'oauth-plugin',
       expect.objectContaining({ apiBase: 'https://cpa.test', managementKey: 'secret' })
     );
-    expect(mocks.storeInstall).toHaveBeenCalledTimes(1);
+    expect(mocks.storeInstall).toHaveBeenCalledWith(
+      'oauth-plugin',
+      expect.objectContaining({ sourceId: 'cpamp', version: '1.0.0' })
+    );
     expect(renderer!.root.findByType(PluginInstallGateModal).props.open).toBe(false);
     expect(mocks.clearCache).toHaveBeenCalledWith('plugins');
     expect(mocks.clearCache).not.toHaveBeenCalledWith();
 
     // Revocation mid-poll aborts waitForPluginState without throwing or emitting success toast.
+    mocks.noop.mockClear();
     vi.useFakeTimers();
     try {
       mocks.pluginsList.mockResolvedValue({
@@ -1260,5 +1372,658 @@ describe('PluginsPage config editor safety (M4/S7)', () => {
         .findAllByType('input')
         .find((node) => node.props.id === 'plugin-field-client_secret')
     ).toBeUndefined();
+  });
+});
+
+describe('G11-01 PluginsPage source consistency and reinstall safety matrix', () => {
+  let renderer: ReactTestRenderer | undefined;
+
+  const installedPlugin: PluginListEntry = {
+    id: 'multi-source-plugin',
+    path: '/plugins/multi-source-plugin.so',
+    configured: true,
+    registered: true,
+    enabled: true,
+    effectiveEnabled: true,
+    supportsOAuth: false,
+    logo: '',
+    configFields: [],
+    menus: [],
+    metadata: {
+      name: 'Multi Source Plugin',
+      version: '1.0.0',
+      author: 'cpamp-hq',
+      githubRepository: 'https://github.com/cpamp-hq/multi-source-plugin',
+      logo: '',
+      configFields: [],
+    },
+    runtimeGeneration: 2,
+    artifactSha256: 'sha-v1',
+  };
+
+  const matchedEntryA = {
+    storeId: 'cpamp:multi-source-plugin',
+    sourceId: 'cpamp',
+    sourceName: 'CPAMP Plugins Store',
+    sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+    isCpamp: true,
+    isCpampRepository: true,
+    id: 'multi-source-plugin',
+    name: 'Multi Source Plugin',
+    description: '',
+    author: 'cpamp-hq',
+    version: '1.2.0',
+    repository: 'https://github.com/cpamp-hq/multi-source-plugin',
+    installType: 'github-release',
+    authRequired: false,
+    authConfigured: false,
+    platforms: [],
+    logo: '',
+    homepage: '',
+    license: '',
+    tags: [],
+    installed: true,
+    installedVersion: '1.0.0',
+    installedSourceId: 'cpamp',
+    installSourceStatus: 'matched',
+    path: '',
+    configured: true,
+    registered: true,
+    enabled: true,
+    effectiveEnabled: true,
+    updateAvailable: true,
+  };
+
+  const differentEntryB = {
+    ...matchedEntryA,
+    storeId: 'mirror-b:multi-source-plugin',
+    sourceId: 'mirror-b',
+    sourceName: 'Mirror B',
+    sourceUrl: 'https://mirror-b.example/registry.json',
+    isCpamp: false,
+    isCpampRepository: false,
+    author: 'mirror-author',
+    version: '9.9.9',
+    repository: 'https://github.com/mirror-author/multi-source-plugin',
+    installed: true,
+    installedSourceId: 'cpamp',
+    installSourceStatus: 'different',
+  };
+
+  const renderPage = async (pluginOverride: PluginListEntry = installedPlugin) => {
+    mocks.catalog.plugins = [pluginOverride];
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/plugins']}>
+          <PluginsPage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+  };
+
+  const getMenuItem = (key: string) =>
+    (renderer!.root.findByType(DropdownMenu).props.items as Array<{
+      key: string;
+      disabled?: boolean;
+      onClick?: () => void;
+    }>).find((item) => item.key === key)!;
+
+  beforeEach(async () => {
+    await i18n.changeLanguage('en');
+    mocks.authState.apiBase = 'https://cpa.test';
+    mocks.authState.managementKey = 'secret';
+    mocks.authState.connectionStatus = 'connected';
+    mocks.authState.supportsPlugin = true;
+    mocks.catalog.pluginsEnabled = true;
+    mocks.catalog.pluginsDir = 'plugins';
+    mocks.catalog.plugins = [installedPlugin];
+    mocks.catalog.loading = false;
+    mocks.catalog.error = null;
+    mocks.catalog.errorStatus = null;
+    mocks.catalog.catalogRevision = 1;
+    mocks.deletePlugin.mockReset().mockResolvedValue({ status: 'ok', restartRequired: false });
+    mocks.storeList.mockReset();
+    mocks.storeInstall.mockReset().mockResolvedValue({ status: 'ok', restartRequired: false });
+    mocks.pluginsList.mockReset();
+    mocks.noop.mockReset();
+    mocks.showConfirmation.mockReset();
+    mocks.clearCache.mockReset();
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    if (renderer) {
+      await act(async () => {
+        renderer?.unmount();
+      });
+      renderer = undefined;
+    }
+  });
+
+  it('02/03/09: always selects matched A over different B regardless of [B, A] order and even when an unrelated source fails', async () => {
+    const storeBefore = {
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      sources: [
+        { id: 'mirror-b', name: 'Mirror B', url: 'https://mirror-b.example/registry.json' },
+        { id: 'cpamp', name: 'CPAMP Plugins Store', url: '', isCpamp: true },
+      ],
+      sourceErrors: [
+        { sourceId: 'unrelated-source', sourceName: 'Down Source', sourceUrl: '', message: '503' },
+      ],
+      // Deliberately put different B BEFORE matched A!
+      plugins: [differentEntryB, matchedEntryA],
+    };
+    const storeAfterDelete = {
+      ...storeBefore,
+      plugins: [
+        { ...differentEntryB, installed: false, configured: false, registered: false, installSourceStatus: '' },
+        { ...matchedEntryA, installed: false, configured: false, registered: false, installSourceStatus: '' },
+      ],
+    };
+    mocks.storeList
+      .mockResolvedValueOnce(storeBefore)
+      .mockResolvedValueOnce(storeBefore)
+      .mockResolvedValueOnce(storeAfterDelete);
+    const reinstalledPlugin = {
+      ...installedPlugin,
+      metadata: { ...installedPlugin.metadata!, version: '1.2.0' },
+    };
+    mocks.pluginsList
+      .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [installedPlugin] })
+      .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [] })
+      .mockResolvedValue({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [reinstalledPlugin] });
+
+    await renderPage();
+
+    await act(async () => {
+      await getMenuItem('reinstall').onClick?.();
+      await flushPromises();
+    });
+
+    const modal = renderer!.root.findByType(PluginReinstallConfirmModal);
+    expect(modal.props.open).toBe(true);
+    expect(modal.props.targetSourceLabel).toBe(enLocale.plugin_store.cpamp_source_name);
+    expect(modal.props.targetVersion).toBe('v1.2.0');
+
+    const callOrder: string[] = [];
+    mocks.deletePlugin.mockImplementationOnce(async () => {
+      callOrder.push('delete');
+      return { status: 'ok', restartRequired: false };
+    });
+    mocks.storeInstall.mockImplementationOnce(async () => {
+      callOrder.push('install');
+      return { status: 'ok', restartRequired: false };
+    });
+
+    await act(async () => {
+      await modal.props.onConfirm();
+      await flushPromises();
+    });
+
+    expect(callOrder).toEqual(['delete', 'install']);
+    expect(mocks.deletePlugin).toHaveBeenCalledTimes(1);
+    expect(mocks.storeInstall).toHaveBeenCalledTimes(1);
+    expect(mocks.storeInstall).toHaveBeenCalledWith(
+      'multi-source-plugin',
+      expect.objectContaining({ sourceId: 'cpamp', version: '1.2.0' })
+    );
+  });
+
+  it('04/05/06/08: blocks reinstall when multiple matched, only different, unknown, or original source unreachable, while preserving independent delete', async () => {
+    const scenarios = [
+      {
+        name: 'only-different-and-orig-unreachable',
+        store: {
+          pluginsEnabled: true,
+          pluginsDir: 'plugins',
+          sources: [{ id: 'mirror-b', name: 'Mirror B', url: '' }],
+          sourceErrors: [{ sourceId: 'cpamp', sourceName: 'CPAMP', sourceUrl: '', message: 'timeout' }],
+          plugins: [differentEntryB],
+        },
+      },
+      {
+        name: 'multiple-matched',
+        store: {
+          pluginsEnabled: true,
+          pluginsDir: 'plugins',
+          sources: [],
+          sourceErrors: [],
+          plugins: [
+            matchedEntryA,
+            { ...differentEntryB, installSourceStatus: 'matched', installedSourceId: 'mirror-b' },
+          ],
+        },
+      },
+      {
+        name: 'unknown-single-candidate',
+        store: {
+          pluginsEnabled: true,
+          pluginsDir: 'plugins',
+          sources: [],
+          sourceErrors: [],
+          plugins: [{ ...matchedEntryA, installedSourceId: '', installSourceStatus: 'unknown' }],
+        },
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      mocks.storeList.mockReset().mockResolvedValue(scenario.store);
+      mocks.pluginsList.mockReset().mockResolvedValue({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        plugins: [installedPlugin],
+      });
+      mocks.deletePlugin.mockReset().mockResolvedValue({ status: 'ok', restartRequired: false });
+      mocks.storeInstall.mockReset();
+      mocks.showConfirmation.mockReset();
+      mocks.noop.mockReset();
+      if (renderer) {
+        await act(async () => {
+          renderer?.unmount();
+        });
+        renderer = undefined;
+      }
+      await renderPage();
+
+      await act(async () => {
+        await getMenuItem('reinstall').onClick?.();
+        await flushPromises();
+      });
+
+      expect(renderer!.root.findByType(PluginReinstallConfirmModal).props.open).toBe(false);
+      expect(mocks.deletePlugin).not.toHaveBeenCalled();
+      expect(mocks.storeInstall).not.toHaveBeenCalled();
+      expect(mocks.noop).toHaveBeenCalledWith(expect.any(String), 'warning');
+
+      // Independent uninstall remains fully enabled and functional!
+      const deleteItem = getMenuItem('delete');
+      expect(deleteItem.disabled).toBe(false);
+      act(() => {
+        deleteItem.onClick?.();
+      });
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('16: aborts reinstall with zero writes when provenance or version drifts after confirmation opens', async () => {
+    const storeBefore = {
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      sources: [{ id: 'cpamp', name: 'CPAMP Plugins Store', url: '', isCpamp: true }],
+      sourceErrors: [],
+      plugins: [matchedEntryA],
+    };
+    const storeDrifted = {
+      ...storeBefore,
+      plugins: [{ ...matchedEntryA, installSourceStatus: 'different', installedSourceId: 'mirror-b' }],
+    };
+    mocks.storeList
+      .mockResolvedValueOnce(storeBefore)
+      .mockResolvedValueOnce(storeDrifted);
+    mocks.pluginsList.mockResolvedValueOnce({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [installedPlugin],
+    });
+
+    await renderPage();
+    await act(async () => {
+      await getMenuItem('reinstall').onClick?.();
+      await flushPromises();
+    });
+
+    const modal = renderer!.root.findByType(PluginReinstallConfirmModal);
+    expect(modal.props.open).toBe(true);
+
+    await act(async () => {
+      await modal.props.onConfirm();
+      await flushPromises();
+    });
+
+    expect(mocks.deletePlugin).not.toHaveBeenCalled();
+    expect(mocks.storeInstall).not.toHaveBeenCalled();
+    expect(mocks.noop).toHaveBeenCalledWith(
+      enLocale.plugin_store.stale_confirm_provenance_changed,
+      'warning'
+    );
+  });
+
+  it('18/19/20: stops on delete error, delete restartRequired, post-delete leftover, and reports accurate post-delete install failure without switching sources', async () => {
+    const storeBefore = {
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      sources: [{ id: 'cpamp', name: 'CPAMP Plugins Store', url: '', isCpamp: true }],
+      sourceErrors: [],
+      plugins: [matchedEntryA, differentEntryB],
+    };
+    const storeAfterDelete = {
+      ...storeBefore,
+      plugins: [
+        { ...matchedEntryA, installed: false, configured: false, registered: false, installSourceStatus: '' },
+        { ...differentEntryB, installed: false, configured: false, registered: false, installSourceStatus: '' },
+      ],
+    };
+
+    // Case 18: deletePlugin rejects -> 0 storeInstall calls.
+    mocks.storeList.mockResolvedValueOnce(storeBefore).mockResolvedValueOnce(storeBefore);
+    mocks.pluginsList.mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [installedPlugin] });
+    mocks.deletePlugin.mockRejectedValueOnce(new Error('disk busy'));
+    await renderPage();
+    await act(async () => {
+      await getMenuItem('reinstall').onClick?.();
+      await flushPromises();
+    });
+    await act(async () => {
+      await renderer!.root.findByType(PluginReinstallConfirmModal).props.onConfirm();
+      await flushPromises();
+    });
+    expect(mocks.deletePlugin).toHaveBeenCalledTimes(1);
+    expect(mocks.storeInstall).not.toHaveBeenCalled();
+
+    // Case 19: deletePlugin returns restartRequired -> 0 storeInstall calls.
+    mocks.deletePlugin.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: true });
+    mocks.storeInstall.mockReset();
+    mocks.storeList.mockReset().mockResolvedValue(storeBefore);
+    mocks.pluginsList.mockReset().mockResolvedValue({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [installedPlugin] });
+    await act(async () => {
+      await getMenuItem('reinstall').onClick?.();
+      await flushPromises();
+    });
+    await act(async () => {
+      await renderer!.root.findByType(PluginReinstallConfirmModal).props.onConfirm();
+      await flushPromises();
+    });
+    expect(mocks.deletePlugin).toHaveBeenCalledTimes(1);
+    expect(mocks.storeInstall).not.toHaveBeenCalled();
+
+    // Case 20: deletePlugin succeeds, post-delete clean, storeInstall returns structured CPA rejection -> accurate error, 0 fallback source calls.
+    mocks.deletePlugin.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: false });
+    mocks.storeInstall.mockReset().mockRejectedValueOnce(
+      Object.assign(new Error('release download failed'), {
+        status: 502,
+        data: { error: 'plugin_install_failed', message: 'release download failed' },
+      })
+    );
+    mocks.noop.mockReset();
+    mocks.storeList
+      .mockReset()
+      .mockResolvedValueOnce(storeBefore)
+      .mockResolvedValueOnce(storeBefore)
+      .mockResolvedValueOnce(storeAfterDelete);
+    mocks.pluginsList
+      .mockReset()
+      .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [installedPlugin] })
+      .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [] })
+      .mockResolvedValue({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [] });
+
+    await act(async () => {
+      await getMenuItem('reinstall').onClick?.();
+      await flushPromises();
+    });
+    await act(async () => {
+      await renderer!.root.findByType(PluginReinstallConfirmModal).props.onConfirm();
+      await flushPromises();
+    });
+
+    expect(mocks.deletePlugin).toHaveBeenCalledTimes(1);
+    expect(mocks.storeInstall).toHaveBeenCalledTimes(1);
+    expect(mocks.storeInstall).toHaveBeenCalledWith(
+      'multi-source-plugin',
+      expect.objectContaining({ sourceId: 'cpamp', version: '1.2.0' })
+    );
+    expect(mocks.noop).toHaveBeenCalledWith(
+      expect.stringContaining('already deleted'),
+      'error'
+    );
+
+    // Case 20b: storeInstall rejects (e.g. config_save_failed) AFTER binary landed -> reconcile finds local file -> warning (NOT "already deleted")!
+    mocks.deletePlugin.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: false });
+    mocks.storeInstall.mockReset().mockRejectedValueOnce(new Error('config_save_failed'));
+    mocks.noop.mockReset();
+    mocks.storeList
+      .mockReset()
+      .mockResolvedValueOnce(storeBefore)
+      .mockResolvedValueOnce(storeBefore)
+      .mockResolvedValueOnce(storeAfterDelete);
+    mocks.pluginsList
+      .mockReset()
+      .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [installedPlugin] })
+      .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [] })
+      .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [installedPlugin] });
+
+    await act(async () => {
+      await getMenuItem('reinstall').onClick?.();
+      await flushPromises();
+    });
+    await act(async () => {
+      await renderer!.root.findByType(PluginReinstallConfirmModal).props.onConfirm();
+      await flushPromises();
+    });
+
+    expect(mocks.noop).toHaveBeenCalledWith(
+      expect.stringContaining('local plugin files or configuration are currently present'),
+      'warning'
+    );
+    expect(mocks.noop).not.toHaveBeenCalledWith(
+      expect.stringContaining('already deleted'),
+      'error'
+    );
+
+    // Case 20c: transport timeout/lost response (no HTTP status) with empty /plugins read -> stay unknown warning (CPA may still be writing).
+    mocks.deletePlugin.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: false });
+    mocks.storeInstall.mockReset().mockRejectedValueOnce(new Error('network timeout'));
+    mocks.noop.mockReset();
+    mocks.storeList
+      .mockReset()
+      .mockResolvedValueOnce(storeBefore)
+      .mockResolvedValueOnce(storeBefore)
+      .mockResolvedValueOnce(storeAfterDelete);
+    mocks.pluginsList
+      .mockReset()
+      .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [installedPlugin] })
+      .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [] })
+      .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [] });
+
+    await act(async () => {
+      await getMenuItem('reinstall').onClick?.();
+      await flushPromises();
+    });
+    await act(async () => {
+      await renderer!.root.findByType(PluginReinstallConfirmModal).props.onConfirm();
+      await flushPromises();
+    });
+
+    expect(mocks.noop).toHaveBeenCalledWith(
+      expect.stringContaining('local state could not be verified'),
+      'warning'
+    );
+    expect(mocks.noop).not.toHaveBeenCalledWith(
+      expect.stringContaining('already deleted'),
+      'error'
+    );
+
+    // Case 20d: gateway/proxy status-only 502 and 504 with empty /plugins read -> stay unknown warning (CPA may still be writing).
+    for (const gatewayErr of [
+      Object.assign(new Error('upstream management request failed'), {
+        status: 502,
+        data: { error: 'upstream management request failed' },
+      }),
+      Object.assign(new Error('Gateway Timeout'), { status: 504 }),
+    ]) {
+      mocks.deletePlugin.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: false });
+      mocks.storeInstall.mockReset().mockRejectedValueOnce(gatewayErr);
+      mocks.noop.mockReset();
+      mocks.storeList
+        .mockReset()
+        .mockResolvedValueOnce(storeBefore)
+        .mockResolvedValueOnce(storeBefore)
+        .mockResolvedValueOnce(storeAfterDelete);
+      mocks.pluginsList
+        .mockReset()
+        .mockResolvedValueOnce({
+          pluginsEnabled: true,
+          pluginsDir: 'plugins',
+          plugins: [installedPlugin],
+        })
+        .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [] })
+        .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [] });
+
+      await act(async () => {
+        await getMenuItem('reinstall').onClick?.();
+        await flushPromises();
+      });
+      await act(async () => {
+        await renderer!.root.findByType(PluginReinstallConfirmModal).props.onConfirm();
+        await flushPromises();
+      });
+
+      expect(mocks.noop).toHaveBeenCalledWith(
+        expect.stringContaining('local state could not be verified'),
+        'warning'
+      );
+      expect(mocks.noop).not.toHaveBeenCalledWith(
+        expect.stringContaining('already deleted'),
+        'error'
+      );
+    }
+  });
+
+  it('21/22: disables reinstall immediately for disabled plugins and blocks same-tick duplicate submit', async () => {
+    await renderPage({ ...installedPlugin, enabled: false, effectiveEnabled: false });
+    const disabledReinstall = getMenuItem('reinstall');
+    expect(disabledReinstall.disabled).toBe(true);
+    expect(mocks.storeList).not.toHaveBeenCalled();
+    expect(mocks.deletePlugin).not.toHaveBeenCalled();
+    expect(mocks.storeInstall).not.toHaveBeenCalled();
+
+    // Re-render enabled plugin and test same-tick double confirmation submit.
+    await act(async () => {
+      renderer?.unmount();
+    });
+    const storeBefore = {
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      sources: [{ id: 'cpamp', name: 'CPAMP Plugins Store', url: '', isCpamp: true }],
+      sourceErrors: [],
+      plugins: [matchedEntryA],
+    };
+    const storeAfterDelete = {
+      ...storeBefore,
+      plugins: [{ ...matchedEntryA, installed: false, configured: false, registered: false, installSourceStatus: '' }],
+    };
+    mocks.storeList
+      .mockReset()
+      .mockResolvedValueOnce(storeBefore)
+      .mockResolvedValueOnce(storeBefore)
+      .mockResolvedValueOnce(storeAfterDelete);
+    const reinstalledPlugin = {
+      ...installedPlugin,
+      metadata: { ...installedPlugin.metadata!, version: '1.2.0' },
+    };
+    mocks.pluginsList
+      .mockReset()
+      .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [installedPlugin] })
+      .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [] })
+      .mockResolvedValue({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [reinstalledPlugin] });
+
+    await renderPage(installedPlugin);
+    await act(async () => {
+      await getMenuItem('reinstall').onClick?.();
+      await flushPromises();
+    });
+
+    const modal = renderer!.root.findByType(PluginReinstallConfirmModal);
+    await act(async () => {
+      const p1 = modal.props.onConfirm();
+      const p2 = modal.props.onConfirm();
+      await Promise.all([p1, p2]);
+      await flushPromises();
+    });
+    expect(mocks.deletePlugin).toHaveBeenCalledTimes(1);
+    expect(mocks.storeInstall).toHaveBeenCalledTimes(1);
+  });
+
+  it('separates post-delete verify failure, post-install sync failure, and standalone delete local drift', async () => {
+    // 1. Standalone delete aborts if local version changed between confirm open and submit.
+    mocks.pluginsList.mockReset().mockResolvedValueOnce({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [
+        {
+          ...installedPlugin,
+          metadata: { ...installedPlugin.metadata!, version: '2.0.0' },
+        },
+      ],
+    });
+    mocks.showConfirmation.mockReset().mockImplementationOnce(({ onConfirm }) => {
+      void onConfirm?.();
+    });
+
+    await renderPage(installedPlugin);
+    await act(async () => {
+      getMenuItem('delete').onClick?.();
+      await flushPromises();
+    });
+    expect(mocks.deletePlugin).not.toHaveBeenCalled();
+    expect(mocks.noop).toHaveBeenCalledWith(
+      enLocale.plugin_store.stale_confirm_provenance_changed,
+      'warning'
+    );
+
+    // 2. Post-install sync failure after storeInstall succeeds emits warning, NOT "already deleted".
+    mocks.noop.mockReset();
+    mocks.deletePlugin.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: false });
+    mocks.storeInstall.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: false });
+    const storeBefore = {
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      sources: [{ id: 'cpamp', name: 'CPAMP', url: '' }],
+      sourceErrors: [],
+      plugins: [matchedEntryA],
+    };
+    const storeAfterDelete = {
+      ...storeBefore,
+      plugins: [
+        {
+          ...matchedEntryA,
+          installed: false,
+          configured: false,
+          registered: false,
+          installSourceStatus: '',
+        },
+      ],
+    };
+    mocks.storeList
+      .mockReset()
+      .mockResolvedValueOnce(storeBefore)
+      .mockResolvedValueOnce(storeBefore)
+      .mockResolvedValueOnce(storeAfterDelete);
+    mocks.pluginsList
+      .mockReset()
+      .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [installedPlugin] })
+      .mockResolvedValueOnce({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [] })
+      .mockRejectedValue(new Error('network blip after install'));
+    mocks.catalog.ensureLoaded.mockRejectedValueOnce(new Error('network blip after install'));
+
+    await act(async () => {
+      await getMenuItem('reinstall').onClick?.();
+      await flushPromises();
+    });
+    await act(async () => {
+      await renderer!.root.findByType(PluginReinstallConfirmModal).props.onConfirm();
+      await flushPromises();
+    });
+
+    expect(mocks.storeInstall).toHaveBeenCalledTimes(1);
+    expect(mocks.noop).toHaveBeenCalledWith(
+      expect.stringContaining('succeeded, but refreshing plugin status failed'),
+      'warning'
+    );
+    expect(mocks.noop).not.toHaveBeenCalledWith(
+      expect.stringContaining('already deleted'),
+      'error'
+    );
   });
 });

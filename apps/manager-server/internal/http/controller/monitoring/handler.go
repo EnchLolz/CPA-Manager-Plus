@@ -57,6 +57,18 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		h.handleAnalyticsTelemetry(w, r)
 		return
 	}
+	if path == "/v0/management/monitoring/analytics/wrapped/summary" {
+		h.handleAnalyticsWrappedSummary(w, r)
+		return
+	}
+	if path == "/v0/management/monitoring/analytics/wrapped/highlights" {
+		h.handleAnalyticsWrappedHighlights(w, r)
+		return
+	}
+	if path == "/v0/management/monitoring/analytics/wrapped/story" {
+		h.handleAnalyticsWrappedStory(w, r)
+		return
+	}
 	if path != "/v0/management/monitoring/analytics" {
 		response.MethodNotAllowed(w)
 		return
@@ -103,6 +115,27 @@ func (h *Handler) HandleAnalyticsTelemetry(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	h.handleAnalyticsTelemetry(w, r)
+}
+
+func (h *Handler) HandleAnalyticsWrappedSummary(w http.ResponseWriter, r *http.Request) {
+	if !middleware.AuthorizePanel(w, r, h.App.AdminAuthService) {
+		return
+	}
+	h.handleAnalyticsWrappedSummary(w, r)
+}
+
+func (h *Handler) HandleAnalyticsWrappedHighlights(w http.ResponseWriter, r *http.Request) {
+	if !middleware.AuthorizePanel(w, r, h.App.AdminAuthService) {
+		return
+	}
+	h.handleAnalyticsWrappedHighlights(w, r)
+}
+
+func (h *Handler) HandleAnalyticsWrappedStory(w http.ResponseWriter, r *http.Request) {
+	if !middleware.AuthorizePanel(w, r, h.App.AdminAuthService) {
+		return
+	}
+	h.handleAnalyticsWrappedStory(w, r)
 }
 
 func (h *Handler) handleAnalyticsCube(w http.ResponseWriter, r *http.Request) {
@@ -206,6 +239,109 @@ func (h *Handler) handleAnalyticsTelemetry(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	response.JSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) handleAnalyticsWrappedSummary(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		response.MethodNotAllowed(w)
+		return
+	}
+	var req monitoringsvc.WrappedRequest
+	if !decodeStrictAnalyticsJSON(w, r, &req) {
+		return
+	}
+	if err := validateWrappedRequest(req); err != nil {
+		response.Error(w, http.StatusBadRequest, err)
+		return
+	}
+	result, err := h.App.MonitoringService.AnalyticsWrappedSummary(r.Context(), req)
+	if err != nil {
+		writeAnalyticsQueryError(w, err)
+		return
+	}
+	response.JSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) handleAnalyticsWrappedHighlights(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		response.MethodNotAllowed(w)
+		return
+	}
+	var req monitoringsvc.WrappedRequest
+	if !decodeStrictAnalyticsJSON(w, r, &req) {
+		return
+	}
+	if err := validateWrappedRequest(req); err != nil {
+		response.Error(w, http.StatusBadRequest, err)
+		return
+	}
+	result, err := h.App.MonitoringService.AnalyticsWrappedHighlights(r.Context(), req)
+	if err != nil {
+		writeAnalyticsQueryError(w, err)
+		return
+	}
+	response.JSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) handleAnalyticsWrappedStory(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		response.MethodNotAllowed(w)
+		return
+	}
+	var req monitoringsvc.WrappedRequest
+	if !decodeStrictAnalyticsJSON(w, r, &req) {
+		return
+	}
+	if err := validateWrappedRequest(req); err != nil {
+		response.Error(w, http.StatusBadRequest, err)
+		return
+	}
+	result, err := h.App.MonitoringService.AnalyticsWrappedStory(r.Context(), req)
+	if err != nil {
+		writeAnalyticsQueryError(w, err)
+		return
+	}
+	response.JSON(w, http.StatusOK, result)
+}
+
+func validateWrappedRequest(req monitoringsvc.WrappedRequest) error {
+	if err := validateAnalyticsTimezone(req.Timezone); err != nil {
+		return err
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" && (req.FromMS != 0 || req.ToMS != 0) {
+		mode = monitoringsvc.WrappedModeCustom
+	}
+	switch mode {
+	case "", monitoringsvc.WrappedModeCalendarYear:
+		if req.Year != 0 && (req.Year < 2000 || req.Year > 2100) {
+			return errors.New("year must be between 2000 and 2100")
+		}
+	case monitoringsvc.WrappedModeTrailing365D:
+	case monitoringsvc.WrappedModeCustom:
+		if err := validateAnalyticsWindow(req.FromMS, req.ToMS); err != nil {
+			return err
+		}
+	default:
+		return errors.New("mode must be calendar_year, trailing_365d, or custom")
+	}
+	scopeKind := strings.ToLower(strings.TrimSpace(req.Scope.Kind))
+	if len(req.Scope.APIKeyHash) > 256 {
+		return errors.New("scope.api_key_hash exceeds maximum length")
+	}
+	switch scopeKind {
+	case "", monitoringsvc.WrappedScopeInstance:
+	case monitoringsvc.WrappedScopeAPIKey:
+		if strings.TrimSpace(req.Scope.APIKeyHash) == "" {
+			return errors.New("scope.api_key_hash is required when scope.kind is api_key")
+		}
+	default:
+		return errors.New("scope.kind must be instance or api_key")
+	}
+	return nil
 }
 
 func writeAnalyticsQueryError(w http.ResponseWriter, err error) {

@@ -4646,4 +4646,38 @@ describe('getConfirmedApiQueryQuotaSnapshotAtMs', () => {
       ])
     ).toBe(8_200);
   });
+
+  it('preserves quota progress observation timestamp for remaining-only snapshots without letting metadata updates revive stale progress', () => {
+    const quotaAtMs = Date.parse('2026-12-31T04:00:00Z');
+    const metadataAtMs = Date.parse('2026-12-31T05:00:00Z');
+    const merged = mergeAccountQuotaSnapshotWindows(
+      [],
+      [
+        {
+          provider_window_id: 'weekly',
+          window_kind: 'weekly',
+          window_mode: 'fixed',
+          model_scope_kind: 'all',
+          source: 'api_query',
+          observed_at_ms: metadataAtMs,
+          boundary_accuracy: 'exact',
+          duration_seconds: 604_800,
+          remaining_percent: 80,
+          field_sources: {
+            quota: { source: 'api_query', observed_at_ms: quotaAtMs },
+            boundary: { source: 'api_query', observed_at_ms: metadataAtMs },
+          },
+          stale: false,
+          availability: 'active',
+        },
+      ],
+      { provider: 'kimi' }
+    );
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0].remainingPercent).toBe(80);
+    expect(merged[0].observedAtMs).toBe(metadataAtMs);
+    expect(merged[0].quotaProgressObservedAtMs).toBeNull();
+    expect(merged[0].display.quotaObservedAtMs).toBe(quotaAtMs);
+  });
 });
