@@ -1668,11 +1668,12 @@
 }
 
 .scaleRingDigits {
-  font-size: clamp(54px, 7.6vw, 92px);
+  font-size: clamp(46px, 6.8vw, 86px);
   font-weight: 700;
   line-height: 0.98;
   letter-spacing: -0.035em;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   background: var(--story-fl-date-gradient);
   -webkit-background-clip: text;
   background-clip: text;
@@ -2260,6 +2261,8 @@
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 6px 12px;
+  min-width: 0;
+  max-width: 78%;
 }
 
 .sundialFooter {
@@ -2330,6 +2333,8 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .costarIcon {
@@ -2346,6 +2351,10 @@
   font-size: clamp(13px, 1.35vw, 15.5px);
   font-weight: 600;
   color: var(--story-ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .costarNameClient {
@@ -3068,7 +3077,11 @@
   font-weight: 600;
   line-height: 1.28;
   color: var(--story-ink);
-  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 .guessPickCue {

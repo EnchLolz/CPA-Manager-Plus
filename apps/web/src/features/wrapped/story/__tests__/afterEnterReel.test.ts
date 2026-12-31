@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { formatCompactRequests, formatCompactTokens } from '../../model/scenes';
 import zhCN from '@/i18n/locales/zh-CN.json';
 import zhTW from '@/i18n/locales/zh-TW.json';
 import en from '@/i18n/locales/en.json';
@@ -376,5 +377,14 @@ describe('afterEnterReel', () => {
         expect(dict[k].length, `compact UI budget ${loc}.${k}="${dict[k]}"`).toBeLessThanOrEqual(maxLen);
       }
     }
+  });
+
+  it('formats extreme trillion-token and massive-request counts concisely without overflowing cards', () => {
+    expect(formatCompactTokens(8_920_000_000_000, 'zh-CN')).toBe('8.92 万亿');
+    expect(formatCompactTokens(8_920_000_000_000, 'en')).toBe('8.92T');
+    expect(formatCompactTokens(8_920_000_000_000, 'ru')).toBe('8.92T');
+    expect(formatCompactRequests(98_765_432, 'zh-CN')).toBe('9877万');
+    expect(formatCompactRequests(98_765_432, 'en')).toBe('98.8M');
+    expect(formatCompactRequests(420, 'zh-CN')).toBe('420');
   });
 });

@@ -1483,7 +1483,9 @@ export function GuessLeadStageScene({
                           {brand.monogram}
                         </span>
                       )}
-                      <span className={styles.guessModelName}>{cand.model.name}</span>
+                      <span className={styles.guessModelName} title={cand.model.name}>
+                        {cand.model.name}
+                      </span>
                     </span>
 
                     {revealed ? (
@@ -1889,7 +1891,9 @@ export function PeakDayStageScene({
                     {clientBrand?.iconUrl && (
                       <img src={clientBrand.iconUrl} alt="" className={styles.costarIcon} aria-hidden="true" />
                     )}
-                    <span className={styles.costarNameClient}>{peakDayClues.topClientLabel}</span>
+                    <span className={styles.costarNameClient} title={peakDayClues.topClientLabel}>
+                      {peakDayClues.topClientLabel}
+                    </span>
                   </span>
                 </div>
               )}
@@ -1902,7 +1906,9 @@ export function PeakDayStageScene({
                         {brand.iconUrl && (
                           <img src={brand.iconUrl} alt="" className={styles.costarIcon} aria-hidden="true" />
                         )}
-                        <span className={styles.costarNameModel}>{name}</span>
+                        <span className={styles.costarNameModel} title={name}>
+                          {name}
+                        </span>
                       </span>
                     ))}
                   </span>
@@ -2588,8 +2594,10 @@ export function ObsidianLedgerScene({
             <div className={styles.ledgerSection}>
               <div className={styles.ledgerSectionHead}>
                 <span>
-                  {t('wrapped_story.ledger_top_models')} ·{' '}
-                  {t('wrapped_story.ledger_models_sub', { count: model.distinctModels })}
+                  {topModels.length >= 3
+                    ? t('wrapped_story.ledger_top_models')
+                    : t('wrapped_story.ledger_top_models').replace(/\s*Top\s*3/i, '')}{' '}
+                  · {t('wrapped_story.ledger_models_sub', { count: model.distinctModels })}
                 </span>
                 <span>{t('wrapped_story.ledger_share_col')}</span>
               </div>
@@ -3260,7 +3268,15 @@ export function FinaleShareStageScene({
 }: FinaleShareStageSceneProps) {
   const { t } = useTranslation();
   const [mediaMode, setMediaMode] = useState<FinaleMediaMode>('landscape');
+  const [handoffSettled, setHandoffSettled] = useState(!arrivedFromIdentity || reducedMotion);
   const [lightboxOpen, setLightboxOpen] = useState(false);
+
+  // Release the arrival handoff delay once the entrance finishes so format switches never wait 580ms
+  useEffect(() => {
+    if (!arrivedFromIdentity || reducedMotion) return;
+    const timer = window.setTimeout(() => setHandoffSettled(true), 1250);
+    return () => window.clearTimeout(timer);
+  }, [arrivedFromIdentity, reducedMotion]);
   const earnedRoles = useMemo(
     () => [model.primaryRole, ...model.subRoles],
     [model.primaryRole, model.subRoles]
@@ -3475,6 +3491,7 @@ export function FinaleShareStageScene({
 
   const handleSwitchMode = useCallback(
     (next: FinaleMediaMode) => {
+      setHandoffSettled(true);
       if (next !== 'reel' && reelRecording) {
         onCancelReel();
       }
@@ -3541,7 +3558,9 @@ export function FinaleShareStageScene({
     <section
       className={styles.finaleStage}
       data-story-scene="after_enter"
-      data-entry-handoff={arrivedFromIdentity && !reducedMotion ? 'from-identity' : 'direct'}
+      data-entry-handoff={
+        arrivedFromIdentity && !reducedMotion && !handoffSettled ? 'from-identity' : 'direct'
+      }
       data-pass-layout={mediaMode}
       data-material={keycapMaterial}
       data-role-id={selectedRoleId}

@@ -6,7 +6,7 @@ import {
   type KeycapMaterialId,
 } from './storyModel';
 import i18n from '@/i18n';
-import { formatCompactTokens } from '../model/scenes';
+import { formatCompactRequests, formatCompactTokens } from '../model/scenes';
 import { buildSilkCrestTopology } from './silkCrestGeometry';
 import { cpampSymbolColor, resolveClientBrand, resolveModelBrand } from './storyBrandIcons';
 
@@ -664,7 +664,7 @@ export function renderObsidianPassCanvas(
   const data = projectPublicShare(model, opts);
   const theme = getMaterialTheme(data.keycapMaterial);
   const t = i18n.getFixedT(opts.language);
-  const callsCompact = data.totalRequests.toLocaleString(opts.language);
+  const callsCompact = formatCompactRequests(data.totalRequests, opts.language);
 
   if (layout === 'landscape') {
     const W = 1920;

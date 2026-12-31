@@ -35,14 +35,30 @@ export function formatCompactTokens(value: number, language: string): string {
   if (!Number.isFinite(value) || value <= 0) return '0';
   const isZh = language.startsWith('zh');
   if (isZh) {
+    if (value >= 1e12) return `${(value / 1e12).toFixed(value >= 1e13 ? 1 : 2)} 万亿`;
     if (value >= 1e8) return `${(value / 1e8).toFixed(value >= 1e9 ? 1 : 2)} 亿`;
     if (value >= 1e4) return `${(value / 1e4).toFixed(value >= 1e6 ? 0 : 1)} 万`;
     return Math.round(value).toLocaleString();
   }
+  if (value >= 1e12) return `${(value / 1e12).toFixed(2)}T`;
   if (value >= 1e9) return `${(value / 1e9).toFixed(2)}B`;
   if (value >= 1e6) return `${(value / 1e6).toFixed(1)}M`;
   if (value >= 1e3) return `${(value / 1e3).toFixed(1)}K`;
   return Math.round(value).toLocaleString();
+}
+
+export function formatCompactRequests(value: number, language: string): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  const isZh = language.startsWith('zh');
+  if (isZh) {
+    if (value >= 1e8) return `${(value / 1e8).toFixed(value >= 1e9 ? 1 : 2)}亿`;
+    if (value >= 1e4) return `${(value / 1e4).toFixed(value >= 1e6 ? 0 : 1)}万`;
+    return Math.round(value).toLocaleString(language);
+  }
+  if (value >= 1e9) return `${(value / 1e9).toFixed(2)}B`;
+  if (value >= 1e6) return `${(value / 1e6).toFixed(1)}M`;
+  if (value >= 1e4) return `${(value / 1e3).toFixed(1)}K`;
+  return Math.round(value).toLocaleString(language);
 }
 
 export function formatCompactCount(value: number): string {
