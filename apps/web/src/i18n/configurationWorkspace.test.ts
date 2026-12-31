@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import i18n from './index';
+import { referenceText as r } from './configurationReference';
 import { configurationText as c } from './configurationWorkspace';
 
 // The gateway page is one write per page group. These assertions pin the copy
@@ -124,6 +125,92 @@ describe('configuration workspace copy', () => {
       ]) {
         expect(scope).toContain(token);
       }
+    }
+  });
+
+  it('keeps retry, credential cap, cooldown wait, and stream bootstrap semantics consistent across all locales', async () => {
+    const englishReference: Record<string, string> = {};
+    const englishWorkspace: Record<string, string> = {};
+
+    for (const locale of LOCALES) {
+      const { text } = await each(locale);
+
+      for (const key of [
+        'count',
+        'countHelp',
+        'credentials',
+        'credentialsHelp',
+        'interval',
+        'intervalHelp',
+        'bootstrap',
+        'bootstrapHelp',
+      ] as const) {
+        const value = r(key);
+        expect(value.trim().length).toBeGreaterThan(0);
+        if (locale === 'en-US') englishReference[key] = value;
+        else expect(value).not.toBe(englishReference[key]);
+      }
+
+      for (const key of [
+        'retryHelp',
+        'streamingTitle',
+        'streamingHelp',
+        'retryCountMeaning',
+        'retryIntervalMeaning',
+      ] as const) {
+        const value = text(key);
+        expect(value.trim().length).toBeGreaterThan(0);
+        if (locale === 'en-US') englishWorkspace[key] = value;
+        else expect(value).not.toBe(englishWorkspace[key]);
+      }
+
+      // Guard against the old incorrect wording that conflated request-retry
+      // with distinct credential count or claimed 0 disables all retries.
+      expect(r('countHelp')).not.toMatch(
+        /How many different credentials CPA may try for one request|单个请求最多尝试多少个不同凭据|單個請求最多嘗試多少個不同憑證|Сколько разных учётных данных CPA пробует на запрос/i
+      );
+      expect(r('countHelp')).toContain('0');
+      expect(r('credentialsHelp')).toContain('0');
+      expect(r('intervalHelp')).toContain('0');
+      expect(r('bootstrapHelp')).toContain('0');
+      expect(r('bootstrapHelp')).toContain('Home');
+      expect(r('bootstrapHelp')).toMatch(/keepalive|保活心跳/i);
+      expect(r('bootstrapHelp')).not.toMatch(
+        /before the first byte|首字节发出前|首位元組發出前|до отправки первого байта/i
+      );
+      expect(text('streamingHelp')).toMatch(/keepalive|保活/i);
+
+      const accountRetryHint = i18n.t('accounts.config_request_retry_hint');
+      expect(accountRetryHint).toContain('0');
+      expect(accountRetryHint).not.toMatch(
+        /0 disables retries|0\s*表示不重试|0\s*表示不重試|0 отключает повторы/i
+      );
+
+      const dashboardRetryLabel = i18n.t('basic_settings.retry_count_label');
+      expect(dashboardRetryLabel).not.toMatch(/^Retry Count:?$|^重试次数:?$|^重試次數:?$|^Количество повторов:?$/);
+
+      const visualRequestRetryHint = i18n.t(
+        'config_management.visual.sections.network.request_retry_hint'
+      );
+      expect(visualRequestRetryHint).toContain('0');
+      const visualIntervalHint = i18n.t(
+        'config_management.visual.sections.network.max_retry_interval_hint'
+      );
+      expect(visualIntervalHint).toContain('0');
+
+      const visualBootstrapHint = i18n.t('config_management.visual.sections.streaming.bootstrap_hint');
+      expect(visualBootstrapHint).toContain('0');
+      expect(visualBootstrapHint).toContain('Home');
+      expect(visualBootstrapHint).toMatch(/keepalive|保活心跳/i);
+      expect(visualBootstrapHint).not.toMatch(
+        /before the first byte|首字节发出前|首位元組發出前|до отправки первого байта/i
+      );
+
+      const visualMaxCredsHint = i18n.t(
+        'config_management.visual.sections.network.max_retry_credentials_hint'
+      );
+      expect(visualMaxCredsHint).toContain('0');
+      expect(visualMaxCredsHint).not.toMatch(/legacy/i);
     }
   });
 });

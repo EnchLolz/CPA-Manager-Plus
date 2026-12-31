@@ -3,6 +3,7 @@ import type { ReactNode, Ref } from 'react';
 import type * as ReactModule from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import i18n from '../i18n';
+import { referenceText as r } from '../i18n/configurationReference';
 import { configurationText as c } from '../i18n/configurationWorkspace';
 import { gatewayFamilies, gatewayGroups } from './gatewayCatalog';
 import type {
@@ -4287,4 +4288,124 @@ describe('FreshGatewayWorkspace', () => {
     await settle();
     expect(maybeTestId('gateway-family-override-rule-0-toggle')).toBeDefined();
   });
+
+  it.each(['zh-CN', 'en-US'] as const)(
+    'renders accurate retry and streaming bootstrap semantics on real field rows (%s)',
+    async (locale) => {
+      const previousLanguage = i18n.resolvedLanguage;
+      try {
+        await i18n.changeLanguage(locale);
+        const view = buildView();
+        view.fields = view.fields.map((field) => {
+          if (field.path === 'routing.retry.request-retry') return { ...field, value: 0 };
+          if (field.path === 'routing.retry.max-retry-credentials') return { ...field, value: 0 };
+          if (field.path === 'routing.retry.max-retry-interval') return { ...field, value: 0 };
+          if (field.path === 'requests.streaming.bootstrap-retries') return { ...field, value: 0 };
+          return field;
+        });
+
+        const { client, calls } = fakeClient(view);
+        const { onDirtyChange } = await mount(client);
+        await openTab('routing');
+
+        const retryGroup = testId('gateway-group-retry');
+        const retryGroupText = textOf(retryGroup);
+        expect(retryGroupText).toContain(c('retryTitle'));
+        expect(retryGroupText).toContain(c('retryHelp'));
+
+        const countRow = testId('gateway-field-routing.retry.request-retry');
+        expect(textOf(countRow.findByProps({ className: 'field-label-text' }))).toBe(r('count'));
+        const countHelpText = textOf(countRow.findByProps({ className: 'detail field-help' }));
+        expect(countHelpText).toBe(r('countHelp'));
+        expect(countRow.findByType('input').props.value).toBe('0');
+        expect(countRow.props['data-dirty']).toBe('false');
+        expect(countHelpText).not.toMatch(
+          /单个请求最多尝试多少个不同凭据|How many different credentials CPA may try for one request|0\s*表示只发一次|0\s*表示不重试|0\s*disables retries/i
+        );
+
+        const credentialsRow = testId('gateway-field-routing.retry.max-retry-credentials');
+        expect(textOf(credentialsRow.findByProps({ className: 'field-label-text' }))).toBe(
+          r('credentials')
+        );
+        const credentialsHelpText = textOf(
+          credentialsRow.findByProps({ className: 'detail field-help' })
+        );
+        expect(credentialsHelpText).toBe(r('credentialsHelp'));
+        expect(credentialsRow.findByType('input').props.value).toBe('0');
+        expect(credentialsRow.props['data-dirty']).toBe('false');
+
+        const intervalRow = testId('gateway-field-routing.retry.max-retry-interval');
+        expect(textOf(intervalRow.findByProps({ className: 'field-label-text' }))).toBe(
+          r('interval')
+        );
+        const intervalHelpText = textOf(
+          intervalRow.findByProps({ className: 'detail field-help' })
+        );
+        expect(intervalHelpText).toBe(r('intervalHelp'));
+        expect(intervalRow.findByType('input').props.value).toBe('0');
+        expect(intervalRow.props['data-dirty']).toBe('false');
+
+        // Scenario B: limiting max-retry-credentials to 1 while request-retry stays 0
+        await act(async () =>
+          credentialsRow.findByType('input').props.onChange({ target: { value: '1' } })
+        );
+        expect(
+          testId('gateway-field-routing.retry.max-retry-credentials').props['data-dirty']
+        ).toBe('true');
+        expect(testId('gateway-field-routing.retry.request-retry').props['data-dirty']).toBe(
+          'false'
+        );
+        const saveRetry = testId('gateway-group-retry').findAll(
+          (node) => node.type === 'button' && node.props.children === c('groupSave')
+        )[0];
+        await act(async () => saveRetry.props.onClick());
+        await act(async () => {
+          await Promise.resolve();
+        });
+        const writes = calls.filter((call) => call.method === 'post');
+        expect(writes).toHaveLength(1);
+        expect(writes[0].resource).toBe('gateway/config/groups/retry');
+        expect(writes[0].body).toMatchObject({
+          edits: [{ path: 'routing.retry.max-retry-credentials', action: 'set', value: 1 }],
+        });
+        expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+        // Scenario D: streaming bootstrap retries row + group description
+        await openTab('network');
+        const streamingGroup = testId('gateway-group-streaming');
+        expect(textOf(streamingGroup)).toContain(c('streamingTitle'));
+        expect(textOf(streamingGroup)).toContain(c('streamingHelp'));
+        const bootstrapRow = testId('gateway-field-requests.streaming.bootstrap-retries');
+        expect(textOf(bootstrapRow.findByProps({ className: 'field-label-text' }))).toBe(
+          r('bootstrap')
+        );
+        const bootstrapHelpText = textOf(
+          bootstrapRow.findByProps({ className: 'detail field-help' })
+        );
+        expect(bootstrapHelpText).toBe(r('bootstrapHelp'));
+        expect(bootstrapHelpText).not.toMatch(/before the first byte|首字节发出前/i);
+        expect(bootstrapHelpText).toMatch(/keepalive|保活心跳/i);
+        expect(bootstrapRow.findByType('input').props.value).toBe('0');
+        expect(bootstrapRow.props['data-dirty']).toBe('false');
+
+        // Scenario E: search keywords locate retry and streaming bootstrap fields cleanly
+        const searchInput = renderer.root.findByProps({ type: 'search' });
+        await act(async () =>
+          searchInput.props.onChange({
+            target: { value: locale === 'zh-CN' ? '流式数据' : 'deliverable' },
+          })
+        );
+        expect(maybeTestId('gateway-field-requests.streaming.bootstrap-retries')).toBeDefined();
+        await act(async () =>
+          searchInput.props.onChange({
+            target: { value: locale === 'zh-CN' ? '轮次' : 'rounds' },
+          })
+        );
+        expect(maybeTestId('gateway-field-routing.retry.request-retry')).toBeDefined();
+        expect(calls.filter((call) => call.method === 'post')).toHaveLength(1);
+      } finally {
+        if (previousLanguage) await i18n.changeLanguage(previousLanguage);
+      }
+    }
+  );
 });

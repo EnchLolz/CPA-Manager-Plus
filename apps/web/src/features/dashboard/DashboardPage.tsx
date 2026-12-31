@@ -1278,7 +1278,7 @@ function DashboardPageContent({
                 <span className={styles.configLabel}>
                   {t('basic_settings.retry_count_label').replace(/[:：]\s*$/, '')}
                 </span>
-                <span className={styles.configValue}>{config.requestRetry ?? 0}</span>
+                <span className={styles.configValue}>{config.requestRetry ?? '—'}</span>
               </div>
               <div className={styles.configItem}>
                 <span className={styles.configLabel}>{t('basic_settings.ws_auth_enable')}</span>

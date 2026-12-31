@@ -659,6 +659,69 @@ describe('buildAuthFileConfigurationPatch', () => {
       });
     }
   });
+
+  it('distinguishes explicit zero request_retry override from inherited omission and legacy negative values', () => {
+    // Credential A: explicit 0 override takes precedence over legacy alias and is distinct from inherit ('').
+    const explicitZeroRecord = {
+      type: 'codex',
+      request_retry: 0,
+      'request-retry': 2,
+    };
+    const draftA = buildAuthFileConfigurationDraft(explicitZeroRecord, 'codex');
+    expect(draftA.requestRetry).toBe('0');
+    // Clearing A's override writes null (and tombstones legacy alias) to restore inheritance.
+    expect(
+      buildAuthFileConfigurationPatch(explicitZeroRecord, 'codex', draftA, {
+        ...draftA,
+        requestRetry: '',
+      })
+    ).toEqual({
+      errors: {},
+      patch: {
+        request_retry: null,
+        'request-retry': null,
+      },
+    });
+
+    // Credential B1: omitted override inherits global (empty draft string).
+    const omittedRecord = { type: 'codex' };
+    const draftB1 = buildAuthFileConfigurationDraft(omittedRecord, 'codex');
+    expect(draftB1.requestRetry).toBe('');
+
+    // Credential B2: legacy negative override inherits per CPA rules; untouched negative does not block unrelated edits.
+    const legacyNegativeRecord = { type: 'codex', request_retry: -1, note: 'before' };
+    const draftB2 = buildAuthFileConfigurationDraft(legacyNegativeRecord, 'codex');
+    expect(draftB2.requestRetry).toBe('-1');
+    expect(
+      buildAuthFileConfigurationPatch(legacyNegativeRecord, 'codex', draftB2, {
+        ...draftB2,
+        note: 'after',
+      })
+    ).toEqual({
+      errors: {},
+      patch: { note: 'after' },
+    });
+    // Clearing legacy negative writes null cleanly.
+    expect(
+      buildAuthFileConfigurationPatch(legacyNegativeRecord, 'codex', draftB2, {
+        ...draftB2,
+        requestRetry: '',
+      })
+    ).toEqual({
+      errors: {},
+      patch: { request_retry: null },
+    });
+    // Entering a new negative value is rejected without emitting a patch.
+    expect(
+      buildAuthFileConfigurationPatch(omittedRecord, 'codex', draftB1, {
+        ...draftB1,
+        requestRetry: '-2',
+      })
+    ).toEqual({
+      errors: { requestRetry: 'accounts.config_error_request_retry_integer' },
+      patch: {},
+    });
+  });
 });
 
 
