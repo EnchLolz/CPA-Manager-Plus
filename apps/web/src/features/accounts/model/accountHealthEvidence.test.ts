@@ -6,8 +6,11 @@ import {
   classifyAccountCredentialStatusEvidence,
   classifyAccountQuotaRefreshEvidence,
   classifyAccountRequestEvidence,
+  evaluateAccountQuotaWindowEvidence,
+  filterEligibleAccountQuotaWindows,
   getAccountAvailabilityQuotaObservedAtMs,
   getAccountRequestCredentialEvidence,
+  getQuotaWindowProgressObservedAtMs,
   hasAccountNonSpendControlQuotaLimitEvidence,
   hasAccountQuotaLimitEvidence,
   isAccountAvailabilityQuotaCurrent,
@@ -1840,5 +1843,140 @@ describe('accountHealthEvidence', () => {
     expect(isAccountQuotaRefreshProblemCurrent(staleQuotaRefreshAuth)).toBe(false);
     expect(isAccountQuotaRefreshProblemCurrent(newerQuotaRefreshAuth)).toBe(true);
     expect(isAccountQuotaRefreshProblemCurrent(undatedQuotaRefreshAuth)).toBe(true);
+  });
+
+  it('evaluates quota window evidence consistently across stale, payg, grouped, scoped, and metadata-only cases', () => {
+    const t1 = Date.parse('2026-12-31T04:00:00Z');
+    const t2 = Date.parse('2026-12-31T05:00:00Z');
+
+    // 0% used (100% remaining) is valid available evidence, not missing data
+    expect(
+      evaluateAccountQuotaWindowEvidence(
+        { provider: 'codex', planType: 'pro', availabilityBoundaryAtMs: t1 },
+        [
+          {
+            key: 'weekly',
+            kind: 'weekly',
+            remainingPercent: 100,
+            usedPercent: 0,
+            modelScope: { kind: 'family', key: 'codex_main', complete: true },
+            observationSource: 'api_query',
+            observedAtMs: t2,
+            quotaProgressObservedAtMs: t2,
+            stale: false,
+            availability: 'active',
+          },
+        ]
+      )
+    ).toMatchObject({
+      state: 'available',
+      observedAtMs: t2,
+      observationSource: 'api_query',
+      low: false,
+    });
+
+    // Codex non-main scoped window alone cannot confirm whole-account availability
+    expect(
+      evaluateAccountQuotaWindowEvidence(
+        { provider: 'codex', planType: 'pro', availabilityBoundaryAtMs: 0 },
+        [
+          {
+            key: 'codex-spark-weekly',
+            kind: 'weekly',
+            remainingPercent: 100,
+            usedPercent: 0,
+            modelScope: { kind: 'models', models: ['gpt-5.3-codex-spark'], complete: true },
+            observationSource: 'response_header',
+            observedAtMs: t2,
+            quotaProgressObservedAtMs: t2,
+            stale: false,
+            availability: 'active',
+          },
+        ]
+      )
+    ).toBeNull();
+
+    // PAYG window with remaining quota covers an exhausted billing window
+    expect(
+      evaluateAccountQuotaWindowEvidence(
+        { provider: 'xai', planType: 'SuperGrok', availabilityBoundaryAtMs: 0 },
+        [
+          {
+            key: 'monthly-billing',
+            kind: 'billing',
+            remainingPercent: 0,
+            usedPercent: 100,
+            observationSource: 'api_query',
+            observedAtMs: t2,
+            quotaProgressObservedAtMs: t2,
+            stale: false,
+            availability: 'active',
+          },
+          {
+            key: 'on-demand',
+            kind: 'payg',
+            remainingPercent: 60,
+            usedPercent: 40,
+            observationSource: 'api_query',
+            observedAtMs: t2,
+            quotaProgressObservedAtMs: t2,
+            stale: false,
+            availability: 'active',
+          },
+        ]
+      )
+    ).toMatchObject({
+      state: 'available',
+      low: false,
+    });
+
+    // Unconfirmed / free xAI plan ignores quota windows
+    expect(
+      filterEligibleAccountQuotaWindows(
+        { provider: 'xai', planType: 'free', availabilityBoundaryAtMs: 0 },
+        [
+          {
+            key: 'weekly',
+            kind: 'weekly',
+            remainingPercent: 90,
+            usedPercent: 10,
+            observationSource: 'api_query',
+            observedAtMs: t2,
+            stale: false,
+            availability: 'active',
+          },
+        ]
+      )
+    ).toEqual([]);
+
+    // Remaining-only window uses quotaObservedAtMs and ignores newer metadata observedAtMs
+    expect(
+      getQuotaWindowProgressObservedAtMs({
+        remainingPercent: 80,
+        usedPercent: null,
+        observedAtMs: t2,
+        quotaObservedAtMs: t1,
+        quotaProgressObservedAtMs: null,
+      })
+    ).toBe(t1);
+    expect(
+      evaluateAccountQuotaWindowEvidence(
+        { provider: 'kimi', planType: null, availabilityBoundaryAtMs: t2 },
+        [
+          {
+            key: 'weekly',
+            kind: 'weekly',
+            remainingPercent: 80,
+            usedPercent: null,
+            observationSource: 'api_query',
+            observedAtMs: t2 + 60_000,
+            quotaObservedAtMs: t1,
+            quotaProgressObservedAtMs: null,
+            stale: false,
+            availability: 'active',
+          },
+        ]
+      )
+    ).toBeNull();
   });
 });

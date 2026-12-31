@@ -6,6 +6,8 @@ import { CODEX_SPARK_MODEL_ID } from '@/utils/quota/codexQuota';
 import { buildQuotaCredentialIdentity } from '@/utils/quota/credentialScope';
 import {
   hasConfirmedXaiBillingEntitlement,
+  isAuthFileVerifiedAutomaticRefresh,
+  readAuthFileAvailabilityRefreshBoundaryAtMs,
   readAuthFileCredentialRefreshAtMs,
   readAuthFileVerifiedAuthAtMs,
   resolveAccountQuota,
@@ -882,5 +884,132 @@ describe('readAuthFileCredentialRefreshAtMs and readAuthFileVerifiedAuthAtMs', (
     expect(
       readAuthFileVerifiedAuthAtMs({ ...base, refresh_error: { code: 'token_revoked' } })
     ).toBeNull();
+  });
+
+  it('distinguishes CPA v8 verified automatic token renewals from external reauth across second and millisecond precision', () => {
+    const refreshSecMs = Date.parse('2026-12-31T04:30:05Z');
+    const refreshNanoMs = refreshSecMs + 850;
+    const modtimeMs = refreshSecMs + 2_200;
+
+    const adoptedAtMs = Date.parse('2026-12-31T04:10:00Z');
+    const autoRefreshed: AuthFileItem = {
+      name: 'codex-auto.json',
+      type: 'codex',
+      status: 'active',
+      adopted_at: new Date(adoptedAtMs).toISOString(),
+      last_refresh: new Date(refreshNanoMs).toISOString(),
+      modtime: new Date(modtimeMs).toISOString(),
+      renewal_verified: true,
+      last_renewal_verified_at: new Date(refreshSecMs).toISOString(),
+    };
+    expect(isAuthFileVerifiedAutomaticRefresh(autoRefreshed)).toBe(true);
+    expect(readAuthFileAvailabilityRefreshBoundaryAtMs(autoRefreshed)).toBe(0);
+    expect(readAuthFileCredentialRefreshAtMs(autoRefreshed)).toBe(modtimeMs);
+
+    // A refresh in the very next second (even <1000ms after last_renewal_verified_at) is NOT the same renewal
+    const nextSecondRefresh: AuthFileItem = {
+      ...autoRefreshed,
+      last_refresh: new Date(refreshSecMs + 1_050).toISOString(),
+    };
+    expect(isAuthFileVerifiedAutomaticRefresh(nextSecondRefresh)).toBe(false);
+
+    const staleRenewalBeforeReauth: AuthFileItem = {
+      ...autoRefreshed,
+      last_refresh: new Date(refreshSecMs + 10_000).toISOString(),
+    };
+    expect(isAuthFileVerifiedAutomaticRefresh(staleRenewalBeforeReauth)).toBe(false);
+    expect(readAuthFileAvailabilityRefreshBoundaryAtMs(staleRenewalBeforeReauth)).toBe(
+      refreshSecMs + 10_000
+    );
+
+    const unverifiedExternalReauth: AuthFileItem = {
+      name: 'claude-reauth.json',
+      type: 'claude',
+      status: 'active',
+      last_refresh: new Date(refreshNanoMs).toISOString(),
+      renewal_verified: false,
+    };
+    expect(isAuthFileVerifiedAutomaticRefresh(unverifiedExternalReauth)).toBe(false);
+    expect(readAuthFileAvailabilityRefreshBoundaryAtMs(unverifiedExternalReauth)).toBe(
+      refreshNanoMs
+    );
+
+    const failedAutoRefresh: AuthFileItem = {
+      ...autoRefreshed,
+      refresh_error: { code: 'invalid_grant' },
+    };
+    expect(isAuthFileVerifiedAutomaticRefresh(failedAutoRefresh)).toBe(false);
+    expect(readAuthFileAvailabilityRefreshBoundaryAtMs(failedAutoRefresh)).toBe(modtimeMs);
+
+    // Intermediate external replacement (T0 old last_refresh < T2 adopted_at with matching modtime, unverified)
+    const oldRefreshMs = Date.parse('2026-12-31T02:00:00Z');
+    const replacedAtMs = Date.parse('2026-12-31T04:00:00Z');
+    const externallyReplacedWithOldRefresh: AuthFileItem = {
+      name: 'codex-external-replace.json',
+      type: 'codex',
+      status: 'active',
+      last_refresh: new Date(oldRefreshMs).toISOString(),
+      adopted_at: new Date(replacedAtMs).toISOString(),
+      modtime: new Date(replacedAtMs).toISOString(),
+      renewal_verified: false,
+    };
+    expect(isAuthFileVerifiedAutomaticRefresh(externallyReplacedWithOldRefresh)).toBe(false);
+    expect(readAuthFileAvailabilityRefreshBoundaryAtMs(externallyReplacedWithOldRefresh)).toBe(
+      replacedAtMs
+    );
+
+    // Normal CPA restart of an untouched file keeps old modtime behind boot-time adopted_at
+    // even if runtime updated_at later advances.
+    const restartedUnchangedFile: AuthFileItem = {
+      name: 'codex-cpa-restart.json',
+      type: 'codex',
+      status: 'active',
+      last_refresh: new Date(oldRefreshMs).toISOString(),
+      modtime: new Date(oldRefreshMs + 500).toISOString(),
+      updated_at: new Date(replacedAtMs + 5_000).toISOString(),
+      adopted_at: new Date(replacedAtMs).toISOString(),
+      renewal_verified: false,
+    };
+    expect(readAuthFileAvailabilityRefreshBoundaryAtMs(restartedUnchangedFile)).toBe(
+      oldRefreshMs + 500
+    );
+
+    // First verified automatic renewal after a CPA restart: CPA stamps AdoptedAt = now
+    // alongside LastRenewalVerifiedAt = now and LastRefreshedAt = now on an unchanged disk file.
+    const firstRenewalAfterRestart: AuthFileItem = {
+      name: 'codex-first-renewal-after-restart.json',
+      type: 'codex',
+      status: 'active',
+      adopted_at: new Date(refreshSecMs).toISOString(),
+      last_refresh: new Date(refreshNanoMs).toISOString(),
+      modtime: new Date(modtimeMs).toISOString(),
+      updated_at: new Date(modtimeMs).toISOString(),
+      renewal_verified: true,
+      last_renewal_verified_at: new Date(refreshSecMs).toISOString(),
+    };
+    expect(isAuthFileVerifiedAutomaticRefresh(firstRenewalAfterRestart)).toBe(true);
+    expect(readAuthFileAvailabilityRefreshBoundaryAtMs(firstRenewalAfterRestart)).toBe(0);
+    expect(readAuthFileCredentialRefreshAtMs(firstRenewalAfterRestart)).toBe(modtimeMs);
+
+    // Second verified automatic renewal after CPA restart: CPA preserves AdoptedAt = T3
+    // while advancing last_refresh, last_renewal_verified_at, and modtime to T4.
+    const secondRefreshSecMs = Date.parse('2026-12-31T05:30:05Z');
+    const secondRefreshNanoMs = secondRefreshSecMs + 400;
+    const secondRenewalAfterRestart: AuthFileItem = {
+      name: 'codex-second-renewal-after-restart.json',
+      type: 'codex',
+      status: 'active',
+      adopted_at: new Date(refreshSecMs).toISOString(),
+      last_refresh: new Date(secondRefreshNanoMs).toISOString(),
+      modtime: new Date(secondRefreshNanoMs + 300).toISOString(),
+      updated_at: new Date(secondRefreshNanoMs + 300).toISOString(),
+      renewal_verified: true,
+      last_renewal_verified_at: new Date(secondRefreshSecMs).toISOString(),
+    };
+    expect(isAuthFileVerifiedAutomaticRefresh(secondRenewalAfterRestart)).toBe(true);
+    expect(readAuthFileAvailabilityRefreshBoundaryAtMs(secondRenewalAfterRestart)).toBe(0);
+    expect(readAuthFileCredentialRefreshAtMs(secondRenewalAfterRestart)).toBe(
+      secondRefreshNanoMs + 300
+    );
   });
 });

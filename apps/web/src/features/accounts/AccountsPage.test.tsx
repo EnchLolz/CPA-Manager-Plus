@@ -32630,7 +32630,427 @@ describe('AccountsPage replacement flows', () => {
       expect(getAccountCardText(renderer, keyPreRefresh)).toContain('accounts.health_raw');
       expect(getAccountCardText(renderer, keyPreRefresh)).not.toContain('accounts.health_available');
 
+      // Verify top metrics match list presentation (1 available, 1 unconfirmed)
+      const metricsSection = renderer.root.findByProps({ 'aria-label': 'accounts.metrics_label' });
+      const metricValueByLabel = (label: string): string => {
+        const card = metricsSection
+          .findAll((node) => node.props?.label === label && typeof node.props?.value === 'string')[0];
+        if (!card) throw new Error(`Metric card not found: ${label}`);
+        return card.props.value;
+      };
+      expect(metricValueByLabel('accounts.metric_available')).toBe('1');
+      expect(metricValueByLabel('accounts.metric_unconfirmed')).toBe('1');
+
+      // Verify status filter "available" finds freshSnapshotSeat and hides preRefreshSnapshotSeat
+      const statusSelect = renderer.root
+        .findAllByType(Select)
+        .find((node) => node.props.ariaLabel === 'accounts.status_filter');
+      if (!statusSelect) throw new Error('Accounts status filter not found');
+
+      await act(async () => {
+        statusSelect.props.onChange('available');
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(
+        renderer.root.findAllByProps({ 'data-account-card': keyFresh })
+      ).toHaveLength(1);
+      expect(
+        renderer.root.findAllByProps({ 'data-account-card': keyPreRefresh })
+      ).toHaveLength(0);
+
+      // Verify status filter "unconfirmed" finds preRefreshSnapshotSeat and hides freshSnapshotSeat
+      await act(async () => {
+        statusSelect.props.onChange('unconfirmed');
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(
+        renderer.root.findAllByProps({ 'data-account-card': keyFresh })
+      ).toHaveLength(0);
+      expect(
+        renderer.root.findAllByProps({ 'data-account-card': keyPreRefresh })
+      ).toHaveLength(1);
+
       await act(async () => renderer.unmount());
+    });
+
+    it('keeps active accounts available across CPA v8 automatic token refresh (including healthy inspection and non-Codex providers) while still clearing older 401 failures', async () => {
+      const older401AtMs = Date.parse('2026-12-31T03:00:00Z');
+      const healthyAtMs = Date.parse('2026-12-31T04:00:00Z');
+      const autoRefreshSecMs = Date.parse('2026-12-31T04:30:05Z');
+      const autoRefreshNanoMs = autoRefreshSecMs + 750;
+
+      const codexHealthyInspSeat: AuthFileItem = {
+        name: 'codex-auto-refresh-insp.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'insp@example.com',
+        account: 'insp@example.com',
+        account_id: 'ws-insp-auto',
+        auth_index: 'auth-insp-auto',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+        last_refresh: new Date(autoRefreshNanoMs).toISOString(),
+        renewal_verified: true,
+        last_renewal_verified_at: new Date(autoRefreshSecMs).toISOString(),
+      };
+      const metaRequestSeat: AuthFileItem = {
+        name: 'meta-auto-refresh.json',
+        type: 'meta',
+        provider: 'meta',
+        email: 'meta@example.com',
+        account: 'meta@example.com',
+        auth_index: 'auth-meta-auto',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+        last_refresh: new Date(autoRefreshNanoMs).toISOString(),
+        renewal_verified: true,
+        last_renewal_verified_at: new Date(autoRefreshSecMs).toISOString(),
+      };
+      const recoveredFrom401Seat: AuthFileItem = {
+        name: 'codex-auto-refresh-recovered.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'recovered@example.com',
+        account: 'recovered@example.com',
+        account_id: 'ws-recovered-auto',
+        auth_index: 'auth-recovered-auto',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+        last_refresh: new Date(autoRefreshNanoMs).toISOString(),
+        renewal_verified: true,
+        last_renewal_verified_at: new Date(autoRefreshSecMs).toISOString(),
+      };
+
+      const keyInsp = getAuthFileSelectionKey(codexHealthyInspSeat);
+      const keyMeta = getAuthFileSelectionKey(metaRequestSeat);
+      const keyRecovered = getAuthFileSelectionKey(recoveredFrom401Seat);
+
+      mocks.files = [codexHealthyInspSeat, metaRequestSeat, recoveredFrom401Seat];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: true,
+      };
+      mocks.getHeaderSnapshots.mockResolvedValue({
+        generated_at_ms: autoRefreshNanoMs,
+        from_ms: 0,
+        to_ms: autoRefreshNanoMs,
+        items: [],
+      });
+      mocks.getAccountHistory.mockResolvedValue(
+        makeAccountHistoryResponse([
+          {
+            row_key: keyMeta,
+            account_key: 'meta@example.com',
+            matched: true,
+            total_requests: 5,
+            success_calls: 5,
+            failure_calls: 0,
+            total_tokens: 50_000,
+            total_cost: 0.5,
+            success_rate: 100,
+            first_seen_ms: healthyAtMs,
+            last_seen_ms: healthyAtMs,
+            latest_request: { timestamp_ms: healthyAtMs, failed: false },
+            recent_requests: [{ timestamp_ms: healthyAtMs, failed: false }],
+            sync_status: 'ready',
+          },
+          {
+            row_key: keyRecovered,
+            account_key: 'recovered@example.com',
+            matched: true,
+            total_requests: 1,
+            success_calls: 0,
+            failure_calls: 1,
+            total_tokens: 0,
+            total_cost: 0,
+            success_rate: 0,
+            first_seen_ms: older401AtMs,
+            last_seen_ms: older401AtMs,
+            latest_request: {
+              timestamp_ms: older401AtMs,
+              failed: true,
+              fail_status_code: 401,
+              fail_summary: 'HTTP 401 token_expired',
+            },
+            recent_requests: [
+              {
+                timestamp_ms: older401AtMs,
+                failed: true,
+                fail_status_code: 401,
+                fail_summary: 'HTTP 401 token_expired',
+              },
+            ],
+            sync_status: 'ready',
+          },
+        ])
+      );
+      const healthyRun: CodexInspectionRun = {
+        id: 101,
+        triggerType: 'manual',
+        status: 'completed',
+        startedAtMs: healthyAtMs - 1_000,
+        finishedAtMs: healthyAtMs,
+        totalFiles: 1,
+        probeSetCount: 1,
+        sampledCount: 1,
+        disabledCount: 0,
+        enabledCount: 0,
+        deleteCount: 0,
+        disableCount: 0,
+        enableCount: 0,
+        reauthCount: 0,
+        keepCount: 1,
+        createdAtMs: healthyAtMs - 1_000,
+        updatedAtMs: healthyAtMs,
+      };
+      mocks.listCodexInspectionRuns.mockResolvedValue({
+        items: [healthyRun],
+      });
+      mocks.getCodexInspectionRun.mockResolvedValue({
+        run: healthyRun,
+        results: [
+          {
+            id: 1,
+            runId: healthyRun.id,
+            accountKey: keyInsp,
+            fileName: codexHealthyInspSeat.name,
+            displayAccount: 'insp@example.com',
+            accountSnapshot: 'insp@example.com',
+            authIndex: 'auth-insp-auto',
+            provider: 'codex',
+            disabled: false,
+            action: 'keep',
+            actionReason: 'healthy',
+            actionStatus: 'applied',
+            statusCode: 200,
+            isQuota: false,
+            errorKind: 'inference_healthy',
+            createdAtMs: healthyAtMs,
+          },
+        ],
+      });
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: autoRefreshNanoMs,
+        items: [],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      // Healthy inspection seat & non-Codex meta seat remain available across automatic token refresh
+      expect(getAccountCardText(renderer, keyInsp)).toContain('accounts.health_available');
+      expect(getAccountCardText(renderer, keyMeta)).toContain('accounts.health_available');
+      // Older 401 failure is still cleared by verified automatic renewal (becomes raw, not reauth)
+      expect(getAccountCardText(renderer, keyRecovered)).toContain('accounts.health_raw');
+      expect(getAccountCardText(renderer, keyRecovered)).not.toContain('accounts.health_reauth');
+
+      const metricsSection = renderer.root.findByProps({ 'aria-label': 'accounts.metrics_label' });
+      const metricValueByLabel = (label: string): string => {
+        const card = metricsSection
+          .findAll((node) => node.props?.label === label && typeof node.props?.value === 'string')[0];
+        if (!card) throw new Error(`Metric card not found: ${label}`);
+        return card.props.value;
+      };
+      expect(metricValueByLabel('accounts.metric_available')).toBe('2');
+      expect(metricValueByLabel('accounts.metric_unconfirmed')).toBe('1');
+      expect(metricValueByLabel('accounts.metric_attention')).toBe('0');
+
+      await act(async () => renderer.unmount());
+    });
+
+    it('preserves an observed external replacement cutoff for the same row across T2 -> T3 -> T4 renewals and reload while keeping an unchanged post-restart account available through T3 and T4', async () => {
+      const t0OldRefreshMs = Date.parse('2026-12-31T02:00:00Z');
+      const t1SuccessMs = Date.parse('2026-12-31T03:00:00Z');
+      const t2ReplacementMs = Date.parse('2026-12-31T04:00:00Z');
+      const t3FirstRenewSecMs = Date.parse('2026-12-31T04:30:05Z');
+      const t3FirstRenewNanoMs = t3FirstRenewSecMs + 500;
+      const t4SecondRenewSecMs = Date.parse('2026-12-31T05:30:05Z');
+      const t4SecondRenewNanoMs = t4SecondRenewSecMs + 400;
+
+      const replacedAtT2: AuthFileItem = {
+        name: 'codex-same-row-replace.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'replace@example.com',
+        account: 'replace@example.com',
+        account_id: 'ws-replace-same',
+        auth_index: 'auth-replace-same',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+        last_refresh: new Date(t0OldRefreshMs).toISOString(),
+        adopted_at: new Date(t2ReplacementMs).toISOString(),
+        modtime: new Date(t2ReplacementMs).toISOString(),
+        renewal_verified: false,
+      };
+      const unchangedRestartedAtT2: AuthFileItem = {
+        name: 'codex-same-row-unchanged.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'unchanged@example.com',
+        account: 'unchanged@example.com',
+        account_id: 'ws-unchanged-same',
+        auth_index: 'auth-unchanged-same',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+        last_refresh: new Date(t0OldRefreshMs).toISOString(),
+        modtime: new Date(t0OldRefreshMs + 200).toISOString(),
+        adopted_at: new Date(t2ReplacementMs).toISOString(),
+        renewal_verified: false,
+      };
+
+      const keyReplaced = getAuthFileSelectionKey(replacedAtT2);
+      const keyUnchanged = getAuthFileSelectionKey(unchangedRestartedAtT2);
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.getHeaderSnapshots.mockResolvedValue({
+        generated_at_ms: t4SecondRenewNanoMs,
+        from_ms: 0,
+        to_ms: t4SecondRenewNanoMs,
+        items: [],
+      });
+      mocks.getAccountHistory.mockResolvedValue(
+        makeAccountHistoryResponse([
+          {
+            row_key: keyReplaced,
+            account_key: 'replace@example.com',
+            matched: true,
+            total_requests: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            total_tokens: 1_000,
+            total_cost: 0.01,
+            success_rate: 100,
+            first_seen_ms: t1SuccessMs,
+            last_seen_ms: t1SuccessMs,
+            latest_request: { timestamp_ms: t1SuccessMs, failed: false },
+            recent_requests: [{ timestamp_ms: t1SuccessMs, failed: false }],
+            sync_status: 'ready',
+          },
+          {
+            row_key: keyUnchanged,
+            account_key: 'unchanged@example.com',
+            matched: true,
+            total_requests: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            total_tokens: 1_000,
+            total_cost: 0.01,
+            success_rate: 100,
+            first_seen_ms: t1SuccessMs,
+            last_seen_ms: t1SuccessMs,
+            latest_request: { timestamp_ms: t1SuccessMs, failed: false },
+            recent_requests: [{ timestamp_ms: t1SuccessMs, failed: false }],
+            sync_status: 'ready',
+          },
+        ])
+      );
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: t4SecondRenewNanoMs,
+        items: [],
+      });
+
+      // Step 1 (T2): observe external replacement on replacedAtT2 and normal restart on unchangedRestartedAtT2
+      mocks.files = [replacedAtT2, unchangedRestartedAtT2];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      const rT2 = await renderAccountsPage();
+      await flushPromises();
+      expect(getAccountCardText(rT2, keyReplaced)).toContain('accounts.health_raw');
+      expect(getAccountCardText(rT2, keyUnchanged)).toContain('accounts.health_available');
+      await act(async () => rT2.unmount());
+
+      // Step 2 (T3, after page reload): first verified automatic renewal for BOTH rows
+      const replacedAtT3: AuthFileItem = {
+        ...replacedAtT2,
+        adopted_at: new Date(t2ReplacementMs).toISOString(),
+        last_refresh: new Date(t3FirstRenewNanoMs).toISOString(),
+        modtime: new Date(t3FirstRenewNanoMs + 200).toISOString(),
+        renewal_verified: true,
+        last_renewal_verified_at: new Date(t3FirstRenewSecMs).toISOString(),
+      };
+      const unchangedAtT3: AuthFileItem = {
+        ...unchangedRestartedAtT2,
+        adopted_at: new Date(t3FirstRenewSecMs).toISOString(),
+        last_refresh: new Date(t3FirstRenewNanoMs).toISOString(),
+        modtime: new Date(t3FirstRenewNanoMs + 200).toISOString(),
+        renewal_verified: true,
+        last_renewal_verified_at: new Date(t3FirstRenewSecMs).toISOString(),
+      };
+      mocks.files = [replacedAtT3, unchangedAtT3];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      const rT3 = await renderAccountsPage();
+      await flushPromises();
+      expect(getAccountCardText(rT3, keyReplaced)).toContain('accounts.health_raw');
+      expect(getAccountCardText(rT3, keyUnchanged)).toContain('accounts.health_available');
+      await act(async () => rT3.unmount());
+
+      // Step 3 (T4, after another page reload): second verified automatic renewal for BOTH rows
+      const replacedAtT4: AuthFileItem = {
+        ...replacedAtT3,
+        last_refresh: new Date(t4SecondRenewNanoMs).toISOString(),
+        modtime: new Date(t4SecondRenewNanoMs + 200).toISOString(),
+        renewal_verified: true,
+        last_renewal_verified_at: new Date(t4SecondRenewSecMs).toISOString(),
+      };
+      const unchangedAtT4: AuthFileItem = {
+        ...unchangedAtT3,
+        adopted_at: new Date(t3FirstRenewSecMs).toISOString(),
+        last_refresh: new Date(t4SecondRenewNanoMs).toISOString(),
+        modtime: new Date(t4SecondRenewNanoMs + 200).toISOString(),
+        renewal_verified: true,
+        last_renewal_verified_at: new Date(t4SecondRenewSecMs).toISOString(),
+      };
+      mocks.files = [replacedAtT4, unchangedAtT4];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      const rT4 = await renderAccountsPage();
+      await flushPromises();
+      expect(getAccountCardText(rT4, keyReplaced)).toContain('accounts.health_raw');
+      expect(getAccountCardText(rT4, keyUnchanged)).toContain('accounts.health_available');
+      await act(async () => rT4.unmount());
+
+      // Step 4: viewing the renewed unchanged credential during a transient cooldown/unavailable
+      // or temporary disable must NOT persist its T3 adoption as a grant replacement once recovered.
+      const unchangedInCooldown: AuthFileItem = {
+        ...unchangedAtT3,
+        unavailable: true,
+        status: 'error',
+        status_message: '429 rate limit exceeded',
+      };
+      const unchangedDisabled: AuthFileItem = {
+        ...unchangedAtT3,
+        disabled: true,
+      };
+      mocks.files = [unchangedInCooldown];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      const rCooldown = await renderAccountsPage();
+      await flushPromises();
+      await act(async () => rCooldown.unmount());
+
+      mocks.files = [unchangedDisabled];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      const rDisabled = await renderAccountsPage();
+      await flushPromises();
+      await act(async () => rDisabled.unmount());
+
+      mocks.files = [unchangedAtT3];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      const rRecovered = await renderAccountsPage();
+      await flushPromises();
+      expect(getAccountCardText(rRecovered, keyUnchanged)).toContain('accounts.health_available');
+      await act(async () => rRecovered.unmount());
     });
   });
 });
