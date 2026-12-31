@@ -85,9 +85,19 @@ func TestBuildEventsIncludesRequestMetadata(t *testing.T) {
 	if item.ClientIP != "192.0.2.10" || item.XForwardedFor != "203.0.113.5, 198.51.100.8" || item.UserAgent != "codex-cli/1.0" {
 		t.Fatalf("request metadata = client:%q forwarded:%q agent:%q", item.ClientIP, item.XForwardedFor, item.UserAgent)
 	}
-	unknown := buildEvents(store.EventsPage{Items: []store.EventPageItem{{UserAgent: "test-client/1.0 internal-fragment"}}}, 1)
-	if got := unknown.Items[0].UserAgent; got != "other" {
-		t.Fatalf("unknown user agent = %q, want canonical category", got)
+	custom := buildEvents(store.EventsPage{Items: []store.EventPageItem{
+		{UserAgent: "test-client/1.0 internal-fragment"},
+		{UserAgent: "Codex Desktop/26.803.41515 (Mac OS 26.5.2; arm64)"},
+		{UserAgent: "Bearer sk-secret-1234567890abcdef alice@example.com"},
+	}}, 3)
+	if got := custom.Items[0].UserAgent; got != "test-client/1.0" {
+		t.Fatalf("custom user agent = %q, want test-client/1.0", got)
+	}
+	if got := custom.Items[1].UserAgent; got != "Codex Desktop/26.803.41515" {
+		t.Fatalf("codex desktop user agent = %q, want Codex Desktop/26.803.41515", got)
+	}
+	if got := custom.Items[2].UserAgent; got != "other" {
+		t.Fatalf("credential-only user agent = %q, want other", got)
 	}
 	if item.ResponseModel != "gpt-4o-mini" ||
 		item.SessionID != "sess-12345" ||

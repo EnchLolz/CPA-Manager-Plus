@@ -352,6 +352,9 @@ func TestBackfillClassificationVersionUpgradeAndFallbackFailCode(t *testing.T) {
 		{7, "claude-cli/1.0", "claude-code", 1, 503, "", `{"error":{"type":"overloaded_error","message":"try later"}}`},
 		{8, "claude-cli/1.0", "claude-code", 1, 500, "unexpected text Bearer sk-1234567890abcdef1234567890abcdef", "plain unrecognized error"},
 		{9, "Bun/1.1.38 omp/19.4.10", "sdk-js", 0, 0, "", ""},
+		{10, "Codex Desktop/26.803.41515 (Mac OS 26.5.2; arm64)", "other", 0, 0, "", ""},
+		{11, "codex_vscode/0.153.4 (Ubuntu 22.4.0; x86_64)", "vscode", 0, 0, "", ""},
+		{12, "GeminiCLI/0.1.22/gemini-2.5-pro (darwin; arm64)", "other", 0, 0, "", ""},
 	}
 	for _, row := range rows {
 		ts := 1_766_000_000_000 + row.id*1000
@@ -381,10 +384,11 @@ func TestBackfillClassificationVersionUpgradeAndFallbackFailCode(t *testing.T) {
 	}
 	if _, err := db.ExecContext(ctx, `insert into usage_rollup_checkpoints (
 		name, last_event_id, updated_at_ms, last_run_finished_at_ms
-	) values (?, 9, 1000, 1000)`, ClassificationBackfillCheckpointName); err != nil {
+	) values (?, 12, 1000, 1000)`, ClassificationBackfillCheckpointName); err != nil {
 		t.Fatalf("seed v1 checkpoint: %v", err)
 	}
 
+	wantVer := strconv.Itoa(usage.ClientClassifierVersion)
 	repo := New(db)
 	// Use batchLimit=1 (windowSpan=4) to verify cursor reset once + multi-tick bounded upgrade scan.
 	ticks := 0
@@ -402,13 +406,13 @@ func TestBackfillClassificationVersionUpgradeAndFallbackFailCode(t *testing.T) {
 			if err := db.QueryRowContext(ctx, `select value from settings where key = ?`, ClassificationVersionSettingKey).Scan(&ver); err != nil {
 				t.Fatalf("read in-progress version setting on tick %d: %v", ticks, err)
 			}
-			if ver == "2" {
+			if ver == wantVer {
 				t.Fatalf("version setting persisted as completed %q while backfill still pending (lastID=%d)", ver, res.LastEventID)
 			}
 			continue
 		}
-		if res.LastEventID != 9 {
-			t.Fatalf("final LastEventID = %d, want 9", res.LastEventID)
+		if res.LastEventID != 12 {
+			t.Fatalf("final LastEventID = %d, want 12", res.LastEventID)
 		}
 		break
 	}
@@ -420,20 +424,23 @@ func TestBackfillClassificationVersionUpgradeAndFallbackFailCode(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `select value from settings where key = ?`, ClassificationVersionSettingKey).Scan(&persistedVer); err != nil {
 		t.Fatalf("read final version setting: %v", err)
 	}
-	if persistedVer != "2" {
-		t.Fatalf("persisted version = %q, want 2", persistedVer)
+	if persistedVer != wantVer {
+		t.Fatalf("persisted version = %q, want %s", persistedVer, wantVer)
 	}
 
 	wantEvents := map[int64][2]string{
-		1: {"omp", ""},
-		2: {"workbuddy", ""},
-		3: {"codex-cli", ""},
-		4: {"sdk-go", ""},
-		5: {"other", ""},
-		6: {"claude-code", "credits_exhausted"},
-		7: {"claude-code", "overloaded_error"},
-		8: {"claude-code", ""},
-		9: {"omp", ""},
+		1:  {"omp", ""},
+		2:  {"workbuddy", ""},
+		3:  {"codex-cli", ""},
+		4:  {"sdk-go", ""},
+		5:  {"other", ""},
+		6:  {"claude-code", "credits_exhausted"},
+		7:  {"claude-code", "overloaded_error"},
+		8:  {"claude-code", ""},
+		9:  {"omp", ""},
+		10: {"codex-cli", ""},
+		11: {"codex-cli", ""},
+		12: {"gemini-cli", ""},
 	}
 	for id, want := range wantEvents {
 		var gotCat, gotCode string
@@ -452,12 +459,126 @@ func TestBackfillClassificationVersionUpgradeAndFallbackFailCode(t *testing.T) {
 		}
 	}
 
-	// Subsequent run at version 2 must be an immediate no-op.
+	// Subsequent run at current version must be an immediate no-op.
 	noop, err := repo.BackfillClassification(ctx, 1)
 	if err != nil {
 		t.Fatalf("post-upgrade noop: %v", err)
 	}
-	if noop.Scanned != 0 || noop.Updated != 0 || noop.LastEventID != 9 || noop.Pending {
-		t.Fatalf("post-upgrade noop = %#v, want no-op at LastEventID=9", noop)
+	if noop.Scanned != 0 || noop.Updated != 0 || noop.LastEventID != 12 || noop.Pending {
+		t.Fatalf("post-upgrade noop = %#v, want no-op at LastEventID=12", noop)
+	}
+}
+
+func TestBackfillClassificationUpgradeFromV2PreservesEmptyUACategory(t *testing.T) {
+	db, err := sqliterepo.Open(filepath.Join(t.TempDir(), "backfill-v2-to-v3.sqlite"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+
+	type seedRow struct {
+		id              int64
+		ua              string
+		cat             string
+		failed          int
+		failStatus      int
+		failSummary     string
+		responseModel   string
+		projRespModel   string
+	}
+	rows := []seedRow{
+		// Imported JSONL-style event: preserved client_category with empty user_agent,
+		// selected during v2->v3 upgrade via missing fail_code and missing projection response_model.
+		{1, "", "claude-code", 1, 429, "upstream 429: Credits exhausted", "claude-sonnet-4-5", ""},
+		// Empty UA + empty category must still resolve to unknown.
+		{2, "", "", 0, 0, "", "", ""},
+		// Historical v2 misclassifications with non-empty UA must upgrade to v3 in fact + projection.
+		{3, "Codex Desktop/26.803.41515 (Mac OS 26.5.2; arm64)", "other", 0, 0, "", "", ""},
+		{4, "codex_vscode/0.153.4 (Ubuntu 22.4.0; x86_64)", "vscode", 0, 0, "", "", ""},
+		{5, "GeminiCLI/0.1.22/gemini-2.5-pro (darwin; arm64)", "other", 0, 0, "", "", ""},
+	}
+	for _, r := range rows {
+		ts := 1_766_000_000_000 + r.id*1000
+		if _, err := db.ExecContext(ctx, `insert into usage_events (
+			id, event_hash, timestamp_ms, timestamp, model, response_model, provider,
+			input_tokens, output_tokens, total_tokens, failed, fail_status_code, fail_code, fail_summary,
+			user_agent, client_category, created_at_ms
+		) values (?, ?, ?, '2026-12-20T00:00:00Z', 'gpt-5', ?, 'openai', 10, 5, 15, ?, ?, '', ?, ?, ?, ?)`,
+			r.id, fmt.Sprintf("%064x", r.id), ts, r.responseModel, r.failed, r.failStatus, r.failSummary, r.ua, r.cat, ts); err != nil {
+			t.Fatalf("seed event %d: %v", r.id, err)
+		}
+		if _, err := db.ExecContext(ctx, `insert into usage_monitoring_event_projection_v1 (
+			event_id, timestamp_ms, search_text, account_key, provider, executor_type, model,
+			requested_model, analytics_model, resolved_model, response_model, auth_index, source, source_hash,
+			api_key_hash, account_snapshot, auth_label_snapshot, auth_file_snapshot,
+			auth_provider_snapshot, auth_account_id_snapshot, auth_project_id_snapshot,
+			reasoning_effort, service_tier, failed, input_tokens, output_tokens, reasoning_tokens,
+			cached_tokens, cache_tokens, cache_read_tokens, cache_creation_tokens,
+			normalized_total_input_tokens, total_tokens, header_quota_plan_type,
+			header_error_kind, header_error_code, header_trace_id, client_category, fail_code, updated_at_ms
+		) values (
+			?, ?, '', '', 'openai', '', 'gpt-5', 'gpt-5', 'gpt-5', '', ?, '', '', '', '', '', '', '',
+			'openai', '', '', '', '', ?, 10, 5, 0, 0, 0, 0, 0, 10, 15, '', '', '', '', ?, '', ?
+		)`, r.id, ts, r.projRespModel, r.failed, r.cat, ts); err != nil {
+			t.Fatalf("seed projection %d: %v", r.id, err)
+		}
+	}
+	// Simulate a completed v2 database with cursor already at tail.
+	if _, err := db.ExecContext(ctx, `insert into settings (key, value, updated_at_ms) values (?, '2', 1000)`,
+		ClassificationVersionSettingKey); err != nil {
+		t.Fatalf("seed v2 version setting: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `insert into usage_rollup_checkpoints (
+		name, last_event_id, updated_at_ms, last_run_finished_at_ms
+	) values (?, 5, 1000, 1000)`, ClassificationBackfillCheckpointName); err != nil {
+		t.Fatalf("seed v2 tail checkpoint: %v", err)
+	}
+
+	repo := New(db)
+	for tick := 1; tick <= 10; tick++ {
+		res, err := repo.BackfillClassification(ctx, 2)
+		if err != nil {
+			t.Fatalf("BackfillClassification tick %d: %v", tick, err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+
+	var persistedVer string
+	if err := db.QueryRowContext(ctx, `select value from settings where key = ?`, ClassificationVersionSettingKey).Scan(&persistedVer); err != nil {
+		t.Fatalf("read persisted version: %v", err)
+	}
+	if wantVer := strconv.Itoa(usage.ClientClassifierVersion); persistedVer != wantVer {
+		t.Fatalf("persisted version = %q, want %q", persistedVer, wantVer)
+	}
+
+	want := map[int64]struct {
+		cat           string
+		failCode      string
+		responseModel string
+	}{
+		1: {cat: "claude-code", failCode: "credits_exhausted", responseModel: "claude-sonnet-4-5"},
+		2: {cat: "unknown", failCode: "", responseModel: ""},
+		3: {cat: "codex-cli", failCode: "", responseModel: ""},
+		4: {cat: "codex-cli", failCode: "", responseModel: ""},
+		5: {cat: "gemini-cli", failCode: "", responseModel: ""},
+	}
+	for id, exp := range want {
+		var gotCat, gotCode string
+		if err := db.QueryRowContext(ctx, `select coalesce(client_category, ''), coalesce(fail_code, '') from usage_events where id = ?`, id).Scan(&gotCat, &gotCode); err != nil {
+			t.Fatalf("read event %d: %v", id, err)
+		}
+		if gotCat != exp.cat || gotCode != exp.failCode {
+			t.Fatalf("event %d = (%q, %q), want (%q, %q)", id, gotCat, gotCode, exp.cat, exp.failCode)
+		}
+		var pCat, pCode, pRespModel string
+		if err := db.QueryRowContext(ctx, `select coalesce(client_category, ''), coalesce(fail_code, ''), coalesce(response_model, '') from usage_monitoring_event_projection_v1 where event_id = ?`, id).Scan(&pCat, &pCode, &pRespModel); err != nil {
+			t.Fatalf("read projection %d: %v", id, err)
+		}
+		if pCat != exp.cat || pCode != exp.failCode || pRespModel != exp.responseModel {
+			t.Fatalf("projection %d = (%q, %q, %q), want (%q, %q, %q)", id, pCat, pCode, pRespModel, exp.cat, exp.failCode, exp.responseModel)
+		}
 	}
 }
