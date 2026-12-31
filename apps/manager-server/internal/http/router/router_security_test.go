@@ -2,13 +2,21 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
+	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
 func TestV2RouterRefusesNonCanonicalProxyNamespaceWithoutRedirectOrLogInjection(t *testing.T) {
@@ -26,10 +34,20 @@ func TestV2RouterRefusesNonCanonicalProxyNamespaceWithoutRedirectOrLogInjection(
 		"/v0/management/%61uth-files",
 		"/v0/management/codex-invite/%2e%2e/auth-files",
 		"/v0/management/auth-files;param=1",
+		"/v0/resource/plugins",
+		"/v0/resource/plugins/",
+		"/v0/resource/plugins/demo/",
+		"/v0/resource/plugins/demo/assets/",
+		"/v0/resource/plugins/.hidden/index.html",
+		"/v0/resource/plugins/-bad/index.html",
 		"/v0/resource/plugins/demo/../../v0/management/auth-files",
 		"/v0/resource/plugins/demo/%2e%2e/%2e%2e/%2e%2e/v0/management/auth-files",
 		"/v0/resource/plugins/demo/%252e%252e/index.html",
 		"/v0//resource/plugins/demo/index.html",
+		"/v0/management/config/",
+		"/v0/management/config.yaml/",
+		"/v0/management/vertex/import/",
+		"/v0/management/oauth-callback/",
 		"/v8/management/config/api-keys/",
 		"/v8/management/config/api-keys/../../credentials",
 		"/v8//management/config/api-keys",
@@ -104,5 +122,56 @@ func TestManagerLocalManagementFamiliesNeverFallThroughToCPAProxy(t *testing.T) 
 				t.Fatalf("GET %s fell through to the CPA proxy", path)
 			}
 		})
+	}
+}
+
+func TestV2RouterRejectsNonCanonicalPluginAndTrailingSlashRoutesBeforeAdminAuth(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "router-preauth.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cred, err := security.NewAdminCredential("test-admin-secret", "test")
+	if err != nil {
+		t.Fatalf("new admin credential: %v", err)
+	}
+	if err := st.SaveAdminCredential(context.Background(), cred); err != nil {
+		t.Fatalf("save admin credential: %v", err)
+	}
+
+	mgrCfg := managerconfig.New(config.Config{}, st, nil)
+	h := New(&app.Context{
+		AdminAuthService: adminauth.New(config.Config{}, st),
+		ProxyService:     proxysvc.New(mgrCfg, st),
+	})
+
+	for _, tc := range []struct {
+		method string
+		target string
+	}{
+		{http.MethodGet, "/v0/resource/plugins"},
+		{http.MethodGet, "/v0/resource/plugins/"},
+		{http.MethodGet, "/v0/resource/plugins/demo/"},
+		{http.MethodGet, "/v0/resource/plugins/demo/assets/"},
+		{http.MethodGet, "/v0/management/config/"},
+		{http.MethodGet, "/v0/management/config.yaml/"},
+		{http.MethodPost, "/v0/management/vertex/import/"},
+		{http.MethodPost, "/v0/management/oauth-callback/"},
+	} {
+		for _, authHeader := range []string{"", "Bearer wrong-token", "Bearer test-admin-secret"} {
+			req := httptest.NewRequest(tc.method, tc.target, nil)
+			if authHeader != "" {
+				req.Header.Set("Authorization", authHeader)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("%s %s auth=%q status = %d, want 404", tc.method, tc.target, authHeader, rec.Code)
+			}
+			if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("%s %s auth=%q Cache-Control = %q, want no-store", tc.method, tc.target, authHeader, cc)
+			}
+		}
 	}
 }

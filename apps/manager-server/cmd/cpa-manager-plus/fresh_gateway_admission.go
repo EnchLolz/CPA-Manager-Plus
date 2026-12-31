@@ -45,6 +45,10 @@ func (a *freshApplication) freshAuthority(w http.ResponseWriter, r *http.Request
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if status := freshrouting.AuthorizeControlRequest(r, a.cfg.IsLinuxUserExternal() || freshrouting.IngressControlTokenRequiredFromEnv()); status != 0 {
+		w.WriteHeader(status)
+		return
+	}
 	op, err := a.current(r.Context())
 	if err != nil || op.Validate() != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)

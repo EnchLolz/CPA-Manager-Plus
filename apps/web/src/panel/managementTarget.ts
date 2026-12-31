@@ -135,6 +135,8 @@ const isAllowedV8ManagementPath = (path: string): boolean => {
   });
 };
 
+const DISALLOWED_BASE_CHAR_PATTERN = /[\\?#]/;
+
 export function assertPanelManagementTarget(base: string, resource: string): void {
   const path = resource.split('?')[0];
   const normalizedBase = base.trim().replace(/\/+$/, '');
@@ -145,6 +147,7 @@ export function assertPanelManagementTarget(base: string, resource: string): voi
   const fullWebV8Bridge = /\/api\/v2\/cpamp\/v8\/management$/i.test(normalizedBase);
   if (
     normalizedBase.startsWith('//') ||
+    DISALLOWED_BASE_CHAR_PATTERN.test(normalizedBase) ||
     (!isV0Base && !isV8Base) ||
     (/\/api\/v2(?:\/|$)/i.test(normalizedBase) &&
       !(isV0Base ? fullWebLegacyBridge : fullWebV8Bridge)) ||

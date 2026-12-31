@@ -327,7 +327,7 @@ export function useUsageAnalytics(
     const now = Date.now();
     const fallback = {
       activeTab: activeTabState,
-      filters: filtersRef.current,
+      filters: currentSearch ? filtersRef.current : { ...USAGE_ANALYTICS_DEFAULT_FILTERS, apiKeyId: '' },
       display: displayRef.current,
     };
     const parsedParams = new URLSearchParams(currentSearch);
@@ -386,7 +386,7 @@ export function useUsageAnalytics(
       const hasStickySentinel =
         current.apiKeyHash === INVALID_API_KEY_SENTINEL ||
         Boolean(current.apiKeyHashes?.includes(INVALID_API_KEY_SENTINEL));
-      if (current.apiKeyId || hasStickySentinel || (current.apiKeyHashes?.length ?? 0) > 0) {
+      if (current.apiKeyId || hasStickySentinel) {
         applyFiltersState({
           ...current,
           apiKeyId: '',
@@ -626,6 +626,13 @@ export function useUsageAnalytics(
     filters.apiKeyHash,
     filters.apiKeyHashes ?? [],
   ]);
+  // Only hard-purge cached analytics data across explicit apiKeyId / unmatched-sentinel
+  // boundaries; interactive multi-key filter toggles stay within the same admin scope and
+  // transition smoothly via keepPreviousData without blanking the page to skeletons.
+  const querySecurityScopeKey = JSON.stringify([
+    filters.apiKeyId ?? '',
+    isSentinelBlocked ? INVALID_API_KEY_SENTINEL : '',
+  ]);
   const requestedCubeCompareMode: AnalyticsCubeCompareMode | undefined =
     filters.timeRange === 'today'
       ? 'same_time_previous_day'
@@ -664,7 +671,7 @@ export function useUsageAnalytics(
     enabled: canFetchAnalytics,
     paused: routePaused || activeTabState !== 'insights',
     keepPreviousData: true,
-    securityScopeKey: analyticsSecurityScopeKey,
+    securityScopeKey: querySecurityScopeKey,
     allowWhenDisabled: true,
   });
 
@@ -686,7 +693,7 @@ export function useUsageAnalytics(
     enabled: canFetchAnalytics,
     paused: routePaused || activeTabState !== 'insights',
     keepPreviousData: true,
-    securityScopeKey: analyticsSecurityScopeKey,
+    securityScopeKey: querySecurityScopeKey,
     allowWhenDisabled: true,
   });
 
@@ -726,7 +733,7 @@ export function useUsageAnalytics(
     enabled: canFetchAnalytics,
     paused: routePaused || activeTabState !== 'performance',
     keepPreviousData: true,
-    securityScopeKey: analyticsSecurityScopeKey,
+    securityScopeKey: querySecurityScopeKey,
     allowWhenDisabled: true,
   });
   const heatmapRangeContext = useMemo(
@@ -783,7 +790,7 @@ export function useUsageAnalytics(
     allowWhenDisabled: true,
     paused: routePaused || activeTabState !== 'rhythm',
     keepPreviousData: true,
-    securityScopeKey: analyticsSecurityScopeKey,
+    securityScopeKey: querySecurityScopeKey,
   });
 
   const heatmapDateInclude = useMemo(
@@ -821,7 +828,7 @@ export function useUsageAnalytics(
     throttleMs: 0,
     allowWhenDisabled: true,
     paused: routePaused || activeTabState !== 'rhythm',
-    securityScopeKey: analyticsSecurityScopeKey,
+    securityScopeKey: querySecurityScopeKey,
   });
 
   const cubeData = !canFetchAnalytics ? null : cubeQuery.data;
@@ -832,20 +839,45 @@ export function useUsageAnalytics(
     ? null
     : telemetryQuery.data;
 
+  // Keep the last settled API key filter aligned with retained cubeData during in-flight
+  // multi-key switches so switching from key A to key B does not flash false zeros before
+  // the new server-scoped cube response lands.
+  const settledCubeApiKeyRef = useRef<{
+    apiKeyHash: string;
+    apiKeyHashes?: string[];
+  }>({
+    apiKeyHash: filters.apiKeyHash,
+    apiKeyHashes: filters.apiKeyHashes,
+  });
+  if (!cubeQuery.dataStale || !cubeData) {
+    settledCubeApiKeyRef.current = {
+      apiKeyHash: filters.apiKeyHash,
+      apiKeyHashes: filters.apiKeyHashes,
+    };
+  }
+  const effectiveCubeApiKeyHash =
+    cubeQuery.dataStale && cubeData
+      ? settledCubeApiKeyRef.current.apiKeyHash
+      : filters.apiKeyHash;
+  const effectiveCubeApiKeyHashes =
+    cubeQuery.dataStale && cubeData
+      ? settledCubeApiKeyRef.current.apiKeyHashes
+      : filters.apiKeyHashes;
+
   const activeCubeFilters = useMemo<CubeInteractiveFilters>(
     () => ({
       model: filters.model,
       provider: filters.provider,
-      apiKeyHash: filters.apiKeyHash,
-      apiKeyHashes: filters.apiKeyHashes,
+      apiKeyHash: effectiveCubeApiKeyHash,
+      apiKeyHashes: effectiveCubeApiKeyHashes,
       credential: filters.credential,
       status: filters.status,
       searchQuery: debouncedSearchQuery,
     }),
     [
       debouncedSearchQuery,
-      filters.apiKeyHash,
-      filters.apiKeyHashes,
+      effectiveCubeApiKeyHash,
+      effectiveCubeApiKeyHashes,
       filters.credential,
       filters.model,
       filters.provider,
@@ -1124,8 +1156,7 @@ export function useUsageAnalytics(
       const isSentinelReselect =
         patch.apiKeyHash === INVALID_API_KEY_SENTINEL && patch.apiKeyHashes === undefined;
       const shouldClearApiKeyGroup =
-        patch.apiKeyHash !== undefined &&
-        patch.apiKeyHashes === undefined &&
+        (patch.apiKeyHash !== undefined || patch.apiKeyHashes !== undefined) &&
         !isSentinelReselect;
       if (shouldClearApiKeyGroup) {
         setAppliedApiKeyId(apiKeyIdParam);
@@ -1154,7 +1185,9 @@ export function useUsageAnalytics(
         next = {
           ...current,
           ...patch,
-          ...(shouldClearApiKeyGroup ? { apiKeyHashes: undefined, apiKeyId: undefined } : {}),
+          ...(shouldClearApiKeyGroup
+            ? { apiKeyHashes: patch.apiKeyHashes, apiKeyId: undefined }
+            : {}),
           ...(patch.apiKeyHash === undefined
             ? {}
             : { apiKeyHash: getSelectableApiKeyHash(patch.apiKeyHash) || 'all' }),
@@ -1177,7 +1210,7 @@ export function useUsageAnalytics(
     applyFiltersState(USAGE_ANALYTICS_DEFAULT_FILTERS);
     writeUsageAnalyticsUiState({
       activeTab: activeTabState,
-      filters: USAGE_ANALYTICS_DEFAULT_FILTERS,
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, apiKeyHashes: undefined, apiKeyId: undefined },
     });
     setSelectedHeatmapDateKey(USAGE_HEATMAP_ALL_DATES_KEY);
     setSelectedHeatmapCell(null);
@@ -1211,7 +1244,9 @@ export function useUsageAnalytics(
       if (key === 'apiKeyHash') {
         const selectable = getSelectableApiKeyHash(value);
         if (!selectable) return;
-        const nextHash = toggleSelectFilter(current.apiKeyHash, selectable);
+        const nextHash = (current.apiKeyHashes?.length ?? 0) > 1
+          ? selectable
+          : toggleSelectFilter(current.apiKeyHash, selectable);
         setFilters({ apiKeyHash: nextHash });
         return;
       }

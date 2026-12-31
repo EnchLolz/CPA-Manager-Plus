@@ -18,9 +18,9 @@ Public Issues are appropriate for ordinary bugs, feature requests, and deploymen
 
 ## Supported Versions / 支持范围
 
-We accept private reports for the latest released CPAMP version and actively maintained development or pre-release branches, including v2 Beta while it is under development. Older versions may also be assessed for impact; whether a security fix is backported is determined case by case. This is not a promise of ongoing support for every historical release.
+We accept private reports for the latest releases of the actively maintained v2 and 1.x CPAMP lines, as well as actively maintained development or pre-release branches. Older versions may also be assessed for impact; whether a security fix is backported is determined case by case. This is not a promise of ongoing support for every historical release.
 
-接受最新正式版 CPAMP，以及仍在维护的开发或预发布分支（包括开发阶段的 v2 Beta）的私密漏洞报告。旧版本也可报告以评估影响，但是否回移安全修复需逐案判断，不代表所有历史版本持续受到支持。
+接受仍在维护的 CPAMP v2 和 1.x 版本线的最新正式版，以及仍在维护的开发或预发布分支的私密漏洞报告。旧版本也可报告以评估影响，但是否回移安全修复需逐案判断，不代表所有历史版本持续受到支持。
 
 Refer to [Releases](https://github.com/cpamp-hq/cpamp/releases) for published versions and fixed releases. Do not assume a development branch or an unreleased patch is an available security update.
 

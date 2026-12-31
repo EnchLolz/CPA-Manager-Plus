@@ -35,6 +35,7 @@ import {
 } from '@/features/monitoring/accountOverviewState';
 import {
   MONITORING_DATA_TABS,
+  normalizeMonitoringApiKeyHashes,
   type MonitoringCenterUiState,
   type MonitoringDataTab,
 } from '@/features/monitoring/monitoringCenterUiState';
@@ -102,6 +103,7 @@ export type FocusSnapshot = {
   selectedModel: string;
   selectedChannel: string;
   selectedApiKeyHash: string;
+  selectedApiKeyHashes?: string[];
   selectedStatus: StatusFilter;
   selectedHeaderTraceId: string;
 };
@@ -184,7 +186,20 @@ export const buildMonitoringInitialStateFromQuery = (
   const { range, isAnalyticsDrilldown } = parseMonitoringDrilldownScope(params);
   const requestedTab = parseMonitoringQueryTab(params.get('tab'));
   const model = params.get('model')?.trim();
-  const apiKeyHash = params.get('api_key_hash')?.trim();
+  const hasApiKeyHashesParam = params.has('api_key_hashes');
+  const rawApiKeyHashes = hasApiKeyHashesParam ? params.getAll('api_key_hashes') : [];
+  const normalizedApiKeyHashes = normalizeMonitoringApiKeyHashes(rawApiKeyHashes);
+  const legacyApiKeyHash = (params.get('api_key_hash') ?? params.get('apiKey'))?.trim() || '';
+  const hasApiKeySentinel =
+    rawApiKeyHashes.some((value) => value.trim() === '__no_matching_api_key_id__') ||
+    legacyApiKeyHash === '__no_matching_api_key_id__';
+  const apiKeyHash = hasApiKeySentinel
+    ? '__no_matching_api_key_id__'
+    : normalizedApiKeyHashes.length > 0
+      ? normalizedApiKeyHashes[0]
+      : hasApiKeyHashesParam
+        ? 'all'
+        : legacyApiKeyHash;
   const apiKeyId = params.get('apiKeyId')?.trim();
   const status = params.get('status')?.trim();
   const provider = params.get('provider')?.trim();
@@ -222,7 +237,8 @@ export const buildMonitoringInitialStateFromQuery = (
   const hasDrilldownScope = Boolean(
     isAnalyticsDrilldown ||
     model ||
-    apiKeyHash ||
+    hasApiKeyHashesParam ||
+    legacyApiKeyHash ||
     apiKeyId ||
     status ||
     provider ||
@@ -231,8 +247,17 @@ export const buildMonitoringInitialStateFromQuery = (
     searchQuery ||
     hasStructuredScopeFilter
   );
-
-  return {
+  const hasApiKeyUrlOverride = Boolean(
+    hasApiKeyHashesParam || legacyApiKeyHash || apiKeyId || isAnalyticsDrilldown
+  );
+  const nextSelectedApiKeyHashes = hasApiKeySentinel
+    ? []
+    : hasApiKeyHashesParam
+      ? normalizedApiKeyHashes
+      : hasApiKeyUrlOverride
+        ? []
+        : normalizeMonitoringApiKeyHashes(state.selectedApiKeyHashes);
+  const nextState: MonitoringCenterUiState = {
     ...state,
     timeRange: range ? 'custom' : state.timeRange,
     customStartInput: range ? formattedRangeStart : state.customStartInput,
@@ -254,6 +279,12 @@ export const buildMonitoringInitialStateFromQuery = (
     searchInput: searchQuery || (isAnalyticsDrilldown ? '' : state.searchInput),
     activeDataTab: requestedTab ?? (hasDrilldownScope ? 'realtime' : state.activeDataTab),
   };
+  if (nextSelectedApiKeyHashes.length > 0) {
+    nextState.selectedApiKeyHashes = nextSelectedApiKeyHashes;
+  } else {
+    delete nextState.selectedApiKeyHashes;
+  }
+  return nextState;
 };
 
 export const ensureSelectedOption = <T extends { value: string; label: string }>(
@@ -416,32 +447,35 @@ const buildApiKeyOptionsFromMap = (
   selectedApiKeyHash: string,
   t: TFunction,
   apiKeyDisplayMap?: ReadonlyMap<string, ApiKeyDisplayInfo>,
-  unmatchedApiKeyId?: string
+  unmatchedApiKeyId?: string,
+  selectedApiKeyHashes?: ReadonlyArray<string>
 ) => {
-  const selectedDisplay =
-    selectedApiKeyHash === '__no_matching_api_key_id__'
-      ? formatUnmatchedMonitoringApiKeyId(unmatchedApiKeyId)
-      : selectedApiKeyHash && selectedApiKeyHash !== 'all'
-        ? resolveApiKeyDisplayName(apiKeyDisplayMap?.get(selectedApiKeyHash.toLowerCase())) ||
-          selectedApiKeyHash
-        : selectedApiKeyHash;
-  return ensureSelectedOption(
-    [
-      {
-        value: 'all',
-        label: shortLabel(
-          t,
-          'monitoring.filter_all_api_keys_short',
-          'monitoring.filter_all_api_keys'
-        ),
-      },
-      ...Array.from(optionMap.entries())
-        .sort((left, right) => left[1].localeCompare(right[1]))
-        .map(([value, label]) => ({ value, label })),
-    ],
-    selectedApiKeyHash,
-    selectedDisplay
-  );
+  let options: MonitoringOption[] = [
+    {
+      value: 'all',
+      label: shortLabel(
+        t,
+        'monitoring.filter_all_api_keys_short',
+        'monitoring.filter_all_api_keys'
+      ),
+    },
+    ...Array.from(optionMap.entries())
+      .sort((left, right) => left[1].localeCompare(right[1]))
+      .map(([value, label]) => ({ value, label })),
+  ];
+  const selectedValues = [
+    ...(selectedApiKeyHash ? [selectedApiKeyHash] : []),
+    ...(selectedApiKeyHashes ?? []),
+  ];
+  for (const hash of selectedValues) {
+    if (!hash || hash === 'all') continue;
+    const label =
+      hash === '__no_matching_api_key_id__'
+        ? formatUnmatchedMonitoringApiKeyId(unmatchedApiKeyId)
+        : resolveApiKeyDisplayName(apiKeyDisplayMap?.get(hash.toLowerCase())) || hash;
+    options = ensureSelectedOption(options, hash, label);
+  }
+  return options;
 };
 
 export const buildApiKeyOptions = (
@@ -449,7 +483,8 @@ export const buildApiKeyOptions = (
   selectedApiKeyHash: string,
   t: TFunction,
   apiKeyDisplayMap?: ReadonlyMap<string, ApiKeyDisplayInfo>,
-  unmatchedApiKeyId?: string
+  unmatchedApiKeyId?: string,
+  selectedApiKeyHashes?: ReadonlyArray<string>
 ) => {
   const optionMap = new Map<string, string>();
   rows.forEach((row) => {
@@ -471,7 +506,8 @@ export const buildApiKeyOptions = (
     selectedApiKeyHash,
     t,
     apiKeyDisplayMap,
-    unmatchedApiKeyId
+    unmatchedApiKeyId,
+    selectedApiKeyHashes
   );
 };
 
@@ -480,7 +516,8 @@ export const buildApiKeyOptionsFromRows = (
   selectedApiKeyHash: string,
   t: TFunction,
   apiKeyDisplayMap?: ReadonlyMap<string, ApiKeyDisplayInfo>,
-  unmatchedApiKeyId?: string
+  unmatchedApiKeyId?: string,
+  selectedApiKeyHashes?: ReadonlyArray<string>
 ) => {
   const optionMap = new Map<string, string>();
   rows.forEach((row) => {
@@ -502,7 +539,8 @@ export const buildApiKeyOptionsFromRows = (
     selectedApiKeyHash,
     t,
     apiKeyDisplayMap,
-    unmatchedApiKeyId
+    unmatchedApiKeyId,
+    selectedApiKeyHashes
   );
 };
 

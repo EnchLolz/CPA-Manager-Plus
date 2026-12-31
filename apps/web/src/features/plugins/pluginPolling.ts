@@ -19,6 +19,7 @@ export const isPluginStoreInstallSettled = (
   requestedVersion = ''
 ): boolean => {
   if (!plugin.installed) return false;
+  if ((plugin.installSourceStatus ?? '').trim().toLowerCase() === 'different') return false;
   const version = requestedVersion.trim();
   if (version) return pluginVersionMatches(plugin.installedVersion, version);
   return !plugin.updateAvailable;

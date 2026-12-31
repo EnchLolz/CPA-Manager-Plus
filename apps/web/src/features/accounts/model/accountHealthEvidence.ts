@@ -1,5 +1,12 @@
 import type { MonitoringAccountLatestRequest } from '@/services/api';
+import type { QuotaModelScope, QuotaObservationSource, QuotaResetAccuracy } from '@/types';
 import { getAuthFileCredentialStatusCode } from '@/features/authFiles/model/credentialStatus';
+import { isCodexMainQuotaWindow } from '@/utils/quota/codexQuota';
+import {
+  isConfirmedPaidXaiPlan,
+  summarizeGroupedQuotaAvailability,
+  type AccountGroupedQuotaAvailabilitySummary,
+} from './accountQuotaSummary';
 import type { AccountRow } from './accountRows';
 
 export type AccountRequestEvidenceKind =
@@ -293,11 +300,377 @@ const isInspectionQuotaCredentialEvidence = (row: AccountRow): boolean => {
   );
 };
 
+export const getAccountAvailabilityQuotaObservedAtMs = (row: AccountRow): number | null => {
+  const value =
+    row.quota.source === 'observed-header'
+      ? (row.quota.observedQuotaAtMs ?? row.quota.observedAtMs ?? row.quota.fetchedAtMs)
+      : (row.quota.fetchedAtMs ?? row.quota.observedQuotaAtMs ?? row.quota.observedAtMs);
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+};
+
+export const isAccountAvailabilityQuotaCurrent = (row: AccountRow): boolean => {
+  if (row.quota.status !== 'ok' && row.quota.status !== 'low') {
+    return false;
+  }
+  if (row.availabilityBoundaryAtMs <= 0) return true;
+  const observedAtMs = getAccountAvailabilityQuotaObservedAtMs(row);
+  return observedAtMs !== null && observedAtMs >= row.availabilityBoundaryAtMs;
+};
+
+const QUOTA_WINDOW_LOW_THRESHOLD = 20;
+
+export interface AccountQuotaWindowEvidenceInput {
+  key?: string;
+  label?: string;
+  kind?: string | null;
+  groupLabel?: string;
+  remainingPercent: number | null;
+  usedPercent?: number | null;
+  resetLabel?: string;
+  resetAtMs?: number | null;
+  resetAccuracy?: QuotaResetAccuracy;
+  modelScope?: QuotaModelScope;
+  observationSource?: QuotaObservationSource;
+  observedAtMs?: number | null;
+  quotaObservedAtMs?: number | null;
+  quotaProgressObservedAtMs?: number | null;
+  stale?: boolean;
+  availability?: string;
+  historyOnly?: boolean;
+}
+
+export interface AccountQuotaWindowEvidenceContext {
+  provider: string;
+  planType: string | null;
+  availabilityBoundaryAtMs: number;
+}
+
+export interface AccountQuotaWindowEvidenceEvaluation {
+  state: 'available' | 'partial' | 'exhausted';
+  observedAtMs: number | null;
+  observationSource?: QuotaObservationSource;
+  low: boolean;
+  remainingPercent: number | null;
+  usedPercent: number | null;
+  resetLabel: string;
+  resetAtMs: number | null;
+  resetAccuracy: QuotaResetAccuracy;
+  antigravityAvailability: AccountGroupedQuotaAvailabilitySummary | null;
+}
+
+const normalizeQuotaWindowEvidenceTimestamp = (
+  value: number | null | undefined
+): number | null => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null);
+
+export const getQuotaWindowProgressObservedAtMs = (
+  window: Pick<
+    AccountQuotaWindowEvidenceInput,
+    'quotaProgressObservedAtMs' | 'quotaObservedAtMs' | 'observedAtMs' | 'usedPercent' | 'remainingPercent'
+  >
+): number | null => {
+  if (window.quotaProgressObservedAtMs !== undefined) {
+    const progressAtMs = normalizeQuotaWindowEvidenceTimestamp(window.quotaProgressObservedAtMs);
+    if (progressAtMs !== null) return progressAtMs;
+  }
+  if (window.quotaObservedAtMs !== undefined) {
+    return normalizeQuotaWindowEvidenceTimestamp(window.quotaObservedAtMs);
+  }
+  if (window.quotaProgressObservedAtMs !== undefined) {
+    const hasProgressPercent =
+      (typeof window.usedPercent === 'number' && Number.isFinite(window.usedPercent)) ||
+      (typeof window.remainingPercent === 'number' && Number.isFinite(window.remainingPercent));
+    if (hasProgressPercent) {
+      return null;
+    }
+  }
+  return normalizeQuotaWindowEvidenceTimestamp(window.observedAtMs);
+};
+
+const inferQuotaWindowEvidenceKind = (
+  window: Pick<AccountQuotaWindowEvidenceInput, 'kind' | 'key' | 'label'>
+): string | null => {
+  if (window.kind) return window.kind;
+  const text = `${window.key ?? ''} ${window.label ?? ''}`.toLowerCase();
+  if (/(pay-as-you-go|payg|on[-_\s]?demand|按量|按需)/.test(text)) return 'payg';
+  if (/(billing|账单|帳單)/.test(text)) return 'billing';
+  if (/(product|model|模型|产品|產品)/.test(text)) return 'product';
+  if (/(month|monthly|30d|31d|月)/.test(text)) return 'monthly';
+  if (/(week|weekly|7d|7 day|seven|周|週)/.test(text)) return 'weekly';
+  if (/(day|daily|24h|24 h|日)/.test(text)) return 'daily';
+  if (/(five|5h|5 h|5-hour|5_hour|five-hour|5小时|5 小时)/.test(text)) {
+    return 'five_hour';
+  }
+  return null;
+};
+
+export const hasAvailablePaygQuotaWindow = (
+  quotaWindows: readonly Pick<
+    AccountQuotaWindowEvidenceInput,
+    'remainingPercent' | 'kind' | 'key' | 'label'
+  >[]
+): boolean =>
+  quotaWindows.some((window) => {
+    if (
+      window.remainingPercent === null ||
+      !Number.isFinite(window.remainingPercent) ||
+      window.remainingPercent <= 0
+    ) {
+      return false;
+    }
+    return inferQuotaWindowEvidenceKind(window) === 'payg';
+  });
+
+export const isCoveredBillingQuotaWindow = (
+  window: Pick<AccountQuotaWindowEvidenceInput, 'kind' | 'key' | 'label'>,
+  hasPaygRemaining: boolean
+): boolean => hasPaygRemaining && inferQuotaWindowEvidenceKind(window) === 'billing';
+
+export const filterProviderAccountQuotaWindows = <
+  T extends Pick<AccountQuotaWindowEvidenceInput, 'key' | 'modelScope'>,
+>(
+  context: Pick<AccountQuotaWindowEvidenceContext, 'provider' | 'planType'>,
+  windows: readonly T[]
+): T[] => {
+  if (context.provider === 'codex') {
+    return windows.filter((window) =>
+      isCodexMainQuotaWindow({
+        key: window.key,
+        modelScope: window.modelScope,
+      })
+    );
+  }
+  if (context.provider === 'xai' && !isConfirmedPaidXaiPlan(context.planType)) {
+    return [];
+  }
+  return [...windows];
+};
+
+export const filterEligibleAccountQuotaWindows = <T extends AccountQuotaWindowEvidenceInput>(
+  context: AccountQuotaWindowEvidenceContext,
+  windows: readonly T[],
+  options: { requireBoundaryForUntimed?: boolean } = {}
+): T[] => {
+  const providerWindows = filterProviderAccountQuotaWindows(context, windows);
+  return providerWindows.filter((window) => {
+    if (
+      window.stale === true ||
+      window.availability === 'inactive' ||
+      window.availability === 'pending_absent' ||
+      window.historyOnly === true
+    ) {
+      return false;
+    }
+    if (context.availabilityBoundaryAtMs <= 0) return true;
+    const hasMetadata =
+      window.observationSource !== undefined ||
+      window.observedAtMs !== undefined ||
+      window.quotaProgressObservedAtMs !== undefined;
+    if (!hasMetadata && options.requireBoundaryForUntimed !== true) {
+      return true;
+    }
+    const observedAtMs = getQuotaWindowProgressObservedAtMs(window);
+    return observedAtMs !== null && observedAtMs >= context.availabilityBoundaryAtMs;
+  });
+};
+
+const pickLatestObservedEntry = <T extends { observedAtMs: number | null }>(entries: readonly T[]): T => {
+  let latest = entries[0];
+  for (let index = 1; index < entries.length; index += 1) {
+    const candidate = entries[index];
+    if (candidate.observedAtMs !== null) {
+      if (latest.observedAtMs === null || candidate.observedAtMs > latest.observedAtMs) {
+        latest = candidate;
+      }
+    }
+  }
+  return latest;
+};
+
+export const evaluateAccountQuotaWindowEvidence = (
+  context: AccountQuotaWindowEvidenceContext,
+  windows: readonly AccountQuotaWindowEvidenceInput[]
+): AccountQuotaWindowEvidenceEvaluation | null => {
+  const eligibleWindows = filterEligibleAccountQuotaWindows(context, windows, {
+    requireBoundaryForUntimed: true,
+  });
+  if (eligibleWindows.length === 0) return null;
+
+  const progressEntries: Array<{
+    window: AccountQuotaWindowEvidenceInput;
+    remainingPercent: number;
+    observedAtMs: number | null;
+  }> = [];
+  for (const window of eligibleWindows) {
+    if (typeof window.remainingPercent === 'number' && Number.isFinite(window.remainingPercent)) {
+      progressEntries.push({
+        window,
+        remainingPercent: window.remainingPercent,
+        observedAtMs: getQuotaWindowProgressObservedAtMs(window),
+      });
+    }
+  }
+  if (progressEntries.length === 0) return null;
+
+  if (context.provider === 'antigravity') {
+    const antigravityAvailability = summarizeGroupedQuotaAvailability(
+      progressEntries.map(({ window, remainingPercent }) => ({
+        groupLabel: window.groupLabel,
+        kind: window.kind ?? undefined,
+        remainingPercent,
+        resetLabel: window.resetLabel,
+        resetAtMs: window.resetAtMs,
+        resetAccuracy: window.resetAccuracy,
+      }))
+    );
+    if (antigravityAvailability) {
+      const latestEntry = pickLatestObservedEntry(progressEntries);
+      return {
+        state: antigravityAvailability.state,
+        observedAtMs: latestEntry.observedAtMs,
+        observationSource: latestEntry.window.observationSource,
+        low:
+          antigravityAvailability.state === 'available' &&
+          antigravityAvailability.remainingPercent < QUOTA_WINDOW_LOW_THRESHOLD,
+        remainingPercent: antigravityAvailability.remainingPercent,
+        usedPercent: Math.max(0, Math.min(100, 100 - antigravityAvailability.remainingPercent)),
+        resetLabel: antigravityAvailability.resetLabel,
+        resetAtMs: antigravityAvailability.resetAtMs,
+        resetAccuracy: antigravityAvailability.resetAccuracy,
+        antigravityAvailability,
+      };
+    }
+  }
+
+  const hasPaygRemaining = hasAvailablePaygQuotaWindow(
+    progressEntries.map((entry) => entry.window)
+  );
+  const qualifyingEntries = hasPaygRemaining
+    ? progressEntries.filter((entry) => !isCoveredBillingQuotaWindow(entry.window, true))
+    : progressEntries;
+  if (qualifyingEntries.length === 0) return null;
+
+  let tightest = qualifyingEntries[0];
+  let latestQualifying = qualifyingEntries[0];
+  for (let index = 1; index < qualifyingEntries.length; index += 1) {
+    const candidate = qualifyingEntries[index];
+    if (candidate.remainingPercent < tightest.remainingPercent) {
+      tightest = candidate;
+    } else if (
+      candidate.remainingPercent === tightest.remainingPercent &&
+      candidate.window.resetAtMs !== null &&
+      candidate.window.resetAtMs !== undefined &&
+      (tightest.window.resetAtMs === null ||
+        tightest.window.resetAtMs === undefined ||
+        candidate.window.resetAtMs < tightest.window.resetAtMs)
+    ) {
+      tightest = candidate;
+    }
+    if (
+      candidate.observedAtMs !== null &&
+      (latestQualifying.observedAtMs === null ||
+        candidate.observedAtMs > latestQualifying.observedAtMs)
+    ) {
+      latestQualifying = candidate;
+    }
+  }
+
+  const remainingPercent = Math.max(0, Math.min(100, tightest.remainingPercent));
+  const usedPercent =
+    typeof tightest.window.usedPercent === 'number' && Number.isFinite(tightest.window.usedPercent)
+      ? Math.max(0, Math.min(100, tightest.window.usedPercent))
+      : Math.max(0, Math.min(100, 100 - remainingPercent));
+
+  return {
+    state: remainingPercent <= 0 ? 'exhausted' : 'available',
+    observedAtMs: latestQualifying.observedAtMs,
+    observationSource: latestQualifying.window.observationSource,
+    low: remainingPercent > 0 && remainingPercent < QUOTA_WINDOW_LOW_THRESHOLD,
+    remainingPercent,
+    usedPercent,
+    resetLabel: tightest.window.resetLabel ?? '-',
+    resetAtMs: tightest.window.resetAtMs ?? null,
+    resetAccuracy: tightest.window.resetAccuracy ?? 'unknown',
+    antigravityAvailability: null,
+  };
+};
+
+export interface EffectiveAccountQuotaSummary {
+  status: AccountRow['quota']['status'];
+  remainingPercent: number | null;
+  usedPercent: number | null;
+  resetLabel: string;
+  resetAtMs: number | null;
+  resetAccuracy: QuotaResetAccuracy;
+  source: AccountRow['quota']['source'];
+  observedAtMs: number | null;
+  groupedAvailabilityState?: AccountRow['quota']['groupedAvailabilityState'];
+  fromSnapshot: boolean;
+}
+
+export const doesQuotaWindowEvidenceSupersedeRowQuota = (
+  row: Pick<AccountRow, 'quota'>,
+  evaluation: AccountQuotaWindowEvidenceEvaluation | null
+): boolean => {
+  if (!evaluation) return false;
+  if (row.quota.status === 'unknown') return true;
+  if (
+    row.quota.status !== 'ok' &&
+    row.quota.status !== 'low' &&
+    row.quota.status !== 'exhausted'
+  ) {
+    return false;
+  }
+  if (evaluation.observedAtMs === null) return false;
+  const rowQuotaObservedAtMs = getAccountAvailabilityQuotaObservedAtMs(row as AccountRow);
+  return rowQuotaObservedAtMs === null || evaluation.observedAtMs > rowQuotaObservedAtMs;
+};
+
+export const getEffectiveAccountQuota = (
+  row: Pick<AccountRow, 'quota' | 'quotaSnapshotEvidence'>,
+  windowEvaluation?: AccountQuotaWindowEvidenceEvaluation | null
+): EffectiveAccountQuotaSummary => {
+  const evaluation =
+    windowEvaluation !== undefined ? windowEvaluation : (row.quotaSnapshotEvidence ?? null);
+  if (evaluation && doesQuotaWindowEvidenceSupersedeRowQuota(row, evaluation)) {
+    return {
+      status:
+        evaluation.state === 'exhausted'
+          ? 'exhausted'
+          : evaluation.low
+            ? 'low'
+            : 'ok',
+      remainingPercent: evaluation.remainingPercent,
+      usedPercent: evaluation.usedPercent,
+      resetLabel: evaluation.resetLabel !== '-' ? evaluation.resetLabel : row.quota.resetLabel,
+      resetAtMs: evaluation.resetAtMs ?? row.quota.resetAtMs,
+      resetAccuracy:
+        evaluation.resetAccuracy !== 'unknown' ? evaluation.resetAccuracy : row.quota.resetAccuracy,
+      source: evaluation.observationSource === 'response_header' ? 'observed-header' : 'cache',
+      observedAtMs: evaluation.observedAtMs,
+      groupedAvailabilityState:
+        evaluation.antigravityAvailability?.state ?? row.quota.groupedAvailabilityState,
+      fromSnapshot: true,
+    };
+  }
+  return {
+    status: row.quota.status,
+    remainingPercent: row.quota.remainingPercent,
+    usedPercent: row.quota.usedPercent,
+    resetLabel: row.quota.resetLabel,
+    resetAtMs: row.quota.resetAtMs,
+    resetAccuracy: row.quota.resetAccuracy,
+    source: row.quota.source,
+    observedAtMs: getAccountAvailabilityQuotaObservedAtMs(row as AccountRow),
+    groupedAvailabilityState: row.quota.groupedAvailabilityState,
+    fromSnapshot: false,
+  };
+};
+
 export const isAccountInspectionHealthyEvidence = (row: AccountRow): boolean => {
   const inspection = row.inspection;
   if (
     !inspection ||
-    (row.authenticationAtMs > 0 && inspection.createdAtMs < row.authenticationAtMs) ||
+    (row.availabilityBoundaryAtMs > 0 && inspection.createdAtMs < row.availabilityBoundaryAtMs) ||
     isAccountInspectionAuthenticationFailure(row) ||
     isInspectionQuotaCredentialEvidence(row)
   ) {
@@ -807,6 +1180,19 @@ export const hasAccountQuotaLimitEvidence = (
   row.quota.spendControlReached === true ||
   hasAccountNonSpendControlQuotaLimitEvidence(row, requestEvidenceInput);
 
+const isRequestEvidenceSupersededByBoundary = (
+  row: AccountRow,
+  evidence: Pick<AccountRequestHealthEvidence, 'kind' | 'request'>
+): boolean => {
+  if (evidence.kind === 'success') {
+    return evidence.request.timestamp_ms <= row.availabilityBoundaryAtMs;
+  }
+  if (evidence.kind === 'credential_failure') {
+    return evidence.request.timestamp_ms <= row.authenticationAtMs;
+  }
+  return false;
+};
+
 export const isAccountRequestHealthEvidenceCurrent = (
   row: AccountRow,
   evidence: AccountRequestHealthEvidence | null
@@ -818,10 +1204,7 @@ export const isAccountRequestHealthEvidenceCurrent = (
   ) {
     return false;
   }
-  if (
-    (evidence.kind === 'success' || evidence.kind === 'credential_failure') &&
-    evidence.request.timestamp_ms <= row.authenticationAtMs
-  ) {
+  if (isRequestEvidenceSupersededByBoundary(row, evidence)) {
     return false;
   }
   return (
@@ -845,10 +1228,7 @@ export const isAccountRequestCredentialEvidenceCurrent = (
   ) {
     return false;
   }
-  if (
-    (credentialEvidence.kind === 'success' || credentialEvidence.kind === 'credential_failure') &&
-    credentialEvidence.request.timestamp_ms <= row.authenticationAtMs
-  ) {
+  if (isRequestEvidenceSupersededByBoundary(row, credentialEvidence)) {
     return false;
   }
   return (

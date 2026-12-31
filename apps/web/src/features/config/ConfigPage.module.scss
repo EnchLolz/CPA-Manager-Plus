@@ -61,6 +61,42 @@
   }
 }
 
+.stickyControlBar {
+  position: sticky;
+  top: var(--header-height);
+  z-index: 35;
+  transition:
+    box-shadow 0.18s ease,
+    border-color 0.18s ease,
+    border-radius 0.18s ease,
+    background-color 0.18s ease;
+
+  @include mobile {
+    position: static;
+    top: auto;
+    z-index: auto;
+  }
+}
+
+.stickyControlBarStuck {
+  background: var(--floating-surface);
+  backdrop-filter: var(--glass-backdrop-filter);
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+  border-color: color-mix(in srgb, var(--border-color) 92%, var(--primary-color) 8%);
+  border-top-color: transparent;
+  /* floating layer: elevation allowed */
+  box-shadow: var(--floating-shadow-sm);
+
+  @include mobile {
+    background: var(--bg-primary);
+    backdrop-filter: none;
+    border-radius: var(--app-radius-lg);
+    border-color: var(--border-color);
+    box-shadow: var(--app-specular-highlight);
+  }
+}
+
 .content {
   display: flex;
   flex-direction: column;

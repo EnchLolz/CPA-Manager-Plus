@@ -272,8 +272,8 @@ func (target *ownedStopTarget) Release() {
 	}
 }
 
-// childEnvironment strips the Supervisor-private namespace and executable
-// setting. Other entries retain their names, values and order.
+// childEnvironment strips CPAMP, database, and cache namespaces and
+// executable settings. Other entries retain their names, values and order.
 func childEnvironment(parent []string, windows bool) []string {
 	cpaGoMemLimit := ""
 	for _, entry := range parent {
@@ -299,9 +299,9 @@ func childEnvironment(parent []string, windows bool) []string {
 		if windows {
 			matchKey = strings.ToUpper(key)
 		}
-		if strings.HasPrefix(matchKey, "CPAMP_RUNTIME_") ||
-			matchKey == "CPAMP_CPA_EXECUTABLE" ||
-			matchKey == "CPAMP_CPA_ARTIFACT_MANIFEST" ||
+		if strings.HasPrefix(matchKey, "CPAMP_") ||
+			strings.HasPrefix(matchKey, "MYSQL_") ||
+			strings.HasPrefix(matchKey, "REDIS_") ||
 			matchKey == "MANAGEMENT_PASSWORD" {
 			continue
 		}

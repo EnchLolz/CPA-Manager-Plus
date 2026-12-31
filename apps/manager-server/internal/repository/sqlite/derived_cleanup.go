@@ -12,6 +12,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	quotasnapshotrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotasnapshot"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/sqliteutil"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
@@ -20,8 +21,17 @@ const (
 	derivedCleanupPause         = 50 * time.Millisecond
 	derivedRetryDelay           = 30 * time.Second
 	derivedCheckInterval        = 30 * time.Second
+	derivedBusyBackoffBase      = time.Second
+	derivedBusyBackoffMax       = 15 * time.Second
+	derivedPressureYieldDelay   = 500 * time.Millisecond
+	derivedMaxPressureDefer     = 15 * time.Second
 	derivedDeferredIndexesTable = "usage_derived_deferred_indexes"
 )
+
+type DerivedMaintenanceOptions struct {
+	InitialDelay  time.Duration
+	WritePressure func() bool
+}
 
 var derivedLegacyTables = []string{
 	usageAccountModelRollupsLegacy,
@@ -202,6 +212,7 @@ var derivedIndexStatements = []struct {
 	{"idx_quota_cycles_active", "account_quota_cycles", `create unique index if not exists idx_quota_cycles_active on account_quota_cycles(activation_id) where actual_end_ms is null`},
 	{"idx_quota_cycles_history", "account_quota_cycles", `create index if not exists idx_quota_cycles_history on account_quota_cycles(activation_id, actual_start_ms desc)`},
 	{"idx_quota_snapshots_latest", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_latest on account_quota_snapshots(account_key, provider, provider_window_id, model_scope_kind, model_scope_key, observed_at_ms desc)`},
+	{quotasnapshotrepo.CandidateIndexName, "account_quota_snapshots", quotasnapshotrepo.CandidateIndexSQL},
 	{"idx_quota_snapshots_observation", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_observation on account_quota_snapshots(observation_id)`},
 	{"idx_quota_snapshots_window_cycle", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_window_cycle on account_quota_snapshots(logical_window_id, cycle_id, observed_at_ms desc)`},
 	{"idx_quota_snapshots_cycle_evidence", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_cycle_evidence on account_quota_snapshots(cycle_id, observed_at_ms, id)`},
@@ -302,7 +313,7 @@ func StartDerivedMaintenance(ctx context.Context, db *sql.DB) {
 	if db == nil {
 		return
 	}
-	go runDerivedMaintenance(ctx, db, 0)
+	go runDerivedMaintenance(ctx, db, DerivedMaintenanceOptions{})
 }
 
 // StartDerivedMaintenanceTracked launches the periodic derived cleanup loop and
@@ -315,29 +326,35 @@ func StartDerivedMaintenanceTracked(ctx context.Context, db *sql.DB) func() {
 // cleanup loop after initialDelay and returns a wait function that blocks until
 // that goroutine exits.
 func StartDerivedMaintenanceTrackedWithInitialDelay(ctx context.Context, db *sql.DB, initialDelay time.Duration) func() {
+	return StartDerivedMaintenanceTrackedWithOptions(ctx, db, DerivedMaintenanceOptions{
+		InitialDelay: initialDelay,
+	})
+}
+
+func StartDerivedMaintenanceTrackedWithOptions(ctx context.Context, db *sql.DB, opts DerivedMaintenanceOptions) func() {
 	if db == nil {
 		return func() {}
 	}
-	if initialDelay < 0 {
-		initialDelay = 0
+	if opts.InitialDelay < 0 {
+		opts.InitialDelay = 0
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runDerivedMaintenance(ctx, db, initialDelay)
+		runDerivedMaintenance(ctx, db, opts)
 	}()
 	return func() { <-done }
 }
 
-func runDerivedMaintenance(ctx context.Context, db *sql.DB, initialDelay time.Duration) {
+func runDerivedMaintenance(ctx context.Context, db *sql.DB, opts DerivedMaintenanceOptions) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if initialDelay > 0 {
+	if opts.InitialDelay > 0 {
 		if ctx.Err() != nil {
 			return
 		}
-		delayTimer := time.NewTimer(initialDelay)
+		delayTimer := time.NewTimer(opts.InitialDelay)
 		select {
 		case <-ctx.Done():
 			if !delayTimer.Stop() {
@@ -357,57 +374,143 @@ func runDerivedMaintenance(ctx context.Context, db *sql.DB, initialDelay time.Du
 	defer ticker.Stop()
 	var holdRetryTimer *time.Timer
 	var holdRetryC <-chan time.Time
-	defer func() {
-		if holdRetryTimer != nil {
-			holdRetryTimer.Stop()
+	resetRetryTimer := func(d time.Duration) {
+		if d <= 0 {
+			d = 250 * time.Millisecond
 		}
-	}()
-	for {
-		pendingBackfill, backfillErr := isHistoricalBackfillPending(ctx, db)
-		if backfillErr != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			log.Printf("[derived-migration] check historical backfill status failed: %v", backfillErr)
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-			continue
-		}
-		if pendingBackfill {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-			continue
-		}
-		processed, held, err := cleanupDerivedUntilIdleOnline(ctx, db)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			log.Printf("[derived-migration] periodic cleanup failed: %v", err)
-		} else if processed > 0 {
-			log.Printf("[derived-migration] periodic cleanup completed processed=%d", processed)
-		}
-		if held {
-			if holdRetryTimer == nil {
-				holdRetryTimer = time.NewTimer(250 * time.Millisecond)
-			} else {
-				holdRetryTimer.Reset(250 * time.Millisecond)
-			}
-			holdRetryC = holdRetryTimer.C
-		} else if holdRetryTimer != nil {
+		if holdRetryTimer == nil {
+			holdRetryTimer = time.NewTimer(d)
+		} else {
 			if !holdRetryTimer.Stop() {
 				select {
 				case <-holdRetryTimer.C:
 				default:
 				}
 			}
-			holdRetryC = nil
+			holdRetryTimer.Reset(d)
+		}
+		holdRetryC = holdRetryTimer.C
+	}
+	stopRetryTimer := func() {
+		if holdRetryTimer == nil {
+			return
+		}
+		if !holdRetryTimer.Stop() {
+			select {
+			case <-holdRetryTimer.C:
+			default:
+			}
+		}
+		holdRetryC = nil
+	}
+	defer stopRetryTimer()
+
+	busyStreak := 0
+	var earliestNextRun time.Time
+	var pressureDeferredSince time.Time
+	for {
+		if !earliestNextRun.IsZero() {
+			if remaining := time.Until(earliestNextRun); remaining > 0 {
+				// Preserve ticker phase while preventing periodic ticks from
+				// bypassing the active SQLITE_BUSY cooldown window.
+				resetRetryTimer(remaining)
+				select {
+				case <-ctx.Done():
+					return
+				case <-holdRetryC:
+					holdRetryC = nil
+				case <-ticker.C:
+				}
+				continue
+			}
+			earliestNextRun = time.Time{}
+		}
+		pendingBackfill, backfillErr := isHistoricalBackfillPending(ctx, db)
+		if backfillErr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if sqliteutil.IsBusyError(backfillErr) {
+				busyStreak++
+				delay := min(derivedBusyBackoffBase<<min(busyStreak-1, 4), derivedBusyBackoffMax)
+				earliestNextRun = time.Now().Add(delay)
+				log.Printf("[derived-migration] backfill check deferred on sqlite busy (consecutive=%d): %v", busyStreak, backfillErr)
+				resetRetryTimer(delay)
+			} else {
+				earliestNextRun = time.Time{}
+				log.Printf("[derived-migration] check historical backfill status failed: %v", backfillErr)
+				stopRetryTimer()
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-holdRetryC:
+				holdRetryC = nil
+			case <-ticker.C:
+			}
+			continue
+		}
+		if pendingBackfill {
+			busyStreak = 0
+			earliestNextRun = time.Time{}
+			pressureDeferredSince = time.Time{}
+			stopRetryTimer()
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			continue
+		}
+
+		writePressureCheck := func() bool {
+			if opts.WritePressure == nil || !opts.WritePressure() {
+				pressureDeferredSince = time.Time{}
+				return false
+			}
+			now := time.Now()
+			if pressureDeferredSince.IsZero() {
+				pressureDeferredSince = now
+			}
+			if now.Sub(pressureDeferredSince) < derivedMaxPressureDefer {
+				return true
+			}
+			// Anti-starvation floor reached under sustained high QPS: allow one
+			// bounded batch cycle, then reset the deferral window.
+			pressureDeferredSince = time.Time{}
+			return false
+		}
+
+		processed, held, pressured, err := cleanupDerivedUntilIdleOnlineWithPressure(ctx, db, writePressureCheck)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if sqliteutil.IsBusyError(err) {
+				busyStreak++
+				delay := min(derivedBusyBackoffBase<<min(busyStreak-1, 4), derivedBusyBackoffMax)
+				earliestNextRun = time.Now().Add(delay)
+				log.Printf("[derived-migration] periodic cleanup deferred on sqlite busy (consecutive=%d): %v", busyStreak, err)
+				resetRetryTimer(delay)
+			} else {
+				busyStreak = 0
+				earliestNextRun = time.Time{}
+				log.Printf("[derived-migration] periodic cleanup failed: %v", err)
+				stopRetryTimer()
+			}
+		} else {
+			busyStreak = 0
+			earliestNextRun = time.Time{}
+			if processed > 0 {
+				log.Printf("[derived-migration] periodic cleanup completed processed=%d", processed)
+			}
+			if held {
+				resetRetryTimer(250 * time.Millisecond)
+			} else if pressured {
+				resetRetryTimer(derivedPressureYieldDelay)
+			} else {
+				stopRetryTimer()
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -444,23 +547,31 @@ func isHistoricalBackfillPending(ctx context.Context, db *sql.DB) (bool, error) 
 }
 
 func cleanupDerivedUntilIdle(ctx context.Context, db *sql.DB) (int64, error) {
-	processed, _, err := cleanupDerivedUntilIdleInternal(ctx, db, false)
+	processed, _, _, err := cleanupDerivedUntilIdleInternal(ctx, db, false, nil)
 	return processed, err
 }
 
 func cleanupDerivedUntilIdleOnline(ctx context.Context, db *sql.DB) (int64, bool, error) {
-	return cleanupDerivedUntilIdleInternal(ctx, db, true)
+	processed, held, _, err := cleanupDerivedUntilIdleInternal(ctx, db, true, nil)
+	return processed, held, err
 }
 
-func cleanupDerivedUntilIdleInternal(ctx context.Context, db *sql.DB, leasePerBatch bool) (int64, bool, error) {
+func cleanupDerivedUntilIdleOnlineWithPressure(ctx context.Context, db *sql.DB, writePressure func() bool) (int64, bool, bool, error) {
+	return cleanupDerivedUntilIdleInternal(ctx, db, true, writePressure)
+}
+
+func cleanupDerivedUntilIdleInternal(ctx context.Context, db *sql.DB, leasePerBatch bool, writePressure func() bool) (int64, bool, bool, error) {
 	processed := int64(0)
 	for {
+		if leasePerBatch && writePressure != nil && writePressure() {
+			return processed, false, true, nil
+		}
 		var done func()
 		if leasePerBatch {
 			var blocked bool
 			done, blocked = middleware.BeginBackgroundMutation()
 			if blocked {
-				return processed, true, nil
+				return processed, true, false, nil
 			}
 		}
 		batchProcessed, pending, err := cleanupDerivedBatch(ctx, db, derivedCleanupBatchLimit)
@@ -468,7 +579,7 @@ func cleanupDerivedUntilIdleInternal(ctx context.Context, db *sql.DB, leasePerBa
 			done()
 		}
 		if err != nil {
-			return processed, false, err
+			return processed, false, false, err
 		}
 		processed += batchProcessed
 		if batchProcessed > 0 && processed == batchProcessed {
@@ -478,10 +589,10 @@ func cleanupDerivedUntilIdleInternal(ctx context.Context, db *sql.DB, leasePerBa
 			log.Printf("[derived-migration] cleanup progress processed=%d", processed)
 		}
 		if !pending {
-			return processed, false, nil
+			return processed, false, false, nil
 		}
 		if !waitDerivedMaintenance(ctx, derivedCleanupPause) {
-			return processed, false, ctx.Err()
+			return processed, false, false, ctx.Err()
 		}
 	}
 }
@@ -1122,15 +1233,54 @@ func staleDerivedCleanupTargets(ctx context.Context, db *sql.DB) ([]derivedClean
 	return targets, nil
 }
 
+func derivedCleanupRevisionToken(revision string, rootPage int64) string {
+	return fmt.Sprintf("%s\x00%d", revision, rootPage)
+}
+
+// Check the revision, table identity and tail in one read snapshot. Only an
+// idle result is authoritative; never carry these values into a delete.
+func derivedCleanupTargetIdle(ctx context.Context, db *sql.DB, target derivedCleanupTarget) (bool, error) {
+	revisionSQL, arg := `select ?`, target.activeRevision
+	if target.stateTable != "" {
+		revisionSQL = `select trim(structure_revision) from ` + target.stateTable + ` where rollup_name = ?`
+		arg = target.stateName
+	}
+	var revision, token string
+	var rootPage int64
+	err := db.QueryRowContext(ctx, `with active(revision) as (`+revisionSQL+`)
+		select active.revision, m.rootpage, c.revision_token
+		from active, sqlite_master m, usage_derived_cleanup_cursors c
+		where m.type = 'table' and m.name = ? and c.target_name = ? and c.table_name = m.name
+			and typeof(c.last_rowid) = 'integer'
+			and not exists (select 1 from `+target.tableName+` where rowid > c.last_rowid)`,
+		arg, target.tableName, target.name).Scan(&revision, &rootPage, &token)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return token == derivedCleanupRevisionToken(revision, rootPage), nil
+}
+
 func cleanupStaleDerivedTargetBatch(
 	ctx context.Context,
 	db *sql.DB,
 	target derivedCleanupTarget,
 	limit int,
 ) (int64, bool, error) {
+	// BeginTx takes the SQLite writer lock even if the batch finds no rows.
+	if idle, err := derivedCleanupTargetIdle(ctx, db, target); err != nil || idle {
+		return 0, false, err
+	}
+	return cleanupStaleDerivedTargetInWriteTx(ctx, db, target, limit)
+}
+
+func cleanupStaleDerivedTargetInWriteTx(ctx context.Context, db *sql.DB, target derivedCleanupTarget, limit int) (int64, bool, error) {
 	if limit <= 0 {
 		limit = derivedCleanupBatchLimit
 	}
+
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, false, err
@@ -1156,16 +1306,16 @@ func cleanupStaleDerivedTargetBatch(
 		where type = 'table' and name = ?`, target.tableName).Scan(&rootPage); err != nil {
 		return 0, false, err
 	}
-	revisionToken := fmt.Sprintf("%s\x00%d", activeRevision, rootPage)
+	revisionToken := derivedCleanupRevisionToken(activeRevision, rootPage)
 	lastRowID := int64(0)
-	var storedToken string
-	err = tx.QueryRowContext(ctx, `select revision_token, last_rowid
-		from usage_derived_cleanup_cursors where target_name = ?`, target.name).Scan(&storedToken, &lastRowID)
-	if errors.Is(err, sql.ErrNoRows) {
-		lastRowID = 0
-	} else if err != nil {
+	var storedTable, storedToken string
+	err = tx.QueryRowContext(ctx, `select table_name, revision_token, last_rowid
+		from usage_derived_cleanup_cursors where target_name = ?`, target.name).Scan(&storedTable, &storedToken, &lastRowID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, false, err
-	} else if storedToken != revisionToken {
+	}
+	currentCursor := storedTable == target.tableName && storedToken == revisionToken
+	if !currentCursor {
 		lastRowID = 0
 	}
 
@@ -1189,6 +1339,11 @@ func cleanupStaleDerivedTargetBatch(
 	}
 	if err := rows.Close(); err != nil {
 		return 0, false, err
+	}
+
+	// Another cleaner may have caught up before we acquired the writer lock.
+	if scanned == 0 && currentCursor {
+		return 0, false, nil
 	}
 
 	processed := int64(0)

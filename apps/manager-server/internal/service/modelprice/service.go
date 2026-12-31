@@ -23,6 +23,8 @@ import (
 )
 
 var ErrStructureChangeAfterRawDeletion = modelpricerepo.ErrStructureChangeAfterRawDeletion
+var ErrAssociationConflict = modelpricerepo.ErrAssociationConflict
+var ErrCandidateStale = errors.New("selected models.dev candidate is stale or unavailable; refresh candidates and retry")
 
 const (
 	SyncSourceModelsDev  = "models.dev"
@@ -48,7 +50,14 @@ const defaultSyncProxyResolutionTimeout = 5 * time.Second
 const defaultRuntimeModelDiscoveryTimeout = 5 * time.Second
 
 type UpdateRequest struct {
-	Prices map[string]store.ModelPrice `json:"prices"`
+	Prices           map[string]store.ModelPrice `json:"prices"`
+	ExpectedRevision string                      `json:"expectedRevision,omitempty"`
+}
+
+type UpdateAssociationRequest struct {
+	Model    string            `json:"model"`
+	Price    store.ModelPrice  `json:"price"`
+	Expected *store.ModelPrice `json:"expected"`
 }
 
 type SyncRequest struct {
@@ -68,6 +77,7 @@ type SyncResult struct {
 	ProxyUsed                  bool                        `json:"proxyUsed,omitempty"`
 	SourceResults              []SyncSourceResult          `json:"sourceResults,omitempty"`
 	Prices                     map[string]store.ModelPrice `json:"prices"`
+	Revision                   string                      `json:"revision,omitempty"`
 	RuntimeModelCount          int                         `json:"runtimeModelCount,omitempty"`
 	RuntimeModelDiscoveryError string                      `json:"runtimeModelDiscoveryError,omitempty"`
 }
@@ -385,10 +395,14 @@ func (s *Service) notifyPricesChanged() {
 }
 
 func (s *Service) Replace(ctx context.Context, prices map[string]store.ModelPrice) (map[string]store.ModelPrice, error) {
+	return s.ReplaceWithRevision(ctx, prices, "")
+}
+
+func (s *Service) ReplaceWithRevision(ctx context.Context, prices map[string]store.ModelPrice, expectedRevision string) (map[string]store.ModelPrice, error) {
 	if prices == nil {
 		return nil, errors.New("prices are required")
 	}
-	if err := s.store.SaveModelPrices(ctx, prices); err != nil {
+	if err := s.store.SaveModelPricesWithRevision(ctx, prices, expectedRevision); err != nil {
 		return nil, err
 	}
 	s.notifyPricesChanged()
@@ -441,12 +455,17 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (SyncResult, error)
 			}
 			return SyncResult{
 				Prices:                     prices,
+				Revision:                   model.ModelPriceTableRevision(prices),
 				RuntimeModelCount:          runtimeModelCount,
 				RuntimeModelDiscoveryError: discoveryErrStr,
 			}, nil
 		}
 	}
 
+	existingPrices, err := s.store.LoadModelPrices(ctx)
+	if err != nil {
+		return SyncResult{}, err
+	}
 	client, proxyUsed, err := s.syncHTTPClient(ctx)
 	if err != nil {
 		return SyncResult{}, err
@@ -458,19 +477,20 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (SyncResult, error)
 	selection := selectModelPriceCollection(remotePrices, effectiveModels)
 	preserved := []string(nil)
 	if hasFailedSyncSource(sourceResults) {
-		existingPrices, err := s.store.LoadModelPrices(ctx)
-		if err != nil {
-			return SyncResult{}, err
-		}
 		selection, preserved = preserveFailedSourcePrices(selection, existingPrices, sourceResults, effectiveModels)
 	}
-	result, err := s.store.UpsertSyncedModelPrices(ctx, selection.Prices)
+	preserved = append(preserved, refreshPinnedPrices(selection, remotePrices, existingPrices, effectiveModels)...)
+	result, err := s.store.UpsertSyncedModelPricesWithWitness(ctx, selection.Prices, existingPrices)
 	if err != nil {
 		return SyncResult{}, err
 	}
 	for _, modelID := range result.Preserved {
 		delete(selection.Matched, modelID)
+		if existing, ok := existingPrices[modelID]; !ok || existing.AssociationMode != model.ModelPriceAssociationManual {
+			preserved = append(preserved, modelID)
+		}
 	}
+	preserved = uniqueSortedStrings(preserved)
 	if result.Imported > 0 {
 		s.notifyPricesChanged()
 	}
@@ -495,6 +515,7 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (SyncResult, error)
 		ProxyUsed:                  proxyUsed,
 		SourceResults:              sourceResults,
 		Prices:                     prices,
+		Revision:                   model.ModelPriceTableRevision(prices),
 		RuntimeModelCount:          runtimeModelCount,
 		RuntimeModelDiscoveryError: discoveryErrStr,
 	}, nil
@@ -686,7 +707,7 @@ func preserveFailedSourcePrices(
 		if requestedScope != nil && !requestedScope[modelID] {
 			continue
 		}
-		if !failedSources[existing.Source] {
+		if existing.AssociationMode == model.ModelPriceAssociationPinned || !failedSources[existing.Source] {
 			continue
 		}
 		candidate, hasCandidate := selection.Prices[modelID]

@@ -1328,12 +1328,15 @@ func createBundle(ctx context.Context, layout Layout, bundleDir string, lock *pr
 	if _, err := resolveValidatedScratchBase(h.scratchDir, append(layoutProtectedRoots(l), extraRoots...)...); err != nil {
 		return Manifest{}, err
 	}
+	setProgressStage(ctx, StageBackupInspect, 0)
 	before, err := inspect(ctx, l)
 	if err != nil {
 		return Manifest{}, err
 	}
 	before.Fence = CooperatingFence
+	beforeTotal := manifestTotalBytes(before)
 	if !recoverJournal {
+		setProgressStage(ctx, StageBackupValidate, 0)
 		if err := validateMatchingEvidenceWithExpected(ctx, l, h.scratchDir, &before, extraRoots...); err != nil {
 			return Manifest{}, fmt.Errorf("source matching evidence invalid: %w", err)
 		}
@@ -1351,6 +1354,7 @@ func createBundle(ctx context.Context, layout Layout, bundleDir string, lock *pr
 	if copyFn == nil {
 		copyFn = copyFile
 	}
+	setProgressStage(ctx, StageBackupCopy, beforeTotal)
 	if err := materialize(ctx, l, tmp, before, copyFn); err != nil {
 		return Manifest{}, err
 	}
@@ -1360,14 +1364,18 @@ func createBundle(ctx context.Context, layout Layout, bundleDir string, lock *pr
 	if err := validateLock(); err != nil {
 		return Manifest{}, err
 	}
+	setProgressStage(ctx, StageBackupVerifySource, beforeTotal)
 	if err := Revalidate(ctx, l, before); err != nil {
 		return Manifest{}, err
 	}
-	if err := Revalidate(ctx, BundleLayout(tmp), before); err != nil {
-		return Manifest{}, err
-	}
+	setProgressStage(ctx, StageBackupVerifyStaged, beforeTotal)
 	sealed := before
 	if recoverJournal {
+		// Recovery changes the staged database before sealing, so verify the
+		// raw copies against the source before letting SQLite open them.
+		if err := Revalidate(ctx, BundleLayout(tmp), before); err != nil {
+			return Manifest{}, err
+		}
 		if err := recoverRollbackJournal(ctx, BundleLayout(tmp)); err != nil {
 			return Manifest{}, err
 		}
@@ -1377,6 +1385,7 @@ func createBundle(ctx context.Context, layout Layout, bundleDir string, lock *pr
 		}
 		sealed.Fence = CooperatingFence
 		sealed.Recovery = &RecoveryEvidence{Method: rollbackRecoveryMethod, SourceRevision: before.SourceRevision}
+		setProgressStage(ctx, StageBackupValidate, 0)
 		if err := validateMatchingEvidenceWithExpected(ctx, BundleLayout(tmp), h.scratchDir, &sealed, append(layoutProtectedRoots(l), extraRoots...)...); err != nil {
 			return Manifest{}, fmt.Errorf("bundle matching evidence invalid: %w", err)
 		}
@@ -1388,7 +1397,14 @@ func createBundle(ctx context.Context, layout Layout, bundleDir string, lock *pr
 	h.checkpoint("manifest-written")
 	// The expensive matching/production checks must precede the final source
 	// observation. This still requires external writer isolation by the owner.
-	if err := p.publish(ctx, sealed, func() error {
+	if recoverJournal {
+		setProgressStage(ctx, StageBackupPublish, 0)
+	}
+	if err := p.publish(withNestedVerify(ctx), sealed, func() error {
+		// For raw copies, publish's post-sync readback is the staged check.
+		if !recoverJournal {
+			setProgressStage(ctx, StageBackupPublish, 0)
+		}
 		if err := validateLock(); err != nil {
 			return err
 		}
@@ -1487,6 +1503,7 @@ func verify(ctx context.Context, bundleDir string, allowUnpublished bool) (Manif
 	if err := validateRecoveryEvidence(m); err != nil {
 		return Manifest{}, err
 	}
+	setVerifyProgressStage(ctx, manifestTotalBytes(m))
 	if err := Revalidate(ctx, BundleLayout(root), m); err != nil {
 		return Manifest{}, err
 	}
@@ -1521,10 +1538,12 @@ func RestoreNewWithScratch(ctx context.Context, bundleDir, targetDir, scratchDir
 }
 
 func restoreNew(ctx context.Context, bundleDir, newRoot string, h createHooks) (result Layout, resultErr error) {
-	m, err := Verify(ctx, bundleDir)
+	setProgressStage(ctx, StageRestoreVerify, 0)
+	m, err := Verify(withNestedVerify(ctx), bundleDir)
 	if err != nil {
 		return Layout{}, err
 	}
+	totalBytes := manifestTotalBytes(m)
 	l := BundleLayout(bundleDir)
 	dest, err := prepareDestination(newRoot, l)
 	if err != nil {
@@ -1548,6 +1567,7 @@ func restoreNew(ctx context.Context, bundleDir, newRoot string, h createHooks) (
 	// Validate matching evidence on the verified bundle BEFORE materializing
 	// into target staging, so the scratch copy is deleted before target bytes
 	// are written (preventing concurrent scratch + target DB duplication).
+	setProgressStage(ctx, StageRestoreValidate, 0)
 	if err := validateMatchingEvidenceWithExpected(ctx, l, h.scratchDir, &m, restoreRoots...); err != nil {
 		return Layout{}, fmt.Errorf("restore matching evidence failed: %w", err)
 	}
@@ -1562,24 +1582,24 @@ func restoreNew(ctx context.Context, bundleDir, newRoot string, h createHooks) (
 	if copyFn == nil {
 		copyFn = copyFile
 	}
+	setProgressStage(ctx, StageRestoreCopy, totalBytes)
 	if err := materialize(ctx, l, tmp, m, copyFn); err != nil {
 		return Layout{}, err
 	}
 	if h.beforeRevalidate != nil {
 		h.beforeRevalidate()
 	}
-	// Streaming read-only SHA-256 + regular/single-link verification of every
-	// materialized file against the verified manifest before atomic publication.
-	if err := Revalidate(ctx, BundleLayout(tmp), m); err != nil {
-		return Layout{}, err
-	}
+	// Publish reads back the synced staging tree against the verified manifest
+	// before its final source check and atomic rename.
+	setProgressStage(ctx, StageRestoreVerifyStaged, totalBytes)
 	h.checkpoint("matching-validated")
 	if err := writeManifest(tmp, m); err != nil {
 		return Layout{}, err
 	}
 	h.checkpoint("manifest-written")
-	if err := p.publish(ctx, m, func() error {
-		current, err := Verify(ctx, bundleDir)
+	if err := p.publish(withNestedVerify(ctx), m, func() error {
+		setProgressStage(ctx, StageRestorePublish, 0)
+		current, err := Verify(withNestedVerify(ctx), bundleDir)
 		if err != nil {
 			return err
 		}

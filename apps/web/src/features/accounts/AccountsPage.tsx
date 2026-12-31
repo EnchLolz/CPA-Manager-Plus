@@ -145,14 +145,18 @@ import {
   filterSuppressedAccountInspectionResults,
   findAccountRowForInspectionTarget,
   filterAccountRows,
+  getAccountAvailabilityBoundaryAtMs,
   getHandledAccountInspectionResultKeys,
   getPlanOptionLabel,
   getPlanOptionValues,
   getPlanOptions,
   getProviderOptions,
+  hasAuthFileVerifiedAutomaticRefreshProvenance,
   isAccountCodexStatusFilter,
   normalizeAccountProvider,
+  readAuthFileAvailabilityRefreshBoundaryAtMs,
   readAuthFileCredentialRefreshAtMs,
+  readAuthFileUnverifiedAdoptedReplacementAtMs,
   readAuthFileVerifiedAuthAtMs,
   readAuthFileUpdatedAtMs,
   sortAccountRows,
@@ -242,6 +246,7 @@ import {
   buildAccountHistoryByRowKey,
   buildAccountHistoryTargetBatches,
   buildAccountHistoryTargetEntries,
+  partitionAccountHistoryTargetBatches,
   retainAccountHistoryRowKeys,
   type AccountHistoryTargetEntry,
 } from '@/features/accounts/model/accountHistoryRows';
@@ -829,6 +834,31 @@ const keepAuthenticationRecoveryBoundary = (
   fallbackHeaderBaselinePending: false,
 });
 
+const recordObservedExternalReplacementBoundaries = (
+  current: Map<string, AccountCredentialEvidenceBoundary>,
+  files: readonly AuthFileItem[]
+): Map<string, AccountCredentialEvidenceBoundary> => {
+  let next: Map<string, AccountCredentialEvidenceBoundary> | null = null;
+  files.forEach((file) => {
+    // Check refresh provenance independently of transient disabled/unavailable/cooldown
+    // states so viewing a renewed credential during cooldown or disable never persists
+    // its renewal-stamped adopted_at as a permanent grant replacement.
+    if (hasAuthFileVerifiedAutomaticRefreshProvenance(file)) return;
+    const observedReplacementAtMs = readAuthFileUnverifiedAdoptedReplacementAtMs(file);
+    if (observedReplacementAtMs <= 0) return;
+    const key = getAuthFileSelectionKey(file);
+    const existing = current.get(key);
+    const existingAvailabilityAtMs = existing?.availabilityAtMs ?? 0;
+    if (existingAvailabilityAtMs >= observedReplacementAtMs) return;
+    if (!next) next = new Map(current);
+    next.set(key, {
+      ...(existing ?? EMPTY_ACCOUNT_CREDENTIAL_EVIDENCE_BOUNDARY),
+      availabilityAtMs: observedReplacementAtMs,
+    });
+  });
+  return next ?? current;
+};
+
 const releaseObservedRawStatusBoundaries = (
   current: Map<string, AccountCredentialEvidenceBoundary>,
   files: readonly AuthFileItem[]
@@ -840,6 +870,14 @@ const releaseObservedRawStatusBoundaries = (
     const uniqueFileNameFallback = key.startsWith(
       CREDENTIAL_EVIDENCE_UNIQUE_FILE_NAME_BOUNDARY_PREFIX
     );
+    if (
+      boundaryRawStatusMessages.length === 0 &&
+      boundaryRawStatusCodes.length === 0 &&
+      (!uniqueFileNameFallback ||
+        (boundary.authenticationAtMs === 0 && boundary.rawStatusAtMs === 0))
+    ) {
+      return;
+    }
     let matchingFiles: readonly AuthFileItem[];
     if (key.startsWith(CREDENTIAL_EVIDENCE_SOURCE_FILE_BOUNDARY_PREFIX)) {
       const fileName = key.slice(CREDENTIAL_EVIDENCE_SOURCE_FILE_BOUNDARY_PREFIX.length);
@@ -1098,6 +1136,7 @@ const mergeAccountCredentialEvidenceBoundaries = (
   let fallbackCooldownAtMs = 0;
   let fallbackCooldownBaselinePending = false;
   let authenticationAtMs = 0;
+  let availabilityAtMs = 0;
   let rawStatusAtMs = 0;
   boundaries.forEach((boundary) => {
     if (!boundary) return;
@@ -1133,6 +1172,7 @@ const mergeAccountCredentialEvidenceBoundaries = (
     fallbackCooldownBaselinePending =
       fallbackCooldownBaselinePending || boundary.fallbackCooldownBaselinePending === true;
     authenticationAtMs = Math.max(authenticationAtMs, boundary.authenticationAtMs ?? 0);
+    availabilityAtMs = Math.max(availabilityAtMs, boundary.availabilityAtMs ?? 0);
     rawStatusAtMs = Math.max(rawStatusAtMs, boundary.rawStatusAtMs);
     (boundary.rawStatusMessages ?? []).forEach((message) => rawStatusMessages.add(message));
     (boundary.rawStatusCodes ?? []).forEach((statusCode) => rawStatusCodes.add(statusCode));
@@ -1150,6 +1190,7 @@ const mergeAccountCredentialEvidenceBoundaries = (
     fallbackActionAtMs === 0 &&
     fallbackCooldownAtMs === 0 &&
     authenticationAtMs === 0 &&
+    availabilityAtMs === 0 &&
     rawStatusAtMs === 0 &&
     rawStatusMessages.size === 0 &&
     rawStatusCodes.size === 0
@@ -1179,6 +1220,7 @@ const mergeAccountCredentialEvidenceBoundaries = (
     fallbackCooldownAtMs,
     fallbackCooldownBaselinePending,
     authenticationAtMs,
+    ...(availabilityAtMs > 0 ? { availabilityAtMs } : {}),
     rawStatusAtMs,
     rawStatusMessages: Array.from(rawStatusMessages),
     rawStatusCodes: Array.from(rawStatusCodes),
@@ -1815,6 +1857,7 @@ export function AccountsPage() {
   const [historyRefreshing, setHistoryRefreshing] = useState(false);
   const [accountHistoryRefreshRevision, setAccountHistoryRefreshRevision] = useState(0);
   const [accountHistoryAutoRefreshRevision, setAccountHistoryAutoRefreshRevision] = useState(0);
+  const [accountHistoryManualRefreshRevision, setAccountHistoryManualRefreshRevision] = useState(0);
   const [accountQuotaRefreshRevision, setAccountQuotaRefreshRevision] = useState(0);
   const [listWindowUsageRefreshRevision, setListWindowUsageRefreshRevision] = useState(0);
   const [suppressedInspectionResultKeys, setSuppressedInspectionResultKeys] = useState<Set<string>>(
@@ -2127,7 +2170,13 @@ export function AccountsPage() {
   const accountHistoryAutoRequestContextKeyRef = useRef<string | null>(null);
   const accountWindowUsageReqIdRef = useRef(0);
   const accountWindowUsageAbortRef = useRef<AbortController | null>(null);
-  const accountWindowUsageAutoLoadKeyRef = useRef<string | null>(null);
+  const accountWindowUsageLoadRef = useRef<{
+    scope: string;
+    header: string;
+    poll: number;
+    pendingRefresh: boolean;
+  } | null>(null);
+  const [windowUsageCatchUpRevision, setWindowUsageCatchUpRevision] = useState(0);
   const isQuotaDetailDrawerOpenRef = useRef(false);
   const selectedDetailRowKeyRef = useRef<string | null>(null);
   isQuotaDetailDrawerOpenRef.current = detailTab === 'quota' && Boolean(selectedRowKey);
@@ -2894,7 +2943,7 @@ export function AccountsPage() {
     lastCommittedQuotaSnapshotRef.current.clear();
     quotaSnapshotLastWrittenSigRef.current.clear();
     accountActionCandidatesRef.current = [];
-    accountWindowUsageAutoLoadKeyRef.current = null;
+    accountWindowUsageLoadRef.current = null;
     listWindowUsageAutoLoadKeyRef.current = null;
     listCodexSnapshotReadyKeyRef.current = null;
     listCodexSnapshotReqIdRef.current += 1;
@@ -2992,10 +3041,13 @@ export function AccountsPage() {
           : loadFiles({ force: true }),
       loadHeaderSnapshots(),
     ]);
-    if (canUseAccountHistorySwrCache && activeCredentialEvidenceScopeKeyRef.current === refreshScopeKey) {
-      invalidateSwr(ACCOUNT_HISTORY_SWR_PREFIX, accountHistorySwrScopeKey);
+    if (activeCredentialEvidenceScopeKeyRef.current === refreshScopeKey) {
+      if (canUseAccountHistorySwrCache) {
+        invalidateSwr(ACCOUNT_HISTORY_SWR_PREFIX, accountHistorySwrScopeKey);
+      }
+      setAccountHistoryManualRefreshRevision((current) => current + 1);
+      setAccountHistoryAutoRefreshRevision((current) => current + 1);
     }
-    setAccountHistoryAutoRefreshRevision((current) => current + 1);
   }, [
     accountHistorySwrScopeKey,
     canUseAccountHistorySwrCache,
@@ -3084,7 +3136,10 @@ export function AccountsPage() {
   useEffect(() => {
     if (loading || error) return;
     setCredentialEvidenceBoundaries((current) =>
-      releaseObservedRawStatusBoundaries(current, files)
+      recordObservedExternalReplacementBoundaries(
+        releaseObservedRawStatusBoundaries(current, files),
+        files
+      )
     );
     setCredentialStatusBoundaries((current) => releaseObservedRawStatusBoundaries(current, files));
   }, [error, files, loading, setCredentialEvidenceBoundaries, setCredentialStatusBoundaries]);
@@ -4454,15 +4509,25 @@ export function AccountsPage() {
   );
   const getLatestPositiveRequestAtMs = useCallback(
     (file: AuthFileItem): number | null => {
+      const selectionKey = getAuthFileSelectionKey(file);
       const requestEvidence = resolveAccountRequestHealthEvidence(
-        requestEvidenceBySelectionKey.get(getAuthFileSelectionKey(file))
+        requestEvidenceBySelectionKey.get(selectionKey)
       );
       const requestCredentialEvidence = getAccountRequestCredentialEvidence(requestEvidence);
-      return requestCredentialEvidence?.direction === 'positive'
-        ? requestCredentialEvidence.request.timestamp_ms
-        : null;
+      if (requestCredentialEvidence?.direction !== 'positive') return null;
+      if (requestCredentialEvidence.kind === 'success') {
+        const availabilityBoundaryAtMs = getAccountAvailabilityBoundaryAtMs(
+          file,
+          getCredentialEvidenceBoundary(file),
+          credentialStatusBoundaries.get(selectionKey)
+        );
+        if (requestCredentialEvidence.request.timestamp_ms <= availabilityBoundaryAtMs) {
+          return null;
+        }
+      }
+      return requestCredentialEvidence.request.timestamp_ms;
     },
-    [requestEvidenceBySelectionKey]
+    [credentialStatusBoundaries, getCredentialEvidenceBoundary, requestEvidenceBySelectionKey]
   );
   const persistedQuotaAuthAtMsByRowKeyRef = useRef<Map<string, number>>(new Map());
   const persistedQuotaAuthAtMsByRowKey = useMemo(() => {
@@ -4786,10 +4851,18 @@ export function AccountsPage() {
       }
       const providerQuota = getActiveCodexQuota(file);
       const headerQuota = getFreshCodexHeaderQuota(file);
+      const isAuthFailureInspection = hasActiveCodexInspectionAuthenticationFailure(inspection);
+      const observedAvailabilityBoundaryAtMs = Math.max(
+        readAuthFileAvailabilityRefreshBoundaryAtMs(file),
+        getCredentialEvidenceBoundary(file).availabilityAtMs ?? 0,
+        credentialStatusBoundaries.get(selectionKey)?.availabilityAtMs ?? 0
+      );
       const cutoffs = getAccountCredentialEvidenceCutoffs({
         providerQuota,
         headerQuota,
-        credentialRefreshAtMs: readAuthFileCredentialRefreshAtMs(file) ?? 0,
+        credentialRefreshAtMs: isAuthFailureInspection
+          ? (readAuthFileCredentialRefreshAtMs(file) ?? 0)
+          : observedAvailabilityBoundaryAtMs,
       });
       const provider401AtMs =
         providerQuota?.status === 'error' && providerQuota.errorStatus === 401
@@ -4801,7 +4874,7 @@ export function AccountsPage() {
       );
       const datedAuthProofAtMs = getDatedAuthProofAtMs(file);
       const datedAuthInspectionCutoffAtMs =
-        hasActiveCodexInspectionAuthenticationFailure(inspection) &&
+        isAuthFailureInspection &&
         datedAuthProofAtMs > 0 &&
         (authenticationBoundaryAtMs <= 0 || datedAuthProofAtMs > authenticationBoundaryAtMs)
           ? datedAuthProofAtMs
@@ -5298,10 +5371,12 @@ export function AccountsPage() {
         managerServiceBase: featureAvailability.managerServiceBase,
         managementKey,
         managerConnectionFingerprint,
+        manualRefreshRevision: accountHistoryManualRefreshRevision,
         requestMonitoringAvailable: featureAvailability.requestMonitoringAvailable,
         targets: accountHistoryTargets.map((entry) => entry.target),
       }),
     [
+      accountHistoryManualRefreshRevision,
       accountHistoryTargets,
       connectionFingerprint,
       featureAvailability.checking,
@@ -6051,32 +6126,19 @@ export function AccountsPage() {
     const snapshot = getEffectiveCodexHeaderSnapshot(selectedRow.raw);
     return snapshot ? `${snapshot.event_hash}\u0000${snapshot.timestamp_ms}` : '';
   }, [getEffectiveCodexHeaderSnapshot, selectedRow]);
-  const accountWindowUsageAutoLoadKey = useMemo(
-    () =>
-      JSON.stringify({
-        checking: featureAvailability.checking,
-        managerConnectionFingerprint,
-        requestMonitoringAvailable: featureAvailability.requestMonitoringAvailable,
-        selectedRowKey: selectedRow?.selectionKey ?? selectedRowKey,
-        selectedRowIdentitySignature,
-        selectedHeaderSnapshotRevision,
-        historyRevision: accountHistoryRefreshRevision,
-        historyAutoRevision: accountHistoryAutoRefreshRevision,
-        quotaRevision: accountQuotaRefreshRevision,
-      }),
-    [
-      accountHistoryAutoRefreshRevision,
-      accountHistoryRefreshRevision,
-      accountQuotaRefreshRevision,
-      featureAvailability.checking,
-      featureAvailability.requestMonitoringAvailable,
-      managerConnectionFingerprint,
-      selectedRow,
-      selectedHeaderSnapshotRevision,
-      selectedRowIdentitySignature,
-      selectedRowKey,
-    ]
-  );
+  const accountWindowUsageScope = JSON.stringify({
+    checking: featureAvailability.checking,
+    headerSnapshotLoadKey,
+    selectedRowKey,
+    provider: selectedRow?.provider,
+    selectedRowIdentitySignature,
+    credentialRevision: selectedRow
+      ? getCredentialEvidenceBoundary(selectedRow.raw).localAtMs
+      : null,
+    historyRevision: accountHistoryRefreshRevision,
+    quotaRevision: accountQuotaRefreshRevision,
+    workspaceRevision: accountHistoryManualRefreshRevision,
+  });
   const selectEffectiveListDefinitions = useCallback(
     (
       row: AccountRow,
@@ -7156,7 +7218,7 @@ export function AccountsPage() {
     setHistoryRefreshing(false);
     usageValuesRequestIdRef.current += 1;
     usageValuesAutoLoadKeyRef.current = null;
-    accountWindowUsageAutoLoadKeyRef.current = null;
+    accountWindowUsageLoadRef.current = null;
     setAccountWindowUsageQueryContext(null);
     detailEventsRequestIdRef.current += 1;
     detailEventsAutoLoadKeyRef.current = null;
@@ -7775,7 +7837,7 @@ export function AccountsPage() {
                     !includePreviousPeriodEvidence &&
                     rowKey === selectedDetailRowKeyRef.current
                   ) {
-                    accountWindowUsageAutoLoadKeyRef.current = null;
+                    accountWindowUsageLoadRef.current = null;
                     downgradedSelectedDetailRow = true;
                   }
                 }
@@ -8002,9 +8064,10 @@ export function AccountsPage() {
         err instanceof Error ? err.message : t('notification.load_failed')
       );
     } finally {
-      if (accountWindowUsageReqIdRef.current === requestId) {
-        if (accountWindowUsageAbortRef.current === controller) {
-          accountWindowUsageAbortRef.current = null;
+      if (isCurrentRequest() && accountWindowUsageAbortRef.current === controller) {
+        accountWindowUsageAbortRef.current = null;
+        if (accountWindowUsageLoadRef.current?.pendingRefresh) {
+          setWindowUsageCatchUpRevision((current) => current + 1);
         }
       }
     }
@@ -8180,25 +8243,21 @@ export function AccountsPage() {
         ? captureSwrWriteToken(capturedSwrScopeKey, capturedSwrQueryKey)
         : undefined;
       try {
-        const batches = (() => {
-          const visibleRowKeys = currentPageRowKeySetRef.current;
-          if (mergeResult || visibleRowKeys.size === 0 || entries.length <= 1) {
-            return buildAccountHistoryTargetBatches(entries);
+        const priorityRowKeys = (() => {
+          const detailKey = selectedDetailRowKeyRef.current;
+          if (!detailKey || currentPageRowKeySetRef.current.has(detailKey)) {
+            return currentPageRowKeySetRef.current;
           }
-          const visibleEntries: AccountHistoryTargetEntry[] = [];
-          const backgroundEntries: AccountHistoryTargetEntry[] = [];
-          entries.forEach((entry) => {
-            if (visibleRowKeys.has(entry.rowKey)) {
-              visibleEntries.push(entry);
-            } else {
-              backgroundEntries.push(entry);
-            }
-          });
-          if (visibleEntries.length === 0 || backgroundEntries.length === 0) {
-            return buildAccountHistoryTargetBatches(entries);
-          }
-          return buildAccountHistoryTargetBatches([...visibleEntries, ...backgroundEntries]);
+          const combined = new Set(currentPageRowKeySetRef.current);
+          combined.add(detailKey);
+          return combined;
         })();
+        const { visibleBatches, backgroundBatches } = mergeResult
+          ? {
+              visibleBatches: buildAccountHistoryTargetBatches(entries),
+              backgroundBatches: [] as AccountHistoryTargetEntry[][],
+            }
+          : partitionAccountHistoryTargetBatches(entries, priorityRowKeys);
         const commitBatchOutcome = (
           batch: AccountHistoryTargetEntry[],
           response: MonitoringAccountHistoryResponse | null,
@@ -8256,28 +8315,33 @@ export function AccountsPage() {
             return changed ? next : current;
           });
         };
-        await mapWithConcurrency(
-          batches,
-          MAX_CONCURRENT_ACCOUNT_HISTORY_REQUESTS,
-          async (batch) => {
-            try {
-              const response = await monitoringAnalyticsApi.getAccountHistory(
-                managerServiceBase,
-                managementKey,
-                {
-                  accounts: batch.map((entry) => entry.target),
-                },
-                controller.signal
-              );
-              commitBatchOutcome(batch, response, '');
-            } catch (err: unknown) {
-              if (controller.signal.aborted) throw err;
-              const error =
-                err instanceof Error && err.message ? err.message : t('notification.load_failed');
-              commitBatchOutcome(batch, null, error);
+        const runBatches = async (targetBatches: AccountHistoryTargetEntry[][]) => {
+          if (targetBatches.length === 0 || controller.signal.aborted) return;
+          await mapWithConcurrency(
+            targetBatches,
+            MAX_CONCURRENT_ACCOUNT_HISTORY_REQUESTS,
+            async (batch) => {
+              try {
+                const response = await monitoringAnalyticsApi.getAccountHistory(
+                  managerServiceBase,
+                  managementKey,
+                  {
+                    accounts: batch.map((entry) => entry.target),
+                  },
+                  controller.signal
+                );
+                commitBatchOutcome(batch, response, '');
+              } catch (err: unknown) {
+                if (controller.signal.aborted) throw err;
+                const error =
+                  err instanceof Error && err.message ? err.message : t('notification.load_failed');
+                commitBatchOutcome(batch, null, error);
+              }
             }
-          }
-        );
+          );
+        };
+        await runBatches(visibleBatches);
+        await runBatches(backgroundBatches);
         if (controller.signal.aborted) return outcomes;
         const merged = accountHistoryByRowKeyRef.current;
         if (
@@ -10513,7 +10577,7 @@ export function AccountsPage() {
       accountWindowUsageAbortRef.current?.abort();
       accountWindowUsageAbortRef.current = null;
       if (hadInFlightRequest || !selectedRow || !selectedRowKey) {
-        accountWindowUsageAutoLoadKeyRef.current = null;
+        accountWindowUsageLoadRef.current = null;
       }
       return;
     }
@@ -10524,11 +10588,33 @@ export function AccountsPage() {
     ) {
       return;
     }
-    if (accountWindowUsageAutoLoadKeyRef.current === accountWindowUsageAutoLoadKey) return;
-    accountWindowUsageAutoLoadKeyRef.current = accountWindowUsageAutoLoadKey;
+    const last = accountWindowUsageLoadRef.current;
+    if (last?.scope === accountWindowUsageScope) {
+      if (
+        last.header === selectedHeaderSnapshotRevision &&
+        last.poll === accountHistoryAutoRefreshRevision
+      ) {
+        return;
+      }
+      // A poll can update usage without changing headers. Coalesce both signals
+      // until the active read settles, keeping its original revisions intact.
+      if (accountWindowUsageAbortRef.current) {
+        last.pendingRefresh = true;
+        return;
+      }
+    }
+    accountWindowUsageLoadRef.current = {
+      scope: accountWindowUsageScope,
+      header: selectedHeaderSnapshotRevision,
+      poll: accountHistoryAutoRefreshRevision,
+      pendingRefresh: false,
+    };
     void loadAccountWindowUsage();
   }, [
-    accountWindowUsageAutoLoadKey,
+    accountHistoryAutoRefreshRevision,
+    accountWindowUsageScope,
+    selectedHeaderSnapshotRevision,
+    windowUsageCatchUpRevision,
     activeView,
     canLoadHeaderSnapshots,
     detailTab,
@@ -15344,9 +15430,25 @@ export function AccountsPage() {
       const mergedByKey = new Map<string, AccountQuotaDisplayWindow>();
       const consumedKeys = new Set<string>();
       for (const definition of preferredDefinitions) {
+        const hasQuotaProgress =
+          (typeof definition.usedPercent === 'number' && Number.isFinite(definition.usedPercent)) ||
+          (typeof definition.remainingPercent === 'number' &&
+            Number.isFinite(definition.remainingPercent));
         const mergedWindow: AccountQuotaDisplayWindow = {
           ...definition.display,
           resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs,
+          observationSource:
+            (hasQuotaProgress ? definition.fieldSources?.quota?.source : undefined) ??
+            definition.observationSource ??
+            definition.display.observationSource,
+          observedAtMs: definition.observedAtMs ?? definition.display.observedAtMs,
+          quotaObservedAtMs:
+            (hasQuotaProgress ? definition.fieldSources?.quota?.observed_at_ms : undefined) ??
+            definition.display.quotaObservedAtMs,
+          quotaProgressObservedAtMs:
+            definition.quotaProgressObservedAtMs ?? definition.display.quotaProgressObservedAtMs,
+          stale: definition.stale,
+          availability: definition.availability,
         };
         mergedByKey.set(definition.display.key, mergedWindow);
       }
@@ -16715,8 +16817,21 @@ export function AccountsPage() {
             : ('unknown' as const),
       fromMs: definition.cycleStartMs,
       toMs: definition.cycleEndMs,
-      observationSource: definition.observationSource,
+      observationSource:
+        ((typeof definition.usedPercent === 'number' && Number.isFinite(definition.usedPercent)) ||
+        (typeof definition.remainingPercent === 'number' &&
+          Number.isFinite(definition.remainingPercent))
+          ? definition.fieldSources?.quota?.source
+          : undefined) ?? definition.observationSource,
       observedAtMs: definition.observedAtMs,
+      quotaObservedAtMs:
+        ((typeof definition.usedPercent === 'number' && Number.isFinite(definition.usedPercent)) ||
+        (typeof definition.remainingPercent === 'number' &&
+          Number.isFinite(definition.remainingPercent))
+          ? definition.fieldSources?.quota?.observed_at_ms
+          : undefined) ?? definition.display.quotaObservedAtMs,
+      quotaProgressObservedAtMs:
+        definition.quotaProgressObservedAtMs ?? definition.display.quotaProgressObservedAtMs,
       windowMode: definition.windowMode,
       cycleStartMs: definition.cycleStartMs,
       cycleEndMs: definition.cycleEndMs,
@@ -17035,6 +17150,9 @@ export function AccountsPage() {
 
     const renderActiveDetail = () => {
       if (parsePluginDetailTabId(detailTab)) {
+        if (!isRouteActive) {
+          return null;
+        }
         const matchedPluginTab = selectedPluginTabs.find((tab) => tab.fullTabId === detailTab);
         if (matchedPluginTab) {
           return (

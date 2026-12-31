@@ -10,8 +10,9 @@ import (
 )
 
 // Plugin resources must be owned by the Manager, never forwarded to the model
-// Gateway: the Manager is the only component that can rewrite the response into
-// an opaque-origin sandbox document.
+// Gateway: the Manager serves them via same-origin plugin document proxying
+// with response-header filtering, Fetch Metadata checks, and route-shim
+// injection for CPAMC compatibility.
 func TestPluginResourceOwnedByManager(t *testing.T) {
 	classifier := NewClassifier(ControlMatcherFunc(func(path string) bool { return false }))
 	cases := []struct {
@@ -32,7 +33,9 @@ func TestPluginResourceOwnedByManager(t *testing.T) {
 		{"encoded separator", http.MethodGet, "/v0/resource/plugins%2fdemo/index.html", RouteDeny},
 		{"dot segment", http.MethodGet, "/v0/resource/plugins/../demo/index.html", RouteDeny},
 		{"doubled separator", http.MethodGet, "/v0/resource/plugins//demo/index.html", RouteDeny},
+		{"bare plugin prefix", http.MethodGet, "/v0/resource/plugins", RouteDeny},
 		{"trailing separator", http.MethodGet, "/v0/resource/plugins/", RouteDeny},
+		{"trailing separator on plugin id", http.MethodGet, "/v0/resource/plugins/demo/", RouteDeny},
 		{"semicolon parameter", http.MethodGet, "/v0/resource/plugins;x/demo", RouteDeny},
 		// Ordinary Gateway traffic is unchanged.
 		{"chat", http.MethodPost, "/v1/chat/completions", RouteGateway},

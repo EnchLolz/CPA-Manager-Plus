@@ -342,6 +342,21 @@ func ValidateModelPrice(modelID string, price ModelPrice) error {
 		!validModelPriceRuleValue(price.CacheCreation) {
 		return fmt.Errorf("invalid model price for %s", modelID)
 	}
+	if mode := strings.ToLower(strings.TrimSpace(price.AssociationMode)); mode != "" {
+		switch mode {
+		case ModelPriceAssociationManual:
+		case ModelPriceAssociationAuto:
+			if strings.EqualFold(strings.TrimSpace(price.Source), ModelPriceAssociationManual) {
+				return fmt.Errorf("manual model price for %s cannot use auto association mode", modelID)
+			}
+		case ModelPriceAssociationPinned:
+			if NormalizeModelPriceAssociationMode(price.Source, price.SourceModelID, mode) != mode {
+				return fmt.Errorf("pinned model price for %s requires a models.dev source and sourceModelId", modelID)
+			}
+		default:
+			return fmt.Errorf("invalid model price association mode for %s", modelID)
+		}
+	}
 	_, err := NormalizeModelPriceContextTiers(price.ContextTiers)
 	if err != nil {
 		return fmt.Errorf("invalid model price for %s: %w", modelID, err)

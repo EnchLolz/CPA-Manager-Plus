@@ -1422,6 +1422,20 @@ func reconcileCycle(
 	// geometry correction must not promote estimated or unknown evidence into
 	// confirmed lifecycle authority.
 	incomingBoundaryConfirmed := isConfirmedLifecycleBoundary(*snapshot)
+	if incomingBoundaryConfirmed {
+		stalePredecessor, staleErr := stalePredecessorBoundaryAgainstActive(ctx, tx, activationID, active, *snapshot)
+		if staleErr != nil {
+			return 0, 0, false, staleErr
+		}
+		if stalePredecessor {
+			// A delayed response from a closed predecessor generation carries
+			// the old cycle's deadline (whether still future or just expired)
+			// and usage counter. Keep its original timing unattached before
+			// any canonicalization so it cannot contaminate the active cycle's
+			// counter series or trigger repeated early resets.
+			return 0, 0, false, nil
+		}
+	}
 	temporallyInvalidBoundary := cycleBoundaryIsTemporallyInvalidAgainstActive(active, *snapshot)
 	if temporallyInvalidBoundary {
 		// The incoming boundary is already expired while the active cycle's
@@ -2002,6 +2016,62 @@ func cycleBoundaryIsNearScheduledRollover(
 		*snapshot.CycleEndMS > snapshot.ObservedAtMS
 }
 
+const quotaCodexStalePollutionWindowMS = int64(30 * 60 * 1000)
+
+// stalePredecessorBoundaryAgainstActive reports whether a confirmed Codex
+// response_header boundary matches an already-closed predecessor cycle's
+// scheduled end (two-sided within jitter) while the active cycle has moved to
+// a materially later deadline. Scoped strictly to Codex response_header so
+// legitimate boundary corrections on other providers or exact API updates are
+// never suppressed.
+func stalePredecessorBoundaryAgainstActive(
+	ctx context.Context,
+	tx *sql.Tx,
+	activationID int64,
+	active model.AccountQuotaCycle,
+	snapshot model.AccountQuotaSnapshot,
+) (bool, error) {
+	if snapshot.Provider != "codex" || snapshot.Source != "response_header" {
+		return false, nil
+	}
+	if active.ScheduledEndMS == nil || active.DurationSeconds == nil ||
+		snapshot.CycleStartMS == nil || snapshot.CycleEndMS == nil || snapshot.DurationSeconds == nil {
+		return false, nil
+	}
+	if *snapshot.DurationSeconds != *active.DurationSeconds ||
+		*snapshot.CycleEndMS >= *active.ScheduledEndMS-quotaBoundaryJitterMS {
+		return false, nil
+	}
+	var matched int
+	err := tx.QueryRowContext(ctx, `select 1
+		from account_quota_cycles
+		where activation_id = ?
+			and state = 'closed'
+			and end_reason != 'mode_changed'
+			and actual_start_ms < ?
+			and scheduled_end_ms is not null
+			and duration_seconds = ?
+			and scheduled_end_ms < ? - ?
+			and abs(scheduled_end_ms - ?) <= ?
+		order by actual_start_ms desc, id desc
+		limit 1`,
+		activationID,
+		active.ActualStartMS,
+		*snapshot.DurationSeconds,
+		*active.ScheduledEndMS,
+		quotaBoundaryJitterMS,
+		*snapshot.CycleEndMS,
+		quotaBoundaryJitterMS,
+	).Scan(&matched)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return matched == 1, nil
+}
+
 // cycleBoundaryIsTemporallyInvalidAgainstActive reports whether an incoming
 // boundary is already expired while the active cycle's scheduled end still
 // covers the observation time. Such evidence is temporally stale: temporal
@@ -2125,6 +2195,16 @@ func quotaCounterResetDetected(
 					and provider = ?
 					and provider_window_id = ?
 					and scope_fingerprint = ?
+					and not (
+						provider = 'codex'
+						and source = 'response_header'
+						and cycle_end_ms is not null
+						and duration_seconds is not null
+						and ? is not null
+						and ? is not null
+						and duration_seconds = ?
+						and cycle_end_ms < ? - ?
+					)
 				)
 			)`,
 		snapshot.ObservedAtMS,
@@ -2133,6 +2213,11 @@ func quotaCounterResetDetected(
 		snapshot.Provider,
 		snapshot.ProviderWindowID,
 		snapshot.ScopeFingerprint,
+		cycle.ScheduledEndMS,
+		cycle.DurationSeconds,
+		cycle.DurationSeconds,
+		cycle.ScheduledEndMS,
+		quotaBoundaryJitterMS,
 	)
 	if err != nil {
 		return false, 0, false, err
@@ -2966,6 +3051,11 @@ func (r *repository) listWindowStates(
 					return nil, err
 				}
 				if err == nil {
+					if state.Provider == "codex" {
+						if collapseErr := collapseClosedCodexPollutionChain(ctx, r.db, activationID, &previous); collapseErr != nil {
+							return nil, collapseErr
+						}
+					}
 					if err := setPreviousCycleDiscontinuity(ctx, r.db, *state, activationID, &previous, hasUnassignedIndex); err != nil {
 						return nil, err
 					}
@@ -3052,12 +3142,164 @@ func latestClosedCycleBefore(ctx context.Context, db *sql.DB, activationID, cuto
 }
 
 type quotaCycleEvidence struct {
-	firstObservedAtMS int64
-	firstUsedPercent  *float64
-	lastUsedPercent   *float64
-	confirmed         bool
-	confirmedAtMS     int64
-	onlyProvisional   bool
+	firstObservedAtMS    int64
+	firstSource          string
+	firstUsedPercent     *float64
+	lastUsedPercent      *float64
+	hasHighUsed          bool
+	hasNonHeaderHighUsed bool
+	highSnapshots        []model.AccountQuotaSnapshot
+	minHighUsed          float64
+	maxHighUsed          float64
+	confirmed            bool
+	confirmedAtMS        int64
+	onlyProvisional      bool
+}
+
+func codexRelationshipCandidates(providerWindowID string) [][2]string {
+	id := strings.TrimSpace(providerWindowID)
+	if id == "five-hour" {
+		return [][2]string{
+			{"", ""},
+			{"concurrent_subwindow", "weekly"},
+			{"concurrent_subwindow", "monthly"},
+		}
+	}
+	if strings.Contains(id, "five-hour") {
+		return [][2]string{
+			{"", ""},
+			{"concurrent_subwindow", strings.Replace(id, "five-hour", "weekly", 1)},
+			{"concurrent_subwindow", strings.Replace(id, "five-hour", "monthly", 1)},
+		}
+	}
+	return [][2]string{{"", ""}}
+}
+
+// snapshotMatchesPredecessorGeometry cryptographically verifies via the stored
+// SHA-256 ContentHash that a canonicalized response_header snapshot originally
+// carried a boundary within ±jitter of the closed predecessor cycle AND strictly
+// outside the current cycle's ±jitter tolerance (mirroring the write-side fence),
+// including subsecond derived reset-at offsets and concurrent_subwindow pairs.
+func snapshotMatchesPredecessorGeometry(
+	ctx context.Context,
+	snapshot model.AccountQuotaSnapshot,
+	predecessor model.AccountQuotaCycle,
+	jitterMS int64,
+) bool {
+	if snapshot.ContentHash == "" || snapshot.Source != "response_header" ||
+		snapshot.CycleEndMS == nil ||
+		predecessor.ScheduledStartMS == nil || predecessor.ScheduledEndMS == nil ||
+		predecessor.DurationSeconds == nil || snapshot.DurationSeconds == nil ||
+		*snapshot.DurationSeconds != *predecessor.DurationSeconds {
+		return false
+	}
+	storedEnd := *snapshot.CycleEndMS
+	relCandidates := codexRelationshipCandidates(snapshot.ProviderWindowID)
+	for _, rel := range relCandidates {
+		stored := snapshot
+		stored.RelationshipKind = rel[0]
+		stored.ContainerWindowID = rel[1]
+		if model.QuotaSnapshotContentHash(stored) == snapshot.ContentHash {
+			return false
+		}
+	}
+	predStart := *predecessor.ScheduledStartMS
+	predEnd := *predecessor.ScheduledEndMS
+	// Derived Codex response headers compute reset_at = observed_at_ms + reset_after_seconds*1000,
+	// so hint the millisecond phase matching observed_at_ms first across all relationship candidates
+	// before falling back to any exhaustive subsecond scan.
+	subsecondPhase := ((snapshot.ObservedAtMS - predEnd) % 1000 + 1000) % 1000
+	var hintDeltas []int64
+	if subsecondPhase != 0 {
+		maxSec := jitterMS / 1000
+		hintDeltas = make([]int64, 0, int(maxSec)*2+2)
+		for sec := int64(0); sec <= maxSec; sec++ {
+			if d := sec*1000 + subsecondPhase; d <= jitterMS {
+				hintDeltas = append(hintDeltas, d)
+			}
+			if d := -(sec*1000 + (1000 - subsecondPhase)); -d <= jitterMS {
+				hintDeltas = append(hintDeltas, d)
+			}
+		}
+	}
+	// Pass 1: exact + observed_at_ms subsecond phase hints + whole-second offsets across all candidates.
+	accuracies := []string{snapshot.BoundaryAccuracy}
+	if snapshot.BoundaryAccuracy != "derived" {
+		accuracies = append(accuracies, "derived")
+	}
+	if snapshot.BoundaryAccuracy != "exact" {
+		accuracies = append(accuracies, "exact")
+	}
+	for _, rel := range relCandidates {
+		probe := snapshot
+		probe.RelationshipKind = rel[0]
+		probe.ContainerWindowID = rel[1]
+		probe.CycleStartMS = &predStart
+		probe.CycleEndMS = &predEnd
+		if predEnd < storedEnd-jitterMS && model.QuotaSnapshotContentHash(probe) == snapshot.ContentHash {
+			return true
+		}
+		for _, delta := range hintDeltas {
+			s := predStart + delta
+			e := predEnd + delta
+			probe.CycleStartMS = &s
+			probe.CycleEndMS = &e
+			for _, acc := range accuracies {
+				probe.BoundaryAccuracy = acc
+				if model.QuotaSnapshotContentHash(probe) == snapshot.ContentHash {
+					return e < storedEnd-jitterMS
+				}
+			}
+		}
+		probe.BoundaryAccuracy = snapshot.BoundaryAccuracy
+		probe.CycleStartMS = &predStart
+		probe.CycleEndMS = &predEnd
+		if _, recoveredEnd, _, ok := model.RecoverCanonicalizedQuotaSnapshotBoundaryContext(ctx, probe, jitterMS, false); ok {
+			return recoveredEnd < storedEnd-jitterMS
+		}
+	}
+	// Pass 2: exhaustive subsecond scan only when Pass 1 found no match.
+	for _, rel := range relCandidates {
+		probe := snapshot
+		probe.RelationshipKind = rel[0]
+		probe.ContainerWindowID = rel[1]
+		probe.CycleStartMS = &predStart
+		probe.CycleEndMS = &predEnd
+		if _, recoveredEnd, _, ok := model.RecoverCanonicalizedQuotaSnapshotBoundaryContext(ctx, probe, jitterMS, true); ok {
+			return recoveredEnd < storedEnd-jitterMS
+		}
+	}
+	return false
+}
+
+func (e quotaCycleEvidence) isStalePollutionFragment() bool {
+	return !e.hasNonHeaderHighUsed &&
+		len(e.highSnapshots) > 0 &&
+		e.firstUsedPercent != nil &&
+		*e.firstUsedPercent <= quotaResetNearZeroPercent &&
+		e.hasHighUsed &&
+		e.minHighUsed >= quotaResetMinimumPriorPercent &&
+		e.maxHighUsed-e.minHighUsed <= 1.0+1e-7
+}
+
+func (e quotaCycleEvidence) matchesPredecessorPollution(
+	ctx context.Context,
+	predecessor model.AccountQuotaCycle,
+	predEvidence quotaCycleEvidence,
+	jitterMS int64,
+) bool {
+	if !e.isStalePollutionFragment() || predEvidence.lastUsedPercent == nil {
+		return false
+	}
+	if math.Abs(e.maxHighUsed-*predEvidence.lastUsedPercent) > 1.0+1e-7 {
+		return false
+	}
+	for _, snap := range e.highSnapshots {
+		if !snapshotMatchesPredecessorGeometry(ctx, snap, predecessor, jitterMS) {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeCycleView(
@@ -3080,8 +3322,10 @@ func normalizeCycleView(
 	evidenceLoaded := false
 	lookupStartMS := current.ActualStartMS
 	collapsed := false
+	collapsedPollution := false
 	collapsedCycleIDs := []int64{current.ID}
 	collapsedCycles := []model.AccountQuotaCycle{current}
+	discontinuityCycles := []model.AccountQuotaCycle{current}
 	var previousResult *model.AccountQuotaCycle
 	for {
 		previous, previousErr := adjacentPreviousCycle(ctx, db, activationID, lookupStartMS)
@@ -3112,20 +3356,39 @@ func normalizeCycleView(
 		if evidenceErr != nil {
 			return model.AccountQuotaCycle{}, nil, nil, evidenceErr
 		}
-		if !collapsibleEarlyResetFragment(previous, next, previousEvidence, nextEvidence) {
-			previousResult = &previous
-			break
+		if collapsibleEarlyResetFragment(previous, next, previousEvidence, nextEvidence) {
+			collapsed = true
+			collapsedCycleIDs = append(collapsedCycleIDs, previous.ID)
+			collapsedCycles = append(collapsedCycles, previous)
+			discontinuityCycles = append(discontinuityCycles, previous)
+			if quotaCycleEvidencePreferred(previous, previousEvidence, canonical, canonicalEvidence) {
+				canonical = previous
+				canonicalEvidence = previousEvidence
+			}
+			lookupStartMS = previous.ActualStartMS
+			next = previous
+			nextEvidence = previousEvidence
+			continue
 		}
-		collapsed = true
-		collapsedCycleIDs = append(collapsedCycleIDs, previous.ID)
-		collapsedCycles = append(collapsedCycles, previous)
-		if quotaCycleEvidencePreferred(previous, previousEvidence, canonical, canonicalEvidence) {
-			canonical = previous
-			canonicalEvidence = previousEvidence
+		if state.Provider == "codex" && collapsibleCodexStalePollutionCandidate(previous, next, previousEvidence, nextEvidence) {
+			chain, witnessPred, witnessErr := resolveCodexStalePollutionChain(ctx, db, activationID, next, previous, previousEvidence)
+			if witnessErr != nil {
+				return model.AccountQuotaCycle{}, nil, nil, witnessErr
+			}
+			if len(chain) > 0 {
+				collapsed = true
+				collapsedPollution = true
+				for _, frag := range chain {
+					collapsedCycleIDs = append(collapsedCycleIDs, frag.ID)
+					collapsedCycles = append(collapsedCycles, frag)
+					lookupStartMS = frag.ActualStartMS
+				}
+				previousResult = witnessPred
+				break
+			}
 		}
-		lookupStartMS = previous.ActualStartMS
-		next = previous
-		nextEvidence = previousEvidence
+		previousResult = &previous
+		break
 	}
 
 	if canonical.ID != current.ID {
@@ -3140,6 +3403,9 @@ func normalizeCycleView(
 		current.FirstObservationID = copyInt64(canonical.FirstObservationID)
 		current.ParentCycleID = copyInt64(canonical.ParentCycleID)
 		current.CreatedAtMS = canonical.CreatedAtMS
+	}
+	if collapsedPollution && lookupStartMS < current.ActualStartMS {
+		current.ActualStartMS = lookupStartMS
 	}
 	if canonicalEvidence.onlyProvisional {
 		current.State = "provisional"
@@ -3167,7 +3433,12 @@ func normalizeCycleView(
 			previousResult = &fallback
 		}
 	}
-	currentDiscontinuous, err := cycleHasCounterDiscontinuity(ctx, db, state, collapsedCycles, hasUnassignedIndex)
+	if previousResult != nil && state.Provider == "codex" {
+		if collapseErr := collapseClosedCodexPollutionChain(ctx, db, activationID, previousResult); collapseErr != nil {
+			return model.AccountQuotaCycle{}, nil, nil, collapseErr
+		}
+	}
+	currentDiscontinuous, err := cycleHasCounterDiscontinuity(ctx, db, state, discontinuityCycles, hasUnassignedIndex)
 	if err != nil {
 		return model.AccountQuotaCycle{}, nil, nil, err
 	}
@@ -3177,13 +3448,134 @@ func normalizeCycleView(
 	}
 	aliases := make(map[int64]int64)
 	if collapsed {
+		canonicalID := current.ID
 		for _, cycleID := range collapsedCycleIDs {
-			if cycleID != canonical.ID {
-				aliases[cycleID] = canonical.ID
+			if cycleID != canonicalID {
+				aliases[cycleID] = canonicalID
 			}
 		}
 	}
+	_ = collapsedCycles
 	return current, previousResult, aliases, nil
+}
+
+// resolveCodexStalePollutionChain walks contiguous same-period Codex
+// stale-pollution candidates backward from head and accepts the chain only
+// when an immediately preceding closed cycle with an earlier deadline bears a
+// closing counter matching every fragment's spike.
+func resolveCodexStalePollutionChain(
+	ctx context.Context,
+	db *sql.DB,
+	activationID int64,
+	head model.AccountQuotaCycle,
+	firstCandidate model.AccountQuotaCycle,
+	firstEvidence quotaCycleEvidence,
+) ([]model.AccountQuotaCycle, *model.AccountQuotaCycle, error) {
+	chain := []model.AccountQuotaCycle{firstCandidate}
+	evidences := []quotaCycleEvidence{firstEvidence}
+	next := firstCandidate
+	nextEvidence := firstEvidence
+	lookupStartMS := firstCandidate.ActualStartMS
+	var predecessor *model.AccountQuotaCycle
+	for {
+		prev, err := adjacentPreviousCycle(ctx, db, activationID, lookupStartMS)
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if structurallyCollapsibleEarlyResetFragment(prev, next) {
+			prevOnlyProvisional, provErr := cycleHasOnlyProvisionalZeroBoundaries(ctx, db, prev, false)
+			if provErr != nil {
+				return nil, nil, provErr
+			}
+			prevEv, loadErr := loadQuotaCycleEvidence(ctx, db, prev, prevOnlyProvisional)
+			if loadErr != nil {
+				return nil, nil, loadErr
+			}
+			if collapsibleCodexStalePollutionCandidate(prev, next, prevEv, nextEvidence) {
+				chain = append(chain, prev)
+				evidences = append(evidences, prevEv)
+				lookupStartMS = prev.ActualStartMS
+				next = prev
+				nextEvidence = prevEv
+				continue
+			}
+		}
+		predecessor = &prev
+		break
+	}
+	if predecessor == nil || predecessor.State != "closed" || predecessor.EndReason == "mode_changed" ||
+		predecessor.ScheduledEndMS == nil || head.ScheduledEndMS == nil ||
+		predecessor.DurationSeconds == nil || head.DurationSeconds == nil ||
+		*predecessor.DurationSeconds != *head.DurationSeconds ||
+		*predecessor.ScheduledEndMS >= *head.ScheduledEndMS-quotaBoundaryJitterMS {
+		return nil, nil, nil
+	}
+	predOnlyProvisional, err := cycleHasOnlyProvisionalZeroBoundaries(ctx, db, *predecessor, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	predEvidence, err := loadQuotaCycleEvidence(ctx, db, *predecessor, predOnlyProvisional)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, ev := range evidences {
+		if !ev.matchesPredecessorPollution(ctx, *predecessor, predEvidence, quotaBoundaryJitterMS) {
+			return nil, nil, nil
+		}
+	}
+	return chain, predecessor, nil
+}
+
+func collapseClosedCodexPollutionChain(
+	ctx context.Context,
+	db *sql.DB,
+	activationID int64,
+	target *model.AccountQuotaCycle,
+) error {
+	if target == nil || target.State != "closed" {
+		return nil
+	}
+	previous, err := adjacentPreviousCycle(ctx, db, activationID, target.ActualStartMS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !structurallyCollapsibleEarlyResetFragment(previous, *target) {
+		return nil
+	}
+	targetOnlyProvisional, err := cycleHasOnlyProvisionalZeroBoundaries(ctx, db, *target, false)
+	if err != nil {
+		return err
+	}
+	targetEvidence, err := loadQuotaCycleEvidence(ctx, db, *target, targetOnlyProvisional)
+	if err != nil {
+		return err
+	}
+	prevOnlyProvisional, err := cycleHasOnlyProvisionalZeroBoundaries(ctx, db, previous, false)
+	if err != nil {
+		return err
+	}
+	prevEvidence, err := loadQuotaCycleEvidence(ctx, db, previous, prevOnlyProvisional)
+	if err != nil {
+		return err
+	}
+	if !collapsibleCodexStalePollutionCandidate(previous, *target, prevEvidence, targetEvidence) {
+		return nil
+	}
+	chain, _, err := resolveCodexStalePollutionChain(ctx, db, activationID, *target, previous, prevEvidence)
+	if err != nil || len(chain) == 0 {
+		return err
+	}
+	earliest := chain[len(chain)-1].ActualStartMS
+	if earliest < target.ActualStartMS {
+		target.ActualStartMS = earliest
+	}
+	return nil
 }
 
 func setPreviousCycleDiscontinuity(ctx context.Context, db *sql.DB, state model.AccountQuotaWindowState, activationID int64, previous *model.AccountQuotaCycle, hasUnassignedIndex bool) error {
@@ -3770,12 +4162,65 @@ func samplesHaveCounterDiscontinuity(ctx context.Context, samples []cycleCounter
 	return false, nil
 }
 
+const quotaCycleEvidenceSnapshotColumns = `s.provider, s.provider_window_id, s.source, s.window_mode,
+	s.boundary_accuracy, s.cycle_start_ms, s.cycle_end_ms, s.duration_seconds,
+	s.used_percent, s.remaining_percent, s.observed_at_ms` + projectionFingerprintColumns
+
+func scanQuotaCycleEvidenceSnapshot(rows *sql.Rows, extra ...any) (model.AccountQuotaSnapshot, error) {
+	var snapshot model.AccountQuotaSnapshot
+	var cycleStart, cycleEnd, duration, resetCredits sql.NullInt64
+	var used, remaining, usedValue, limitValue sql.NullFloat64
+	dest := make([]any, 0, len(extra)+27)
+	dest = append(dest, extra...)
+	dest = append(dest,
+		&snapshot.Provider,
+		&snapshot.ProviderWindowID,
+		&snapshot.Source,
+		&snapshot.WindowMode,
+		&snapshot.BoundaryAccuracy,
+		&cycleStart,
+		&cycleEnd,
+		&duration,
+		&used,
+		&remaining,
+		&snapshot.ObservedAtMS,
+		&snapshot.ContentHash,
+		&snapshot.WindowKind,
+		&snapshot.ModelScopeKind,
+		&snapshot.ModelScopeKey,
+		&snapshot.ModelIDsJSON,
+		&snapshot.ScopeFingerprint,
+		&snapshot.InventoryScopeKey,
+		&snapshot.SourceObservationID,
+		&usedValue,
+		&limitValue,
+		&snapshot.QuotaUnit,
+		&resetCredits,
+		&snapshot.ResetCreditsJSON,
+		&snapshot.PlanType,
+		&snapshot.WindowLabel,
+		&snapshot.Description,
+	)
+	if err := rows.Scan(dest...); err != nil {
+		return model.AccountQuotaSnapshot{}, err
+	}
+	snapshot.CycleStartMS = int64Pointer(cycleStart)
+	snapshot.CycleEndMS = int64Pointer(cycleEnd)
+	snapshot.DurationSeconds = int64Pointer(duration)
+	snapshot.UsedPercent = float64Pointer(used)
+	snapshot.RemainingPercent = float64Pointer(remaining)
+	snapshot.UsedValue = float64Pointer(usedValue)
+	snapshot.LimitValue = float64Pointer(limitValue)
+	snapshot.ResetCreditsAvailable = int64Pointer(resetCredits)
+	return snapshot, nil
+}
+
 func loadQuotaCycleEvidence(ctx context.Context, db *sql.DB, cycle model.AccountQuotaCycle, onlyProvisional bool) (quotaCycleEvidence, error) {
-	rows, err := db.QueryContext(ctx, `select
-		provider, source, window_mode, boundary_accuracy, cycle_start_ms, cycle_end_ms,
-		duration_seconds, used_percent, remaining_percent, observed_at_ms
-		from account_quota_snapshots where cycle_id = ?
-		order by observed_at_ms asc, id asc`, cycle.ID)
+	rows, err := db.QueryContext(ctx, `select `+quotaCycleEvidenceSnapshotColumns+`
+		from account_quota_snapshots s
+		left join account_quota_observations o on o.id = s.observation_id
+		where s.cycle_id = ?
+		order by s.observed_at_ms asc, s.id asc`, cycle.ID)
 	if err != nil {
 		return quotaCycleEvidence{}, err
 	}
@@ -3783,28 +4228,10 @@ func loadQuotaCycleEvidence(ctx context.Context, db *sql.DB, cycle model.Account
 	evidence := quotaCycleEvidence{onlyProvisional: onlyProvisional}
 	total := 0
 	for rows.Next() {
-		var snapshot model.AccountQuotaSnapshot
-		var cycleStart, cycleEnd, duration sql.NullInt64
-		var used, remaining sql.NullFloat64
-		if err := rows.Scan(
-			&snapshot.Provider,
-			&snapshot.Source,
-			&snapshot.WindowMode,
-			&snapshot.BoundaryAccuracy,
-			&cycleStart,
-			&cycleEnd,
-			&duration,
-			&used,
-			&remaining,
-			&snapshot.ObservedAtMS,
-		); err != nil {
+		snapshot, err := scanQuotaCycleEvidenceSnapshot(rows)
+		if err != nil {
 			return quotaCycleEvidence{}, err
 		}
-		snapshot.CycleStartMS = int64Pointer(cycleStart)
-		snapshot.CycleEndMS = int64Pointer(cycleEnd)
-		snapshot.DurationSeconds = int64Pointer(duration)
-		snapshot.RemainingPercent = float64Pointer(remaining)
-		snapshot.UsedPercent = float64Pointer(used)
 		counter := snapshot.UsedPercent
 		if counter == nil && snapshot.Provider == "antigravity" {
 			if value, ok := projectionUsed(snapshot); ok {
@@ -3814,8 +4241,28 @@ func loadQuotaCycleEvidence(ctx context.Context, db *sql.DB, cycle model.Account
 		if counter != nil {
 			if evidence.firstUsedPercent == nil {
 				evidence.firstUsedPercent = copyFloat64(counter)
+				evidence.firstSource = snapshot.Source
 			}
 			evidence.lastUsedPercent = copyFloat64(counter)
+			if *counter > quotaResetNearZeroPercent {
+				if snapshot.Source != "response_header" {
+					evidence.hasNonHeaderHighUsed = true
+				} else if snapshot.Provider == "codex" {
+					evidence.highSnapshots = append(evidence.highSnapshots, snapshot)
+				}
+				if !evidence.hasHighUsed {
+					evidence.hasHighUsed = true
+					evidence.minHighUsed = *counter
+					evidence.maxHighUsed = *counter
+				} else {
+					if *counter < evidence.minHighUsed {
+						evidence.minHighUsed = *counter
+					}
+					if *counter > evidence.maxHighUsed {
+						evidence.maxHighUsed = *counter
+					}
+				}
+			}
 		}
 		if total == 0 {
 			evidence.firstObservedAtMS = snapshot.ObservedAtMS
@@ -3866,6 +4313,32 @@ func collapsibleEarlyResetFragment(
 			next.DurationSeconds,
 			next.BoundaryAccuracy,
 		)
+}
+
+func collapsibleCodexStalePollutionCandidate(
+	previous model.AccountQuotaCycle,
+	next model.AccountQuotaCycle,
+	previousEvidence quotaCycleEvidence,
+	nextEvidence quotaCycleEvidence,
+) bool {
+	if !structurallyCollapsibleEarlyResetFragment(previous, next) {
+		return false
+	}
+	if previous.ActualEndMS == nil || *previous.ActualEndMS != next.ActualStartMS {
+		return false
+	}
+	if absInt64(*next.ScheduledStartMS-*previous.ScheduledStartMS) > quotaBoundaryJitterMS ||
+		absInt64(*next.ScheduledEndMS-*previous.ScheduledEndMS) > quotaBoundaryJitterMS {
+		return false
+	}
+	if *previous.ActualEndMS-*previous.ScheduledStartMS > quotaCodexStalePollutionWindowMS {
+		return false
+	}
+	if nextEvidence.firstSource != "response_header" ||
+		nextEvidence.firstUsedPercent == nil || *nextEvidence.firstUsedPercent > quotaResetNearZeroPercent {
+		return false
+	}
+	return previousEvidence.isStalePollutionFragment()
 }
 
 func structurallyCollapsibleEarlyResetFragment(previous, next model.AccountQuotaCycle) bool {

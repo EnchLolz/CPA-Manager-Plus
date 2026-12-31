@@ -35,6 +35,17 @@ type Handler struct {
 	// action that runs the completion gate. Nil keeps them closed, so an
 	// installation that mounts no Upgrade reader answers 503.
 	Upgrade http.Handler
+	// DeploymentProfile optionally restricts bootstrap operation views and
+	// prefix drafts to External-only capabilities (e.g. "linux-user-external").
+	DeploymentProfile string
+}
+
+func (h Handler) isLinuxUserExternal() bool {
+	return strings.EqualFold(strings.TrimSpace(h.DeploymentProfile), freshrouting.ProfileLinuxUserExternal)
+}
+
+func (h Handler) operationView(op bootstrap.FreshOperation) freshrouting.OperationDocument {
+	return freshrouting.OperationViewWithProfile(op, h.DeploymentProfile)
 }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -109,7 +120,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, struct {
 			Token     string                         `json:"token"`
 			Operation freshrouting.OperationDocument `json:"operation"`
-		}{result.Token, freshrouting.OperationViewOf(result.Operation)})
+		}{result.Token, h.operationView(result.Operation)})
 		return
 	}
 	known := map[string]string{"operation": http.MethodGet, "admin/generate": http.MethodPost, "admin/commit": http.MethodPost, "routing/draft": http.MethodPost, "routing/prepare": http.MethodPost, "routing/activate": http.MethodPost, "strategy": http.MethodPost, "installation/runtime": http.MethodGet, "installation/adoption": http.MethodGet, "runtime/artifact": http.MethodGet, "runtime/artifact/probe": http.MethodPost, "runtime/artifact/acquire": http.MethodPost, "runtime/artifact/upload": http.MethodPut}
@@ -134,7 +145,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch resource {
 	case "operation":
-		writeJSON(w, freshrouting.OperationViewOf(op))
+		writeJSON(w, h.operationView(op))
 	case "admin/generate":
 		key, err := h.Authority.GenerateAdmin(r.Context(), token)
 		if err != nil {
@@ -159,7 +170,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reject(w)
 			return
 		}
-		writeJSON(w, freshrouting.OperationViewOf(result))
+		writeJSON(w, h.operationView(result))
 	case "routing/draft", "routing/prepare", "routing/activate":
 		if h.Routing == nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -173,6 +184,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if !decode(w, r, &request) || request.Identity != op.Identity {
 			badRequest(w)
+			return
+		}
+		if h.isLinuxUserExternal() && (resource == "routing/draft" || resource == "routing/prepare") && (strings.TrimSpace(request.InferenceTarget) != "" || request.SharedEntry) {
+			writeCode(w, http.StatusConflict, string(bootstrap.CodeExternalInferencePrefixForbidden))
 			return
 		}
 		var result bootstrap.FreshOperation
@@ -224,7 +239,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		writeJSON(w, freshrouting.OperationViewOf(result))
+		writeJSON(w, h.operationView(result))
 	case "strategy":
 		if h.Strategy == nil {
 			w.WriteHeader(http.StatusServiceUnavailable)

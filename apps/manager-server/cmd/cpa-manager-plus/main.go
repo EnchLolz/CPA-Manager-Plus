@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -303,7 +304,21 @@ func runServerWithOptions(options legacypreflight.Options) {
 	}
 	trialHoldHandler, releaseTrialHoldProcessGate := newTrialHoldServerHandler(startupHandler)
 	defer releaseTrialHoldProcessGate()
-	listener, err := net.Listen("tcp", cfg.HTTPAddr)
+	var listener net.Listener
+	if rawFD := strings.TrimSpace(os.Getenv("CPAMP_MANAGER_LISTEN_FD")); cfg.IsLinuxUserExternal() && rawFD != "" {
+		fd, parseErr := strconv.Atoi(rawFD)
+		if parseErr != nil || fd < 3 {
+			log.Fatalf("http listen: invalid CPAMP_MANAGER_LISTEN_FD %q", rawFD)
+		}
+		f := os.NewFile(uintptr(fd), "manager-http")
+		if f == nil {
+			log.Fatalf("http listen: unusable CPAMP_MANAGER_LISTEN_FD %d", fd)
+		}
+		listener, err = net.FileListener(f)
+		_ = f.Close()
+	} else {
+		listener, err = net.Listen("tcp", cfg.HTTPAddr)
+	}
 	if err != nil {
 		log.Fatalf("http listen: %v", err)
 	}
@@ -411,6 +426,11 @@ func runServerWithOptions(options legacypreflight.Options) {
 	}
 	cfg = loadedConfig
 	cfg.DBPath = databaseLock.DatabasePath()
+	if cfg.IsLinuxUserExternal() {
+		if err := verifyLinuxUserExternalDatabaseReadOnly(ctx, cfg.DBPath); err != nil {
+			failStartup("validate user-external database: %v", err)
+		}
+	}
 	// H-2: Pre-engage process write hold & startup write freeze BEFORE
 	// store.Open SQLite migrations, bootstrap writes, or background workers
 	// run if an unresolved post-intent slot activation or corrupt activation
@@ -527,10 +547,13 @@ func runServerWithOptions(options legacypreflight.Options) {
 	)
 	accountHistoryRollupWorker := worker.NewAccountHistoryRollupWorker(db)
 	accountHistoryRollupWorker.SetInitialDelay(0)
+	accountHistoryRollupWorker.SetWritePressureFunc(manager.WritePressureActive)
 	usageDerivedRollupWorker := worker.NewUsagePricingRollupWorker(db)
 	usageDerivedRollupWorker.SetInitialDelay(3 * time.Second)
+	usageDerivedRollupWorker.SetWritePressureFunc(manager.WritePressureActive)
 	usageAnalyticsCubeWorker := worker.NewUsageAnalyticsCubeWorker(db)
 	usageAnalyticsCubeWorker.SetInitialDelay(10 * time.Second)
+	usageAnalyticsCubeWorker.SetWritePressureFunc(manager.WritePressureActive)
 	serverApp.AppContext().ModelPriceService.SetPricesChangedNotifier(func() {
 		usageDerivedRollupWorker.Wake()
 		usageAnalyticsCubeWorker.Wake()
@@ -539,6 +562,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 	if cfg.DashboardHourlyRollupEnabled {
 		usageHourlyAggregateWorker = worker.NewUsageHourlyAggregateWorker(db)
 		usageHourlyAggregateWorker.SetInitialDelay(6 * time.Second)
+		usageHourlyAggregateWorker.SetWritePressureFunc(manager.WritePressureActive)
 	}
 	identityProjectionWorker := identityprojectionapp.NewWorker(db.IdentityProjections)
 	identityProjectionWorker.SetPeriodicPhaseOffset(9 * time.Second)
@@ -641,6 +665,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 		usageAnalyticsCubeWorker.Start(ctx)
 		identityProjectionWorker.Start(ctx)
 		db.SetDerivedMaintenanceInitialDelay(18 * time.Second)
+		db.SetDerivedMaintenanceWritePressureFunc(manager.WritePressureActive)
 		db.StartDerivedMaintenance(ctx)
 		collectorWorker.Start(ctx)
 		legacyQuotaSnapshotMigrationWorker := worker.NewLegacyQuotaSnapshotMigrationWorker(db)
@@ -800,6 +825,9 @@ func wireLegacyOrUpgradeRuntime(
 		return wiring, attachCompletedUpgradeRouting(ctx, cfg, db, serverApp, nil, dep)
 	}
 	legacy := authority.op.Stage == ""
+	if cfg.IsLinuxUserExternal() && !legacy && authority.evidence.TargetMode == model.UpgradeTargetManaged {
+		return wiring, fmt.Errorf("refusing to open Managed upgraded installation under %s deployment profile", config.DeploymentProfileLinuxUserExternal)
+	}
 	embedded := cfg.EmbeddedRuntimeConfigured() && (legacy || authority.evidence.TargetMode == model.UpgradeTargetManaged)
 	appCtx := serverApp.AppContext()
 	var runtimeClient runtimeservice.RuntimeClient

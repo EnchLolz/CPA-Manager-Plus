@@ -11,6 +11,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { useIsRouteActive } from '@/router/routeActivity';
 import { IconX } from './icons';
+import { isImeComposingKeyEvent } from './imeGuard';
 import {
   acquireOverlayScrollLock,
   getOverlayFocusableElements,
@@ -55,6 +56,7 @@ export function Modal({
   phaseRef.current = phase;
   const isRouteActiveRef = useRef(isRouteActive);
   isRouteActiveRef.current = isRouteActive;
+  const mountedRef = useRef(true);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const internalCloseCompletedRef = useRef(false);
@@ -157,7 +159,6 @@ export function Modal({
 
   useEffect(() => {
     if (!closeDisabled || !effectiveOpen) return;
-    let cancelled = false;
     const wasClosing =
       phaseRef.current === 'closing' ||
       closeTimerRef.current !== null ||
@@ -173,13 +174,10 @@ export function Modal({
     internalCloseCompletedRef.current = false;
     if (wasClosing) {
       queueMicrotask(() => {
-        if (cancelled || !openRef.current) return;
+        if (!mountedRef.current || !openRef.current || closeTimerRef.current !== null) return;
         setPhase('entering');
       });
     }
-    return () => {
-      cancelled = true;
-    };
   }, [closeDisabled, effectiveOpen]);
 
   const handleClose = useCallback(() => {
@@ -190,7 +188,9 @@ export function Modal({
   }, [closeDisabled, startClose]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (closeTimerRef.current !== null) {
         globalThis.clearTimeout(closeTimerRef.current);
       }
@@ -255,6 +255,7 @@ export function Modal({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (event.defaultPrevented || isImeComposingKeyEvent(event)) return;
         const token = modalTokenRef.current;
         if (!token || !isTopmostModal(token)) return;
         event.preventDefault();

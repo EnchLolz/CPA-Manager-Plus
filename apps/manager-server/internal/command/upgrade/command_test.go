@@ -957,10 +957,6 @@ func copyReadyRunSource(t *testing.T) string {
 		_ = db.Close()
 		t.Fatalf("reset v2 fixture user_version: %v", err)
 	}
-	// The pinned release is v1.14.10, whose own startup state includes the
-	// cache-accounting semantics revision (3, raised by v1.14.6) and the
-	// latency-covering index its offline cleanup builds (v1.14.7). Both belong
-	// to the source this pin accepts, so nothing is stripped here.
 	if err := conn.Close(); err != nil {
 		_ = db.Close()
 		t.Fatalf("close fixture connection: %v", err)
@@ -1312,6 +1308,9 @@ func TestReconcileExitsOneOnAnUnacknowledgedMismatch(t *testing.T) {
 	if output.ErrorCode != string(upgradeservice.UpgradeErrorReconcileMismatch) {
 		t.Fatalf("error code = %q, want %q", output.ErrorCode, upgradeservice.UpgradeErrorReconcileMismatch)
 	}
+	if output.Preflight == nil || !output.Preflight.Ready {
+		t.Fatalf("preflight = %+v, want ready report for an ack-needed mismatch", output.Preflight)
+	}
 	if output.Report == nil || output.Report.Recorded || len(output.Report.UnacknowledgedDays) != 1 {
 		t.Fatalf("reconcile output = %+v, want one unacknowledged day and no record", output)
 	}
@@ -1326,6 +1325,9 @@ func TestReconcileExitsOneOnAnUnacknowledgedMismatch(t *testing.T) {
 	var acknowledged reconcileOutput
 	if err := json.Unmarshal([]byte(stdout), &acknowledged); err != nil {
 		t.Fatalf("decode acknowledged output: %v; output: %s", err, stdout)
+	}
+	if acknowledged.Preflight == nil || !acknowledged.Preflight.Ready {
+		t.Fatalf("acknowledged preflight = %+v, want ready report", acknowledged.Preflight)
 	}
 	if acknowledged.Report == nil || !acknowledged.Report.Recorded ||
 		acknowledged.Report.NewlyMarkedDays != 1 ||
@@ -1361,6 +1363,9 @@ func TestReconcileRefusesAStoreAnotherProcessHolds(t *testing.T) {
 	}
 	if output.ErrorCode != string(upgradeservice.UpgradeErrorTargetLocked) {
 		t.Fatalf("error code = %q, want %q; output: %s", output.ErrorCode, upgradeservice.UpgradeErrorTargetLocked, stdout)
+	}
+	if output.Preflight == nil || output.Preflight.Ready {
+		t.Fatalf("preflight = %+v, want ready=false for a locked target", output.Preflight)
 	}
 	if output.Report != nil && output.Report.Recorded {
 		t.Fatalf("reconcile recorded under another owner's lock: %+v", output.Report)
@@ -1826,12 +1831,26 @@ func TestCommandReconcileDiskCheckAfterCopyIn(t *testing.T) {
 	singlePoolInitial := 2*srcBytes + margin
 	targetFree := singlePoolInitial
 	scratchFree := singlePoolInitial
+	reconcilePhase := false
+	var unexpectedProbeDirs []string
 	prevSeam := availableBytesForCLI
 	availableBytesForCLI = func(dir string) (int64, error) {
 		cleanDir, _ := filepath.EvalSymlinks(dir)
 		cleanTarget, _ := filepath.EvalSymlinks(target)
 		if cleanDir != "" && cleanTarget != "" && (cleanDir == cleanTarget || strings.HasPrefix(cleanDir, cleanTarget+string(filepath.Separator))) {
 			return targetFree, nil
+		}
+		if reconcilePhase {
+			cleanBundle, _ := filepath.EvalSymlinks(bundle)
+			cleanScratch, _ := filepath.EvalSymlinks(scratch)
+			for _, forbidden := range []string{cleanBundle, cleanScratch} {
+				if cleanDir != "" && forbidden != "" && (cleanDir == forbidden || strings.HasPrefix(cleanDir, forbidden+string(filepath.Separator))) {
+					unexpectedProbeDirs = append(unexpectedProbeDirs, cleanDir)
+					return 0, fmt.Errorf("unexpected reconcile free-space probe of %s", cleanDir)
+				}
+			}
+			unexpectedProbeDirs = append(unexpectedProbeDirs, dir)
+			return 0, fmt.Errorf("unexpected reconcile free-space probe of %s", dir)
 		}
 		return scratchFree, nil
 	}
@@ -1845,10 +1864,11 @@ func TestCommandReconcileDiskCheckAfterCopyIn(t *testing.T) {
 
 	// After CopyIn on a WAL-free store, reconcile-only mode uses immutable=1 direct
 	// open (0 scratch) and needs only 0.2x sourceBytes target headroom — far less
-	// than the initial 2D + 64 MiB upgrade requirement.
+	// than the initial 2D + 64 MiB upgrade requirement. The completed bundle and
+	// the unused scratch volume must not be probed again.
 	headroom := (srcBytes + 4) / 5
 	targetFree = headroom
-	scratchFree = headroom
+	reconcilePhase = true
 	code, stdout, stderr = run(t, "reconcile", "--json", "--legacy", source,
 		"--source-version", bootstrap.PlannedDirectRelease, "--target", target, "--bundle", bundle, "--scratch-dir", scratch)
 	if code != 0 {
@@ -1857,15 +1877,20 @@ func TestCommandReconcileDiskCheckAfterCopyIn(t *testing.T) {
 	if strings.Contains(stdout, upgradeservice.CodeDiskInsufficient) {
 		t.Fatalf("unexpected %s in reconcile output: %s", upgradeservice.CodeDiskInsufficient, stdout)
 	}
+	if len(unexpectedProbeDirs) != 0 {
+		t.Fatalf("reconcile probed free space outside the target volume: %v", unexpectedProbeDirs)
+	}
 
 	// Dropping target headroom below 0.2x sourceBytes blocks reconcile.
 	targetFree = headroom - 1
-	scratchFree = headroom - 1
 	code, stdout, stderr = run(t, "reconcile", "--json", "--legacy", source,
 		"--source-version", bootstrap.PlannedDirectRelease, "--target", target, "--bundle", bundle, "--scratch-dir", scratch)
 	if code != 1 || !strings.Contains(stdout, upgradeservice.CodeDiskInsufficient) {
 		t.Fatalf("upgrade reconcile with insufficient headroom exit=%d, want 1 with %s; stderr=%s stdout=%s",
 			code, upgradeservice.CodeDiskInsufficient, stderr, stdout)
+	}
+	if len(unexpectedProbeDirs) != 0 {
+		t.Fatalf("reconcile probed free space outside the target volume: %v", unexpectedProbeDirs)
 	}
 }
 
@@ -1895,7 +1920,7 @@ func TestCommandUsageListsCompleteRollbackFlags(t *testing.T) {
 	}
 }
 
-func TestReconcileAgainstUncopiedTargetFailsImmediatelyWithoutPreflightOrCreatingTarget(t *testing.T) {
+func TestReconcileAgainstUncopiedTargetReportsAdmissionRefusalWithoutCreatingTarget(t *testing.T) {
 	source := copyReadyRunSource(t)
 	scratch := t.TempDir()
 
@@ -1945,8 +1970,11 @@ func TestReconcileAgainstUncopiedTargetFailsImmediatelyWithoutPreflightOrCreatin
 		if output.ErrorCode != string(upgradeservice.UpgradeErrorReconcileNotCopiedIn) {
 			t.Fatalf("errorCode = %q, want %q; stdout=%s", output.ErrorCode, upgradeservice.UpgradeErrorReconcileNotCopiedIn, stdout)
 		}
-		if output.Preflight != nil {
-			t.Fatalf("expected no preflight report before stage gate refusal, got %+v", output.Preflight)
+		if output.Preflight == nil || output.Preflight.Ready {
+			t.Fatalf("expected admission refusal preflight with ready=false, got %+v", output.Preflight)
+		}
+		if output.Report != nil && output.Report.Recorded {
+			t.Fatalf("reconcile recorded a comparison after admission refusal: %+v", output.Report)
 		}
 		if _, statErr := os.Lstat(missingTarget); !os.IsNotExist(statErr) {
 			t.Fatalf("reconcile created non-existent target root %s: statErr=%v", missingTarget, statErr)
@@ -1967,8 +1995,11 @@ func TestReconcileAgainstUncopiedTargetFailsImmediatelyWithoutPreflightOrCreatin
 		if output.ErrorCode != string(upgradeservice.UpgradeErrorReconcileNotCopiedIn) {
 			t.Fatalf("errorCode = %q, want %q; stdout=%s", output.ErrorCode, upgradeservice.UpgradeErrorReconcileNotCopiedIn, stdout)
 		}
-		if output.Preflight != nil {
-			t.Fatalf("expected no preflight report before stage gate refusal, got %+v", output.Preflight)
+		if output.Preflight == nil || output.Preflight.Ready {
+			t.Fatalf("expected admission refusal preflight with ready=false, got %+v", output.Preflight)
+		}
+		if output.Report != nil && output.Report.Recorded {
+			t.Fatalf("reconcile recorded a comparison after admission refusal: %+v", output.Report)
 		}
 		entries, readErr := os.ReadDir(emptyTarget)
 		if readErr != nil || len(entries) != 0 {
@@ -2028,8 +2059,8 @@ func TestCommandReconcileStageGateHonorsScratchDirAndRefusesInvalidScratch(t *te
 			if output.ErrorCode != string(upgradeservice.UpgradeErrorSnapshotFailed) {
 				t.Fatalf("errorCode = %q, want %q; stdout=%s", output.ErrorCode, upgradeservice.UpgradeErrorSnapshotFailed, stdout)
 			}
-			if output.Preflight != nil {
-				t.Fatalf("expected stage gate scratch check to refuse before Preflight, got %+v", output.Preflight)
+			if output.Preflight == nil || output.Preflight.Ready {
+				t.Fatalf("expected invalid-scratch admission preflight with ready=false, got %+v", output.Preflight)
 			}
 		})
 	}
@@ -2053,23 +2084,159 @@ func TestCommandReconcileForwardsDeclaredSourceVersion(t *testing.T) {
 		t.Fatalf("upgrade run exit=%d, want 0; stderr=%s stdout=%s", code, stderr, stdout)
 	}
 
-	// v1.14.9 belongs to the same schema equivalence class so Preflight passes,
-	// proving runReconcile forwards DeclaredVersion into upgradeservice.Reconcile
-	// where mismatch against recorded v1.14.10 is refused.
+	// v1.14.9 belongs to the same schema equivalence class, so the recorded
+	// version conflict is admitted as a typed source-version refusal: the
+	// preflight object reports ready=false and the error still names both
+	// versions.
 	code, stdout, stderr = run(t, "reconcile", "--json", "--legacy", source,
 		"--source-version", "v1.14.9", "--target", target, "--bundle", bundle, "--scratch-dir", scratch)
-	if code == 0 {
-		t.Fatalf("reconcile with conflicting --source-version v1.14.9 unexpectedly succeeded: stdout=%s", stdout)
+	if code != 1 {
+		t.Fatalf("reconcile with conflicting --source-version v1.14.9 exit=%d, want 1; stdout=%s stderr=%s", code, stdout, stderr)
 	}
 	var output reconcileOutput
 	if err := json.Unmarshal([]byte(stdout), &output); err != nil {
 		t.Fatalf("decode reconcile output: %v; stdout=%s", err, stdout)
 	}
-	if output.Preflight == nil || !output.Preflight.Ready {
-		t.Fatalf("expected Preflight to pass for v1.14.9 before Reconcile rejected mismatch, got %+v", output.Preflight)
+	if output.Preflight == nil || output.Preflight.Ready {
+		t.Fatalf("expected preflight ready=false for recorded/declared version conflict, got %+v", output.Preflight)
+	}
+	if output.ErrorCode != string(upgradeservice.CodeSourceVersionUnsupported) {
+		t.Fatalf("errorCode = %q, want %q; stdout=%s", output.ErrorCode, upgradeservice.CodeSourceVersionUnsupported, stdout)
 	}
 	if !strings.Contains(output.Error, "v1.14.10") || !strings.Contains(output.Error, "v1.14.9") {
 		t.Fatalf("output.Error = %q, want recorded v1.14.10 vs declared v1.14.9 mismatch", output.Error)
+	}
+}
+
+func TestReconcileCLIRefusesEarlierSupportedDeclarationAfterUndeclaredCopyInOfLaterMarkerSource(t *testing.T) {
+	source := copyReadyRunSource(t)
+	db, err := sql.Open("sqlite", upgradeservice.SourceDatabasePath(source))
+	if err != nil {
+		t.Fatalf("open source fixture: %v", err)
+	}
+	_, seedErr := db.Exec(`insert or replace into settings (key, value, updated_at_ms)
+		values ('usage_cache_accounting_semantics_revision', '3', 1)`)
+	if err := errors.Join(seedErr, db.Close()); err != nil {
+		t.Fatalf("seed v1.14.6 cache-accounting revision: %v", err)
+	}
+	target, bundle := reconcileRoots(t)
+	scratch := t.TempDir()
+
+	prevSeam := availableBytesForCLI
+	availableBytesForCLI = func(string) (int64, error) { return 1 << 30, nil }
+	t.Cleanup(func() { availableBytesForCLI = prevSeam })
+
+	// CopyIn accepts this known marker without a declaration and records the
+	// source version as unknown.
+	code, stdout, stderr := run(t, "run", "--json", "--legacy", source,
+		"--target", target, "--bundle", bundle, "--scratch-dir", scratch)
+	if code != 0 {
+		t.Fatalf("copy-in without source version exit=%d, want 0; stderr=%s stdout=%s", code, stderr, stdout)
+	}
+
+	// Declaring an earlier supported release must fail closed on the actual
+	// later markers instead of comparing against them.
+	code, stdout, stderr = run(t, "reconcile", "--json", "--legacy", source,
+		"--source-version", "v1.14.4", "--target", target, "--bundle", bundle, "--scratch-dir", scratch)
+	if code != 1 {
+		t.Fatalf("reconcile with earlier supported declaration exit=%d, want 1; stderr=%s stdout=%s", code, stderr, stdout)
+	}
+	var output reconcileOutput
+	if err := json.Unmarshal([]byte(stdout), &output); err != nil {
+		t.Fatalf("decode reconcile output: %v; stdout=%s", err, stdout)
+	}
+	if output.ErrorCode != string(upgradeservice.CodeSourceVersionUnsupported) {
+		t.Fatalf("errorCode = %q, want %q; stdout=%s", output.ErrorCode, upgradeservice.CodeSourceVersionUnsupported, stdout)
+	}
+	if output.Preflight == nil || output.Preflight.Ready {
+		t.Fatalf("reconcile preflight = %+v, want ready=false", output.Preflight)
+	}
+	versionCheck := findCheck(t, output.Preflight.Checks, upgradeservice.CheckSourceVersion)
+	if versionCheck.Status != upgradeservice.StatusBlocked || versionCheck.Code != upgradeservice.CodeSourceVersionUnsupported {
+		t.Fatalf("source_version check = %+v, want blocked %s", versionCheck, upgradeservice.CodeSourceVersionUnsupported)
+	}
+	for _, want := range []string{
+		"source is newer than the pinned release v1.14.4",
+		"usage_cache_accounting_semantics_revision=3 (v1.14.6)",
+	} {
+		if !strings.Contains(versionCheck.Detail, want) {
+			t.Fatalf("source_version detail %q missing %q", versionCheck.Detail, want)
+		}
+	}
+	if output.Report != nil && output.Report.Recorded {
+		t.Fatalf("reconcile recorded a comparison after version refusal: %+v", output.Report)
+	}
+
+	code, statusJSON, stderr := run(t, "status", "--json", "--db-path", upgradeservice.TargetDatabasePath(target))
+	if code != 0 {
+		t.Fatalf("status exit=%d, want 0; stderr=%s stdout=%s", code, stderr, statusJSON)
+	}
+	var status statusOutput
+	if err := json.Unmarshal([]byte(statusJSON), &status); err != nil {
+		t.Fatalf("decode status: %v; stdout=%s", err, statusJSON)
+	}
+	if !status.Recorded || status.Operation == nil || status.Operation.Stage != model.UpgradeStageCopyIn ||
+		status.Operation.SourceVersion != upgradeservice.VersionUnknown {
+		t.Fatalf("status = %+v, want durable stage copy_in with unknown source version", status)
+	}
+	if string(status.Operation.Reconciliation) != "{}" {
+		t.Fatalf("recorded reconciliation = %s, want no comparison recorded ({})", status.Operation.Reconciliation)
+	}
+}
+
+func TestReconcileCLIRefusesHeldSourceWithFalseReadyAndNoComparison(t *testing.T) {
+	source := copyReadyRunSource(t)
+	target, bundle := reconcileRoots(t)
+	scratch := t.TempDir()
+
+	prevSeam := availableBytesForCLI
+	availableBytesForCLI = func(string) (int64, error) { return 1 << 30, nil }
+	t.Cleanup(func() { availableBytesForCLI = prevSeam })
+
+	code, stdout, stderr := run(t, "run", "--json", "--legacy", source,
+		"--source-version", bootstrap.PlannedDirectRelease, "--target", target, "--bundle", bundle, "--scratch-dir", scratch)
+	if code != 0 {
+		t.Fatalf("copy-in setup exit=%d; stderr=%s stdout=%s", code, stderr, stdout)
+	}
+
+	held, err := processlock.AcquireExisting(upgradeservice.SourceDatabasePath(source))
+	if err != nil {
+		t.Fatalf("hold the 1.x source lock: %v", err)
+	}
+	defer func() { _ = held.Close() }()
+
+	code, stdout, stderr = run(t, "reconcile", "--json", "--legacy", source,
+		"--source-version", bootstrap.PlannedDirectRelease, "--target", target, "--bundle", bundle, "--scratch-dir", scratch)
+	if code != 1 {
+		t.Fatalf("reconcile with held source exit=%d, want 1; stderr=%s stdout=%s", code, stderr, stdout)
+	}
+	var output reconcileOutput
+	if err := json.Unmarshal([]byte(stdout), &output); err != nil {
+		t.Fatalf("decode reconcile output: %v; stdout=%s", err, stdout)
+	}
+	if output.ErrorCode != string(upgradeservice.CodeSourceBusy) {
+		t.Fatalf("errorCode = %q, want %q; stdout=%s", output.ErrorCode, upgradeservice.CodeSourceBusy, stdout)
+	}
+	if output.Preflight == nil || output.Preflight.Ready {
+		t.Fatalf("reconcile preflight = %+v, want ready=false", output.Preflight)
+	}
+	if output.Report != nil && output.Report.Recorded {
+		t.Fatalf("reconcile recorded a comparison while source is held: %+v", output.Report)
+	}
+
+	code, statusJSON, stderr := run(t, "status", "--json", "--db-path", upgradeservice.TargetDatabasePath(target))
+	if code != 0 {
+		t.Fatalf("status exit=%d, want 0; stderr=%s stdout=%s", code, stderr, statusJSON)
+	}
+	var status statusOutput
+	if err := json.Unmarshal([]byte(statusJSON), &status); err != nil {
+		t.Fatalf("decode status: %v; stdout=%s", err, statusJSON)
+	}
+	if !status.Recorded || status.Operation == nil || status.Operation.Stage != model.UpgradeStageCopyIn {
+		t.Fatalf("status = %+v, want durable stage copy_in", status)
+	}
+	if string(status.Operation.Reconciliation) != "{}" {
+		t.Fatalf("recorded reconciliation = %s, want no comparison recorded ({})", status.Operation.Reconciliation)
 	}
 }
 
@@ -2477,6 +2644,13 @@ func TestDeferredUpgradeCLIPreflightRunReconcileAndStatus(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("deferred run exit=%d want 0; stdout=%s stderr=%s", code, stdoutStr, stderrStr)
 	}
+	var deferredRun runOutput
+	if err := json.Unmarshal([]byte(stdoutStr), &deferredRun); err != nil {
+		t.Fatalf("decode deferred run: %v; stdout=%s", err, stdoutStr)
+	}
+	if deferredRun.Preflight == nil || !deferredRun.Preflight.Ready {
+		t.Fatalf("deferred run preflight = %+v, want ready report", deferredRun.Preflight)
+	}
 
 	// 3. cpamp upgrade reconcile succeeds cleanly on the deferred target without requiring --history-mode.
 	code, stdoutStr, stderrStr = run(t, "reconcile",
@@ -2487,6 +2661,13 @@ func TestDeferredUpgradeCLIPreflightRunReconcileAndStatus(t *testing.T) {
 	)
 	if code != 0 {
 		t.Fatalf("deferred reconcile exit=%d want 0; stdout=%s stderr=%s", code, stdoutStr, stderrStr)
+	}
+	var deferredReconcile reconcileOutput
+	if err := json.Unmarshal([]byte(stdoutStr), &deferredReconcile); err != nil {
+		t.Fatalf("decode deferred reconcile: %v; stdout=%s", err, stdoutStr)
+	}
+	if deferredReconcile.Preflight == nil || !deferredReconcile.Preflight.Ready {
+		t.Fatalf("deferred reconcile preflight = %+v, want ready report", deferredReconcile.Preflight)
 	}
 
 	// 4. cpamp upgrade status --json includes historicalBackfill projection.
@@ -2553,27 +2734,69 @@ func TestCLIRejectsHotWindowWithFullHistoryMode(t *testing.T) {
 	}
 }
 
-func TestReconcilePreflightHistoryModeDistinguishesMissingFromReadErrors(t *testing.T) {
-	ctx := context.Background()
+func TestReconcileCLIRefusesCorruptOrInvalidTargetWithFalseReadyAndNoRecordedComparison(t *testing.T) {
+	source := copyReadyRunSource(t)
+	scratch := t.TempDir()
 
-	missingRoot := t.TempDir()
-	mode, err := reconcilePreflightHistoryMode(ctx, missingRoot, "")
-	if err != nil || mode != model.UpgradeHistoryModeFull {
-		t.Fatalf("missing target db = (%q, %v), want (full, nil)", mode, err)
+	prevSeam := availableBytesForCLI
+	availableBytesForCLI = func(string) (int64, error) { return 1 << 30, nil }
+	t.Cleanup(func() { availableBytesForCLI = prevSeam })
+
+	copyIn := func(t *testing.T) (string, string) {
+		t.Helper()
+		target, bundle := reconcileRoots(t)
+		code, stdout, stderr := run(t, "run", "--json", "--legacy", source,
+			"--source-version", bootstrap.PlannedDirectRelease, "--target", target, "--bundle", bundle, "--scratch-dir", scratch)
+		if code != 0 {
+			t.Fatalf("copy-in setup exit=%d; stderr=%s stdout=%s", code, stderr, stdout)
+		}
+		return target, bundle
+	}
+	reconcile := func(t *testing.T, target, bundle string, wantExit int, wantCode upgradeservice.UpgradeErrorCode) {
+		t.Helper()
+		code, stdout, stderr := run(t, "reconcile", "--json", "--legacy", source,
+			"--source-version", bootstrap.PlannedDirectRelease, "--target", target, "--bundle", bundle, "--scratch-dir", scratch)
+		if code != wantExit {
+			t.Fatalf("reconcile with corrupt/invalid target exit=%d, want %d; stdout=%s stderr=%s", code, wantExit, stdout, stderr)
+		}
+		var output reconcileOutput
+		if err := json.Unmarshal([]byte(stdout), &output); err != nil {
+			t.Fatalf("decode reconcile output: %v; stdout=%s stderr=%s", err, stdout, stderr)
+		}
+		if output.Preflight == nil || output.Preflight.Ready {
+			t.Fatalf("reconcile target admission preflight = %+v, want ready=false", output.Preflight)
+		}
+		if output.Report != nil && output.Report.Recorded {
+			t.Fatalf("reconcile recorded a comparison for corrupt/invalid target: %+v", output.Report)
+		}
+		if output.ErrorCode != string(wantCode) {
+			t.Fatalf("errorCode=%q, want %q; stdout=%s", output.ErrorCode, wantCode, stdout)
+		}
 	}
 
-	// A symlinked target database is a snapshot/read error and must not silently fall back to full.
-	brokenRoot := t.TempDir()
-	realDB := filepath.Join(t.TempDir(), "other.sqlite")
-	if err := os.WriteFile(realDB, []byte("not-a-db"), 0o600); err != nil {
-		t.Fatalf("write dummy db: %v", err)
-	}
-	if err := os.Symlink(realDB, upgradeservice.TargetDatabasePath(brokenRoot)); err != nil {
-		t.Fatalf("symlink target db: %v", err)
-	}
-	if mode, err := reconcilePreflightHistoryMode(ctx, brokenRoot, ""); err == nil {
-		t.Fatalf("symlinked target db returned (%q, nil), want error", mode)
-	}
+	t.Run("corrupt target database", func(t *testing.T) {
+		target, bundle := copyIn(t)
+		if err := os.WriteFile(filepath.Join(target, "usage.sqlite"), []byte("not a sqlite database"), 0o600); err != nil {
+			t.Fatalf("corrupt target database: %v", err)
+		}
+		reconcile(t, target, bundle, 2, upgradeservice.UpgradeErrorTargetConflict)
+	})
+
+	t.Run("symlinked target database", func(t *testing.T) {
+		target, bundle := copyIn(t)
+		databasePath := upgradeservice.TargetDatabasePath(target)
+		outside := filepath.Join(t.TempDir(), "other.sqlite")
+		if err := os.WriteFile(outside, []byte("not a sqlite database"), 0o600); err != nil {
+			t.Fatalf("write invalid target database: %v", err)
+		}
+		if err := os.Remove(databasePath); err != nil {
+			t.Fatalf("remove target database: %v", err)
+		}
+		if err := os.Symlink(outside, databasePath); err != nil {
+			t.Fatalf("symlink target database: %v", err)
+		}
+		reconcile(t, target, bundle, 1, upgradeservice.UpgradeErrorStoreLockInvalid)
+	})
 }
 
 func TestWriteStatusSummaryRendersHistoricalBackfillWithoutOperation(t *testing.T) {

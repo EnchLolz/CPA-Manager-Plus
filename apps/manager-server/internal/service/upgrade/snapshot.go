@@ -201,14 +201,17 @@ var snapshotChangeStamp = copyinmarker.ChangeStamp
 //
 // Neither path ever creates -shm/-wal files beside the source or modifies it.
 type Snapshot struct {
-	dir            string
-	path           string
-	bytes          int64
-	db             *sql.DB
-	immutablePath  string
-	immutableStamp immutableSnapshotStamp
-	cleanup        func()
-	sharedLock     *processlock.Lock
+	dir              string
+	path             string
+	bytes            int64
+	db               *sql.DB
+	immutablePath    string
+	immutableStamp   immutableSnapshotStamp
+	copiedMainSize   int64
+	copiedMainSHA256 string
+	copiedHasWAL     bool
+	cleanup          func()
+	sharedLock       *processlock.Lock
 }
 
 // Immutable reports whether this snapshot opened the source database directly
@@ -233,13 +236,15 @@ func OpenSnapshot(ctx context.Context, databasePath string, scratchBase string) 
 }
 
 // OpenFencedSnapshot opens databasePath read-only when the caller already holds
-// the exclusive processlock.Lock for databasePath in this process.
+// a validated source processlock.Lock (exclusive or shared) for databasePath in
+// this process.
 func OpenFencedSnapshot(ctx context.Context, databasePath string, scratchBase string, lock *processlock.Lock) (*Snapshot, error) {
 	return openFencedSnapshot(ctx, databasePath, scratchBase, lock)
 }
 
-// openFencedSnapshot is OpenSnapshot when the caller already holds the
-// exclusive processlock.Lock for databasePath in this process.
+// openFencedSnapshot is OpenSnapshot when the caller already holds a validated
+// source processlock.Lock (exclusive or shared) for databasePath in this
+// process.
 func openFencedSnapshot(ctx context.Context, databasePath string, scratchBase string, lock *processlock.Lock) (*Snapshot, error) {
 	fenced := lock != nil && lock.Validate() == nil && SamePath(lock.DatabasePath(), databasePath)
 	return openSnapshot(ctx, databasePath, scratchBase, fenced)
@@ -376,6 +381,13 @@ func openSnapshot(ctx context.Context, databasePath string, scratchBase string, 
 		return nil, err
 	}
 	snapshot.db = db
+	if mainCopy, ok := copied[""]; ok {
+		snapshot.copiedMainSize = mainCopy.size
+		snapshot.copiedMainSHA256 = mainCopy.digest
+	}
+	if walCopy, hasWAL := copied["-wal"]; hasWAL && walCopy.size > 0 {
+		snapshot.copiedHasWAL = true
+	}
 	for suffix, file := range copied {
 		if suffix == "-shm" {
 			continue

@@ -979,3 +979,175 @@ func TestWriteAnalyticsQueryLimitError(t *testing.T) {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestHandleMonitoringAnalyticsAndClientsSanitizeUserAgentOutputs(t *testing.T) {
+	ctx := context.Background()
+	sqlDB, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage-ua.sqlite"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	st := store.New(sqlDB)
+	t.Cleanup(func() { _ = st.Close() })
+
+	const adminKey = "cpamp_test_ua_key"
+	credential, err := security.NewAdminCredential(adminKey, "test")
+	if err != nil {
+		t.Fatalf("create admin credential: %v", err)
+	}
+	if err := st.SaveAdminCredential(ctx, credential); err != nil {
+		t.Fatalf("save admin credential: %v", err)
+	}
+
+	hourStart := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).UnixMilli()
+	samples := []struct {
+		key string
+		ua  string
+	}{
+		{"ua-basic-comment", "Basic (comment) dXNlcjpwYXNz"},
+		{"ua-basic-codex", "Basic (comment) codex"},
+		{"ua-comment-nested-basic", "(Basic (comment) codex)"},
+		{"ua-bearer-colon", "Bearer: ci-staging-token"},
+		{"ua-compact-auth-token", "Authorization:Bearer (comment) ci-staging-token"},
+		{"ua-compact-auth-codex", "Authorization:Bearer (comment) codex"},
+		{"ua-token-label", "Token ci-staging-val"},
+		{"ua-token-paren-secret", "token=(ci-staging-token)"},
+		{"ua-token-quoted-paren", `token="(note) SecretClient/1.0"`},
+		{"ua-token-open-paren", "token=(note HiddenClient/1.0)"},
+		{"ua-token-unclosed-paren", "token=(note UnclosedClient/1.0"},
+		{"ua-escaped-comment", `(foo \) hidden-comment/1.0) RealClient/2.0`},
+		{"ua-random-b64", "aP7mQ8vZ2_kX6cJ9rT4nFw"},
+		{"ua-hostname", "gateway.internal/tenant/1.2"},
+		{"ua-codex-desktop", "Codex Desktop/26.803.41515 (Mac OS 26.5.2; arm64)"},
+	}
+	hashes := make(map[string]string, len(samples))
+	events := make([]usage.Event, 0, len(samples))
+	for i, s := range samples {
+		sum := sha256.Sum256([]byte(s.key))
+		hash := hex.EncodeToString(sum[:])
+		hashes[s.key] = hash
+		ts := hourStart + int64(i+1)*1000
+		events = append(events, usage.Event{
+			EventHash:            hash,
+			TimestampMS:          ts,
+			Timestamp:            time.UnixMilli(ts).UTC().Format(time.RFC3339Nano),
+			Model:                "gpt-5",
+			Provider:             "openai",
+			AuthProviderSnapshot: "openai",
+			AuthFileSnapshot:     "openai.json",
+			Endpoint:             "POST /v1/responses",
+			Method:               "POST",
+			Path:                 "/v1/responses",
+			InputTokens:          10,
+			OutputTokens:         5,
+			TotalTokens:          15,
+			UserAgent:            s.ua,
+		})
+	}
+	if _, err := st.InsertEvents(ctx, events); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+
+	// Verify actual persisted SQLite user_agent values preserve full baseline
+	// credential scrubbing (line-wide Authorization headers, parenthesized values,
+	// and quoted assignments spanning parentheses).
+	wantPersisted := map[string]string{
+		"ua-compact-auth-token": "Authorization:[redacted]",
+		"ua-compact-auth-codex": "Authorization:[redacted]",
+		"ua-token-paren-secret": "token=[redacted]",
+		"ua-token-quoted-paren": `token="[redacted]"`,
+	}
+	for key, wantUA := range wantPersisted {
+		var storedUA string
+		if err := sqlDB.QueryRowContext(ctx, `select user_agent from usage_events where event_hash = ?`, hashes[key]).Scan(&storedUA); err != nil {
+			t.Fatalf("query persisted user_agent for %s: %v", key, err)
+		}
+		if storedUA != wantUA {
+			t.Fatalf("persisted user_agent[%s] = %q, want %q", key, storedUA, wantUA)
+		}
+	}
+
+	// Seed a legacy broken-boundary row directly via raw SQL (bypassing current write
+	// sanitization) to verify the read boundary independently.
+	legacySum := sha256.Sum256([]byte("ua-legacy-broken-paren"))
+	legacyHash := hex.EncodeToString(legacySum[:])
+	legacyTS := hourStart + int64(len(samples)+1)*1000
+	if _, err := sqlDB.ExecContext(ctx, `insert into usage_events (
+		event_hash, timestamp_ms, timestamp, model, provider,
+		auth_provider_snapshot, auth_file_snapshot, endpoint, method, path,
+		input_tokens, output_tokens, total_tokens, failed,
+		user_agent, client_category, created_at_ms
+	) values (?, ?, ?, 'gpt-5', 'openai', 'openai', 'openai.json', 'POST /v1/responses', 'POST', '/v1/responses', 10, 5, 15, 0, ?, 'other', ?)`,
+		legacyHash, legacyTS, time.UnixMilli(legacyTS).UTC().Format(time.RFC3339Nano),
+		"token=[redacted] LegacyHidden/1.0)", legacyTS,
+	); err != nil {
+		t.Fatalf("raw-sql seed legacy event: %v", err)
+	}
+	catchUpHandlerRollups(t, ctx, st)
+
+	handler := &Handler{App: &app.Context{
+		AdminAuthService:  adminauthsvc.New(config.Config{}, st),
+		MonitoringService: monitoringsvc.New(st, true),
+	}}
+
+	forbiddenFragments := []string{
+		"dXNlcjpwYXNz",
+		"ci-staging-token",
+		"ci-staging-val",
+		"SecretClient",
+		"HiddenClient",
+		"UnclosedClient",
+		"LegacyHidden",
+		"hidden-comment",
+		"aP7mQ8vZ2_kX6cJ9rT4nFw",
+		"gateway.internal",
+	}
+
+	analyticsBody := fmt.Sprintf(
+		`{"from_ms":%d,"to_ms":%d,"now_ms":%d,"time_zone":"UTC","include":{"events_page":{"page":1,"page_size":50}}}`,
+		hourStart, hourStart+time.Hour.Milliseconds(), hourStart+time.Hour.Milliseconds(),
+	)
+	analyticsReq := httptest.NewRequest(http.MethodPost, "/v0/management/monitoring/analytics", bytes.NewBufferString(analyticsBody))
+	analyticsReq.Header.Set("Authorization", "Bearer "+adminKey)
+	analyticsRec := httptest.NewRecorder()
+	handler.Handle(analyticsRec, analyticsReq)
+	if analyticsRec.Code != http.StatusOK {
+		t.Fatalf("POST analytics status = %d body = %s", analyticsRec.Code, analyticsRec.Body.String())
+	}
+	for _, forbidden := range forbiddenFragments {
+		if strings.Contains(analyticsRec.Body.String(), forbidden) {
+			t.Fatalf("analytics payload leaked %q: %s", forbidden, analyticsRec.Body.String())
+		}
+	}
+	if !strings.Contains(analyticsRec.Body.String(), `"Codex Desktop/26.803.41515"`) ||
+		!strings.Contains(analyticsRec.Body.String(), `"RealClient/2.0"`) {
+		t.Fatalf("analytics payload missing expected sanitized prefixes: %s", analyticsRec.Body.String())
+	}
+
+	clientsBody := fmt.Sprintf(`{"from_ms":%d,"to_ms":%d}`, hourStart, hourStart+time.Hour.Milliseconds())
+	clientsReq := httptest.NewRequest(http.MethodPost, "/v0/management/monitoring/analytics/clients", bytes.NewBufferString(clientsBody))
+	clientsReq.Header.Set("Authorization", "Bearer "+adminKey)
+	clientsRec := httptest.NewRecorder()
+	handler.Handle(clientsRec, clientsReq)
+	if clientsRec.Code != http.StatusOK {
+		t.Fatalf("POST clients status = %d body = %s", clientsRec.Code, clientsRec.Body.String())
+	}
+	for _, forbidden := range forbiddenFragments {
+		if strings.Contains(clientsRec.Body.String(), forbidden) {
+			t.Fatalf("clients payload leaked %q: %s", forbidden, clientsRec.Body.String())
+		}
+	}
+	var clientsPayload monitoringsvc.AnalyticsClientsResponse
+	if err := json.Unmarshal(clientsRec.Body.Bytes(), &clientsPayload); err != nil {
+		t.Fatalf("unmarshal clients payload: %v", err)
+	}
+	byCat := make(map[string]monitoringsvc.AnalyticsClientCategoryRow, len(clientsPayload.Categories))
+	for _, row := range clientsPayload.Categories {
+		byCat[row.Category] = row
+	}
+	if codex := byCat["codex-cli"]; codex.Calls != 1 || len(codex.RawPrefixes) != 1 || codex.RawPrefixes[0] != "Codex Desktop/26.803.41515" {
+		t.Fatalf("codex-cli row = %+v, want 1 call and [Codex Desktop/26.803.41515]", codex)
+	}
+	if other := byCat["other"]; other.Calls != 15 || len(other.RawPrefixes) != 1 || other.RawPrefixes[0] != "RealClient/2.0" {
+		t.Fatalf("other row = %+v, want 15 calls and [RealClient/2.0]", other)
+	}
+}

@@ -2374,6 +2374,22 @@ func TestReconcileWithNonEmptyWALUsesSequentialOneXScratchBudget(t *testing.T) {
 	scratch := canonicalTempDir(t)
 	opts := copied.reconcileOptions()
 	opts.ScratchDir = scratch
+	var scratchAvailable int64 = fp.Bytes - 1
+	opts.AvailableBytes = func(dir string) (int64, error) {
+		switch dir {
+		case copied.target:
+			return 10 << 30, nil
+		case scratch:
+			return scratchAvailable, nil
+		default:
+			return 0, fmt.Errorf("unexpected free-space probe at %s", dir)
+		}
+	}
+	admission, report, err := ReconcileWithAdmission(ctx, opts)
+	if code, _ := UpgradeErrorCodeOf(err); code != UpgradeErrorCode(CodeDiskInsufficient) || admission.Ready || report.Recorded {
+		t.Fatalf("insufficient scratch admission=%+v report=%+v err=%v", admission, report, err)
+	}
+	scratchAvailable = 10 << 30
 
 	var maxConcurrentSnapshots int
 	previousHook := afterSnapshotCopy
@@ -2395,9 +2411,9 @@ func TestReconcileWithNonEmptyWALUsesSequentialOneXScratchBudget(t *testing.T) {
 		}
 	}
 
-	report, err := Reconcile(ctx, opts)
-	if err != nil {
-		t.Fatalf("Reconcile with WAL failed: %v", err)
+	admission, report, err = ReconcileWithAdmission(ctx, opts)
+	if err != nil || !admission.Ready {
+		t.Fatalf("Reconcile with WAL failed: admission=%+v err=%v", admission, err)
 	}
 	if !report.Recorded || report.Stage != model.UpgradeStageReconcile {
 		t.Fatalf("Reconcile report = %+v, want recorded reconcile stage", report)
@@ -2446,15 +2462,14 @@ func TestReconcileFailsClosedWithoutInvalidatingWhenPostCompareFingerprintFails(
 		}
 	}
 
-	_, err = Reconcile(ctx, copied.reconcileOptions())
+	admission, report, err := ReconcileWithAdmission(ctx, copied.reconcileOptions())
 	if symlinkErr != nil {
 		t.Skipf("symlinks unsupported: %v", symlinkErr)
 	}
-	if err == nil {
-		t.Fatal("Reconcile succeeded despite post-compare fingerprint failure")
-	}
-	if code, ok := UpgradeErrorCodeOf(err); ok && code == UpgradeErrorReconcileTargetIncomplete {
-		t.Fatalf("Reconcile returned %v (%s) instead of failing closed on post-compare fingerprint error", err, code)
+	check, _ := checkByName(admission, CheckFingerprint)
+	if code, _ := UpgradeErrorCodeOf(err); code != UpgradeErrorCode(CodeSourceSymlinked) || admission.Ready || report.Recorded ||
+		check.Status != StatusBlocked || check.Code != CodeSourceSymlinked {
+		t.Fatalf("post-comparison fingerprint refusal: admission=%+v report=%+v err=%v", admission, report, err)
 	}
 
 	// Prior durable reconciliation state must remain intact (not invalidated).

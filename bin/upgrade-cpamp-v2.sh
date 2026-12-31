@@ -884,7 +884,7 @@ run_storage_check_probe() {
     *) fail "Invalid storage check probe mode: $mode_flag" ;;
   esac
   check_args+=(--json)
-  out_json="$(docker run --rm --network none --user 0:0 \
+  out_json="$(docker run --rm --no-healthcheck --network none --user 0:0 \
     --mount "type=bind,src=$data_dir,dst=/data" \
     --entrypoint /usr/local/bin/cpamp-launcher \
     "$image_id" storage-check "${check_args[@]}")" ||
@@ -2372,8 +2372,97 @@ if [ -n "$image_id" ]; then
 else
   say "Target: $image_ref (will pull and verify v2 release identity after confirmation, before stopping any source service)"
 fi
+file_size_bytes() {
+  local p="$1" sz=''
+  [ -f "$p" ] && [ ! -L "$p" ] || { printf '0\n'; return 0; }
+  sz="$(stat -c '%s' "$p" 2>/dev/null || stat -f '%z' "$p" 2>/dev/null || printf '0')"
+  [[ "$sz" =~ ^[0-9]+$ ]] || sz=0
+  printf '%s\n' "$sz"
+}
+
+format_size_human() {
+  local bytes="${1:-0}"
+  awk -v b="$bytes" 'BEGIN {
+    if (b >= 1073741824) printf "%.2f GiB\n", b / 1073741824;
+    else if (b >= 1048576) printf "%.1f MiB\n", b / 1048576;
+    else if (b >= 1024) printf "%.1f KiB\n", b / 1024;
+    else printf "%d B\n", b;
+  }'
+}
+
+print_source_size_guidance() {
+  local db_bytes="${1:-0}" wal_bytes="${2:-0}" total_bytes threshold_bytes=536870912 human_total wal_note=''
+  [[ "$db_bytes" =~ ^[0-9]+$ ]] || db_bytes=0
+  [[ "$wal_bytes" =~ ^[0-9]+$ ]] || wal_bytes=0
+  total_bytes=$((db_bytes + wal_bytes))
+  [ "$total_bytes" -gt 0 ] || return 0
+  human_total="$(format_size_human "$total_bytes")"
+  if [ "$wal_bytes" -gt 0 ]; then
+    wal_note=" (includes WAL $(format_size_human "$wal_bytes"); a running Manager typically checkpoints WAL on stop)"
+  fi
+  say "Source database size (estimated before stop): ${human_total}${wal_note}"
+  if [ "$total_bytes" -ge "$threshold_bytes" ]; then
+    if [ "$history_mode" = deferred ]; then
+      say "Deferred history mode selected for large database (${human_total}): recent window copies offline and older history backfills in the background while keeping the legacy source mounted read-only."
+    else
+      say "Large database notice (${human_total} >= 512 MiB): full history mode copies and verifies the entire database offline, which can take several minutes of Manager downtime."
+      say "Tip: consider --history-mode deferred (copies recent 7d hot window offline, backfills older history in background while keeping /upgrade/source mounted read-only; requires no existing usage archives and no in-progress migration, verified during offline preflight)."
+    fi
+  fi
+}
+
+is_local_docker_daemon() {
+  local ctx_host=''
+  ctx_host="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+  case "$ctx_host" in
+    unix://*|npipe://*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+verify_managed_image_has_cpa() {
+  local img="$1" probe_out='' probe_rc=0
+  [ "$mode" = managed ] || return 0
+  set +e
+  probe_out="$(docker run --rm --no-healthcheck --network none --user 0:0 \
+    --entrypoint /bin/sh "$img" -ceu \
+    'if [ -f /usr/local/bin/cli-proxy-api ] && [ -x /usr/local/bin/cli-proxy-api ]; then printf "present\n"; else printf "missing\n"; fi' 2>/dev/null)"
+  probe_rc=$?
+  set -e
+  if [ "$probe_rc" -eq 0 ] && [ "$probe_out" = present ]; then
+    return 0
+  fi
+  if [ "$probe_rc" -eq 0 ] && [ "$probe_out" = missing ]; then
+    fail 'Target image does not include bundled /usr/local/bin/cli-proxy-api required for --mode managed; use the full v2 image or pass --mode external. No source service was stopped.'
+  fi
+  fail 'Unable to verify bundled /usr/local/bin/cli-proxy-api in target image; inspect Docker daemon/image health and retry. No source service was stopped.'
+}
+
+estimate_volume_source_size_prestop() {
+  local img="$1" out='' db_bytes=0 wal_bytes=0
+  [ "$source_type" = volume ] || return 0
+  out="$(docker run --rm --no-healthcheck --network none --user 0:0 \
+    --mount "type=volume,src=$source_source,dst=/upgrade/source,readonly,volume-nocopy" \
+    --entrypoint /bin/sh "$img" -ceu \
+    's1=0; s2=0; [ -f /upgrade/source/usage.sqlite ] && [ ! -L /upgrade/source/usage.sqlite ] && s1="$(stat -c %s /upgrade/source/usage.sqlite 2>/dev/null || echo 0)"; [ -f /upgrade/source/usage.sqlite-wal ] && [ ! -L /upgrade/source/usage.sqlite-wal ] && s2="$(stat -c %s /upgrade/source/usage.sqlite-wal 2>/dev/null || echo 0)"; printf "%s %s\n" "$s1" "$s2"' 2>/dev/null || true)"
+  if [[ "$out" =~ ^([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
+    db_bytes="${BASH_REMATCH[1]}"
+    wal_bytes="${BASH_REMATCH[2]}"
+    print_source_size_guidance "$db_bytes" "$wal_bytes"
+  fi
+}
+
 say "Mode: $mode; associated CPA: ${cpa_id:-not identified (external connection must be proven in UI)}; observed release: ${cpa_version:-unknown}"
 say "History mode: $history_mode${hot_window:+ (hot window: $hot_window)}"
+if [ "$source_type" = bind ]; then
+  if is_local_docker_daemon; then
+    print_source_size_guidance "$(file_size_bytes "$source_source/usage.sqlite")" "$(file_size_bytes "$source_source/usage.sqlite-wal")"
+  else
+    say "Source database size (estimated before stop): unavailable for remote Docker host; size will be checked during offline preflight."
+  fi
+else
+  say "Source database size (estimated before stop): named volume ($source_source); size will be checked before stopping the Manager."
+fi
 if [ "$mode" = managed ]; then
   say "Will stop original Manager ($manager_id) AND associated CPA ($cpa_id) after separate authorizations (clearing --restart always until explicit rollback). Source data remains intact."
 else
@@ -4839,6 +4928,7 @@ if [ "$resume" = 0 ]; then
     extra_network="$resolved_extra_network"
   fi
   [ "$(docker image inspect --format '{{.Id}}' "$image_id")" = "$image_id" ] || fail 'Pinned target image is not locally available; restore that exact image'
+  verify_managed_image_has_cpa "$image_id"
   check_source_identity
   verify_original_stopped_posture recorded_only
   verify_original_restart_policies exact_recorded
@@ -4900,6 +4990,10 @@ else
   [ "$mode" != managed ] || [ "$cpa_stop_import_authorized" = 1 ] || fail 'Managed mode requires explicit CPA stop/import authorization'
   check_source_identity
   if [ "$phase" = prepared ]; then
+    if [ "$resume" = 1 ]; then
+      verify_managed_image_has_cpa "$image_id"
+    fi
+    estimate_volume_source_size_prestop "$image_id"
     if [ "$target_topology" = single-bind-data ]; then
       if [ "$resume" = 1 ]; then
         saved_daemon_data_src="$target_data_daemon_source"
@@ -4962,10 +5056,10 @@ else
       run_storage_check_probe "$target_data_dir" expect-storage-id "$target_storage_id"
     fi
     ensure_volume "$backup_volume"
-    common=(--rm --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=bind,src=$target_data_dir,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" ${scratch_mount[@]+"${scratch_mount[@]}"} --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
+    common=(--rm --no-healthcheck --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=bind,src=$target_data_dir,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" ${scratch_mount[@]+"${scratch_mount[@]}"} --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
   else
     ensure_volume "$target_volume"; ensure_volume "$backup_volume"; ensure_volume "$runtime_volume"
-    common=(--rm --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=volume,src=$target_volume,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" ${scratch_mount[@]+"${scratch_mount[@]}"} --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
+    common=(--rm --no-healthcheck --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=volume,src=$target_volume,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" ${scratch_mount[@]+"${scratch_mount[@]}"} --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
   fi
   version_args=(); [ -z "$source_version" ] || version_args=(--source-version "$source_version")
   history_args=()
@@ -4975,11 +5069,14 @@ else
   fi
   # No acknowledgement flags: any decision belongs to the authenticated UI.
   if [ "$phase" = stopped ]; then
+    say '[Upgrade] Original Manager stopped. Running offline preflight...'
     docker run "${common[@]}" upgrade preflight --legacy /upgrade/source --target-dir /data --bundle /upgrade/backup/bundle ${scratch_args[@]+"${scratch_args[@]}"} ${version_args[@]+"${version_args[@]}"} ${history_args[@]+"${history_args[@]}"}
     phase=preflighted; write_state
   fi
+  say '[Upgrade] Preflight ready. Running offline copy-in and backup verification (live progress streams to stderr)...'
   docker run "${common[@]}" upgrade run --legacy /upgrade/source --target /data --bundle /upgrade/backup/bundle ${scratch_args[@]+"${scratch_args[@]}"} ${version_args[@]+"${version_args[@]}"} ${history_args[@]+"${history_args[@]}"}
   if [ "$phase" = preflighted ]; then phase=copied-in; write_state; fi
+  say '[Upgrade] Copy-in finished. Running offline reconciliation...'
   reconcile_code=0
   reconcile_json="$(docker run "${common[@]}" upgrade reconcile --legacy /upgrade/source --target /data --bundle /upgrade/backup/bundle ${scratch_args[@]+"${scratch_args[@]}"} ${version_args[@]+"${version_args[@]}"} --json)" || reconcile_code=$?
   reconcile_error_code=''

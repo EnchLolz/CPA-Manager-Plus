@@ -74,7 +74,19 @@ import {
   type GatewayView,
 } from './gatewayConfigClient';
 import { GatewayRuleEditor } from './GatewayRuleEditor';
-import { ruleSummary } from './gatewayRuleForm';
+import {
+  classifyFamilyReadState,
+  diffPayloadRuleLists,
+  isTransientReadUnavailableReason,
+  matchPayloadFamilySearch,
+  rulesEqual,
+  type PayloadFamilySearchMatch,
+} from './gatewayPayloadRules';
+import {
+  PayloadRuleDiffView,
+  PayloadRuleRow,
+  PayloadRuleSnapshotList,
+} from './PayloadRuleDisplay';
 import { FreshExternalBlocker } from './FreshExternalBlocker';
 import { blockerOf, type ExternalBlocker } from './externalState';
 import type { GatewaySourceEditorHandle, GatewaySourceEditorProps } from './GatewaySourceEditor';
@@ -224,6 +236,33 @@ interface KvDraftRow {
   value: string;
 }
 
+interface FamilyDraftOrigin {
+  generation: string;
+  baseline: string;
+  rules: unknown[];
+}
+
+interface FamilyConflictState {
+  family: string;
+  reason: 'baseline_moved' | 'generation_mismatch' | 'permission_lost';
+  originGeneration: string;
+  originBaseline: string;
+  originRules: unknown[];
+  remoteStatus: 'loading' | 'loaded' | 'failed';
+  remoteGeneration?: string;
+  remoteBaseline?: string;
+  remoteRules?: unknown[];
+  remoteWritable?: boolean;
+}
+
+interface RuleEditorSession {
+  family: GatewayFamilyMeta;
+  rules: unknown[];
+  origin: FamilyDraftOrigin;
+  readOnly: boolean;
+  initialExpandedIndex: number | null;
+}
+
 function kvRowsIssue(rows: KvDraftRow[] | undefined): 'duplicate' | 'keyRequired' | null {
   if (!rows) return null;
   const seen = new Set<string>();
@@ -304,6 +343,7 @@ export function FreshGatewayWorkspace({
       : true);
   const [view, setView] = useState<GatewayView | null>(null);
   const [loading, setLoading] = useState(true);
+  const [destructiveReloading, setDestructiveReloading] = useState(false);
   const [visualLoadFailed, setVisualLoadFailed] = useState(false);
   const [sourceLoadFailed, setSourceLoadFailed] = useState(false);
   // A typed External blocker from the load, kept separate from the generic
@@ -312,6 +352,7 @@ export function FreshGatewayWorkspace({
   const [visualBlocker, setVisualBlocker] = useState<ExternalBlocker | null>(null);
   const [sourceBlocker, setSourceBlocker] = useState<ExternalBlocker | null>(null);
   const [writeBlocker, setWriteBlocker] = useState<ExternalBlocker | null>(null);
+  const [ruleAuthorityRevokedReason, setRuleAuthorityRevokedReason] = useState<string | null>(null);
   const [currentTab, setCurrentTab] = useState<GatewayTabKey>('common');
   const [activeUpstreamProvider, setActiveUpstreamProvider] = useState<UpstreamProviderKey>('codex');
   const [searchText, setSearchText] = useState('');
@@ -321,6 +362,10 @@ export function FreshGatewayWorkspace({
   const [kvRowsByPath, setKvRowsByPath] = useState<Record<string, KvDraftRow[]>>({});
   const [groupErrors, setGroupErrors] = useState<Record<string, string>>({});
   const [familyDrafts, setFamilyDrafts] = useState<Record<string, unknown[]>>({});
+  const [familyDraftOrigins, setFamilyDraftOrigins] = useState<Record<string, FamilyDraftOrigin>>({});
+  const [familyConflicts, setFamilyConflicts] = useState<Record<string, FamilyConflictState>>({});
+  const [expandedCardRules, setExpandedCardRules] = useState<Record<string, boolean>>({});
+  const [showAllSearchFamily, setShowAllSearchFamily] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState('');
   const [reconciling, setReconciling] = useState('');
   const [conflictGroup, setConflictGroup] = useState('');
@@ -333,7 +378,7 @@ export function FreshGatewayWorkspace({
   const [diffOpen, setDiffOpen] = useState(false);
   const [discardGroup, setDiscardGroup] = useState<string | null>(null);
   const [discardAll, setDiscardAll] = useState(false);
-  const [ruleFamily, setRuleFamily] = useState<GatewayFamilyMeta | null>(null);
+  const [ruleEditorSession, setRuleEditorSession] = useState<RuleEditorSession | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [savingAll, setSavingAll] = useState(false);
   const [editorMode, setEditorMode] = useState<'visual' | 'source'>(readSavedEditorMode);
@@ -362,6 +407,81 @@ export function FreshGatewayWorkspace({
     current: 0,
     total: 0,
   });
+  const workspaceRef = useRef<HTMLElement | null>(null);
+  const [isControlBarStuck, setIsControlBarStuck] = useState(false);
+
+  const resetWorkspaceScrollToTop = useCallback(() => {
+    if (!isRouteVisible || typeof window === 'undefined') return;
+    const contentScroller = workspaceRef.current?.closest?.('.content');
+    if (
+      typeof HTMLElement !== 'undefined' &&
+      contentScroller instanceof HTMLElement &&
+      contentScroller.scrollTop > 0
+    ) {
+      contentScroller.scrollTop = 0;
+      return;
+    }
+    if (window.scrollY > 0 && typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: 0 });
+    }
+  }, [isRouteVisible]);
+
+  useEffect(() => {
+    if (!isRouteVisible) {
+      setIsControlBarStuck(false);
+      return;
+    }
+    if (
+      typeof window === 'undefined' ||
+      typeof document === 'undefined' ||
+      typeof HTMLElement === 'undefined' ||
+      typeof window.getComputedStyle !== 'function'
+    ) {
+      return;
+    }
+    const workspaceElement = workspaceRef.current;
+    if (!workspaceElement) return;
+    const contentScroller =
+      workspaceElement.closest?.('.content') ??
+      (typeof document.querySelector === 'function' ? document.querySelector('.content') : null);
+
+    const syncControlBarState = () => {
+      const controlBar = workspaceElement.querySelector('[data-testid="gateway-control-bar"]');
+      if (!(controlBar instanceof HTMLElement)) {
+        setIsControlBarStuck(false);
+        return;
+      }
+      const computedPosition = window.getComputedStyle(controlBar).position;
+      if (computedPosition !== 'sticky') {
+        setIsControlBarStuck(false);
+        return;
+      }
+      const headerEl =
+        typeof document.querySelector === 'function'
+          ? document.querySelector('.main-header')
+          : null;
+      const headerHeight =
+        headerEl instanceof HTMLElement ? headerEl.getBoundingClientRect().height : 64;
+      const stuck = controlBar.getBoundingClientRect().top <= headerHeight + 1;
+      setIsControlBarStuck((prev) => (prev === stuck ? prev : stuck));
+    };
+
+    syncControlBarState();
+
+    window.addEventListener('resize', syncControlBarState, { passive: true });
+    window.addEventListener('scroll', syncControlBarState, { passive: true });
+    if (contentScroller instanceof HTMLElement) {
+      contentScroller.addEventListener('scroll', syncControlBarState, { passive: true });
+    }
+
+    return () => {
+      window.removeEventListener('resize', syncControlBarState);
+      window.removeEventListener('scroll', syncControlBarState);
+      if (contentScroller instanceof HTMLElement) {
+        contentScroller.removeEventListener('scroll', syncControlBarState);
+      }
+    };
+  }, [isRouteVisible, editorMode, currentTab]);
   const [sourceDiffOpen, setSourceDiffOpen] = useState(false);
   const [modeSwitchError, setModeSwitchError] = useState('');
   const sourceEditorRef = useRef<GatewaySourceEditorHandle | null>(null);
@@ -374,6 +494,16 @@ export function FreshGatewayWorkspace({
   const visualStaleRef = useRef(false);
   const pendingUnknownScopesRef = useRef<Record<string, string>>({});
   pendingUnknownScopesRef.current = pendingUnknownScopes;
+  const viewRef = useRef<GatewayView | null>(null);
+  viewRef.current = view;
+  const familyDraftsRef = useRef<Record<string, unknown[]>>({});
+  familyDraftsRef.current = familyDrafts;
+  const familyDraftOriginsRef = useRef<Record<string, FamilyDraftOrigin>>({});
+  familyDraftOriginsRef.current = familyDraftOrigins;
+  const familyConflictsRef = useRef<Record<string, FamilyConflictState>>({});
+  familyConflictsRef.current = familyConflicts;
+  const familySaveEpochRef = useRef(0);
+  const submittedFamilyDraftsByRequestIdRef = useRef<Record<string, unknown[]>>({});
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -397,7 +527,45 @@ export function FreshGatewayWorkspace({
   const clearConflictState = useCallback(() => {
     setConflictGroup('');
     setConflictSnapshot(null);
+    familyConflictsRef.current = {};
+    setFamilyConflicts({});
   }, []);
+
+  const invalidateRuleAuthority = useCallback(
+    (reason: string) => {
+      // Bump visual load sequence so any pre-rejection in-flight GET cannot
+      // reinstate stale payload projections after authority loss, and release
+      // loading flags so Reload remains clickable for recovery.
+      visualLoadSeqRef.current += 1;
+      familySaveEpochRef.current += 1;
+      setLoading(false);
+      setDestructiveReloading(false);
+      setRuleAuthorityRevokedReason(reason);
+      familyDraftsRef.current = {};
+      familyDraftOriginsRef.current = {};
+      submittedFamilyDraftsByRequestIdRef.current = {};
+      setFamilyDrafts({});
+      setFamilyDraftOrigins({});
+      setExpandedCardRules({});
+      setRuleEditorSession(null);
+      clearConflictState();
+    },
+    [clearConflictState]
+  );
+
+  const effectiveRuleCapability = useMemo(
+    () =>
+      ruleAuthorityRevokedReason && view?.capability
+        ? {
+            ...view.capability,
+            readable: false,
+            writable: false,
+            rulesWritable: false,
+            reason: ruleAuthorityRevokedReason,
+          }
+        : view?.capability,
+    [ruleAuthorityRevokedReason, view?.capability]
+  );
   const clearPendingUnknownScope = useCallback((scope: string) => {
     delete pendingWrite.current[scope];
     if (pendingUnknownScopesRef.current[scope]) {
@@ -428,14 +596,36 @@ export function FreshGatewayWorkspace({
     async (options: { keepDrafts?: boolean } = {}) => {
       const seq = ++visualLoadSeqRef.current;
       setLoading(true);
+      if (!options.keepDrafts) {
+        setDestructiveReloading(true);
+      }
+      // Mark any existing conflict snapshots as loading at read start (for both
+      // keepDrafts and ordinary reloads) so a failed refresh never leaves an
+      // older remote revision labeled "Latest remote" or without retry.
+      if (Object.keys(familyConflictsRef.current).length > 0) {
+        const pendingConflicts: Record<string, FamilyConflictState> = {};
+        for (const [fam, conflict] of Object.entries(familyConflictsRef.current)) {
+          pendingConflicts[fam] = {
+            ...conflict,
+            remoteStatus: 'loading',
+          };
+        }
+        familyConflictsRef.current = pendingConflicts;
+        setFamilyConflicts(pendingConflicts);
+      }
       try {
+        const prevView = viewRef.current;
         const next = await readGatewayView(client, { kind: 'admin', value: credential });
         if (!mountedRef.current || visualLoadSeqRef.current !== seq) return;
         visualStaleRef.current = false;
+        viewRef.current = next;
         setView(next);
         setVisualBlocker(null);
         setWriteBlocker(null);
         setVisualLoadFailed(false);
+        if (next.capability.readable) {
+          setRuleAuthorityRevokedReason(null);
+        }
         const hasAnyVisualUnknown =
           (next.groups ?? []).some((g) => g.operation?.state === 'unknown') ||
           (next.families ?? []).some((f) => f.operation?.state === 'unknown');
@@ -472,14 +662,122 @@ export function FreshGatewayWorkspace({
           pendingUnknownScopesRef.current = nextPendingScopes;
           setPendingUnknownScopes(nextPendingScopes);
         }
-        if (!options.keepDrafts) {
+        const transientUnavailable =
+          !next.capability.readable && isTransientReadUnavailableReason(next.capability.reason);
+        if (!next.capability.readable && !transientUnavailable) {
+          // True read-authority loss: clear all staged rule details, drafts, and modals.
+          familySaveEpochRef.current += 1;
+          familyDraftsRef.current = {};
+          familyDraftOriginsRef.current = {};
+          setFamilyDrafts({});
+          setFamilyDraftOrigins({});
+          setExpandedCardRules({});
+          setRuleEditorSession(null);
+          clearConflictState();
+        }
+        // Never wipe staged drafts when an ordinary Reload receives a transient
+        // `config_read_unavailable` response: preserve drafts and mark any active
+        // conflict remote state as failed/unknown until a readable refresh arrives.
+        if (!options.keepDrafts && !transientUnavailable) {
+          familySaveEpochRef.current += 1;
           setDrafts({});
           setIssues({});
           setGroupErrors({});
+          familyDraftsRef.current = {};
+          familyDraftOriginsRef.current = {};
           setFamilyDrafts({});
+          setFamilyDraftOrigins({});
+          setExpandedCardRules({});
+          setRuleEditorSession(null);
           setKvRowsByPath({});
           clearConflictState();
         } else {
+          if (
+            prevView &&
+            prevView.generation &&
+            next.generation &&
+            prevView.generation !== next.generation
+          ) {
+            setExpandedCardRules({});
+          }
+          // Reconcile pending family drafts against the newly read server view.
+          // Preserve each draft's original baseline so refreshing after another
+          // group's save never silently re-bases a remotely drifted rule family.
+          const nextFamilyConflicts: Record<string, FamilyConflictState> = {};
+          const newlyConflictedScopes: Record<string, string> = {};
+          if (transientUnavailable) {
+            // Transient CPA read failure during keepDrafts: keep staged drafts
+            // and origins intact, and mark any active conflict's remote as unknown.
+            for (const [fam, conflict] of Object.entries(familyConflictsRef.current)) {
+              nextFamilyConflicts[fam] = {
+                ...conflict,
+                remoteStatus: 'failed',
+                remoteRules: undefined,
+                remoteBaseline: undefined,
+                remoteGeneration: undefined,
+              };
+            }
+          } else if (next.capability.readable) {
+            const candidateFamilies = new Set([
+              ...Object.keys(familyDraftOriginsRef.current),
+              ...Object.keys(familyConflictsRef.current),
+            ]);
+            for (const fam of candidateFamilies) {
+              const draftRules = familyDraftsRef.current[fam];
+              if (!draftRules) continue;
+              const existingConflict = familyConflictsRef.current[fam];
+              const origin =
+                familyDraftOriginsRef.current[fam] ??
+                (existingConflict
+                  ? {
+                      generation: existingConflict.originGeneration,
+                      baseline: existingConflict.originBaseline,
+                      rules: existingConflict.originRules,
+                    }
+                  : undefined);
+              if (!origin) continue;
+              const nextFam = next.families?.find((f) => f.family === fam);
+              const nextRules = Array.isArray(nextFam?.rules) ? (nextFam.rules as unknown[]) : [];
+              const genMismatch = Boolean(
+                origin.generation && next.generation && origin.generation !== next.generation
+              );
+              const permLost = !nextFam?.writable;
+              const baselineMoved = Boolean(
+                nextFam &&
+                  ((origin.baseline && nextFam.baseline && nextFam.baseline !== origin.baseline) ||
+                    !rulesEqual(nextRules, origin.rules))
+              );
+              if (genMismatch || baselineMoved || existingConflict) {
+                const reason: FamilyConflictState['reason'] = genMismatch
+                  ? 'generation_mismatch'
+                  : permLost
+                    ? 'permission_lost'
+                    : existingConflict?.reason === 'generation_mismatch'
+                      ? 'generation_mismatch'
+                      : 'baseline_moved';
+                nextFamilyConflicts[fam] = {
+                  family: fam,
+                  reason,
+                  originGeneration: origin.generation,
+                  originBaseline: origin.baseline,
+                  originRules: origin.rules,
+                  remoteStatus: 'loaded',
+                  remoteGeneration: next.generation,
+                  remoteBaseline: nextFam?.baseline ?? '',
+                  remoteRules: nextRules,
+                  remoteWritable: Boolean(nextFam?.writable),
+                };
+                if (!existingConflict) {
+                  newlyConflictedScopes[familyScope(fam)] = genMismatch
+                    ? c('groupSaveGenerationMismatch')
+                    : c('groupSaveConflict');
+                }
+              }
+            }
+          }
+          familyConflictsRef.current = nextFamilyConflicts;
+          setFamilyConflicts(nextFamilyConflicts);
+
           const blockedNotice = c('reasonUnknownOriginal');
           const unknownNotice = c('groupSaveUnknown');
           setGroupErrors((current) => {
@@ -513,19 +811,61 @@ export function FreshGatewayWorkspace({
                 }
               }
             }
+            for (const [scope, conflictMsg] of Object.entries(newlyConflictedScopes)) {
+              if (!copy[scope]) {
+                copy[scope] = conflictMsg;
+                changed = true;
+              }
+            }
             return changed ? copy : current;
           });
         }
       } catch (error) {
         if (!mountedRef.current || visualLoadSeqRef.current !== seq) return;
         handleError(error);
+        const blocker = toExternalBlocker(error);
+        const authRejected =
+          Boolean(blocker) ||
+          (error instanceof PublicApiError &&
+            (error.status === 401 ||
+              error.status === 403 ||
+              error.code === 'external_management_key_rejected' ||
+              error.code === 'external_config_unreadable'));
+        if (authRejected) {
+          // Typed authority/key rejection: invalidate mounted rule view and
+          // expanded details so no stale target data stays visible behind the blocker.
+          familySaveEpochRef.current += 1;
+          viewRef.current = null;
+          setView(null);
+          familyDraftsRef.current = {};
+          familyDraftOriginsRef.current = {};
+          setFamilyDrafts({});
+          setFamilyDraftOrigins({});
+          setExpandedCardRules({});
+          setRuleEditorSession(null);
+          clearConflictState();
+        } else if (Object.keys(familyConflictsRef.current).length > 0) {
+          const failedConflicts: Record<string, FamilyConflictState> = {};
+          for (const [fam, conflict] of Object.entries(familyConflictsRef.current)) {
+            failedConflicts[fam] = {
+              ...conflict,
+              remoteStatus: 'failed',
+              remoteRules: undefined,
+              remoteBaseline: undefined,
+              remoteGeneration: undefined,
+            };
+          }
+          familyConflictsRef.current = failedConflicts;
+          setFamilyConflicts(failedConflicts);
+        }
         // A typed External code is the page's own contract: it names the state
         // and its way out, so the generic failure notice stays hidden.
-        setVisualBlocker(toExternalBlocker(error));
+        setVisualBlocker(blocker);
         setVisualLoadFailed(true);
       } finally {
         if (mountedRef.current && visualLoadSeqRef.current === seq) {
           setLoading(false);
+          setDestructiveReloading(false);
         }
       }
     },
@@ -660,8 +1000,10 @@ export function FreshGatewayWorkspace({
     for (const family of families) {
       const draft = familyDrafts[family.family];
       if (!draft) continue;
-      const server = familyViews.get(family.family)?.rules ?? [];
-      if (JSON.stringify(draft) === JSON.stringify(server)) continue;
+      const server = Array.isArray(familyViews.get(family.family)?.rules)
+        ? (familyViews.get(family.family)?.rules as unknown[])
+        : [];
+      if (rulesEqual(draft, server)) continue;
       index.set(family.family, draft);
     }
     return index;
@@ -761,7 +1103,19 @@ export function FreshGatewayWorkspace({
   }, [dirtyCount, onDirtyChange, sourceDirty]);
 
   const triggerWorkspaceReload = useCallback(() => {
-    void load();
+    // When recovering from a transient CPA read failure or failed reload while
+    // staged family drafts exist, preserve those drafts across recovery so the
+    // only available Reload button never silently discards preserved work.
+    const liveView = viewRef.current;
+    const isTransientUnavailable = Boolean(
+      liveView &&
+        !liveView.capability.readable &&
+        isTransientReadUnavailableReason(liveView.capability.reason)
+    );
+    const hasStagedFamilyDrafts = Object.keys(familyDraftsRef.current).length > 0;
+    const preserveDraftsOnReload =
+      hasStagedFamilyDrafts && (isTransientUnavailable || visualLoadFailed);
+    void load(preserveDraftsOnReload ? { keepDrafts: true } : {});
     if (editorMode === 'source') {
       if (sourceEditorFailedRef.current) {
         sourceEditorFailedRef.current = false;
@@ -769,7 +1123,7 @@ export function FreshGatewayWorkspace({
       }
       void loadSource();
     }
-  }, [editorMode, load, loadSource]);
+  }, [editorMode, load, loadSource, visualLoadFailed]);
 
   useHeaderRefresh(
     triggerWorkspaceReload,
@@ -873,9 +1227,13 @@ export function FreshGatewayWorkspace({
       return next;
     });
     if (groupId === null) {
+      familySaveEpochRef.current += 1;
       setIssues({});
       setKvRowsByPath({});
+      familyDraftsRef.current = {};
+      familyDraftOriginsRef.current = {};
       setFamilyDrafts({});
+      setFamilyDraftOrigins({});
       setGroupErrors({});
       clearConflictState();
     } else {
@@ -918,25 +1276,130 @@ export function FreshGatewayWorkspace({
   }
 
   function clearFamilyDraft(family: string) {
-    setFamilyDrafts((current) => {
-      const next = { ...current };
-      delete next[family];
-      return next;
-    });
-    setGroupErrors((current) => {
-      const next = { ...current };
-      delete next[familyScope(family)];
-      return next;
-    });
+    const nextDrafts = { ...familyDraftsRef.current };
+    delete nextDrafts[family];
+    familyDraftsRef.current = nextDrafts;
+    setFamilyDrafts(nextDrafts);
+
+    const nextOrigins = { ...familyDraftOriginsRef.current };
+    delete nextOrigins[family];
+    familyDraftOriginsRef.current = nextOrigins;
+    setFamilyDraftOrigins(nextOrigins);
+
+    if (familyConflictsRef.current[family]) {
+      const nextConflicts = { ...familyConflictsRef.current };
+      delete nextConflicts[family];
+      familyConflictsRef.current = nextConflicts;
+      setFamilyConflicts(nextConflicts);
+    }
+
     const scope = familyScope(family);
+    setGroupErrors((current) => {
+      if (!current[scope]) return current;
+      const next = { ...current };
+      delete next[scope];
+      return next;
+    });
     if (
       conflictGroup === scope ||
       conflictGroup === family ||
       conflictSnapshot?.scope === scope ||
       conflictSnapshot?.scope === family
     ) {
-      clearConflictState();
+      setConflictGroup('');
+      setConflictSnapshot(null);
     }
+  }
+
+  function acceptFamilyRemoteBaseline(family: string) {
+    const conflict = familyConflictsRef.current[family];
+    if (
+      !conflict ||
+      conflict.remoteStatus !== 'loaded' ||
+      conflict.reason !== 'baseline_moved' ||
+      !conflict.remoteWritable ||
+      (conflict.originGeneration &&
+        conflict.remoteGeneration &&
+        conflict.originGeneration !== conflict.remoteGeneration)
+    ) {
+      return;
+    }
+    const nextOrigins: Record<string, FamilyDraftOrigin> = {
+      ...familyDraftOriginsRef.current,
+      [family]: {
+        generation: conflict.remoteGeneration ?? viewRef.current?.generation ?? '',
+        baseline: conflict.remoteBaseline ?? '',
+        rules: structuredClone(conflict.remoteRules ?? []),
+      },
+    };
+    familyDraftOriginsRef.current = nextOrigins;
+    setFamilyDraftOrigins(nextOrigins);
+
+    const nextConflicts = { ...familyConflictsRef.current };
+    delete nextConflicts[family];
+    familyConflictsRef.current = nextConflicts;
+    setFamilyConflicts(nextConflicts);
+
+    const scope = familyScope(family);
+    setGroupErrors((current) => {
+      if (!current[scope]) return current;
+      const next = { ...current };
+      delete next[scope];
+      return next;
+    });
+    if (conflictGroup === scope || conflictGroup === family) {
+      setConflictGroup('');
+    }
+  }
+
+  function ensureFamilyDriftRecorded(
+    family: string,
+    explicitReason?: 'baseline_moved' | 'generation_mismatch'
+  ): boolean {
+    const currentView = viewRef.current;
+    const currentFam = currentView?.families?.find((f) => f.family === family);
+    const currentRules = Array.isArray(currentFam?.rules) ? (currentFam.rules as unknown[]) : [];
+    const existing = familyConflictsRef.current[family];
+    if (existing) return true;
+
+    const origin = familyDraftOriginsRef.current[family];
+    const genMismatch = Boolean(
+      explicitReason === 'generation_mismatch' ||
+        (origin?.generation && currentView?.generation && origin.generation !== currentView.generation)
+    );
+    const baselineMoved = Boolean(
+      explicitReason === 'baseline_moved' ||
+        (origin &&
+          currentFam &&
+          ((origin.baseline && currentFam.baseline && currentFam.baseline !== origin.baseline) ||
+            !rulesEqual(currentRules, origin.rules)))
+    );
+    if (!genMismatch && !baselineMoved) return false;
+
+    const conflict: FamilyConflictState = {
+      family,
+      reason: genMismatch
+        ? 'generation_mismatch'
+        : !currentFam?.writable
+          ? 'permission_lost'
+          : 'baseline_moved',
+      originGeneration: origin?.generation ?? currentView?.generation ?? '',
+      originBaseline: origin?.baseline ?? currentFam?.baseline ?? '',
+      originRules: structuredClone(origin?.rules ?? currentRules),
+      remoteStatus: explicitReason ? 'loading' : 'loaded',
+      ...(explicitReason
+        ? {}
+        : {
+            remoteGeneration: currentView?.generation ?? '',
+            remoteBaseline: currentFam?.baseline ?? '',
+            remoteRules: structuredClone(currentRules),
+            remoteWritable: Boolean(currentFam?.writable),
+          }),
+    };
+    const nextConflicts = { ...familyConflictsRef.current, [family]: conflict };
+    familyConflictsRef.current = nextConflicts;
+    setFamilyConflicts(nextConflicts);
+    return true;
   }
 
   function clearScopeDrafts(scope: string | null) {
@@ -1008,12 +1471,39 @@ export function FreshGatewayWorkspace({
    * Capture the observations this page was editing against, before a conflict
    * re-read overwrites them, so the conflict view can show old and new.
    */
-  function rememberConflictBaseline(scope: string) {
+  function rememberConflictBaseline(
+    scope: string,
+    reason: 'baseline_moved' | 'generation_mismatch' = 'baseline_moved'
+  ) {
     const fields: Record<string, { presence: GatewayPresence; value: unknown }> = {};
     if (scope !== 'source') {
       for (const field of view?.fields ?? []) {
         fields[field.path] = { presence: field.presence, value: field.value };
       }
+    }
+    if (scope.startsWith('rules:')) {
+      const fam = scope.slice('rules:'.length);
+      const currentView = viewRef.current;
+      const currentFam = currentView?.families?.find((f) => f.family === fam);
+      const currentRules = Array.isArray(currentFam?.rules) ? (currentFam.rules as unknown[]) : [];
+      const origin = familyDraftOriginsRef.current[fam] ?? {
+        generation: currentView?.generation ?? '',
+        baseline: currentFam?.baseline ?? '',
+        rules: structuredClone(currentRules),
+      };
+      const nextConflicts: Record<string, FamilyConflictState> = {
+        ...familyConflictsRef.current,
+        [fam]: {
+          family: fam,
+          reason,
+          originGeneration: origin.generation,
+          originBaseline: origin.baseline,
+          originRules: structuredClone(origin.rules),
+          remoteStatus: 'loading',
+        },
+      };
+      familyConflictsRef.current = nextConflicts;
+      setFamilyConflicts(nextConflicts);
     }
     setConflictSnapshot({ scope, fields });
   }
@@ -1036,6 +1526,13 @@ export function FreshGatewayWorkspace({
     if (externalBlocker) {
       clearPendingUnknownScope(scope);
       setWriteBlocker(externalBlocker);
+      if (
+        externalBlocker.kind === 'key_rejected' ||
+        externalBlocker.kind === 'target_moved' ||
+        externalBlocker.kind === 'authority_unavailable'
+      ) {
+        invalidateRuleAuthority(externalBlocker.kind);
+      }
       setGroupErrors((current) => {
         if (!current[scope]) return current;
         const next = { ...current };
@@ -1070,7 +1567,7 @@ export function FreshGatewayWorkspace({
     }
     if (code === 'generation_mismatch') {
       // A typed conflict: this page read a different CPA target than it writes.
-      rememberConflictBaseline(scope);
+      rememberConflictBaseline(scope, 'generation_mismatch');
       clearPendingUnknownScope(scope);
       setConflictGroup(scope);
       reject('groupSaveGenerationMismatch');
@@ -1097,16 +1594,56 @@ export function FreshGatewayWorkspace({
       return;
     }
     if (code === 'original_operation_unknown') {
-      // Deterministic 409: this write's new requestId was rejected without entering
-      // the server journal. Drop the rejected ID, show the conflict notice, and
-      // refresh so the server's actual blocking operation.requestId takes effect.
-      const ownOp = scopeOperation(scope);
-      const journaledId = ownOp?.state === 'unknown' ? ownOp.requestId : '';
-      delete pendingWrite.current[scope];
-      if (!journaledId || pendingUnknownScopesRef.current[scope] !== journaledId) {
-        clearPendingUnknownScope(scope);
+      // Backend returns `original_operation_unknown` both when a prior unknown
+      // operation blocks this write and when THIS request was journaled with an
+      // unknown outcome (carrying its operation in `error.operationResult`).
+      const submittedId = pendingWrite.current[scope] || '';
+      const rawResult =
+        error instanceof PublicApiError &&
+        error.operationResult &&
+        typeof error.operationResult === 'object'
+          ? (error.operationResult as Record<string, unknown>)
+          : null;
+      const candidateOp =
+        rawResult && rawResult.operation && typeof rawResult.operation === 'object'
+          ? (rawResult.operation as Record<string, unknown>)
+          : rawResult;
+      const resultOpId =
+        typeof candidateOp?.requestId === 'string' && candidateOp.requestId
+          ? candidateOp.requestId
+          : '';
+      const resultOpUnknown = candidateOp?.state === 'unknown';
+      const resultOpPrefix = typeof candidateOp?.prefix === 'string' ? candidateOp.prefix : '';
+      const familyMetaForScope = scope.startsWith('rules:')
+        ? families.find((entry) => familyScope(entry.family) === scope)
+        : undefined;
+      const resultMatchesScope =
+        !scope.startsWith('rules:') ||
+        !resultOpPrefix ||
+        !familyMetaForScope?.path ||
+        resultOpPrefix === familyMetaForScope.path;
+      const thisRequestJournaledUnknown = Boolean(
+        resultOpUnknown &&
+          resultOpId &&
+          resultMatchesScope &&
+          (!submittedId || resultOpId === submittedId)
+      );
+      if (thisRequestJournaledUnknown) {
+        markPendingUnknownScope(scope, resultOpId);
+        reject('groupSaveUnknown');
+      } else {
+        const ownOp = scopeOperation(scope);
+        const journaledId =
+          (resultOpUnknown && resultOpId && resultMatchesScope ? resultOpId : '') ||
+          (ownOp?.state === 'unknown' ? ownOp.requestId : '');
+        delete pendingWrite.current[scope];
+        if (journaledId) {
+          markPendingUnknownScope(scope, journaledId);
+        } else {
+          clearPendingUnknownScope(scope);
+        }
+        reject('reasonUnknownOriginal');
       }
-      reject('reasonUnknownOriginal');
       if (scope === 'source') {
         visualStaleRef.current = true;
         void loadSource({ keepDraft: true });
@@ -1216,7 +1753,10 @@ export function FreshGatewayWorkspace({
       delete next[group.id];
       return next;
     });
-    clearConflictState();
+    if (conflictGroup === group.id || conflictSnapshot?.scope === group.id) {
+      setConflictGroup('');
+      setConflictSnapshot(null);
+    }
     try {
       const result = await saveGatewayGroup(client, { kind: 'admin', value: credential }, group.id, {
         requestId,
@@ -1243,41 +1783,75 @@ export function FreshGatewayWorkspace({
   }
 
   async function saveFamily(family: GatewayFamilyMeta): Promise<boolean> {
-    const rules = dirtyFamilies.get(family.family);
-    const familyView = familyViews.get(family.family);
+    const liveView = viewRef.current;
+    const familyView = liveView?.families?.find((f) => f.family === family.family);
+    const rules = familyDraftsRef.current[family.family];
     const scope = familyScope(family.family);
     if (!rules || !familyView || !familyView.writable || needsReconcile(scope)) return false;
+    const serverRules = Array.isArray(familyView.rules) ? (familyView.rules as unknown[]) : [];
+    if (rulesEqual(rules, serverRules)) return false;
+    // Never bypass conflict verification when the remote family baseline or
+    // generation moved after this draft was created (including after another group saved).
+    if (ensureFamilyDriftRecorded(family.family)) {
+      const conflict = familyConflictsRef.current[family.family];
+      setConflictGroup(scope);
+      setGroupErrors((current) => ({
+        ...current,
+        [scope]:
+          conflict?.reason === 'generation_mismatch'
+            ? c('groupSaveGenerationMismatch')
+            : c('groupSaveConflict'),
+      }));
+      return false;
+    }
+    const origin = familyDraftOriginsRef.current[family.family];
+    const expectedGeneration = origin?.generation || liveView?.generation || '';
+    const expectedBaseline = origin?.baseline || familyView.baseline;
+    const saveEpoch = familySaveEpochRef.current;
+    const submittedDraftRef = rules;
     const requestId = newGatewayRequestId(issued.current);
     pendingWrite.current[scope] = requestId;
+    submittedFamilyDraftsByRequestIdRef.current[requestId] = submittedDraftRef;
     setSaving(scope);
     setGroupErrors((current) => {
       const next = { ...current };
       delete next[scope];
       return next;
     });
-    clearConflictState();
+    if (conflictGroup === scope) {
+      setConflictGroup('');
+      setConflictSnapshot(null);
+    }
     try {
       const result = await saveGatewayFamily(client, { kind: 'admin', value: credential }, family.family, {
         requestId,
-        expected: { generation: view?.generation ?? '', baseline: familyView.baseline },
+        expected: { generation: expectedGeneration, baseline: expectedBaseline },
         rules,
       });
+      if (!mountedRef.current || familySaveEpochRef.current !== saveEpoch) return false;
+      delete submittedFamilyDraftsByRequestIdRef.current[requestId];
       clearPendingUnknownScope(scope);
       if (result.operation.state === 'failed') {
         reportWriteError(scope, new PublicApiError('http', 422, undefined, 'cpa_rejected_config'));
         await load({ keepDrafts: true });
         return false;
       }
-      clearFamilyDraft(family.family);
+      // Clear only if no newer draft was staged while this POST was in flight.
+      if (familyDraftsRef.current[family.family] === submittedDraftRef) {
+        clearFamilyDraft(family.family);
+      }
       invalidateGatewayConfigCaches();
       useConfigStore.getState().clearCache();
       await load({ keepDrafts: true });
       return true;
     } catch (error) {
+      if (!mountedRef.current || familySaveEpochRef.current !== saveEpoch) return false;
       reportWriteError(scope, error);
       return false;
     } finally {
-      setSaving('');
+      if (mountedRef.current) {
+        setSaving('');
+      }
     }
   }
 
@@ -1294,8 +1868,11 @@ export function FreshGatewayWorkspace({
         if (!ok) return;
       }
       for (const family of families) {
-        const familyView = familyViews.get(family.family);
-        if (!dirtyFamilies.has(family.family) || !familyView?.writable || needsReconcile(familyScope(family.family))) continue;
+        const liveFam = viewRef.current?.families?.find((f) => f.family === family.family);
+        const draftRules = familyDraftsRef.current[family.family];
+        if (!draftRules || !liveFam?.writable || needsReconcile(familyScope(family.family))) continue;
+        const liveRules = Array.isArray(liveFam.rules) ? (liveFam.rules as unknown[]) : [];
+        if (rulesEqual(draftRules, liveRules)) continue;
         const ok = await saveFamily(family);
         if (!ok) return;
       }
@@ -1378,6 +1955,7 @@ export function FreshGatewayWorkspace({
       // ignore storage errors
     }
     setEditorMode(next);
+    resetWorkspaceScrollToTop();
     if (next === 'visual') {
       if (visualStaleRef.current) {
         visualStaleRef.current = false;
@@ -1465,8 +2043,28 @@ export function FreshGatewayWorkspace({
       }
       clearConflictState();
       const persistedInScope = result.operation.state === 'persisted' && matchesScope;
-      if (persistedInScope) {
-        clearScopeDrafts(scope);
+      if (result.operation.state !== 'unknown') {
+        const submittedForReq = submittedFamilyDraftsByRequestIdRef.current[requestId];
+        delete submittedFamilyDraftsByRequestIdRef.current[requestId];
+        if (persistedInScope) {
+          if (scope.startsWith('rules:')) {
+            const fam = scope.slice('rules:'.length);
+            const currentDraft = familyDraftsRef.current[fam];
+            // Only clear when this tab submitted `requestId` AND the staged
+            // draft still matches that submitted revision. Reconciling another
+            // tab's operation (no local submission record) preserves this tab's
+            // staged draft so the follow-up `keepDrafts` read reconciles it.
+            if (
+              submittedForReq &&
+              (currentDraft === submittedForReq ||
+                (currentDraft && rulesEqual(currentDraft, submittedForReq)))
+            ) {
+              clearFamilyDraft(fam);
+            }
+          } else {
+            clearScopeDrafts(scope);
+          }
+        }
       }
       const keepSourceDraft = scope !== 'source' || !persistedInScope;
       await Promise.all([
@@ -1476,11 +2074,18 @@ export function FreshGatewayWorkspace({
     } catch (error) {
       handleError(error);
       if (error instanceof PublicApiError && error.kind === 'authentication') return;
-      const externalBlocker = toExternalBlocker(error);
-      if (externalBlocker) {
-        setWriteBlocker(externalBlocker);
-        return;
+    const externalBlocker = toExternalBlocker(error);
+    if (externalBlocker) {
+      setWriteBlocker(externalBlocker);
+      if (
+        externalBlocker.kind === 'key_rejected' ||
+        externalBlocker.kind === 'target_moved' ||
+        externalBlocker.kind === 'authority_unavailable'
+      ) {
+        invalidateRuleAuthority(externalBlocker.kind);
       }
+      return;
+    }
       if (error instanceof PublicApiError && error.kind === 'http') {
         if (error.code === 'original_operation_unknown') {
           const rawOp =
@@ -1550,19 +2155,37 @@ export function FreshGatewayWorkspace({
       .filter((group) => group.fields.length > 0);
   }, [activeUpstreamProvider, changedOnly, currentTab, dirtyByGroup, groups, query]);
 
+  const familySearchMatches = useMemo(() => {
+    const index = new Map<string, PayloadFamilySearchMatch>();
+    for (const family of families) {
+      const familyView = familyViews.get(family.family);
+      const readState = classifyFamilyReadState(effectiveRuleCapability, familyView);
+      const canReadRules = readState === 'ready' || readState === 'unset';
+      const draft = familyDrafts[family.family];
+      const rules = canReadRules
+        ? draft ?? (Array.isArray(familyView?.rules) ? (familyView.rules as unknown[]) : [])
+        : [];
+      index.set(
+        family.family,
+        matchPayloadFamilySearch(family, rules, query, canReadRules)
+      );
+    }
+    return index;
+  }, [effectiveRuleCapability, families, familyDrafts, familyViews, query]);
+
   // The payload rule lists live on the request tab, exactly where the accepted
   // design placed them; a global filter still reaches them from anywhere.
   const visibleFamilies = useMemo(
     () =>
       families.filter((family) => {
-        if (query && ![c(family.labelKey), family.path].join(' ').toLowerCase().includes(query)) {
+        if (query && !familySearchMatches.get(family.family)?.matched) {
           return false;
         }
         if (changedOnly) return dirtyFamilies.has(family.family);
         if (query) return true;
         return currentTab === 'payload';
       }),
-    [changedOnly, currentTab, dirtyFamilies, families, query]
+    [changedOnly, currentTab, dirtyFamilies, families, familySearchMatches, query]
   );
   const capability = view?.capability;
   const pageReason = capability?.reason;
@@ -2153,20 +2776,39 @@ export function FreshGatewayWorkspace({
 
   function renderFamilyCard(family: GatewayFamilyMeta) {
     const familyView = familyViews.get(family.family);
-    const draft = familyDrafts[family.family];
-    const dirty = dirtyFamilies.has(family.family);
-    const rules = draft ?? (Array.isArray(familyView?.rules) ? (familyView.rules as unknown[]) : []);
+    const readState = classifyFamilyReadState(effectiveRuleCapability, familyView);
+    const canReadRules = readState === 'ready' || readState === 'unset';
+    const draft = canReadRules ? familyDrafts[family.family] : undefined;
+    const dirty = canReadRules && dirtyFamilies.has(family.family);
+    const rules = canReadRules
+      ? draft ?? (Array.isArray(familyView?.rules) ? (familyView.rules as unknown[]) : [])
+      : [];
     // A family save journals under its own scope, so its error and its
     // reconcile target belong to this card and not to the whole rules group.
     const scope = familyScope(family.family);
     const error = groupErrors[scope];
     const reconcileId = reconcileTarget(scope);
     const blocked = needsReconcile(scope);
-    const showCardActions = !familyView?.readOnly || dirty;
+    const conflict = familyConflicts[family.family];
+    const showCardActions = Boolean(familyView && canReadRules && (!familyView.readOnly || dirty));
     const showCardReadOnlyNotice =
       Boolean(familyView?.readOnly) &&
       !blocked &&
       (!rulesReadOnlyNotice || (Boolean(familyView?.reason) && familyView?.reason !== capability?.reason));
+    const searchMatch = query ? familySearchMatches.get(family.family) : undefined;
+    const hitByIndex = new Map<number, { foldedParamMatch: boolean; matchedFields: string[] }>();
+    for (const hit of searchMatch?.ruleHits ?? []) {
+      hitByIndex.set(hit.index, {
+        foldedParamMatch: hit.foldedParamMatch,
+        matchedFields: hit.matchedFields,
+      });
+    }
+    const hasRuleSearchHits = Boolean(query && hitByIndex.size > 0);
+    const showingAllUnderSearch = Boolean(showAllSearchFamily[family.family]);
+    const displayedIndices =
+      hasRuleSearchHits && !showingAllUnderSearch
+        ? (searchMatch?.ruleHits ?? []).map((hit) => hit.index)
+        : rules.map((_, idx) => idx);
     return (
       <section className="card gateway-family-card" key={family.family} data-testid={`gateway-family-${family.family}`}>
         <header className="card-head">
@@ -2175,38 +2817,149 @@ export function FreshGatewayWorkspace({
             <span>{c(family.labelKey)}</span>
           </h2>
           <div className="gateway-family-badges">
+            {dirty ? <span className="gateway-edited-pill">{c('fieldDirtyBadge')}</span> : null}
             {familyView?.readOnly && !dirty ? <span className="badge">{c('readOnlyBadge')}</span> : null}
-            <span className="badge">{c('ruleCount', rules.length)}</span>
+            {canReadRules ? (
+              <span className="badge" data-testid={`gateway-family-count-${family.family}`}>
+                {c('ruleCount', rules.length)}
+              </span>
+            ) : null}
           </div>
         </header>
         <div className="gateway-family-meta">
           <p className="detail">{c(family.hintKey)}</p>
           <code className="gateway-field-path">{family.path}</code>
         </div>
-        {rules.length ? (
-          <ul className="rule-preview">
-            {rules.map((rule, index) => (
-              <li key={index}>{ruleSummary(rule, family)}</li>
-            ))}
-          </ul>
+        {hasRuleSearchHits ? (
+          <div className="rule-search-hit-bar" data-testid={`gateway-family-${family.family}-search-hits`}>
+            <span className="detail">{c('ruleSearchMatches', hitByIndex.size)}</span>
+            <div className="rule-search-hit-chips">
+              {(searchMatch?.ruleHits ?? []).map((hit) => (
+                <button
+                  key={hit.index}
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  data-testid={`gateway-family-${family.family}-locate-${hit.index}`}
+                  onClick={() =>
+                    setExpandedCardRules((current) => ({
+                      ...current,
+                      [`${family.family}:${hit.index}`]: true,
+                    }))
+                  }
+                >
+                  #{hit.index + 1}
+                  {hit.foldedParamMatch ? ' · …' : ''}
+                </button>
+              ))}
+              {hitByIndex.size < rules.length ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  data-testid={`gateway-family-${family.family}-search-toggle`}
+                  onClick={() =>
+                    setShowAllSearchFamily((current) => ({
+                      ...current,
+                      [family.family]: !current[family.family],
+                    }))
+                  }
+                >
+                  {showingAllUnderSearch
+                    ? c('ruleSearchShowMatched')
+                    : c('ruleSearchShowAll', rules.length)}
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+        {readState === 'unreadable' ? (
+          <p className="detail" data-testid={`gateway-family-state-${family.family}`}>
+            {c('ruleStateUnreadable')}
+          </p>
+        ) : readState === 'unavailable' ? (
+          <p className="detail" data-testid={`gateway-family-state-${family.family}`}>
+            {c('ruleStateUnavailable')}
+          </p>
+        ) : rules.length ? (
+          <div className="rule-preview" data-testid={`gateway-family-rules-${family.family}`}>
+            {displayedIndices.map((ruleIndex) => {
+              const expandKey = `${family.family}:${ruleIndex}`;
+              const hit = hitByIndex.get(ruleIndex);
+              return (
+                <PayloadRuleRow
+                  key={ruleIndex}
+                  rule={rules[ruleIndex]}
+                  family={family}
+                  index={ruleIndex}
+                  expanded={Boolean(expandedCardRules[expandKey])}
+                  onToggleExpand={() =>
+                    setExpandedCardRules((current) => ({
+                      ...current,
+                      [expandKey]: !current[expandKey],
+                    }))
+                  }
+                  testIdPrefix={`gateway-family-${family.family}`}
+                  highlighted={Boolean(hit)}
+                  foldedMatchNote={Boolean(hit?.foldedParamMatch)}
+                  matchedFields={hit?.matchedFields}
+                />
+              );
+            })}
+          </div>
         ) : (
-          <p className="detail">{c('ruleEmpty')}</p>
+          <p className="detail" data-testid={`gateway-family-state-${family.family}`}>
+            {readState === 'unset' && !dirty ? c('ruleStateUnset') : c('ruleEmpty')}
+          </p>
         )}
         {showCardActions ? (
           <div className="actions">
             <button
+              type="button"
               className="btn btn-secondary btn-sm"
-              disabled={!familyView?.writable}
-              onClick={() => setRuleFamily(family)}
+              disabled={!familyView?.writable || destructiveReloading}
+              onClick={() => {
+                if (destructiveReloading) return;
+                // Capture generation, baseline, and server rules together at
+                // open time so a concurrent background refresh cannot attach a
+                // newer baseline to the stale list cloned by the editor modal.
+                const serverAtOpen = Array.isArray(familyView?.rules)
+                  ? (familyView.rules as unknown[])
+                  : [];
+                const originAtOpen: FamilyDraftOrigin =
+                  familyDraftOriginsRef.current[family.family] ?? {
+                    generation: view?.generation ?? '',
+                    baseline: familyView?.baseline ?? '',
+                    rules: structuredClone(serverAtOpen),
+                  };
+                setRuleEditorSession({
+                  family,
+                  rules: structuredClone(familyDraftsRef.current[family.family] ?? serverAtOpen),
+                  origin: originAtOpen,
+                  readOnly: !familyView?.writable,
+                  initialExpandedIndex: null,
+                });
+              }}
             >
               {c('ruleEditFamily')}
             </button>
-            <button className="btn btn-secondary btn-sm" disabled={!dirty} onClick={() => clearFamilyDraft(family.family)}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={!dirty && !conflict}
+              onClick={() => clearFamilyDraft(family.family)}
+            >
               {c('discard')}
             </button>
             <button
+              type="button"
               className="btn btn-primary btn-sm"
-              disabled={blocked || !dirty || !familyView?.writable || saving !== '' || savingAll}
+              disabled={
+                blocked ||
+                Boolean(conflict) ||
+                !dirty ||
+                !familyView?.writable ||
+                saving !== '' ||
+                savingAll
+              }
               onClick={() => void saveFamily(family)}
             >
               {saving === scope ? c('groupSaving') : c('ruleSaveFamily')}
@@ -2301,8 +3054,18 @@ export function FreshGatewayWorkspace({
   );
 
   return (
-    <section className="config-workspace fresh-gateway-workspace" data-testid="gateway-config-workspace">
+    <section
+      ref={workspaceRef}
+      className="config-workspace fresh-gateway-workspace"
+      data-testid="gateway-config-workspace"
+    >
       <PageControlBar
+        testId="gateway-control-bar"
+        className={
+          isControlBarStuck
+            ? 'gateway-sticky-control-bar gateway-sticky-control-bar-stuck'
+            : 'gateway-sticky-control-bar'
+        }
         leading={
           editorMode === 'visual' ? (
             <SegmentedTabs
@@ -2316,6 +3079,7 @@ export function FreshGatewayWorkspace({
                 setCurrentTab(tab);
                 if (query) setSearchText('');
                 if (changedOnly) setChangedOnly(false);
+                resetWorkspaceScrollToTop();
               }}
             />
           ) : (
@@ -2533,7 +3297,8 @@ export function FreshGatewayWorkspace({
                             (family) =>
                               dirtyFamilies.has(family.family) &&
                               Boolean(familyViews.get(family.family)?.writable) &&
-                              !needsReconcile(familyScope(family.family))
+                              !needsReconcile(familyScope(family.family)) &&
+                              !familyConflicts[family.family]
                           )
                         )
                       }
@@ -2587,12 +3352,15 @@ export function FreshGatewayWorkspace({
           {pageReadOnlyNotice}
         </p>
       ) : null}
-      {conflictGroup
+      {conflictGroup || Object.keys(familyConflicts).length > 0
         ? (() => {
-            const rows = conflictRows();
+            const rows = conflictGroup ? conflictRows() : [];
+            const activeFamilyConflicts = Object.values(familyConflicts);
             return (
-              <div className="alert alert-warn" role="alert" data-testid="gateway-conflict">
-                <strong>{c('conflictTitle')}</strong> {c('conflictHelp')}
+              <div className="alert alert-warn gateway-conflict-alert" role="alert" data-testid="gateway-conflict">
+                <div className="gateway-conflict-lead">
+                  <strong>{c('conflictTitle')}</strong> {c('conflictHelp')}
+                </div>
                 {rows.length > 0 ? (
                   <ul className="diff-list" data-testid="gateway-conflict-diff">
                     {rows.map((row) => (
@@ -2609,6 +3377,138 @@ export function FreshGatewayWorkspace({
                     ))}
                   </ul>
                 ) : null}
+                {activeFamilyConflicts.map((conflict) => {
+                  const famMeta = families.find((entry) => entry.family === conflict.family);
+                  if (!famMeta) return null;
+                  const draftRules = familyDrafts[conflict.family] ?? [];
+                  const remoteMatchesDraft =
+                    conflict.remoteStatus === 'loaded' &&
+                    Array.isArray(conflict.remoteRules) &&
+                    rulesEqual(conflict.remoteRules, draftRules);
+                  const conflictProtectedChanged =
+                    conflict.remoteStatus === 'loaded' &&
+                    Array.isArray(conflict.remoteRules) &&
+                    (diffPayloadRuleLists(conflict.originRules, conflict.remoteRules, famMeta)
+                      .protectedContentChanged ||
+                      diffPayloadRuleLists(conflict.remoteRules, draftRules, famMeta)
+                        .protectedContentChanged);
+                  const canAcceptNewBaseline =
+                    !visualLoadFailed &&
+                    conflict.remoteStatus === 'loaded' &&
+                    conflict.reason === 'baseline_moved' &&
+                    Boolean(conflict.remoteWritable) &&
+                    !remoteMatchesDraft &&
+                    !(
+                      conflict.originGeneration &&
+                      conflict.remoteGeneration &&
+                      conflict.originGeneration !== conflict.remoteGeneration
+                    );
+                  return (
+                    <div
+                      className="rule-conflict-panel"
+                      key={conflict.family}
+                      data-testid={`gateway-conflict-family-${conflict.family}`}
+                    >
+                      <div className="rule-conflict-head">
+                        <strong>{c(famMeta.labelKey)}</strong>
+                        <code>{famMeta.path}</code>
+                      </div>
+                      {conflict.reason === 'generation_mismatch' ? (
+                        <p className="detail" data-testid={`gateway-conflict-reason-${conflict.family}`}>
+                          {c('ruleConflictTargetChanged')}
+                        </p>
+                      ) : conflict.reason === 'permission_lost' ? (
+                        <p className="detail" data-testid={`gateway-conflict-reason-${conflict.family}`}>
+                          {c('ruleConflictPermissionLost')}
+                        </p>
+                      ) : null}
+                      {remoteMatchesDraft ? (
+                        <p className="detail" data-testid={`gateway-conflict-matched-${conflict.family}`}>
+                          {c('ruleConflictMatchesDraft')}
+                        </p>
+                      ) : null}
+                      {conflictProtectedChanged ? (
+                        <p className="detail" data-testid={`gateway-conflict-protected-${conflict.family}`}>
+                          {c('ruleProtectedChanged')}
+                        </p>
+                      ) : null}
+                      <div className="rule-conflict-triad">
+                        <div className="rule-conflict-col" data-testid={`gateway-conflict-origin-${conflict.family}`}>
+                          <span className="rule-conflict-col-title">
+                            {c('ruleConflictOriginal')} ({c('ruleCount', conflict.originRules.length)})
+                          </span>
+                          <PayloadRuleSnapshotList family={famMeta} rules={conflict.originRules} />
+                        </div>
+                        <div className="rule-conflict-col" data-testid={`gateway-conflict-remote-${conflict.family}`}>
+                          <span className="rule-conflict-col-title">
+                            {c('ruleConflictRemote')}
+                            {conflict.remoteStatus === 'loaded' && Array.isArray(conflict.remoteRules)
+                              ? ` (${c('ruleCount', conflict.remoteRules.length)})`
+                              : ''}
+                          </span>
+                          {conflict.remoteStatus === 'loading' ? (
+                            <p className="detail">{c('loading')}</p>
+                          ) : conflict.remoteStatus === 'failed' || !Array.isArray(conflict.remoteRules) ? (
+                            <p className="detail" data-testid={`gateway-conflict-remote-unknown-${conflict.family}`}>
+                              {c('ruleConflictRemoteUnknown')}
+                            </p>
+                          ) : (
+                            <PayloadRuleSnapshotList family={famMeta} rules={conflict.remoteRules} />
+                          )}
+                        </div>
+                        <div className="rule-conflict-col" data-testid={`gateway-conflict-draft-${conflict.family}`}>
+                          <span className="rule-conflict-col-title">
+                            {c('ruleConflictDraft')} ({c('ruleCount', draftRules.length)})
+                          </span>
+                          <PayloadRuleSnapshotList family={famMeta} rules={draftRules} />
+                        </div>
+                      </div>
+                      <div className="actions rule-conflict-actions">
+                        {canAcceptNewBaseline ? (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-xs"
+                            data-testid={`gateway-conflict-accept-${conflict.family}`}
+                            onClick={() => acceptFamilyRemoteBaseline(conflict.family)}
+                          >
+                            {c('ruleConflictAcceptBaseline')}
+                          </button>
+                        ) : null}
+                        {conflict.remoteStatus === 'failed' ? (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            data-testid={`gateway-conflict-retry-${conflict.family}`}
+                            onClick={() => {
+                              const nextConflicts: Record<string, FamilyConflictState> = {
+                                ...familyConflictsRef.current,
+                                [conflict.family]: {
+                                  ...conflict,
+                                  remoteStatus: 'loading',
+                                },
+                              };
+                              familyConflictsRef.current = nextConflicts;
+                              setFamilyConflicts(nextConflicts);
+                              void load({ keepDrafts: true });
+                            }}
+                          >
+                            {c('ruleConflictRetryReload')}
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          data-testid={`gateway-conflict-discard-${conflict.family}`}
+                          onClick={() => clearFamilyDraft(conflict.family)}
+                        >
+                          {remoteMatchesDraft
+                            ? c('ruleConflictClearMatchedDraft')
+                            : c('discard')}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             );
           })()
@@ -2876,9 +3776,12 @@ export function FreshGatewayWorkspace({
       </div>
         </>
       )}
-      <Modal open={diffOpen} width={720} title={c('diffTitle')} onClose={() => setDiffOpen(false)}>
+      <Modal open={diffOpen} width={820} title={c('diffTitle')} onClose={() => setDiffOpen(false)}>
         <p className="detail">{c('diffHelp')}</p>
-        {dirtyEdits.length ? (
+        {dirtyEdits.length === 0 && dirtyFamilies.size === 0 ? (
+          <p className="detail">{c('noDrafts')}</p>
+        ) : null}
+        {dirtyEdits.length > 0 ? (
           <ul className="diff-list" data-testid="gateway-diff">
             {dirtyEdits.map((edit) => {
               const field = fieldViews.get(edit.path);
@@ -2920,14 +3823,50 @@ export function FreshGatewayWorkspace({
               );
             })}
           </ul>
-        ) : (
-          <p className="detail">{c('noDrafts')}</p>
-        )}
-        {[...dirtyFamilies.entries()].map(([family, rules]) => (
-          <p className="detail" key={family}>
-            <code>{family}</code> · {c('ruleCount', rules.length)}
-          </p>
-        ))}
+        ) : null}
+        {diffOpen && dirtyFamilies.size > 0 ? (
+          <div className="diff-rules-section" data-testid="gateway-diff-rules">
+            {[...dirtyFamilies.entries()].map(([familyKey, draftRules]) => {
+              const famMeta = families.find((entry) => entry.family === familyKey);
+              if (!famMeta) return null;
+              const serverRules = Array.isArray(familyViews.get(familyKey)?.rules)
+                ? (familyViews.get(familyKey)?.rules as unknown[])
+                : [];
+              const baselineRules = familyDraftOrigins[familyKey]?.rules ?? serverRules;
+              const diff = diffPayloadRuleLists(baselineRules, draftRules, famMeta);
+              return (
+                <div className="diff-family-card" key={familyKey}>
+                  <div className="diff-header">
+                    <div className="diff-family-title">
+                      <strong>{c(famMeta.labelKey)}</strong>
+                      <code>{famMeta.path}</code>
+                      <span className="badge">
+                        {c('ruleCount', diff.beforeCount)} → {c('ruleCount', diff.afterCount)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      onClick={() => {
+                        setDiffOpen(false);
+                        setSearchText('');
+                        setChangedOnly(false);
+                        setCurrentTab('payload');
+                      }}
+                    >
+                      {c('ruleDiffJump')}
+                    </button>
+                  </div>
+                  <PayloadRuleDiffView
+                    family={famMeta}
+                    diff={diff}
+                    testId={`gateway-diff-family-${familyKey}`}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
         <p className="detail">{c('diffNotice')}</p>
       </Modal>
       <Modal
@@ -2994,20 +3933,65 @@ export function FreshGatewayWorkspace({
           );
         })()}
       </Modal>
-      {ruleFamily ? (
+      {ruleEditorSession ? (
         <GatewayRuleEditor
-          family={ruleFamily}
-          rules={
-            familyDrafts[ruleFamily.family] ??
-            (Array.isArray(familyViews.get(ruleFamily.family)?.rules)
-              ? (familyViews.get(ruleFamily.family)?.rules as unknown[])
-              : [])
-          }
-          readOnly={!familyViews.get(ruleFamily.family)?.writable}
-          onCancel={() => setRuleFamily(null)}
+          family={ruleEditorSession.family}
+          rules={ruleEditorSession.rules}
+          readOnly={ruleEditorSession.readOnly}
+          initialExpandedIndex={ruleEditorSession.initialExpandedIndex}
+          onCancel={() => setRuleEditorSession(null)}
           onApply={(rules) => {
-            setFamilyDrafts((current) => ({ ...current, [ruleFamily.family]: rules }));
-            setRuleFamily(null);
+            const famKey = ruleEditorSession.family.family;
+            const liveView = viewRef.current;
+            const famView = liveView?.families?.find((entry) => entry.family === famKey);
+            const serverRules = Array.isArray(famView?.rules)
+              ? (famView.rules as unknown[])
+              : [];
+            const boundOrigin =
+              familyDraftOriginsRef.current[famKey] ?? ruleEditorSession.origin;
+            const hasConflict = Boolean(familyConflictsRef.current[famKey]);
+            const originMatchesCurrent =
+              (!boundOrigin.baseline ||
+                !famView?.baseline ||
+                boundOrigin.baseline === famView.baseline) &&
+              (!boundOrigin.generation ||
+                !liveView?.generation ||
+                boundOrigin.generation === liveView.generation) &&
+              rulesEqual(boundOrigin.rules, serverRules);
+            // Reset card-level expansion indices for this family because rules
+            // may have been inserted, deleted, or reordered.
+            setExpandedCardRules((current) => {
+              const prefix = `${famKey}:`;
+              const next: Record<string, boolean> = {};
+              let changed = false;
+              for (const [key, value] of Object.entries(current)) {
+                if (key.startsWith(prefix)) {
+                  changed = true;
+                } else {
+                  next[key] = value;
+                }
+              }
+              return changed ? next : current;
+            });
+            if (rulesEqual(rules, serverRules) && !hasConflict && originMatchesCurrent) {
+              clearFamilyDraft(famKey);
+            } else {
+              if (!familyDraftOriginsRef.current[famKey]) {
+                const nextOrigins: Record<string, FamilyDraftOrigin> = {
+                  ...familyDraftOriginsRef.current,
+                  [famKey]: boundOrigin,
+                };
+                familyDraftOriginsRef.current = nextOrigins;
+                setFamilyDraftOrigins(nextOrigins);
+              }
+              const nextDrafts = { ...familyDraftsRef.current, [famKey]: rules };
+              familyDraftsRef.current = nextDrafts;
+              setFamilyDrafts(nextDrafts);
+              if (!originMatchesCurrent) {
+                ensureFamilyDriftRecorded(famKey);
+              }
+            }
+            setRuleEditorSession(null);
           }}
         />
       ) : null}

@@ -3820,4 +3820,1084 @@ describe('accountRows', () => {
       source: 'quota_refresh',
     });
   });
+
+  it('separates availabilityBoundaryAtMs from inference_verified and persisted api_query proofs so active accounts stay available in metrics', () => {
+    const lastRefreshMs = Date.parse('2026-12-29T23:56:35Z');
+    const requestStartMs = Date.parse('2026-12-31T04:08:50.426Z');
+    const inferenceVerifiedMs = Date.parse('2026-12-31T04:08:52Z');
+    const persistedSnapshotMs = Date.parse('2026-12-31T04:20:00Z');
+
+    const activeInferenceFile: AuthFileItem = {
+      name: 'codex-active-inference.json',
+      type: 'codex',
+      provider: 'codex',
+      email: 'beimou888@gmail.com',
+      account: 'beimou888@gmail.com',
+      account_id: 'ws-active-inference',
+      auth_index: 'auth-active-inference',
+      status: 'active',
+      disabled: false,
+      unavailable: false,
+      last_refresh: new Date(lastRefreshMs).toISOString(),
+      inference_verified: true,
+      last_inference_verified_at: new Date(inferenceVerifiedMs).toISOString(),
+    };
+    const activeReloadedSnapshotFile: AuthFileItem = {
+      name: 'codex-reloaded-snapshot.json',
+      type: 'codex',
+      provider: 'codex',
+      email: 'seakee23@gmail.com',
+      account: 'seakee23@gmail.com',
+      account_id: 'ws-reloaded-snapshot',
+      auth_index: 'auth-reloaded-snapshot',
+      status: 'active',
+      disabled: false,
+      unavailable: false,
+      last_refresh: new Date(lastRefreshMs).toISOString(),
+    };
+    const idleStaleSnapshotFile: AuthFileItem = {
+      name: 'codex-idle-stale-snapshot.json',
+      type: 'codex',
+      provider: 'codex',
+      email: 'idle@example.com',
+      account: 'idle@example.com',
+      account_id: 'ws-idle-stale',
+      auth_index: 'auth-idle-stale',
+      status: 'active',
+      disabled: false,
+      unavailable: false,
+    };
+
+    const keyInference = getAuthFileSelectionKey(activeInferenceFile);
+    const keyReloaded = getAuthFileSelectionKey(activeReloadedSnapshotFile);
+    const keyIdle = getAuthFileSelectionKey(idleStaleSnapshotFile);
+
+    const makeHeader = (file: AuthFileItem): UsageHeaderSnapshot => ({
+      event_hash: `hdr-${file.auth_index}`,
+      timestamp_ms: requestStartMs,
+      model: 'gpt-6.2-sol',
+      auth_file_snapshot: file.name,
+      auth_index: String(file.auth_index),
+      account_snapshot: String(file.email),
+      auth_account_id_snapshot: String(file.account_id),
+      auth_provider_snapshot: 'codex',
+      header_quota_used_percent: 3,
+      header_quota_plan_type: 'pro',
+      response_metadata: {
+        quota: {
+          plan_type: 'pro',
+          used_percent: 3,
+          summary_window_kind: 'weekly',
+          primary: {
+            used_percent: 3,
+            window_minutes: 10080,
+            reset_at_ms: Date.parse('2027-01-06T02:00:50Z'),
+          },
+        },
+      },
+    });
+    const persistedApiSnapshot: AccountQuotaSnapshotWindow = {
+      provider_window_id: 'weekly',
+      window_kind: 'weekly',
+      window_mode: 'fixed',
+      model_scope_kind: 'family',
+      model_scope_key: 'codex_main',
+      source: 'api_query',
+      observed_at_ms: persistedSnapshotMs,
+      boundary_accuracy: 'exact',
+      duration_seconds: 7 * 24 * 60 * 60,
+      used_percent: 3,
+      remaining_percent: 97,
+      stale: true,
+    };
+
+    const rows = buildAccountRows(
+      [activeInferenceFile, activeReloadedSnapshotFile, idleStaleSnapshotFile],
+      emptyStores(),
+      undefined,
+      {
+        codexHeaderSnapshotBySelectionKey: new Map([
+          [keyInference, makeHeader(activeInferenceFile)],
+          [keyReloaded, makeHeader(activeReloadedSnapshotFile)],
+        ]),
+        quotaSnapshotsBySelectionKey: new Map([
+          [keyReloaded, [persistedApiSnapshot]],
+          [keyIdle, [persistedApiSnapshot]],
+        ]),
+      }
+    );
+
+    expect(rows[0]).toMatchObject({
+      authenticationAtMs: inferenceVerifiedMs,
+      availabilityBoundaryAtMs: lastRefreshMs,
+    });
+    expect(rows[1]).toMatchObject({
+      authenticationAtMs: persistedSnapshotMs,
+      availabilityBoundaryAtMs: lastRefreshMs,
+    });
+    expect(rows[2]).toMatchObject({
+      authenticationAtMs: persistedSnapshotMs,
+      availabilityBoundaryAtMs: 0,
+    });
+
+    const metrics = buildAccountMetrics(rows, {
+      requestEvidenceBySelectionKey: new Map([
+        [keyInference, { latestRequest: { timestamp_ms: requestStartMs, failed: false } }],
+        [keyReloaded, { latestRequest: { timestamp_ms: requestStartMs, failed: false } }],
+      ]),
+    });
+
+    expect(metrics.available).toBe(2);
+    expect(metrics.unconfirmed).toBe(1);
+  });
+
+  it('aligns metrics and status filters with fresh persisted quota snapshots across sources and providers', () => {
+    const observedAtMs = Date.parse('2026-12-31T04:10:00Z');
+    const codexHeaderFile: AuthFileItem = {
+      name: 'codex-persisted-header.json',
+      type: 'codex',
+      provider: 'codex',
+      account_id: 'ws-header',
+      auth_index: 'auth-header',
+      status: 'active',
+      disabled: false,
+      unavailable: false,
+    };
+    const codexApiZeroUsedFile: AuthFileItem = {
+      name: 'codex-persisted-api-zero.json',
+      type: 'codex',
+      provider: 'codex',
+      account_id: 'ws-api-zero',
+      auth_index: 'auth-api-zero',
+      status: 'active',
+      disabled: false,
+      unavailable: false,
+    };
+    const codexInspectionSnapFile: AuthFileItem = {
+      name: 'codex-persisted-inspection.json',
+      type: 'codex',
+      provider: 'codex',
+      account_id: 'ws-insp',
+      auth_index: 'auth-insp',
+      status: 'active',
+      disabled: false,
+      unavailable: false,
+    };
+    const kimiSnapFile: AuthFileItem = {
+      name: 'kimi-persisted.json',
+      type: 'kimi',
+      provider: 'kimi',
+      auth_index: 'auth-kimi',
+      status: 'active',
+      disabled: false,
+      unavailable: false,
+    };
+    const genericPluginSnapFile: AuthFileItem = {
+      name: 'plugin-persisted.json',
+      type: 'custom-oauth',
+      provider: 'custom-oauth',
+      auth_index: 'auth-plugin',
+      supports_quota: true,
+      quota_provider: 'custom-oauth',
+      quota_plugin_id: 'custom-plugin',
+      status: 'active',
+      disabled: false,
+      unavailable: false,
+    };
+    const xaiUnconfirmedFile: AuthFileItem = {
+      name: 'xai-free-persisted.json',
+      type: 'xai',
+      provider: 'xai',
+      plan_type: 'free',
+      auth_index: 'auth-xai-free',
+      status: 'active',
+      disabled: false,
+      unavailable: false,
+    };
+
+    const files = [
+      codexHeaderFile,
+      codexApiZeroUsedFile,
+      codexInspectionSnapFile,
+      kimiSnapFile,
+      genericPluginSnapFile,
+      xaiUnconfirmedFile,
+    ];
+    const rows = buildAccountRows(files, emptyStores(), undefined, {
+      quotaSnapshotsBySelectionKey: new Map<string, AccountQuotaSnapshotWindow[]>([
+        [
+          getAuthFileSelectionKey(codexHeaderFile),
+          [
+            {
+              provider_window_id: 'weekly',
+              window_kind: 'weekly',
+              window_mode: 'fixed',
+              model_scope_kind: 'family',
+              model_scope_key: 'codex_main',
+              source: 'response_header',
+              observed_at_ms: observedAtMs,
+              boundary_accuracy: 'exact',
+              duration_seconds: 604_800,
+              used_percent: 10,
+              remaining_percent: 90,
+              stale: false,
+              availability: 'active',
+            },
+          ],
+        ],
+        [
+          getAuthFileSelectionKey(codexApiZeroUsedFile),
+          [
+            {
+              provider_window_id: 'weekly',
+              window_kind: 'weekly',
+              window_mode: 'fixed',
+              model_scope_kind: 'family',
+              model_scope_key: 'codex_main',
+              source: 'api_query',
+              observed_at_ms: observedAtMs,
+              boundary_accuracy: 'exact',
+              duration_seconds: 604_800,
+              used_percent: 0,
+              remaining_percent: 100,
+              stale: false,
+              availability: 'active',
+            },
+          ],
+        ],
+        [
+          getAuthFileSelectionKey(codexInspectionSnapFile),
+          [
+            {
+              provider_window_id: 'weekly',
+              window_kind: 'weekly',
+              window_mode: 'fixed',
+              model_scope_kind: 'family',
+              model_scope_key: 'codex_main',
+              source: 'inspection',
+              observed_at_ms: observedAtMs,
+              boundary_accuracy: 'exact',
+              duration_seconds: 604_800,
+              used_percent: 15,
+              remaining_percent: 85,
+              stale: false,
+              availability: 'active',
+            },
+          ],
+        ],
+        [
+          getAuthFileSelectionKey(kimiSnapFile),
+          [
+            {
+              provider_window_id: 'weekly',
+              window_kind: 'weekly',
+              window_mode: 'fixed',
+              model_scope_kind: 'all',
+              source: 'api_query',
+              observed_at_ms: observedAtMs,
+              boundary_accuracy: 'exact',
+              duration_seconds: 604_800,
+              used_percent: 20,
+              remaining_percent: 80,
+              stale: false,
+              availability: 'active',
+            },
+          ],
+        ],
+        [
+          getAuthFileSelectionKey(genericPluginSnapFile),
+          [
+            {
+              provider_window_id: 'generic:bucket:daily',
+              window_kind: 'daily',
+              window_mode: 'fixed',
+              model_scope_kind: 'all',
+              source: 'api_query',
+              observed_at_ms: observedAtMs,
+              boundary_accuracy: 'exact',
+              duration_seconds: 86_400,
+              used_percent: 25,
+              remaining_percent: 75,
+              stale: false,
+              availability: 'active',
+            },
+          ],
+        ],
+        [
+          getAuthFileSelectionKey(xaiUnconfirmedFile),
+          [
+            {
+              provider_window_id: 'weekly',
+              window_kind: 'weekly',
+              window_mode: 'fixed',
+              model_scope_kind: 'all',
+              source: 'api_query',
+              observed_at_ms: observedAtMs,
+              boundary_accuracy: 'exact',
+              duration_seconds: 604_800,
+              used_percent: 5,
+              remaining_percent: 95,
+              stale: false,
+              availability: 'active',
+            },
+          ],
+        ],
+      ]),
+    });
+
+    const baseFilters = {
+      provider: 'all',
+      plan: 'all',
+      quotaBand: 'all' as const,
+      search: '',
+    };
+    expect(rows[0].quota.status).toBe('unknown');
+    expect(rows[0].quotaSnapshotEvidence).toMatchObject({
+      state: 'available',
+      remainingPercent: 90,
+      observationSource: 'response_header',
+      observedAtMs,
+    });
+    expect(
+      filterAccountRows(rows, {
+        ...baseFilters,
+        status: 'all',
+        quotaBand: 'ge50',
+      }).map((r) => r.fileName)
+    ).toEqual([
+      'codex-persisted-header.json',
+      'codex-persisted-api-zero.json',
+      'codex-persisted-inspection.json',
+      'kimi-persisted.json',
+      'plugin-persisted.json',
+    ]);
+    expect(buildAccountMetrics(rows)).toMatchObject({
+      total: 6,
+      available: 5,
+      unconfirmed: 1,
+      quotaRisk: 0,
+    });
+    expect(
+      filterAccountRows(rows, { ...baseFilters, status: 'available' }).map((r) => r.fileName)
+    ).toEqual([
+      'codex-persisted-header.json',
+      'codex-persisted-api-zero.json',
+      'codex-persisted-inspection.json',
+      'kimi-persisted.json',
+      'plugin-persisted.json',
+    ]);
+    expect(
+      filterAccountRows(rows, { ...baseFilters, status: 'unconfirmed' }).map((r) => r.fileName)
+    ).toEqual(['xai-free-persisted.json']);
+  });
+
+  it('keeps low-quota rows in quotaRisk metrics while matching available filter and excludes cooled-down rows from available filter', () => {
+    const lowFile: AuthFileItem = {
+      name: 'claude-low.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-claude-low',
+    };
+    const cooldownFile: AuthFileItem = {
+      name: 'codex-cooldown.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_index: 'auth-codex-cd',
+    };
+    const rows = buildAccountRows(
+      [lowFile, cooldownFile],
+      scopeTestQuotaStores([lowFile, cooldownFile], {
+        ...emptyStores(),
+        claudeQuota: {
+          [lowFile.name]: {
+            status: 'success',
+            fetchedAtMs: 5_000,
+            windows: [{ id: 'five-hour', label: '5h', usedPercent: 85, resetLabel: '1h' }],
+          },
+        },
+        codexQuota: {
+          [cooldownFile.name]: {
+            status: 'success',
+            fetchedAtMs: 5_000,
+            windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '5d' }],
+          },
+        },
+      })
+    );
+    const context = {
+      quotaCooldownsByRowKey: new Map([[rows[1].selectionKey, [{ id: 1 }]]]),
+    };
+    const baseFilters = {
+      provider: 'all',
+      plan: 'all',
+      quotaBand: 'all' as const,
+      search: '',
+      ...context,
+    };
+
+    expect(rows[0].quota.status).toBe('low');
+    expect(buildAccountMetrics(rows, context)).toMatchObject({
+      total: 2,
+      available: 0,
+      quotaRisk: 2,
+      unconfirmed: 0,
+    });
+    expect(
+      filterAccountRows(rows, { ...baseFilters, status: 'available' }).map((r) => r.fileName)
+    ).toEqual(['claude-low.json']);
+  });
+
+  it('preserves positive availability across CPA v8 automatic token refresh while keeping external reauth gated', () => {
+    const requestAtMs = Date.parse('2026-12-31T04:00:00Z');
+    const autoRefreshSecMs = Date.parse('2026-12-31T04:30:05Z');
+    const autoRefreshNanoMs = autoRefreshSecMs + 750;
+    const autoRefreshModtimeMs = autoRefreshSecMs + 1_200;
+
+    const autoRefreshedCodex: AuthFileItem = {
+      name: 'codex-auto-refresh.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_index: 'auth-auto-codex',
+      status: 'active',
+      last_refresh: new Date(autoRefreshNanoMs).toISOString(),
+      modtime: new Date(autoRefreshModtimeMs).toISOString(),
+      renewal_verified: true,
+      last_renewal_verified_at: new Date(autoRefreshSecMs).toISOString(),
+    };
+    const autoRefreshedMeta: AuthFileItem = {
+      name: 'meta-auto-refresh.json',
+      type: 'meta',
+      provider: 'meta',
+      auth_index: 'auth-auto-meta',
+      status: 'active',
+      last_refresh: new Date(autoRefreshNanoMs).toISOString(),
+      renewal_verified: true,
+      last_renewal_verified_at: new Date(autoRefreshSecMs).toISOString(),
+    };
+    const externallyReauthedCodex: AuthFileItem = {
+      name: 'codex-external-reauth.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_index: 'auth-ext-reauth',
+      status: 'active',
+      last_refresh: new Date(autoRefreshNanoMs).toISOString(),
+      renewal_verified: false,
+    };
+
+    const files = [autoRefreshedCodex, autoRefreshedMeta, externallyReauthedCodex];
+    const rows = buildAccountRows(files, emptyStores());
+    const requestEvidenceBySelectionKey = new Map(
+      rows.map((row) => [
+        row.selectionKey,
+        { latestRequest: { timestamp_ms: requestAtMs, failed: false } },
+      ])
+    );
+
+    expect(rows[0].availabilityBoundaryAtMs).toBe(0);
+    expect(rows[0].authenticationAtMs).toBeGreaterThanOrEqual(autoRefreshNanoMs);
+    expect(rows[1].availabilityBoundaryAtMs).toBe(0);
+    expect(rows[2].availabilityBoundaryAtMs).toBe(autoRefreshNanoMs);
+
+    expect(buildAccountMetrics(rows, { requestEvidenceBySelectionKey })).toMatchObject({
+      total: 3,
+      available: 2,
+      unconfirmed: 1,
+    });
+    expect(
+      filterAccountRows(rows, {
+        provider: 'all',
+        status: 'available',
+        plan: 'all',
+        quotaBand: 'all',
+        search: '',
+        requestEvidenceBySelectionKey,
+      }).map((r) => r.fileName)
+    ).toEqual(['codex-auto-refresh.json', 'meta-auto-refresh.json']);
+  });
+
+  it('preserves observed timestamp for Claude persisted api_query snapshots across availability boundaries', () => {
+    const refreshAtMs = Date.parse('2026-12-31T04:00:00Z');
+    const snapshotAtMs = Date.parse('2026-12-31T04:15:00Z');
+    const claudeFile: AuthFileItem = {
+      name: 'claude-reloaded.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-claude-reload',
+      status: 'active',
+      last_refresh: new Date(refreshAtMs).toISOString(),
+    };
+    const key = getAuthFileSelectionKey(claudeFile);
+    const [row] = buildAccountRows([claudeFile], emptyStores(), undefined, {
+      claudeQuotaSnapshotsBySelectionKey: new Map<string, AccountQuotaSnapshotWindow[]>([
+        [
+          key,
+          [
+            {
+              provider_window_id: 'five-hour',
+              window_kind: 'five_hour',
+              window_mode: 'rolling',
+              model_scope_kind: 'all',
+              source: 'api_query',
+              observed_at_ms: snapshotAtMs,
+              boundary_accuracy: 'exact',
+              duration_seconds: 18_000,
+              used_percent: 20,
+              remaining_percent: 80,
+              stale: false,
+              availability: 'active',
+            },
+          ],
+        ],
+      ]),
+    });
+
+    expect(row.quota).toMatchObject({
+      status: 'ok',
+      remainingPercent: 80,
+      observedAtMs: snapshotAtMs,
+      observedQuotaAtMs: snapshotAtMs,
+    });
+    expect(buildAccountMetrics([row])).toMatchObject({
+      available: 1,
+      unconfirmed: 0,
+    });
+  });
+
+  it('handles Antigravity persisted grouped snapshots, out-of-order multi-source snapshots, unsupported quota providers, and multi-workspace isolation', () => {
+    const t1 = Date.parse('2026-12-31T04:00:00Z');
+    const t2 = Date.parse('2026-12-31T05:00:00Z');
+
+    const antigravityPartialFile: AuthFileItem = {
+      name: 'ag-partial.json',
+      type: 'antigravity',
+      provider: 'antigravity',
+      auth_index: 'auth-ag-partial',
+      status: 'active',
+    };
+    const antigravityStaleFile: AuthFileItem = {
+      name: 'ag-stale.json',
+      type: 'antigravity',
+      provider: 'antigravity',
+      auth_index: 'auth-ag-stale',
+      status: 'active',
+    };
+    const geminiCliFile: AuthFileItem = {
+      name: 'gemini-cli.json',
+      type: 'gemini-cli',
+      provider: 'gemini-cli',
+      auth_index: 'auth-gemini-cli',
+      status: 'active',
+    };
+    const wsActive: AuthFileItem = {
+      name: 'codex-ws-1.json',
+      type: 'codex',
+      provider: 'codex',
+      email: 'shared@example.com',
+      account: 'shared@example.com',
+      account_id: 'ws-1',
+      auth_index: 'auth-ws-1',
+      status: 'active',
+    };
+    const wsUnconfirmed: AuthFileItem = {
+      name: 'codex-ws-2.json',
+      type: 'codex',
+      provider: 'codex',
+      email: 'shared@example.com',
+      account: 'shared@example.com',
+      account_id: 'ws-2',
+      auth_index: 'auth-ws-2',
+      status: 'active',
+    };
+    const wsDisabled: AuthFileItem = {
+      name: 'codex-ws-3.json',
+      type: 'codex',
+      provider: 'codex',
+      email: 'shared@example.com',
+      account: 'shared@example.com',
+      account_id: 'ws-3',
+      auth_index: 'auth-ws-3',
+      status: 'disabled',
+      disabled: true,
+    };
+
+    const files = [
+      antigravityPartialFile,
+      antigravityStaleFile,
+      geminiCliFile,
+      wsActive,
+      wsUnconfirmed,
+      wsDisabled,
+    ];
+    const rows = buildAccountRows(files, emptyStores(), undefined, {
+      quotaSnapshotsBySelectionKey: new Map<string, AccountQuotaSnapshotWindow[]>([
+        [
+          getAuthFileSelectionKey(antigravityPartialFile),
+          [
+            {
+              provider_window_id: 'gemini:5h',
+              window_kind: 'five_hour',
+              window_mode: 'fixed',
+              model_scope_kind: 'family',
+              model_scope_key: 'gemini',
+              source: 'api_query',
+              observed_at_ms: t2,
+              boundary_accuracy: 'exact',
+              duration_seconds: 18_000,
+              used_percent: 20,
+              remaining_percent: 80,
+              stale: false,
+              availability: 'active',
+            },
+            {
+              provider_window_id: 'claude:5h',
+              window_kind: 'five_hour',
+              window_mode: 'fixed',
+              model_scope_kind: 'family',
+              model_scope_key: 'claude_gpt',
+              source: 'api_query',
+              observed_at_ms: t2,
+              boundary_accuracy: 'exact',
+              duration_seconds: 18_000,
+              used_percent: 100,
+              remaining_percent: 0,
+              stale: false,
+              availability: 'active',
+            },
+          ],
+        ],
+        [
+          getAuthFileSelectionKey(antigravityStaleFile),
+          [
+            {
+              provider_window_id: 'gemini:5h',
+              window_kind: 'five_hour',
+              window_mode: 'fixed',
+              model_scope_kind: 'family',
+              model_scope_key: 'gemini',
+              source: 'api_query',
+              observed_at_ms: t1,
+              boundary_accuracy: 'exact',
+              duration_seconds: 18_000,
+              used_percent: 100,
+              remaining_percent: 0,
+              stale: true,
+              availability: 'active',
+            },
+          ],
+        ],
+        // Out-of-order multi-source snapshots: newer response_header (t2, exhausted)
+        // arrives before older api_query (t1, 90% remaining); true latest evidence (t2) must win.
+        [
+          getAuthFileSelectionKey(wsActive),
+          [
+            {
+              provider_window_id: 'weekly',
+              window_kind: 'weekly',
+              window_mode: 'fixed',
+              model_scope_kind: 'family',
+              model_scope_key: 'codex_main',
+              source: 'response_header',
+              observed_at_ms: t2,
+              boundary_accuracy: 'exact',
+              duration_seconds: 604_800,
+              used_percent: 100,
+              remaining_percent: 0,
+              stale: false,
+              availability: 'active',
+            },
+            {
+              provider_window_id: 'weekly',
+              window_kind: 'weekly',
+              window_mode: 'fixed',
+              model_scope_kind: 'family',
+              model_scope_key: 'codex_main',
+              source: 'api_query',
+              observed_at_ms: t1,
+              boundary_accuracy: 'exact',
+              duration_seconds: 604_800,
+              used_percent: 10,
+              remaining_percent: 90,
+              stale: false,
+              availability: 'active',
+            },
+          ],
+        ],
+      ]),
+    });
+
+    const requestEvidenceBySelectionKey = new Map([
+      [
+        getAuthFileSelectionKey(geminiCliFile),
+        { latestRequest: { timestamp_ms: t2, failed: false } },
+      ],
+    ]);
+
+    const metrics = buildAccountMetrics(rows, { requestEvidenceBySelectionKey });
+    expect(metrics).toMatchObject({
+      total: 6,
+      available: 1, // gemini-cli confirmed via successful request
+      quotaRisk: 2, // antigravity partial + wsActive exhausted at t2
+      unconfirmed: 2, // antigravity stale + wsUnconfirmed (not polluted by wsActive)
+      disabled: 1, // wsDisabled
+    });
+
+    const baseFilters = {
+      provider: 'all',
+      plan: 'all',
+      quotaBand: 'all' as const,
+      search: '',
+      requestEvidenceBySelectionKey,
+    };
+    expect(
+      filterAccountRows(rows, { ...baseFilters, status: 'available' }).map((r) => r.fileName)
+    ).toEqual(['ag-partial.json', 'gemini-cli.json']);
+    expect(
+      filterAccountRows(rows, { ...baseFilters, status: 'exhausted' }).map((r) => r.fileName)
+    ).toEqual(['codex-ws-1.json']);
+    expect(
+      filterAccountRows(rows, { ...baseFilters, status: 'unconfirmed' }).map((r) => r.fileName)
+    ).toEqual(['ag-stale.json', 'codex-ws-2.json']);
+    expect(
+      filterAccountRows(rows, { ...baseFilters, status: 'disabled' }).map((r) => r.fileName)
+    ).toEqual(['codex-ws-3.json']);
+  });
+
+  it('enforces unverified external replacement and CPAMP reauth boundaries while preserving availability across first and second post-restart automatic renewals', () => {
+    const t0OldLastRefreshMs = Date.parse('2026-12-31T02:00:00Z');
+    const t1OldGrantRequestMs = Date.parse('2026-12-31T03:00:00Z');
+    const t2ReauthMs = Date.parse('2026-12-31T04:00:00Z');
+    const t25NewGrantRequestMs = Date.parse('2026-12-31T04:15:00Z');
+    const t3FirstRenewSecMs = Date.parse('2026-12-31T04:30:05Z');
+    const t3FirstRenewNanoMs = t3FirstRenewSecMs + 600;
+    const t4SecondRenewSecMs = Date.parse('2026-12-31T05:30:05Z');
+    const t4SecondRenewNanoMs = t4SecondRenewSecMs + 400;
+
+    // 1. Intermediate T2 external replacement before renewal: CPA retains T0 last_refresh
+    // while setting adopted_at = T2, modtime = T2, renewal_verified = false.
+    const externalReplacedBeforeRenewal: AuthFileItem = {
+      name: 'codex-replaced-t2.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_index: 'auth-t2-row',
+      status: 'active',
+      last_refresh: new Date(t0OldLastRefreshMs).toISOString(),
+      adopted_at: new Date(t2ReauthMs).toISOString(),
+      modtime: new Date(t2ReauthMs).toISOString(),
+      renewal_verified: false,
+    };
+    // 2. CPAMP-recorded reauth at T2 followed by automatic renewals at T3 and T4 without new use.
+    const cpampReauthedThenRenewed: AuthFileItem = {
+      name: 'codex-cpamp-reauth-renewed.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_index: 'auth-cpamp-reauth',
+      status: 'active',
+      adopted_at: new Date(t2ReauthMs).toISOString(),
+      last_refresh: new Date(t4SecondRenewNanoMs).toISOString(),
+      modtime: new Date(t4SecondRenewNanoMs + 200).toISOString(),
+      renewal_verified: true,
+      last_renewal_verified_at: new Date(t4SecondRenewSecMs).toISOString(),
+    };
+    // 3. CPAMP-recorded reauth at T2, used at T2.5, then renewed at T3 and T4.
+    const cpampReauthedUsedThenRenewed: AuthFileItem = {
+      name: 'codex-cpamp-reauth-used-renewed.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_index: 'auth-cpamp-used',
+      status: 'active',
+      adopted_at: new Date(t2ReauthMs).toISOString(),
+      last_refresh: new Date(t4SecondRenewNanoMs).toISOString(),
+      modtime: new Date(t4SecondRenewNanoMs + 200).toISOString(),
+      renewal_verified: true,
+      last_renewal_verified_at: new Date(t4SecondRenewSecMs).toISOString(),
+    };
+    // 4. Unchanged healthy file after CPA restart -> T3 first renewal (stamps adopted_at=T3)
+    // -> T4 second renewal (preserves adopted_at=T3, advances last_refresh/modtime to T4).
+    const unchangedRestartFirstRenewal: AuthFileItem = {
+      name: 'codex-restart-first-renewal.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_index: 'auth-restart-r1',
+      status: 'active',
+      adopted_at: new Date(t3FirstRenewSecMs).toISOString(),
+      last_refresh: new Date(t3FirstRenewNanoMs).toISOString(),
+      modtime: new Date(t3FirstRenewNanoMs + 200).toISOString(),
+      updated_at: new Date(t3FirstRenewNanoMs + 200).toISOString(),
+      renewal_verified: true,
+      last_renewal_verified_at: new Date(t3FirstRenewSecMs).toISOString(),
+    };
+    const unchangedRestartSecondRenewal: AuthFileItem = {
+      name: 'codex-restart-second-renewal.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_index: 'auth-restart-r2',
+      status: 'active',
+      adopted_at: new Date(t3FirstRenewSecMs).toISOString(),
+      last_refresh: new Date(t4SecondRenewNanoMs).toISOString(),
+      modtime: new Date(t4SecondRenewNanoMs + 200).toISOString(),
+      updated_at: new Date(t4SecondRenewNanoMs + 200).toISOString(),
+      renewal_verified: true,
+      last_renewal_verified_at: new Date(t4SecondRenewSecMs).toISOString(),
+    };
+
+    const files = [
+      externalReplacedBeforeRenewal,
+      cpampReauthedThenRenewed,
+      cpampReauthedUsedThenRenewed,
+      unchangedRestartFirstRenewal,
+      unchangedRestartSecondRenewal,
+    ];
+    const makeAvailabilityBoundary = (availabilityAtMs: number) => ({
+      localAtMs: 0,
+      inspectionAtMs: 0,
+      headerAtMs: 0,
+      actionAtMs: 0,
+      authenticationActionAtMs: 0,
+      quotaActionAtMs: 0,
+      cooldownAtMs: 0,
+      fallbackInspectionAtMs: 0,
+      fallbackHeaderAtMs: 0,
+      fallbackActionAtMs: 0,
+      fallbackCooldownAtMs: 0,
+      authenticationAtMs: 0,
+      availabilityAtMs,
+      rawStatusAtMs: 0,
+      rawStatusMessages: [],
+      rawStatusCodes: [],
+    });
+    const rows = buildAccountRows(
+      files,
+      emptyStores(),
+      undefined,
+      undefined,
+      undefined,
+      new Map([
+        [getAuthFileSelectionKey(cpampReauthedThenRenewed), makeAvailabilityBoundary(t2ReauthMs)],
+        [
+          getAuthFileSelectionKey(cpampReauthedUsedThenRenewed),
+          makeAvailabilityBoundary(t2ReauthMs),
+        ],
+      ])
+    );
+
+    expect(rows[0].availabilityBoundaryAtMs).toBe(t2ReauthMs);
+    expect(rows[0].authenticationAtMs).toBe(t0OldLastRefreshMs);
+    expect(rows[1].availabilityBoundaryAtMs).toBe(t2ReauthMs);
+    expect(rows[2].availabilityBoundaryAtMs).toBe(t2ReauthMs);
+    expect(rows[3].availabilityBoundaryAtMs).toBe(0);
+    expect(rows[4].availabilityBoundaryAtMs).toBe(0);
+    expect(rows[4].authenticationAtMs).toBeGreaterThanOrEqual(t4SecondRenewNanoMs);
+
+    const requestEvidenceBySelectionKey = new Map([
+      [rows[0].selectionKey, { latestRequest: { timestamp_ms: t1OldGrantRequestMs, failed: false } }],
+      [rows[1].selectionKey, { latestRequest: { timestamp_ms: t1OldGrantRequestMs, failed: false } }],
+      [rows[2].selectionKey, { latestRequest: { timestamp_ms: t25NewGrantRequestMs, failed: false } }],
+      [rows[3].selectionKey, { latestRequest: { timestamp_ms: t1OldGrantRequestMs, failed: false } }],
+      [rows[4].selectionKey, { latestRequest: { timestamp_ms: t1OldGrantRequestMs, failed: false } }],
+    ]);
+
+    expect(buildAccountMetrics(rows, { requestEvidenceBySelectionKey })).toMatchObject({
+      total: 5,
+      available: 3,
+      unconfirmed: 2,
+    });
+    expect(
+      filterAccountRows(rows, {
+        provider: 'all',
+        status: 'available',
+        plan: 'all',
+        quotaBand: 'all',
+        search: '',
+        requestEvidenceBySelectionKey,
+      }).map((r) => r.fileName)
+    ).toEqual([
+      'codex-cpamp-reauth-used-renewed.json',
+      'codex-restart-first-renewal.json',
+      'codex-restart-second-renewal.json',
+    ]);
+  });
+
+  it('reconciles newer persisted snapshots bidirectionally against older non-unknown live quota cache', () => {
+    const t1 = Date.parse('2026-12-31T04:00:00Z');
+    const t2 = Date.parse('2026-12-31T05:00:00Z');
+
+    // Direction A: live cache is 60% at T1, newer persisted snapshot is 0% (exhausted) at T2
+    const kimiNowExhausted: AuthFileItem = {
+      name: 'kimi-now-exhausted.json',
+      type: 'kimi',
+      provider: 'kimi',
+      auth_index: 'auth-kimi-ex',
+      status: 'active',
+    };
+    // Direction B: live cache is 0% (exhausted) at T1, newer persisted snapshot recovers to 80% at T2
+    const kimiRecovered: AuthFileItem = {
+      name: 'kimi-recovered.json',
+      type: 'kimi',
+      provider: 'kimi',
+      auth_index: 'auth-kimi-rec',
+      status: 'active',
+    };
+
+    const files = [kimiNowExhausted, kimiRecovered];
+    const rows = buildAccountRows(
+      files,
+      scopeTestQuotaStores(files, {
+        ...emptyStores(),
+        kimiQuota: {
+          [kimiNowExhausted.name]: {
+            status: 'success',
+            fetchedAtMs: t1,
+            rows: [{ id: 'weekly', label: 'Weekly', limit: 100, used: 40 }],
+          },
+          [kimiRecovered.name]: {
+            status: 'success',
+            fetchedAtMs: t1,
+            rows: [{ id: 'weekly', label: 'Weekly', limit: 100, used: 100 }],
+          },
+        },
+      }),
+      undefined,
+      {
+        quotaSnapshotsBySelectionKey: new Map<string, AccountQuotaSnapshotWindow[]>([
+          [
+            getAuthFileSelectionKey(kimiNowExhausted),
+            [
+              {
+                provider_window_id: 'weekly',
+                window_kind: 'weekly',
+                window_mode: 'fixed',
+                model_scope_kind: 'all',
+                source: 'api_query',
+                observed_at_ms: t2,
+                boundary_accuracy: 'exact',
+                duration_seconds: 604_800,
+                used_percent: 100,
+                remaining_percent: 0,
+                stale: false,
+                availability: 'active',
+              },
+            ],
+          ],
+          [
+            getAuthFileSelectionKey(kimiRecovered),
+            [
+              {
+                provider_window_id: 'weekly',
+                window_kind: 'weekly',
+                window_mode: 'fixed',
+                model_scope_kind: 'all',
+                source: 'api_query',
+                observed_at_ms: t2,
+                boundary_accuracy: 'exact',
+                duration_seconds: 604_800,
+                used_percent: 20,
+                remaining_percent: 80,
+                stale: false,
+                availability: 'active',
+              },
+            ],
+          ],
+        ]),
+      }
+    );
+
+    expect(rows[0].quotaSnapshotEvidence).toMatchObject({
+      state: 'exhausted',
+      remainingPercent: 0,
+    });
+    expect(rows[1].quotaSnapshotEvidence).toMatchObject({
+      state: 'available',
+      remainingPercent: 80,
+    });
+    expect(buildAccountMetrics(rows)).toMatchObject({
+      total: 2,
+      available: 1,
+      quotaRisk: 1,
+      unconfirmed: 0,
+    });
+    const baseFilters = {
+      provider: 'all',
+      plan: 'all',
+      quotaBand: 'all' as const,
+      search: '',
+    };
+    expect(
+      filterAccountRows(rows, { ...baseFilters, status: 'available' }).map((r) => r.fileName)
+    ).toEqual(['kimi-recovered.json']);
+    expect(
+      filterAccountRows(rows, { ...baseFilters, status: 'exhausted' }).map((r) => r.fileName)
+    ).toEqual(['kimi-now-exhausted.json']);
+  });
+
+  it('keeps an unmatched exhausted live window blocking when a newer partial persisted snapshot updates only another window', () => {
+    const t1 = Date.parse('2026-12-31T04:00:00Z');
+    const t2 = Date.parse('2026-12-31T05:00:00Z');
+    const kimiPartialFile: AuthFileItem = {
+      name: 'kimi-partial-snapshot.json',
+      type: 'kimi',
+      provider: 'kimi',
+      auth_index: 'auth-kimi-partial',
+      status: 'active',
+    };
+    const [row] = buildAccountRows(
+      [kimiPartialFile],
+      scopeTestQuotaStores([kimiPartialFile], {
+        ...emptyStores(),
+        kimiQuota: {
+          [kimiPartialFile.name]: {
+            status: 'success',
+            fetchedAtMs: t1,
+            rows: [
+              { id: 'weekly', label: 'Weekly', limit: 100, used: 100 },
+              { id: 'daily', label: 'Daily', limit: 100, used: 20 },
+            ],
+          },
+        },
+      }),
+      undefined,
+      {
+        quotaSnapshotsBySelectionKey: new Map<string, AccountQuotaSnapshotWindow[]>([
+          [
+            getAuthFileSelectionKey(kimiPartialFile),
+            [
+              // Partial snapshot updates ONLY daily (90% remaining at T2), leaving weekly 0% intact
+              {
+                provider_window_id: 'daily',
+                window_kind: 'daily',
+                window_mode: 'fixed',
+                model_scope_kind: 'all',
+                source: 'api_query',
+                observed_at_ms: t2,
+                boundary_accuracy: 'exact',
+                duration_seconds: 86_400,
+                used_percent: 10,
+                remaining_percent: 90,
+                stale: false,
+                availability: 'active',
+              },
+            ],
+          ],
+        ]),
+      }
+    );
+
+    expect(row.quotaSnapshotEvidence).toMatchObject({
+      state: 'exhausted',
+      remainingPercent: 0,
+    });
+    expect(buildAccountMetrics([row])).toMatchObject({
+      total: 1,
+      available: 0,
+      quotaRisk: 1,
+      unconfirmed: 0,
+    });
+    const baseFilters = {
+      provider: 'all',
+      plan: 'all',
+      quotaBand: 'all' as const,
+      search: '',
+    };
+    expect(filterAccountRows([row], { ...baseFilters, status: 'available' })).toHaveLength(0);
+    expect(filterAccountRows([row], { ...baseFilters, status: 'exhausted' })).toHaveLength(1);
+  });
 });

@@ -13,6 +13,7 @@ import { useLocation, useNavigate, type Location } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { configurationText } from '@/i18n/configurationWorkspace';
 import { Button } from '@/components/ui/Button';
+import { acquireOverlayScrollLock } from '@/components/ui/overlayEscapeStack';
 import { AppFooter } from '@/components/common/AppFooter';
 import { AnnualStoryTopbarButton } from '@/components/common/AnnualStoryEntry';
 import { isAnnualStoryAvailable } from '@/components/common/annualStoryPolicy';
@@ -64,6 +65,7 @@ import { isOwnedPluginImageSource, resolveOwnedPluginImageURL } from '@/utils/pl
 import { triggerHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { useSwrActivity } from '@/hooks/useSwrQuery';
+import { apiClient } from '@/services/api/client';
 import {
   NAV_HOVER_INTENT_MS,
   prefetchRouteData,
@@ -425,6 +427,13 @@ function MainLayoutContent({
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
   const visualEffectsMenuRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
+  const refreshOwnerRef = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    refreshOwnerRef.current = {};
+    return () => {
+      refreshOwnerRef.current = null;
+    };
+  }, []);
 
   const fullBrandName = 'CPAMP';
   const isLogsPage = routePathname.startsWith('/logs');
@@ -831,6 +840,10 @@ function MainLayoutContent({
   }, []);
 
   const handleRefreshAll = async () => {
+    const owner = refreshOwnerRef.current;
+    const { isAuthenticated, connectionStatus, supportsPlugin } = useAuthStore.getState();
+    if (!owner || !isAuthenticated || connectionStatus === 'connecting') return;
+    const connectionEpoch = apiClient.getConnectionEpoch();
     const results = await Promise.allSettled([
       fetchConfig(undefined, true),
       connectionStatus === 'connected' && supportsPlugin
@@ -838,6 +851,13 @@ function MainLayoutContent({
         : Promise.resolve(),
       triggerHeaderRefresh(),
     ]);
+    if (
+      refreshOwnerRef.current !== owner ||
+      apiClient.getConnectionEpoch() !== connectionEpoch ||
+      !useAuthStore.getState().isAuthenticated
+    ) {
+      return;
+    }
     const rejected = results.find((result) => result.status === 'rejected');
     if (rejected && rejected.status === 'rejected') {
       const reason = rejected.reason;
@@ -1106,8 +1126,7 @@ function MainLayoutContent({
     };
     mobileViewport.addEventListener('change', handleViewportChange);
     const previousFocus = document.activeElement as HTMLElement | null;
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    const releaseScrollLock = acquireOverlayScrollLock('drawer');
     const focusable = () =>
       Array.from(
         sidebarRef.current?.querySelectorAll<HTMLElement>('a[href], button:not([disabled])') ?? []
@@ -1129,7 +1148,7 @@ function MainLayoutContent({
     };
     document.addEventListener('keydown', handleKeyboard);
     return () => {
-      document.body.style.overflow = previousOverflow;
+      releaseScrollLock();
       document.removeEventListener('keydown', handleKeyboard);
       mobileViewport.removeEventListener('change', handleViewportChange);
       if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });

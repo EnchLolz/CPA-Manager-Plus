@@ -87,6 +87,7 @@ const makeRow = (provider = 'codex', overrides: Partial<AccountRow> = {}): Accou
     createdAtMs: null,
     updatedAtMs: null,
     authenticationAtMs: 0,
+    availabilityBoundaryAtMs: 0,
     rawCredentialStatusSuperseded: false,
     raw: { name: 'credential.json', type: provider, provider },
     ...overrides,

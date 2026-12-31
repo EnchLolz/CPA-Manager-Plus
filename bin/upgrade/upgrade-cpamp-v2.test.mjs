@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test, { after, before } from 'node:test';
@@ -367,12 +367,32 @@ if (args[0] === 'network') {
   }
 }
 if (args[0] === 'run') {
-  recordMutationLock();
+  if (!args.includes('--no-healthcheck')) throw new Error('Offline upgrade CLI must run with --no-healthcheck');
   if (opt('--network') !== 'none') throw new Error('Offline upgrade CLI must run with --network none');
   if (opt('--user') !== '0:0') throw new Error('Offline upgrade CLI must run with --user 0:0');
   const entry = opt('--entrypoint');
   const mounts = values('--mount').map(parseMount);
   if (mounts.some(m => m.dst === '/legacy' || m.dst.startsWith('/legacy/'))) throw new Error('Forbidden /legacy mount');
+  if (entry === '/bin/sh') {
+    if (!args.includes('--no-healthcheck')) throw new Error('Pre-stop /bin/sh probe must run with --no-healthcheck');
+    const shCmd = args[args.length - 1] || '';
+    if (shCmd.includes('/usr/local/bin/cli-proxy-api')) {
+      if (mounts.length !== 0) throw new Error('Managed image binary probe must not mount any volumes');
+      if (s.failManagedProbe) { save(); exit(125); }
+      out(s.slimImage ? 'missing' : 'present');
+    }
+    if (shCmd.includes('/upgrade/source/usage.sqlite')) {
+      recordMutationLock();
+      const rawMount = values('--mount')[0] || '';
+      const srcM = mounts.find(m => m.dst === '/upgrade/source');
+      if (mounts.length !== 1 || !srcM || !srcM.readonly || srcM.type !== 'volume' || !rawMount.includes('volume-nocopy')) {
+        throw new Error('Volume size probe must mount only RO volume-nocopy source volume: ' + rawMount);
+      }
+      out((s.volumeSourceDBBytes || 0) + ' ' + (s.volumeSourceWALBytes || 0));
+    }
+    throw new Error('Unexpected /bin/sh probe command: ' + shCmd);
+  }
+  recordMutationLock();
   if (entry === '/usr/local/bin/cpamp-launcher') {
     if (!s.allowSingleBindMode) throw new Error('Unexpected cpamp-launcher run outside single-bind mode');
     const cmdIdx = args.indexOf('storage-check');
@@ -533,6 +553,7 @@ if (args[0] === 'create') {
     };
     out(probeID);
   }
+  if (args.includes('--no-healthcheck')) throw new Error('Production deployment container must keep inherited image HEALTHCHECK');
   if (s.failTargetCreateOnce) { s.failTargetCreateOnce = false; refuse('Synthetic target create interruption'); }
   recordMutationLock();
   const name = opt('--name');
@@ -1468,6 +1489,7 @@ const commands = state => state.calls.filter(call => {
   return false;
 });
 const runs = state => state.calls.filter(call => call[0] === 'run');
+const engineRuns = state => state.calls.filter(call => call[0] === 'run' && call.includes('/usr/local/bin/cpamp'));
 const succeeded = result => assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
 const manifestMap = stateDir => Object.fromEntries(
   readFileSync(join(stateDir, 'manifest'), 'utf8').trimEnd().split('\n').map(line => {
@@ -2439,7 +2461,7 @@ test('Manager OCI version auto-discovery normalizes exact 1.14.x tags and keeps 
       assert.notEqual(labeledOut.status, 0);
     }
     assert.match(labeledOut.stdout, new RegExp(`Manager release: ${expectedNormalized.replaceAll('.', '\\.')}$`, 'm'));
-    const labeledRuns = runs(labeledManager.get());
+    const labeledRuns = engineRuns(labeledManager.get());
     assert.equal(labeledRuns.length, fullRun ? 3 : 1);
     assert.ok(labeledRuns.every(c => {
       const idx = c.indexOf('--source-version');
@@ -2467,7 +2489,7 @@ test('Manager OCI version auto-discovery normalizes exact 1.14.x tags and keeps 
       assert.notEqual(unlabeledOut.status, 0);
     }
     assert.match(unlabeledOut.stdout, /Manager release: unknown \(engine must qualify source family\)$/m);
-    const unlabeledRuns = runs(unlabeledManager.get());
+    const unlabeledRuns = engineRuns(unlabeledManager.get());
     assert.equal(unlabeledRuns.length, fullRun ? 3 : 1);
     assert.ok(unlabeledRuns.every(c => !c.includes('--source-version')));
   }
@@ -2476,11 +2498,11 @@ test('Manager OCI version auto-discovery normalizes exact 1.14.x tags and keeps 
   const explicitValid = fixture(t, { managerLabelVersion: 'v1.14.10' });
   succeeded(explicitValid.invoke(['--source-version', 'v1.14.4', '--confirm', '--authorize-cpa-stop-import'], true));
   assert.equal(manifestMap(explicitValid.stateDir).source_version, 'v1.14.4');
-  assert.ok(runs(explicitValid.get()).every(c => c[c.indexOf('--source-version') + 1] === 'v1.14.4'));
+  assert.ok(engineRuns(explicitValid.get()).every(c => c[c.indexOf('--source-version') + 1] === 'v1.14.4'));
 
   const explicitUnsupported = fixture(t, { managerLabelVersion: 'v1.14.10' });
   assert.notEqual(explicitUnsupported.invoke(['--source-version', 'v1.13.9', '--confirm', '--authorize-cpa-stop-import'], true).status, 0);
-  const unsupportedRuns = runs(explicitUnsupported.get());
+  const unsupportedRuns = engineRuns(explicitUnsupported.get());
   assert.equal(unsupportedRuns.length, 1);
   assert.equal(unsupportedRuns[0][unsupportedRuns[0].indexOf('--source-version') + 1], 'v1.13.9');
 });
@@ -5616,5 +5638,102 @@ test('Deferred Round-1 validation: numeric volume key, staged detach safety, JSO
     assert.equal(fx.get().containers.composeTarget.id, '6'.repeat(64));
     assert.equal(fx.get().containers.composeTarget.mounts.length, 1);
     assert.equal(fx.get().containers.composeTarget.env.CPAMP_BACKFILL_READER_SOCKET, undefined);
+  }
+});
+
+test('pre-stop source size guidance, managed slim-image check, and Docker stage banners', t => {
+  // 1. Bind mount >= 512 MiB with active WAL shows Deferred tip in --plan-only without blocking or calling docker run.
+  {
+    const fx = fixture(t, { bind: true });
+    const dbPath = join(fx.source, 'usage.sqlite');
+    const walPath = join(fx.source, 'usage.sqlite-wal');
+    writeFileSync(dbPath, '');
+    truncateSync(dbPath, 600 * 1024 * 1024);
+    writeFileSync(walPath, '');
+    truncateSync(walPath, 8 * 1024 * 1024);
+
+    const planFull = fx.invoke(['--mode', 'external', '--plan-only'], true);
+    succeeded(planFull);
+    assert.match(planFull.stdout, /Source database size \(estimated before stop\): 608\.0 MiB/);
+    assert.match(planFull.stdout, /includes WAL 8\.0 MiB; a running Manager typically checkpoints WAL on stop/);
+    assert.match(planFull.stdout, /Large database notice \(608\.0 MiB >= 512 MiB\)/);
+    assert.match(planFull.stdout, /consider --history-mode deferred/);
+    assert.equal(fx.get().calls.some(c => c[0] === 'run'), false);
+
+    // Explicit --history-mode deferred preserves user selection and acknowledges large DB without suggesting switching again.
+    const planDef = fx.invoke(['--mode', 'external', '--history-mode', 'deferred', '--plan-only'], true);
+    succeeded(planDef);
+    assert.match(planDef.stdout, /Deferred history mode selected for large database \(608\.0 MiB\)/);
+    assert.doesNotMatch(planDef.stdout, /consider --history-mode deferred/);
+  }
+
+  // 2. Bind mount < 512 MiB prints estimated size without large-DB Deferred notice.
+  {
+    const fx = fixture(t, { bind: true });
+    const dbPath = join(fx.source, 'usage.sqlite');
+    writeFileSync(dbPath, '');
+    truncateSync(dbPath, 64 * 1024 * 1024);
+
+    const planSmall = fx.invoke(['--mode', 'external', '--plan-only'], true);
+    succeeded(planSmall);
+    assert.match(planSmall.stdout, /Source database size \(estimated before stop\): 64\.0 MiB/);
+    assert.doesNotMatch(planSmall.stdout, /Large database notice/);
+  }
+
+  // 3. --mode managed refuses slim image missing /usr/local/bin/cli-proxy-api BEFORE creating state_dir or stopping Manager/CPA,
+  //    so retrying with --mode external (or a full image) in the SAME --state-dir succeeds cleanly.
+  {
+    const fx = fixture(t);
+    fx.change(s => { s.slimImage = true; });
+    const res = fx.invoke(['--mode', 'managed', '--confirm', '--authorize-cpa-stop-import'], true);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /Target image does not include bundled \/usr\/local\/bin\/cli-proxy-api required for --mode managed/);
+    assert.equal(fx.get().calls.some(c => c[0] === 'stop'), false, 'must not stop Manager or CPA when slim image lacks cli-proxy-api');
+    assert.equal(existsSync(fx.stateDir), false, 'must not persist state_dir when managed slim-image check rejects before preparation');
+    assert.equal(fx.get().containers.manager.running, true);
+    assert.equal(fx.get().containers.cpa.running, true);
+
+    // Probe execution failure is distinguished from missing binary and also leaves state_dir & services untouched.
+    fx.change(s => { s.failManagedProbe = true; });
+    const probeErr = fx.invoke(['--mode', 'managed', '--confirm', '--authorize-cpa-stop-import'], true);
+    assert.notEqual(probeErr.status, 0);
+    assert.match(probeErr.stderr, /Unable to verify bundled \/usr\/local\/bin\/cli-proxy-api in target image/);
+    assert.equal(existsSync(fx.stateDir), false);
+
+    // Retrying with --mode external in the exact same --state-dir succeeds.
+    fx.change(s => { s.failManagedProbe = false; });
+    const retryExt = fx.invoke(['--mode', 'external', '--confirm'], true);
+    succeeded(retryExt);
+  }
+
+  // 3b. Remote Docker endpoint does not falsely stat local paths for bind mounts.
+  {
+    const fx = fixture(t, { bind: true, contextHost: 'ssh://remote-docker' });
+    const dbPath = join(fx.source, 'usage.sqlite');
+    writeFileSync(dbPath, '');
+    truncateSync(dbPath, 600 * 1024 * 1024);
+    const planRemote = fx.invoke(['--mode', 'external', '--public-host', 'remote.example', '--plan-only'], true);
+    succeeded(planRemote);
+    assert.match(planRemote.stdout, /unavailable for remote Docker host/);
+    assert.doesNotMatch(planRemote.stdout, /600\.0 MiB/);
+  }
+
+  // 4. Named volume >= 512 MiB prints pre-stop Deferred guidance before stopping Manager, and full run prints [Upgrade] stage banners.
+  {
+    const fx = fixture(t);
+    fx.change(s => {
+      s.volumeSourceDBBytes = 700 * 1024 * 1024;
+      s.volumeSourceWALBytes = 0;
+    });
+    const res = fx.invoke(['--mode', 'external', '--confirm'], true);
+    succeeded(res);
+    assert.match(res.stdout, /Source database size \(estimated before stop\): 700\.0 MiB/);
+    assert.match(res.stdout, /Large database notice \(700\.0 MiB >= 512 MiB\)/);
+    assert.match(res.stdout, /\[Upgrade\] Original Manager stopped\. Running offline preflight\.\.\./);
+    assert.match(res.stdout, /\[Upgrade\] Preflight ready\. Running offline copy-in and backup verification/);
+    assert.match(res.stdout, /\[Upgrade\] Copy-in finished\. Running offline reconciliation\.\.\./);
+    const runIdx = fx.get().calls.findIndex(c => c[0] === 'run' && c.includes('/bin/sh'));
+    const stopIdx = fx.get().calls.findIndex(c => c[0] === 'stop');
+    assert.ok(runIdx >= 0 && stopIdx >= 0 && runIdx < stopIdx, 'volume size probe must run before stopping original Manager');
   }
 });

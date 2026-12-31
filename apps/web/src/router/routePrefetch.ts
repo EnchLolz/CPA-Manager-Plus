@@ -134,7 +134,11 @@ export function prefetchRouteData(pathname: string, context: RoutePrefetchContex
         ['model-prices'],
         async () => {
           const response = await usageServiceApi.getModelPrices(managerServiceBase, managementKey);
-          return response?.prices ?? {};
+          return {
+            prices: response?.prices ?? {},
+            revision: response?.revision,
+            revisionKnown: true,
+          };
         },
         prefetchOptions
       );

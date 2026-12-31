@@ -1604,4 +1604,65 @@ describe('useAuthFileConfigurationEditor', () => {
       expect(latest?.state?.saving).toBe(false);
     }
   );
+
+  it('keeps credential configuration unknown when source is runtime-only or unreadable', async () => {
+    const runtimeOnlyFile = { ...file, runtimeOnly: true } as AuthFileItem;
+    await act(async () => {
+      renderer = create(<Harness activeFile={runtimeOnlyFile} />);
+    });
+    await flush();
+    expect(mocks.downloadText).not.toHaveBeenCalled();
+    expect(latest?.state).toBeNull();
+    expect(latest?.draft).toBeNull();
+    expect(latest?.canSave).toBe(false);
+
+    const unreadableFile = {
+      ...file,
+      name: 'credential-c.json',
+      id: 'credential-c',
+      authIndex: 'auth-c',
+    } as AuthFileItem;
+    mocks.downloadText.mockRejectedValueOnce(new Error('forbidden'));
+    await act(async () => {
+      renderer!.update(<Harness activeFile={unreadableFile} />);
+    });
+    await flush();
+    expect(mocks.downloadText).toHaveBeenCalledTimes(1);
+    expect(latest?.state?.record).toBeNull();
+    expect(latest?.state?.error).toBe('forbidden');
+    expect(latest?.draft).toBeNull();
+    expect(latest?.canSave).toBe(false);
+  });
+
+  it('clears explicit zero request_retry override via null patch and reloads inherited state', async () => {
+    setDownloadedRecord({ type: 'xai', request_retry: 0 });
+    await act(async () => {
+      renderer = create(<Harness />);
+    });
+    await flush();
+
+    expect(latest?.draft?.requestRetry).toBe('0');
+    expect(latest?.dirty).toBe(false);
+
+    act(() => latest?.updateField('requestRetry', ''));
+    expect(latest?.dirty).toBe(true);
+    expect(latest?.canSave).toBe(true);
+
+    const downloadsBeforeSave = mocks.downloadText.mock.calls.length;
+    setDownloadedRecord({ type: 'xai', note: 'from-server-reload' });
+    await act(async () => {
+      await latest?.save();
+    });
+    await flush();
+
+    expect(mocks.patchFieldsWithPluginSourceFallback).toHaveBeenCalledWith(
+      expect.anything(),
+      { request_retry: null },
+      expect.anything()
+    );
+    expect(mocks.downloadText.mock.calls.length).toBeGreaterThan(downloadsBeforeSave);
+    expect(latest?.draft?.note).toBe('from-server-reload');
+    expect(latest?.draft?.requestRetry).toBe('');
+    expect(latest?.dirty).toBe(false);
+  });
 });

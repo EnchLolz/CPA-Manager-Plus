@@ -35,8 +35,10 @@ type QuotaProjection struct {
 
 type projectionCycle struct {
 	model.AccountQuotaCycle
-	firstObservedMS  int64
-	closedObservedMS int64 // lifecycle closure witness, scoped to the field source
+	firstObservedMS         int64
+	closedObservedMS        int64 // lifecycle closure witness, scoped to the field source
+	stalePollution          bool  // Codex same-period early_reset fragment split by stale predecessor spikes
+	stalePollutionTruncated bool  // Codex same-period candidate chain exceeded projectionCycleLimit lookahead
 }
 
 type legacyRecoveryKey struct {
@@ -209,6 +211,9 @@ func (r *repository) ProjectQuotaWindowsWithOptions(ctx context.Context, queries
 		if err != nil {
 			return nil, err
 		}
+		if err := r.loadCodexStalePollutionFlags(ctx, tracks); err != nil {
+			return nil, err
+		}
 		for i := range tracks {
 			tracks[i].partitionCycles()
 		}
@@ -311,6 +316,150 @@ func (r *repository) loadProjectionTracks(ctx context.Context, queries []QuotaPr
 		}
 	}
 	return tracks, rows.Err()
+}
+
+func (r *repository) loadCodexStalePollutionFlags(ctx context.Context, tracks []projectionTrack) error {
+	candidateSet := make(map[int64]struct{})
+	for i := range tracks {
+		t := &tracks[i]
+		if t.selected.Provider != "codex" || len(t.cycles) < 2 {
+			continue
+		}
+		for j := 1; j < len(t.cycles); j++ {
+			older, newer := t.cycles[j], t.cycles[j-1]
+			if !t.samePeriod(older, newer) || older.EndReason != "early_reset" ||
+				older.ActualEndMS == nil || *older.ActualEndMS != newer.ActualStartMS {
+				continue
+			}
+			candidateSet[older.ID] = struct{}{}
+			candidateSet[newer.ID] = struct{}{}
+			if j+1 < len(t.cycles) {
+				candidateSet[t.cycles[j+1].ID] = struct{}{}
+			}
+		}
+	}
+	if len(candidateSet) == 0 {
+		return nil
+	}
+	args := make([]any, 0, len(candidateSet))
+	placeholders := make([]string, 0, len(candidateSet))
+	for id := range candidateSet {
+		args = append(args, id)
+		placeholders = append(placeholders, "?")
+	}
+	rows, err := r.db.QueryContext(ctx, `select s.cycle_id, `+quotaCycleEvidenceSnapshotColumns+`
+		from account_quota_snapshots s
+		left join account_quota_observations o on o.id = s.observation_id
+		where s.cycle_id in (`+strings.Join(placeholders, ",")+`)
+			and s.used_percent is not null
+		order by s.cycle_id asc, s.observed_at_ms asc, s.id asc`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	evidenceByCycle := make(map[int64]*quotaCycleEvidence, len(candidateSet))
+	for rows.Next() {
+		var cycleID int64
+		snapshot, err := scanQuotaCycleEvidenceSnapshot(rows, &cycleID)
+		if err != nil {
+			return err
+		}
+		if snapshot.UsedPercent == nil {
+			continue
+		}
+		used := *snapshot.UsedPercent
+		ev := evidenceByCycle[cycleID]
+		if ev == nil {
+			ev = &quotaCycleEvidence{}
+			evidenceByCycle[cycleID] = ev
+		}
+		if ev.firstUsedPercent == nil {
+			v := used
+			ev.firstUsedPercent = &v
+			ev.firstSource = snapshot.Source
+		}
+		v := used
+		ev.lastUsedPercent = &v
+		if used > quotaResetNearZeroPercent {
+			if snapshot.Source != "response_header" {
+				ev.hasNonHeaderHighUsed = true
+			} else {
+				ev.highSnapshots = append(ev.highSnapshots, snapshot)
+			}
+			if !ev.hasHighUsed {
+				ev.hasHighUsed = true
+				ev.minHighUsed = used
+				ev.maxHighUsed = used
+			} else {
+				if used < ev.minHighUsed {
+					ev.minHighUsed = used
+				}
+				if used > ev.maxHighUsed {
+					ev.maxHighUsed = used
+				}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range tracks {
+		t := &tracks[i]
+		if t.selected.Provider != "codex" || len(t.cycles) < 2 {
+			continue
+		}
+		// Evaluate maximal contiguous same-period chains [start..end-1] and
+		// require a closed predecessor witness at cycles[end] whose closing
+		// counter matches every fragment's spike within the transition window.
+		for start := 0; start < len(t.cycles)-1; {
+			end := start + 1
+			for end < len(t.cycles) {
+				older, newer := t.cycles[end], t.cycles[end-1]
+				if !t.samePeriod(t.cycles[start], older) || older.EndReason != "early_reset" ||
+					older.ActualEndMS == nil || *older.ActualEndMS != newer.ActualStartMS ||
+					older.ScheduledStartMS == nil ||
+					*older.ActualEndMS-*older.ScheduledStartMS > quotaCodexStalePollutionWindowMS {
+					break
+				}
+				oldEv, newEv := evidenceByCycle[older.ID], evidenceByCycle[newer.ID]
+				if oldEv == nil || newEv == nil ||
+					!oldEv.isStalePollutionFragment() ||
+					newEv.firstSource != "response_header" ||
+					newEv.firstUsedPercent == nil || *newEv.firstUsedPercent > quotaResetNearZeroPercent {
+					break
+				}
+				end++
+			}
+			if end > start+1 && end == len(t.cycles) && len(t.cycles) > projectionCycleLimit {
+				t.cycles[start].stalePollutionTruncated = true
+			}
+			if end > start+1 && end < len(t.cycles) {
+				pred := t.cycles[end]
+				head := t.cycles[start]
+				predEv := evidenceByCycle[pred.ID]
+				if predEv != nil && pred.State == "closed" && pred.EndReason != "mode_changed" &&
+					pred.ScheduledEndMS != nil && head.ScheduledEndMS != nil &&
+					pred.DurationSeconds != nil && head.DurationSeconds != nil &&
+					*pred.DurationSeconds == *head.DurationSeconds &&
+					*pred.ScheduledEndMS < *head.ScheduledEndMS-t.jitterMS() {
+					allMatch := true
+					for k := start + 1; k < end; k++ {
+						if !evidenceByCycle[t.cycles[k].ID].matchesPredecessorPollution(ctx, pred.AccountQuotaCycle, *predEv, t.jitterMS()) {
+							allMatch = false
+							break
+						}
+					}
+					if allMatch {
+						for k := start + 1; k < end; k++ {
+							t.cycles[k].stalePollution = true
+						}
+					}
+				}
+			}
+			start = end
+		}
+	}
+	return nil
 }
 
 func (r *repository) loadProjectionSamples(ctx context.Context, tracks []projectionTrack) error {

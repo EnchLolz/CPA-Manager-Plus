@@ -13,6 +13,7 @@ import {
   IconPencil,
   IconPlus,
   IconRefreshCw,
+  IconSlidersHorizontal,
   IconSearch,
   IconTrash2,
   IconX,
@@ -75,6 +76,8 @@ import {
   writeModelPricesPageUiState,
   type ModelPricesPageUiState,
 } from './modelPricesPageUiState';
+import type { ModelPrice } from '@/utils/usage';
+import { ModelPriceAssociationModal } from './ModelPriceAssociationModal';
 import styles from './ModelPricesPage.module.scss';
 
 const FILTERS: ModelPriceFilter[] = ['all', 'missing', 'candidates', 'saved'];
@@ -88,6 +91,12 @@ const resolveModelPriceMutationError = (
   const code = getUsageServiceErrorCode(error);
   if (code === 'model_price_structure_locked_by_usage_archive') {
     return t('model_prices.structure_locked_by_usage_archive');
+  }
+  if (code === 'model_price_association_conflict') {
+    return t('model_prices.association_conflict');
+  }
+  if (code === 'model_price_candidate_stale') {
+    return t('model_prices.association_candidate_stale');
   }
   if (mode === 'save') {
     if (code) {
@@ -134,6 +143,7 @@ export function ModelPricesPage() {
     modelPricesScopeKey,
     reloadModelPrices,
     setModelPrices,
+    updateModelPriceAssociation,
     syncModelPrices,
     usageServiceAvailable,
   } = useUsageData({ loadUsageEvents: false });
@@ -201,6 +211,9 @@ export function ModelPricesPage() {
   const [selectedCandidates, setSelectedCandidates] = useState<Record<string, string>>({});
   const [draft, setDraft] = useState<PriceDraft>(() => createEmptyPriceDraft());
   const [manualEditorOpen, setManualEditorOpen] = useState(false);
+  const [association, setAssociation] = useState<{ model: string; scope: string } | null>(null);
+  const [associationLookupNonce, setAssociationLookupNonce] = useState(0);
+  const associationPrice = association && modelPrices[association.model];
   const priceBaselineReady = modelPricesLoaded && !modelPricesLoading;
   const summaryScopeRef = useRef(summaryScopeKey);
 
@@ -429,6 +442,7 @@ export function ModelPricesPage() {
     setSyncing(false);
     setDraft(createEmptyPriceDraft());
     setManualEditorOpen(false);
+    setAssociation(null);
     setSelectedCandidates({});
     setSyncResult(null);
   }, [modelPricesScopeKey]);
@@ -447,6 +461,7 @@ export function ModelPricesPage() {
   useEffect(() => {
     const wasActive = wasRouteActiveRef.current;
     wasRouteActiveRef.current = isRouteActive;
+    if (!isRouteActive) setAssociation(null);
     if (!wasActive && isRouteActive) {
       if (saveInFlightRef.current || syncInFlightRef.current) return;
       if (modelPriceServiceBase) {
@@ -514,6 +529,37 @@ export function ModelPricesPage() {
       void Promise.resolve(attention.check({ force: true })).catch(() => {});
     } catch (error: unknown) {
       if (pageActionTokenRef.current !== actionToken) return;
+      if (getUsageServiceErrorCode(error) === 'model_price_association_conflict') {
+        void reloadModelPrices?.({ silent: true });
+      }
+      showNotification(resolveModelPriceMutationError(error, t, 'save'), 'error');
+    } finally {
+      if (pageActionTokenRef.current === actionToken) {
+        saveInFlightRef.current = false;
+        setSaving(false);
+      }
+    }
+  };
+
+  const handleSaveAssociation = async (model: string, price: ModelPrice, expected: ModelPrice) => {
+    if (!priceBaselineReady || saveInFlightRef.current || syncInFlightRef.current || !isCurrentLayer) return;
+    const actionToken = pageActionTokenRef.current;
+    saveInFlightRef.current = true;
+    setSaving(true);
+    try {
+      await updateModelPriceAssociation(model, price, expected);
+      if (pageActionTokenRef.current !== actionToken) return;
+      setAssociation(null);
+      showNotification(t('usage_stats.model_price_saved'), 'success');
+    } catch (error: unknown) {
+      if (pageActionTokenRef.current !== actionToken) return;
+      const code = getUsageServiceErrorCode(error);
+      if (code === 'model_price_association_conflict') {
+        setAssociation(null);
+        void reloadModelPrices?.({ silent: true });
+      } else if (code === 'model_price_candidate_stale') {
+        setAssociationLookupNonce((n) => n + 1);
+      }
       showNotification(resolveModelPriceMutationError(error, t, 'save'), 'error');
     } finally {
       if (pageActionTokenRef.current === actionToken) {
@@ -553,6 +599,9 @@ export function ModelPricesPage() {
       void Promise.resolve(attention.check({ force: true })).catch(() => {});
     } catch (error: unknown) {
       if (pageActionTokenRef.current !== actionToken) return;
+      if (getUsageServiceErrorCode(error) === 'model_price_association_conflict') {
+        void reloadModelPrices?.({ silent: true });
+      }
       showNotification(resolveModelPriceMutationError(error, t, 'save'), 'error');
     } finally {
       if (pageActionTokenRef.current === actionToken) {
@@ -579,6 +628,9 @@ export function ModelPricesPage() {
       void Promise.resolve(attention.check({ force: true })).catch(() => {});
     } catch (error: unknown) {
       if (pageActionTokenRef.current !== actionToken) return;
+      if (getUsageServiceErrorCode(error) === 'model_price_association_conflict') {
+        void reloadModelPrices?.({ silent: true });
+      }
       showNotification(resolveModelPriceMutationError(error, t, 'save'), 'error');
     } finally {
       if (pageActionTokenRef.current === actionToken) {
@@ -1267,6 +1319,7 @@ export function ModelPricesPage() {
                           <div className={styles.sourceContent}>
                             <span className={styles.sourceBadge}>
                               {row.price.source || 'manual'}
+                              {row.price.associationMode === 'pinned' ? ` · ${t('model_prices.association_pinned')}` : ''}
                             </span>
                             {row.price.sourceModelId ? (
                               <small>{row.price.sourceModelId}</small>
@@ -1291,6 +1344,22 @@ export function ModelPricesPage() {
                         <div className={styles.rowActions}>
                           {row.hasPrice ? (
                             <>
+                              {modelPriceServiceBase && (
+                                <button
+                                  type="button"
+                                  className={styles.iconAction}
+                                  title={t('model_prices.reassociate')}
+                                  aria-label={t('model_prices.reassociate')}
+                                  disabled={!priceBaselineReady || saving || syncing}
+                                  onClick={() => {
+                                    if (!saveInFlightRef.current && !syncInFlightRef.current) {
+                                      setAssociation({ model: row.model, scope: summaryScopeKey });
+                                    }
+                                  }}
+                                >
+                                  <IconSlidersHorizontal size={14} />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className={styles.iconAction}
@@ -1390,6 +1459,19 @@ export function ModelPricesPage() {
           </div>
         ) : null}
       </section>
+      {isCurrentLayer && modelPriceServiceBase && association?.scope === summaryScopeKey && associationPrice && (
+        <ModelPriceAssociationModal
+          key={association.model}
+          base={modelPriceServiceBase}
+          managementKey={managementKey}
+          model={association.model}
+          price={associationPrice}
+          busy={saving || syncing || !priceBaselineReady}
+          lookupNonce={associationLookupNonce}
+          onClose={() => { if (!saveInFlightRef.current) setAssociation(null); }}
+          onSave={(price) => void handleSaveAssociation(association.model, price, associationPrice)}
+        />
+      )}
     </div>
   );
 }

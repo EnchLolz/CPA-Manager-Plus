@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"time"
 
@@ -153,7 +152,14 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 	}
 	layout := sourceBundleLayout(sourceRoot, false)
 	if err := requireSourceLock(options.Lock, layout.DatabasePath); err != nil {
-		return Result{}, err
+		return Result{}, ClassifySourceLockError(err, UpgradeErrorCode(CodeSourceBusy), LockErrorDiagnostic{
+			Component: "upgrade",
+			Stage:     "copy_in",
+			Action:    "copy-in",
+			LockOp:    "validate_source",
+			LockPath:  LockFilePath(layout.DatabasePath),
+			Target:    "source",
+		})
 	}
 	if trimmedDeclared := strings.TrimSpace(options.DeclaredVersion); trimmedDeclared != "" {
 		parsed, ok := bootstrap.ParseUpgradeSourceRelease(trimmedDeclared)
@@ -163,6 +169,19 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 					trimmedDeclared, bootstrap.SupportedUpgradeSourceFamily), nil)
 		}
 		options.DeclaredVersion = parsed.Canonical
+	} else {
+		options.DeclaredVersion = ""
+	}
+	evidence := options.PreflightEvidence
+	if err := validatePreflightEvidence(evidence, options.Lock, sourceRoot, layout.DatabasePath, options.DeclaredVersion, historyMode); err != nil {
+		return Result{}, err
+	}
+	if evidence != nil {
+		// Refuse known source drift before acquiring a target fence, which can
+		// create the target directory and ownership marker.
+		if err := verifyPreflightSourceUnchanged(ctx, sourceRoot, evidence); err != nil {
+			return Result{}, err
+		}
 	}
 	// The v2 data root is written by this run alone. The fence is taken here,
 	// in the service, so the CLI and any future caller cannot bypass it, and it
@@ -298,15 +317,23 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 	if err := ValidateScratchDirWithBackup(options.ScratchDir, sourceRoot, targetRoot, bundleDir); err != nil {
 		return Result{}, snapshotReadError(ctx, err)
 	}
-	before, err := fingerprintSource(ctx, sourceRoot)
-	if err != nil {
-		return Result{}, sourceFingerprintError(ctx, err,
-			"the 1.x source changed while it was being fingerprinted; nothing was copied and nothing was recorded")
-	}
-	result.SourceFingerprintBefore = before.Digest
-	requiresArchives, err := validateSourceCompatibilitySnapshotWithBackupAndLock(ctx, layout.DatabasePath, sourceRoot, targetRoot, bundleDir, options.ScratchDir, options.DeclaredVersion, options.Lock)
+	before, err := copyInEntryFingerprint(ctx, options, sourceRoot)
 	if err != nil {
 		return Result{}, err
+	}
+	result.SourceFingerprintBefore = before.Digest
+	var requiresArchives bool
+	if evidence != nil {
+		requiresArchives = evidence.requiresArchives
+	} else {
+		options.observed(observationCopyInEntryCompat)
+		requiresArchives, err = validateSourceCompatibilitySnapshotWithBackupAndLock(
+			withByteProgress(ctx, options.Progress, StageCopyInValidateSource, 0),
+			layout.DatabasePath, sourceRoot, targetRoot, bundleDir, options.ScratchDir, options.DeclaredVersion, options.Lock,
+		)
+		if err != nil {
+			return Result{}, err
+		}
 	}
 	if requiresArchives {
 		if _, statErr := os.Lstat(layout.ArchivesPath); os.IsNotExist(statErr) {
@@ -318,7 +345,8 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 	}
 	layout = sourceBundleLayout(sourceRoot, requiresArchives)
 
-	manifest, digest, err := ensureBackup(ctx, layout, bundleDir, options.Lock, options.ScratchDir)
+	reportProgressStage(options.Progress, StageCopyInBackup)
+	manifest, digest, err := ensureBackup(withBundleProgress(ctx, options.Progress), layout, bundleDir, options.Lock, options.ScratchDir)
 	if err != nil {
 		return Result{}, err
 	}
@@ -331,7 +359,8 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 		return Result{}, err
 	}
 
-	restored, moved, err := materializeTarget(ctx, paths, bundleDir, manifest, digest, result, options.ScratchDir)
+	reportProgressStage(options.Progress, StageCopyInRestore)
+	restored, moved, err := materializeTarget(withBundleProgress(ctx, options.Progress), paths, bundleDir, manifest, digest, result, options.ScratchDir)
 	if err != nil {
 		return Result{}, err
 	}
@@ -342,7 +371,8 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 
 	// The fence was held for the whole run; a different source fingerprint means
 	// the copy has no provenance and nothing may be recorded as complete.
-	after, err := fingerprintSource(ctx, sourceRoot)
+	options.observed(observationCopyInVerifyAfter)
+	after, err := fingerprintSource(withByteProgress(ctx, options.Progress, StageCopyInVerifySource, before.Bytes), sourceRoot)
 	if err != nil {
 		if rollbackErr := rollbackMaterialized(context.WithoutCancel(ctx), paths, moved, manifest); rollbackErr != nil {
 			return Result{}, unresumable("the source failed validation and materialized members could not be safely removed; preserve the target, marker and verified bundle for manual recovery", rollbackErr)
@@ -367,12 +397,14 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 	if err := validateStagedDatabase(paths, stagedDatabase, false); err != nil {
 		return Result{}, err
 	}
+	reportProgressStage(options.Progress, StageCopyInValidateStaged)
 	if compatErr := validateStagedSourceCompatibilityWithBackup(ctx, stagedDatabase, sourceRoot, targetRoot, bundleDir, options.ScratchDir, options.DeclaredVersion); compatErr != nil {
 		if rollbackErr := rollbackMaterialized(context.WithoutCancel(ctx), paths, moved, manifest); rollbackErr != nil {
 			return Result{}, unresumable("the source failed compatibility validation and materialized members could not be safely removed; preserve the target, marker and verified bundle for manual recovery", rollbackErr)
 		}
 		return Result{}, compatErr
 	}
+	reportProgressStage(options.Progress, StageCopyInMigrate)
 	recorded, alreadyRecorded, err := migrateAndRecord(ctx, stagedDatabase, result)
 	if err != nil {
 		return Result{}, err
@@ -395,6 +427,7 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 	if err := copyinmarker.DatabaseSidecarsAbsent(paths.Database); err != nil {
 		return Result{}, unresumable("an unexpected database sidecar arrived before publication; preserve the target and marker for recovery", err)
 	}
+	reportProgressStage(options.Progress, StageCopyInPublish)
 	if err := publishDatabase(stagedDatabase, paths.Database); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return Result{}, unresumable("an unexpected database arrived before publication; preserve the existing target and marker for recovery", err)
@@ -418,6 +451,62 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 	result.DomainsDone = recorded.DomainsDone
 	result.UpdatedAtMS = recorded.UpdatedAtMS
 	return result, nil
+}
+
+func validatePreflightEvidence(evidence *PreflightEvidence, lock *processlock.Lock, sourceRoot, databasePath, declaredVersion string, historyMode model.UpgradeHistoryMode) error {
+	if evidence == nil {
+		return nil
+	}
+	if evidence.lock != lock || !lock.IsExclusive() ||
+		evidence.sourceRoot != sourceRoot || evidence.databasePath != databasePath ||
+		evidence.declaredVersion != declaredVersion || evidence.historyMode != historyMode ||
+		!evidence.quickChecked || evidence.fingerprint.Digest == "" ||
+		evidence.sourceMeta.Uncacheable || evidence.sourceMeta.Key == "" ||
+		(historyMode == model.UpgradeHistoryModeDeferred && (!evidence.deferredGuardsVerified || !evidence.sourceDBImmutable || evidence.fingerprint.DatabaseSHA256 == "")) {
+		return newUpgradeError(UpgradeErrorSourceChanged,
+			"the preflight evidence does not match this copy-in; run preflight under the current source ownership lock", nil)
+	}
+	if err := lock.Validate(); err != nil {
+		return ClassifySourceLockError(err, UpgradeErrorCode(CodeSourceBusy), LockErrorDiagnostic{
+			Component: "upgrade",
+			Stage:     "copy_in",
+			Action:    "copy-in",
+			LockOp:    "validate_source",
+			LockPath:  LockFilePath(databasePath),
+			Target:    "source",
+		})
+	}
+	return nil
+}
+
+func verifyPreflightSourceUnchanged(ctx context.Context, sourceRoot string, evidence *PreflightEvidence) error {
+	if err := evidence.lock.Validate(); err != nil {
+		return ClassifySourceLockError(err, UpgradeErrorCode(CodeSourceBusy), LockErrorDiagnostic{
+			Component: "upgrade",
+			Stage:     "copy_in",
+			Action:    "copy-in",
+			LockOp:    "validate_source",
+			LockPath:  LockFilePath(evidence.databasePath),
+			Target:    "source",
+		})
+	}
+	current, err := IdentifySourceTree(ctx, sourceRoot)
+	if err == nil && sourceTreeMetadataChanged(evidence.sourceMeta, current) {
+		err = ErrSourceChanged
+	}
+	return sourceFingerprintError(ctx, err,
+		"the 1.x source changed since preflight; nothing was copied and nothing was recorded")
+}
+
+func copyInEntryFingerprint(ctx context.Context, options Options, sourceRoot string) (sourceFingerprint, error) {
+	if evidence := options.PreflightEvidence; evidence != nil {
+		options.observed(observationCopyInPreflightReuse)
+		return evidence.fingerprint, nil
+	}
+	options.observed(observationCopyInEntryFingerprint)
+	before, err := fingerprintSource(withByteProgress(ctx, options.Progress, StageCopyInFingerprint, 0), sourceRoot)
+	return before, sourceFingerprintError(ctx, err,
+		"the 1.x source changed while it was being fingerprinted; nothing was copied and nothing was recorded")
 }
 
 func sourceFingerprintError(ctx context.Context, err error, changedDetail string) error {
@@ -1089,6 +1178,9 @@ func requireSourceLock(lock *processlock.Lock, databasePath string) error {
 // names which one, because the same fence guards the 1.x source and the v2 data
 // root in different steps.
 func requireLock(lock *processlock.Lock, databasePath, role string) error {
+	if !lock.IsExclusive() {
+		return fmt.Errorf("an exclusive ownership lock is required for the %s: %w", role, processlock.ErrLocked)
+	}
 	resolved := databasePath
 	if dir, err := filepath.EvalSymlinks(filepath.Dir(databasePath)); err == nil {
 		resolved = filepath.Join(dir, filepath.Base(databasePath))
@@ -1350,9 +1442,9 @@ func runCheckpoint(options Options, phase string) error {
 	return options.checkpoint(phase)
 }
 
-// ensureBackup reuses a verified bundle, or creates and verifies a new one. The
-// digest is over the published manifest bytes: it names exactly one backup
-// description, so a later step can refuse a different one.
+// ensureBackup verifies a bundle before reuse. For a new bundle, creation
+// verifies the staged bundle before publication. The digest covers the published
+// manifest bytes, so a later step can refuse a different backup.
 func ensureBackup(ctx context.Context, layout maintenancebundle.Layout, bundleDir string, lock *processlock.Lock, scratchDir string) (maintenancebundle.Manifest, string, error) {
 	if code, detail, compatErr := checkBundleModeCompatibility(bundleDir, model.UpgradeHistoryModeFull); compatErr != nil {
 		return maintenancebundle.Manifest{}, "", compatErr
@@ -1381,15 +1473,8 @@ func ensureBackup(ctx context.Context, layout maintenancebundle.Layout, bundleDi
 	if err != nil {
 		return maintenancebundle.Manifest{}, "", fmt.Errorf("back up the 1.x volume: %w", err)
 	}
-	verified, err := maintenancebundle.Verify(ctx, bundleDir)
-	if err != nil {
-		return maintenancebundle.Manifest{}, "", fmt.Errorf("verify the new backup: %w", err)
-	}
-	if !reflect.DeepEqual(created, verified) {
-		return maintenancebundle.Manifest{}, "", errors.New("the published backup differs from the created manifest")
-	}
 	digest, err := manifestDigest(ctx, bundleDir)
-	return verified, digest, err
+	return created, digest, err
 }
 
 func manifestDigest(ctx context.Context, bundleDir string) (string, error) {

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { IconChevronDown } from './icons';
+import { isImeComposingKeyEvent } from './imeGuard';
 
 interface AutocompleteInputProps {
   label?: string;
@@ -67,7 +68,7 @@ export function AutocompleteInput({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (disabled) return;
+    if (disabled || isImeComposingKeyEvent(e)) return;
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();

@@ -733,4 +733,261 @@ describe('VisualConfigEditor floating sidebar positioning', () => {
     // Sidebar re-measures via ResizeObserver alone to 188 + 8 = 196px.
     expect(floatingSidebarElement.style.transform).toBe('translate3d(24px, 196px, 0)');
   });
+
+  it('clears a sticky config control bar in both stickyTop and clipPath, and falls back when non-sticky', () => {
+    const workspaceShell = new MockHTMLElement('workspaceShell', {
+      top: 72,
+      left: 24,
+      width: 1200,
+      height: 1200,
+    });
+    const stickyBar = new MockHTMLElement('stickyControlBar', {
+      top: 72,
+      left: 24,
+      width: 1200,
+      height: 64,
+    });
+    (workspaceShell as MockHTMLElement & { querySelector?: (selector: string) => unknown }).querySelector =
+      (selector: string) => (selector === '[data-testid="config-control-bar"]' ? stickyBar : null);
+
+    const editorContainer = new MockHTMLElement('content', {
+      top: 152,
+      left: 24,
+      width: 1200,
+      height: 900,
+    });
+    const visualEditorElement = new MockHTMLElement(styles.visualEditor, {
+      top: 152,
+      left: 24,
+      width: 1200,
+      height: 900,
+    });
+    const workspaceElement = new MockHTMLElement(styles.workspace, {
+      top: 20,
+      left: 24,
+      width: 1200,
+      height: 900,
+    });
+    const sidebarAnchorElement = new MockHTMLElement(styles.sidebar, {
+      top: 20,
+      left: 24,
+      width: 240,
+      height: 600,
+    });
+    const floatingSidebarElement = new MockHTMLElement(styles.floatingSidebarContainer, {
+      top: 0,
+      left: 0,
+      width: 240,
+      height: 220,
+    });
+
+    workspaceShell.appendChild(stickyBar);
+    workspaceShell.appendChild(editorContainer);
+    editorContainer.appendChild(visualEditorElement);
+    visualEditorElement.appendChild(workspaceElement);
+
+    let barPosition = 'sticky';
+    const originalGetComputedStyle = globalThis.getComputedStyle;
+    vi.stubGlobal('getComputedStyle', (element: Element) => {
+      if (element === (stickyBar as unknown as Element)) {
+        return {
+          position: barPosition,
+          getPropertyValue: () => '',
+        } as unknown as CSSStyleDeclaration;
+      }
+      return originalGetComputedStyle(element);
+    });
+
+    act(() => {
+      renderer = create(
+        <VisualConfigEditor
+          values={DEFAULT_VISUAL_VALUES}
+          onChange={vi.fn()}
+          onPersistApiKeyMutation={vi.fn(async () => [])}
+          onRefreshApiKeys={vi.fn(async () => [])}
+          onApiKeyOperationStart={vi.fn()}
+          onApiKeyOperationEnd={vi.fn()}
+        />,
+        {
+          createNodeMock: (element) => {
+            const className =
+              typeof element.props === 'object' &&
+              element.props !== null &&
+              'className' in element.props &&
+              typeof element.props.className === 'string'
+                ? element.props.className
+                : '';
+            if (className === styles.workspace) return workspaceElement;
+            if (className === styles.sidebar) return sidebarAnchorElement;
+            if (className === styles.floatingSidebarContainer) return floatingSidebarElement;
+            return new MockHTMLElement(className);
+          },
+        }
+      );
+    });
+    flushObserversAndAnimationFrames();
+
+    // Sticky bar bottom is 72 + 64 = 136px -> sidebar top is 136 + 12 = 148px, clipPath 0px.
+    expect(floatingSidebarElement.style.transform).toBe('translate3d(24px, 148px, 0)');
+    expect(floatingSidebarElement.style.clipPath).toBe('inset(0px 0 0 0)');
+
+    // When sticky bar grows (e.g. wraps or expands), ResizeObserver repositions sidebar cleanly.
+    stickyBar.stubBoundingClientRect({
+      top: 72,
+      left: 24,
+      width: 1200,
+      height: 88,
+    });
+    act(() => {
+      stickyBar.notifyResize();
+      flushObserversAndAnimationFrames();
+    });
+    // Sticky bar bottom is 72 + 88 = 160px -> sidebar top is 160 + 12 = 172px.
+    expect(floatingSidebarElement.style.transform).toBe('translate3d(24px, 172px, 0)');
+
+    // When workspace scrolls near its bottom so rail rises above sticky bar bottom (160px),
+    // clipPath clips the portion above 160px so the portaled rail never covers the sticky control bar.
+    workspaceElement.stubBoundingClientRect({
+      top: -600,
+      left: 24,
+      width: 1200,
+      height: 920,
+    });
+    // workspace.bottom = 320, maxTop = 320 - 220 = 100 -> clip = 160 - 100 = 60px.
+    act(() => {
+      workspaceElement.notifyResize();
+      flushObserversAndAnimationFrames();
+    });
+    expect(floatingSidebarElement.style.transform).toBe('translate3d(24px, 100px, 0)');
+    expect(floatingSidebarElement.style.clipPath).toBe('inset(60px 0 0 0)');
+
+    // When control bar is non-sticky (mobile breakpoint), ceiling reverts to headerHeight (64px).
+    barPosition = 'static';
+    workspaceElement.stubBoundingClientRect({
+      top: 20,
+      left: 24,
+      width: 1200,
+      height: 900,
+    });
+    act(() => {
+      workspaceElement.notifyResize();
+      flushObserversAndAnimationFrames();
+    });
+    expect(floatingSidebarElement.style.transform).toBe('translate3d(24px, 68px, 0)');
+    expect(floatingSidebarElement.style.clipPath).toBe('inset(0px 0 0 0)');
+  });
+
+  it('clamps short desktop viewports against fitted rail height when the sticky bar grows without a window resize', () => {
+    const winMutable = window as unknown as { innerHeight: number };
+    const previousInnerHeight = winMutable.innerHeight;
+    winMutable.innerHeight = 420;
+
+    const workspaceShell = new MockHTMLElement('workspace-shell');
+    const editorContainer = new MockHTMLElement('content');
+    const visualEditorElement = new MockHTMLElement(styles.visualEditor);
+    const workspaceElement = new MockHTMLElement(styles.workspace);
+    const sidebarAnchorElement = new MockHTMLElement(styles.sidebar);
+    const floatingSidebarElement = new MockHTMLElement(styles.floatingSidebarContainer);
+    const stickyBar = new MockHTMLElement('sticky-control-bar');
+
+    stickyBar.stubBoundingClientRect({
+      top: 50,
+      left: 24,
+      width: 1200,
+      height: 66,
+    });
+    // Workspace bottom = 410 (near end of short 420px viewport).
+    workspaceElement.stubBoundingClientRect({
+      top: -490,
+      left: 24,
+      width: 1200,
+      height: 900,
+    });
+    sidebarAnchorElement.stubBoundingClientRect({
+      top: -490,
+      left: 24,
+      width: 248,
+      height: 400,
+    });
+    // Tall natural rail (520px) that exceeds short viewport height.
+    floatingSidebarElement.stubBoundingClientRect({
+      top: 0,
+      left: 0,
+      width: 248,
+      height: 520,
+    });
+
+    const shellWithQuery = workspaceShell as unknown as {
+      querySelector: (selector: string) => MockHTMLElement | null;
+    };
+    shellWithQuery.querySelector = (selector: string) =>
+      selector === '[data-testid="config-control-bar"]' ? stickyBar : null;
+
+    workspaceShell.appendChild(stickyBar);
+    workspaceShell.appendChild(editorContainer);
+    editorContainer.appendChild(visualEditorElement);
+    visualEditorElement.appendChild(workspaceElement);
+
+    const originalGetComputedStyle = globalThis.getComputedStyle;
+    vi.stubGlobal('getComputedStyle', (element: Element) => {
+      if (element === (stickyBar as unknown as Element)) {
+        return {
+          position: 'sticky',
+          getPropertyValue: () => '',
+        } as unknown as CSSStyleDeclaration;
+      }
+      return originalGetComputedStyle(element);
+    });
+
+    try {
+      act(() => {
+        renderer = create(
+          <VisualConfigEditor
+            values={DEFAULT_VISUAL_VALUES}
+            onChange={vi.fn()}
+            onPersistApiKeyMutation={vi.fn(async () => [])}
+            onRefreshApiKeys={vi.fn(async () => [])}
+            onApiKeyOperationStart={vi.fn()}
+            onApiKeyOperationEnd={vi.fn()}
+          />,
+          {
+            createNodeMock: (element) => {
+              const className =
+                typeof element.props === 'object' &&
+                element.props !== null &&
+                'className' in element.props &&
+                typeof element.props.className === 'string'
+                  ? element.props.className
+                  : '';
+              if (className === styles.workspace) return workspaceElement;
+              if (className === styles.sidebar) return sidebarAnchorElement;
+              if (className === styles.floatingSidebarContainer) return floatingSidebarElement;
+              return new MockHTMLElement(className);
+            },
+          }
+        );
+      });
+      flushObserversAndAnimationFrames();
+
+      // Sticky bar grows to bottom=173 without triggering window resize:
+      // stickyTop = 173 + 12 = 185; availableRailHeight = max(420 - 185 - 16, 160) = 219;
+      // fittedRailHeight = min(520, 219) = 219; maxTop = 410 - 219 = 191 >= 185.
+      // Rail must stay pinned at 185 with zero clip (previously maxTop = 410 - 520 = -110).
+      stickyBar.stubBoundingClientRect({
+        top: 50,
+        left: 24,
+        width: 1200,
+        height: 123,
+      });
+      act(() => {
+        stickyBar.notifyResize();
+        flushObserversAndAnimationFrames();
+      });
+      expect(floatingSidebarElement.style.transform).toBe('translate3d(24px, 185px, 0)');
+      expect(floatingSidebarElement.style.maxHeight).toBe('219px');
+      expect(floatingSidebarElement.style.clipPath).toBe('inset(0px 0 0 0)');
+    } finally {
+      winMutable.innerHeight = previousInnerHeight;
+    }
+  });
 });

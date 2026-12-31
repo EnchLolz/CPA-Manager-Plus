@@ -67,6 +67,9 @@ var openSnapshot = upgradeservice.OpenSnapshot
 // simulate distinct target and scratch volume free-space budgets.
 var availableBytesForCLI func(targetDir string) (int64, error)
 
+// afterRunPreflight is a synchronous test seam at the handoff to CopyIn.
+var afterRunPreflight func()
+
 // ExitCode maps a Run result to the CLI contract: 0 ready, 1 a decision the
 // operator has to look at, and 2 anything else. The decision set is the single
 // table below, and every subcommand goes through it: run, status, migrate,
@@ -113,6 +116,8 @@ var refusalCodes = []upgradeservice.UpgradeErrorCode{
 	upgradeservice.UpgradeErrorCode(upgradeservice.CodeDeferredArchivePresent),
 	upgradeservice.UpgradeErrorCode(upgradeservice.CodeDeferredMigrationInProgress),
 	upgradeservice.UpgradeErrorCode(upgradeservice.CodeHistoryModeBackupConflict),
+	upgradeservice.UpgradeErrorCode(upgradeservice.CodeDiskInsufficient),
+	upgradeservice.UpgradeErrorCode(upgradeservice.CodeDiskProbeFailed),
 	upgradeservice.UpgradeErrorV2Running,
 	upgradeservice.UpgradeErrorTargetLocked,
 	// store holds and which days it can never complete again.
@@ -235,6 +240,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runReconcile(ctx, args[1:], stdout, stderr)
 	case "rollback":
 		return runRollback(ctx, args[1:], stdout, stderr)
+	case "rollback-check":
+		return runRollbackCheck(ctx, args[1:], stdout, stderr)
 	case "external-connect":
 		return runExternalConnect(ctx, args[1:], stdout, stderr)
 	case "cpa-import":
@@ -293,7 +300,7 @@ func writeUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Exit codes: 0 ready, 1 blocked, refused, an unacknowledged day, a held fence (1.x source or v2 data root), a rollback decision, a decision about the External CPA or the CPA import, or a verification the recorded operation does not support; 2 usage, environment or retryable error.")
 }
 
-func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) (err error) {
 	flags := flag.NewFlagSet("upgrade preflight", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	legacy := flags.String("legacy", "", "1.x source data directory (usage.sqlite, data.key, usage-archives/)")
@@ -340,6 +347,8 @@ func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}
 		*targetDir = filepath.Dir(managerDatabase)
 	}
+	progress := startUpgradeProgress(stderr, "preflight")
+	defer func() { progress.Finish(err) }()
 	report, err := upgradeservice.Preflight(ctx, upgradeservice.Options{
 		LegacyRoot:      *legacy,
 		CPADir:          strings.TrimSpace(*cpaDir),
@@ -351,10 +360,12 @@ func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		HistoryMode:     historyMode,
 		HotWindow:       hotWindow,
 		HotWindowSet:    hotWindowSet,
+		Progress:        progress.Reporter(),
 	})
 	if err != nil {
 		return err
 	}
+	progress.Finish(nil)
 	if *asJSON {
 		if err := json.NewEncoder(stdout).Encode(report); err != nil {
 			return err
@@ -663,48 +674,43 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) (er
 			return nil
 		}
 	}
-	declaredVersion := strings.TrimSpace(*sourceVersion)
-	report, err := upgradeservice.Preflight(ctx, upgradeservice.Options{
+	progress := startUpgradeProgress(stderr, "run")
+	defer func() { progress.Finish(err) }()
+	// Hold one exclusive fence through both steps. The read-only descriptor
+	// lets a stopped source on a read-only mount still prove exclusivity.
+	sourceDBPath := upgradeservice.SourceDatabasePath(legacyRoot)
+	lock, lockErr := processlock.AcquireExistingReadOnly(sourceDBPath)
+	if lockErr == nil {
+		defer func() { _ = lock.Close() }()
+	}
+	opts := upgradeservice.Options{
 		LegacyRoot:      legacyRoot,
 		CPADir:          strings.TrimSpace(*cpaDir),
-		DeclaredVersion: declaredVersion,
+		DeclaredVersion: strings.TrimSpace(*sourceVersion),
 		TargetDir:       targetRoot,
+		TargetRoot:      targetRoot,
 		BundleDir:       bundleDir,
 		ScratchDir:      *scratchDir,
 		AvailableBytes:  availableBytesForCLI,
 		HistoryMode:     historyMode,
 		HotWindow:       hotWindow,
 		HotWindowSet:    hotWindowSet,
-	})
+		Progress:        progress.Reporter(),
+	}
+	report, evidence, err := upgradeservice.PreflightWithExclusiveLock(ctx, opts, lock, lockErr)
 	if err != nil {
+		progress.Finish(err)
 		return refuseTyped(stderr, err)
 	}
 	output := runOutput{Preflight: &report}
 	if !report.Ready {
+		progress.Finish(ErrBlocked)
 		writeRunOutput(stdout, *asJSON, output)
 		return ErrBlocked
 	}
-	// The 1.x source is documented read-only for this command, so its fence is
-	// taken through a read-only descriptor: the same exclusive marker, the same
-	// exclusion of cooperating writers, but the source volume is never opened
-	// for writing and a stopped source preserved on a read-only mount still
-	// proves exclusivity.
-	sourceDBPath := upgradeservice.SourceDatabasePath(legacyRoot)
-	lock, err := processlock.AcquireExistingReadOnly(sourceDBPath)
-	if err != nil {
-		// Only a held marker means the 1.x Manager is still running. A permission,
-		// invalid, read-only or unsupported-filesystem failure is classified so the
-		// operator reads the real condition instead of "stop the server".
-		return upgradeservice.ClassifySourceLockError(err, upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceBusy), upgradeservice.LockErrorDiagnostic{
-			Component: "cli",
-			Stage:     "copy_in",
-			Action:    "run",
-			LockOp:    "acquire_source_ro",
-			LockPath:  upgradeservice.LockFilePath(sourceDBPath),
-			Target:    "source",
-		})
+	if afterRunPreflight != nil {
+		afterRunPreflight()
 	}
-	defer func() { _ = lock.Close() }()
 	// The copy-in is this step's first write to the target, so the ownership
 	// guard arms here — after the flags parsed, after the preflight refused a
 	// blocked source, and after the source fence proved the source stopped — and
@@ -714,28 +720,20 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) (er
 		return err
 	}
 	defer deferOwnershipRepair(&err, stderr, guard)
-	result, err := upgradeservice.CopyIn(ctx, upgradeservice.Options{
-		LegacyRoot:      legacyRoot,
-		CPADir:          strings.TrimSpace(*cpaDir),
-		DeclaredVersion: declaredVersion,
-		TargetRoot:      targetRoot,
-		BundleDir:       bundleDir,
-		ScratchDir:      *scratchDir,
-		Lock:            lock,
-		HistoryMode:     historyMode,
-		HotWindow:       hotWindow,
-		HotWindowSet:    hotWindowSet,
-	})
+	opts.Lock = lock
+	opts.PreflightEvidence = evidence
+	result, err := upgradeservice.CopyIn(ctx, opts)
 	if err != nil {
+		progress.Finish(err)
 		return refuseTyped(stderr, err)
 	}
+	progress.Finish(nil)
 	output.Result = &result
 	// The run stops at the copy-in by contract: reconciliation is a separate,
 	// authorized step, so the exact command to continue is printed rather than
 	// executed.
 	output.Next = nextReconcileCommand(legacyRoot, targetRoot, bundleDir, strings.TrimSpace(*sourceVersion), bundleOverride != "", strings.TrimSpace(*cpaDir))
-	writeRunOutput(stdout, *asJSON, output)
-	return nil
+	return writeRunOutput(stdout, *asJSON, output)
 }
 
 func resolveOptionalBundleFlag(bundleFlag, backupFlag string) (string, error) {
@@ -781,8 +779,8 @@ func canonicalBundleFlagPath(raw string) (string, error) {
 	}
 }
 
-// runReconcile compares the copied-in store with the stopped 1.x source. The
-// preflight gate runs first, so a blocked source is never compared. A
+// runReconcile compares the copied-in store with the stopped 1.x source under
+// both locks. The service reports targeted admission in the preflight shape. A
 // disagreement writes the report and exits 1: nothing was marked, and the
 // report names every day that needs an explicit acknowledgement.
 func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) (err error) {
@@ -794,7 +792,7 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	target := flags.String("target", "", "v2 data directory; defaults to the Manager data directory")
 	bundle := flags.String("bundle", "", "backup destination of the recorded copy-in; defaults to <target>/upgrade-backup")
 	backup := flags.String("backup", "", "alias for --bundle: backup destination of the recorded copy-in")
-	scratchDir := flags.String("scratch-dir", "", "directory for the transient preflight and reconciliation copies; defaults to the OS temporary directory")
+	scratchDir := flags.String("scratch-dir", "", "directory for transient reconciliation copies; defaults to the OS temporary directory")
 	asJSON := flags.Bool("json", false, "print the preflight report and the reconciliation as JSON")
 	acknowledgeParityGaps := flags.Bool("acknowledge-parity-gaps", false,
 		"accept the days the parity check reports as lost before v1.14.6 when nothing else disagrees on them; "+
@@ -836,50 +834,39 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		bundleDir = upgradeservice.DefaultBundleDirectory(targetRoot)
 	}
 	// The 1.x source is a read-only input, so a target or backup destination
-	// that contains it, or sits inside it, is refused here: before the preflight
-	// probe, before either fence, and before anything can create a directory or
-	// a lock marker below the source. A fence takes a target that does not exist
-	// by creating it, which would write into the tree this step promises not to
-	// change and would make the next run refuse with upgrade_source_changed.
+	// that contains it, or sits inside it, is refused before either fence can
+	// create a directory or lock marker below the source. A fence can create an
+	// absent target, which would change the source fingerprint on the next run.
 	if err := upgradeservice.RefuseOverlappingRoots(legacyRoot, targetRoot, bundleDir); err != nil {
 		return fmt.Errorf("%w: %v", ErrUsage, err)
 	}
 	var output reconcileOutput
-	// Every refusal below still prints the report with its typed code, so a
-	// script reads the code and a person reads what to do next.
+	// Every admission refusal includes a non-ready preflight object, including
+	// failures that happen before the service can inspect either store.
 	fail := func(err error) error {
+		if output.Preflight == nil {
+			output.Preflight = &upgradeservice.Report{
+				SourceKind: upgradeservice.SourceKindUnknown, SourceVersion: upgradeservice.VersionUnknown,
+				Checks: []upgradeservice.Check{}, MissingTables: []string{}, Blocked: []string{},
+				ParityGaps: upgradeservice.ParityGaps{AffectedDates: []string{}},
+			}
+		}
 		if code, ok := upgradeservice.UpgradeErrorCodeOf(err); ok {
 			output.ErrorCode = string(code)
+			if !output.Preflight.Ready && !slices.Contains(output.Preflight.Blocked, string(code)) {
+				output.Preflight.Blocked = append(output.Preflight.Blocked, string(code))
+			}
 		}
 		output.Error = err.Error()
 		writeReconcileOutput(stdout, *asJSON, output)
 		return err
 	}
-	if err := upgradeservice.RequireActionStageWithBackup(ctx, upgradeservice.TargetDatabasePath(targetRoot), *scratchDir, legacyRoot, bundleDir, "reconcile", nil); err != nil {
+	progress := startUpgradeProgress(stderr, "reconcile")
+	defer func() { progress.Finish(err) }()
+	progress.ReportStage(upgradeservice.StageReconcilePrepare)
+	targetDBPath := upgradeservice.TargetDatabasePath(targetRoot)
+	if err := upgradeservice.RequireReconcileTargetPresent(targetDBPath); err != nil {
 		return fail(err)
-	}
-	reconcileHistoryMode, err := reconcilePreflightHistoryMode(ctx, targetRoot, *scratchDir)
-	if err != nil {
-		return fail(err)
-	}
-	report, err := upgradeservice.Preflight(ctx, upgradeservice.Options{
-		LegacyRoot:           legacyRoot,
-		CPADir:               strings.TrimSpace(*cpaDir),
-		DeclaredVersion:      strings.TrimSpace(*sourceVersion),
-		TargetDir:            targetRoot,
-		BundleDir:            bundleDir,
-		ScratchDir:           *scratchDir,
-		AvailableBytes:       availableBytesForCLI,
-		HistoryMode:          reconcileHistoryMode,
-		ReconcileTargetReady: true,
-	})
-	if err != nil {
-		return err
-	}
-	output.Preflight = &report
-	if !report.Ready {
-		writeReconcileOutput(stdout, *asJSON, output)
-		return ErrBlocked
 	}
 	// The step reads a stopped 1.x source and writes the v2 store, so it holds
 	// both fences for the whole run, exactly as the copy-in holds the source one:
@@ -902,7 +889,6 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}))
 	}
 	defer func() { _ = sourceLock.Close() }()
-	targetDBPath := upgradeservice.TargetDatabasePath(targetRoot)
 	targetLock, err := processlock.Acquire(targetDBPath)
 	if err != nil {
 		return fail(upgradeservice.ClassifyTargetLockError(err, upgradeservice.UpgradeErrorTargetLocked, upgradeservice.LockErrorDiagnostic{
@@ -922,24 +908,30 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return fail(err)
 	}
 	defer deferOwnershipRepair(&err, stderr, guard)
-	reconcileReport, err := upgradeservice.Reconcile(ctx, upgradeservice.Options{
+	admission, reconcileReport, err := upgradeservice.ReconcileWithAdmission(ctx, upgradeservice.Options{
 		LegacyRoot:            legacyRoot,
 		CPADir:                strings.TrimSpace(*cpaDir),
 		DeclaredVersion:       strings.TrimSpace(*sourceVersion),
 		TargetRoot:            targetRoot,
 		BundleDir:             bundleDir,
 		ScratchDir:            *scratchDir,
+		AvailableBytes:        availableBytesForCLI,
 		Lock:                  sourceLock,
 		TargetLock:            targetLock,
 		Acknowledged:          acknowledged,
 		AcknowledgeParityGaps: *acknowledgeParityGaps,
+		Progress:              progress.Reporter(),
 	})
-	output.Report = &reconcileReport
+	output.Preflight = &admission
+	if admission.Ready {
+		output.Report = &reconcileReport
+	}
 	if err != nil {
+		progress.Finish(err)
 		return fail(err)
 	}
-	writeReconcileOutput(stdout, *asJSON, output)
-	return nil
+	progress.Finish(nil)
+	return writeReconcileOutput(stdout, *asJSON, output)
 }
 
 type runOutput struct {
@@ -1006,10 +998,9 @@ type reconcileOutput struct {
 	ErrorCode string                          `json:"errorCode,omitempty"`
 }
 
-func writeReconcileOutput(w io.Writer, asJSON bool, output reconcileOutput) {
+func writeReconcileOutput(w io.Writer, asJSON bool, output reconcileOutput) error {
 	if asJSON {
-		_ = json.NewEncoder(w).Encode(output)
-		return
+		return json.NewEncoder(w).Encode(output)
 	}
 	if output.Preflight != nil {
 		writePreflightSummary(w, *output.Preflight)
@@ -1020,6 +1011,7 @@ func writeReconcileOutput(w io.Writer, asJSON bool, output reconcileOutput) {
 	if output.Error != "" {
 		_, _ = fmt.Fprintf(w, "reconcile error: %s\n", output.Error)
 	}
+	return nil
 }
 
 func writeReconcileSummary(w io.Writer, report upgradeservice.ReconcileReport) {
@@ -1064,10 +1056,9 @@ func writeReconcileSummary(w io.Writer, report upgradeservice.ReconcileReport) {
 	}
 }
 
-func writeRunOutput(w io.Writer, asJSON bool, output runOutput) {
+func writeRunOutput(w io.Writer, asJSON bool, output runOutput) error {
 	if asJSON {
-		_ = json.NewEncoder(w).Encode(output)
-		return
+		return json.NewEncoder(w).Encode(output)
 	}
 	if output.Preflight != nil {
 		writePreflightSummary(w, *output.Preflight)
@@ -1076,7 +1067,7 @@ func writeRunOutput(w io.Writer, asJSON bool, output runOutput) {
 		_, _ = fmt.Fprintln(w, "operation already past the copy-in; nothing was changed:")
 		_, _ = fmt.Fprintf(w, "  stage: %s\n", output.Operation.Stage)
 		_, _ = fmt.Fprintf(w, "  domains done: %s\n", strings.Join(output.Operation.DomainsDone, ","))
-		return
+		return nil
 	}
 	if output.Result == nil {
 		if output.Next != "" {
@@ -1086,7 +1077,7 @@ func writeRunOutput(w io.Writer, asJSON bool, output runOutput) {
 				_, _ = fmt.Fprintf(w, "  %s\n", output.NextNote)
 			}
 		}
-		return
+		return nil
 	}
 	result := output.Result
 	_, _ = fmt.Fprintln(w, "copy-in:")
@@ -1110,6 +1101,7 @@ func writeRunOutput(w io.Writer, asJSON bool, output runOutput) {
 			_, _ = fmt.Fprintf(w, "  %s\n", output.NextNote)
 		}
 	}
+	return nil
 }
 
 // resolveTargetRoot resolves the v2 data root of `upgrade run`.
@@ -1275,25 +1267,4 @@ func parseHotWindowFlag(raw string, explicitlySet bool) (time.Duration, bool, er
 		return 0, false, fmt.Errorf("%w: invalid --hot-window %q", ErrUsage, raw)
 	}
 	return duration, true, nil
-}
-
-func reconcilePreflightHistoryMode(ctx context.Context, targetRoot, scratchDir string) (model.UpgradeHistoryMode, error) {
-	targetDBPath := upgradeservice.TargetDatabasePath(targetRoot)
-	if _, err := os.Lstat(targetDBPath); err != nil {
-		if os.IsNotExist(err) {
-			return model.UpgradeHistoryModeFull, nil
-		}
-		return "", err
-	}
-	_, found, err := upgradeservice.ReadBackfillFromSnapshot(ctx, targetDBPath, scratchDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return model.UpgradeHistoryModeFull, nil
-		}
-		return "", err
-	}
-	if found {
-		return model.UpgradeHistoryModeDeferred, nil
-	}
-	return model.UpgradeHistoryModeFull, nil
 }

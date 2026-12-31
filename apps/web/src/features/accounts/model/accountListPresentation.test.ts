@@ -36,6 +36,7 @@ const makeRow = (overrides: AccountRowOverrides = {}): AccountRow => {
     createdAtMs: null,
     updatedAtMs: null,
     authenticationAtMs: 0,
+    availabilityBoundaryAtMs: 0,
     rawCredentialStatusSuperseded: false,
     quota: {
       status: 'ok',
@@ -230,7 +231,7 @@ describe('accountListPresentation', () => {
   });
 
   it('does not surface a pre-reauth success request as available', () => {
-    const row = makeRow({ authenticationAtMs: 2_000 });
+    const row = makeRow({ authenticationAtMs: 2_000, availabilityBoundaryAtMs: 2_000 });
 
     expect(
       buildAccountListItem(row, {
@@ -1119,6 +1120,7 @@ describe('accountListPresentation', () => {
     const item = buildAccountListItem(
       makeRow({
         authenticationAtMs: 2_000,
+        availabilityBoundaryAtMs: 2_000,
         quota: {
           status: 'ok',
           remainingPercent: 70,
@@ -1136,6 +1138,7 @@ describe('accountListPresentation', () => {
     const item = buildAccountListItem(
       makeRow({
         authenticationAtMs: 2_000,
+        availabilityBoundaryAtMs: 2_000,
         quota: {
           status: 'unknown',
           remainingPercent: null,
@@ -1861,5 +1864,450 @@ describe('accountListPresentation', () => {
       })
     );
     expect(manuallyDisabledExhausted.health.status).toBe('disabled');
+  });
+
+  it('keeps active request and header-quota accounts available when dated auth proof is newer than request start', () => {
+    const requestStartMs = Date.parse('2026-12-31T04:08:50.426Z');
+    const inferenceVerifiedMs = Date.parse('2026-12-31T04:08:52.000Z');
+    const lastRefreshMs = Date.parse('2026-12-29T23:56:35.000Z');
+
+    const item = buildAccountListItem(
+      makeRow({
+        authenticationAtMs: inferenceVerifiedMs,
+        availabilityBoundaryAtMs: lastRefreshMs,
+        quota: {
+          status: 'ok',
+          remainingPercent: 97,
+          usedPercent: 3,
+          resetLabel: '5d',
+          resetAtMs: Date.parse('2027-01-06T02:00:50.000Z'),
+          resetAccuracy: 'exact',
+          planType: 'pro',
+          source: 'observed-header',
+          observedAtMs: requestStartMs,
+          observedQuotaAtMs: requestStartMs,
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'weekly',
+            label: 'Weekly',
+            kind: 'weekly',
+            remainingPercent: 97,
+            usedPercent: 3,
+            resetLabel: '5d',
+            resetAtMs: Date.parse('2027-01-06T02:00:50.000Z'),
+            resetAccuracy: 'exact',
+            modelScope: CODEX_MAIN_SCOPE,
+          },
+        ],
+        requestEvidence: {
+          latestRequest: { timestamp_ms: requestStartMs, failed: false },
+          recentRequests: [{ timestamp_ms: requestStartMs, failed: false }],
+        },
+      }
+    );
+
+    expect(item.health).toMatchObject({
+      status: 'available',
+      observedAtMs: requestStartMs,
+    });
+  });
+
+  it('distinguishes fresh active persisted windows from stale or pre-boundary windows when row quota is unknown', () => {
+    const observedAtMs = Date.parse('2026-12-31T04:10:00Z');
+    const boundaryBeforeMs = Date.parse('2026-12-30T00:00:00Z');
+    const boundaryAfterMs = Date.parse('2026-12-31T05:00:00Z');
+    const unknownQuota = {
+      status: 'unknown' as const,
+      remainingPercent: null,
+      usedPercent: null,
+      resetLabel: '-',
+      resetAtMs: null,
+      resetAccuracy: 'unknown' as const,
+      planType: null,
+      source: 'none' as const,
+    };
+
+    const staleItem = buildAccountListItem(
+      makeRow({
+        authenticationAtMs: observedAtMs,
+        availabilityBoundaryAtMs: 0,
+        quota: unknownQuota,
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'five-hour',
+            label: '5h',
+            kind: 'five_hour',
+            remainingPercent: 100,
+            usedPercent: 0,
+            resetLabel: '-',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            modelScope: CODEX_MAIN_SCOPE,
+            observedAtMs,
+            stale: true,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+    expect(staleItem.health.status).toBe('raw');
+
+    const freshItem = buildAccountListItem(
+      makeRow({
+        authenticationAtMs: 0,
+        availabilityBoundaryAtMs: 0,
+        quota: unknownQuota,
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'weekly',
+            label: 'Weekly',
+            kind: 'weekly',
+            remainingPercent: 90,
+            usedPercent: 10,
+            resetLabel: '5d',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            modelScope: CODEX_MAIN_SCOPE,
+            observationSource: 'response_header',
+            observedAtMs,
+            quotaProgressObservedAtMs: observedAtMs,
+            stale: false,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+    expect(freshItem.health).toMatchObject({
+      status: 'available',
+      basisLabelKey: 'accounts.quota_source_observed_header',
+      observedAtMs,
+    });
+
+    const freshAfterBoundaryItem = buildAccountListItem(
+      makeRow({
+        authenticationAtMs: boundaryBeforeMs,
+        availabilityBoundaryAtMs: boundaryBeforeMs,
+        quota: unknownQuota,
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'weekly',
+            label: 'Weekly',
+            kind: 'weekly',
+            remainingPercent: 90,
+            usedPercent: 10,
+            resetLabel: '5d',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            modelScope: CODEX_MAIN_SCOPE,
+            observedAtMs,
+            stale: false,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+    expect(freshAfterBoundaryItem.health).toMatchObject({
+      status: 'available',
+      observedAtMs,
+    });
+
+    const freshBeforeBoundaryItem = buildAccountListItem(
+      makeRow({
+        authenticationAtMs: boundaryAfterMs,
+        availabilityBoundaryAtMs: boundaryAfterMs,
+        quota: unknownQuota,
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'weekly',
+            label: 'Weekly',
+            kind: 'weekly',
+            remainingPercent: 90,
+            usedPercent: 10,
+            resetLabel: '5d',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            modelScope: CODEX_MAIN_SCOPE,
+            observedAtMs,
+            stale: false,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+    expect(freshBeforeBoundaryItem.health.status).toBe('raw');
+
+    const mixedProvenanceMergedWindow = buildAccountListItem(
+      makeRow({
+        authenticationAtMs: boundaryAfterMs,
+        availabilityBoundaryAtMs: boundaryAfterMs,
+        quota: unknownQuota,
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'weekly',
+            label: 'Weekly',
+            kind: 'weekly',
+            remainingPercent: 90,
+            usedPercent: 10,
+            resetLabel: '5d',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            modelScope: CODEX_MAIN_SCOPE,
+            observationSource: 'response_header',
+            observedAtMs: boundaryAfterMs + 60_000,
+            quotaProgressObservedAtMs: observedAtMs,
+            stale: false,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+    expect(mixedProvenanceMergedWindow.health.status).toBe('raw');
+
+    const mixedWindowPreBoundaryAndMetadataOnly = buildAccountListItem(
+      makeRow({
+        authenticationAtMs: boundaryAfterMs,
+        availabilityBoundaryAtMs: boundaryAfterMs,
+        quota: unknownQuota,
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'weekly',
+            label: 'Weekly',
+            kind: 'weekly',
+            remainingPercent: 90,
+            usedPercent: 10,
+            resetLabel: '5d',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            modelScope: CODEX_MAIN_SCOPE,
+            observationSource: 'response_header',
+            observedAtMs,
+            quotaProgressObservedAtMs: observedAtMs,
+            stale: false,
+            availability: 'active',
+          },
+          {
+            key: 'five-hour',
+            label: '5h',
+            kind: 'five_hour',
+            remainingPercent: null,
+            usedPercent: null,
+            resetLabel: '3h',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            modelScope: CODEX_MAIN_SCOPE,
+            observationSource: 'response_header',
+            observedAtMs: boundaryAfterMs + 60_000,
+            quotaProgressObservedAtMs: null,
+            stale: false,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+    expect(mixedWindowPreBoundaryAndMetadataOnly.health.status).toBe('raw');
+  });
+
+  it('does not let stale or inactive zero-remaining windows trigger exhaustion or veto fresh windows', () => {
+    const staleAtMs = Date.parse('2026-12-30T04:00:00Z');
+    const freshAtMs = Date.parse('2026-12-31T04:10:00Z');
+    const unknownQuota = {
+      status: 'unknown' as const,
+      remainingPercent: null,
+      usedPercent: null,
+      resetLabel: '-',
+      resetAtMs: null,
+      resetAccuracy: 'unknown' as const,
+      planType: null,
+      source: 'none' as const,
+    };
+
+    const mixedStaleZeroAndFresh = buildAccountListItem(
+      makeRow({
+        authenticationAtMs: 0,
+        availabilityBoundaryAtMs: 0,
+        quota: unknownQuota,
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'five-hour',
+            label: '5h',
+            kind: 'five_hour',
+            remainingPercent: 0,
+            usedPercent: 100,
+            resetLabel: '-',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            modelScope: CODEX_MAIN_SCOPE,
+            observationSource: 'response_header',
+            observedAtMs: staleAtMs,
+            quotaProgressObservedAtMs: staleAtMs,
+            stale: true,
+            availability: 'active',
+          },
+          {
+            key: 'weekly',
+            label: 'Weekly',
+            kind: 'weekly',
+            remainingPercent: 90,
+            usedPercent: 10,
+            resetLabel: '5d',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            modelScope: CODEX_MAIN_SCOPE,
+            observationSource: 'response_header',
+            observedAtMs: freshAtMs,
+            quotaProgressObservedAtMs: freshAtMs,
+            stale: false,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+    expect(mixedStaleZeroAndFresh.health).toMatchObject({
+      status: 'available',
+      observedAtMs: freshAtMs,
+    });
+
+    const antigravityAllStaleMixed = buildAccountListItem(
+      makeRow({
+        provider: 'antigravity',
+        authenticationAtMs: 0,
+        availabilityBoundaryAtMs: 0,
+        quota: unknownQuota,
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'gemini:5h',
+            label: '5h',
+            kind: 'five_hour',
+            groupLabel: 'Gemini Models',
+            remainingPercent: 0,
+            usedPercent: 100,
+            resetLabel: '-',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            observationSource: 'api_query',
+            observedAtMs: staleAtMs,
+            quotaProgressObservedAtMs: staleAtMs,
+            stale: true,
+            availability: 'active',
+          },
+          {
+            key: 'claude:5h',
+            label: '5h',
+            kind: 'five_hour',
+            groupLabel: 'Claude Models',
+            remainingPercent: 80,
+            usedPercent: 20,
+            resetLabel: '-',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            observationSource: 'api_query',
+            observedAtMs: staleAtMs,
+            quotaProgressObservedAtMs: staleAtMs,
+            stale: true,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+    expect(antigravityAllStaleMixed.health.status).toBe('raw');
+
+    const boundaryMs = Date.parse('2026-12-31T05:00:00Z');
+    const remainingOnlyMetadataRevival = buildAccountListItem(
+      makeRow({
+        provider: 'kimi',
+        authenticationAtMs: boundaryMs,
+        availabilityBoundaryAtMs: boundaryMs,
+        quota: unknownQuota,
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'weekly',
+            label: 'Weekly',
+            kind: 'weekly',
+            remainingPercent: 80,
+            usedPercent: null,
+            resetLabel: '5d',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            observationSource: 'api_query',
+            observedAtMs: boundaryMs + 60_000,
+            quotaProgressObservedAtMs: null,
+            stale: false,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+    expect(remainingOnlyMetadataRevival.health.status).toBe('raw');
+
+    // Older exhausted row summary must not veto recovery when newer active windows restore positive quota
+    const t1 = Date.parse('2026-12-31T04:00:00Z');
+    const t2 = Date.parse('2026-12-31T05:00:00Z');
+    const recoveredFromStaleExhaustedRow = buildAccountListItem(
+      makeRow({
+        provider: 'kimi',
+        authenticationAtMs: 0,
+        availabilityBoundaryAtMs: 0,
+        quota: {
+          status: 'exhausted',
+          remainingPercent: 0,
+          usedPercent: 100,
+          resetLabel: '1h',
+          resetAtMs: null,
+          resetAccuracy: 'exact',
+          planType: null,
+          source: 'cache',
+          fetchedAtMs: t1,
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'weekly',
+            label: 'Weekly',
+            kind: 'weekly',
+            remainingPercent: 80,
+            usedPercent: 20,
+            resetLabel: '5d',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            observationSource: 'api_query',
+            observedAtMs: t2,
+            quotaObservedAtMs: t2,
+            quotaProgressObservedAtMs: t2,
+            stale: false,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+    expect(recoveredFromStaleExhaustedRow.health).toMatchObject({
+      status: 'available',
+      observedAtMs: t2,
+    });
+    expect(recoveredFromStaleExhaustedRow.quota).toMatchObject({
+      remainingPercent: 80,
+      statusLabelKey: 'accounts.quota_status_ok',
+    });
   });
 });

@@ -19,7 +19,7 @@ import (
 // External checkpoint here would publish a channel decision to an installation
 // whose update story this lane does not define.
 func (a *freshApplication) updateChannel(w http.ResponseWriter, r *http.Request, op bootstrap.FreshOperation) {
-	if !op.GatewayPending || op.Strategy.Strategy != "" && op.Strategy.Strategy != bootstrap.NewManaged {
+	if a.cfg.IsLinuxUserExternal() || !op.GatewayPending || op.Strategy.Strategy != "" && op.Strategy.Strategy != bootstrap.NewManaged {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}

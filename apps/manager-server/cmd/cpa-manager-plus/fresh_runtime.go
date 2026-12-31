@@ -1208,7 +1208,7 @@ func (a *freshApplication) runtimeModeFor(op bootstrap.FreshOperation) model.Run
 	if a == nil {
 		return ""
 	}
-	if isCommittedExternalStrategy(op.Strategy) {
+	if a.cfg.IsLinuxUserExternal() || isCommittedExternalStrategy(op.Strategy) {
 		return model.RuntimeModeExternal
 	}
 	return model.RuntimeModeEmbedded
