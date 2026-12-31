@@ -148,6 +148,7 @@
   position: absolute;
   inset: 0;
   pointer-events: none;
+  z-index: 2;
 }
 
 .shardAnchor {
@@ -624,8 +625,8 @@
 
 .overtureHexCoreBtn {
   position: relative;
-  width: 116px;
-  height: 128px;
+  width: 124px;
+  height: 136px;
   border: 0;
   background: transparent;
   padding: 0;
@@ -633,20 +634,20 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  margin-bottom: 4px;
+  margin-bottom: 2px;
   transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
 
   &:hover:not(:disabled) {
-    transform: scale(1.05);
+    transform: scale(1.06);
 
     .overtureCoreHexInner {
-      opacity: 0.92;
-      transform: scale(1.05);
+      opacity: 0.96;
+      transform: scale(1.06) rotate(4deg);
     }
 
     .overtureCoreHexOuter {
-      opacity: 0.76;
-      transform: scale(1.09);
+      opacity: 0.84;
+      transform: scale(1.1) rotate(-6deg);
     }
   }
 
@@ -663,7 +664,7 @@
 
 .overtureCoreAura {
   position: absolute;
-  inset: 14px;
+  inset: 4px;
   border-radius: 50%;
   background: var(--story-core-aura);
   pointer-events: none;
@@ -671,39 +672,52 @@
 
 .overtureCoreHexOuter {
   position: absolute;
-  width: 106px;
-  height: 120px;
+  width: 114px;
+  height: 128px;
   pointer-events: none;
   animation: hexOuterPulse 4.6s ease-in-out infinite;
-  transition: opacity 260ms ease, transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 260ms ease, transform 360ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .overtureCoreHexInner {
   position: absolute;
-  width: 76px;
-  height: 86px;
+  width: 82px;
+  height: 92px;
   pointer-events: none;
   animation: hexCoreBreathe 3.8s ease-in-out infinite;
-  transition: opacity 260ms ease, transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 260ms ease, transform 360ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .overtureCoreLogo {
   position: relative;
   z-index: 2;
-  width: 48px;
-  height: 54px;
+  width: 50px;
+  height: 56px;
   object-fit: contain;
   display: block;
+}
+
+.cpampHeroEyebrowRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.cpampHeroWing {
+  width: 24px;
+  height: 1px;
+  background: var(--story-filament-line);
+  opacity: 0.65;
 }
 
 .cpampHeroEyebrow {
   margin: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11.5px;
-  font-weight: 400;
-  letter-spacing: 0.3em;
+  font-weight: 500;
+  letter-spacing: 0.28em;
   text-transform: uppercase;
-  color: var(--story-ink-muted);
+  color: var(--story-ink-secondary);
   -webkit-font-smoothing: antialiased;
 }
 
@@ -863,6 +877,7 @@
     letter-spacing: 0.2em;
   }
 
+
   .shardOrbitLayer {
     position: relative;
     inset: auto;
@@ -919,11 +934,13 @@
     }
   }
 
-  .brandMedallion {
+  .brandMedallion,
+  .brandMedallion[data-drift='b'],
+  .brandMedallion[data-drift='c'] {
     animation-name: shardCueIn;
     animation-duration: 520ms;
     animation-iteration-count: 1;
-    gap: 4px;
+    gap: 5px;
     padding: 0;
   }
 
@@ -951,10 +968,12 @@
     font-size: 11px;
   }
 
-  .shardCard {
+  .shardCard,
+  .shardCard[data-drift='b'],
+  .shardCard[data-drift='c'] {
     width: 100%;
     max-width: none;
-    padding: 8px 10px;
+    padding: 9px 10px;
     gap: 8px;
     animation-name: shardCueIn;
     animation-duration: 520ms;

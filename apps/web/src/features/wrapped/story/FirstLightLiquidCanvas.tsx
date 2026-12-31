@@ -835,5 +835,10 @@ export function FirstLightLiquidCanvas({
     };
   }, [handoffPeakRef, reducedMotion, replayNonce, timeline]);
 
-  return <canvas ref={canvasRef} className={className} aria-hidden="true" />;
+  return     <canvas
+      ref={canvasRef}
+      data-first-light-canvas="true"
+      className={className}
+      aria-hidden="true"
+    />;
 }

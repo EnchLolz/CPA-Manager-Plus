@@ -549,11 +549,93 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     horizonMesh.position.y = -3.1;
     scene3d.add(horizonMesh);
 
-    const overtureWaveGeo = track(new THREE.PlaneGeometry(2.2, 2.2));
-    const overtureWaveMat = track(createShockwaveRingMaterial(0x2580ff));
-    const overtureWave = new THREE.Mesh(overtureWaveGeo, overtureWaveMat);
-    overtureWave.visible = false;
-    scene3d.add(overtureWave);
+    // =========================================================================
+    // ACT 00 · OVERTURE — MINIMAL CELESTIAL COMPASS (Bookend to Act 07/08 Crest)
+    // Restrained outer 72-tick compass + whisper-thin inner dashed hairline ring
+    // =========================================================================
+    const overtureAstrolabeGroup = new THREE.Group();
+    scene3d.add(overtureAstrolabeGroup);
+
+    // Subtle 72-tick astronomical compass ring framing Act 00 constellation
+    const ovCompassVerts: number[] = [];
+    for (let i = 0; i < 72; i += 1) {
+      const a = (i / 72) * Math.PI * 2;
+      const major = i % 6 === 0;
+      const r0 = 4.02;
+      const r1 = major ? 4.18 : 4.08;
+      ovCompassVerts.push(Math.cos(a) * r0, Math.sin(a) * r0, -0.45, Math.cos(a) * r1, Math.sin(a) * r1, -0.45);
+    }
+    const ovCompassGeo = track(new THREE.BufferGeometry());
+    ovCompassGeo.setAttribute('position', new THREE.Float32BufferAttribute(ovCompassVerts, 3));
+    const ovCompassMat = track(
+      new THREE.LineBasicMaterial({
+        color: 0x93c5fd,
+        transparent: true,
+        opacity: 0.18,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    const ovCompassTicks = new THREE.LineSegments(ovCompassGeo, ovCompassMat);
+    overtureAstrolabeGroup.add(ovCompassTicks);
+
+    // Whisper-thin outer celestial hairline circle
+    const ovRingPts: THREE.Vector3[] = [];
+    for (let i = 0; i <= 96; i += 1) {
+      const a = (i / 96) * Math.PI * 2;
+      ovRingPts.push(new THREE.Vector3(Math.cos(a) * 4.02, Math.sin(a) * 4.02, -0.45));
+    }
+    const ovHairRingGeo = track(new THREE.BufferGeometry().setFromPoints(ovRingPts));
+    const ovHairRingMat = track(
+      new THREE.LineBasicMaterial({
+        color: 0x60a5fa,
+        transparent: true,
+        opacity: 0.12,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    overtureAstrolabeGroup.add(new THREE.Line(ovHairRingGeo, ovHairRingMat));
+
+    // Ultra-subtle inner dashed hairline ring seated cleanly in the quiet gap between title & medallions
+    const ovInnerDashVerts: number[] = [];
+    const innerDashCount = 48;
+    const innerR = 2.08;
+    for (let i = 0; i < innerDashCount; i += 1) {
+      const a0 = (i / innerDashCount) * Math.PI * 2;
+      const a1 = ((i + 0.42) / innerDashCount) * Math.PI * 2;
+      ovInnerDashVerts.push(
+        Math.cos(a0) * innerR,
+        Math.sin(a0) * innerR,
+        -0.45,
+        Math.cos(a1) * innerR,
+        Math.sin(a1) * innerR,
+        -0.45
+      );
+    }
+    const ovInnerDashGeo = track(new THREE.BufferGeometry());
+    ovInnerDashGeo.setAttribute('position', new THREE.Float32BufferAttribute(ovInnerDashVerts, 3));
+    const ovInnerDashMat = track(
+      new THREE.LineBasicMaterial({
+        color: 0x93c5fd,
+        transparent: true,
+        opacity: 0.09,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    const ovInnerDashRing = new THREE.LineSegments(ovInnerDashGeo, ovInnerDashMat);
+    overtureAstrolabeGroup.add(ovInnerDashRing);
+
+    // Convergence star-core that ignites as the Act 00 compass collapses into Act 01's exact opening star (50vw, 34vh)
+    const ovConvSparkGeo = track(new THREE.PlaneGeometry(0.68, 0.68));
+    const ovConvSparkMat = track(createSilkCrestFlareMaterial(0x7dd3fc, 0xf8fafc));
+    ovConvSparkMat.uniforms.uOpacity.value = 0;
+    const ovConvSpark = new THREE.Mesh(ovConvSparkGeo, ovConvSparkMat);
+    ovConvSpark.visible = false;
+    scene3d.add(ovConvSpark);
+    const ovRayTarget = new THREE.Vector3();
+    const ovRayDir = new THREE.Vector3();
 
     // =========================================================================
     // ACT 00 / 07 / 08: THREE PURE VISUAL DIRECTIONS (NO COMPETING OVERLAYS!)
@@ -2082,7 +2164,6 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     let prevRevealed = Boolean(propsRef.current.guessedModel);
     let prevKeycapPress = 0;
     let lensWaveAge = 99;
-    let overtureBurstAge = 99;
     let sigCascadeAge = 99;
     let identityForgeAge = initScene === 'identity' ? 10 : 99;
     let identityReforgeAge = 99;
@@ -2141,6 +2222,9 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     theaterWashMat.uniforms.uSpotY.value = spotY;
     theaterWashMesh.visible = theaterWashAlpha > 0.004;
 
+    let overtureAstrolabeAlpha = initScene === 'overture' ? 1 : 0;
+    let ovLaunchStartMs = -1;
+    let ovFirstLightHandoffAge = 10;
     let coreAlpha = initScene === 'identity' || initScene === 'after_enter' ? 1 : 0;
     let prismDirAlpha = initDir === 'prism' ? 1 : 0;
     let orbitalDirAlpha = initDir === 'orbital' ? 1 : 0;
@@ -2241,6 +2325,10 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           if (!isCalmHandoff) {
             warpPulse = Math.min(0.85, warpPulse + 0.48);
             lensWaveAge = 0;
+          }
+          if (cur.scene === 'first_light' && prevScene === 'overture') {
+            ovFirstLightHandoffAge = 0;
+            ovLaunchStartMs = -1;
           }
           if (cur.scene === 'identity') {
             sigCascadeAge = 0;
@@ -2368,13 +2456,18 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       prevKeycapPress = cur.scene === 'overture' ? cur.keycapPress : 0;
 
       if (lensWaveAge < 3.0) lensWaveAge += rawDt;
-      if (overtureBurstAge < 3.0) overtureBurstAge += rawDt;
       if (sigCascadeAge < 5.0) sigCascadeAge += rawDt;
       if (identityForgeAge < 6.0) identityForgeAge += rawDt;
       if (identityReforgeAge < 4.0) identityReforgeAge += rawDt;
       warpPulse *= Math.exp(-2.4 * rawDt);
 
       const targetCollapse = cur.scene === 'overture' ? cur.keycapPress : 0;
+      if (cur.scene === 'overture' && targetCollapse > 0.5) {
+        if (ovLaunchStartMs < 0) ovLaunchStartMs = now;
+      } else {
+        ovLaunchStartMs = -1;
+      }
+      if (ovFirstLightHandoffAge < 2.0) ovFirstLightHandoffAge += rawDt;
       collapseProgress +=
         (targetCollapse - collapseProgress) * (cur.reducedMotion ? 0.5 : 1 - Math.exp(-7.2 * rawDt));
 
@@ -2650,17 +2743,113 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         }
       }
 
-      if (overtureBurstAge < 1.5) {
-        const t = overtureBurstAge / 1.5;
-        const ease = 1 - Math.pow(1 - t, 3);
-        overtureWave.visible = true;
-        overtureWave.position.set(0, 0.1, 0);
-        overtureWave.lookAt(camera.position);
-        overtureWave.scale.setScalar(0.6 + ease * 11.2);
-        overtureWaveMat.uniforms.uOpacity.value = Math.pow(1 - t, 1.8) * 0.58;
-        overtureWaveMat.uniforms.uTime.value = elapsed;
+      // ACT 00 -> ACT 01 SEAMLESS CELESTIAL COMPASS COLLAPSE INTO OPENING STAR POINT (50vw, 34vh)
+      const isOvLaunching = cur.scene === 'overture' && ovLaunchStartMs >= 0 && !cur.reducedMotion;
+      const isOvHandoff = cur.scene === 'first_light' && ovFirstLightHandoffAge < 0.22 && !cur.reducedMotion;
+      const ovDockRaw = isOvLaunching ? THREE.MathUtils.clamp((now - ovLaunchStartMs) / 600, 0, 1) : 0;
+      // Smooth cubic ease-in-out for glide + steeper quintic shrink so the ring collapses squarely onto the star point
+      const ovGlideEase =
+        ovDockRaw < 0.5
+          ? 4 * ovDockRaw * ovDockRaw * ovDockRaw
+          : 1 - Math.pow(-2 * ovDockRaw + 2, 3) / 2;
+      const ovShrinkEase = Math.pow(ovDockRaw, 1.85);
+
+      const targetAstrolabeAlpha = cur.scene === 'overture' ? 1 : 0;
+      if (isOvLaunching) {
+        overtureAstrolabeAlpha = 1;
+      } else if (isOvHandoff) {
+        overtureAstrolabeAlpha = 0;
       } else {
-        overtureWave.visible = false;
+        overtureAstrolabeAlpha += (targetAstrolabeAlpha - overtureAstrolabeAlpha) * fadeDamp;
+      }
+
+      // Compute exact 3D world point on plane z = -0.35 projecting to Act 01's real opening star pixel
+      // (FirstLightLiquidCanvas coreX = 50vw, coreY = canvas.top + canvas.height * 0.34)
+      const needsOpeningStarPos = isOvLaunching || isOvHandoff;
+      if (needsOpeningStarPos) {
+        const hostRect = host.getBoundingClientRect();
+        let targetScreenY = hostRect.top + hostRect.height * 0.6;
+        const flCanvas = document.querySelector<HTMLElement>('[data-first-light-canvas="true"]');
+        if (flCanvas) {
+          const r = flCanvas.getBoundingClientRect();
+          if (r.height > 1) {
+            targetScreenY = r.top + r.height * 0.34;
+          }
+        } else {
+          const stageMain = document.querySelector<HTMLElement>('main');
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const stageBottom = stageMain ? stageMain.getBoundingClientRect().bottom : vh - 56;
+          const isNarrow = vw <= 640;
+          const padBottom = isNarrow ? 8 : Math.min(14, Math.max(6, vh * 0.015));
+          const axisTotal = 38;
+          const fieldH = isNarrow ? 224 : Math.min(360, Math.max(250, vh * 0.41));
+          const canvasBottom = stageBottom - padBottom - axisTotal;
+          targetScreenY = canvasBottom - fieldH * 0.66;
+        }
+        const targetNdcY =
+          hostRect.height > 0 ? 1 - ((targetScreenY - hostRect.top) / hostRect.height) * 2 : -0.2;
+        camera.updateMatrixWorld();
+        ovRayDir.set(0, targetNdcY, 0.5).unproject(camera).sub(camera.position);
+        const rayT = (-0.35 - camera.position.z) / (Math.abs(ovRayDir.z) < 1e-5 ? -1 : ovRayDir.z);
+        ovRayTarget.copy(camera.position).addScaledVector(ovRayDir, rayT);
+      }
+
+      overtureAstrolabeGroup.visible = overtureAstrolabeAlpha > 0.004 && !isOvHandoff;
+      if (overtureAstrolabeGroup.visible) {
+        const restScale = camera.aspect < 0.78 ? 0.56 : 0.86;
+        const restY = camera.aspect < 0.78 ? 1.12 : 0.02;
+        const astroScale = isOvLaunching
+          ? THREE.MathUtils.lerp(restScale, 0.012, ovShrinkEase)
+          : restScale * (1 + smoothAudio.bass * 0.018);
+        const posX = isOvLaunching ? THREE.MathUtils.lerp(0, ovRayTarget.x, ovGlideEase) : 0;
+        const posY = isOvLaunching ? THREE.MathUtils.lerp(restY, ovRayTarget.y, ovGlideEase) : restY;
+
+        overtureAstrolabeGroup.scale.setScalar(astroScale);
+        overtureAstrolabeGroup.position.set(posX, posY, -0.35);
+        overtureAstrolabeGroup.rotation.set(
+          smoothedPitch * 0.16 * (1 - ovGlideEase),
+          smoothedYaw * 0.22 * (1 - ovGlideEase),
+          0
+        );
+
+        const spinBoost = ovShrinkEase * 2.2;
+        ovCompassTicks.rotation.z = cur.reducedMotion ? 0 : -elapsed * 0.032 - spinBoost * 0.65;
+        ovInnerDashRing.rotation.z = cur.reducedMotion ? 0 : elapsed * 0.045 + spinBoost * 0.85;
+
+        // Brighten slightly as ring concentrates energy, then dissolve cleanly into the opening star core
+        const ringFocusBoost = isOvLaunching ? 1 + Math.sin(ovDockRaw * Math.PI) * 0.95 : 1;
+        const ringEndFade = isOvLaunching ? 1 - THREE.MathUtils.smoothstep(ovDockRaw, 0.84, 1.0) : 1;
+        const a = overtureAstrolabeAlpha * ringEndFade;
+        ovCompassMat.opacity = 0.18 * ringFocusBoost * a;
+        ovHairRingMat.opacity = 0.11 * ringFocusBoost * a;
+        ovInnerDashMat.opacity = 0.095 * ringFocusBoost * a;
+      }
+
+      // Converged star-core at (50vw, 34vh): ignites as the compass shrinks down and hands off cleanly to Act 01
+      if (isOvLaunching && ovDockRaw > 0.28) {
+        const sparkIn = THREE.MathUtils.smoothstep(ovDockRaw, 0.28, 0.96);
+        const restY = camera.aspect < 0.78 ? 1.12 : 0.02;
+        ovConvSpark.visible = true;
+        ovConvSpark.position.set(
+          THREE.MathUtils.lerp(0, ovRayTarget.x, ovGlideEase),
+          THREE.MathUtils.lerp(restY, ovRayTarget.y, ovGlideEase),
+          -0.32
+        );
+        ovConvSpark.lookAt(camera.position);
+        ovConvSpark.scale.setScalar(THREE.MathUtils.lerp(0.28, 1.05, sparkIn));
+        ovConvSparkMat.uniforms.uOpacity.value = sparkIn * 0.95;
+        ovConvSparkMat.uniforms.uPulse.value = 0.65 + sparkIn * 0.55;
+      } else if (isOvHandoff) {
+        const handoffFade = 1 - THREE.MathUtils.smoothstep(ovFirstLightHandoffAge, 0.02, 0.2);
+        ovConvSpark.visible = handoffFade > 0.01;
+        ovConvSpark.position.set(ovRayTarget.x, ovRayTarget.y, -0.32);
+        ovConvSpark.lookAt(camera.position);
+        ovConvSpark.scale.setScalar(THREE.MathUtils.lerp(1.05, 0.72, 1 - handoffFade));
+        ovConvSparkMat.uniforms.uOpacity.value = handoffFade * 0.92;
+        ovConvSparkMat.uniforms.uPulse.value = 1.0;
+      } else {
+        ovConvSpark.visible = false;
       }
 
       // -----------------------------------------------------------------------

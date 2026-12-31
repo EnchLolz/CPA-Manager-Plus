@@ -382,6 +382,10 @@ export default function AnnualStoryPage() {
   const goToScene = useCallback(
     (idx: number) => {
       const clamped = Math.max(0, Math.min(AFTER_ENTER_SCENES.length - 1, idx));
+      if (currentScene === 'overture' && clamped === 1 && !reducedMotion) {
+        handleStartConcert();
+        return;
+      }
       const isFirstLightHandoff = currentScene === 'first_light' && AFTER_ENTER_SCENES[clamped]?.id === 'scale' && !reducedMotion;
       if (isFirstLightHandoff && firstLightExitTimerRef.current !== null) return;
       if (startTimerRef.current !== null) {
@@ -409,7 +413,7 @@ export default function AnnualStoryPage() {
       setFinaleFromIdentity(currentScene === 'identity' && nextSceneId === 'after_enter' && !reducedMotion);
       setSceneIndex(clamped);
     },
-    [beginFirstLightHandoff, currentScene, reducedMotion]
+    [beginFirstLightHandoff, currentScene, handleStartConcert, reducedMotion]
   );
 
   const cycleAudioMode = useCallback(() => {

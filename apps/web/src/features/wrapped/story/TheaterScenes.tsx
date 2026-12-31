@@ -416,9 +416,13 @@ export function OvertureCastScene({
                 />
               </button>
 
-              <h1 className={styles.cpampHeroEyebrow}>
-                {model.year} · {t('wrapped_story.overture_badge_title')}
-              </h1>
+              <div className={styles.cpampHeroEyebrowRow}>
+                <span className={styles.cpampHeroWing} aria-hidden="true" />
+                <h1 className={styles.cpampHeroEyebrow}>
+                  {model.year} · {t('wrapped_story.overture_badge_title')}
+                </h1>
+                <span className={styles.cpampHeroWing} aria-hidden="true" />
+              </div>
 
               <button
                 type="button"
