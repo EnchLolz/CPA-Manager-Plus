@@ -47,12 +47,12 @@ type Service struct {
 	store            *store.Store
 	hourlyReader     *usagehourly.Reader
 	monitoringReader *monitoringrollup.Reader
+	wrappedCache     *wrappedCache
 
 	firstStoredMu sync.Mutex
 	firstStoredMS *int64
 	firstStoredAt time.Time
 }
-
 type analyticsQueryGroup struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -119,6 +119,7 @@ func New(store *store.Store, hourlyRollupEnabled ...bool) *Service {
 		store:            store,
 		hourlyReader:     usagehourly.New(store, enabled, "monitoring-rollup"),
 		monitoringReader: monitoringrollup.New(store),
+		wrappedCache:     newWrappedCache(),
 	}
 }
 

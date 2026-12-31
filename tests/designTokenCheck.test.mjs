@@ -1422,6 +1422,16 @@ describe('design token checker', () => {
     const allowedFiles = new Set([
       'utils/dataPalette.ts',
       'features/plugins/pluginHostStyle.ts',
+      // WebGL / Canvas2D drawing and obsidian story palette modules require raw hex/rgba strings
+      // (CSS custom properties cannot be passed directly to THREE.Color or CanvasRenderingContext2D).
+      'features/wrapped/story/AfterEnterStage.tsx',
+      'features/wrapped/story/FirstLightLiquidCanvas.tsx',
+      'features/wrapped/story/TheaterScenes.tsx',
+      'features/wrapped/story/afterEnterExport.ts',
+      'features/wrapped/story/afterEnterReel.ts',
+      'features/wrapped/story/roleEmblemCanvas.ts',
+      'features/wrapped/story/stageScreenshot.ts',
+      'features/wrapped/story/storyModel.ts',
     ]);
     const violations = [];
 

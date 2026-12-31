@@ -2,6 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { PageControlBar } from '@/components/common/PageControlBar';
+import { AnnualStorySeasonBanner } from '@/components/common/AnnualStoryEntry';
+import { isAnnualStoryAvailable } from '@/components/common/annualStoryPolicy';
 import { Button } from '@/components/ui/Button';
 import { ConfigSectionSkeleton } from '@/components/ui/Skeleton';
 import {
@@ -205,6 +207,7 @@ export function DashboardPage() {
       useApiBaseAsCpaBase={useApiBaseAsCpaBase}
       isFullWebHost={isFullWebHost}
       modelPricesAvailable={featureAvailability.modelPricesAvailable}
+      annualReviewAvailable={isAnnualStoryAvailable(featureAvailability)}
     />
   );
 }
@@ -213,10 +216,12 @@ function DashboardPageContent({
   useApiBaseAsCpaBase,
   isFullWebHost,
   modelPricesAvailable,
+  annualReviewAvailable,
 }: {
   useApiBaseAsCpaBase: boolean;
   isFullWebHost: boolean;
   modelPricesAvailable: boolean;
+  annualReviewAvailable: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const isRouteActive = useIsRouteActive();
@@ -1129,6 +1134,21 @@ function DashboardPageContent({
           </div>
         }
       />
+      {!__PANEL_LITE__ && annualReviewAvailable ? (
+        <AnnualStorySeasonBanner
+          enabled={annualReviewAvailable}
+          hasData={
+            !(
+              collectorStatus !== null &&
+              (collectorStatus.events ?? 0) === 0 &&
+              (usageSummary.summary?.today?.total_calls ?? 0) === 0 &&
+              (usageSummary.summary?.rolling_30m?.total_calls ?? 0) === 0 &&
+              (usageSummary.topModels?.length ?? 0) === 0
+            )
+          }
+        />
+      ) : null}
+
       {/* 2. Top Overview Row (Version & Health) */}
       <section className={styles.overviewRow}>
         <VersionCard

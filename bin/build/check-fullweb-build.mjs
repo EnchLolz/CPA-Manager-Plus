@@ -198,6 +198,16 @@ assert(
   !initialModules.some((id) => /ConsoleCarrier|\/features\/|codemirror|\/yaml\/|echarts/i.test(id)),
   'Bootstrap eagerly imports Console/heavy code'
 );
+const wrappedModule = (id) => /\/(?:features\/wrapped|shared\/sharing)\//.test(id);
+const wrappedChunks = Object.entries(graph).filter(([, chunk]) => chunk.modules.some(wrappedModule));
+assert(wrappedChunks.length > 0, 'Full Web Wrapped chunk missing');
+assert(wrappedChunks.every(([file]) => !initial.has(file)), 'Full Web eagerly imports Wrapped');
+assert(
+  Object.values(manifest).some((item) =>
+    item.isDynamicEntry && graph[item.file]?.modules.some((id) => id.endsWith('/WrappedPage.tsx'))
+  ),
+  'Full Web Wrapped page is not a dynamic entry'
+);
 assert(
   Object.values(graph).some((chunk) =>
     chunk.modules.some((id) => id.includes('ConsoleCarrier.tsx'))
@@ -305,6 +315,10 @@ assert(
   'Panel references runtime sibling resources'
 );
 assert(panel.includes('<script') && panel.includes('<style'), 'Panel JS/CSS missing');
+assert(
+  !/\/annual-review|\/annual-story|analytics\/wrapped\/|--wrapped-bg-canvas|--story-bg|honor_chronometer_keeper_title|webglcontextlost/.test(panel),
+  'Panel retained Wrapped routes, styles, translations, or rendering code'
+);
 
 // The offline license notices are serialized into the single-file Panel JS
 // bundle. Every notice string must remain inert inside the inline `<script>`

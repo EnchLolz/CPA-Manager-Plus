@@ -2418,6 +2418,7 @@ export interface AnalyticsTelemetryResponse {
 }
 
 const USAGE_SERVICE_TIMEOUT_MS = 30 * 1000;
+const WRAPPED_SERVICE_TIMEOUT_MS = 60 * 1000;
 const USAGE_SERVICE_TRANSFER_TIMEOUT_MS = 60 * 1000;
 const USAGE_IMPORT_CHUNK_TIMEOUT_MS = 5 * 60 * 1000;
 const CODEX_INSPECTION_RUN_TIMEOUT_MS = 10 * 60 * 1000;
@@ -4024,8 +4025,333 @@ export const monitoringAnalyticsApi = {
       };
     });
   },
+  getAnalyticsWrappedSummary: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsWrappedRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsWrappedSummaryResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsWrappedSummaryResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/wrapped/summary'),
+        request,
+        {
+          timeout: WRAPPED_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+  getAnalyticsWrappedHighlights: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsWrappedRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsWrappedHighlightsResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsWrappedHighlightsResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/wrapped/highlights'),
+        request,
+        {
+          timeout: WRAPPED_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+  getAnalyticsWrappedStory: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsWrappedRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsWrappedStoryResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsWrappedStoryResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/wrapped/story'),
+        request,
+        {
+          timeout: WRAPPED_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
 };
 
+export type AnalyticsWrappedMode = 'calendar_year' | 'trailing_365d' | 'custom';
+export type AnalyticsWrappedScopeKind = 'instance' | 'api_key';
+
+export interface AnalyticsWrappedRequest {
+  mode?: AnalyticsWrappedMode;
+  year?: number;
+  from_ms?: number;
+  to_ms?: number;
+  timezone?: string;
+  scope?: {
+    kind?: AnalyticsWrappedScopeKind;
+    api_key_hash?: string;
+  };
+}
+
+export interface AnalyticsWrappedSnapshotMeta {
+  generated_at_ms: number;
+  cube_watermark_event_id?: number;
+  cube_structure_revision?: string;
+  pricing_revision?: string;
+  mode: AnalyticsWrappedMode;
+  year?: number;
+  from_ms: number;
+  to_ms: number;
+  from_date: string;
+  to_date: string;
+  timezone: string;
+  timezone_subhour_approximated: boolean;
+  scope_kind: AnalyticsWrappedScopeKind;
+  scope_label: string;
+}
+
+export interface AnalyticsWrappedSummaryCoverage {
+  source: string;
+  cube_ready: boolean;
+  pre_cube_deleted_history: boolean;
+  historical_banding_partial: boolean;
+  raw_deleted_event_count: number;
+  incomplete: boolean;
+  incomplete_days?: Array<{ day: string; reason?: string }>;
+  first_stored_ms?: number | null;
+  is_partial_year: boolean;
+  window_days: number;
+  active_span_days: number;
+  limitations?: string[];
+}
+
+export interface AnalyticsWrappedPricingTruth {
+  basis: string;
+  pricing_unavailable: boolean;
+  priced_requests: number;
+  total_requests: number;
+  priced_ratio: number;
+  unpriced_requests: number;
+  historical_banding_partial: boolean;
+  degraded_reason?: string;
+}
+
+export interface AnalyticsWrappedTotals {
+  requests: number;
+  success_requests: number;
+  failed_requests: number;
+  success_rate_pct: number;
+  total_tokens: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  regular_output_tokens: number;
+  reasoning_tokens: number;
+  long_context_input_tokens: number;
+  long_context_ratio: number;
+  active_days: number;
+  longest_streak_days: number;
+  longest_streak_from?: string;
+  longest_streak_to?: string;
+  peak_day_date?: string;
+  peak_day_tokens: number;
+  peak_hour: number;
+  night_share_pct: number;
+  weekend_share_pct: number;
+  estimated_cost_usd: number | null;
+  estimated_cache_net_saving_usd: number | null;
+  cache_hit_ratio: number;
+  avg_latency_ms: number | null;
+  avg_ttft_ms: number | null;
+  avg_stream_tps: number | null;
+}
+
+export interface AnalyticsWrappedDailyPoint {
+  day_idx: number;
+  date: string;
+  tokens: number;
+  calls: number;
+  dominant_model_idx: number;
+  by_model?: number[];
+}
+
+export interface AnalyticsWrappedMonthSummary {
+  month: string;
+  tokens: number;
+  calls: number;
+  estimated_cost_usd: number | null;
+  unpriced_requests: number;
+}
+
+export interface AnalyticsWrappedModelSummary {
+  name: string;
+  tokens: number;
+  calls: number;
+  share_pct: number;
+  estimated_cost_usd: number | null;
+  unpriced_requests: number;
+  first_day?: string;
+  last_day?: string;
+  long_context_tokens: number;
+}
+
+export interface AnalyticsWrappedModelReign {
+  model_idx: number;
+  model_name: string;
+  start_day: number;
+  end_day: number;
+  start_date: string;
+  end_date: string;
+  share_pct: number;
+}
+
+export interface AnalyticsWrappedProviderSummary {
+  name: string;
+  tokens: number;
+  calls: number;
+  share_pct: number;
+  success_rate_pct: number;
+  avg_ttft_ms: number | null;
+  avg_stream_tps: number | null;
+}
+
+export interface AnalyticsWrappedGatewayShield {
+  distinct_providers: number;
+  distinct_credentials: number;
+  distinct_api_keys: number;
+  success_rate_pct: number;
+  avg_ttft_ms: number | null;
+  avg_stream_tps: number | null;
+}
+
+export interface AnalyticsWrappedSummaryResponse {
+  snapshot: AnalyticsWrappedSnapshotMeta;
+  coverage: AnalyticsWrappedSummaryCoverage;
+  pricing_truth: AnalyticsWrappedPricingTruth;
+  totals: AnalyticsWrappedTotals;
+  hourly_activity: Array<[number, number, number, number, number]>;
+  daily_series: AnalyticsWrappedDailyPoint[];
+  hourly_distribution: number[];
+  hourly_tokens: number[];
+  months: AnalyticsWrappedMonthSummary[];
+  models: AnalyticsWrappedModelSummary[];
+  reigns: AnalyticsWrappedModelReign[];
+  providers: AnalyticsWrappedProviderSummary[];
+  gateway_shield: AnalyticsWrappedGatewayShield;
+  available_years: number[];
+}
+
+export interface AnalyticsWrappedHighlightsCoverage {
+  mode: string;
+  fact_requests: number | null;
+  retained_requests: number;
+  retention_start_ms: number | null;
+  is_truncated_by_retention: boolean;
+  truncated_by_work_limit: boolean;
+  incomplete: boolean;
+  incomplete_days?: Array<{ day: string; reason?: string }>;
+  limitations?: string[];
+}
+
+export interface AnalyticsWrappedHighlightsResponse {
+  snapshot: AnalyticsWrappedSnapshotMeta;
+  coverage: AnalyticsWrappedHighlightsCoverage;
+  clients: AnalyticsClientCategoryRow[];
+  concurrency: {
+    peak: number;
+    peak_at_ms: number;
+    basis: string;
+    sampled_requests: number;
+  } | null;
+  peak_minute_burst?: {
+    window_start_ms: number;
+    window_end_ms: number;
+    peak_at_ms: number;
+    peak_count: number;
+    total_in_window: number;
+    window_started_count?: number;
+    window_overlapping_count?: number;
+    sampled?: boolean;
+    truncated_by_work_limit?: boolean;
+    traces: Array<{
+      offset_ms: number;
+      duration_ms: number;
+      ttft_ms: number;
+      model: string;
+      output_tokens: number;
+      failed: boolean;
+      continues_before?: boolean;
+      continues_after?: boolean;
+      active_at_peak?: boolean;
+    }>;
+  } | null;
+  peak_day_clues?: {
+    date: string;
+    top_client?: string;
+    top_models?: string[];
+    peak_window_start: number;
+    peak_window_end: number;
+    calls: number;
+  } | null;
+  longest_request: {
+    latency_ms: number;
+    ttft_ms: number;
+    model: string;
+    output_tokens: number;
+    reasoning_tokens: number;
+    at_ms: number;
+  } | null;
+  first_request?: {
+    at_ms: number;
+    model: string;
+    input_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+  } | null;
+  latest_night_request?: {
+    at_ms: number;
+    model: string;
+    input_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+  } | null;
+  biggest_request?: {
+    at_ms: number;
+    model: string;
+    input_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+  } | null;
+  effort: {
+    observed_requests: number;
+    total_success_requests: number;
+    top_effort_requests: number;
+    top_effort_share_pct: number;
+    top_effort_tokens: number;
+    top_effort_token_share_pct: number;
+  } | null;
+  substitutions: {
+    total_substituted_calls: number;
+    top_pairs: Array<{
+      requested_model: string;
+      actual_model: string;
+      calls: number;
+    }>;
+  };
+}
+
+export interface AnalyticsWrappedStoryResponse {
+  snapshot_id: string;
+  generated_at_ms: number;
+  summary: AnalyticsWrappedSummaryResponse;
+  highlights: AnalyticsWrappedHighlightsResponse;
+}
 export const accountQuotaSnapshotApi = {
   write: async (
     base: string,
