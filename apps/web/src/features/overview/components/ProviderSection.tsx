@@ -14,7 +14,7 @@ import {
   type OverviewProvider,
   type RoutingSlot,
 } from '../model/overviewModel';
-import { providerColor } from '../providerColors';
+import { providerColor } from '@/utils/dataPalette';
 import { AccountRow } from './AccountRow';
 import { Gauge } from './Gauge';
 import { ProviderGlyph } from './ProviderGlyph';

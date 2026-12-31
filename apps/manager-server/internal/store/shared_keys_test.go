@@ -16,6 +16,9 @@ func TestSharedKeyAccountingSurvivesRestartAndAllowsConcurrentRequests(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := st.EnsureSharedKeys(ctx); err != nil {
+		t.Fatal(err)
+	}
 	key := SharedKey{ID: "test", Name: "Friend", Models: []string{"model"}, ExpiresAt: time.Now().Add(time.Hour).UnixMilli(), MaxTokens: 10}
 	if err := st.CreateSharedKey(ctx, key, "hash"); err != nil {
 		t.Fatal(err)

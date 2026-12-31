@@ -197,3 +197,53 @@ export const hexToRgba = (color: string, alpha: number): string => {
   }
   return color;
 };
+
+// Personal fork: colors of the Overview and Usage pages.
+
+/**
+ * One color per provider, everywhere it appears. The pairs are checked for
+ * color-blind separation and contrast on the page background of each theme.
+ */
+const PROVIDER_COLORS: Record<ResolvedTheme, Record<string, string>> = {
+  dark: { claude: '#d97757', codex: '#7b84ee' },
+  light: { claude: '#c8613f', codex: '#5b61d6' },
+};
+const OTHER_PROVIDER_COLOR: Record<ResolvedTheme, string> = { dark: '#8a8a8a', light: '#8a8a8a' };
+
+export const providerColor = (provider: string, theme: ResolvedTheme): string =>
+  PROVIDER_COLORS[theme][provider] ?? OTHER_PROVIDER_COLOR[theme];
+
+/**
+ * Health is about every provider at once, so it uses neither provider's color.
+ * Ramps run from quiet to loud and pass the ordinal checks on each background.
+ */
+export const HEALTH_COLORS: Record<
+  ResolvedTheme,
+  { accent: string; bad: string; ramp: string[]; badRamp: string[]; calm: string; empty: string }
+> = {
+  dark: {
+    accent: '#2fb5a0',
+    bad: '#ff4766',
+    ramp: ['#0f4a43', '#156b60', '#1d8d7f', '#33b5a2', '#7be0cf'],
+    badRamp: ['#7a1d33', '#a32440', '#d13050', '#ff5571', '#ffa3b1'],
+    calm: '#3a3a3a',
+    empty: '#171717',
+  },
+  light: {
+    accent: '#008a7a',
+    bad: '#cf1f48',
+    ramp: ['#7ac0b4', '#4fa698', '#2b8c7e', '#126c5f', '#084b43'],
+    badRamp: ['#e697a9', '#dc7089', '#cd4465', '#ab1539', '#6d0a23'],
+    calm: '#cfcfcf',
+    empty: '#f1f1f1',
+  },
+};
+
+// Canvas text cannot read CSS variables; these match personal.scss.
+export const CHART_CHROME: Record<
+  ResolvedTheme,
+  { text: string; grid: string; line: string; page: string }
+> = {
+  dark: { text: '#858585', grid: 'rgba(255,255,255,0.09)', line: '#a8a8a8', page: '#000000' },
+  light: { text: '#707070', grid: 'rgba(0,0,0,0.08)', line: '#525252', page: '#ffffff' },
+};

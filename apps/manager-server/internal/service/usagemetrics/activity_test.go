@@ -7,6 +7,8 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
 
+const dayMS = 24 * hourMS
+
 func span(id string, startMS, latencyMS int64) usage.Event {
 	e := event(id, startMS, "model-a", "a.json")
 	e.LatencyMS = &latencyMS
@@ -99,18 +101,11 @@ func TestFailuresGroupByStatus(t *testing.T) {
 		failure("none", baseMS+4, 0),
 		failure("after", baseMS+2*dayMS, 500),
 	)
-	service := New(db, true)
-	// The second pass answers from the finished days it remembered.
-	for range 2 {
-		got, err := service.Failures(context.Background(), baseMS, baseMS+2*dayMS, baseMS+30*dayMS)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(got.Reasons) != 2 || got.Reasons[0] != (FailureReason{429, 2}) || got.Reasons[1] != (FailureReason{0, 1}) {
-			t.Fatalf("reasons = %+v", got.Reasons)
-		}
+	got, err := New(db, true).Failures(context.Background(), baseMS, baseMS+2*dayMS)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(service.failures.days) == 0 {
-		t.Error("finished days were not remembered")
+	if len(got.Reasons) != 2 || got.Reasons[0] != (FailureReason{429, 2}) || got.Reasons[1] != (FailureReason{0, 1}) {
+		t.Fatalf("reasons = %+v", got.Reasons)
 	}
 }

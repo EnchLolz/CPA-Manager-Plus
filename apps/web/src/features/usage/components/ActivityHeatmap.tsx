@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
 import { useThemeStore } from '@/stores';
-import { HEALTH_COLORS } from '../healthColors';
+import { HEALTH_COLORS } from '@/utils/dataPalette';
 import type { ActivityData } from '../hooks/useUsageMetrics';
 import {
   buildHeatDays,

@@ -1,14 +1,4 @@
-import type { ResolvedTheme } from '@/types';
 import type { UsageRange } from '../model/usageModel';
-
-// Canvas text cannot read CSS variables; these match personal.scss.
-export const CHART_CHROME: Record<
-  ResolvedTheme,
-  { text: string; grid: string; line: string; page: string }
-> = {
-  dark: { text: '#858585', grid: 'rgba(255,255,255,0.09)', line: '#a8a8a8', page: '#000000' },
-  light: { text: '#707070', grid: 'rgba(0,0,0,0.08)', line: '#525252', page: '#ffffff' },
-};
 
 export const axisBucket = (bucketMs: number, range: UsageRange, locale: string): string => {
   const date = new Date(bucketMs);

@@ -27,6 +27,28 @@ type SharedKey struct {
 
 const sharedKeyColumns = `id, name, models, created_at, expires_at, max_tokens, max_cost_micros, used_tokens, used_cost_micros, revoked, in_flight, blocked`
 
+// EnsureSharedKeys creates the shared access table. It stays out of upstream's
+// migration, whose upgrade tooling verifies the exact set of tables it creates.
+// Personal fork addition.
+func (s *Store) EnsureSharedKeys(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `create table if not exists shared_keys (
+		id text primary key,
+		key_hash text not null unique,
+		name text not null,
+		models text not null,
+		created_at integer not null,
+		expires_at integer not null,
+		max_tokens integer not null default 0,
+		max_cost_micros integer not null default 0,
+		used_tokens integer not null default 0,
+		used_cost_micros integer not null default 0,
+		revoked integer not null default 0,
+		in_flight integer not null default 0,
+		blocked integer not null default 0
+	)`)
+	return err
+}
+
 func scanSharedKey(row interface{ Scan(...any) error }) (SharedKey, error) {
 	var key SharedKey
 	var models string

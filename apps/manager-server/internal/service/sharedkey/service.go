@@ -37,6 +37,11 @@ type Service struct {
 }
 
 func New(st *store.Store, cfg *managerconfig.Service) *Service {
+	if st != nil {
+		if err := st.EnsureSharedKeys(context.Background()); err != nil {
+			log.Printf("[shared-keys] prepare storage: %v", err)
+		}
+	}
 	return &Service{Store: st, Config: cfg, client: &http.Client{
 		Timeout:       15 * time.Minute,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },

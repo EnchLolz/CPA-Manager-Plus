@@ -4,7 +4,6 @@ import (
 	"container/heap"
 	"context"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -12,14 +11,8 @@ import (
 
 const (
 	hourMS = int64(time.Hour / time.Millisecond)
-	dayMS  = 24 * hourMS
-	// settleMS is how long after an hour its requests may still be recorded: a
-	// request is stored when it ends, and the longest ones run about 20 minutes.
-	settleMS = hourMS
 	// leadMS is how far before a range requests may start and still be running in it.
-	leadMS       = hourMS
-	warmDays     = 90
-	maxWarmTries = 3
+	leadMS = hourMS
 )
 
 // Hour is the health of every request in one hour, all models together.
@@ -177,51 +170,17 @@ type FailuresResponse struct {
 	Reasons []FailureReason `json:"reasons"`
 }
 
-// failureDays remembers finished UTC days. Statuses are only on the raw events,
-// where a day takes up to a second to read and 90 of them about a minute.
-type failureDays struct {
-	mu   sync.Mutex
-	days map[int64][]store.FailureCount
-	warm sync.Once
-}
-
-func (s *Service) failureDay(ctx context.Context, day, nowMS int64) ([]store.FailureCount, error) {
-	s.failures.mu.Lock()
-	counts, ok := s.failures.days[day]
-	s.failures.mu.Unlock()
-	if ok {
-		return counts, nil
-	}
-	counts, err := s.store.FailureCountsByHour(ctx, day, day+dayMS)
-	if err == nil && day+dayMS+settleMS < nowMS {
-		s.failures.mu.Lock()
-		s.failures.days[day] = counts
-		s.failures.mu.Unlock()
-	}
-	return counts, err
-}
-
-// Failures counts why requests failed, most common first, in whole UTC hours.
-func (s *Service) Failures(ctx context.Context, fromMS, toMS, nowMS int64) (FailuresResponse, error) {
+// Failures counts why requests failed, most common first.
+func (s *Service) Failures(ctx context.Context, fromMS, toMS int64) (FailuresResponse, error) {
 	if fromMS <= 0 || fromMS >= toMS || toMS-fromMS > maxRange.Milliseconds() {
 		return FailuresResponse{}, ErrInvalidRange
 	}
-	// Reading the older days ahead keeps longer ranges quick once somebody looks.
-	s.failures.warm.Do(func() { go s.warmFailures(nowMS) })
-	totals := map[int]int64{}
-	for day := fromMS / dayMS * dayMS; day < toMS; day += dayMS {
-		counts, err := s.failureDay(ctx, day, nowMS)
-		if err != nil {
-			return FailuresResponse{}, err
-		}
-		for _, count := range counts {
-			if count.HourMS >= fromMS/hourMS*hourMS && count.HourMS < toMS {
-				totals[count.Status] += count.Count
-			}
-		}
+	counts, err := s.store.FailureCounts(ctx, fromMS, toMS)
+	if err != nil {
+		return FailuresResponse{}, err
 	}
 	response := FailuresResponse{FromMS: fromMS, ToMS: toMS, Reasons: []FailureReason{}}
-	for status, count := range totals {
+	for status, count := range counts {
 		response.Reasons = append(response.Reasons, FailureReason{Status: status, Count: count})
 	}
 	sort.Slice(response.Reasons, func(i, j int) bool {
@@ -229,17 +188,4 @@ func (s *Service) Failures(ctx context.Context, fromMS, toMS, nowMS int64) (Fail
 		return a.Count > b.Count || (a.Count == b.Count && a.Status < b.Status)
 	})
 	return response, nil
-}
-
-func (s *Service) warmFailures(nowMS int64) {
-	today, tries := nowMS/dayMS*dayMS, 0
-	for i := int64(1); i <= warmDays && tries < maxWarmTries; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if _, err := s.failureDay(ctx, today-i*dayMS, nowMS); err != nil {
-			tries++
-		}
-		cancel()
-		// Leave the disk to requests in between.
-		time.Sleep(200 * time.Millisecond)
-	}
 }

@@ -39,9 +39,7 @@ custom features below. Kiwi tests and deploys the result automatically.
   endpoints under `GET /v0/management/usage-metrics` (`internal/service/usagemetrics`):
   - the path itself: usage per model and time bucket, from the hourly pricing rollups
   - `/activity`: one entry per hour, including the most requests running at once
-  - `/failures`: failed requests by HTTP status. Statuses are only on raw events, so
-    finished days are kept in memory and read ahead after the first request. Right
-    after a restart, 90 days can take about a minute.
+  - `/failures`: failed requests by HTTP status
   - `/live`: the accounts that served requests in the last 30 minutes
 - **Navigation**: Overview and Usage, with every upstream page under Manage. Theme
   overrides live in `apps/web/src/styles/personal.scss`, loaded last.

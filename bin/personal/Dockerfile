@@ -3,6 +3,8 @@
 # its hosted Full Web mode uses.
 FROM --platform=$BUILDPLATFORM node:22.23.4-alpine AS web-build
 ARG VERSION=dev
+# The panel embeds the license notices of everything it bundles.
+RUN apk add --no-cache python3
 WORKDIR /app
 COPY package*.json ./
 COPY apps/web/package.json ./apps/web/package.json
@@ -10,9 +12,10 @@ RUN npm ci
 COPY LICENSE ./LICENSE
 COPY apps/web ./apps/web
 COPY bin/build ./bin/build
+COPY bin/release ./bin/release
 COPY apps/manager-server/internal/httpapi/web ./apps/manager-server/internal/httpapi/web
 WORKDIR /app/apps/web
-RUN VERSION=$VERSION npm run build:panel
+RUN VERSION=$VERSION npm run build:manager
 
 FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS service-build
 ARG VERSION=dev
@@ -23,7 +26,7 @@ WORKDIR /src/apps/manager-server
 COPY apps/manager-server/go.mod apps/manager-server/go.sum ./
 RUN go mod download
 COPY apps/manager-server ./
-COPY --from=web-build /app/apps/web/dist/panel/management.html ./internal/httpapi/web/management.html
+COPY --from=web-build /app/apps/web/dist/manager/index.html ./internal/httpapi/web/management.html
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags "-s -w -X github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo.Version=$VERSION -X github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo.SourceCommit=$SOURCE_COMMIT" -o /out/cpa-manager-plus ./cmd/cpa-manager-plus
 
 FROM alpine:3.21

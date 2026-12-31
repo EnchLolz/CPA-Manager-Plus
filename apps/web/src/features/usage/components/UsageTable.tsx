@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { providerColor } from '@/features/overview/providerColors';
+import { providerColor } from '@/utils/dataPalette';
 import { ProviderGlyph } from '@/features/overview/components/ProviderGlyph';
 import { useThemeStore } from '@/stores';
 import {

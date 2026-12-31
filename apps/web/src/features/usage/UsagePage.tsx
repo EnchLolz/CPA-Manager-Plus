@@ -7,7 +7,7 @@ import { useCallback, useMemo, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
 import { ProviderGlyph } from '@/features/overview/components/ProviderGlyph';
-import { providerColor } from '@/features/overview/providerColors';
+import { providerColor } from '@/utils/dataPalette';
 import { useThemeStore } from '@/stores';
 import { ActivityHeatmap } from './components/ActivityHeatmap';
 import { HealthPanels } from './components/HealthPanels';

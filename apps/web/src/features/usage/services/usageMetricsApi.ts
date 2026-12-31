@@ -89,13 +89,12 @@ const get = async <T>(
   managementKey: string | null | undefined,
   path: string,
   params?: Record<string, string | number>,
-  signal?: AbortSignal,
-  timeout = 30_000
+  signal?: AbortSignal
 ): Promise<T> => {
   const response = await axios.get<T>(
     `${base.replace(/\/+$/, '')}/v0/management/usage-metrics${path}`,
     {
-      timeout,
+      timeout: 30_000,
       headers: managementKey ? { Authorization: `Bearer ${managementKey}` } : undefined,
       params,
       signal,
@@ -154,7 +153,7 @@ export const fetchActivity = async (
   );
 };
 
-/** Why requests failed, most common first. The first long range can take a minute. */
+/** Why requests failed, most common first. */
 export const fetchFailureReasons = async (
   base: string,
   managementKey: string | null | undefined,
@@ -166,8 +165,7 @@ export const fetchFailureReasons = async (
     managementKey,
     '/failures',
     { from_ms: fromMs, to_ms: toMs },
-    signal,
-    90_000
+    signal
   );
   return response.reasons;
 };

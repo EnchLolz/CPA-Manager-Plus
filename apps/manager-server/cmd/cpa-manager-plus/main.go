@@ -30,6 +30,7 @@ import (
 	identityusagerepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identityusage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/adminreset"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/adoptlegacy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/cpaconnection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/cpaexport"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/derivedmaintenance"
@@ -95,6 +96,11 @@ func main() {
 			if err := runFreshInitialize(context.Background(), os.Stdout); err != nil {
 				log.Print(freshInitializeErrorMessage(err))
 				os.Exit(1)
+			}
+			return
+		case "adopt-v1-data":
+			if err := adoptlegacy.Run(context.Background(), os.Args[2:], os.Stdout, os.Stderr); err != nil {
+				log.Fatal(err)
 			}
 			return
 		case "legacy-preflight":

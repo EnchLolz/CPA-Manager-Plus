@@ -58,7 +58,7 @@ func (h *Handler) HandleActivity(w http.ResponseWriter, r *http.Request) {
 // HandleFailures answers GET ?from_ms=&to_ms= with failed requests by HTTP status.
 func (h *Handler) HandleFailures(w http.ResponseWriter, r *http.Request) {
 	h.answerRange(w, r, func(p usagemetricssvc.Params) (any, error) {
-		return h.service.Failures(r.Context(), p.FromMS, p.ToMS, time.Now().UnixMilli())
+		return h.service.Failures(r.Context(), p.FromMS, p.ToMS)
 	})
 }
 

@@ -3,9 +3,9 @@ import type { LineSeriesOption } from 'echarts/charts';
 import type { GridComponentOption, TooltipComponentOption } from 'echarts/components';
 import type { ComposeOption } from 'echarts/core';
 import { EChartsView } from '@/components/charts/EChartsView';
-import { providerColor } from '@/features/overview/providerColors';
+import { providerColor } from '@/utils/dataPalette';
 import { useThemeStore } from '@/stores';
-import { hexToRgba } from '@/utils/dataPalette';
+import { CHART_CHROME, hexToRgba } from '@/utils/dataPalette';
 import {
   formatBucket,
   formatCount,
@@ -14,7 +14,7 @@ import {
   type UsageMetric,
   type UsageRange,
 } from '../model/usageModel';
-import { axisBucket, CHART_CHROME, el } from './chartParts';
+import { axisBucket, el } from './chartParts';
 import styles from '../UsagePage.module.scss';
 
 type ChartOption = ComposeOption<LineSeriesOption | GridComponentOption | TooltipComponentOption>;

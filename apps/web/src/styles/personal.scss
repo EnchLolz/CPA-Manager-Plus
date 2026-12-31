@@ -8,6 +8,7 @@
 [data-theme='white'] {
   --app-bg: #ffffff;
   --app-bg-gradient: none;
+  --app-bg-ambient-image: none;
   --app-surface: #ffffff;
   --app-surface-strong: #ffffff;
   --app-surface-muted: #f3f3f3;
@@ -48,6 +49,7 @@
 [data-theme='dark'] {
   --app-bg: #000000;
   --app-bg-gradient: none;
+  --app-bg-ambient-image: none;
   --app-surface: #0f0f0f;
   --app-surface-strong: #161616;
   --app-surface-muted: #1a1a1a;
@@ -82,10 +84,6 @@
   --health: #2fb5a0;
 }
 
-.app-background__shape {
-  display: none;
-}
-
 .navbar {
   background: var(--app-bg);
   border-bottom-color: transparent;
@@ -105,8 +103,7 @@
   font-size: 14px;
   font-weight: 500;
 
-  &:hover,
-  &.active {
+  &:hover {
     background: var(--sidebar-hover-bg-color);
     box-shadow: none;
     backdrop-filter: none;
@@ -123,44 +120,23 @@
   }
 }
 
+.sidebar .nav-section-children .nav-item {
+  height: 34px;
+  min-height: 0;
+  padding-left: 38px;
+}
+
 .sidebar .nav-icon svg,
 .sidebar .nav-icon img {
   width: 18px;
   height: 18px;
 }
 
-.nav-manage {
-  width: calc(100% - 20px);
-  border: 0;
-  text-align: left;
-  font-family: inherit;
-
-  .nav-label {
-    flex: 1;
-  }
-
-  > svg {
-    flex: 0 0 auto;
-    transition: transform 0.15s ease;
-  }
-
-  &[aria-expanded='true'] > svg {
-    transform: rotate(180deg);
-  }
-}
-
-.sidebar.collapsed .nav-manage {
-  width: calc(100% - 16px);
-
-  > svg {
-    display: none;
-  }
-}
-
-.sidebar .nav-manage-items .nav-menu-divider {
-  height: 0;
-  margin: 6px 0;
-  background: none;
+// Upstream slides one highlight between rows; keep it a flat fill.
+.sidebar .nav-selection-highlight {
+  background: var(--sidebar-hover-bg-color);
+  border-radius: 8px;
+  box-shadow: none;
 }
 
 @media (max-width: $breakpoint-mobile) {
@@ -175,11 +151,4 @@
     --sidebar-logo-bg-color: transparent;
   }
 
-  .sidebar.collapsed .nav-manage {
-    width: calc(100% - 20px);
-
-    > svg {
-      display: block;
-    }
-  }
 }

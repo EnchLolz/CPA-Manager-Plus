@@ -64,6 +64,18 @@ def healthy(name, timeout=120, stable=15):
     raise RuntimeError(f'{name} did not become and remain healthy')
 
 
+def smoke_test(image):
+    """Start the image offline on an empty database."""
+    smoke = NAME + '-smoke'
+    docker('rm', '-f', smoke, check=False)
+    try:
+        docker('run', '-d', '--name', smoke, '--network', 'none', '--entrypoint', 'sh', image, '-c',
+               'cpa-manager-plus adopt-v1-data --create-empty --db-path /data/usage.sqlite && exec cpa-manager-plus')
+        healthy(smoke, stable=2)
+    finally:
+        docker('rm', '-f', smoke, check=False)
+
+
 def create_args(old, image, volume):
     """Preserve the deployed environment and bindings; reject unsupported layouts."""
     mounts = old['Mounts']
@@ -121,6 +133,9 @@ def deploy(image, sha):
         # Copy only after a clean shutdown, including SQLite WAL and archive files.
         docker('run', '--rm', '-v', source + ':/source:ro', '-v', volume + ':/target',
                'alpine:3.21', 'sh', '-ec', 'cp -a /source/. /target/')
+        # Moves a 1.x copy to 2.x. A 2.x copy stays as it is.
+        docker('run', '--rm', '--network', 'none', '-v', volume + ':/data', image,
+               'adopt-v1-data', '--db-path', '/data/usage.sqlite')
         docker('rename', NAME, backup)
         docker(*create_args(old, image, volume))
         docker('start', NAME)
@@ -151,7 +166,7 @@ def verify():
 
 
 def _verify(log):
-    dockerfile = (ROOT / 'Dockerfile.manager-server').read_text()
+    dockerfile = (ROOT / 'bin/personal/Dockerfile').read_text()
     node = re.search(r'FROM\s+--platform=\$BUILDPLATFORM\s+(\S+)\s+AS web-build', dockerfile)[1]
     go = re.search(r'FROM\s+--platform=\$BUILDPLATFORM\s+(\S+)\s+AS service-build', dockerfile)[1]
     uid = f'{os.getuid()}:{os.getgid()}'
@@ -283,17 +298,11 @@ def validate_and_build(tag, repair):
             sha = run('git', 'rev-parse', 'HEAD', capture=True)
             image = 'cpa-manager-plus:auto-' + sha[:12]
             with (STATE / 'build.log').open('w') as log:
-                docker('build', '-f', 'Dockerfile.manager-server', '--build-arg', 'VERSION=ench-' + tag,
+                docker('build', '-f', 'bin/personal/Dockerfile', '--build-arg', 'VERSION=ench-' + tag,
                        '--build-arg', 'SOURCE_COMMIT=' + sha,
                        '--label', 'org.opencontainers.image.revision=' + sha,
                        '--label', 'org.opencontainers.image.version=ench-' + tag, '-t', image, '.', log=log)
-            smoke = NAME + '-smoke'
-            docker('rm', '-f', smoke, check=False)
-            try:
-                docker('run', '-d', '--name', smoke, '--network', 'none', image)
-                healthy(smoke, stable=2)
-            finally:
-                docker('rm', '-f', smoke, check=False)
+            smoke_test(image)
         except Exception as exc:
             repair.repair(f'Independent validation/build failed: {exc}\n{diagnostic_tail()}')
             continue

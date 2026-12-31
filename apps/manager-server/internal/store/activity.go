@@ -33,28 +33,24 @@ func (s *Store) EachRequestSpan(ctx context.Context, fromMS, toMS int64, visit f
 	return rows.Err()
 }
 
-// FailureCount is how often requests failed with one HTTP status in one hour.
-type FailureCount struct {
-	HourMS int64
-	Status int
-	Count  int64
-}
-
-func (s *Store) FailureCountsByHour(ctx context.Context, fromMS, toMS int64) ([]FailureCount, error) {
+// FailureCounts is how often requests failed, by HTTP status; 0 without one. The
+// partial index on failed requests answers it.
+func (s *Store) FailureCounts(ctx context.Context, fromMS, toMS int64) (map[int]int64, error) {
 	rows, err := s.db.QueryContext(ctx, `
- SELECT timestamp_ms/3600000*3600000, coalesce(fail_status_code,0), count(*) FROM usage_events
- WHERE timestamp_ms>=? AND timestamp_ms<? AND failed=1 GROUP BY 1,2`, fromMS, toMS)
+ SELECT coalesce(fail_status_code,0), count(*) FROM usage_events
+ WHERE timestamp_ms>=? AND timestamp_ms<? AND failed=1 GROUP BY 1`, fromMS, toMS)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	counts := []FailureCount{}
+	counts := map[int]int64{}
 	for rows.Next() {
-		var count FailureCount
-		if err := rows.Scan(&count.HourMS, &count.Status, &count.Count); err != nil {
+		var status int
+		var count int64
+		if err := rows.Scan(&status, &count); err != nil {
 			return nil, err
 		}
-		counts = append(counts, count)
+		counts[status] = count
 	}
 	return counts, rows.Err()
 }

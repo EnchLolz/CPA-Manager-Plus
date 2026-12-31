@@ -4,10 +4,10 @@ import type { GridComponentOption, TooltipComponentOption } from 'echarts/compon
 import type { ComposeOption } from 'echarts/core';
 import { EChartsView } from '@/components/charts/EChartsView';
 import { useThemeStore } from '@/stores';
-import { hexToRgba } from '@/utils/dataPalette';
-import { HEALTH_COLORS } from '../healthColors';
+import { CHART_CHROME, hexToRgba } from '@/utils/dataPalette';
+import { HEALTH_COLORS } from '@/utils/dataPalette';
 import { formatBucket, type UsageRange } from '../model/usageModel';
-import { axisBucket, CHART_CHROME, el } from './chartParts';
+import { axisBucket, el } from './chartParts';
 import styles from '../UsagePage.module.scss';
 
 type ChartOption = ComposeOption<
