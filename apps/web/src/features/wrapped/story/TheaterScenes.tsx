@@ -2,7 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import { useTranslation } from 'react-i18next';
 import { formatCompactTokens } from '../model/scenes';
 import type { ScaleLensId } from './AfterEnterStage';
-import { getModelColor, type AfterEnterModel } from './storyModel';
+import {
+  getModelColor,
+  getRoleI18nKeys,
+  type AfterEnterModel,
+  type AfterEnterRoleId,
+  type KeycapMaterialId,
+} from './storyModel';
+import { RoleEmblem } from './RoleEmblem';
 import { cpampSymbolColor, resolveClientBrand, resolveModelBrand } from './storyBrandIcons';
 import { FirstLightLiquidCanvas } from './FirstLightLiquidCanvas';
 import { buildFirstLightTimeline, nearestFirstLightDay, type FirstLightNeedle } from './firstLightTimeline';
@@ -2575,7 +2582,15 @@ export function ObsidianLedgerScene({
             <div className={styles.ledgerStub}>
               <div className={styles.ledgerStubTop}>
                 {primaryRoleTitle && (
-                  <span className={styles.ledgerRoleSeal}>{primaryRoleTitle}</span>
+                  <span className={styles.ledgerRoleSeal}>
+                    <RoleEmblem
+                      roleId={model.primaryRole.id}
+                      material="titanium"
+                      size={15}
+                      variant="mini"
+                    />
+                    <span>{primaryRoleTitle}</span>
+                  </span>
                 )}
                 <span className={styles.ledgerBarcode} aria-hidden="true" />
               </div>
@@ -2621,6 +2636,397 @@ export function ObsidianLedgerScene({
               ? t('wrapped_story.receipt_save_now')
               : t('wrapped_story.ledger_save_cta')}
           </button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/* ============================================================================
+ * ACT 07 · SILK-WOVEN CREST & IDENTITY DOSSIER
+ * One-bloodline sequel to Acts 01-06:
+ * Left 3D braided silk-ribbon crest (morphs live across primary/sub roles)
+ * + 60fps optical dashed lead-line + Right borderless identity dossier.
+ * ========================================================================== */
+
+export interface IdentityStageSceneProps {
+  model: AfterEnterModel;
+  material: KeycapMaterialId;
+  activeRoleId: AfterEnterRoleId;
+  customTitle: string;
+  peakCircadianBand: { bucket: number; label: string } | null;
+  highlightedBand: number | null;
+  arenaRef: RefObject<HTMLDivElement | null>;
+  tetherRef: RefObject<((anchor: { x: number; y: number; color: string } | null) => void) | null>;
+  reducedMotion: boolean;
+  onSelectRole: (roleId: AfterEnterRoleId) => void;
+  onHoverCrest: (hovered: boolean) => void;
+  onSelectMaterial: (mat: KeycapMaterialId) => void;
+  onChangeCustomTitle: (val: string) => void;
+  onHighlightBand: (bucket: number | null) => void;
+  onPlaySignature: () => void;
+}
+
+const CIRCADIAN_LABELS = ['00', '03', '06', '09', '12', '15', '18', '21'] as const;
+
+export function IdentityStageScene({
+  model,
+  material,
+  activeRoleId,
+  customTitle,
+  peakCircadianBand,
+  highlightedBand,
+  arenaRef,
+  tetherRef,
+  reducedMotion,
+  onSelectRole,
+  onHoverCrest,
+  onSelectMaterial,
+  onChangeCustomTitle,
+  onHighlightBand,
+  onPlaySignature,
+}: IdentityStageSceneProps) {
+  const { t, i18n } = useTranslation();
+  const stageRef = useRef<HTMLElement | null>(null);
+  const dossierHeadRef = useRef<HTMLDivElement | null>(null);
+  const tetherLineRef = useRef<SVGPolylineElement | null>(null);
+  const tetherDotRef = useRef<SVGCircleElement | null>(null);
+  const tetherPulseRef = useRef<SVGCircleElement | null>(null);
+
+  const allRoles = useMemo(
+    () => [model.primaryRole, ...model.subRoles],
+    [model.primaryRole, model.subRoles]
+  );
+  const activeRole =
+    allRoles.find((r) => r.id === activeRoleId) ?? model.primaryRole;
+  const activeRoleKeys = getRoleI18nKeys(activeRole.id);
+  const isViewingPrimary = activeRole.id === model.primaryRole.id;
+
+  const cachePctLabel = `${(model.cacheHitRatio * 100).toFixed(1)}%`;
+  const totalTokensLabel = formatCompactTokens(model.totalTokens, i18n.language);
+  const cachedTokensLabel = formatCompactTokens(model.cacheReadTokens, i18n.language);
+  const top3SharePct = model.ticketCandidates.reduce((sum, item) => sum + item.model.share_pct, 0);
+  const engravedLabel = customTitle.trim() || `${model.year} · CPAMP`;
+
+  // Role-focused evidence: spotlights the exact data proof behind the currently previewed crest
+  const activeRoleProof: { primary: string; secondary: string } = (() => {
+    switch (activeRole.id) {
+      case 'polyphonic_conductor':
+        return {
+          primary: `峰值 ${model.peakConcurrency} 路同时在途`,
+          secondary: `全年 ${totalTokensLabel} Token`,
+        };
+      case 'echo_alchemist':
+        return {
+          primary: `输入缓存复用 ${cachePctLabel}`,
+          secondary: `免重算 ${cachedTokensLabel} Token`,
+        };
+      case 'model_curator':
+        return {
+          primary: `横跨 ${model.distinctModels} 种模型`,
+          secondary: top3SharePct > 0 ? `Top 3 合占 ${top3SharePct.toFixed(1)}%` : `全年 ${model.activeDays} 活跃日`,
+        };
+      case 'scroll_architect':
+        return {
+          primary: `长上下文深度对话`,
+          secondary: `全年 ${totalTokensLabel} Token`,
+        };
+      case 'night_navigator':
+        return {
+          primary: `深夜高频独行节律`,
+          secondary: `全年 ${model.activeDays} 活跃日`,
+        };
+      case 'marathon_producer':
+        return {
+          primary: `最长连续活跃 ${model.longestStreakDays} 天`,
+          secondary: `全年 ${model.activeDays} 活跃日`,
+        };
+      case 'soloist':
+        return {
+          primary: `主力 ${model.topModel?.name ?? '—'}`,
+          secondary: `全年 ${totalTokensLabel} Token`,
+        };
+      case 'opening_guest':
+      default:
+        return {
+          primary: `全年 ${model.activeDays} 个活跃日`,
+          secondary: `${totalTokensLabel} Token`,
+        };
+    }
+  })();
+
+  const circadianSlots = useMemo(() => {
+    const byBucket = new Map(model.signatureSlots.map((s) => [s.bucket, s.intensity]));
+    return CIRCADIAN_LABELS.map((label, bucket) => ({
+      bucket,
+      label,
+      intensity: byBucket.get(bucket) ?? 0.14,
+      isPeak: peakCircadianBand?.bucket === bucket,
+    }));
+  }, [model.signatureSlots, peakCircadianBand?.bucket]);
+
+  // 60fps imperative SVG optical lead-line linking rightmost 3D silk star-node -> right dossier hairline
+  useEffect(() => {
+    tetherRef.current = (anchor) => {
+      const line = tetherLineRef.current;
+      const dot = tetherDotRef.current;
+      const pulse = tetherPulseRef.current;
+      const stage = stageRef.current;
+      const target = dossierHeadRef.current;
+      if (!line || !dot || !stage || !target || !anchor) {
+        if (line) line.style.opacity = '0';
+        if (dot) dot.style.opacity = '0';
+        if (pulse) pulse.style.opacity = '0';
+        return;
+      }
+      const stageRect = stage.getBoundingClientRect();
+      // Hide horizontal tether on narrow stacked mobile viewports
+      if (stageRect.width < 820) {
+        line.style.opacity = '0';
+        dot.style.opacity = '0';
+        if (pulse) pulse.style.opacity = '0';
+        return;
+      }
+      const targetRect = target.getBoundingClientRect();
+      const x1 = anchor.x - stageRect.left;
+      const y1 = anchor.y - stageRect.top;
+      const x2 = targetRect.left - stageRect.left - 14;
+      const y2 = targetRect.top - stageRect.top + 24;
+      if (x2 <= x1 + 24) {
+        line.style.opacity = '0';
+        dot.style.opacity = '0';
+        if (pulse) pulse.style.opacity = '0';
+        return;
+      }
+      const bendX = x1 + (x2 - x1) * 0.42;
+      line.setAttribute(
+        'points',
+        `${x1.toFixed(1)},${y1.toFixed(1)} ${bendX.toFixed(1)},${y2.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}`
+      );
+      line.setAttribute('stroke', anchor.color);
+      line.style.opacity = '0.58';
+
+      dot.setAttribute('cx', x2.toFixed(1));
+      dot.setAttribute('cy', y2.toFixed(1));
+      dot.setAttribute('fill', anchor.color);
+      dot.style.opacity = '0.94';
+
+      if (pulse) {
+        pulse.setAttribute('cx', x2.toFixed(1));
+        pulse.setAttribute('cy', y2.toFixed(1));
+        pulse.setAttribute('stroke', anchor.color);
+        pulse.style.opacity = '0.62';
+      }
+    };
+    return () => {
+      tetherRef.current = null;
+    };
+  }, [tetherRef]);
+
+  return (
+    <section
+      ref={stageRef}
+      className={styles.identityStage}
+      data-material={material}
+      data-role-id={activeRole.id}
+      data-reduced-motion={reducedMotion ? 'true' : 'false'}
+      aria-label={t('wrapped_story.scene_07_name')}
+    >
+      {/* 60fps imperative optical lead-line (same signature language as Acts 03 & 04) */}
+      <svg className={styles.crestTetherSvg} aria-hidden="true">
+        <polyline
+          ref={tetherLineRef}
+          className={styles.crestTetherLine}
+          fill="none"
+          strokeWidth="1.15"
+          strokeDasharray="3 3"
+        />
+        <circle ref={tetherPulseRef} className={styles.crestTetherPulse} r="6.5" fill="none" strokeWidth="1" />
+        <circle ref={tetherDotRef} className={styles.crestTetherDot} r="2.8" />
+      </svg>
+
+      <div className={styles.crestWorkspace}>
+        {/* Left (Desktop) / Top (Mobile): Frameless 3D Silk-Woven Crest Arena */}
+        <div
+          ref={arenaRef}
+          className={styles.crestArena}
+          data-identity-sanctuary="true"
+          role="button"
+          tabIndex={0}
+          aria-label={t('wrapped_story.play_signature')}
+          onPointerEnter={() => onHoverCrest(true)}
+          onPointerLeave={() => onHoverCrest(false)}
+          onClick={(e) => {
+            e.stopPropagation();
+            onPlaySignature();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              e.stopPropagation();
+              onPlaySignature();
+            }
+          }}
+        >
+          <span className={styles.crestEngravedTag} data-engraved-plate="true">
+            {engravedLabel}
+          </span>
+        </div>
+
+        {/* Right (Desktop) / Bottom (Mobile): Borderless Editorial Identity Dossier */}
+        <div className={styles.crestDossier} data-crest-dossier="true">
+          <div ref={dossierHeadRef} className={styles.crestDossierHead}>
+            <span className={styles.identityKicker}>
+              07 · {t('wrapped_story.scene_07_name')}
+              {!isViewingPrimary ? ' · 副徽预览' : ''}
+            </span>
+            <h1 className={styles.crestRoleTitle}>{t(activeRoleKeys.titleKey)}</h1>
+            <span className={styles.identityRoleEn}>{activeRole.enSubtitle}</span>
+            <p className={styles.crestTagline}>
+              {t(activeRoleKeys.taglineKey, {
+                peak: model.peakConcurrency,
+                models: model.distinctModels,
+                cache: cachePctLabel,
+              })}
+            </p>
+          </div>
+
+          {/* Role-Focused Proof Line (updates dynamically when switching sub-roles) */}
+          <div className={styles.crestProofLine} data-role-proof={activeRole.id}>
+            <strong className={styles.crestProofHero}>{activeRoleProof.primary}</strong>
+            <span className={styles.crestProofItem}>{activeRoleProof.secondary}</span>
+          </div>
+
+          {/* Interactive Role Silk Re-Weave Switcher (Primary + Sub-Roles) */}
+          {allRoles.length > 1 && (
+            <div className={styles.crestRoleSwitcher} role="tablist" aria-label={t('wrapped_story.scene_07_name')}>
+              {allRoles.map((role, idx) => {
+                const isAct = activeRole.id === role.id;
+                return (
+                  <button
+                    key={role.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isAct}
+                    className={styles.crestRoleChip}
+                    data-role-chip={role.id}
+                    data-active={isAct ? 'true' : 'false'}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectRole(role.id);
+                    }}
+                  >
+                    <RoleEmblem roleId={role.id} material={material} size={14} variant="mini" />
+                    <span>{t(getRoleI18nKeys(role.id).titleKey)}</span>
+                    {idx === 0 && <span className={styles.crestPrimaryTag}>主徽</span>}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Minimal 24h Circadian Optical Needle Ruler (echoing Act 04 Spires) */}
+          <div className={styles.crestRhythmBlock}>
+            <div className={styles.crestRhythmMeta}>
+              <span className={styles.crestRhythmLabel}>24H 节律脉冲</span>
+              {peakCircadianBand && (
+                <span className={styles.crestRhythmPeak}>
+                  最活跃 {peakCircadianBand.label}
+                </span>
+              )}
+            </div>
+            <div
+              className={styles.crestNeedleRow}
+              onPointerLeave={() => onHighlightBand(null)}
+            >
+              {circadianSlots.map((slot) => {
+                const hPx = Math.max(6, Math.round(slot.intensity * 26));
+                const isActive = highlightedBand === slot.bucket;
+                return (
+                  <button
+                    key={slot.bucket}
+                    type="button"
+                    className={styles.crestNeedleBtn}
+                    data-peak={slot.isPeak ? 'true' : 'false'}
+                    data-active={isActive ? 'true' : 'false'}
+                    aria-label={`${slot.label}:00`}
+                    onPointerEnter={() => onHighlightBand(slot.bucket)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onHighlightBand(slot.bucket);
+                      onPlaySignature();
+                    }}
+                  >
+                    <span className={styles.crestNeedleStemWrap} aria-hidden="true">
+                      <span
+                        className={styles.crestNeedleStem}
+                        style={{ height: `${hPx}px` }}
+                      />
+                    </span>
+                    <span className={styles.crestNeedleHour}>{slot.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Single Lightweight Customization Row */}
+          <div className={styles.crestControls}>
+            <div
+              className={styles.identityMatGroup}
+              role="radiogroup"
+              aria-label={t('wrapped_story.scene_07_name')}
+            >
+              {(
+                [
+                  ['titanium', 'wrapped_story.mat_titanium'],
+                  ['amber', 'wrapped_story.mat_amber'],
+                  ['prism', 'wrapped_story.mat_prism'],
+                ] as const
+              ).map(([mat, key]) => (
+                <button
+                  key={mat}
+                  type="button"
+                  role="radio"
+                  aria-checked={material === mat}
+                  className={styles.identityMatPill}
+                  data-mat={mat}
+                  data-active={material === mat ? 'true' : 'false'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectMaterial(mat);
+                  }}
+                >
+                  <span className={styles.identityMatDot} data-mat={mat} aria-hidden="true" />
+                  <span>{t(key)}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className={styles.crestActionRow}>
+              <input
+                type="text"
+                className={styles.identityEngraveInput}
+                maxLength={24}
+                value={customTitle}
+                placeholder={t('wrapped_story.engrave_placeholder')}
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => onChangeCustomTitle(e.target.value)}
+              />
+              <button
+                type="button"
+                className={styles.identitySigBtn}
+                data-play-signature="true"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPlaySignature();
+                }}
+              >
+                <span aria-hidden="true">♪</span>
+                <span>{t('wrapped_story.play_signature')}</span>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </section>

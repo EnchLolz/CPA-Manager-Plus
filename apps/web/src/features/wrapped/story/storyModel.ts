@@ -201,6 +201,13 @@ export function getModelColor(index: number): string {
   return STAGE_MODEL_COLORS[((index % STAGE_MODEL_COLORS.length) + STAGE_MODEL_COLORS.length) % STAGE_MODEL_COLORS.length];
 }
 
+export function getRoleI18nKeys(roleId: AfterEnterRoleId): { titleKey: string; taglineKey: string } {
+  return {
+    titleKey: `wrapped_story.role_${roleId}_title`,
+    taglineKey: `wrapped_story.role_${roleId}_tagline`,
+  };
+}
+
 export function packBurstLanes(
   traces: NonNullable<AnalyticsWrappedHighlightsResponse['peak_minute_burst']>['traces'],
   modelColorMap: Map<string, string>

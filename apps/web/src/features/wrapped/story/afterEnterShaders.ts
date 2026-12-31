@@ -1809,6 +1809,462 @@ export function createBokehOrbMaterial(): THREE.ShaderMaterial {
   });
 }
 
+/**
+ * Act 07 / 08 Circadian Silk-Comet Orbit Shader.
+ * Replaces solid spheres & thin wireframes with gossamer additive silk filaments,
+ * directional comet wakes, 4-point diamond star-cores, and 360-degree forge draw-in.
+ */
+export function createCircadianSilkOrbitMaterial(
+  colorHex: number,
+  accentHex: number,
+  seed: number
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uColor: { value: new THREE.Color(colorHex) },
+      uAccent: { value: new THREE.Color(accentHex) },
+      uTime: { value: 0 },
+      uSeed: { value: seed },
+      uNodeAngle: { value: 0 },
+      uNodeDir: { value: 1 },
+      uReveal: { value: 1 },
+      uSpotlight: { value: 0 },
+      uForgeFlash: { value: 0 },
+      uLayerAlpha: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+      uniform vec3 uColor;
+      uniform vec3 uAccent;
+      uniform float uTime;
+      uniform float uSeed;
+      uniform float uNodeAngle;
+      uniform float uNodeDir;
+      uniform float uReveal;
+      uniform float uSpotlight;
+      uniform float uForgeFlash;
+      uniform float uLayerAlpha;
+      varying vec2 vUv;
+
+      void main() {
+        if (uLayerAlpha <= 0.002 || uReveal <= 0.002) discard;
+        vec2 p = vUv * 2.0 - 1.0;
+        float r = length(p);
+        float ringR = 0.78;
+        float dist = abs(r - ringR);
+        if (dist > 0.22 || r > 0.995) discard;
+
+        float angle = atan(p.y, p.x);
+        float tau = 6.283185307;
+
+        // Progressive 360-deg forging draw-in with luminous leading spark
+        float relArc = fract((angle - uSeed * tau) / tau);
+        float revMask = smoothstep(relArc - 0.035, relArc + 0.012, uReveal);
+        if (revMask <= 0.002) discard;
+        float forgeTip = exp(-pow((relArc - uReveal) * 26.0, 2.0)) * step(uReveal, 0.985) * 1.45;
+
+        // Razor-fine silk filament + delicate chromatic halo
+        float core = exp(-pow(dist / (0.0068 + uSpotlight * 0.0038 + uForgeFlash * 0.005), 2.0));
+        float silkHalo = exp(-pow(dist / (0.032 + uSpotlight * 0.018), 2.0)) * 0.34;
+        float flow = 0.72 + 0.28 * sin(angle * 3.0 - uTime * (1.2 + uSeed * 0.6) * uNodeDir + uSeed * 6.28);
+
+        // Directional comet wake & 4-point diamond star-core orbiting cleanly along the silk track
+        float backDelta = fract(((uNodeAngle - angle) * uNodeDir) / tau);
+        float wake = exp(-backDelta * (6.2 - uSpotlight * 1.8)) * smoothstep(0.0, 0.012, backDelta);
+
+        vec2 nodePos = vec2(cos(uNodeAngle), sin(uNodeAngle)) * ringR;
+        vec2 dn = p - nodePos;
+        float nd = length(dn);
+        float starCore = exp(-nd * nd * 1250.0) * (1.25 + uSpotlight * 0.85);
+        float starGlow = exp(-nd * 22.0) * (0.48 + uSpotlight * 0.42);
+        // Tangential & radial 4-point micro star-flare
+        vec2 radAxis = vec2(cos(uNodeAngle), sin(uNodeAngle));
+        vec2 tanAxis = vec2(-radAxis.y, radAxis.x);
+        float aRad = abs(dot(dn, radAxis));
+        float aTan = abs(dot(dn, tanAxis));
+        float starSpike =
+          (exp(-aRad * 125.0) * exp(-aTan * 18.0) + exp(-aTan * 140.0) * exp(-aRad * 26.0)) *
+          (0.68 + uSpotlight * 0.85 + uForgeFlash * 0.5);
+
+        float edgeFade = 1.0 - smoothstep(0.92, 0.995, r);
+        float baseTrack = (core * 0.86 + silkHalo) * (0.42 + flow * 0.34 + wake * 0.75 + uSpotlight * 0.55 + uForgeFlash * 0.65);
+        float tipBoost = core * forgeTip * 1.3;
+        float energy = (baseTrack + tipBoost + starCore + starGlow + starSpike) * revMask * edgeFade;
+
+        vec3 silkCol = mix(uColor, uAccent, clamp(wake * 0.65 + uSpotlight * 0.35 + 0.18 * sin(angle * 2.0 + uTime), 0.0, 1.0));
+        vec3 col = mix(silkCol, vec3(0.95, 0.98, 1.0), clamp(starCore * 0.78 + starSpike * 0.42 + tipBoost * 0.65 + uForgeFlash * 0.32, 0.0, 0.95));
+        float alpha = clamp(energy * uLayerAlpha, 0.0, 0.96);
+        if (alpha <= 0.002) discard;
+        gl_FragColor = vec4(col * alpha, alpha);
+      }
+    `,
+  });
+}
+
+/**
+ * Act 07 / 08 Silk-Woven Crest Ribbon Shader.
+ * Directly extends the luminous AdditiveBlending optical silk language of
+ * Acts 01-05: white-hot filament core, saturated CPAMP theme-blue/amber/prism
+ * silk feather, twin orbiting comet pearls, audio-signature harmonic surge,
+ * and continuous 06 -> 07 silk-weaving reveal.
+ */
+export function createSilkCrestRibbonMaterial(
+  primaryHex: number,
+  accentHex: number,
+  coreHex: number,
+  strandIndex: number
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uPrimary: { value: new THREE.Color(primaryHex) },
+      uAccent: { value: new THREE.Color(accentHex) },
+      uCore: { value: new THREE.Color(coreHex) },
+      uTime: { value: 0 },
+      uStrand: { value: strandIndex },
+      uWeave: { value: 1 },
+      uPulsePos: { value: -1 },
+      uPulseStrength: { value: 0 },
+      uHover: { value: 0 },
+      uOpacity: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      varying float vDepth;
+      void main() {
+        vUv = uv;
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vDepth = clamp((-mvPos.z - 6.0) / 8.0, 0.0, 1.0);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uPrimary;
+      uniform vec3 uAccent;
+      uniform vec3 uCore;
+      uniform float uTime;
+      uniform float uStrand;
+      uniform float uWeave;
+      uniform float uPulsePos;
+      uniform float uPulseStrength;
+      uniform float uHover;
+      uniform float uOpacity;
+      varying vec2 vUv;
+      varying float vDepth;
+
+      float ringDist(float a, float b) {
+        float d = abs(fract(a) - fract(b));
+        return min(d, 1.0 - d);
+      }
+
+      void main() {
+        if (uOpacity <= 0.002 || uWeave <= 0.002) discard;
+
+        // Progressive silk-weaving reveal during 06 -> 07 transition
+        float weaveMask = 1.0 - smoothstep(uWeave - 0.06, uWeave + 0.015, vUv.x);
+        if (weaveMask <= 0.002) discard;
+        float weaveHead = (uWeave < 0.995)
+          ? exp(-pow((vUv.x - uWeave) / 0.045, 2.0)) * 1.35
+          : 0.0;
+
+        float d = abs(vUv.y * 2.0 - 1.0);
+        float isPrimary = step(uStrand, 0.5);
+        float coreW = mix(0.16, 0.12, isPrimary);
+        float silkW = mix(0.46, 0.52, isPrimary);
+
+        // White-hot optical filament spine + saturated liquid silk aura
+        float spine = exp(-pow(d / coreW, 2.0));
+        float silk = exp(-pow(d / silkW, 2.0));
+        float halo = exp(-pow(d / 0.90, 2.0)) * 0.22;
+        float edgeFade = 1.0 - smoothstep(0.76, 1.0, d);
+
+        // Twin luminous comet pearls cruising continuously along the woven knot
+        float c1Pos = fract(uTime * (0.095 + uStrand * 0.022) + uStrand * 0.33);
+        float c2Pos = fract(c1Pos + 0.5);
+        float dc1 = ringDist(vUv.x, c1Pos);
+        float dc2 = ringDist(vUv.x, c2Pos);
+        float comet1 = exp(-pow(dc1 / 0.042, 2.0)) * 1.15;
+        float comet2 = exp(-pow(dc2 / 0.055, 2.0)) * 0.72;
+
+        // Traveling harmonic resonance surge (audio signature / click / role morph)
+        float dp = ringDist(vUv.x, uPulsePos);
+        float pulseWave = uPulseStrength * exp(-pow(dp / 0.065, 2.0)) * 1.65;
+
+        // Subtle longitudinal silk shimmer so braided intersections feel alive
+        float shimmer = 0.84 + 0.16 * sin(vUv.x * 37.6991 - uTime * 1.6 + uStrand * 2.1);
+
+        // Depth cue: foreground silk loops slightly crisper than rear loops
+        float depthWeight = mix(1.08, 0.62, vDepth);
+
+        float strandScale = mix(0.58, 1.0, isPrimary);
+        float energy = (spine * 0.92 + silk * 0.58 + halo) * strandScale * shimmer * depthWeight;
+        energy *= (1.0 + comet1 + comet2 + pulseWave + weaveHead + uHover * 0.24);
+        energy *= edgeFade * weaveMask;
+
+        float gradMix = 0.5 + 0.5 * sin(vUv.x * 12.5663 + uTime * 0.35 + uStrand * 1.7);
+        vec3 baseCol = mix(uPrimary, uAccent, gradMix * 0.72 + (1.0 - isPrimary) * 0.22);
+        float hotMix = clamp(spine * 0.62 + (comet1 + comet2) * 0.32 + pulseWave * 0.45 + weaveHead * 0.55, 0.0, 0.95);
+        vec3 col = mix(baseCol, uCore, hotMix);
+
+        float alpha = clamp(energy * uOpacity, 0.0, 0.98);
+        if (alpha <= 0.002) discard;
+        gl_FragColor = vec4(col * alpha, alpha);
+      }
+    `,
+  });
+}
+
+/**
+ * Crisp 4-point diamond star-core flare anchoring the Silk-Woven Crest focal nodes
+ * (matches the optical star-flares of Acts 01, 03, and 04).
+ */
+export function createSilkCrestFlareMaterial(
+  primaryHex: number,
+  coreHex: number
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uPrimary: { value: new THREE.Color(primaryHex) },
+      uCore: { value: new THREE.Color(coreHex) },
+      uPulse: { value: 0 },
+      uOpacity: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uPrimary;
+      uniform vec3 uCore;
+      uniform float uPulse;
+      uniform float uOpacity;
+      varying vec2 vUv;
+      void main() {
+        if (uOpacity <= 0.002) discard;
+        vec2 p = vUv * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+        float core = exp(-r * r * 36.0);
+        float halo = exp(-r * r * 6.5) * 0.42;
+        float crossH = exp(-abs(p.y) * 26.0) * exp(-abs(p.x) * 3.8);
+        float crossV = exp(-abs(p.x) * 26.0) * exp(-abs(p.y) * 3.8);
+        float flare = (core * 1.25 + halo + (crossH + crossV) * (0.48 + uPulse * 0.35)) * (1.0 - smoothstep(0.75, 1.0, r));
+        vec3 col = mix(uPrimary, uCore, clamp(core * 0.85 + (crossH + crossV) * 0.35, 0.0, 1.0));
+        float alpha = clamp(flare * uOpacity * (1.0 + uPulse * 0.45), 0.0, 1.0);
+        if (alpha <= 0.002) discard;
+        gl_FragColor = vec4(col * alpha, alpha);
+      }
+    `,
+  });
+}
+
+/**
+ * Quiet optical collimation laser beam for the Act 06 -> 07 transition.
+ * Shoots smoothly inward from outer dark space to focus dead-center, holds
+ * while the obsidian crystal condenses, then powers down cleanly (zero explosion).
+ */
+export function createCollimationLaserMaterial(primaryHex: number, accentHex: number): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uPrimary: { value: new THREE.Color(primaryHex) },
+      uAccent: { value: new THREE.Color(accentHex) },
+      uHead: { value: 0 }, // 0..1 inward front along beam (0=outer origin, 1=center crystal)
+      uTail: { value: 0 }, // 0..1 retracting tail
+      uIntensity: { value: 0.8 },
+      uOpacity: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+      uniform vec3 uPrimary;
+      uniform vec3 uAccent;
+      uniform float uHead;
+      uniform float uTail;
+      uniform float uIntensity;
+      uniform float uOpacity;
+      varying vec2 vUv;
+
+      void main() {
+        if (uOpacity <= 0.002 || uHead <= uTail + 0.004) discard;
+        // vUv.y: 0 at outer origin -> 1 at center crystal focus; vUv.x: 0..1 across beam width
+        float x = abs(vUv.x * 2.0 - 1.0);
+        float core = exp(-x * x * 135.0);
+        float halo = exp(-x * x * 14.0) * 0.24;
+        float edgeMask = 1.0 - smoothstep(0.75, 1.0, x);
+
+        float headMask = 1.0 - smoothstep(uHead - 0.06, uHead + 0.008, vUv.y);
+        float tailMask = smoothstep(uTail - 0.01, uTail + 0.14, vUv.y);
+        float segMask = headMask * tailMask;
+        if (segMask <= 0.002) discard;
+
+        // Bright optical leading needle tip & focal lock glow near center
+        float tipSpark = exp(-pow((vUv.y - uHead) * 28.0, 2.0)) * step(uHead, 0.995) * 1.15;
+        float centerFocus = smoothstep(0.65, 1.0, vUv.y) * 0.52;
+        float energy = (core * (0.95 + tipSpark + centerFocus) + halo * (0.65 + centerFocus)) * segMask * edgeMask * uIntensity;
+
+        vec3 col = mix(uPrimary, uAccent, clamp(vUv.y * 0.72 + tipSpark * 0.5, 0.0, 1.0));
+        col = mix(col, vec3(0.96, 0.99, 1.0), clamp(core * 0.68 + tipSpark * 0.55, 0.0, 0.94));
+        float alpha = clamp(energy * uOpacity, 0.0, 0.92);
+        if (alpha <= 0.002) discard;
+        gl_FragColor = vec4(col * alpha, alpha);
+      }
+    `,
+  });
+}
+
+/**
+ * Horizontal 3D Silk Acoustic Standing-Wave String passing behind the Act 07 Crystal Monolith.
+ * Encodes the user's 8 circadian 3-hour shares along the horizontal axis and ripples
+ * organically when the personal sound signature plays or a circadian needle is hovered.
+ */
+export function createHarmonicSilkRibbonMaterial(
+  primaryHex: number,
+  accentHex: number,
+  tertiaryHex: number
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uPrimary: { value: new THREE.Color(primaryHex) },
+      uAccent: { value: new THREE.Color(accentHex) },
+      uTertiary: { value: new THREE.Color(tertiaryHex) },
+      uTime: { value: 0 },
+      uBandsA: { value: new THREE.Vector4(0.3, 0.3, 0.5, 0.9) },
+      uBandsB: { value: new THREE.Vector4(0.6, 0.5, 0.4, 0.3) },
+      uHoverBand: { value: -1 },
+      uResonance: { value: 0 },
+      uReveal: { value: 1 },
+      uOpacity: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+      uniform vec3 uPrimary;
+      uniform vec3 uAccent;
+      uniform vec3 uTertiary;
+      uniform float uTime;
+      uniform vec4 uBandsA;
+      uniform vec4 uBandsB;
+      uniform float uHoverBand;
+      uniform float uResonance;
+      uniform float uReveal;
+      uniform float uOpacity;
+      varying vec2 vUv;
+
+      float sampleCircadian(float u) {
+        float x = clamp(u, 0.0, 1.0) * 7.0;
+        float w = 0.0;
+        float s = 0.0;
+        for (int i = 0; i < 8; i++) {
+          float fi = float(i);
+          float d = x - fi;
+          float g = exp(-d * d * 2.1);
+          float v = i == 0 ? uBandsA.x
+                  : i == 1 ? uBandsA.y
+                  : i == 2 ? uBandsA.z
+                  : i == 3 ? uBandsA.w
+                  : i == 4 ? uBandsB.x
+                  : i == 5 ? uBandsB.y
+                  : i == 6 ? uBandsB.z
+                  : uBandsB.w;
+          w += v * g;
+          s += g;
+        }
+        return w / max(s, 0.001);
+      }
+
+      void main() {
+        if (uOpacity <= 0.002 || uReveal <= 0.002) discard;
+
+        // Horizontal reveal spreading gently outward from center
+        float halfSpan = abs(vUv.x - 0.5) * 2.0;
+        float revMask = 1.0 - smoothstep(uReveal - 0.08, uReveal + 0.02, halfSpan);
+        if (revMask <= 0.002) discard;
+
+        // Soft taper at left & right ends + subtle dip right behind the central emblem so center stays serene
+        float endFade = smoothstep(0.0, 0.14, vUv.x) * smoothstep(1.0, 0.86, vUv.x);
+        float centerCalm = 0.42 + 0.58 * smoothstep(0.06, 0.24, abs(vUv.x - 0.5));
+
+        float bandEnergy = sampleCircadian(vUv.x);
+        float hoverBoost = 0.0;
+        if (uHoverBand >= 0.0) {
+          float hx = (uHoverBand + 0.5) / 8.0;
+          hoverBoost = exp(-pow((vUv.x - hx) * 11.5, 2.0));
+        }
+
+        float y = vUv.y * 2.0 - 1.0;
+        float ampBase = (0.06 + bandEnergy * 0.24 + hoverBoost * 0.14) * (1.0 + uResonance * 1.15);
+
+        // Three delicate layered silk harmonic standing-wave strings
+        float w1 = sin(vUv.x * 25.1327 - uTime * (1.35 + uResonance * 2.8)) * ampBase
+                 + sin(vUv.x * 50.2654 + uTime * 2.1) * ampBase * 0.22;
+        float w2 = sin(vUv.x * 18.8495 + uTime * (1.05 + uResonance * 2.2) + 1.4) * ampBase * 0.78;
+        float w3 = cos(vUv.x * 31.4159 - uTime * (0.9 + uResonance * 2.5) + 2.6) * ampBase * 0.55;
+
+        float s1 = exp(-pow((y - w1) / (0.012 + uResonance * 0.008), 2.0));
+        float h1 = exp(-pow((y - w1) / 0.065, 2.0)) * 0.22;
+        float s2 = exp(-pow((y - w2) / 0.011, 2.0)) * 0.62;
+        float s3 = exp(-pow((y - w3) / 0.010, 2.0)) * 0.44;
+        // Whisper-thin central baseline axis
+        float axisLine = exp(-pow(y / 0.007, 2.0)) * 0.18;
+
+        // Traveling harmonic pulse beads during sound signature playback
+        float pulsePos = fract(uTime * 0.62);
+        float pulseGlow = (exp(-pow((vUv.x - (0.5 + pulsePos * 0.5)) * 18.0, 2.0)) + exp(-pow((vUv.x - (0.5 - pulsePos * 0.5)) * 18.0, 2.0))) * uResonance * 0.85;
+
+        float energy = (s1 + h1 + s2 + s3 + axisLine) * (0.62 + bandEnergy * 0.52 + hoverBoost * 0.85 + pulseGlow + uResonance * 0.55);
+        energy *= endFade * centerCalm * revMask;
+
+        vec3 silkCol = mix(uPrimary, uAccent, clamp(vUv.x * 0.5 + bandEnergy * 0.45 + hoverBoost * 0.4, 0.0, 1.0));
+        silkCol = mix(silkCol, uTertiary, clamp(s2 * 0.45 + pulseGlow * 0.4, 0.0, 0.55));
+        vec3 col = mix(silkCol, vec3(0.96, 0.99, 1.0), clamp(s1 * 0.42 + hoverBoost * 0.45 + pulseGlow * 0.5, 0.0, 0.88));
+        float alpha = clamp(energy * uOpacity, 0.0, 0.92);
+        if (alpha <= 0.002) discard;
+        gl_FragColor = vec4(col * alpha, alpha);
+      }
+    `,
+  });
+}
+
 
 
 

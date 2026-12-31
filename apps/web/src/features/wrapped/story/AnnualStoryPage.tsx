@@ -10,6 +10,7 @@ import {
   EnsemblePolyphonyScene,
   FirstLightStageScene,
   GuessLeadStageScene,
+  IdentityStageScene,
   ObsidianLedgerScene,
   OvertureCastScene,
   PeakDayStageScene,
@@ -34,6 +35,7 @@ import { cpampSymbolColor } from './storyBrandIcons';
 import {
   AFTER_ENTER_SCENES,
   buildAfterEnterModel,
+  getRoleI18nKeys,
   type AfterEnterRoleId,
   type AfterEnterSceneId,
   type KeycapMaterialId,
@@ -45,13 +47,6 @@ type ScaleLens = ScaleLensId;
 type ExportTabKind = ExportArtifactKind | 'highlight_reel';
 
 
-
-function getRoleI18nKeys(roleId: AfterEnterRoleId): { titleKey: string; taglineKey: string } {
-  return {
-    titleKey: `wrapped_story.role_${roleId}_title`,
-    taglineKey: `wrapped_story.role_${roleId}_tagline`,
-  };
-}
 
 export default function AnnualStoryPage() {
   const { t, i18n } = useTranslation();
@@ -139,9 +134,16 @@ export default function AnnualStoryPage() {
   const [polyphonyHoverModel, setPolyphonyHoverModel] = useState<string | null>(null);
   const [showReceiptPricing, setShowReceiptPricing] = useState(false);
   const [receiptTorn, setReceiptTorn] = useState(false);
-  const [keycapMaterial, setKeycapMaterial] = useState<KeycapMaterialId>('prism');
+  const [keycapMaterial, setKeycapMaterial] = useState<KeycapMaterialId>('titanium');
   const [customTitle, setCustomTitle] = useState('');
   const [signaturePlayNonce, setSignaturePlayNonce] = useState(0);
+  const [highlightedCircadianBand, setHighlightedCircadianBand] = useState<number | null>(null);
+  const [identityRoleOverride, setIdentityRoleOverride] = useState<AfterEnterRoleId | null>(null);
+  const [identityHovered, setIdentityHovered] = useState(false);
+  const identityArenaRef = useRef<HTMLDivElement | null>(null);
+  const identityTetherRef = useRef<
+    ((anchor: { x: number; y: number; color: string } | null) => void) | null
+  >(null);
   const [orbitAngles, setOrbitAngles] = useState({ yaw: 0, pitch: 0 });
 
   // Export Studio Modal State (Strict Public Allowlist by default)
@@ -194,6 +196,9 @@ export default function AnnualStoryPage() {
     setSoloPulseNonce(0);
     setGuessEnsembleNonce(0);
     setSignaturePlayNonce(0);
+    setHighlightedCircadianBand(null);
+    setIdentityRoleOverride(null);
+    setIdentityHovered(false);
     setUserSelectedDayHour(null);
     setHoveredDayHour(null);
     setSundialPulseNonce(0);
@@ -743,6 +748,11 @@ export default function AnnualStoryPage() {
           sundialHitRef={sundialHitRef}
           sundialAnchorRef={sundialAnchorRef}
           receiptPricingRevealed={showReceiptPricing}
+          identityArenaRef={identityArenaRef}
+          identityRole={identityRoleOverride ?? model.primaryRole.id}
+          identityHovered={identityHovered}
+          identityTetherRef={identityTetherRef}
+          highlightedCircadianBand={highlightedCircadianBand}
           signaturePlayNonce={signaturePlayNonce}
           sampleAudioEnergy={sampleAudioEnergy}
           climaxBloomed={climaxBloomed}
@@ -1100,88 +1110,35 @@ export default function AnnualStoryPage() {
             />
           )}
 
-          {/* ACT 07 · IDENTITY HALO */}
+          {/* ACT 07 · SILK-WOVEN CREST & IDENTITY DOSSIER */}
           {currentScene === 'identity' && primaryRoleKeys && (
-            <section className={`${styles.sceneFrame} ${styles.identityLayout}`}>
-              <div className={styles.identityHeader}>
-                <span className={styles.kicker}>07 · {t('wrapped_story.scene_07_name')}</span>
-                <h1 className={styles.roleTitle}>{t(primaryRoleKeys.titleKey)}</h1>
-                <span className={styles.roleEn}>{model.primaryRole.enSubtitle}</span>
-                <p className={styles.subStatement}>
-                  {t(primaryRoleKeys.taglineKey, {
-                    peak: model.peakConcurrency,
-                    models: model.distinctModels,
-                    cache: `${(model.cacheHitRatio * 100).toFixed(1)}%`,
-                  })}
-                </p>
-                {model.subRoles.length > 0 && (
-                  <div className={styles.subBadgeRow}>
-                    {model.subRoles.map((sub) => (
-                      <span key={sub.id} className={styles.subBadge}>
-                        {t(getRoleI18nKeys(sub.id).titleKey)}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className={styles.identityFooter}>
-                {customTitle.trim() && (
-                  <div className={styles.engravedPlate} aria-live="polite">
-                    <span>{customTitle.trim()}</span>
-                  </div>
-                )}
-                <div className={styles.keycapControlDock}>
-                  {(
-                    [
-                      ['titanium', 'wrapped_story.mat_titanium'],
-                      ['amber', 'wrapped_story.mat_amber'],
-                      ['prism', 'wrapped_story.mat_prism'],
-                    ] as const
-                  ).map(([mat, key]) => (
-                    <button
-                      key={mat}
-                      type="button"
-                      className={styles.lensPill}
-                      data-active={keycapMaterial === mat ? 'true' : 'false'}
-                      onClick={() => {
-                        setKeycapMaterial(mat);
-                        scoreRef.current?.playLaserEtch();
-                      }}
-                    >
-                      <span className={styles.materialSwatch} data-mat={mat} aria-hidden="true" />
-                      <span>{t(key)}</span>
-                    </button>
-                  ))}
-                  <input
-                    type="text"
-                    className={styles.engraveInput}
-                    maxLength={24}
-                    value={customTitle}
-                    placeholder={t('wrapped_story.engrave_placeholder')}
-                    onChange={(e) => setCustomTitle(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className={styles.lensPill}
-                    onClick={() => {
-                      setSignaturePlayNonce((n) => n + 1);
-                      scoreRef.current?.playPersonalSignatureNow();
-                    }}
-                  >
-                    ♪ {t('wrapped_story.play_signature')}
-                  </button>
-                </div>
-                {peakCircadianBand && (
-                  <div className={styles.circadianLegend}>
-                    <span>{t('wrapped_story.identity_rings_note')}</span>
-                    <span className={styles.circadianPeakTag}>
-                      {t('wrapped_story.identity_peak_band', { band: peakCircadianBand.label })}
-                    </span>
-                  </div>
-                )}
-              </div>
-            </section>
+            <IdentityStageScene
+              model={model}
+              material={keycapMaterial}
+              activeRoleId={identityRoleOverride ?? model.primaryRole.id}
+              customTitle={customTitle}
+              peakCircadianBand={peakCircadianBand}
+              highlightedBand={highlightedCircadianBand}
+              arenaRef={identityArenaRef}
+              tetherRef={identityTetherRef}
+              reducedMotion={reducedMotion}
+              onSelectRole={(roleId) => {
+                setIdentityRoleOverride(roleId);
+                setSignaturePlayNonce((n) => n + 1);
+                scoreRef.current?.playLaserEtch();
+              }}
+              onHoverCrest={setIdentityHovered}
+              onSelectMaterial={(mat) => {
+                setKeycapMaterial(mat);
+                scoreRef.current?.playLaserEtch();
+              }}
+              onChangeCustomTitle={setCustomTitle}
+              onHighlightBand={setHighlightedCircadianBand}
+              onPlaySignature={() => {
+                setSignaturePlayNonce((n) => n + 1);
+                scoreRef.current?.playPersonalSignatureNow();
+              }}
+            />
           )}
 
           {/* ACT 08 · AFTER ENTER FINALE */}

@@ -17,6 +17,8 @@ import {
   create3DSilkWaveMaterial,
   createRingStardustMaterial,
   createShockwaveRingMaterial,
+  createSilkCrestFlareMaterial,
+  createSilkCrestRibbonMaterial,
   createSingularityCoreMaterial,
   createSingularityFlashMaterial,
   createHorizonAxisMaterial,
@@ -27,8 +29,14 @@ import {
   createWarpConvergeMaterial,
   createWarpStarfieldMaterial,
 } from './afterEnterShaders';
+import {
+  buildLedgerPerimeterStart,
+  buildSilkCrestTopology,
+  type SilkCrestPoint3,
+} from './silkCrestGeometry';
 import type {
   AfterEnterModel,
+  AfterEnterRoleId,
   AfterEnterSceneId,
   KeycapMaterialId,
 } from './storyModel';
@@ -86,6 +94,16 @@ export interface AfterEnterStageProps {
   >;
   /** Act 06: true when user reveals public pricing estimate on receipt */
   receiptPricingRevealed?: boolean;
+  /** Act 07: open arena DOM rect so the 3D Silk-Woven Crest aligns cleanly in the left/top stage */
+  identityArenaRef?: RefObject<HTMLDivElement | null>;
+  /** Act 07: active role topology being woven in 3D (primary or hovered/selected secondary role) */
+  identityRole?: AfterEnterRoleId;
+  /** Act 07: true while user hovers the 3D silk crest arena */
+  identityHovered?: boolean;
+  /** Act 07: 60fps imperative screen-space projection for the optical lead-line from the rightmost star-node */
+  identityTetherRef?: RefObject<((anchor: { x: number; y: number; color: string } | null) => void) | null>;
+  /** Act 07: optional hovered/selected circadian 3-hour band (0..7) spotlighted in 3D */
+  highlightedCircadianBand?: number | null;
   /** Act 07: incremented when user replays the 8-band circadian audio signature */
   signaturePlayNonce?: number;
   /** Zero-allocation audio FFT energy sampler from Opus score engine */
@@ -126,18 +144,6 @@ const CPAMP_SPECTRUM_HEX = [
   CPAMP_PRISM.violet,
   CPAMP_PRISM.amber,
   CPAMP_PRISM.rose,
-] as const;
-
-/** Circadian 8-slot colors: Midnight (Violet/Blue) -> Dawn (Emerald) -> Noon (Cyan/Amber) -> Evening (Rose/Violet) */
-const CIRCADIAN_8_HEX = [
-  CPAMP_PRISM.violet, // 00-03
-  CPAMP_PRISM.blue,   // 03-06
-  CPAMP_PRISM.emerald,// 06-09
-  CPAMP_PRISM.cyan,   // 09-12
-  CPAMP_PRISM.amber,  // 12-15
-  CPAMP_PRISM.rose,   // 15-18
-  CPAMP_PRISM.violet, // 18-21
-  CPAMP_PRISM.blue,   // 21-24
 ] as const;
 
 interface SceneCameraTarget {
@@ -655,9 +661,10 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         depthWrite: false,
       })
     );
-    orbitalDirGroup.add(new THREE.Mesh(obsInnerDialGeo, obsInnerDialMat));
+    const obsInnerDialMesh = new THREE.Mesh(obsInnerDialGeo, obsInnerDialMat);
+    orbitalDirGroup.add(obsInnerDialMesh);
 
-    // 60 Precision radial ticks (12 monthly major + 48 fine minor) + delicate crosshairs
+    // 60 Precision radial ticks (12 monthly major + 48 fine minor)
     const tickVerts: number[] = [];
     for (let i = 0; i < 60; i++) {
       const a = (i / 60) * Math.PI * 2;
@@ -666,9 +673,6 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       const r1 = isMajor ? 1.37 : 1.31;
       tickVerts.push(Math.cos(a) * r0, Math.sin(a) * r0, 0, Math.cos(a) * r1, Math.sin(a) * r1, 0);
     }
-    // Whisper-thin crosshair axes
-    tickVerts.push(-1.68, 0, 0, -1.42, 0, 0, 1.42, 0, 0, 1.68, 0, 0);
-    tickVerts.push(0, -1.52, 0, 0, -1.4, 0, 0, 1.4, 0, 0, 1.52, 0);
     const obsTicksGeo = track(new THREE.BufferGeometry());
     obsTicksGeo.setAttribute('position', new THREE.Float32BufferAttribute(tickVerts, 3));
     const obsTicksMat = track(
@@ -680,7 +684,20 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         depthWrite: false,
       })
     );
-    orbitalDirGroup.add(new THREE.LineSegments(obsTicksGeo, obsTicksMat));
+    const obsTicksLines = new THREE.LineSegments(obsTicksGeo, obsTicksMat);
+    orbitalDirGroup.add(obsTicksLines);
+
+    // Crosshair axes kept separate so Act 07 renders a single pristine 60-tick dial without visual clutter
+    const crosshairVerts = [
+      -1.68, 0, 0, -1.42, 0, 0,
+      1.42, 0, 0, 1.68, 0, 0,
+      0, -1.52, 0, 0, -1.4, 0,
+      0, 1.4, 0, 0, 1.52, 0,
+    ];
+    const obsCrosshairGeo = track(new THREE.BufferGeometry());
+    obsCrosshairGeo.setAttribute('position', new THREE.Float32BufferAttribute(crosshairVerts, 3));
+    const obsCrosshairLines = new THREE.LineSegments(obsCrosshairGeo, obsTicksMat);
+    orbitalDirGroup.add(obsCrosshairLines);
 
     // 4 Nested tilted hairline CPAMP orbits + satellite beads
     const obsSatGeo = track(new THREE.SphereGeometry(0.036, 12, 12));
@@ -919,63 +936,203 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       });
     });
 
-    // Act 07 / 08: 8 Real 3-Hour Circadian Time-Band Orbital Tracks (00-03 .. 21-24)
+    // Act 07 / 08: Atmospheric Bokeh Stardust Field encircling the Sculpted Crystal Relic
     const circadianGroup = new THREE.Group();
     coreGroup.add(circadianGroup);
 
-    const nodeGeo = track(new THREE.SphereGeometry(0.068, 10, 10));
-    const sigOrbits: Array<{
-      mesh: THREE.Mesh;
-      mat: THREE.ShaderMaterial;
-      node: THREE.Mesh;
-      nodeMat: THREE.MeshBasicMaterial;
-      radius: number;
-      speed: number;
-      phase: number;
-      intensity: number;
-      bucket: number;
-    }> = [];
+    // =========================================================================
+    // ACT 07 / 08 (SILK-WOVEN CREST): ONE-BLOODLINE 3D BRAIDED SILK RIBBON KNOT
+    // Unwinds from Act 06's obsidian ledger perimeter and weaves into the user's
+    // role-specific 3D silk knot (morphs smoothly when switching sub-roles).
+    // =========================================================================
+    const CREST_SAMPLES = 180;
+    const CREST_SCALE = 1.48;
+    const crestGroup = new THREE.Group();
+    coreGroup.add(crestGroup);
 
-    initModel.signatureSlots.forEach((slot, idx) => {
-      const hex = CIRCADIAN_8_HEX[slot.bucket % CIRCADIAN_8_HEX.length];
-      const radius = 1.54 + idx * 0.145;
-      const arcSpan = 0.24 + slot.intensity * 0.52;
-      const phase = idx / 8 + slot.noteDegree * 0.05;
-      const speed = (idx % 2 === 0 ? 1 : -1) * (0.075 + slot.intensity * 0.12);
-      // Keep every orbit gracefully tilted away from edge-on PI/2 so no vertical white laser slashes across text
-      const tiltX = 0.44 + (idx % 4) * 0.16;
-      const tiltY = (idx % 2 === 0 ? 1 : -1) * (0.24 + (idx % 3) * 0.18);
+    const ledgerStartStrands = buildLedgerPerimeterStart(CREST_SAMPLES);
+    let currentCrestRole: AfterEnterRoleId = propsRef.current.identityRole ?? initModel.primaryRole.id;
+    let targetCrestTopo = buildSilkCrestTopology(currentCrestRole, CREST_SAMPLES);
+    let crestMorphAge = 10;
 
-      const geo = track(new THREE.TorusGeometry(radius, 0.009 + slot.intensity * 0.008, 8, 96));
-      const mat = track(createOrbitalArcMaterial(hex, arcSpan, phase, speed));
+    // Live morphed centerline points per strand + live focal star-node positions
+    const liveCrestStrands: SilkCrestPoint3[][] = targetCrestTopo.strands.map((pts) =>
+      pts.map((p) => ({ x: p.x * CREST_SCALE, y: p.y * CREST_SCALE, z: p.z * CREST_SCALE }))
+    );
+    const liveCrestNodes: SilkCrestPoint3[] = targetCrestTopo.nodes.map((p) => ({
+      x: p.x * CREST_SCALE,
+      y: p.y * CREST_SCALE,
+      z: p.z * CREST_SCALE,
+    }));
+
+    const buildCrestRibbonGeo = (samples: number) => {
+      const vertCount = (samples + 1) * 2;
+      const pos = new Float32Array(vertCount * 3);
+      const uvs = new Float32Array(vertCount * 2);
+      const indices: number[] = [];
+      for (let i = 0; i <= samples; i++) {
+        const u = i / samples;
+        uvs[i * 4] = u;
+        uvs[i * 4 + 1] = 0;
+        uvs[i * 4 + 2] = u;
+        uvs[i * 4 + 3] = 1;
+        if (i < samples) {
+          const a = i * 2;
+          const b = a + 1;
+          const c = a + 2;
+          const d = a + 3;
+          indices.push(a, b, c, b, d, c);
+        }
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      g.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+      g.setIndex(indices);
+      return g;
+    };
+
+    const crestRibbons = [0, 1, 2].map((sIdx) => {
+      const geo = track(buildCrestRibbonGeo(CREST_SAMPLES));
+      const mat = track(createSilkCrestRibbonMaterial(0x3b82f6, 0x38bdf8, 0xeef7ff, sIdx));
       const mesh = new THREE.Mesh(geo, mat);
-      mesh.rotation.set(tiltX, tiltY, idx * 0.35);
-      circadianGroup.add(mesh);
-
-      const nodeMat = track(
-        new THREE.MeshBasicMaterial({
-          color: hex,
-          transparent: true,
-          opacity: 0.85,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-        })
-      );
-      const node = new THREE.Mesh(nodeGeo, nodeMat);
-      circadianGroup.add(node);
-
-      sigOrbits.push({
-        mesh,
+      mesh.frustumCulled = false;
+      mesh.renderOrder = sIdx === 0 ? 4 : 3;
+      crestGroup.add(mesh);
+      return {
+        geo,
+        posAttr: geo.getAttribute('position') as THREE.BufferAttribute,
         mat,
-        node,
-        nodeMat,
-        radius,
-        speed,
-        phase: phase * Math.PI * 2,
-        intensity: slot.intensity,
-        bucket: slot.bucket,
-      });
+        mesh,
+        halfWidth: sIdx === 0 ? 0.145 : sIdx === 1 ? 0.088 : 0.068,
+      };
     });
+
+    // 4 Crisp 4-point diamond star-core flares riding the knot's focal intersections
+    const crestFlareGeo = track(new THREE.PlaneGeometry(0.68, 0.68));
+    const crestFlares = [0, 1, 2, 3].map(() => {
+      const mat = track(createSilkCrestFlareMaterial(0x60a5fa, 0xf8fafc));
+      const mesh = new THREE.Mesh(crestFlareGeo, mat);
+      mesh.renderOrder = 5;
+      crestGroup.add(mesh);
+      return { mesh, mat };
+    });
+
+    // Subtle central luminous star-heart anchoring the center of every woven silk crest
+    const crestCenterFlareMat = track(createSilkCrestFlareMaterial(0x60a5fa, 0xf8fafc));
+    const crestCenterFlare = new THREE.Mesh(crestFlareGeo, crestCenterFlareMat);
+    crestCenterFlare.position.set(0, 0, 0.04);
+    crestCenterFlare.renderOrder = 5;
+    crestGroup.add(crestCenterFlare);
+
+    // Whisper-thin 60-tick astronomical optical ring framing the 3D silk knot
+    const crestCompassVerts: number[] = [];
+    for (let i = 0; i < 60; i++) {
+      const a = (i / 60) * Math.PI * 2;
+      const isMajor = i % 5 === 0;
+      const r0 = 2.12;
+      const r1 = isMajor ? 2.24 : 2.17;
+      crestCompassVerts.push(Math.cos(a) * r0, Math.sin(a) * r0, -0.32, Math.cos(a) * r1, Math.sin(a) * r1, -0.32);
+    }
+    const crestCompassGeo = track(new THREE.BufferGeometry());
+    crestCompassGeo.setAttribute('position', new THREE.Float32BufferAttribute(crestCompassVerts, 3));
+    const crestCompassMat = track(
+      new THREE.LineBasicMaterial({
+        color: 0x93c5fd,
+        transparent: true,
+        opacity: 0.24,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    const crestCompassTicks = new THREE.LineSegments(crestCompassGeo, crestCompassMat);
+    crestGroup.add(crestCompassTicks);
+
+    const crestHairRingGeo = track(new THREE.TorusGeometry(2.12, 0.0045, 6, 128));
+    const crestHairRingMat = track(
+      new THREE.MeshBasicMaterial({
+        color: 0x60a5fa,
+        transparent: true,
+        opacity: 0.16,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    const crestHairRing = new THREE.Mesh(crestHairRingGeo, crestHairRingMat);
+    crestHairRing.position.z = -0.32;
+    crestGroup.add(crestHairRing);
+
+    const crestTan = new THREE.Vector3();
+    const crestSide = new THREE.Vector3();
+    const crestCamLocal = new THREE.Vector3();
+    const crestNodeWorld = new THREE.Vector3();
+    const crestProjVec = new THREE.Vector3();
+    let crestHoverSmooth = 0;
+    let crestPulseAge = 99;
+
+    // Act 07 / 08: Soft floating bokeh orbs encircling the 3D circadian halo (tinted live by material)
+    const IDENTITY_BOKEH_COUNT = 124;
+    const identityBokehPosArr = new Float32Array(IDENTITY_BOKEH_COUNT * 3);
+    const identityBokehColArr = new Float32Array(IDENTITY_BOKEH_COUNT * 3);
+    const identityBokehSizeArr = new Float32Array(IDENTITY_BOKEH_COUNT);
+    const identityBokehAlphaArr = new Float32Array(IDENTITY_BOKEH_COUNT);
+    const identityBokehMeta: Array<{
+      angle: number;
+      radius: number;
+      yBase: number;
+      zBase: number;
+      orbitSpeed: number;
+      riseSpeed: number;
+      phase: number;
+      baseAlpha: number;
+      paletteSlot: 0 | 1 | 2;
+    }> = [];
+    for (let i = 0; i < IDENTITY_BOKEH_COUNT; i++) {
+      const angle = hash01(i, 901) * Math.PI * 2;
+      const radius = 1.65 + hash01(i, 902) * 2.15;
+      const yBase = (hash01(i, 903) - 0.5) * 3.1;
+      const zBase = (hash01(i, 904) - 0.5) * 1.9;
+      const paletteSlot: 0 | 1 | 2 = i % 5 === 0 ? 2 : i % 2 === 0 ? 0 : 1;
+      identityBokehMeta.push({
+        angle,
+        radius,
+        yBase,
+        zBase,
+        orbitSpeed: (i % 2 === 0 ? 1 : -1) * (0.04 + hash01(i, 905) * 0.08),
+        riseSpeed: 0.04 + hash01(i, 906) * 0.09,
+        phase: hash01(i, 907) * Math.PI * 2,
+        baseAlpha: 0.16 + hash01(i, 908) * 0.42,
+        paletteSlot,
+      });
+      identityBokehPosArr[i * 3] = Math.cos(angle) * radius;
+      identityBokehPosArr[i * 3 + 1] = yBase;
+      identityBokehPosArr[i * 3 + 2] = zBase;
+      identityBokehSizeArr[i] = 2.0 + Math.pow(hash01(i, 909), 1.8) * 6.5;
+      identityBokehAlphaArr[i] = 0;
+    }
+    const identityBokehGeo = track(new THREE.BufferGeometry());
+    identityBokehGeo.setAttribute('position', new THREE.BufferAttribute(identityBokehPosArr, 3));
+    identityBokehGeo.setAttribute('aColor', new THREE.BufferAttribute(identityBokehColArr, 3));
+    identityBokehGeo.setAttribute('aSize', new THREE.BufferAttribute(identityBokehSizeArr, 1));
+    identityBokehGeo.setAttribute('aAlpha', new THREE.BufferAttribute(identityBokehAlphaArr, 1));
+    const identityBokehMat = track(createBokehOrbMaterial());
+    const identityBokehPts = new THREE.Points(identityBokehGeo, identityBokehMat);
+    circadianGroup.add(identityBokehPts);
+
+    const identityProjVec = new THREE.Vector3();
+    const identityUnprojA = new THREE.Vector3();
+    const identityUnprojB = new THREE.Vector3();
+    const matTintA = new THREE.Color();
+    const matTintB = new THREE.Color();
+    const matTintC = new THREE.Color();
+    const matTickCol = new THREE.Color();
+    const IDENTITY_MAT_PALETTES: Record<
+      KeycapMaterialId,
+      { ringA: number; ringB: number; ringC: number; dial: number; ticks: number }
+    > = {
+      titanium: { ringA: 0x60a5fa, ringB: 0x38bdf8, ringC: 0xe2e8f0, dial: 0x60a5fa, ticks: 0xcbd5e1 },
+      amber: { ringA: 0xfbbf24, ringB: 0xf59e0b, ringC: 0xfef3c7, dial: 0xfbbf24, ticks: 0xfde68a },
+      prism: { ringA: 0xc084fc, ringB: 0x22d3ee, ringC: 0x34d399, dial: 0xc084fc, ticks: 0xe9d5ff },
+    };
 
     // =========================================================================
     // ACT 02 (SCALE): LIVE 3D PROPORTIONAL TOKEN RING + ACT 01->02 SINGULARITY BURST
@@ -1918,11 +2075,14 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     let prevSoloNonce = propsRef.current.soloPulseNonce ?? 0;
     let prevEnsembleNonce = propsRef.current.guessEnsembleNonce ?? 0;
     let prevSigNonce = propsRef.current.signaturePlayNonce ?? 0;
+    let prevMaterial: KeycapMaterialId = propsRef.current.keycapMaterial;
     let prevRevealed = Boolean(propsRef.current.guessedModel);
     let prevKeycapPress = 0;
     let lensWaveAge = 99;
     let overtureBurstAge = 99;
     let sigCascadeAge = 99;
+    let identityForgeAge = initScene === 'identity' ? 10 : 99;
+    let identityReforgeAge = 99;
     let warpPulse = 0;
 
     const isTheaterScene = (sc: AfterEnterSceneId) =>
@@ -1998,7 +2158,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
     let warpConvergeAge = 0;
     let burstAlpha = initScene === 'polyphony' ? 1 : 0;
     let receiptAlpha = initScene === 'receipt' ? 1 : 0;
-    let horizonAlpha = isTheaterScene(initScene) || initScene === 'receipt' ? 0 : 0.62;
+    let horizonAlpha = initScene === 'after_enter' ? 0.56 : 0;
     let attrRotZ = 0;
     let smoothedHourU = (propsRef.current.selectedDayHour ?? initModel.peakDayHourPeak) / 23;
 
@@ -2069,9 +2229,40 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           }
           if (cur.scene === 'identity') {
             sigCascadeAge = 0;
+            identityForgeAge = 0;
+            identityReforgeAge = 99;
+            crestPulseAge = 0.25;
+            // Seed silk strands along Act 06's obsidian ledger perimeter so they unwind & weave smoothly
+            for (let s = 0; s < 3; s++) {
+              const src = ledgerStartStrands[s];
+              const dst = liveCrestStrands[s];
+              for (let i = 0; i <= CREST_SAMPLES; i++) {
+                dst[i].x = src[i].x * 1.15 + 1.55;
+                dst[i].y = src[i].y * 1.15;
+                dst[i].z = src[i].z;
+              }
+            }
           }
+        } else if (cur.scene === 'identity') {
+          identityForgeAge = 10;
         }
         prevScene = cur.scene;
+      }
+
+      if (prevMaterial !== cur.keycapMaterial) {
+        prevMaterial = cur.keycapMaterial;
+        if (cur.scene === 'identity' && !cur.reducedMotion && identityForgeAge > 0.55) {
+          identityReforgeAge = 0;
+          crestPulseAge = 0;
+        }
+      }
+
+      const nextCrestRole: AfterEnterRoleId = cur.identityRole ?? cur.model.primaryRole.id;
+      if (nextCrestRole !== currentCrestRole) {
+        currentCrestRole = nextCrestRole;
+        targetCrestTopo = buildSilkCrestTopology(currentCrestRole, CREST_SAMPLES);
+        crestMorphAge = 0;
+        crestPulseAge = 0;
       }
 
       const activeLens: ScaleLensId = cur.scaleLens ?? 'total';
@@ -2120,11 +2311,14 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         });
       }
 
-      // Act 07 signature replay 8-band cascade trigger
+      // Act 07 signature replay harmonic silk pulse trigger
       if ((cur.signaturePlayNonce ?? 0) !== prevSigNonce) {
         prevSigNonce = cur.signaturePlayNonce ?? 0;
         sigCascadeAge = 0;
+        crestPulseAge = 0;
       }
+      crestMorphAge += rawDt;
+      crestPulseAge += rawDt;
 
       // Subtle serene forward breath the instant user clicks Enter on Act 00 (zero jarring shockwave flash)
       if (cur.scene === 'overture' && cur.keycapPress > 0.01 && prevKeycapPress <= 0.01) {
@@ -2137,6 +2331,8 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       if (lensWaveAge < 3.0) lensWaveAge += rawDt;
       if (overtureBurstAge < 3.0) overtureBurstAge += rawDt;
       if (sigCascadeAge < 5.0) sigCascadeAge += rawDt;
+      if (identityForgeAge < 6.0) identityForgeAge += rawDt;
+      if (identityReforgeAge < 4.0) identityReforgeAge += rawDt;
       warpPulse *= Math.exp(-2.4 * rawDt);
 
       const targetCollapse = cur.scene === 'overture' ? cur.keycapPress : 0;
@@ -2173,6 +2369,20 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           ? THREE.MathUtils.clamp(warpConvergeAge / 1.48, 0, 1)
           : 0;
 
+      // Act 07 quiet silk-weaving assembly & sound-signature resonance (zero explosive spike)
+      const prismAssemble =
+        cur.scene === 'identity' && !cur.reducedMotion
+          ? THREE.MathUtils.smoothstep(identityForgeAge, 0.12, 0.95)
+          : 1;
+      const soundResonance =
+        cur.scene === 'identity' && !cur.reducedMotion && sigCascadeAge < 2.6
+          ? Math.sin(Math.min(1, sigCascadeAge / 0.16) * (Math.PI * 0.5)) * Math.exp(-sigCascadeAge * 1.25)
+          : 0;
+      const quietBloomLift =
+        cur.scene === 'identity' && !cur.reducedMotion
+          ? Math.sin(Math.min(1, identityForgeAge / 1.25) * Math.PI) * 0.08 + soundResonance * 0.12
+          : 0;
+
       if (bloomPass) {
         const extraClimax =
           cur.scene === 'polyphony' && cur.climaxBloomed ? 0.08 + detonationSpike * 0.92 : 0;
@@ -2180,7 +2390,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         const extraAudio = smoothAudio.bass * 0.06;
         const targetStrength = cur.reducedMotion
           ? Math.min(0.28, rig.bloomStrength)
-          : rig.bloomStrength + extraClimax + extraCollapse + extraAudio;
+          : rig.bloomStrength + extraClimax + quietBloomLift + extraCollapse + extraAudio;
         const bloomDamp = detonationSpike > 0.2 ? Math.min(1, rawDt * 18) : camDamp;
         bloomPass.strength += (targetStrength - bloomPass.strength) * bloomDamp;
       }
@@ -2226,6 +2436,13 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
             );
             targetLookVec.set(0, 0, 0);
           }
+        } else if (cur.scene === 'identity') {
+          // 06 -> 07 Quiet darkroom macro glide: calm slow focus-in (zero concussion or snap-out)
+          const macroGlide = 1 - Math.pow(1 - Math.min(1, identityForgeAge / 1.4), 3);
+          targetCamPos.z += (1 - macroGlide) * 1.15;
+          targetCamPos.x += Math.sin(elapsed * 0.22) * 0.08 + smoothedYaw * 0.28;
+          targetCamPos.y += Math.cos(elapsed * 0.18) * 0.05 - smoothedPitch * 0.16;
+          targetFov = rig.fov + (1 - macroGlide) * 2.4;
         } else if (cur.scene === 'after_enter') {
           targetCamPos.x += Math.sin(elapsed * 0.18) * 0.65;
         }
@@ -2263,10 +2480,11 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
               : 0.78;
       starOpacity += (targetStarOpacity - starOpacity) * fadeDamp;
 
-      // Continuous per-layer cross-fade alphas (Act 01 renders via full-bleed FirstLightLiquidCanvas)
-      coreAlpha += ((cur.scene === 'identity' || cur.scene === 'after_enter' ? 1 : 0) - coreAlpha) * fadeDamp;
+      // Continuous per-layer cross-fade alphas (Act 07 & 08 showcase the unified 3D Silk-Woven Crest)
+      const isCrestScene = cur.scene === 'identity' || cur.scene === 'after_enter';
+      coreAlpha += ((isCrestScene ? 1 : 0) - coreAlpha) * fadeDamp;
       fanAlpha += (0 - fanAlpha) * fadeDamp;
-      circadianAlpha += ((cur.scene === 'identity' || cur.scene === 'after_enter' ? 1 : 0) - circadianAlpha) * fadeDamp;
+      circadianAlpha += ((isCrestScene ? 1 : 0) - circadianAlpha) * fadeDamp;
       const duelIntroAge = cur.reducedMotion || duelIntroStartMs < 0 ? 10 : Math.max(0, (now - duelIntroStartMs) / 1000);
       const duelUnfold = THREE.MathUtils.smoothstep(duelIntroAge, 0, 0.55);
       const scaleRingReady = cur.scene === 'scale' && (cur.reducedMotion || scaleIntroAge >= SCALE_RING_REVEAL_S);
@@ -2276,7 +2494,7 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
       sundialAlpha += ((cur.scene === 'remember_day' ? 1 : 0) - sundialAlpha) * fadeDamp;
       burstAlpha += ((cur.scene === 'polyphony' ? 1 : 0) - burstAlpha) * fadeDamp;
       receiptAlpha += ((cur.scene === 'receipt' ? 1 : 0) - receiptAlpha) * fadeDamp;
-      horizonAlpha += ((inTheater || cur.scene === 'receipt' ? 0 : 0.56) - horizonAlpha) * fadeDamp;
+      horizonAlpha += ((cur.scene === 'after_enter' ? 0.56 : 0) - horizonAlpha) * fadeDamp;
 
       // Direction A Volumetric Dark Theater Spotlight targets (strict CPAMP 6-color semantics)
       let targetSpotX = 0.5;
@@ -2400,24 +2618,205 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
         tmpColC.setHex(pal.colorC);
         tmpRim.setHex(pal.rim);
 
-        const targetCoreY =
+        const idMatSpec = IDENTITY_MAT_PALETTES[cur.keycapMaterial] ?? IDENTITY_MAT_PALETTES.titanium;
+        matTintA.setHex(idMatSpec.ringA);
+        matTintB.setHex(idMatSpec.ringB);
+        matTintC.setHex(idMatSpec.ringC);
+        matTickCol.setHex(idMatSpec.ticks);
+
+        let targetCoreX = 0;
+        let targetCoreY =
           cur.scene === 'after_enter'
             ? -0.08 + Math.sin(elapsed * 0.85) * 0.03
             : cur.scene === 'identity'
-              ? -0.14 + Math.sin(elapsed * 1.0) * 0.03
+              ? 0.06 + Math.sin(elapsed * 0.9) * 0.025
               : -0.04 + Math.sin(elapsed * 0.95) * 0.03;
-        const baseScale =
+        let baseScale =
           cur.scene === 'after_enter'
             ? 0.62
             : cur.scene === 'identity'
-              ? 0.56
+              ? 0.68
               : 0.96 * (1 + collapseProgress * 0.12);
 
-        coreGroup.position.y += (targetCoreY + (1 - coreAlpha) * 0.28 - coreGroup.position.y) * camDamp;
-        coreGroup.scale.setScalar(baseScale * (0.9 + 0.1 * coreAlpha) * (1 + smoothAudio.bass * 0.02));
+        // Project Act 07 .crestArena DOM rect into z=0 world space so the 3D Silk-Woven Crest aligns cleanly
+        if (cur.scene === 'identity' && cur.identityArenaRef?.current) {
+          const hostRect = host.getBoundingClientRect();
+          const arenaRect = cur.identityArenaRef.current.getBoundingClientRect();
+          if (hostRect.width > 0 && hostRect.height > 0 && arenaRect.width > 40 && arenaRect.height > 40) {
+            camera.updateMatrixWorld();
+            identityProjVec.set(0, 0, 0).project(camera);
+            const ndcZ = identityProjVec.z;
+            const leftNdc = ((arenaRect.left - hostRect.left) / hostRect.width) * 2 - 1;
+            const rightNdc = ((arenaRect.right - hostRect.left) / hostRect.width) * 2 - 1;
+            const topNdc = 1 - ((arenaRect.top - hostRect.top) / hostRect.height) * 2;
+            const botNdc = 1 - ((arenaRect.bottom - hostRect.top) / hostRect.height) * 2;
+            identityUnprojA.set(leftNdc, topNdc, ndcZ).unproject(camera);
+            identityUnprojB.set(rightNdc, botNdc, ndcZ).unproject(camera);
+            targetCoreX = (identityUnprojA.x + identityUnprojB.x) * 0.5;
+            targetCoreY =
+              (identityUnprojA.y + identityUnprojB.y) * 0.5 +
+              (cur.reducedMotion ? 0 : Math.sin(elapsed * 0.8) * 0.025);
+            const arenaWorldH = Math.max(1.2, identityUnprojA.y - identityUnprojB.y);
+            const arenaWorldW = Math.max(1.2, identityUnprojB.x - identityUnprojA.x);
+            const isNarrowArena = camera.aspect < 0.78;
+            baseScale = THREE.MathUtils.clamp(
+              Math.min(arenaWorldW, arenaWorldH) / (isNarrowArena ? 4.9 : 4.75),
+              0.46,
+              1.02
+            );
+          }
+        }
 
-        // 1. DIRECTION: OPTICAL PRISM (Machined dark-obsidian glass triangle + sharp CPAMP lasers)
-        const pAlpha = coreAlpha * prismDirAlpha;
+        coreGroup.position.x += (targetCoreX - coreGroup.position.x) * camDamp;
+        coreGroup.position.y += (targetCoreY + (1 - coreAlpha) * 0.18 - coreGroup.position.y) * camDamp;
+        coreGroup.scale.setScalar(baseScale * (0.92 + 0.08 * coreAlpha) * (1 + smoothAudio.bass * 0.02));
+
+        // ACT 07 / 08: 3D Silk-Woven Crest (Braided Luminous Silk Ribbons + 4 Diamond Star-Cores)
+        const isRelicScene = cur.scene === 'identity' || cur.scene === 'after_enter';
+        crestGroup.visible = isRelicScene && coreAlpha > 0.004;
+        if (crestGroup.visible) {
+          crestHoverSmooth += ((cur.identityHovered ? 1 : 0) - crestHoverSmooth) * (1 - Math.exp(-7 * rawDt));
+          const weaveProgress =
+            cur.scene === 'identity' && !cur.reducedMotion
+              ? THREE.MathUtils.smoothstep(identityForgeAge, 0.0, 1.05)
+              : 1;
+          const morphDamp = cur.reducedMotion ? 0.55 : 1 - Math.exp(-(crestMorphAge < 1.2 ? 5.6 : 4.2) * rawDt);
+          const breathe = cur.reducedMotion ? 1 : 1 + Math.sin(elapsed * 1.15) * 0.022 + soundResonance * 0.055;
+
+          // Gentle face-on 3D sculptural sway (never spins 90° edge-on so every role crest stays iconic)
+          crestGroup.rotation.set(
+            (cur.reducedMotion ? 0.08 : 0.08 + Math.sin(elapsed * 0.36) * 0.08) - smoothedPitch * 0.24,
+            (cur.reducedMotion ? 0.14 : Math.sin(elapsed * 0.42) * 0.26) + smoothedYaw * 0.38,
+            cur.reducedMotion ? 0 : Math.sin(elapsed * 0.28) * 0.035
+          );
+          crestGroup.updateMatrixWorld();
+
+          // Compute camera direction in crestGroup local space so ribbon strip stays always face-on
+          crestCamLocal.copy(camera.position);
+          crestGroup.worldToLocal(crestCamLocal).normalize();
+
+          const pulseActive = !cur.reducedMotion && crestPulseAge >= 0 && crestPulseAge < 1.65;
+          const pulsePos = pulseActive ? (crestPulseAge / 1.45) % 1 : -1;
+          const pulseStrength = pulseActive
+            ? Math.sin(Math.min(1, crestPulseAge / 1.65) * Math.PI) * 1.15
+            : Math.max(0, soundResonance * 0.75);
+
+          // Morph each braided strand smoothly toward targetCrestTopo and extrude smooth face-on silk ribbon
+          for (let s = 0; s < 3; s++) {
+            const livePts = liveCrestStrands[s];
+            const tgtPts = targetCrestTopo.strands[s];
+            const rb = crestRibbons[s];
+            const posArr = rb.posAttr.array as Float32Array;
+            const hw = rb.halfWidth * (1 + crestHoverSmooth * 0.12 + pulseStrength * 0.14);
+
+            for (let i = 0; i <= CREST_SAMPLES; i++) {
+              const lp = livePts[i];
+              const tp = tgtPts[i];
+              const waveMod =
+                cur.reducedMotion
+                  ? 0
+                  : Math.sin((i / CREST_SAMPLES) * Math.PI * 2 * targetCrestTopo.symmetry - elapsed * 1.4 + s) *
+                    (0.025 + soundResonance * 0.065);
+              const tx = tp.x * CREST_SCALE * (breathe + waveMod);
+              const ty = tp.y * CREST_SCALE * (breathe + waveMod);
+              const tz = tp.z * CREST_SCALE * (breathe + waveMod * 0.5);
+              lp.x += (tx - lp.x) * morphDamp;
+              lp.y += (ty - lp.y) * morphDamp;
+              lp.z += (tz - lp.z) * morphDamp;
+            }
+
+            for (let i = 0; i <= CREST_SAMPLES; i++) {
+              const prev = livePts[i === 0 ? CREST_SAMPLES - 1 : i - 1];
+              const curr = livePts[i];
+              const next = livePts[i === CREST_SAMPLES ? 1 : i + 1];
+              crestTan.set(next.x - prev.x, next.y - prev.y, next.z - prev.z);
+              if (crestTan.lengthSq() < 1e-8) crestTan.set(1, 0, 0);
+              else crestTan.normalize();
+              crestSide.crossVectors(crestTan, crestCamLocal);
+              if (crestSide.lengthSq() < 1e-6) crestSide.set(0, 1, 0);
+              else crestSide.normalize();
+
+              const vIdx = i * 6;
+              posArr[vIdx] = curr.x - crestSide.x * hw;
+              posArr[vIdx + 1] = curr.y - crestSide.y * hw;
+              posArr[vIdx + 2] = curr.z - crestSide.z * hw;
+              posArr[vIdx + 3] = curr.x + crestSide.x * hw;
+              posArr[vIdx + 4] = curr.y + crestSide.y * hw;
+              posArr[vIdx + 5] = curr.z + crestSide.z * hw;
+            }
+            rb.posAttr.needsUpdate = true;
+
+            (rb.mat.uniforms.uPrimary.value as THREE.Color).lerp(s === 0 ? matTintA : matTintB, camDamp * 1.9);
+            (rb.mat.uniforms.uAccent.value as THREE.Color).lerp(s === 2 ? matTintC : matTintB, camDamp * 1.9);
+            (rb.mat.uniforms.uCore.value as THREE.Color).lerp(matTickCol, camDamp * 1.9);
+            rb.mat.uniforms.uTime.value = elapsed;
+            rb.mat.uniforms.uWeave.value = weaveProgress;
+            rb.mat.uniforms.uPulsePos.value = pulsePos;
+            rb.mat.uniforms.uPulseStrength.value = pulseStrength;
+            rb.mat.uniforms.uHover.value = crestHoverSmooth;
+            rb.mat.uniforms.uOpacity.value = coreAlpha * (s === 0 ? 0.96 : s === 1 ? 0.72 : 0.56);
+          }
+
+          // Update 4 focal diamond star-core flares & track rightmost screen-space anchor for optical tether
+          let bestScreenX = -Infinity;
+          let tetherAnchor: { x: number; y: number; color: string } | null = null;
+          const hostRect = cur.scene === 'identity' ? host.getBoundingClientRect() : null;
+          const activeColorHex = `#${matTintA.getHexString()}`;
+
+          for (let n = 0; n < 4; n++) {
+            const ln = liveCrestNodes[n];
+            const tn = targetCrestTopo.nodes[n] ?? targetCrestTopo.nodes[0];
+            ln.x += (tn.x * CREST_SCALE * breathe - ln.x) * morphDamp;
+            ln.y += (tn.y * CREST_SCALE * breathe - ln.y) * morphDamp;
+            ln.z += (tn.z * CREST_SCALE * breathe - ln.z) * morphDamp;
+
+            const fl = crestFlares[n];
+            fl.mesh.position.set(ln.x, ln.y, ln.z);
+            fl.mesh.lookAt(camera.position);
+            const nodeScale = 0.85 + 0.25 * Math.sin(elapsed * 2.1 + n * 1.57) + pulseStrength * 0.28 + crestHoverSmooth * 0.14;
+            fl.mesh.scale.setScalar(nodeScale);
+            (fl.mat.uniforms.uPrimary.value as THREE.Color).lerp(matTintA, camDamp * 1.9);
+            (fl.mat.uniforms.uCore.value as THREE.Color).lerp(matTickCol, camDamp * 1.9);
+            fl.mat.uniforms.uPulse.value = pulseStrength + crestHoverSmooth * 0.45;
+            fl.mat.uniforms.uOpacity.value = coreAlpha * weaveProgress * 0.92;
+
+            if (hostRect && hostRect.width > 0 && hostRect.height > 0 && cur.identityTetherRef?.current) {
+              crestNodeWorld.set(ln.x, ln.y, ln.z).applyMatrix4(crestGroup.matrixWorld);
+              crestProjVec.copy(crestNodeWorld).project(camera);
+              const sx = (crestProjVec.x * 0.5 + 0.5) * hostRect.width;
+              const sy = (-crestProjVec.y * 0.5 + 0.5) * hostRect.height;
+              if (sx > bestScreenX) {
+                bestScreenX = sx;
+                tetherAnchor = { x: sx, y: sy, color: activeColorHex };
+              }
+            }
+          }
+
+          if (cur.scene === 'identity' && cur.identityTetherRef?.current) {
+            cur.identityTetherRef.current(weaveProgress > 0.65 ? tetherAnchor : null);
+          }
+
+          // Subtle luminous central star-heart breathing in sync with the 4 perimeter nodes
+          crestCenterFlare.lookAt(camera.position);
+          const centerBreath = cur.reducedMotion ? 0.56 : 0.52 + 0.14 * Math.sin(elapsed * 2.1);
+          crestCenterFlare.scale.setScalar(centerBreath + pulseStrength * 0.24 + crestHoverSmooth * 0.12);
+          (crestCenterFlareMat.uniforms.uPrimary.value as THREE.Color).lerp(matTintA, camDamp * 1.9);
+          (crestCenterFlareMat.uniforms.uCore.value as THREE.Color).lerp(matTickCol, camDamp * 1.9);
+          crestCenterFlareMat.uniforms.uPulse.value = 0.22 + pulseStrength * 0.8 + crestHoverSmooth * 0.35;
+          crestCenterFlareMat.uniforms.uOpacity.value = coreAlpha * weaveProgress * 0.72;
+
+          // Whisper-thin 60-tick compass halo rotating calmly behind the silk crest
+          crestCompassTicks.rotation.z = elapsed * 0.032;
+          crestCompassMat.color.lerp(matTickCol, camDamp * 1.6);
+          crestCompassMat.opacity = (0.18 + crestHoverSmooth * 0.10) * coreAlpha * weaveProgress;
+          crestHairRingMat.color.lerp(matTintA, camDamp * 1.6);
+          crestHairRingMat.opacity = (0.12 + pulseStrength * 0.12) * coreAlpha * weaveProgress;
+        } else if (cur.identityTetherRef?.current) {
+          cur.identityTetherRef.current(null);
+        }
+
+        // 1. DIRECTION: OPTICAL PRISM (Overture only — Acts 07/08 own the pure 3D Silk-Woven Crest)
+        const pAlpha = (cur.scene === 'identity' || cur.scene === 'after_enter' ? 0 : coreAlpha) * prismDirAlpha;
         prismDirGroup.visible = pAlpha > 0.004;
         if (prismDirGroup.visible) {
           (prismMat.uniforms.uColorA.value as THREE.Color).lerp(tmpColA, camDamp);
@@ -2460,8 +2859,8 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           }
         }
 
-        // 2. DIRECTION: PRECISION ORBITAL OBSERVATORY (Swiss hairline dial + 4 tilted orbits)
-        const oAlpha = coreAlpha * orbitalDirAlpha;
+        // 2. DIRECTION: PRECISION ORBITAL OBSERVATORY (disabled on Act 07/08 so the Sculpted Crystal Relic owns the stage)
+        const oAlpha = (cur.scene === 'identity' || cur.scene === 'after_enter' ? 0 : coreAlpha) * orbitalDirAlpha;
         orbitalDirGroup.visible = oAlpha > 0.004;
         if (orbitalDirGroup.visible) {
           orbitalDirGroup.rotation.set(
@@ -2470,6 +2869,12 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
             0
           );
           obsOuterRing.rotation.z = elapsed * 0.025;
+          obsTicksLines.rotation.z = 0;
+          obsInnerDialMesh.visible = true;
+          obsCrosshairLines.visible = true;
+          obsOuterMat.color.lerp(matTintA, camDamp * 1.5);
+          obsInnerDialMat.color.lerp(matTintB, camDamp * 1.5);
+          obsTicksMat.color.lerp(matTickCol, camDamp * 1.5);
           obsOuterMat.opacity = 0.46 * oAlpha;
           obsInnerDialMat.opacity = 0.28 * oAlpha;
           obsTicksMat.opacity = 0.42 * oAlpha;
@@ -2478,8 +2883,9 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           obsHaloMat.uniforms.uLayerAlpha.value = 0.62 * oAlpha;
           obsHaloMat.uniforms.uAudio.value = smoothAudio.bass;
           obsHaloMat.uniforms.uBloom.value = 0.28 + collapseProgress * 0.55;
-
           obsOrbits.forEach((ob, idx) => {
+            ob.mesh.visible = true;
+            ob.sat.visible = true;
             ob.mesh.rotation.z += dt * (idx % 2 === 0 ? 0.06 : -0.055);
             ob.mat.uniforms.uTime.value = elapsed;
             ob.mat.uniforms.uLayerAlpha.value = oAlpha * 0.92;
@@ -2492,8 +2898,8 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           });
         }
 
-        // 3. DIRECTION: LIVE PRECISION OSCILLOSCOPE (6-channel CPAMP telemetry waves + playhead)
-        const sAlpha = coreAlpha * signalDirAlpha;
+        // 3. DIRECTION: LIVE PRECISION OSCILLOSCOPE (Overture only)
+        const sAlpha = (cur.scene === 'identity' || cur.scene === 'after_enter' ? 0 : coreAlpha) * signalDirAlpha;
         signalDirGroup.visible = sAlpha > 0.004;
         if (signalDirGroup.visible) {
           signalDirGroup.rotation.set(smoothedPitch * 0.14, smoothedYaw * 0.16, 0);
@@ -2532,28 +2938,39 @@ export function AfterEnterStage(props: AfterEnterStageProps) {
           });
         }
 
-        // Act 07 / 08: 8 Real 3-Hour Circadian Tracks (shown in Prism & Orbital directions)
+        // Act 07 / 08: Quiet Deep-Space Bokeh Stardust framing the Sculpted Obsidian Crystal Relic
         const cOrbAlpha = circadianAlpha * (1 - signalDirAlpha * 0.88);
         circadianGroup.visible = cOrbAlpha > 0.004;
         if (circadianGroup.visible) {
-          circadianGroup.rotation.set(smoothedPitch * 0.45, smoothedYaw * 0.55, 0);
-          const activeBeatPos = sigCascadeAge / 0.34;
-          sigOrbits.forEach((so, idx) => {
-            so.mesh.rotation.z += dt * (idx % 2 === 0 ? 0.075 : -0.065);
-            so.mat.uniforms.uTime.value = elapsed;
-            so.mat.uniforms.uLayerAlpha.value = cOrbAlpha * (0.42 + so.intensity * 0.58);
-            const cascadeGlow =
-              sigCascadeAge < 3.6 ? Math.exp(-Math.pow((activeBeatPos - so.bucket) * 1.45, 2)) : 0;
-            so.mat.uniforms.uSpotlight.value = cascadeGlow;
-            so.mat.uniforms.uPulse.value = smoothAudio.mid * 0.75 + cascadeGlow * 0.65;
+          circadianGroup.rotation.set(smoothedPitch * 0.14, smoothedYaw * 0.18, 0);
 
-            const a = elapsed * so.speed * 4.2 + so.phase;
-            so.node.position
-              .set(Math.cos(a) * so.radius, Math.sin(a) * so.radius, 0)
-              .applyEuler(so.mesh.rotation);
-            so.node.scale.setScalar((0.75 + so.intensity * 0.55 + cascadeGlow * 0.95) * cOrbAlpha);
-            so.nodeMat.opacity = (0.48 + so.intensity * 0.4 + cascadeGlow * 0.5) * cOrbAlpha;
-          });
+          identityBokehMat.uniforms.uPixelRatio.value = renderer.getPixelRatio();
+          identityBokehMat.uniforms.uLayerAlpha.value = cOrbAlpha * (0.35 + 0.65 * prismAssemble);
+          const idPosAttr = identityBokehGeo.getAttribute('position') as THREE.BufferAttribute;
+          const idColAttr = identityBokehGeo.getAttribute('aColor') as THREE.BufferAttribute;
+          const idAlphaAttr = identityBokehGeo.getAttribute('aAlpha') as THREE.BufferAttribute;
+          for (let i = 0; i < identityBokehMeta.length; i++) {
+            const bm = identityBokehMeta[i];
+            const ang = bm.angle + (cur.reducedMotion ? 0 : elapsed * bm.orbitSpeed * 0.65);
+            const ySpan = 3.8;
+            const yFlow = cur.reducedMotion
+              ? bm.yBase
+              : ((((bm.yBase + ySpan * 0.5 + elapsed * bm.riseSpeed * 0.72) % ySpan) + ySpan) % ySpan) - ySpan * 0.5;
+            identityBokehPosArr[i * 3] = Math.cos(ang) * (bm.radius * 1.18);
+            identityBokehPosArr[i * 3 + 1] = yFlow;
+            identityBokehPosArr[i * 3 + 2] = bm.zBase - 0.55;
+            const cSrc = bm.paletteSlot === 0 ? matTintA : bm.paletteSlot === 1 ? matTintB : matTintC;
+            identityBokehColArr[i * 3] = cSrc.r;
+            identityBokehColArr[i * 3 + 1] = cSrc.g;
+            identityBokehColArr[i * 3 + 2] = cSrc.b;
+            const edgeFade = 1 - Math.abs(yFlow) / (ySpan * 0.56);
+            const twinkle = cur.reducedMotion ? 0.75 : 0.45 + 0.55 * Math.sin(elapsed * 1.2 + bm.phase);
+            identityBokehAlphaArr[i] =
+              Math.min(0.85, bm.baseAlpha * 0.72 * Math.max(0, edgeFade) * twinkle * (1 + soundResonance * 0.55));
+          }
+          idPosAttr.needsUpdate = true;
+          idColAttr.needsUpdate = true;
+          idAlphaAttr.needsUpdate = true;
         }
       }
 
