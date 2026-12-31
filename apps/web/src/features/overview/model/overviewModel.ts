@@ -537,31 +537,33 @@ const EMAIL = /([^@\s/]+)@([^@\s/]+)/;
 
 /**
  * The email's name, which is how people know their accounts:
- * `claude-52aa2655-jo@example.com.json` -> `jo`. The domain is added only when
- * another account of the provider has the same name and plan.
+ * `claude-52aa2655-jo@example.com.json` -> `jo`. Accounts of a provider that
+ * would share a name and plan get the domain, or the start of their file's id
+ * when the whole address is the same too.
  */
 export const nameAccounts = (credentials: OverviewCredential[]): Map<string, string> => {
   const parts = credentials.map((credential) => {
     const raw = credential.raw.raw as { email?: unknown } | undefined;
     const base = credential.fileName.replace(/\.json$/i, '');
-    const prefix = new RegExp(`^${credential.provider}-(?:[0-9a-f]{8}-)?`, 'i');
+    const prefix = new RegExp(`^${credential.provider}-(?:([0-9a-f]{8})-)?`, 'i');
+    const id = prefix.exec(base)?.[1]?.slice(0, 4);
     const source =
       typeof raw?.email === 'string' && raw.email ? raw.email : base.replace(prefix, '');
     const match = EMAIL.exec(source);
+    const short = match ? match[1] : source;
+    const group = [credential.provider, formatPlanType(credential.planType)].join('\n');
     return {
-      credential,
-      short: match ? match[1] : source,
-      full: match ? `${match[1]}@${match[2]}` : base,
+      key: credential.key,
+      group,
+      names: [short, match ? `${short}@${match[2]}` : base, id ? `${short} (${id})` : base],
     };
   });
-  const identity = (part: (typeof parts)[number]) =>
-    [part.credential.provider, part.short, formatPlanType(part.credential.planType)].join('\n');
-  const seen = new Map<string, number>();
-  for (const part of parts) seen.set(identity(part), (seen.get(identity(part)) ?? 0) + 1);
+  const isShared = (group: string, name: string, level: number) =>
+    parts.filter((part) => part.group === group && part.names[level] === name).length > 1;
   return new Map(
-    parts.map((part) => [
-      part.credential.key,
-      (seen.get(identity(part)) ?? 0) > 1 ? part.full : part.short,
+    parts.map(({ key, group, names }) => [
+      key,
+      names.find((name, level) => !isShared(group, name, level)) ?? names[names.length - 1],
     ])
   );
 };

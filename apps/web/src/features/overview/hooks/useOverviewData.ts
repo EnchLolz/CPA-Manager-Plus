@@ -340,14 +340,16 @@ export function useOverviewData(): OverviewData {
           getLabel: (snapshot) => labelForSnapshotWindowId(snapshot.provider_window_id),
         }
       );
+      const account = routing[row.provider]?.order.find(
+        (entry) => entry.auth_index === row.authIndex && entry.name === row.fileName
+      );
       return {
+        // A browser only knows the plans it has refreshed itself; the manager knows them all.
         ...buildOverviewCredential(
-          row,
+          account?.plan ? { ...row, planType: account.plan } : row,
           merged,
           nowMs,
-          routing.claude?.order.find(
-            (account) => account.auth_index === row.authIndex && account.name === row.fileName
-          )?.fable
+          account?.fable
         ),
         refreshAtMs: overviewQuotaRefreshAtMs(
           row.provider,

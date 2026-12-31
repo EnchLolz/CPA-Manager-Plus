@@ -475,6 +475,14 @@ describe('accounts at a glance', () => {
     expect(maskAccountName('nathan')).toBe('n•••');
   });
 
+  it('tells two logins of one address apart even before their plans are known', () => {
+    const accounts = [
+      credential('claude-52aa2655-jo@one.com'),
+      credential('claude-3c53bcdc-jo@one.com'),
+    ];
+    expect(Array.from(nameAccounts(accounts).values())).toEqual(['jo (52aa)', 'jo (3c53)']);
+  });
+
   it('marks an account in use only while requests are recent', () => {
     const account = { auth_file: 'a.json', auth_index: 'a', calls: 4, last_seen_ms: NOW - 60_000 };
     const live = { window_minutes: 30, calls: 4, tokens: 9, accounts: [account] };

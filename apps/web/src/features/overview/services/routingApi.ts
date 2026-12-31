@@ -17,6 +17,8 @@ export interface RoutingAccount {
   auth_index: string;
   priority: number;
   tier?: string;
+  /** The subscription, such as `plan_max`, once the manager has looked it up. */
+  plan?: string;
   cycle_end_ms?: number;
   used_percent?: number;
   pinned?: boolean;

@@ -18,14 +18,16 @@ import (
 // RoutingAccount is one enabled credential in a provider's routing order.
 // Higher priority is preferred by CLIProxyAPI, so index 0 receives traffic first.
 type RoutingAccount struct {
-	Fable       *FableQuota `json:"fable,omitempty"`
-	Name        string      `json:"name"`
-	AuthIndex   string      `json:"auth_index"`
-	Priority    int         `json:"priority"`
-	Tier        string      `json:"tier,omitempty"`
-	CycleEndMS  *int64      `json:"cycle_end_ms,omitempty"`
-	UsedPercent *float64    `json:"used_percent,omitempty"`
-	Pinned      bool        `json:"pinned,omitempty"`
+	Fable *FableQuota `json:"fable,omitempty"`
+	// Plan is the subscription, such as plan_max, once it is known.
+	Plan        string   `json:"plan,omitempty"`
+	Name        string   `json:"name"`
+	AuthIndex   string   `json:"auth_index"`
+	Priority    int      `json:"priority"`
+	Tier        string   `json:"tier,omitempty"`
+	CycleEndMS  *int64   `json:"cycle_end_ms,omitempty"`
+	UsedPercent *float64 `json:"used_percent,omitempty"`
+	Pinned      bool     `json:"pinned,omitempty"`
 	// QuotaUnknown marks an account ranked without a current quota observation.
 	QuotaUnknown bool `json:"quota_unknown,omitempty"`
 	// QuotaError is the latest failed quota read, kept until one succeeds, with

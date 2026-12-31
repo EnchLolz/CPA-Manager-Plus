@@ -31,6 +31,8 @@ type ClaudeQuotaWorker struct {
 	usage fableReader
 	// fableScope is the id of the Fable allowance in usage-scope headers.
 	fableScope    string
+	plans         map[string]claudePlan
+	planPath      string
 	config        claudeQuotaConfig
 	writer        claudeQuotaWriter
 	client        *http.Client
@@ -61,6 +63,7 @@ func NewClaudeQuotaWorker(config claudeQuotaConfig, writer claudeQuotaWriter) *C
 		now:           time.Now,
 	}
 	w.loadRetries(os.Getenv("USAGE_DATA_DIR"))
+	w.loadPlans(os.Getenv("USAGE_DATA_DIR"))
 	w.pinPath = routingPinPath(os.Getenv("USAGE_DATA_DIR"), "claude")
 	w.pin = loadRoutingPin(w.pinPath)
 	return w
@@ -136,36 +139,40 @@ func (w *ClaudeQuotaWorker) poll(ctx context.Context) error {
 		status.LastPollAtMS = time.Now().UnixMilli()
 	})
 	if w.resetPriority {
-		return w.applyAndReport(ctx, setup, files)
+		err := w.applyAndReport(ctx, setup, files)
+		w.refreshPlans(ctx, setup, files)
+		return err
 	}
 	return nil
 }
 
-func (w *ClaudeQuotaWorker) pollAccount(ctx context.Context, setup store.Setup, file cpaauthfiles.File) error {
+// callClaude reads one Claude account endpoint. CPA fills in the token, which
+// never reaches this server.
+func (w *ClaudeQuotaWorker) callClaude(ctx context.Context, setup store.Setup, file cpaauthfiles.File, url string) (json.RawMessage, error) {
 	body, _ := json.Marshal(map[string]any{
-		"authIndex": file.AuthIndex, "method": "GET", "url": "https://api.anthropic.com/api/oauth/usage",
+		"authIndex": file.AuthIndex, "method": "GET", "url": url,
 		"header": map[string]string{"Authorization": "Bearer $TOKEN$", "Content-Type": "application/json", "anthropic-beta": "oauth-2025-04-20"},
 	})
 	req, err := http.NewRequestWithContext(ctx, "POST", cpa.NormalizeBaseURL(setup.CPAUpstreamURL)+"/v0/management/api-call", bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("invalid CPA endpoint")
+		return nil, fmt.Errorf("invalid CPA endpoint")
 	}
 	req.Header.Set("Authorization", "Bearer "+setup.ManagementKey)
 	req.Header.Set("Content-Type", "application/json")
 	res, err := w.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("quota request unavailable")
+		return nil, fmt.Errorf("quota request unavailable")
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusTooManyRequests {
-		return &claudeQuotaDeferredError{Status: res.StatusCode, Until: claudeQuotaRetryAfter(res.Header.Get("Retry-After"), w.now())}
+		return nil, &claudeQuotaDeferredError{Status: res.StatusCode, Until: claudeQuotaRetryAfter(res.Header.Get("Retry-After"), w.now())}
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return &claudeQuotaStatusError{Source: "CPA", Status: res.StatusCode}
+		return nil, &claudeQuotaStatusError{Source: "CPA", Status: res.StatusCode}
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 1024*1024+1))
 	if err != nil || len(raw) > 1024*1024 {
-		return fmt.Errorf("invalid quota response size")
+		return nil, fmt.Errorf("invalid quota response size")
 	}
 	var envelope struct {
 		Status  int                        `json:"status_code"`
@@ -174,7 +181,7 @@ func (w *ClaudeQuotaWorker) pollAccount(ctx context.Context, setup store.Setup, 
 		Headers map[string]json.RawMessage `json:"headers"`
 	}
 	if json.Unmarshal(raw, &envelope) != nil {
-		return fmt.Errorf("invalid quota response")
+		return nil, fmt.Errorf("invalid quota response")
 	}
 	switch {
 	case envelope.Status == http.StatusTooManyRequests:
@@ -182,19 +189,27 @@ func (w *ClaudeQuotaWorker) pollAccount(ctx context.Context, setup store.Setup, 
 		if value == "" {
 			value = claudeQuotaRetryHeader(envelope.Headers)
 		}
-		return &claudeQuotaDeferredError{Status: envelope.Status, Until: claudeQuotaRetryAfter(value, w.now())}
+		return nil, &claudeQuotaDeferredError{Status: envelope.Status, Until: claudeQuotaRetryAfter(value, w.now())}
 	case envelope.Status == http.StatusUnauthorized || envelope.Status == http.StatusForbidden:
 		// The provider rejected the credential. Retrying every poll cannot help.
-		return &claudeQuotaDeferredError{Status: envelope.Status, Until: w.now()}
+		return nil, &claudeQuotaDeferredError{Status: envelope.Status, Until: w.now()}
 	case envelope.Status < 200 || envelope.Status >= 300:
-		return &claudeQuotaStatusError{Source: "provider", Status: envelope.Status}
+		return nil, &claudeQuotaStatusError{Source: "provider", Status: envelope.Status}
 	}
 	var bodyText string
 	if json.Unmarshal(envelope.Body, &bodyText) == nil {
 		envelope.Body = json.RawMessage(bodyText)
 	}
+	return envelope.Body, nil
+}
+
+func (w *ClaudeQuotaWorker) pollAccount(ctx context.Context, setup store.Setup, file cpaauthfiles.File) error {
+	body, err := w.callClaude(ctx, setup, file, claudeUsageURL)
+	if err != nil {
+		return err
+	}
 	observed := w.now().UnixMilli()
-	windows, complete, err := parseClaudeQuota(envelope.Body, observed)
+	windows, complete, err := parseClaudeQuota(body, observed)
 	if err != nil {
 		return err
 	}
