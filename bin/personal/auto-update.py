@@ -177,7 +177,7 @@ def _verify(log):
             metadata_mounts.extend(['-v', str(ROOT / path) + ':/src/' + path + ':ro'])
     test_image = 'cpa-manager-plus:verify-node'
     docker('build', '-f', 'bin/personal/Dockerfile.verify', '--build-arg',
-           'NODE_IMAGE=' + node, '-t', test_image, '.', log=log)
+           'NODE_IMAGE=' + node, '--build-arg', 'GO_IMAGE=' + go, '-t', test_image, '.', log=log)
     # Frontend and Go checks use separate source trees and can run together.
     # Bound test concurrency so scheduled checks leave headroom for live traffic.
     with ThreadPoolExecutor(max_workers=2) as pool:
