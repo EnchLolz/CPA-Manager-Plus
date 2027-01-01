@@ -534,18 +534,20 @@ describe('page refresh interactions', () => {
       authIndices: ['auth-fallback'],
       modelNames: [],
     };
-    mocks.meta.mockResolvedValueOnce({
+    const unavailable = {
       authFiles: [],
       authFilesLoaded: true,
       channels: [fallbackChannel],
       channelsLoaded: false,
-      error: 'channels offline',
-    });
+      error: 'notification.channels_unavailable',
+    };
+    mocks.meta.mockResolvedValueOnce(unavailable);
 
     await mount(<DashboardPage />);
     const health = () => renderer.root.findByType(HealthAlertsCard);
     expect(health().props.channelByAuthIndex.has('auth-fallback')).toBe(true);
-    expect(text(renderer.root)).toContain('notification.refresh_failed');
+    expect(text(renderer.root)).toContain('notification.channels_unavailable');
+    expect(text(renderer.root)).not.toContain('notification.refresh_failed');
 
     mocks.meta.mockResolvedValueOnce({
       authFiles: [],
@@ -557,16 +559,13 @@ describe('page refresh interactions', () => {
     await act(async () => { await refresh(); });
     expect(health().props.channelByAuthIndex.has('auth-fallback')).toBe(false);
 
-    mocks.meta.mockResolvedValueOnce({
-      authFiles: [],
-      authFilesLoaded: true,
-      channels: [fallbackChannel],
-      channelsLoaded: false,
-      error: 'channels offline again',
-    });
+    expect(text(renderer.root)).not.toContain('notification.channels_unavailable');
+
+    mocks.meta.mockResolvedValueOnce(unavailable);
     await act(async () => { await refresh(); });
     expect(health().props.channelByAuthIndex.has('auth-fallback')).toBe(false);
-    expect(text(renderer.root)).toContain('notification.refresh_failed');
+    expect(text(renderer.root)).toContain('notification.channels_unavailable');
+    expect(text(renderer.root)).not.toContain('notification.refresh_failed');
   });
 
   it('retains dashboard auxiliary snapshots across real partial meta refresh failures', async () => {

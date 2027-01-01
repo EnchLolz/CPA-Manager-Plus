@@ -83,6 +83,9 @@ func newExternalCollectorFixture(t *testing.T, env bool, poll time.Duration, ena
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// The test context is cancelled before cleanup. Join the background
+	// capability probe before closing the store and removing its SQLite files.
+	t.Cleanup(owner.Wait)
 	return &externalCollectorFixture{t.Context(), upstream, st, manager, w, owner, app.Handler(), adminKey}
 }
 
