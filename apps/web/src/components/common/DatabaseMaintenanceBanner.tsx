@@ -38,7 +38,6 @@ function DatabaseMaintenanceBannerBody({
     cancelMaintenance,
   } = useDatabaseMaintenance();
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [confirmingGap, setConfirmingGap] = useState(false);
   const backfillTitleId = useId();
   const progressTitleId = useId();
 
@@ -150,30 +149,11 @@ function DatabaseMaintenanceBannerBody({
     return t('database_maintenance.offline_only_summary', { jobs: offlineItemsLabel });
   })();
 
-  const handleStartClick = async () => {
-    if (execution?.subscribeGapWarning) {
-      setConfirmingGap(true);
-      return;
-    }
-    const next = await runMaintenance?.();
-    if (
-      next?.execution?.subscribeGapWarning &&
-      !isDatabaseMaintenanceExecutionActive(next.execution)
-    ) {
-      setConfirmingGap(true);
-    }
-  };
-
-  const handleConfirmStart = async () => {
-    setConfirmingGap(false);
-    await runMaintenance?.({ acknowledgeSubscribeGap: true });
-  };
-
-  const showGapConfirmation = Boolean(
-    confirmingGap && !isActive && execution?.canStart
-  );
   const showStartButton = Boolean(
-    canControl && execution?.canStart && !isActive && !showGapConfirmation
+    canControl && execution?.canStart && !isActive
+  );
+  const showSubscribeGapNotice = Boolean(
+    showStartButton && execution?.subscribeGapWarning
   );
   const showCancelButton = Boolean(
     canControl && execution && isActive && (execution.canCancel || execution.cancelRequested)
@@ -256,7 +236,11 @@ function DatabaseMaintenanceBannerBody({
                     size="sm"
                     loading={actionPending}
                     disabled={actionPending}
-                    onClick={() => void handleStartClick()}
+                    onClick={() =>
+                      void runMaintenance?.({
+                        acknowledgeSubscribeGap: Boolean(execution.subscribeGapWarning),
+                      })
+                    }
                   >
                     {execution.state === 'failed'
                       ? t('database_maintenance.action_retry')
@@ -294,36 +278,13 @@ function DatabaseMaintenanceBannerBody({
               </div>
             </div>
 
-            {showGapConfirmation ? (
-              <div className={styles.confirmRow} role="region" aria-live="polite">
-                <p className={styles.confirmText}>
-                  {t('database_maintenance.subscribe_gap_confirm_text')}
-                </p>
-                <div className={styles.inlineActions}>
-                  <Button
-                    type="button"
-                    variant="primary"
-                    size="sm"
-                    loading={actionPending}
-                    disabled={actionPending}
-                    onClick={() => void handleConfirmStart()}
-                  >
-                    {t('database_maintenance.action_confirm_start')}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={actionPending}
-                    onClick={() => setConfirmingGap(false)}
-                  >
-                    {t('database_maintenance.action_cancel')}
-                  </Button>
-                </div>
-              </div>
+            {showSubscribeGapNotice ? (
+              <p className={styles.inlineNote}>
+                {t('database_maintenance.subscribe_gap_confirm_text')}
+              </p>
             ) : null}
 
-            {actionErrorLabel && !showGapConfirmation ? (
+            {actionErrorLabel ? (
               <p className={styles.inlineError}>{actionErrorLabel}</p>
             ) : null}
 
@@ -353,7 +314,11 @@ function DatabaseMaintenanceBannerBody({
                         {t('database_maintenance.detail_disk_low')}
                       </dd>
                     </div>
-                  ) : blockedReasonLabel ? (
+                  ) : blockedReasonLabel &&
+                    !(
+                      showSubscribeGapNotice &&
+                      execution.blockedReasonCode === 'subscribe_mode'
+                    ) ? (
                     <div className={styles.metaItem}>
                       <dt>{t('database_maintenance.detail_blocked')}</dt>
                       <dd>{blockedReasonLabel}</dd>
