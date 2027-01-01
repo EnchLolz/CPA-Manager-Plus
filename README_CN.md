@@ -70,7 +70,7 @@
 - **年度故事（仅 Full Web）** — 从顶部栏动效入口（及每年 12–1 月仪表盘横幅）开启 9 幕沉浸式年度回顾，覆盖 Token 规模、缓存省费、巅峰日与并发节奏；支持每幕本地所见即所得 PNG 截图、高清黑卡海报与 8 秒高光视频纯浏览器离线导出。
 - **配额可视、渠道健康与故障恢复** — 实时追踪具备可观测信号的渠道配额窗口与重置预测，执行定时健康巡检、配置限流冷却策略与异常处置队列。 配额窗口依赖原始事件时，不会仅因窗口外有归档删除记录就提示该窗口历史不完整。
 - **第三方插件生态与统一原生 OAuth** — 同源托管 CPAMC 插件并在 Full Web 模式下自动转发已声明插件路由，接入官方插件索引仓库 [CPAMP Plugins Store](https://github.com/cpamp-hq/plugins-store)，支持可选 `schemaVersion: 1` 扩展清单、**Plugin Host Bridge v1** 与 `2 MiB` `/v8/management/plugin-routes/*` 代理，以及统一原生 OAuth 登录网格。
-- **零遥测自托管运维** — 单一 `/data` 数据目录，支持 Ed25519 签名 Slot 自更新与 60 秒试用自动回滚（Docker 与 Linux 原生），并已全面迁移至 `/v8/management/*` 以平滑应对上游 `2027-01-01` `/v0/management` 移除。
+- **零遥测自托管运维** — 单一 `/data` 数据目录，支持 Ed25519 签名 Slot 自更新与 60 秒试用自动回滚（Docker 与 Linux 原生），并以 `/v8/management/*` 访问 CPA 内置管理接口。
 
 <table>
   <tr>
@@ -171,11 +171,11 @@ flowchart LR
 在 External 模式下，运行状态页的**管理接口可达**仅表示 Manager 能访问 CPA 管理接口，不代表模型推理可用。探测失败时，页面显示**未知**，不再沿用上次成功的结果。
 
 <details>
-<summary><strong>1.x → v2 离线迁移、60 秒试用回滚与 2027-01-01 CPA <code>/v0/management</code> 退场说明</strong></summary>
+<summary><strong>1.x → v2 离线迁移、60 秒试用回滚与 CPA v8.2.0 管理接口兼容性</strong></summary>
 
 - **离线 1.x → v2 迁移**：Docker 环境先不带 `--confirm` 运行 `bin/upgrade-cpamp-v2.sh` 输出只读预检计划，确认后再加 `--confirm` 执行（接管受管 1.x CPA 需附带 `--authorize-cpa-stop-import`；支持 `--rollback`，绝不改动原 1.x 数据卷）。原生环境使用 `cpampctl migrate-from-v1`（Linux 先不传 `--confirm`、macOS/Windows 先传 `--dry-run` 预检）。
 - **自更新与 60 秒试用回滚**：检查独立的 `update-index-v2.json` 通道；Docker 与 Linux 原生校验 Ed25519 签名、采用 `202 Accepted` 异步激活以兼容短超时反向代理，通过 `unix.Exec` 原地切换 Slot，并在 60 秒健康守护失败时自动回滚。
-- **2027-01-01 00:00 UTC 上游接口移除**：上游 CLIProxyAPI 将于 `2027-01-01 00:00 UTC` 移除 `/v0/management/*`。CPAMP v2 内置管理调用已全面迁移至 `/v8/management/*`，插件后端通过 `/v8/management/plugin-routes/*` 代理；`1.x 稳定版` 停留在 `/v0/management/*`，需在此之前锁定 CPA 版本或升级至 v2。
+- **CPA v8.2.0** 移除了内置的 `/v0/management/*` 接口。CPAMP v2.0.3 连接此版本时，监控渠道刷新与账号文件下载可能返回 404。本分支已将这两项操作改为优先使用 `/v8/management/*`，并用 CPA v8.1.29 和 v8.2.0 实测了渠道读取和文件下载。修复尚未包含在 v2.0.3 中。Manager 自有接口和插件路由仍可能使用 v0。1.x 用户需固定兼容的 CPA 版本或迁移至包含修复的 v2 版本。
 
 </details>
 

@@ -70,7 +70,7 @@
 - **年間ストーリー（Full Web 限定）** — 上部ナビゲーションバー（および 12–1 月のダッシュボードバナー）から 9 幕のインタラクティブな年間振り返りを再生できます。トークン規模・キャッシュ節約・ピーク日・同時実行リズムを可視化し、各幕の PNG スナップショット、黒カードポスター、8 秒ハイライト動画をブラウザー内でローカル生成できます。
 - **クォータ可視化・プロバイダー健全性・障害復旧** — 観測可能なプロバイダーのクォータウィンドウとリセット予測を追跡し、定期健全性チェック、レート制限クールダウン、異常対応キューを提供。元イベント参照期間では期間外アーカイブ削除のみで履歴不完全とは表示されません。
 - **サードパーティプラグイン生態系と統合ネイティブ OAuth** — CPAMC プラグインの同一オリジンホストと Full Web での宣言済みルート自動転送、公式 [CPAMP Plugins Store](https://github.com/cpamp-hq/plugins-store)、任意の `schemaVersion: 1` 拡張マニフェスト、**Plugin Host Bridge v1** と `2 MiB` `/v8/management/plugin-routes/*` プロキシ、統合ネイティブ OAuth グリッドを提供。
-- **テレメトリゼロのセルフホスト運用** — 単一 `/data` ボリューム、Ed25519 署名付き Slot 自己更新と 60 秒トライアル自動ロールバック（Docker / Linux ネイティブ）、上流 CPA の `2027-01-01` `/v0/management` 廃止に先駆けた `/v8/management/*` ネイティブ対応。
+- **テレメトリゼロのセルフホスト運用** — 単一 `/data` ボリューム、Ed25519 署名付き Slot 自己更新と 60 秒トライアル自動ロールバック（Docker / Linux ネイティブ）、CPA の組み込み管理 API `/v8/management/*` に対応。
 
 <table>
   <tr>
@@ -171,11 +171,11 @@ flowchart LR
 External モードの実行状態ページに表示される **Management API reachable** は、Manager が CPA 管理 API に接続できたことを示します。モデルの推論が可能かどうかは確認しません。確認に失敗した場合、前回の成功結果ではなく **Unknown** と表示します。
 
 <details>
-<summary><strong>1.x → v2 オフライン移行・60 秒トライアルロールバック・2027-01-01 CPA <code>/v0/management</code> 廃止対応</strong></summary>
+<summary><strong>1.x → v2 オフライン移行・60 秒トライアルロールバック・CPA v8.2.0 管理 API との互換性</strong></summary>
 
 - **オフライン 1.x → v2 移行**：Docker ではまず `--confirm` なしで `bin/upgrade-cpamp-v2.sh` を実行して読み取り専用の事前計画を確認し、`--confirm` 付きで実行します（管理対象 1.x CPA の取り込み時は `--authorize-cpa-stop-import` を併用、`--rollback` 対応・元の 1.x ボリュームは非破壊）。ネイティブ版では `cpampctl migrate-from-v1`（Linux は `--confirm` なし、macOS / Windows は `--dry-run`）を使用します。
 - **自己更新と 60 秒トライアルロールバック**：分離された `update-index-v2.json` を参照し、Docker と Linux ネイティブでは Ed25519 署名済み Slot アーカイブを検証後、短タイムアウトのリバースプロキシにも対応する非同期アクティベーション（`202 Accepted`）と `unix.Exec` によるインプレース切替を実行し、60 秒ヘルス監視失敗時は自動ロールバック。
-- **2027-01-01 00:00 UTC 上流 API 廃止**：上流 CLIProxyAPI は `2027-01-01 00:00 UTC` に `/v0/management/*` を廃止します。CPAMP v2 は組み込み管理呼び出しを `/v8/management/*` へ全面移行済みで、プラグインバックエンドも `/v8/management/plugin-routes/*` 経由でプロキシします。`1.x 安定版` は `/v0/management/*` のままのため、期日前に互換 CPA の固定または v2 移行が必要です。
+- **CPA v8.2.0** では組み込みの `/v0/management/*` が廃止されました。CPAMP v2.0.3 では監視チャネルの更新とアカウントファイルのダウンロードで 404 が発生する場合があります。このブランチでは両方の操作で `/v8/management/*` を優先し、CPA v8.1.29 と v8.2.0 でチャネルの読み取りとファイルのダウンロードを確認しました。v2.0.3 にこの修正は含まれません。Manager 独自の API とプラグインのルートでは引き続き v0 を使用する場合があります。1.x では互換性のある CPA に固定するか、修正を含む v2 に移行してください。
 
 </details>
 
