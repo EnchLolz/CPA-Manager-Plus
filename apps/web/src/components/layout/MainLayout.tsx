@@ -1228,7 +1228,9 @@ function MainLayoutContent({
   };
 
   // The panel's addresses live behind "#", so a link opened in a new tab needs it too.
-  const navHref = (target: string) => routerRootHref + target.replace(/^\//, '');
+  // Hosted targets already include the Console base path.
+  const navHref = (target: string) =>
+    personal ? routerRootHref + target.replace(/^\//, '') : target;
   const renderNavLink = (item: NavItem, inFlyout = false, sectionId?: string) => {
     const target = prefixRouteBase(item.path, navigationBase || routeBase);
     const active = activeNavItem?.id === item.id;

@@ -153,6 +153,7 @@ async function mount(
   options: {
     enablePinnedNav?: boolean;
     routeBase?: string;
+    basename?: string;
     headerRefresh?: HeaderRefreshHandler;
   } = {}
 ) {
@@ -160,7 +161,7 @@ async function mount(
   const initialEntry = routeBase ? `${routeBase}${path === '/' ? '' : path}` : path;
   await act(async () => {
     renderer = create(
-      <MemoryRouter initialEntries={[initialEntry]}>
+      <MemoryRouter basename={options.basename} initialEntries={[initialEntry]}>
         <Navigation />
         {options.headerRefresh && <HeaderRefreshFixture handler={options.headerRefresh} />}
         <MainLayout
@@ -625,6 +626,18 @@ describe('Full Web pinned navigation (Option A multi-expand)', () => {
         .findAllByType('button')
         .filter((node) => String(node.props.className ?? '').includes('nav-pin-button'))
     ).toHaveLength(0);
+  });
+
+  it('keeps hosted links at their original addresses with a router basename', async () => {
+    await mount('/accounts', true, {
+      enablePinnedNav: true,
+      routeBase: '/console',
+      basename: '/console',
+    });
+    const hrefs = navLinks().map((node) => node.props.href);
+    expect(hrefs).toContain('/console');
+    expect(hrefs).toContain('/console/accounts');
+    expect(hrefs.some((href) => href.includes('/console/console'))).toBe(false);
   });
 
   it('pins items in order without navigating or fetching, hides empty source groups, and restores on unpin', async () => {
