@@ -278,9 +278,11 @@ describe('DatabaseMaintenanceBanner', () => {
     expect(legacyUpdates).toContain('database_maintenance.title');
   });
 
-  it('shows inline confirmation before starting when subscribeGapWarning is true and hides online CTA for offline_only', async () => {
+  it('shows subscribe-gap notice upfront, avoids repeating subscribe_mode in Details, and binds acknowledgement to snapshot', async () => {
     mocks.canControl = true;
-    mocks.status = degradedStatus(executionFixture({ subscribeGapWarning: true }));
+    mocks.status = degradedStatus(
+      executionFixture({ subscribeGapWarning: true, blockedReasonCode: 'subscribe_mode' })
+    );
     const readText = (node: ReactTestInstance): string =>
       node.children
         .map((child) => (typeof child === 'string' ? child : readText(child)))
@@ -289,24 +291,40 @@ describe('DatabaseMaintenanceBanner', () => {
     await act(async () => {
       renderer = create(<DatabaseMaintenanceBanner />);
     });
+    expect(readText(renderer.root)).toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(readText(renderer.root)).not.toContain('database_maintenance.action_confirm_start');
+
+    const detailsButton = renderer.root.findAll(
+      (node) => node.type === 'button' && readText(node).includes('database_maintenance.action_details')
+    )[0];
+    await act(async () => {
+      detailsButton.props.onClick();
+    });
+    expect(readText(renderer.root)).not.toContain('database_maintenance.reason_subscribe_mode');
+
     const startButton = renderer.root.findAll(
       (node) => node.type === 'button' && readText(node).includes('database_maintenance.action_start')
     )[0];
     await act(async () => {
       startButton.props.onClick();
     });
-    expect(mocks.runMaintenance).not.toHaveBeenCalled();
-    expect(readText(renderer.root)).toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(mocks.runMaintenance).toHaveBeenCalledTimes(1);
+    expect(mocks.runMaintenance).toHaveBeenCalledWith({ acknowledgeSubscribeGap: true });
+    act(() => renderer.unmount());
 
-    const confirmButton = renderer.root.findAll(
-      (node) =>
-        node.type === 'button' &&
-        readText(node).includes('database_maintenance.action_confirm_start')
+    mocks.runMaintenance.mockReset();
+    mocks.status = degradedStatus(executionFixture({ subscribeGapWarning: false }));
+    await act(async () => {
+      renderer = create(<DatabaseMaintenanceBanner />);
+    });
+    expect(readText(renderer.root)).not.toContain('database_maintenance.subscribe_gap_confirm_text');
+    const nonSubscribeStart = renderer.root.findAll(
+      (node) => node.type === 'button' && readText(node).includes('database_maintenance.action_start')
     )[0];
     await act(async () => {
-      confirmButton.props.onClick();
+      nonSubscribeStart.props.onClick();
     });
-    expect(mocks.runMaintenance).toHaveBeenCalledWith({ acknowledgeSubscribeGap: true });
+    expect(mocks.runMaintenance).toHaveBeenCalledWith({ acknowledgeSubscribeGap: false });
     act(() => renderer.unmount());
 
     mocks.status = degradedStatus(

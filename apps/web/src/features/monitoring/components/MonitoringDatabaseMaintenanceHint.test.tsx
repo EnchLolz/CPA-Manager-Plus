@@ -69,5 +69,32 @@ describe('MonitoringDatabaseMaintenanceHint', () => {
     );
     expect(markup).toContain('database_maintenance.action_start');
     expect(markup).toContain('database_maintenance.action_details');
+    expect(markup).not.toContain('database_maintenance.subscribe_gap_confirm_text');
+  });
+
+  it('shows upfront subscribe-gap notice beside the start button when subscribeGapWarning is true', () => {
+    const withStart = renderToStaticMarkup(
+      <MonitoringDatabaseMaintenanceHint
+        performanceDegraded
+        longRange={false}
+        bannerCollapsed
+        canStart
+        subscribeGapWarning
+        onStart={() => {}}
+      />
+    );
+    expect(withStart).toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(withStart).toContain('database_maintenance.action_start');
+
+    const readOnly = renderToStaticMarkup(
+      <MonitoringDatabaseMaintenanceHint
+        performanceDegraded
+        longRange={false}
+        bannerCollapsed
+        canStart={false}
+        subscribeGapWarning
+      />
+    );
+    expect(readOnly).not.toContain('database_maintenance.subscribe_gap_confirm_text');
   });
 });
