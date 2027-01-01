@@ -10,6 +10,7 @@ import {
   type ScopedApiRequestConfig,
 } from './client';
 import {
+  hasRetiredV0Management,
   runV8WithFallback,
   v8FirstDelete,
   v8FirstGet,
@@ -1307,10 +1308,13 @@ const readAuthFilesEndpoint = async (
       : { cpampV8Namespace: true }),
     ...(params ? { params } : {}),
   };
+  const epoch = apiClient.getConnectionEpoch?.();
   try {
     return await apiClient.get<AuthFilesResponse>('/credentials', v8Config);
   } catch (err: unknown) {
-    if (options?.v8Only) throw err;
+    if (options?.v8Only || hasRetiredV0Management(err) || epoch !== apiClient.getConnectionEpoch?.()) {
+      throw err;
+    }
     const status = typeof err === 'object' && err !== null && 'status' in err ? err.status : undefined;
     if (status !== 404 && status !== 405) {
       throw err;

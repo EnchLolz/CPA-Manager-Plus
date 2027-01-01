@@ -10,6 +10,7 @@ import {
   preservePersistedOpenAIKeyEntry,
 } from '@/utils/openAIKeyEntries';
 import { configApi } from './config';
+import { hasRetiredV0Management, readErrorDetails } from './v8Fallback';
 import {
   normalizeClaudeFingerprintProfile,
   normalizeGeminiKeyConfig,
@@ -3455,6 +3456,9 @@ export const loadAllProvidersV8Snapshot = async (): Promise<ProvidersV8Snapshot>
       v8Supported: true,
     };
   } catch (error) {
+    assertConnectionEpochUnchanged(requestEpoch);
+    const details = readErrorDetails(error);
+    if (isRecord(details) && typeof details.code === 'string' && details.code.trim()) throw error;
     if (isV8MissingConfigPathError(error)) {
       const errorEtag = readErrorEtag(error);
       if (errorEtag) {
@@ -3477,7 +3481,7 @@ export const loadAllProvidersV8Snapshot = async (): Promise<ProvidersV8Snapshot>
         v8Supported: true,
       };
     }
-    if (isV8UnsupportedStatus(error)) {
+    if (isV8UnsupportedStatus(error) && !hasRetiredV0Management(error)) {
       return loadV0Snapshot();
     }
     throw error;

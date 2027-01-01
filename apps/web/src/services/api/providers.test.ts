@@ -4360,6 +4360,39 @@ describe('providersApi CPA v8 api-keys support', () => {
     expect(mocks.delete).not.toHaveBeenCalled();
   });
 
+  it.each([404, 405, 401, 403, 500, undefined])(
+    'keeps the first error for a CPA 8.2 provider snapshot (status %s)',
+    async (status) => {
+      const error = Object.assign(new Error('snapshot unavailable'), {
+        status,
+        headers: { 'x-cpa-version': 'v8.2.0' },
+      });
+      mocks.getRawV8.mockRejectedValueOnce(error);
+      await expect(loadAllProvidersV8Snapshot()).rejects.toBe(error);
+      expect(mocks.getRawV8).toHaveBeenCalledTimes(1);
+      expect(mocks.get).not.toHaveBeenCalled();
+    }
+  );
+
+  it('does not treat a Manager proxy error as an empty provider snapshot', async () => {
+    const error = Object.assign(new Error('proxy failure'), {
+      status: 404,
+      details: { error: 'not_found', code: 'proxy_route_missing' },
+    });
+    mocks.getRawV8.mockRejectedValueOnce(error);
+    await expect(loadAllProvidersV8Snapshot()).rejects.toBe(error);
+    expect(mocks.get).not.toHaveBeenCalled();
+  });
+
+  it('does not redirect a stale provider snapshot to a new connection', async () => {
+    mocks.getRawV8.mockImplementationOnce(async () => {
+      mocks.epoch += 1;
+      throw Object.assign(new Error('route missing'), { status: 405 });
+    });
+    await expect(loadAllProvidersV8Snapshot()).rejects.toThrow();
+    expect(mocks.get).not.toHaveBeenCalled();
+  });
+
   it('includes meta in loadAllProvidersV8Snapshot v0 fallback and tolerates missing /meta-api-key', async () => {
     mocks.getRawV8.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }));
     mocks.get.mockImplementation(async (path: string) => {
