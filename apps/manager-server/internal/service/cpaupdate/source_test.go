@@ -181,3 +181,57 @@ func TestOfficialReleaseSourceExtractsAndSanitizesReleaseMetadata(t *testing.T) 
 		t.Fatalf("validateReleaseNotes(truncated) = %v", err)
 	}
 }
+
+func TestSanitizeReleaseNotesStripsCPAAssetBoilerplate(t *testing.T) {
+	boilerplate := strings.Join([]string{
+		"<!-- cliproxyapi-linux-release-assets:start -->",
+		"## Linux release assets",
+		"",
+		"- `CLIProxyAPI_<version>_linux_<arch>.tar.gz` is the default Linux build.",
+		"",
+		"## FreeBSD release assets",
+		"",
+		"- `CLIProxyAPI_<version>_freebsd_aarch64_no-plugin.tar.gz` is the FreeBSD arm64 build.",
+		"",
+		"<!-- cliproxyapi-linux-release-assets:end -->",
+	}, "\n")
+
+	withChangelog := boilerplate + "\n\n## Changelog\n\n- fix(pluginhost): refresh priority (af50119cc)\n"
+	got := sanitizeReleaseNotes(withChangelog)
+	want := "## Changelog\n\n- fix(pluginhost): refresh priority (af50119cc)"
+	if got != want {
+		t.Fatalf("sanitizeReleaseNotes(withChangelog) = %q, want %q", got, want)
+	}
+
+	if gotOnly := sanitizeReleaseNotes(boilerplate); gotOnly != "" {
+		t.Fatalf("sanitizeReleaseNotes(boilerplate only) = %q, want empty", gotOnly)
+	}
+
+	unclosed := "<!-- cliproxyapi-linux-release-assets:start -->\n## Changelog\n- fix: keep me"
+	if gotUnclosed := sanitizeReleaseNotes(unclosed); !strings.Contains(gotUnclosed, "fix: keep me") {
+		t.Fatalf("sanitizeReleaseNotes(unclosed) = %q, want preserved changelog", gotUnclosed)
+	}
+
+	orphanAndStray := "<!-- cliproxyapi-linux-release-assets:start -->\n## Changelog\n- fix: keep before\n\n" +
+		boilerplate +
+		"\n- fix: keep after\n<!-- cliproxyapi-linux-release-assets:end -->"
+	pass1 := sanitizeReleaseNotes(orphanAndStray)
+	pass2 := sanitizeReleaseNotes(pass1)
+	for _, out := range []string{pass1, pass2} {
+		if !strings.Contains(out, "fix: keep before") || !strings.Contains(out, "fix: keep after") {
+			t.Fatalf("sanitizeReleaseNotes(orphan start + stray end) dropped real changelog: %q", out)
+		}
+		if strings.Contains(out, "CLIProxyAPI_<version>_linux_<arch>.tar.gz") ||
+			strings.Contains(out, "cliproxyapi-linux-release-assets") {
+			t.Fatalf("sanitizeReleaseNotes(orphan start + stray end) retained noise/markers: %q", out)
+		}
+	}
+	if pass1 != pass2 {
+		t.Fatalf("sanitizeReleaseNotes not idempotent: pass1=%q pass2=%q", pass1, pass2)
+	}
+
+	paddedReal := strings.Repeat("a", maxPersistedReleaseNotesBytes-20)
+	if gotBudget := sanitizeReleaseNotes(boilerplate + "\n\n" + paddedReal); gotBudget != paddedReal {
+		t.Fatalf("boilerplate consumed persistence byte budget: len=%d, want %d", len(gotBudget), len(paddedReal))
+	}
+}
