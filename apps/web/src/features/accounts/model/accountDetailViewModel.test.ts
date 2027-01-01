@@ -55,6 +55,7 @@ const makeRow = (overrides: AccountRowOverrides = {}): AccountRow => {
     createdAtMs: null,
     updatedAtMs: null,
     authenticationAtMs: 0,
+    availabilityBoundaryAtMs: 0,
     rawCredentialStatusSuperseded: false,
     quota: {
       status: 'ok',
@@ -3786,5 +3787,60 @@ describe('pending_absent folding and generalized multi-group overview capacity',
     );
     expect(quota429Detail.quota.error).toBe('HTTP 429 quota_exceeded');
     expect(quota429Detail.quota.errorStatus).toBe(429);
+  });
+
+  it('matches list availability and observation basis in detail overview for fresh persisted response_header snapshots when row quota is unknown', () => {
+    const observedAtMs = Date.parse('2026-12-31T04:10:00Z');
+    const detail = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'codex',
+        authenticationAtMs: 0,
+        availabilityBoundaryAtMs: 0,
+        quota: {
+          status: 'unknown',
+          remainingPercent: null,
+          usedPercent: null,
+          resetLabel: '-',
+          resetAtMs: null,
+          resetAccuracy: 'unknown',
+          planType: 'pro',
+          source: 'none',
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'weekly',
+            label: 'Weekly',
+            kind: 'weekly',
+            remainingPercent: 90,
+            usedPercent: 10,
+            resetLabel: '5d',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            modelScope: { kind: 'family', key: 'codex_main', complete: true },
+            observationSource: 'response_header',
+            observedAtMs,
+            quotaObservedAtMs: observedAtMs,
+            quotaProgressObservedAtMs: observedAtMs,
+            stale: false,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+
+    expect(detail.overview.decision.status).toBe('available');
+    expect(detail.overview.decision.basisLabelKey).toBe('accounts.quota_source_observed_header');
+    expect(detail.overview.decision.observedAtMs).toBe(observedAtMs);
+    expect(detail.overview.capacity.remainingPercent).toBe(90);
+    expect(detail.overview.capacity.statusLabelKey).toBe('accounts.quota_status_ok');
+    expect(detail.overview.capacity.hasData).toBe(true);
+    expect(
+      detail.overview.capacity.fields.find((item) => item.key === 'source')?.value
+    ).toBe('accounts.quota_source_observed_header');
+    expect(
+      detail.overview.capacity.fields.find((item) => item.key === 'overviewQuotaObservedAt')?.value
+    ).toBe(observedAtMs);
   });
 });

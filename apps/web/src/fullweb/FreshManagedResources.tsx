@@ -113,13 +113,19 @@ export function FreshManagedResources({
   }, [locks.keys, locks.retry]);
 
   const isPluginResourceRoute = route === '/plugin-pages' || route.startsWith('/plugin-pages/');
+  const isShellFreeRoute =
+    isPluginResourceRoute ||
+    route === '/annual-review' ||
+    route.startsWith('/annual-review/') ||
+    route === '/annual-story' ||
+    route.startsWith('/annual-story/');
   // Avoid stacking a redundant shell-level alert above <PageControlBar> while the
   // operator is already on the owning workspace (which renders its own in-page
   // pending banner or recovery modal). Keep beforeunload + logout lock active and
   // surface the cross-route reminder immediately when navigating to other routes.
   const showKeysExitBanner = locks.keys && route !== '/api-keys';
   const showRetryExitBanner = locks.retry && route !== '/config' && route !== '/gateway';
-  const bannerNode = !isPluginResourceRoute ? (
+  const bannerNode = !isShellFreeRoute ? (
     <>
       {rebound && (
         <p className="alert alert-info" role="status" data-testid="rebind-recovered">

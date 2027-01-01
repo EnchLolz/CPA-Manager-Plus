@@ -23,6 +23,8 @@ import { AiProvidersOpenAIModelsPage } from '@/pages/AiProvidersOpenAIModelsPage
 import { AiProvidersVertexEditPage } from '@/pages/AiProvidersVertexEditPage';
 import { OAuthPage } from '@/pages/OAuthPage';
 import { UsageAnalyticsPage } from '@/pages/UsageAnalyticsPage';
+import { AnnualReviewPage } from '@/pages/AnnualReviewPage';
+import { AnnualStoryPage } from '@/pages/AnnualStoryPage';
 import { UsageMaintenancePage } from '@/pages/UsageMaintenancePage';
 import { MonitoringCenterPage } from '@/pages/MonitoringCenterPage';
 import { AccountActionCandidatesPage } from '@/pages/AccountActionCandidatesPage';
@@ -229,17 +231,21 @@ function FeatureGate({
 export function MonitoringGate({
   children,
   unavailablePath,
+  allowStoredData = false,
+  fallback,
 }: {
   children: ReactElement;
   unavailablePath?: string;
+  allowStoredData?: boolean;
+  fallback?: ReactElement | null;
 }) {
   const availability = usePanelFeatureAvailability();
 
   if (availability.checking) {
-    return <SplashScreen variant="content" />;
+    return fallback ?? <SplashScreen variant="content" />;
   }
 
-  if (availability.requestMonitoringAvailable) {
+  if (availability.requestMonitoringAvailable || (allowStoredData && availability.managerServiceAvailable)) {
     return children;
   }
 
@@ -336,6 +342,26 @@ const mainRoutes: RouteObject[] = [
       </MonitoringGate>
     ),
   },
+  ...(__PANEL_LITE__
+    ? []
+    : [
+        {
+          path: '/annual-review',
+          element: (
+            <MonitoringGate allowStoredData fallback={<SplashScreen />}>
+              <AnnualReviewPage />
+            </MonitoringGate>
+          ),
+        },
+        {
+          path: '/annual-story',
+          element: (
+            <MonitoringGate allowStoredData fallback={<SplashScreen />}>
+              <AnnualStoryPage />
+            </MonitoringGate>
+          ),
+        },
+      ]),
   {
     path: '/codex-inspection',
     element: <LegacyAccountsRedirect healthMode="local" />,

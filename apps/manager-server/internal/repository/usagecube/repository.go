@@ -39,6 +39,7 @@ type Repository interface {
 	State(ctx context.Context) (State, error)
 	QueryRange(ctx context.Context, filter Filter) (RangeResult, error)
 	QueryRangeTx(ctx context.Context, tx *sql.Tx, filter Filter) (RangeResult, error)
+	QueryWrappedHourlyTx(ctx context.Context, tx *sql.Tx, filter WrappedFilter, snapshot WrappedSnapshot) (WrappedRangeResult, error)
 }
 
 type State struct {
@@ -1197,7 +1198,6 @@ func nullInt64(value sql.NullInt64) any {
 	}
 	return value.Int64
 }
-
 
 func (r *repository) acquireCatchUp(ctx context.Context) error {
 	select {

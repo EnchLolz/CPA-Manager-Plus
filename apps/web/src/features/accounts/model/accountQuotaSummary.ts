@@ -332,7 +332,7 @@ export const readAuthFileVerifiedAuthAtMs = (file: AuthFileItem): number | null 
   return candidates.length > 0 ? Math.max(...candidates) : null;
 };
 
-export const readAuthFileCredentialRefreshAtMs = (file: AuthFileItem): number | null => {
+const readRawAuthFileCredentialRefreshAtMs = (file: AuthFileItem): number | null => {
   const refreshTimestamps = [
     file.lastRefresh,
     file['last_refresh'],
@@ -342,8 +342,40 @@ export const readAuthFileCredentialRefreshAtMs = (file: AuthFileItem): number | 
     .map(readTimestampMs)
     .filter((value): value is number => value !== null);
 
-  if (refreshTimestamps.length === 0) return null;
-  const refreshAtMs = Math.max(...refreshTimestamps);
+  return refreshTimestamps.length > 0 ? Math.max(...refreshTimestamps) : null;
+};
+
+export const readAuthFileAdoptedAtMs = (file: AuthFileItem): number | null =>
+  readTimestampMs(file.adopted_at ?? file.adoptedAt);
+
+/**
+ * Returns true when CPA v8's refresh metadata indicates that the latest `last_refresh`
+ * came from a verified automatic upstream renewal rather than an unverified external
+ * replacement, independent of transient credential states (disabled, unavailable, cooldown).
+ *
+ * CPA writes `last_refresh` (RFC3339Nano) and `last_renewal_verified_at` (RFC3339, truncated
+ * to whole seconds) from the same `now`, so comparing against the truncated second of
+ * `last_refresh` matches same-refresh renewals without admitting a newer second's reauth.
+ */
+export const hasAuthFileVerifiedAutomaticRefreshProvenance = (file: AuthFileItem): boolean => {
+  if (!isTruthyAuthFileFlag(file.renewal_verified ?? file.renewalVerified)) return false;
+  const renewalVerifiedAtMs = readTimestampMs(
+    file.last_renewal_verified_at ?? file.lastRenewalVerifiedAt
+  );
+  if (renewalVerifiedAtMs === null) return false;
+  const rawRefreshAtMs = readRawAuthFileCredentialRefreshAtMs(file);
+  if (rawRefreshAtMs === null) return false;
+  const rawRefreshSecondMs = Math.floor(rawRefreshAtMs / 1_000) * 1_000;
+  return renewalVerifiedAtMs >= rawRefreshSecondMs;
+};
+
+export const isAuthFileVerifiedAutomaticRefresh = (file: AuthFileItem): boolean =>
+  isAuthFileHealthyForVerificationEvidence(file) &&
+  hasAuthFileVerifiedAutomaticRefreshProvenance(file);
+
+export const readAuthFileCredentialRefreshAtMs = (file: AuthFileItem): number | null => {
+  const refreshAtMs = readRawAuthFileCredentialRefreshAtMs(file);
+  if (refreshAtMs === null) return null;
   const nearbyFileWriteTimestamps = readAuthFileWriteTimestamps(file).filter(
     (value) =>
       value > refreshAtMs && value - refreshAtMs <= CREDENTIAL_REFRESH_FILE_WRITE_SKEW_MS
@@ -351,6 +383,44 @@ export const readAuthFileCredentialRefreshAtMs = (file: AuthFileItem): number | 
   return nearbyFileWriteTimestamps.length > 0
     ? Math.max(...nearbyFileWriteTimestamps)
     : refreshAtMs;
+};
+
+const readAuthFileDiskModtimeTimestamps = (file: AuthFileItem): number[] =>
+  [file.modified, file['modtime'], file['modified_at'], file['modifiedAt']]
+    .map(readTimestampMs)
+    .filter((value): value is number => value !== null);
+
+export const readAuthFileUnverifiedAdoptedReplacementAtMs = (file: AuthFileItem): number => {
+  const adoptedAtMs = readAuthFileAdoptedAtMs(file);
+  if (adoptedAtMs === null) return 0;
+  const diskModtimes = readAuthFileDiskModtimeTimestamps(file);
+  if (diskModtimes.length === 0) {
+    return adoptedAtMs;
+  }
+  const latestDiskModtimeAtMs = Math.max(...diskModtimes);
+  // On an unverified external file replacement, the disk write and runtime adoption
+  // occur together (within skew). On a normal CPA restart, unchanged files retain their
+  // older disk modtime while boot-time adoption is much newer; a two-sided proximity check
+  // prevents both old pre-restart modtimes and unrelated later writes from matching.
+  return Math.abs(latestDiskModtimeAtMs - adoptedAtMs) <= CREDENTIAL_REFRESH_FILE_WRITE_SKEW_MS
+    ? adoptedAtMs
+    : 0;
+};
+
+export const readAuthFileAvailabilityRefreshBoundaryAtMs = (file: AuthFileItem): number => {
+  // When CPA v8 confirms that the latest `last_refresh` is an automatic upstream token
+  // renewal, do not advance the positive availability boundary from `last_refresh` or
+  // `adopted_at`. CPA does not persist `AdoptedAt` across restarts and stamps it to `now`
+  // on the first post-restart renewal, then preserves it across the second renewal — making
+  // `adopted_at` indistinguishable from a replacement on subsequent renewals. Explicit
+  // CPAMP reauth/replacement boundaries remain enforced via `credentialAuthenticationBoundaryAtMs`.
+  if (isAuthFileVerifiedAutomaticRefresh(file)) {
+    return 0;
+  }
+  return Math.max(
+    readAuthFileCredentialRefreshAtMs(file) ?? 0,
+    readAuthFileUnverifiedAdoptedReplacementAtMs(file)
+  );
 };
 
 export const normalizeAccountProvider = (file: AuthFileItem): string => {
@@ -1138,7 +1208,7 @@ const resolveClaudeSummary = (
   const summary = quotaFromUsedWindows(entries, planType, {
     source: allHeaderEvidence ? 'observed-header' : 'cache',
     ...(fetchedAtMs !== undefined ? { fetchedAtMs } : {}),
-    ...(hasHeaderEvidence && latestObservedAtMs !== null
+    ...((hasHeaderEvidence || fetchedAtMs === undefined) && latestObservedAtMs !== null
       ? { observedAtMs: latestObservedAtMs, observedQuotaAtMs: latestObservedAtMs }
       : {}),
   });

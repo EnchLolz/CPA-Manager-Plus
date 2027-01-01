@@ -1,0 +1,340 @@
+@use '@/styles/variables' as v;
+
+@keyframes annualStorySheen {
+  0%,
+  72% {
+    transform: translateX(-160%) skewX(-24deg);
+    opacity: 0;
+  }
+
+  78% {
+    opacity: 0.92;
+  }
+
+  92% {
+    transform: translateX(260%) skewX(-24deg);
+    opacity: 0.85;
+  }
+
+  100% {
+    transform: translateX(260%) skewX(-24deg);
+    opacity: 0;
+  }
+}
+
+@keyframes annualStoryEmblemBreath {
+  0%,
+  100% {
+    transform: scale(1);
+    filter: drop-shadow(0 0 3px var(--annual-story-pill-glow));
+  }
+
+  50% {
+    transform: scale(1.07);
+    filter: drop-shadow(0 0 7px var(--annual-story-pill-glow));
+  }
+}
+
+@keyframes annualStoryDotPulse {
+  0%,
+  100% {
+    opacity: 0.72;
+    transform: scale(1);
+  }
+
+  50% {
+    opacity: 1;
+    transform: scale(1.22);
+  }
+}
+
+/* =========================================================================
+   1. Global Topbar Animated Pill (MainLayout .navbar-right)
+   ========================================================================= */
+
+.topbarBtn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px 0 8px;
+  margin-right: 4px;
+  border: 1px solid var(--annual-story-pill-border);
+  border-radius: var(--app-radius-pill);
+  background: var(--annual-story-pill-bg);
+  color: var(--annual-story-pill-text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  overflow: hidden;
+  isolation: isolate;
+  transition:
+    background-color 180ms ease,
+    border-color 180ms ease,
+    color 180ms ease,
+    transform 180ms ease;
+
+  &::after {
+    content: '';
+    position: absolute;
+    inset: -2px auto -2px 0;
+    width: 34%;
+    background: var(--annual-story-pill-shimmer);
+    pointer-events: none;
+    transform: translateX(-160%) skewX(-24deg);
+    animation: annualStorySheen 5.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  }
+
+  &:hover {
+    background: var(--annual-story-pill-bg-hover);
+    border-color: var(--annual-story-pill-border-hover);
+    transform: translateY(-0.5px);
+  }
+
+  &:active {
+    transform: translateY(0);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--app-input-border-focus);
+    outline-offset: 2px;
+  }
+}
+
+.topbarEmblem {
+  width: 14px;
+  height: 15px;
+  object-fit: contain;
+  flex-shrink: 0;
+  animation: annualStoryEmblemBreath 3.8s ease-in-out infinite;
+}
+
+.topbarLabel {
+  display: inline-block;
+  position: relative;
+  z-index: 1;
+}
+
+.topbarSparkDot {
+  width: 5px;
+  height: 5px;
+  border-radius: var(--app-radius-pill);
+  background: var(--annual-story-banner-accent);
+  flex-shrink: 0;
+  animation: annualStoryDotPulse 2.8s ease-in-out infinite;
+}
+
+@media (max-width: 768px) {
+  .topbarBtn {
+    width: var(--floating-control-size);
+    height: var(--floating-control-size);
+    padding: 0;
+    margin-right: 2px;
+    border-radius: var(--app-radius-sm);
+  }
+
+  .topbarLabel,
+  .topbarSparkDot {
+    display: none;
+  }
+}
+
+/* =========================================================================
+   2. Dashboard Seasonal Discovery Banner (Dec - Jan only)
+   ========================================================================= */
+
+.seasonBanner {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: v.$spacing-md;
+  padding: 11px 16px;
+  border: 1px solid var(--annual-story-banner-border);
+  border-radius: var(--app-radius-md);
+  background: var(--annual-story-banner-bg);
+  overflow: hidden;
+}
+
+.bannerLead {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.bannerEmblemWrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--app-radius-sm);
+  border: 1px solid var(--annual-story-pill-border);
+  background: var(--annual-story-pill-bg);
+  flex-shrink: 0;
+}
+
+.bannerEmblem {
+  width: 18px;
+  height: 20px;
+  object-fit: contain;
+  animation: annualStoryEmblemBreath 4.2s ease-in-out infinite;
+}
+
+.bannerCopy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.bannerTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bannerTag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--app-radius-pill);
+  border: 1px solid var(--annual-story-pill-border);
+  background: var(--annual-story-pill-bg);
+  color: var(--annual-story-banner-accent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  line-height: 1;
+}
+
+.bannerTitle {
+  color: var(--annual-story-banner-text);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.bannerSubtitle {
+  margin: 0;
+  color: var(--annual-story-banner-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.bannerActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.bannerCta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: var(--control-height-sm);
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--app-radius-pill);
+  background: var(--annual-story-banner-cta-bg);
+  color: var(--annual-story-banner-cta-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 160ms ease,
+    transform 160ms ease;
+
+  &:hover {
+    background: var(--annual-story-banner-cta-bg-hover);
+    transform: translateY(-0.5px);
+  }
+
+  &:active {
+    transform: translateY(0);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--app-input-border-focus);
+    outline-offset: 2px;
+  }
+}
+
+.bannerDismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--app-radius-sm);
+  background: transparent;
+  color: var(--annual-story-banner-muted);
+  cursor: pointer;
+  transition:
+    background-color 150ms ease,
+    color 150ms ease;
+
+  &:hover {
+    background: var(--annual-story-pill-bg-hover);
+    color: var(--annual-story-banner-text);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--app-input-border-focus);
+    outline-offset: 2px;
+  }
+}
+
+@media (max-width: 720px) {
+  .seasonBanner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px 14px;
+  }
+
+  .bannerActions {
+    justify-content: flex-end;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .topbarBtn::after,
+  .topbarEmblem,
+  .topbarSparkDot,
+  .bannerEmblem {
+    animation: none;
+  }
+
+  .topbarBtn::after {
+    display: none;
+  }
+}
+
+:global([data-visual-effects='reduced']) {
+  .topbarBtn::after,
+  .topbarEmblem,
+  .topbarSparkDot,
+  .bannerEmblem {
+    animation: none;
+  }
+
+  .topbarBtn::after {
+    display: none;
+  }
+}

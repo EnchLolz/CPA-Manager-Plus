@@ -1532,20 +1532,6 @@ export function RealtimeEventsPanel({
                             : t('monitoring.result_success')}
                         </span>
                       )}
-                      {(() => {
-                        const claudeParts = buildClaudeHeaderQuotaParts(row, t, locale);
-                        if (claudeParts.length === 0) return null;
-                        const text = claudeParts.join(' · ');
-                        return (
-                          <small
-                            className={styles.realtimeSettingLine}
-                            data-claude-quota-diagnostics="true"
-                            title={text}
-                          >
-                            {text}
-                          </small>
-                        );
-                      })()}
                     </div>
                   </td>
                   <td className={styles.realtimeTpsColumn}>

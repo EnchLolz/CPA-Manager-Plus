@@ -475,7 +475,7 @@ func (r *repository) BackfillClassification(ctx context.Context, batchLimit int)
 	for _, item := range candidates {
 		nextCategory := item.clientCategory
 		trimmedCat := strings.ToLower(strings.TrimSpace(nextCategory))
-		if trimmedCat == "" || upgrading {
+		if trimmedCat == "" || (upgrading && strings.TrimSpace(item.userAgent) != "") {
 			nextCategory = usage.ClassifyUserAgent(item.userAgent)
 		}
 		nextFailCode := item.failCode
