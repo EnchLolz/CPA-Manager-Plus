@@ -61,6 +61,20 @@ describe('PageTransition location identity', () => {
     expect(renderer!.root.findByType('p').children).toEqual(['/model-prices']);
   });
 
+  it('follows addresses typed by hand, which all share the default history key', async () => {
+    mocks.location = { ...mocks.location, key: 'default' };
+    await act(async () => {
+      renderer = create(render());
+    });
+    for (const pathname of ['/model-prices', '/logs']) {
+      mocks.location = { ...mocks.location, pathname, key: 'default' };
+      await act(async () => {
+        renderer!.update(render());
+      });
+      expect(renderer!.root.findByType('p').children).toEqual([pathname]);
+    }
+  });
+
   it('updates search-only navigation in place without remounting the page', async () => {
     let mounts = 0;
     const Page = ({ search }: { search: string }) => {

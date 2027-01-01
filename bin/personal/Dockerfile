@@ -15,7 +15,8 @@ COPY bin/build ./bin/build
 COPY bin/release ./bin/release
 COPY apps/manager-server/internal/httpapi/web ./apps/manager-server/internal/httpapi/web
 WORKDIR /app/apps/web
-RUN VERSION=$VERSION npx vite build --config vite.manager.config.ts
+# The panel only recognises upstream's release tags in its footer.
+RUN VERSION=${VERSION#ench-} npx vite build --config vite.manager.config.ts
 
 FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS service-build
 ARG VERSION=dev

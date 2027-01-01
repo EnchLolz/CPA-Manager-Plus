@@ -1,4 +1,4 @@
-import { ReactNode, useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { ReactNode, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, type Location } from 'react-router-dom';
 import { animate } from 'motion/mini';
 import type { AnimationPlaybackControlsWithThen } from 'motion-dom';
@@ -64,7 +64,16 @@ export function PageTransition({
   scrollContainerRef,
   suppressScroll = false,
 }: PageTransitionProps) {
-  const location = useLocation();
+  const routerLocation = useLocation();
+  // Every address typed by hand or opened from a plain link has the key "default",
+  // so the path has to tell those pages apart.
+  const location = useMemo(
+    () =>
+      routerLocation.key === 'default'
+        ? { ...routerLocation, key: `default:${routerLocation.pathname}` }
+        : routerLocation,
+    [routerLocation]
+  );
   const parentRouteActive = useIsRouteActive();
   const currentLayerRef = useRef<HTMLDivElement>(null);
   const exitingLayerRef = useRef<HTMLDivElement>(null);

@@ -9,7 +9,7 @@ import {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { useLocation, useNavigate, type Location } from 'react-router-dom';
+import { useHref, useLocation, useNavigate, type Location } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { configurationText } from '@/i18n/configurationWorkspace';
 import { Button } from '@/components/ui/Button';
@@ -446,6 +446,7 @@ function MainLayoutContent({
   const showSidebarLabels = !sidebarCollapsed || sidebarOpen;
   const configPluginsEnabled = config?.pluginsEnabled;
   const pluginControlMenuVisible = isPluginManagementNavVisible({ supportsPlugin });
+  const routerRootHref = useHref('/');
   const desktopHotRoutesEnabled = useDesktopHotRoutesEnabled();
   const hotRouteResetScope = JSON.stringify([
     apiBase ?? '',
@@ -1213,6 +1214,8 @@ function MainLayoutContent({
     });
   };
 
+  // The panel's addresses live behind "#", so a link opened in a new tab needs it too.
+  const navHref = (target: string) => routerRootHref + target.replace(/^\//, '');
   const renderNavLink = (item: NavItem, inFlyout = false, sectionId?: string) => {
     const target = prefixRouteBase(item.path, navigationBase || routeBase);
     const active = activeNavItem?.id === item.id;
@@ -1222,7 +1225,7 @@ function MainLayoutContent({
       <a
         ref={item.id === topItems[0].id ? dashboardLinkRef : undefined}
         key={!canPin ? item.id : undefined}
-        href={target}
+        href={navHref(target)}
         aria-current={active ? 'page' : undefined}
         aria-disabled={navigationDisabled || undefined}
         className={`nav-item ${active ? 'active' : ''}`}
@@ -1363,7 +1366,9 @@ function MainLayoutContent({
                 <>
                   <a
                     className="breadcrumb-item"
-                    href={prefixRouteBase(activeNavItem?.path ?? '/', navigationBase || routeBase)}
+                    href={navHref(
+                      prefixRouteBase(activeNavItem?.path ?? '/', navigationBase || routeBase)
+                    )}
                     onClick={(event) => {
                       event.preventDefault();
                       if (!navigationDisabled && activeNavItem) {
