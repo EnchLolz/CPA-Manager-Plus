@@ -43,7 +43,7 @@ func VerifyClaudeSharedQuota(ctx context.Context, baseURL, managementKey, authIn
 		if callErr != nil {
 			return callErr
 		}
-		if isLegacyManagementFallbackStatus(resp.statusCode) {
+		if resp.legacyFallback {
 			resp, callErr = externalUsageRequest(requestCtx, http.MethodPost, targetBaseURL, targetKey, "/v0/management/api-call", payload, false, claudeQuotaResponseLimit)
 			if callErr != nil {
 				return callErr

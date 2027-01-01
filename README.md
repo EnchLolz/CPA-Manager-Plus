@@ -70,7 +70,7 @@
 - **Annual Story (Full Web)** — Open from the top navigation bar (or the Dec–Jan seasonal Dashboard banner) for a 9-act interactive yearly recap of token scale, cache savings, peak days, and concurrency. Every act supports local WYSIWYG PNG snapshots, plus an Obsidian Pass poster and 8-second highlight video rendered directly in the browser.
 - **Quota Visibility, Provider Health & Recovery** — Track live quota windows and reset forecasts for observable providers, run scheduled health checks, configure rate-limit cooldown policies, and triage failures. When a quota window relies on raw events, deletions outside that window alone do not mark its history incomplete.
 - **Third-Party Plugin Ecosystem & Native OAuth** — Same-origin CPAMC plugin hosting with automatic declared-route forwarding in Full Web, curated registry via [CPAMP Plugins Store](https://github.com/cpamp-hq/plugins-store), optional `schemaVersion: 1` Extension Manifests, **Plugin Host Bridge v1** with `2 MiB` `/v8/management/plugin-routes/*` proxying, and a unified native OAuth grid.
-- **Zero-Telemetry Self-Hosted Operations** — Single `/data` volume, Ed25519-signed slot self-updates with 60s Trial Rollback (Docker & Linux Native), and native `/v8/management/*` support ahead of CPA's `2027-01-01` `/v0/management` removal.
+- **Zero-Telemetry Self-Hosted Operations** — Single `/data` volume, Ed25519-signed slot self-updates with 60s Trial Rollback (Docker & Linux Native), with native CPA management via `/v8/management/*`.
 
 <table>
   <tr>
@@ -171,11 +171,11 @@ Choose **`-full`** (bundles pinned CPA `v8.1.29` on `v2.0.0` GA and later) or **
 In External mode, **Management API reachable** on the Runtime page means Manager reached the CPA Management API. It does not confirm that a model can serve inference requests. If the check fails, the page shows **Unknown** rather than the last successful result.
 
 <details>
-<summary><strong>1.x → v2 Offline Migration, 60s Trial Rollback &amp; 2027-01-01 CPA <code>/v0/management</code> Cutoff</strong></summary>
+<summary><strong>1.x → v2 Offline Migration, 60s Trial Rollback &amp; CPA v8.2.0 management compatibility</strong></summary>
 
 - **Offline 1.x → v2 Migration**: On Docker, run `bin/upgrade-cpamp-v2.sh` without `--confirm` for a read-only preflight plan, then execute with `--confirm` (add `--authorize-cpa-stop-import` for managed 1.x CPA; supports `--rollback`, leaves 1.x volumes untouched). On Native, use `cpampctl migrate-from-v1` (preflight without `--confirm` on Linux, or `--dry-run` on macOS/Windows).
 - **Self-Updates & 60s Trial Rollback**: Checks isolated `update-index-v2.json`. Docker and Linux Native verify Ed25519-signed slot archives, hand off activation asynchronously (`202 Accepted`) to survive short reverse-proxy timeouts, replace the launcher in place via `unix.Exec`, and run a 60-second Trial Watchdog that rolls back automatically on health failure.
-- **2027-01-01 00:00 UTC Upstream Removal**: Upstream CLIProxyAPI removes `/v0/management/*` on `2027-01-01 00:00 UTC`. CPAMP v2 migrates all built-in calls to `/v8/management/*` and proxies plugin backends via `/v8/management/plugin-routes/*`. `1.x Stable` stays on `/v0/management/*` and must pin CPA or migrate to v2 beforehand.
+- **CPA v8.2.0** removed its built-in `/v0/management/*` endpoints. CPAMP v2.0.3 may report 404s when refreshing monitoring channels or downloading account files. This branch uses `/v8/management/*` first for both operations. Channel reads and file downloads were tested against CPA v8.1.29 and v8.2.0. These fixes are not included in v2.0.3. Manager-owned endpoints and plugin routes can still use v0. For CPAMP 1.x, pin a compatible CPA or migrate to a v2 build containing the fixes.
 
 </details>
 

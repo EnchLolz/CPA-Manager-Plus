@@ -858,11 +858,6 @@ func TestStartupWorkerModeProbeTimeoutAndTransientCorruptReadDoNotLatch404(t *te
 		if err := os.WriteFile(dbPath, goodBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		origBudget := workerUpgradeProbeBudget
-		workerUpgradeProbeBudget = 80 * time.Millisecond
-		t.Cleanup(func() {
-			workerUpgradeProbeBudget = origBudget
-		})
 		origOpener := workerProbeOpenSnapshot
 		var (
 			stallSnapshot atomic.Bool
@@ -881,7 +876,16 @@ func TestStartupWorkerModeProbeTimeoutAndTransientCorruptReadDoNotLatch404(t *te
 			workerProbeOpenSnapshot = origOpener
 		})
 
-		srv := httptest.NewServer(h)
+		// Bound only the stalled request. The recovery probe opens a real
+		// SQLite snapshot and needs the normal worker budget under -race.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if stallSnapshot.Load() {
+				ctx, cancel := context.WithTimeout(r.Context(), 80*time.Millisecond)
+				defer cancel()
+				r = r.WithContext(ctx)
+			}
+			h.ServeHTTP(w, r)
+		}))
 		defer srv.Close()
 
 		discRes, err := srv.Client().Get(srv.URL + bootstrap.FixedBootstrapDiscoveryPath)

@@ -1,16 +1,32 @@
 import { authFilesApi } from '@/services/api/authFiles';
-import { apiClient } from '@/services/api/client';
+import { v8FirstGet } from '@/services/api/v8Fallback';
+import i18n from '@/i18n';
 import type { Config } from '@/types/config';
-import { extractArrayPayload } from '../model/base';
+import { isRecord } from '../model/base';
 import { normalizeOpenAIChannel } from '../model/authMeta';
 import type { MonitoringChannelMeta, MonitoringMetaPayload } from '../model/types';
+
+const loadChannels = async (): Promise<unknown[]> => {
+  const payload = await v8FirstGet<unknown>(
+    '/config/api-keys/openai-compatibility',
+    '/openai-compatibility',
+    undefined,
+    { isConfigLeaf: true, omittedConfigLeafValue: [] }
+  );
+  if (Array.isArray(payload)) return payload;
+  if (isRecord(payload) && !payload.error) {
+    const entries = payload['openai-compatibility'] ?? payload.items ?? payload.data;
+    if (Array.isArray(entries)) return entries;
+  }
+  throw new Error('Invalid channel response');
+};
 
 export const loadMonitoringMetaPayload = async (
   config: Config | null | undefined
 ): Promise<MonitoringMetaPayload> => {
   const [authResult, channelResult] = await Promise.allSettled([
     authFilesApi.list(),
-    apiClient.get('/openai-compatibility'),
+    loadChannels(),
   ]);
 
   const authFiles =
@@ -20,35 +36,20 @@ export const loadMonitoringMetaPayload = async (
   const authFilesLoaded =
     authResult.status === 'fulfilled' && Array.isArray(authResult.value.files);
 
-  let channels: MonitoringChannelMeta[] = [];
   const channelsLoaded = channelResult.status === 'fulfilled';
+  const entries = channelsLoaded ? channelResult.value : config?.openaiCompatibility ?? [];
+  const channels = entries
+    .map(normalizeOpenAIChannel)
+    .filter((channel): channel is MonitoringChannelMeta => channel !== null);
 
-  if (channelResult.status === 'fulfilled') {
-    channels = extractArrayPayload(channelResult.value, 'openai-compatibility')
-      .map((item, index) => normalizeOpenAIChannel(item, index))
-      .filter(Boolean) as MonitoringChannelMeta[];
-  } else if (config?.openaiCompatibility?.length) {
-    channels = config.openaiCompatibility
-      .map((item, index) =>
-        normalizeOpenAIChannel(
-          {
-            ...item,
-            'base-url': item.baseUrl,
-            'api-key-entries': item.apiKeyEntries,
-            models: item.models,
-          },
-          index
-        )
-      )
-      .filter(Boolean) as MonitoringChannelMeta[];
-  }
-
-  const error = [authResult, channelResult]
-    .filter((result) => result.status === 'rejected')
-    .map((result) => (result.status === 'rejected' ? result.reason : null))
-    .filter(Boolean)
-    .map((err) => (err instanceof Error ? err.message : String(err)))
-    .join('；');
+  const error =
+    authResult.status === 'rejected'
+      ? authResult.reason instanceof Error
+        ? authResult.reason.message
+        : String(authResult.reason)
+      : channelsLoaded
+        ? ''
+        : i18n.t('notification.channels_unavailable');
 
   return { authFiles, authFilesLoaded, channels, channelsLoaded, error };
 };

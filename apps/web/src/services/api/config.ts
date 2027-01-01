@@ -181,18 +181,6 @@ export const configApi = {
     putScalarV8First('/config/routing/retry/request-retry', '/request-retry', retryCount),
 
   /**
-   * 配额回退：切换项目（仅 v0 兼容字段）
-   */
-  updateSwitchProject: (enabled: boolean) =>
-    apiClient.put('/quota-exceeded/switch-project', { value: enabled }),
-
-  /**
-   * 配额回退：切换预览模型（仅 v0 兼容字段）
-   */
-  updateSwitchPreviewModel: (enabled: boolean) =>
-    apiClient.put('/quota-exceeded/switch-preview-model', { value: enabled }),
-
-  /**
    * 请求日志开关
    */
   updateRequestLog: (enabled: boolean) =>

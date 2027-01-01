@@ -655,7 +655,9 @@ func TestSubscribeFullFrameChBlockedSQLiteStopFlushesAllDecodedFrames(t *testing
 	// Wait until batch 1 (4) is pending in SQLite AND frameCh (4) is full AND
 	// the reader goroutine has decoded frame 9 and blocked on frameCh send.
 	waitFor(t, func() bool {
-		return manager.Status().PendingItems >= 4 && manager.subscribeBuffered.Load() == totalFrames
+		// PendingItems is published before snapshot enrichment. Cancelling
+		// there can interrupt the first lookup and force a second one on replay.
+		return manager.activeWriteInFlight.Load() > 0 && manager.subscribeBuffered.Load() == totalFrames
 	})
 
 	// Release SQLite lock right before StopAndWait so drainReaderToPending +

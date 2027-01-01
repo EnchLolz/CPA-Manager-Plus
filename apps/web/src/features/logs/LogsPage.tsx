@@ -82,6 +82,7 @@ interface ErrorLogPreviewState {
 }
 
 // 初始只渲染最近 100 行，滚动到顶部再逐步加载更多（避免一次性渲染过多导致卡顿）
+const MANAGEMENT_LOG_PREFIXES = [MANAGEMENT_API_PREFIX, '/v8/management'];
 const INITIAL_DISPLAY_LINES = 100;
 const ERROR_LOG_PAGE_SIZE_OPTIONS = [20, 50, 100] as const;
 const ERROR_LOG_DEFAULT_PAGE_SIZE = 20;
@@ -697,7 +698,9 @@ function LogsPageContent({ authorityClient }: LogsPageProps) {
     let working = baseLines;
 
     if (hideManagementLogs) {
-      working = working.filter((line) => !line.includes(MANAGEMENT_API_PREFIX));
+      working = working.filter(
+        (line) => !MANAGEMENT_LOG_PREFIXES.some((prefix) => line.includes(prefix))
+      );
     }
 
     if (trimmedSearchQuery) {
@@ -1058,7 +1061,7 @@ function LogsPageContent({ authorityClient }: LogsPageProps) {
               label={
                 <span className={styles.switchLabel}>
                   <IconEyeOff size={15} />
-                  {t('logs.hide_management_logs', { prefix: MANAGEMENT_API_PREFIX })}
+                  {t('logs.hide_management_logs', { prefix: MANAGEMENT_LOG_PREFIXES.join(' · ') })}
                 </span>
               }
             />

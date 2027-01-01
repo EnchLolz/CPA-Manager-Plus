@@ -229,10 +229,6 @@ func authFileDownloadEndpointFor(path string, baseURL string, fileName string) s
 	return baseURL + path + "?" + query.Encode()
 }
 
-func isLegacyAuthFilesFallbackStatus(status int) bool {
-	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed
-}
-
 // doWithLegacyFallback sends one request built by build and retries it once on
 // the legacy path only when the v8 route itself is absent (route-level 404 or
 // 405 from a CPA that predates v8). JSON resource-level 404 responses such as
@@ -247,9 +243,6 @@ func (c *Client) doWithLegacyFallback(
 	res, err := c.doSingle(reqCtx, build, v8Path)
 	if err != nil {
 		return nil, "", err
-	}
-	if !isLegacyAuthFilesFallbackStatus(res.StatusCode) {
-		return res, v8Path, nil
 	}
 	fallback, err := shouldFallbackToLegacyAuthFiles(res)
 	if err != nil {
@@ -273,7 +266,7 @@ type restoredReadCloser struct {
 }
 
 func shouldFallbackToLegacyAuthFiles(res *http.Response) (bool, error) {
-	if res == nil || !isLegacyAuthFilesFallbackStatus(res.StatusCode) {
+	if res == nil || !cpa.CanFallbackToLegacyManagement(res) {
 		return false, nil
 	}
 	if res.StatusCode == http.StatusNotFound && hasV8CPAVersionHeader(res) && isJSONContentType(res) {
@@ -436,6 +429,10 @@ func (c *Client) probePhysicalFile(
 	case http.StatusForbidden:
 		return 0, res.StatusCode, cpa.ErrManagementClientForbidden
 	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		if allowRouteFallback && !cpa.CanFallbackToLegacyManagement(res) {
+			// An ambiguous route error on v8-only CPA cannot prove absence.
+			allowRouteFallback, requireExplicitNotFound = false, true
+		}
 		result, classifyErr := classifyPhysicalFileNotFound(res, allowRouteFallback, requireExplicitNotFound)
 		return result, res.StatusCode, classifyErr
 	default:

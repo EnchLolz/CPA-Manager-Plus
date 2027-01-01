@@ -75,6 +75,40 @@ func a3PostWithAttempt(t *testing.T, app *freshApplication, revision uint64, url
 	return response
 }
 
+func TestExternalManagementURLUsesSameTargetForPermitProbeAndStorage(t *testing.T) {
+	for _, tc := range []struct{ input, prefix string }{
+		{"/v8/management/", ""},
+		{"/edge/v8/management", "/edge"},
+		{"/edge/v0/management/", "/edge"},
+		{"/edge/v8/", "/edge/v8"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			app, closeApp := newA3TestApp(t)
+			defer closeApp()
+			var calls atomic.Int32
+			source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Method != "GET" || r.URL.RequestURI() != tc.prefix+"/v8/management/config" {
+					t.Errorf("unexpected probe: %s %s", r.Method, r.URL.RequestURI())
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"oauth":{"auth-dir":"auth"},"access":{"api-keys":[]}}`))
+			}))
+			defer source.Close()
+			want := source.URL + tc.prefix
+			app.externalPermit = func(_ bootstrap.FreshOperation, _ uint64, base, _, _ string) bool { return base == want }
+			op, _ := app.current(t.Context())
+			response := a3Post(t, app, op.Revision, source.URL+tc.input, "private-source-secret")
+			record, err := app.store.Load(t.Context())
+			if response.Code != http.StatusOK || calls.Load() != 1 || err != nil || record.Connection == nil || record.Connection.CPABaseURL != want {
+				t.Fatalf("unexpected external target: status=%d probes=%d load=%v", response.Code, calls.Load(), err)
+			}
+		})
+	}
+}
+
 func TestExternalOptionalPrivatePermitAndAtomicCompletion(t *testing.T) {
 	app, closeApp := newA3TestApp(t)
 	defer closeApp()

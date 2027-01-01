@@ -10,6 +10,7 @@ import {
   preservePersistedOpenAIKeyEntry,
 } from '@/utils/openAIKeyEntries';
 import { configApi } from './config';
+import { hasRetiredV0Management, readErrorDetails } from './v8Fallback';
 import {
   normalizeClaudeFingerprintProfile,
   normalizeGeminiKeyConfig,
@@ -1309,7 +1310,7 @@ const readErrorStatus = (error: unknown): number | undefined => {
 
 const isV8UnsupportedStatus = (error: unknown): boolean => {
   const status = readErrorStatus(error);
-  return status === 404 || status === 405;
+  return (status === 404 || status === 405) && !hasRetiredV0Management(error);
 };
 
 const isV8MissingConfigPathError = (error: unknown): boolean => {
@@ -2822,6 +2823,7 @@ const getNativeFamilyV8First = async <T extends GeminiKeyConfig | ProviderKeyCon
       return [];
     }
     if (isV8UnsupportedStatus(error)) {
+      assertConnectionEpochUnchanged(requestEpoch);
       clearLatestV8ConfigEtagForEpoch(requestEpoch, { passiveRead: true, writeVersionBefore });
       return v0Fallback();
     }
@@ -2872,7 +2874,7 @@ const saveNativeFamilyV8First = async <T extends GeminiKeyConfig | ProviderKeyCo
 
     let existingGroups: Record<string, unknown>[] = [];
     let etag: string | undefined;
-    let missingConfigPath = false;
+    let v8ConfirmedByGet = true;
     const writeVersionBefore = v8EtagMutationVersion;
     try {
       const response = await getScopedRawV8(`/config/api-keys/${family}`, writeScope);
@@ -2890,7 +2892,7 @@ const saveNativeFamilyV8First = async <T extends GeminiKeyConfig | ProviderKeyCo
           writeScope.epoch,
           writeVersionBefore
         );
-        missingConfigPath = true;
+        v8ConfirmedByGet = hasRetiredV0Management(error);
       } else if (isV8UnsupportedStatus(error)) {
         return runV0Fallback();
       } else {
@@ -2898,7 +2900,6 @@ const saveNativeFamilyV8First = async <T extends GeminiKeyConfig | ProviderKeyCo
       }
     }
 
-    const v8ConfirmedByGet = !missingConfigPath;
     assertV8EtagMatches(callerEtag, etag);
     const effectiveEtag = callerEtag ?? etag;
     const usedSlots = new Set<string>();
@@ -3100,7 +3101,7 @@ const createNativeFamilyV8First = async <T extends GeminiKeyConfig | ProviderKey
 
     let existingGroups: Record<string, unknown>[] = [];
     let etag: string | undefined;
-    let missingConfigPath = false;
+    let v8ConfirmedByGet = true;
     const writeVersionBefore = v8EtagMutationVersion;
     try {
       const response = await getScopedRawV8(`/config/api-keys/${family}`, writeScope);
@@ -3118,7 +3119,7 @@ const createNativeFamilyV8First = async <T extends GeminiKeyConfig | ProviderKey
           writeScope.epoch,
           writeVersionBefore
         );
-        missingConfigPath = true;
+        v8ConfirmedByGet = hasRetiredV0Management(error);
       } else if (isV8UnsupportedStatus(error)) {
         return runV0Fallback();
       } else {
@@ -3126,7 +3127,6 @@ const createNativeFamilyV8First = async <T extends GeminiKeyConfig | ProviderKey
       }
     }
 
-    const v8ConfirmedByGet = !missingConfigPath;
     assertV8EtagMatches(callerEtag, etag);
     const effectiveEtag = callerEtag ?? etag;
     const usedNames = collectUsedGroupNames(existingGroups);
@@ -3455,6 +3455,9 @@ export const loadAllProvidersV8Snapshot = async (): Promise<ProvidersV8Snapshot>
       v8Supported: true,
     };
   } catch (error) {
+    assertConnectionEpochUnchanged(requestEpoch);
+    const details = readErrorDetails(error);
+    if (isRecord(details) && typeof details.code === 'string' && details.code.trim()) throw error;
     if (isV8MissingConfigPathError(error)) {
       const errorEtag = readErrorEtag(error);
       if (errorEtag) {
@@ -3803,6 +3806,7 @@ export const providersApi = {
         return [];
       }
       if (isV8UnsupportedStatus(error)) {
+        assertConnectionEpochUnchanged(requestEpoch);
         clearLatestV8ConfigEtagForEpoch(requestEpoch, { passiveRead: true, writeVersionBefore });
         return getOpenAIProvidersV0();
       }
@@ -3838,7 +3842,7 @@ export const providersApi = {
 
       let existingGroups: Record<string, unknown>[] = [];
       let etag: string | undefined;
-      let missingConfigPath = false;
+      let v8ConfirmedByGet = true;
       const writeVersionBefore = v8EtagMutationVersion;
       try {
         const response = await getScopedRawV8('/config/api-keys/openai-compatibility', writeScope);
@@ -3856,7 +3860,7 @@ export const providersApi = {
             writeScope.epoch,
             writeVersionBefore
           );
-          missingConfigPath = true;
+          v8ConfirmedByGet = hasRetiredV0Management(error);
         } else if (isV8UnsupportedStatus(error)) {
           return runV0Fallback();
         } else {
@@ -3864,7 +3868,6 @@ export const providersApi = {
         }
       }
 
-      const v8ConfirmedByGet = !missingConfigPath;
       assertV8EtagMatches(callerEtag, etag);
       const effectiveEtag = callerEtag ?? etag;
       const rawRecords: Array<Record<string, unknown> | undefined> = existingGroups;
@@ -3936,7 +3939,7 @@ export const providersApi = {
 
       let existingGroups: Record<string, unknown>[] = [];
       let etag: string | undefined;
-      let missingConfigPath = false;
+      let v8ConfirmedByGet = true;
       const writeVersionBefore = v8EtagMutationVersion;
       try {
         const response = await getScopedRawV8('/config/api-keys/openai-compatibility', writeScope);
@@ -3954,7 +3957,7 @@ export const providersApi = {
             writeScope.epoch,
             writeVersionBefore
           );
-          missingConfigPath = true;
+          v8ConfirmedByGet = hasRetiredV0Management(error);
         } else if (isV8UnsupportedStatus(error)) {
           return runV0Fallback();
         } else {
@@ -3962,7 +3965,6 @@ export const providersApi = {
         }
       }
 
-      const v8ConfirmedByGet = !missingConfigPath;
       assertV8EtagMatches(callerEtag, etag);
       const effectiveEtag = callerEtag ?? etag;
 

@@ -534,3 +534,17 @@ func TestEndpointAtRejectsStructurallyUnsafeBaseURL(t *testing.T) {
 		t.Fatalf("endpoint() = %q, %v", got, err)
 	}
 }
+
+func TestClientPopNeverReplaysOnRetiredV0(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("X-CPA-Version", "v8.2.0")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	defer upstream.Close()
+	_, err := New(upstream.URL, "test-key").Pop(context.Background(), 1)
+	if !errors.Is(err, ErrUnsupported) || calls.Load() != 1 {
+		t.Fatalf("calls = %d, error = %v", calls.Load(), err)
+	}
+}

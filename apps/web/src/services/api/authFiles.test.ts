@@ -415,6 +415,19 @@ describe('authFilesApi list normalization', () => {
     expect(mocks.get).toHaveBeenCalledTimes(1);
   });
 
+  it.each([404, 405])('never retries CPA 8.2 credential reads on v0 after HTTP %i', async (status) => {
+    const error = Object.assign(new Error('unavailable'), {
+      status,
+      headers: { 'x-cpa-version': '8.2.0' },
+    });
+    mocks.get.mockRejectedValueOnce(error);
+    mocks.getRaw.mockRejectedValueOnce(error);
+    await expect(authFilesApi.list()).rejects.toBe(error);
+    await expect(authFilesApi.downloadBlob('account.json')).rejects.toBe(error);
+    expect(mocks.get).toHaveBeenCalledTimes(1);
+    expect(mocks.getRaw).toHaveBeenCalledTimes(1);
+  });
+
   it('stays strictly on v8 /credentials without fallback when v8Only is set', async () => {
     const requestScope = {
       apiBase: 'http://v8only-cpa.local:8317',

@@ -6550,6 +6550,7 @@
     "clear_login_confirm": "确认清理本地登录信息并退出登录？"
   },
   "notification": {
+    "channels_unavailable": "渠道信息暂不可用",
     "debug_updated": "调试设置已更新",
     "proxy_updated": "代理设置已更新",
     "proxy_cleared": "代理设置已清空",

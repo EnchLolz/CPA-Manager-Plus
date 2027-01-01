@@ -792,6 +792,9 @@ func TestValidateBaseURLRejectsUnsafeStructuralForms(t *testing.T) {
 		{"https://example.com/cpa", "https://example.com/cpa"},
 		{"https://example.com/cpa/", "https://example.com/cpa"},
 		{"https://example.com/cpa/v0/management", "https://example.com/cpa"},
+		{"https://example.com/cpa/v8/management/", "https://example.com/cpa"},
+		{"https://example.com/v8/management", "https://example.com"},
+		{"https://example.com/cpa/v8/", "https://example.com/cpa/v8"},
 		{"https://example.com/cpa/v0", "https://example.com/cpa"},
 		{"https://example.com/cpa/cpa", "https://example.com/cpa/cpa"},
 		{"https://example.com/cpa/v0/v0", "https://example.com/cpa/v0"},
@@ -838,5 +841,57 @@ func TestValidateBaseURLRejectsUnsafeStructuralForms(t *testing.T) {
 		if got, err := ValidateBaseURL(raw); err == nil {
 			t.Fatalf("ValidateBaseURL(%q) accepted unsafe URL as %q", raw, got)
 		}
+	}
+}
+
+func TestCanFallbackToLegacyManagement(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		want    bool
+	}{
+		{"", true}, {"unknown", true}, {"v7.2.0", true}, {"8.1.29", true}, {"8.2", false}, {" v8.2.0 ", false}, {"8.10.0", false}, {"9.0.0", false},
+	} {
+		res := &http.Response{Header: make(http.Header)}
+		res.Header.Set("X-Server-Version", "9.0.0")
+		res.Header.Set("X-CPA-Version", tc.version)
+		for _, status := range []int{200, 401, 403, 404, 405, 500, 501} {
+			res.StatusCode = status
+			if got := CanFallbackToLegacyManagement(res); got != (tc.want && (status == 404 || status == 405)) {
+				t.Errorf("CPA %q HTTP %d fallback = %t", tc.version, status, got)
+			}
+		}
+	}
+}
+
+func TestRetiredV0ManagementNeverRetries(t *testing.T) {
+	for _, status := range []int{404, 405} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if !strings.HasPrefix(r.URL.Path, "/v8/management/") {
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+				w.Header().Set("X-CPA-Version", "8.2.0")
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+			ctx, base, key := context.Background(), server.URL, "test-management-key"
+			_, observeErr := ObserveManagementAPI(ctx, base, key)
+			_, configErr := FetchManagementConfig(ctx, base, key)
+			_, authorityErr := ObserveUsageAuthorityConfig(ctx, base, key)
+			_, keysErr := FetchAPIKeys(ctx, base, key)
+			_, readErr := FetchExternalUsageStatistics(ctx, base, key)
+			_, quotaErr := VerifyClaudeSharedQuota(ctx, base, key, "test-index")
+			errs := []error{observeErr, configErr, authorityErr, keysErr, readErr, quotaErr, SetExternalUsageStatistics(ctx, base, key, true), SetUsageStatisticsEnabled(ctx, base, key, true)}
+			for i, err := range errs {
+				if err == nil {
+					t.Errorf("request %d accepted HTTP %d", i, status)
+				}
+			}
+			if int(calls.Load()) != len(errs) {
+				t.Errorf("got %d requests, want %d", calls.Load(), len(errs))
+			}
+		})
 	}
 }

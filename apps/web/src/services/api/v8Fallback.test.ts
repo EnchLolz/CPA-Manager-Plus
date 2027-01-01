@@ -46,6 +46,15 @@ const deferred = <T,>() => {
 };
 
 describe('v8Fallback error classification', () => {
+  it.each([404, 405])('avoids retired routes on explicit CPA 8.2+ HTTP %i', (status) => {
+    for (const version of ['v8.2.0', '8.10.1', '9.0.0']) {
+      expect(isSafeV8FallbackError({ status, headers: { 'X-CPA-Version': version } })).toBe(false);
+    }
+    for (const version of ['8.1.29', 'dev', '']) {
+      expect(isSafeV8FallbackError({ status, headers: { 'x-cpa-version': version } })).toBe(true);
+    }
+  });
+
   it('classifies route-missing 404/405 as safe to fall back while blocking non-404/405 and network errors', () => {
     expect(isSafeV8FallbackError(Object.assign(new Error('Not Found'), { status: 404 }))).toBe(true);
     expect(isSafeV8FallbackError(Object.assign(new Error('Method Not Allowed'), { status: 405 }))).toBe(

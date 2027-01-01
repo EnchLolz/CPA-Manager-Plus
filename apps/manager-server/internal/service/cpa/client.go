@@ -70,7 +70,7 @@ func ObserveManagementAPI(ctx context.Context, baseURL string, key string) (stri
 	if err != nil {
 		return "", err
 	}
-	if isLegacyManagementFallbackStatus(res.StatusCode) {
+	if CanFallbackToLegacyManagement(res) {
 		// A CPA that predates the v8 configuration route answers 404/405 to it;
 		// only that answer is retried on the legacy path. Authentication refusals
 		// and server errors stay on the v8 answer.
@@ -105,6 +105,24 @@ const (
 	managementConfigV8Path     = "/v8/management/config"
 	managementConfigLegacyPath = "/v0/management/config"
 )
+
+// CanFallbackToLegacyManagement applies only to route-level failures. A CPA
+// version header from 8.2 onward rules out built-in v0 routes. A proxy's
+// X-Server-Version alone does not identify the upstream CPA.
+func CanFallbackToLegacyManagement(res *http.Response) bool {
+	if !isLegacyManagementFallbackStatus(res.StatusCode) {
+		return false
+	}
+	version := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(res.Header.Get("X-CPA-Version"))), "v")
+	majorText, rest, ok := strings.Cut(version, ".")
+	if !ok {
+		return true
+	}
+	minorText, _, _ := strings.Cut(rest, ".")
+	major, errMajor := strconv.Atoi(majorText)
+	minor, errMinor := strconv.Atoi(minorText)
+	return errMajor != nil || errMinor != nil || major < 8 || (major == 8 && minor < 2)
+}
 
 func isLegacyManagementFallbackStatus(status int) bool {
 	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed
@@ -155,7 +173,7 @@ func fetchManagementConfigDirect(ctx context.Context, baseURL string, key string
 		return ManagementConfig{}, err
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		if isLegacyManagementFallbackStatus(res.StatusCode) {
+		if CanFallbackToLegacyManagement(res) {
 			ObserveExternalResponseStatus(WithoutExternalHeaderRelease(ctx), res.StatusCode)
 			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxResponseBytes))
 			_ = res.Body.Close()
@@ -189,7 +207,7 @@ func ObserveUsageAuthorityConfig(ctx context.Context, baseURL string, key string
 		if err != nil {
 			return UsageConfig{}, err
 		}
-		if isLegacyManagementFallbackStatus(res.StatusCode) {
+		if CanFallbackToLegacyManagement(res) {
 			ObserveExternalResponseStatus(WithoutExternalHeaderRelease(reqCtx), res.StatusCode)
 			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxResponseBytes))
 			_ = res.Body.Close()
@@ -291,53 +309,57 @@ const (
 
 func SetUsageStatisticsEnabled(ctx context.Context, baseURL string, key string, enabled bool) error {
 	client := managementHTTPClient(ctx, 30*time.Second, false)
-	status, statusText, err := putManagementUsageStatistics(ctx, client, NormalizeBaseURL(baseURL)+managementUsageStatisticsV8Path, key, enabled)
+	result, err := putManagementUsageStatistics(ctx, client, NormalizeBaseURL(baseURL)+managementUsageStatisticsV8Path, key, enabled)
 	if err != nil {
 		return err
 	}
-	if isLegacyManagementFallbackStatus(status) {
-		// Only a CPA that predates the v8 configuration path answers 404/405; the
-		// legacy endpoint carries the same switch in the legacy {"value": bool}
-		// envelope. Authentication refusals and server errors stay terminal.
+	if result.legacyFallback {
+		// The legacy endpoint uses the {"value": bool} envelope.
 		legacyPayload, err := json.Marshal(map[string]bool{"value": enabled})
 		if err != nil {
 			return err
 		}
-		status, statusText, err = putManagementUsageStatisticsBody(ctx, client, NormalizeBaseURL(baseURL)+managementUsageStatisticsLegacyPath, key, legacyPayload)
+		result, err = putManagementUsageStatisticsBody(ctx, client, NormalizeBaseURL(baseURL)+managementUsageStatisticsLegacyPath, key, legacyPayload)
 		if err != nil {
 			return err
 		}
 	}
-	if status >= 200 && status < 300 {
+	if result.status >= 200 && result.status < 300 {
 		return nil
 	}
-	return errors.New("enable CPA usage statistics failed: " + statusText)
+	return errors.New("enable CPA usage statistics failed: " + result.statusText)
 }
 
-func putManagementUsageStatistics(ctx context.Context, client *http.Client, endpoint, key string, enabled bool) (int, string, error) {
+type usageWriteResult struct {
+	status         int
+	statusText     string
+	legacyFallback bool
+}
+
+func putManagementUsageStatistics(ctx context.Context, client *http.Client, endpoint, key string, enabled bool) (usageWriteResult, error) {
 	body, err := json.Marshal(enabled)
 	if err != nil {
-		return 0, "", err
+		return usageWriteResult{}, err
 	}
 	return putManagementUsageStatisticsBody(ctx, client, endpoint, key, body)
 }
 
-func putManagementUsageStatisticsBody(ctx context.Context, client *http.Client, endpoint, key string, body []byte) (int, string, error) {
+func putManagementUsageStatisticsBody(ctx context.Context, client *http.Client, endpoint, key string, body []byte) (usageWriteResult, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return 0, "", err
+		return usageWriteResult{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
 	res, err := client.Do(req)
 	if err != nil {
-		return 0, "", err
+		return usageWriteResult{}, err
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxResponseBytes))
 		_ = res.Body.Close()
 	}()
-	return res.StatusCode, res.Status, nil
+	return usageWriteResult{status: res.StatusCode, statusText: res.Status, legacyFallback: CanFallbackToLegacyManagement(res)}, nil
 }
 
 func ValidateCollectorConfig(ctx context.Context, baseURL string, key string, pollIntervalMS int) error {
@@ -381,6 +403,9 @@ func NormalizeBaseURL(raw string) string {
 		value = "http://" + value
 	}
 	value = strings.TrimRight(value, "/")
+	if prefix, ok := strings.CutSuffix(value, "/v8/management"); ok {
+		return prefix
+	}
 	value = strings.TrimSuffix(value, "/v0/management")
 	value = strings.TrimSuffix(value, "/v0")
 	return value
@@ -399,7 +424,7 @@ var ErrInvalidBaseURL = errors.New("cpaBaseUrl must be an http(s) URL without cr
 // validator first so a URL carrying credentials, a query, a fragment or a
 // traversal segment can never be persisted or concatenated into an outbound
 // request. Clean reverse-proxied subpath prefixes (for example
-// https://example.com/cpa or https://example.com/cpa/v0/management) are
+// https://example.com/cpa or that prefix with /v0/management or /v8/management) are
 // allowed and normalized to their prefix (https://example.com/cpa).
 func ValidateBaseURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
@@ -665,11 +690,17 @@ func fetchAPIKeysDirect(ctx context.Context, baseURL string, managementKey strin
 		v8Body, _ := io.ReadAll(io.LimitReader(v8Res.Body, 4096))
 		_, _ = io.Copy(io.Discard, io.LimitReader(v8Res.Body, maxResponseBytes))
 		_ = v8Res.Body.Close()
+		omitted := v8Res.StatusCode == http.StatusNotFound && isV8ConfigLeafNotFound(v8Body)
+		allowLegacy := CanFallbackToLegacyManagement(v8Res)
+		if !omitted && !allowLegacy {
+			ObserveExternalResponseStatus(ctx, v8Res.StatusCode)
+			return nil, &managementStatusError{what: "management API api-keys request failed", code: v8Res.StatusCode, status: v8Res.Status}
+		}
 		// Keep the External credential gate held across the v8 404/405 probe into
 		// corroboration or the legacy v0 fallback so another caller cannot race it.
 		ObserveExternalResponseStatus(WithoutExternalHeaderRelease(ctx), v8Res.StatusCode)
 
-		if v8Res.StatusCode == http.StatusNotFound && isV8ConfigLeafNotFound(v8Body) {
+		if omitted {
 			cfgReq, err := http.NewRequestWithContext(ctx, http.MethodGet, normalizedURL+managementConfigV8Path, nil)
 			if err != nil {
 				return nil, err
@@ -679,7 +710,7 @@ func fetchAPIKeysDirect(ctx context.Context, baseURL string, managementKey strin
 			if err != nil {
 				return nil, err
 			}
-			if !isLegacyManagementFallbackStatus(cfgRes.StatusCode) {
+			if !allowLegacy || !CanFallbackToLegacyManagement(cfgRes) {
 				defer cfgRes.Body.Close()
 				ObserveExternalResponseStatus(ctx, cfgRes.StatusCode)
 				if cfgRes.StatusCode < 200 || cfgRes.StatusCode >= 300 {

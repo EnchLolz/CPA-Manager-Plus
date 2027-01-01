@@ -10,6 +10,7 @@ import {
   type ScopedApiRequestConfig,
 } from './client';
 import {
+  hasRetiredV0Management,
   runV8WithFallback,
   v8FirstDelete,
   v8FirstGet,
@@ -1307,10 +1308,13 @@ const readAuthFilesEndpoint = async (
       : { cpampV8Namespace: true }),
     ...(params ? { params } : {}),
   };
+  const epoch = apiClient.getConnectionEpoch?.();
   try {
     return await apiClient.get<AuthFilesResponse>('/credentials', v8Config);
   } catch (err: unknown) {
-    if (options?.v8Only) throw err;
+    if (options?.v8Only || hasRetiredV0Management(err) || epoch !== apiClient.getConnectionEpoch?.()) {
+      throw err;
+    }
     const status = typeof err === 'object' && err !== null && 'status' in err ? err.status : undefined;
     if (status !== 404 && status !== 405) {
       throw err;
@@ -1644,11 +1648,11 @@ export const authFilesApi = {
     }
   },
 
-  downloadText: async (
+  downloadBlob: async (
     name: string,
     requestScope?: AuthFilesApiRequestScope,
     options?: AuthFileRawMutationOptions
-  ): Promise<string> => {
+  ): Promise<Blob> => {
     const encodedName = encodeURIComponent(name);
     const scopedRequestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : {};
     const requestConfig = {
@@ -1656,16 +1660,24 @@ export const authFilesApi = {
       responseType: 'blob' as const,
     };
     const response = options?.v8Only
-      ? await apiClient.getRaw(
+      ? await apiClient.getRaw<Blob>(
           `/credentials/download?name=${encodedName}`,
           withV8RequestConfig(requestConfig)
         )
-      : await v8FirstGetRaw(
+      : await v8FirstGetRaw<Blob>(
           `/credentials/download?name=${encodedName}`,
           `/auth-files/download?name=${encodedName}`,
           requestConfig
         );
-    const blob = response.data as Blob;
+    return response.data;
+  },
+
+  downloadText: async (
+    name: string,
+    requestScope?: AuthFilesApiRequestScope,
+    options?: AuthFileRawMutationOptions
+  ): Promise<string> => {
+    const blob = await authFilesApi.downloadBlob(name, requestScope, options);
     return blob.text();
   },
 

@@ -1750,6 +1750,7 @@ describe('AccountsPage replacement flows', () => {
     mocks.batchDelete.mockClear();
     mocks.handleDelete.mockClear();
     mocks.handleDownload.mockClear();
+    mocks.batchDownload.mockClear();
     mocks.handleCredentialRefresh.mockClear();
     mocks.showModels.mockClear();
     mocks.refreshModels.mockClear();
@@ -3642,6 +3643,28 @@ describe('AccountsPage replacement flows', () => {
     expect(await confirmNavigation()).toBe(false);
     expect(mocks.configurationReset).not.toHaveBeenCalled();
     expect(mocks.showNotification).toHaveBeenCalledWith('accounts.config_save_in_progress', 'info');
+  });
+
+  it('downloads the physical filename from the account detail menu', async () => {
+    mocks.location = {
+      pathname: '/accounts',
+      search: '?account=codex.json%00auth-1&tab=config',
+    };
+    const renderer = await renderAccountsPage();
+    await act(async () => findDrawerMoreItem(renderer, 'download').onClick());
+    expect(mocks.handleDownload).toHaveBeenCalledWith('codex.json');
+  });
+
+  it('excludes runtime-only accounts from batch downloads', async () => {
+    mocks.files = [
+      ...mocks.files,
+      { ...mocks.files[0], name: 'runtime.json', auth_index: 'runtime', runtime_only: true },
+    ];
+    mocks.selectedFiles = new Set(mocks.files.map(getAuthFileSelectionKey));
+    mocks.selectionCount = mocks.selectedFiles.size;
+    const renderer = await renderAccountsPage();
+    await act(async () => findBatchMoreItem(renderer, 'download').onClick());
+    expect(mocks.batchDownload).toHaveBeenCalledWith(['codex.json']);
   });
 
   it('disables drawer credential mutations while configuration is saving', async () => {
