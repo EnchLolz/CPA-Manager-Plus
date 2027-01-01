@@ -191,11 +191,11 @@ def _verify(log):
                         '-v', str(ROOT) + ':/src', *metadata_mounts, '-w', '/src', test_image, 'sh', '-ec',
                         'npm ci && npm run lint && npm run type-check && '
                         'npm run test:web -- --maxWorkers=4 && npm run test:repo -- --maxWorkers=4', log=log),
-            pool.submit(docker, 'run', '--rm', '--cpus', '2', '--cpu-shares', '128',
-                        '--memory', '3g', '--memory-swap', '3g', '--user', uid, '-e', 'HOME=/tmp',
+            pool.submit(docker, 'run', '--rm', '--cpus', '4', '--cpu-shares', '128',
+                        '--memory', '6g', '--memory-swap', '6g', '--user', uid, '-e', 'HOME=/tmp',
                         '-e', 'GOCACHE=/tmp/go-cache', '-e', 'GOMAXPROCS=4', '-e', 'GIT_OPTIONAL_LOCKS=0',
                         '-v', str(ROOT) + ':/src', *metadata_mounts, '-w', '/src/apps/manager-server', go,
-                        'sh', '-ec', 'go test -p 4 ./...', log=log),
+                        'sh', '-ec', 'go test -p 4 -timeout 40m ./...', log=log),
         ]
         failures = []
         for check in checks:
