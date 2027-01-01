@@ -579,7 +579,9 @@ func TestWrappedAPIKeyIndexCacheStabilityAndScanBudget(t *testing.T) {
 
 	// 2. Verify active-year cache does NOT bust when a new event arrives (TTL-bounded stability).
 	nowYear := time.Now().UTC().Year()
-	base := time.Date(nowYear, time.January, 15, 10, 0, 0, 0, time.UTC)
+	// Active-year reports end at the next UTC midnight. Keep every fixture in
+	// the first minute of the year so it is included even on January 1.
+	base := time.Date(nowYear, time.January, 1, 0, 0, 0, 0, time.UTC)
 	lat := int64(2500)
 	keyHash := strings.Repeat("a", 64)
 	seedEvents := make([]usage.Event, 0, 6)
