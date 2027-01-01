@@ -212,6 +212,7 @@ const triggersManagerRuntime = (filePath) =>
   filePath === 'apps/manager-server/internal/app/app.go' ||
   filePath === 'apps/manager-server/internal/config/config.go' ||
   filePath === 'apps/manager-server/internal/model/runtime.go' ||
+  filePath === 'apps/manager-server/internal/http/router/router.go' ||
   managerServerModuleFile(filePath, 'internal/http/controller/cpaupdate') ||
   managerServerModuleFile(filePath, 'internal/command/runtimeconfig') ||
   managerServerModuleFile(filePath, 'internal/service/cpaupdate') ||
@@ -282,7 +283,9 @@ const triggersNativeControl = (filePath) =>
   filePath === 'bin/release/hash-fullweb.mjs' ||
   filePath === 'bin/release/embedded-third-party-inventory.txt' ||
   startsWithPath(filePath, 'bin/release/third-party-license-sources') ||
-  filePath === 'tests/nativeControlScripts.test.mjs';
+  filePath === 'tests/nativeControlScripts.test.mjs' ||
+  filePath === 'package.json' ||
+  filePath === 'package-lock.json';
 
 const triggersDocker = (filePath) =>
   filePath === 'apps/web/package.json' ||

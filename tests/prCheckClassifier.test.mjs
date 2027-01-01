@@ -369,13 +369,16 @@ describe('PR check classifier', () => {
     });
   });
 
-  it('keeps router.go on Manager Server and Fresh race without triggering Runtime lifecycle gates', () => {
+  it('keeps router.go covered by Manager Server, Fresh race and Runtime lifecycle gates', () => {
     expect(
       classifyChangedFiles(['apps/manager-server/internal/http/router/router.go'])
     ).toEqual({
       ...noChecks,
       manager_server: true,
       manager_fresh_race: true,
+      manager_runtime: true,
+      runtime_lifecycle: true,
+      docker_all_images: true,
       docker: true,
     });
   });
@@ -678,6 +681,7 @@ describe('PR check classifier', () => {
       'apps/manager-server/internal/app/app.go',
       'apps/manager-server/internal/config/config.go',
       'apps/manager-server/internal/model/runtime.go',
+      'apps/manager-server/internal/http/router/router.go',
       'apps/manager-server/internal/http/controller/cpaupdate/handler.go',
       'apps/manager-server/internal/command/runtimeconfig/command.go',
       'apps/manager-server/internal/service/runtime/reconciler.go',
@@ -708,16 +712,20 @@ describe('PR check classifier', () => {
     }
   });
 
-  it('runs Node and Docker checks without Native Control for root dependency changes', () => {
-    expect(classifyChangedFiles(['package-lock.json'])).toEqual({
-      ...noChecks,
-      frontend: true,
-      repo_contracts: true,
-      repo_panel_lite: true,
-      repo_packaged_preflight: true,
-      docker: true,
-    });
-  });
+  it.each(['package.json', 'package-lock.json'])(
+    'runs Native Control alongside Node and Docker checks for root %s changes',
+    (filePath) => {
+      expect(classifyChangedFiles([filePath])).toEqual({
+        ...noChecks,
+        frontend: true,
+        repo_contracts: true,
+        repo_panel_lite: true,
+        repo_packaged_preflight: true,
+        native_control: true,
+        docker: true,
+      });
+    }
+  );
 
   it('fails closed for the PR classifier and its own workflow', () => {
     for (const filePath of [
