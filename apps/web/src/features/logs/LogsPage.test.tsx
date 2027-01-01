@@ -236,9 +236,7 @@ describe('LogsPage error log listing', () => {
     expect(mocks.downloadErrorLog).toHaveBeenCalledWith('error-second.log');
 
     await act(async () => {
-      secondResp.resolve({
-        data: new Blob(['second file diagnostic payload'], { type: 'text/plain' }),
-      });
+      secondResp.resolve({ data: new Blob(['second file diagnostic payload'], { type: 'text/plain' }) });
     });
     expect(pageText()).toContain('second file diagnostic payload');
 
@@ -266,11 +264,7 @@ describe('LogsPage error log listing', () => {
     expect(footer.props.pageSize).toBe(20);
     expect(footer.props.totalPages).toBe(2);
     expect(
-      tree.root.findAll(
-        (node) =>
-          node.type === 'button' &&
-          String(node.props['data-testid'] ?? '').startsWith('error-log-view-')
-      )
+      tree.root.findAll((node) => node.type === 'button' && String(node.props['data-testid'] ?? '').startsWith('error-log-view-'))
     ).toHaveLength(20);
 
     await act(async () => {
@@ -280,11 +274,7 @@ describe('LogsPage error log listing', () => {
     expect(updatedFooter.props.pageSize).toBe(50);
     expect(updatedFooter.props.totalPages).toBe(1);
     expect(
-      tree.root.findAll(
-        (node) =>
-          node.type === 'button' &&
-          String(node.props['data-testid'] ?? '').startsWith('error-log-view-')
-      )
+      tree.root.findAll((node) => node.type === 'button' && String(node.props['data-testid'] ?? '').startsWith('error-log-view-'))
     ).toHaveLength(25);
 
     await act(async () => {
@@ -302,8 +292,8 @@ describe('LogsPage error log listing', () => {
       tree.root.findByType(ToggleSwitch).props.onChange(false);
     });
 
-    const previewAfter = tree.root.findByProps({ 'data-testid': 'error-log-preview-content' }).props
-      .className;
+    const previewAfter = tree.root.findByProps({ 'data-testid': 'error-log-preview-content' })
+      .props.className;
     expect(tree.root.findByType(ToggleSwitch).props.checked).toBe(false);
     expect(previewAfter).not.toBe(previewBefore);
   });

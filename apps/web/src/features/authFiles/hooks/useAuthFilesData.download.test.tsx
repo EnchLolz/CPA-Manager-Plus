@@ -1,3 +1,4 @@
+import { createRef, useImperativeHandle } from 'react';
 import { AxiosError, type AxiosAdapter } from 'axios';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -33,10 +34,11 @@ vi.mock('react-i18next', () => ({
 const scope = { apiBase: 'https://test.invalid/proxy', managementKey: 'test' };
 const name = '帐号 +%.json';
 const blob = new Blob([new Uint8Array([0xef, 0xbb, 0xbf, 0xff, 0x0d, 0x0a])]);
-let hook: ReturnType<typeof useAuthFilesData>;
+const hook = createRef<ReturnType<typeof useAuthFilesData>>();
 let root: ReactTestRenderer;
 function Consumer({ connection = 'first' }: { connection?: string }) {
-  hook = useAuthFilesData({ requestScope: scope, connectionFingerprint: connection });
+  const value = useAuthFilesData({ requestScope: scope, connectionFingerprint: connection });
+  useImperativeHandle(hook, () => value);
   return null;
 }
 const requests: string[] = [];
@@ -72,14 +74,14 @@ afterEach(() => {
 });
 const prefix = 'get ' + scope.apiBase + '/v8/management/credentials/download?name=';
 it('downloads a single original Blob using the scoped v8 route and one encoding pass', async () => {
-  await hook.handleDownload(name);
+  await hook.current!.handleDownload(name);
   expect(requests).toEqual([prefix + encodeURIComponent(name)]);
   expect(adapter.mock.calls[0][0].responseType).toBe('blob');
   expect(save.mock.calls[0][0].filename).toBe(name);
   expect(save.mock.calls[0][0].blob).toBe(blob);
 });
 it('deduplicates a mixed batch and never saves or retries a missing file', async () => {
-  await hook.batchDownload([name, 'missing.json', name, 'last.json']);
+  await hook.current!.batchDownload([name, 'missing.json', name, 'last.json']);
   expect(requests).toEqual([
     prefix + encodeURIComponent(name),
     prefix + 'missing.json',
@@ -93,7 +95,7 @@ it('deduplicates a mixed batch and never saves or retries a missing file', async
   );
 });
 it('stops a batch when the connection changes', async () => {
-  const pending = hook.batchDownload([name, 'last.json']);
+  const pending = hook.current!.batchDownload([name, 'last.json']);
   act(() => root.update(<Consumer connection="second" />));
   await pending;
   expect(requests).toHaveLength(1);

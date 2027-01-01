@@ -133,5 +133,5 @@ it('falls back once on unsupported routes and accepts legacy wrappers', async ()
     channels: [{ authIndices: ['legacy'] }],
   });
   expect(requests).toHaveLength(3);
-  expect(requests.at(-1)).toBe('get ' + legacyPath);
+  expect(requests[requests.length - 1]).toBe('get ' + legacyPath);
 });

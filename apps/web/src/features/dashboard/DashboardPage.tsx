@@ -840,8 +840,7 @@ function DashboardPageContent({
     setErrorLogsLoading(false);
 
     const metaRefreshFailed =
-      metaResult.status === 'rejected' ||
-      !metaResult.value.authFilesLoaded;
+      metaResult.status === 'rejected' || !metaResult.value.authFilesLoaded;
 
     const nextManagerCpaBase =
       managerConfigResult.status === 'fulfilled'
