@@ -36,7 +36,7 @@ if (typeof globalThis.window.location === 'undefined') {
   true;
 
 import { MemoryRouter } from 'react-router-dom';
-import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/i18n';
 import { Select } from '@/components/ui/Select';
@@ -71,10 +71,19 @@ const mocks = vi.hoisted(() => ({
   showConfirmation: vi.fn(),
   clearCache: vi.fn(),
   catalogPlugins: [] as PluginListEntry[],
+  catalogStatus: 'loaded',
+  catalogRevision: 1,
   ensureCatalogLoaded: vi.fn(),
 }));
 vi.mock('@/stores', async (importOriginal) => {
   const actual = await importOriginal<typeof StoresModule>();
+  const catalog = () => ({
+    plugins: mocks.catalogPlugins,
+    pluginsEnabled: true,
+    status: mocks.catalogStatus,
+    catalogRevision: mocks.catalogRevision,
+    ensureLoaded: mocks.ensureCatalogLoaded,
+  });
   return {
     pickLocalizedText: actual.pickLocalizedText,
     useAuthStore: (selector?: (state: typeof mocks.authState) => unknown) =>
@@ -95,18 +104,10 @@ vi.mock('@/stores', async (importOriginal) => {
     };
     return selector ? selector(state) : state;
   },
-    usePluginCatalogStore: (
-      selector?: (state: {
-        plugins: PluginListEntry[];
-        ensureLoaded: (...args: unknown[]) => Promise<void>;
-      }) => unknown
-    ) => {
-      const state = {
-        plugins: mocks.catalogPlugins,
-        ensureLoaded: mocks.ensureCatalogLoaded,
-      };
-      return selector ? selector(state) : state;
-    },
+    usePluginCatalogStore: Object.assign(
+      (selector: (state: ReturnType<typeof catalog>) => unknown) => selector(catalog()),
+      { getState: catalog, subscribe: () => () => undefined }
+    ),
   };
 });
 
@@ -556,10 +557,10 @@ describe('PluginStorePage UI preference persistence', () => {
 
       expect(mocks.install).toHaveBeenCalledTimes(1);
       expect(mocks.showNotification).toHaveBeenCalledWith(
-        expect.stringContaining('checksum mismatch'),
-        'error'
+        enLocale.plugin_operation.unknown,
+        'warning'
       );
-      expect(renderer!.root.findByType(PluginInstallGateModal).props.open).toBe(true);
+      expect(renderer!.root.findByType(PluginInstallGateModal).props.open).toBe(false);
       expect(unhandled).toHaveLength(0);
     } finally {
       if (typeof window.removeEventListener === 'function') {
@@ -567,7 +568,7 @@ describe('PluginStorePage UI preference persistence', () => {
       }
     }
   });
-  it('passes requestScope and aborts waitForPluginStoreState polling on connection switch or unmount', async () => {
+  it('keeps the original request scope and discards late operation results on connection switch', async () => {
     vi.useFakeTimers();
     try {
       const installEntry = buildStoreEntry({
@@ -580,7 +581,16 @@ describe('PluginStorePage UI preference persistence', () => {
         ...storeResponse,
         plugins: [installEntry],
       });
-      mocks.install.mockResolvedValueOnce({ status: 'ok', restartRequired: false });
+      mocks.install.mockResolvedValueOnce({
+        status: 'installed',
+        id: 'demo',
+        version: '1.0.0',
+        sourceId: 'official',
+        installType: 'local',
+        path: '/plugins/demo.so',
+        pluginsEnabled: true,
+        restartRequired: false,
+      });
 
       await act(async () => {
         renderer = create(
@@ -608,11 +618,17 @@ describe('PluginStorePage UI preference persistence', () => {
         .findByProps({ 'data-testid': 'modal-footer' })
         .findAllByType('button')
         .find((node) => extractText(node).trim() === enLocale.plugin_store.install)!;
-      act(() => {
+      await act(async () => {
         confirmPromise = confirmBtn.props.onClick();
+        await vi.advanceTimersByTimeAsync(0);
       });
-      await flushPromises();
-
+      expect(extractText(renderer!.root.findByProps({ role: 'status' }))).toContain(
+        enLocale.plugin_operation.submitted
+      );
+      expect(mocks.install).toHaveBeenCalledOnce();
+      expect(mocks.deletePlugin).not.toHaveBeenCalled();
+      expect(mocks.pluginsList).toHaveBeenCalledTimes(2);
+      expect(mocks.list).toHaveBeenCalledTimes(3);
       // Switch connection mid-poll -> useLayoutEffect aborts polling and reloads for new scope.
       await act(async () => {
         mocks.authState.apiBase = 'https://other-cpa.test';
@@ -635,16 +651,15 @@ describe('PluginStorePage UI preference persistence', () => {
         apiBase: 'https://other-cpa.test',
         managementKey: 'secret',
       });
-      expect(mocks.showNotification).not.toHaveBeenCalledWith(
-        expect.anything(),
-        'error'
-      );
+      expect(mocks.showNotification).not.toHaveBeenCalled();
+      expect(mocks.pluginsList).toHaveBeenCalledTimes(2);
+      expect(renderer!.root.findAllByProps({role:'status'})).toHaveLength(0);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('emits warning instead of success when waitForPluginStoreState times out during install or reinstall', async () => {
+  it('warns without success when shared install or reinstall reconciliation times out', async () => {
     vi.useFakeTimers();
     try {
       const installEntry = buildStoreEntry({
@@ -658,7 +673,16 @@ describe('PluginStorePage UI preference persistence', () => {
         ...storeResponse,
         plugins: [installEntry],
       });
-      mocks.install.mockResolvedValue({ status: 'ok', restartRequired: false });
+      mocks.install.mockResolvedValue({
+        status: 'installed',
+        id: 'demo',
+        version: '1.0.0',
+        sourceId: 'official',
+        installType: 'local',
+        path: '/plugins/demo.so',
+        pluginsEnabled: true,
+        restartRequired: false,
+      });
 
       await act(async () => {
         renderer = create(
@@ -693,12 +717,27 @@ describe('PluginStorePage UI preference persistence', () => {
       });
 
       expect(mocks.showNotification).toHaveBeenCalledWith(
-        enLocale.plugin_store.install_refresh_timeout,
+        expect.stringContaining(enLocale.plugin_operation.pending),
         'warning'
       );
       expect(mocks.showNotification).not.toHaveBeenCalledWith(expect.anything(), 'success');
 
       // Reinstall timeout must also emit warning rather than success.
+      mocks.catalogPlugins = [
+        {
+          id: 'demo',
+          enabled: true,
+          configured: true,
+          registered: true,
+          effectiveEnabled: true,
+          path: '/plugins/demo.so',
+          metadata: null,
+          supportsOAuth: false,
+          logo: '',
+          configFields: [],
+          menus: [],
+        },
+      ];
       mocks.showNotification.mockClear();
       const installedEntry = buildStoreEntry({
         storeId: 'official:demo',
@@ -726,10 +765,13 @@ describe('PluginStorePage UI preference persistence', () => {
           plugins: [
             {
               ...installedEntry,
+              path: '',
               installed: false,
               installedVersion: '',
               configured: false,
               registered: false,
+              installedSourceId: '',
+              enabled: false,
               installSourceStatus: '',
             },
           ],
@@ -759,7 +801,14 @@ describe('PluginStorePage UI preference persistence', () => {
           pluginsDir: 'plugins',
           plugins: [],
         });
-      mocks.deletePlugin.mockResolvedValueOnce({ status: 'ok', restartRequired: false });
+      mocks.deletePlugin.mockResolvedValueOnce({
+        status: 'deleted',
+        id: 'demo',
+        path: '/plugins/demo.so',
+        fileDeleted: true,
+        configuredRemoved: true,
+        restartRequired: false,
+      });
 
       await act(async () => {
         renderer!.unmount();
@@ -794,7 +843,7 @@ describe('PluginStorePage UI preference persistence', () => {
       expect(mocks.clearCache).toHaveBeenCalledWith('plugins');
       expect(mocks.clearCache).not.toHaveBeenCalledWith();
       expect(mocks.showNotification).toHaveBeenCalledWith(
-        enLocale.plugin_store.install_refresh_timeout,
+        expect.stringContaining(enLocale.plugin_operation.pending),
         'warning'
       );
       expect(mocks.showNotification).not.toHaveBeenCalledWith(expect.anything(), 'success');
@@ -1189,6 +1238,41 @@ describe('PluginStorePage UI preference persistence', () => {
       enLocale.plugin_store.cpamp_source_saved,
       'success'
     );
+  });
+
+  it('shares the cross-page token with source PUT in both directions', async () => {
+    const lock = { current: { activeToken: null as number | null, nextToken: 0 } };
+    const pending = deferred<unknown>();
+    const status = { mode: 'managed', editable: true, configured: true };
+    mocks.getCpampSourceStatus.mockResolvedValue(status);
+    mocks.setCpampSourceEnabled.mockReturnValue(pending.promise);
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage sharedMutationLockRef={lock} />
+        </MemoryRouter>
+      );
+    });
+    const toggle = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    }).props.onChange;
+    const change = () => toggle({ target: { checked: false } });
+    const click = renderer!.root.findAllByType('button')
+      .find((node) => extractText(node).trim() === enLocale.plugin_store.install)!.props.onClick;
+    // An owner in the other tab can acquire the token without rerendering the store.
+    lock.current.activeToken = ++lock.current.nextToken;
+    act(change);
+    expect(mocks.setCpampSourceEnabled).not.toHaveBeenCalled();
+    lock.current.activeToken = null;
+    act(() => { change(); change(); click(); });
+    expect(lock.current.activeToken).toBe(2);
+    expect(mocks.setCpampSourceEnabled).toHaveBeenCalledOnce();
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'modal-footer' })).toHaveLength(0);
+    expect(mocks.install).not.toHaveBeenCalled();
+    expect(mocks.deletePlugin).not.toHaveBeenCalled();
+    await act(async () => { pending.resolve({ ...status, configured: false }); });
+    expect(lock.current.activeToken).toBeNull();
+    expect(mocks.showNotification).toHaveBeenCalledWith(enLocale.plugin_store.cpamp_source_saved, 'success');
   });
 
   it('releases the busy lock when a concurrent status refresh supersedes an in-flight PUT', async () => {
@@ -2055,6 +2139,8 @@ describe('G11-01 PluginStorePage provenance consistency and safety matrix', () =
     mocks.list.mockReset();
     mocks.install.mockReset().mockResolvedValue({ status: 'ok', restartRequired: false });
     mocks.deletePlugin.mockReset().mockResolvedValue({ status: 'ok', restartRequired: false });
+    mocks.catalogStatus = 'loaded';
+    mocks.catalogRevision = 1;
     mocks.catalogPlugins = [installedLocal];
     mocks.pluginsList.mockReset().mockImplementation(async () => ({
       pluginsEnabled: true,
@@ -2076,6 +2162,46 @@ describe('G11-01 PluginStorePage provenance consistency and safety matrix', () =
       renderer = undefined;
     }
   });
+
+  it.each(['id', 'version', 'sourceId', 'installType', 'sourceUrl', 'status'])(
+    'rejects a conflicting %s even when the old plugin is enabled',
+    async (field) => {
+      const candidate = { ...entryA, sourceUrl: 'https://fixture.test/catalog' };
+      mocks.list.mockResolvedValue({
+        pluginsEnabled: true, pluginsDir: 'plugins', sources: [], sourceErrors: [], plugins: [candidate],
+      });
+      mocks.install.mockResolvedValue({
+        ...candidate, status: 'installed', restartRequired: false, pluginsEnabled: true,
+        path: installedLocal.path, [field]: 'other',
+      });
+      await act(async () => {
+        renderer = create(<MemoryRouter><PluginStorePage /></MemoryRouter>);
+        await flushPromises();
+      });
+      const clickUpdate = (node: ReactTestInstance) =>
+        node.findAllByType('button').find(b => extractText(b).trim() === enLocale.plugin_store.update)!.props.onClick();
+      act(() => { clickUpdate(renderer!.root.findByType('article')); });
+      await act(async () => {
+        await clickUpdate(renderer!.root.findByProps({ 'data-testid': 'modal-footer' }));
+      });
+      const gate = renderer!.root.findByType(PluginInstallGateModal);
+      expect(gate.props.open).toBe(true);
+      expect(mocks.install).not.toHaveBeenCalled();
+      await act(async () => {
+        await gate.props.onConfirm();
+      });
+      expect(mocks.deletePlugin).not.toHaveBeenCalled();
+      expect(mocks.install).toHaveBeenCalledOnce();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining(enLocale.plugin_operation.unknown), 'warning'
+      );
+      const status = extractText(renderer!.root.findByProps({ role: 'status' }));
+      expect(status).toContain(field);
+      expect(status).toContain('1.0.0');
+      expect(status).toContain('1.2.0');
+      expect(status).not.toContain('fixture.test');
+    }
+  );
 
   it('01/09/15/23: pins version on matched update (0 delete calls), prevents conflict card B from deleting A, and keeps filter counts exact', async () => {
     const freshEntry = buildStoreEntry({
@@ -2248,7 +2374,18 @@ describe('G11-01 PluginStorePage provenance consistency and safety matrix', () =
 
     // Install returning restartRequired must ONLY emit warning, never success!
     mocks.showNotification.mockReset();
-    mocks.install.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: true });
+    mocks.install
+      .mockReset()
+      .mockResolvedValueOnce({
+        status: 'installed',
+        id: 'restart-demo',
+        version: '1.0.0',
+        sourceId: 'official',
+        installType: 'local',
+        path: '/plugins/restart.so',
+        pluginsEnabled: true,
+        restartRequired: true,
+      });
     const freshStore: PluginStoreResponse = {
       pluginsEnabled: true,
       pluginsDir: 'plugins',
@@ -2291,7 +2428,7 @@ describe('G11-01 PluginStorePage provenance consistency and safety matrix', () =
     });
 
     expect(mocks.showNotification).toHaveBeenCalledWith(
-      enLocale.plugin_store.restart_required_notice,
+      enLocale.plugin_operation.restart,
       'warning'
     );
     expect(mocks.showNotification).not.toHaveBeenCalledWith(expect.anything(), 'success');
@@ -2379,8 +2516,8 @@ describe('G11-01 PluginStorePage provenance consistency and safety matrix', () =
     const storeAfterDelete: PluginStoreResponse = {
       ...storeBefore,
       plugins: [
-        { ...entryA, installed: false, configured: false, registered: false, installSourceStatus: '' },
-        { ...entryB, installed: false, configured: false, registered: false, installSourceStatus: '' },
+        { ...entryA, installed: false, configured: false, registered: false, enabled: false, effectiveEnabled: false, installedVersion: '', installedSourceId: '', installSourceStatus: '' },
+        { ...entryB, installed: false, configured: false, registered: false, enabled: false, effectiveEnabled: false, installedVersion: '', installedSourceId: '', installSourceStatus: '' },
       ],
     };
 
@@ -2411,7 +2548,16 @@ describe('G11-01 PluginStorePage provenance consistency and safety matrix', () =
     expect(mocks.install).not.toHaveBeenCalled();
 
     // 20 & 22: Delete succeeds, post-delete clean, install fails -> error mentions deleted + original source, 0 fallback source calls, and double-click sends only 1 delete/install.
-    mocks.deletePlugin.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: false });
+    mocks.deletePlugin
+      .mockReset()
+      .mockResolvedValueOnce({
+        status: 'deleted',
+        id: 'shared',
+        path: installedLocal.path,
+        fileDeleted: true,
+        configuredRemoved: true,
+        restartRequired: false,
+      });
     mocks.install.mockReset().mockRejectedValueOnce(
       Object.assign(new Error('release 404'), {
         status: 404,
@@ -2449,13 +2595,22 @@ describe('G11-01 PluginStorePage provenance consistency and safety matrix', () =
       expect.objectContaining({ sourceId: 'official', version: '1.2.0' })
     );
     expect(mocks.showNotification).toHaveBeenCalledWith(
-      expect.stringContaining('already deleted'),
+      expect.stringContaining(enLocale.plugin_operation.cleared),
       'error'
     );
 
     // Gateway 502 without recognized CPA error code must stay unknown warning (not "already deleted").
     mocks.showNotification.mockReset();
-    mocks.deletePlugin.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: false });
+    mocks.deletePlugin
+      .mockReset()
+      .mockResolvedValueOnce({
+        status: 'deleted',
+        id: 'shared',
+        path: installedLocal.path,
+        fileDeleted: true,
+        configuredRemoved: true,
+        restartRequired: false,
+      });
     mocks.install.mockReset().mockRejectedValueOnce(
       Object.assign(new Error('upstream management request failed'), {
         status: 502,
@@ -2494,7 +2649,7 @@ describe('G11-01 PluginStorePage provenance consistency and safety matrix', () =
       await flushPromises();
     });
     expect(mocks.showNotification).toHaveBeenCalledWith(
-      expect.stringContaining('local state could not be verified'),
+      [enLocale.plugin_operation.partial, enLocale.plugin_operation.install_unknown, enLocale.plugin_operation.cleared].join(' · '),
       'warning'
     );
     expect(mocks.showNotification).not.toHaveBeenCalledWith(
@@ -2577,9 +2732,11 @@ describe('G11-01 PluginStorePage provenance consistency and safety matrix', () =
     });
 
     expect(mocks.showNotification).toHaveBeenCalledWith(
-      enLocale.plugin_store.install_restart_before_retry_notice,
-      'warning'
+      expect.stringContaining(enLocale.plugin_operation.locked),
+      'error'
     );
-    expect(mocks.showNotification).not.toHaveBeenCalledWith(expect.anything(), 'error');
+    expect(mocks.showNotification).not.toHaveBeenCalledWith(expect.anything(), 'success');
+    expect(mocks.install).toHaveBeenCalledOnce();
+    expect(mocks.deletePlugin).not.toHaveBeenCalled();
   });
 });

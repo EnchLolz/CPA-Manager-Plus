@@ -18,6 +18,7 @@ import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
 import { usePluginCatalogStore } from '@/stores';
 import type { PluginListResponse, PluginStoreResponse } from '@/types';
+import { normalizePluginList, normalizePluginStoreList } from '@/services/api/plugins';
 
 const mocks = vi.hoisted(() => ({
   auth: {
@@ -654,6 +655,364 @@ describe('page refresh interactions', () => {
     expect(version().errorLogCount).toBe(0);
   });
 
+  describe.each(['installed', 'store'])('reinstall reconciliation on %s', (view) => {
+    const old = pluginData.plugins[0];
+    const card = matchedInstalledStoreData.plugins[0];
+    const running = {
+      ...old,
+      metadata: { ...old.metadata!, version: '2.0' },
+      runtimeGeneration: 8,
+    };
+    const updated = {
+      ...matchedInstalledStoreData,
+      plugins: [{ ...card, installedVersion: '2.0', updateAvailable: false }],
+    };
+    const deletion = {
+      status: 'deleted',
+      id: old.id,
+      path: old.path,
+      fileDeleted: true,
+      configuredRemoved: true,
+      restartRequired: false,
+    };
+    const receipt = {
+      status: 'installed',
+      id: old.id,
+      version: '2.0',
+      installType: card.installType,
+      sourceId: card.sourceId,
+      path: old.path,
+      pluginsEnabled: true,
+      restartRequired: false,
+    };
+    const open = async (local = pluginData, catalog = matchedInstalledStoreData) => {
+      const { PluginStorePage } = await vi.importActual<typeof PluginStoreModule>(
+        './plugins/PluginStorePage'
+      );
+      mocks.plugins.mockResolvedValue(local);
+      mocks.pluginStore.mockResolvedValue(catalog);
+      mocks.deletePlugin.mockResolvedValue(deletion);
+      mocks.installPlugin.mockResolvedValue(receipt);
+      await mount(view === 'installed' ? <PluginsPage /> : <PluginStorePage />);
+      await act(async () => {
+        if (view === 'store') clickButton('plugin_store.reinstall_plugin');
+        else
+          await renderer.root
+            .findByType(DropdownMenu)
+            .props.items.find((item: { key: string }) => item.key === 'reinstall')
+            .onClick();
+      });
+      return reinstallConfirmModal().props.onConfirm as () => Promise<void>;
+    };
+    const sequence = (local = pluginData, clean = storeData) => {
+      mocks.plugins
+        .mockResolvedValueOnce(local)
+        .mockResolvedValueOnce(emptyPluginData)
+        .mockResolvedValue({ ...pluginData, plugins: [running] });
+      mocks.pluginStore
+        .mockResolvedValueOnce(matchedInstalledStoreData)
+        .mockResolvedValueOnce(clean)
+        .mockResolvedValue(updated);
+    };
+    const assertWrites = (deletes: number, installs: number) => {
+      expect(mocks.deletePlugin).toHaveBeenCalledTimes(deletes);
+      expect(mocks.installPlugin).toHaveBeenCalledTimes(installs);
+    };
+    const expectResult = (state: string, reason?: string) => {
+      const message = [state, reason].filter(Boolean).map((key) => 'plugin_operation.' + key);
+      const panel = renderer.root.findByProps({ role: 'status' });
+      expect(text(panel)).toContain(message[0]);
+      if (reason) expect(text(panel)).toContain(message[1]);
+      expect(mocks.noop).toHaveBeenCalledWith(
+        message.join(' · '),
+        state === 'verified' ? 'success' : 'warning'
+      );
+      if (state !== 'verified')
+        expect(mocks.noop).not.toHaveBeenCalledWith(expect.anything(), 'success');
+    };
+
+    it.each(['delete', 'read', 'install', 'poll'])(
+      'keeps the write lock and result through header refresh during %s',
+      async (stage) => {
+        const confirm = await open();
+        const pause = deferred<unknown>();
+        sequence();
+        if (stage === 'delete') mocks.deletePlugin.mockReturnValueOnce(pause.promise);
+        if (stage === 'install') mocks.installPlugin.mockReturnValueOnce(pause.promise);
+        if (stage === 'read' || stage === 'poll') {
+          mocks.plugins.mockReset().mockResolvedValueOnce(pluginData);
+          if (stage === 'poll') mocks.plugins.mockResolvedValueOnce(emptyPluginData);
+          mocks.plugins
+            .mockReturnValueOnce(pause.promise)
+            .mockResolvedValue({ ...pluginData, plugins: [running] });
+        }
+        let pending!: Promise<void>;
+        await act(async () => {
+          pending = confirm();
+        });
+        assertWrites(1, stage === 'delete' || stage === 'read' ? 0 : 1);
+        if (stage === 'poll') expect(text(renderer.root)).toContain('plugin_operation.submitted');
+        await act(async () => {
+          await refresh();
+          await confirm();
+        });
+        if (stage === 'read') {
+          await act(async () => {
+            usePluginCatalogStore.getState().invalidate();
+          });
+        }
+        await act(async () => {
+          pause.resolve(
+            stage === 'delete'
+              ? deletion
+              : stage === 'install'
+                ? receipt
+                : stage === 'read'
+                  ? emptyPluginData
+                  : { ...pluginData, plugins: [running] }
+          );
+          await pending;
+        });
+        assertWrites(1, 1);
+        expectResult('verified');
+        await act(async () => {
+          usePluginCatalogStore.setState((state) => ({
+            status: 'loaded',
+            loaded: true,
+            plugins: [
+              {
+                ...running,
+                runtimeGeneration: 9,
+                metadata: { ...running.metadata, version: '3.0' },
+              },
+            ],
+            catalogRevision: state.catalogRevision + 1,
+          }));
+        });
+        const panel = text(renderer.root.findByProps({ role: 'status' }));
+        expect(panel).toContain('plugin_operation.verified');
+        expect(panel).toContain('3.0');
+        expect(panel).toContain('2.0');
+        assertWrites(1, 1);
+      }
+    );
+
+    it('does not publish or resume after unmount during the clear check', async () => {
+      const confirm = await open();
+      const delay = deferred<PluginListResponse>();
+      sequence();
+      mocks.plugins
+        .mockReset()
+        .mockResolvedValueOnce(pluginData)
+        .mockReturnValueOnce(delay.promise);
+      let pending!: Promise<void>;
+      await act(async () => {
+        pending = confirm();
+      });
+      assertWrites(1, 0);
+      await act(async () => {
+        renderer.unmount();
+      });
+      await act(async () => {
+        delay.resolve(emptyPluginData);
+        await pending;
+      });
+      assertWrites(1, 0);
+      expect(mocks.noop).not.toHaveBeenCalledWith(
+        expect.stringContaining('plugin_operation.'),
+        expect.anything()
+      );
+    });
+
+    it.each(['read', 'poll'])('drops late %s after a separate catalog 403', async (phase) => {
+      const confirm = await open();
+      const delay = deferred<PluginListResponse>();
+      sequence();
+      mocks.plugins.mockReset().mockResolvedValueOnce(pluginData);
+      if (phase === 'poll') mocks.plugins.mockResolvedValueOnce(emptyPluginData);
+      mocks.plugins.mockReturnValueOnce(delay.promise);
+      let pending!: Promise<void>;
+      await act(async () => {
+        pending = confirm();
+      });
+      await act(async () => {
+        usePluginCatalogStore.setState({
+          status: 'revoked',
+          errorStatus: 403,
+          loaded: false,
+          plugins: [],
+        });
+      });
+      await act(async () => {
+        delay.resolve(phase === 'poll' ? { ...pluginData, plugins: [running] } : emptyPluginData);
+        await pending;
+      });
+      assertWrites(1, phase === 'poll' ? 1 : 0);
+      expect(text(renderer.root)).not.toContain('plugin_operation.operation');
+      expect(mocks.noop).not.toHaveBeenCalledWith(expect.anything(), 'success');
+    });
+
+    it.each(['path', 'registered', 'source', 'alias', 'response', 'outage', 'url'])(
+      'refuses %s before the destructive request',
+      async (field) => {
+        const confirm = await open();
+        const invalidFields: Record<string, unknown> = {
+          path: { path: undefined },
+          registered: { registered: undefined },
+          source: { installSourceStatus: ['matched'] },
+          alias: { installed_version: '8.0' },
+        };
+        const broken = invalidFields[field] ?? {};
+        mocks.pluginStore.mockResolvedValue(
+          normalizePluginStoreList({
+            ...matchedInstalledStoreData,
+            plugins: [{ ...card, ...broken }],
+            sourceErrors:
+              field === 'outage' ? [{ sourceId: card.sourceId, message: 'offline' }] : [],
+            sources: field === 'url' ? [{ id: card.sourceId, url: 'https://other.test' }] : [],
+          })
+        );
+        if (field === 'response')
+          mocks.plugins.mockResolvedValue(
+            normalizePluginList({ ...pluginData, plugins: [{ ...old, success: false }] })
+          );
+        await act(async () => {
+          await confirm();
+        });
+        assertWrites(0, 0);
+        expect(mocks.noop).toHaveBeenCalledWith(
+          ['url', 'outage'].includes(field)
+            ? 'plugin_store.stale_confirm_trust_changed'
+            : 'plugin_store.stale_confirm_provenance_changed',
+          'warning'
+        );
+      }
+    );
+
+    it('stops on source-list-only URL drift after removal', async () => {
+      const before = {
+        ...matchedInstalledStoreData,
+        sources: [{ id: card.sourceId, name: 'official', url: 'https://original.test' }],
+      };
+      const confirm = await open(pluginData, before);
+      mocks.plugins.mockResolvedValueOnce(pluginData).mockResolvedValue(emptyPluginData);
+      mocks.pluginStore.mockResolvedValueOnce(before).mockResolvedValue({
+        ...storeData,
+        sources: [{ ...before.sources[0], url: 'https://other.test' }],
+      });
+      await act(async () => {
+        await confirm();
+      });
+      assertWrites(1, 0);
+      expectResult('partial', 'drift');
+    });
+
+    it.each([{ enabled: true }, { registered: undefined }, { success: false }])(
+      'stops on residual or incomplete same-ID evidence %j',
+      async (fields) => {
+        const confirm = await open();
+        sequence(
+          pluginData,
+          normalizePluginStoreList({
+            ...storeData,
+            plugins: [{ ...storeData.plugins[0], ...fields }],
+          })
+        );
+        await act(async () => {
+          await confirm();
+        });
+        assertWrites(1, 0);
+        expectResult('partial', 'residual');
+      }
+    );
+
+    it('accepts config-only removal without runtime generation, digest or source URL', async () => {
+      const local = {
+        ...pluginData,
+        plugins: [{ ...old, path: '', registered: false, effectiveEnabled: false, metadata: null }],
+      };
+      const config = {
+        ...matchedInstalledStoreData,
+        plugins: [
+          {
+            ...card,
+            path: '',
+            installed: false,
+            installedVersion: '',
+            registered: false,
+            effectiveEnabled: false,
+          },
+        ],
+      };
+      const confirm = await open(local, config);
+      mocks.deletePlugin.mockResolvedValue({ ...deletion, path: '', fileDeleted: false });
+      mocks.plugins
+        .mockResolvedValueOnce(local)
+        .mockResolvedValueOnce(emptyPluginData)
+        .mockResolvedValue({
+          ...pluginData,
+          plugins: [{ ...running, runtimeGeneration: undefined }],
+        });
+      mocks.pluginStore
+        .mockResolvedValueOnce(config)
+        .mockResolvedValueOnce(storeData)
+        .mockResolvedValue(updated);
+      await act(async () => {
+        await confirm();
+      });
+      assertWrites(1, 1);
+      expectResult('verified');
+    });
+
+    it('keeps an unconfigured file with assumed origin outside clean reinstall', async () => {
+      const local = {
+        ...pluginData,
+        plugins: [
+          {
+            ...old,
+            configured: false,
+            registered: false,
+            effectiveEnabled: false,
+            enabled: false,
+            metadata: null,
+          },
+        ],
+      };
+      const file = {
+        ...matchedInstalledStoreData,
+        plugins: [
+          {
+            ...card,
+            configured: false,
+            registered: false,
+            effectiveEnabled: false,
+            installedSourceId: '',
+            installSourceStatus: 'assumed',
+          },
+        ],
+      };
+      const { PluginStorePage } = await vi.importActual<typeof PluginStoreModule>(
+        './plugins/PluginStorePage'
+      );
+      mocks.plugins.mockResolvedValue(local);
+      mocks.pluginStore.mockResolvedValue(file);
+      await mount(view === 'installed' ? <PluginsPage /> : <PluginStorePage />);
+      if (view === 'installed') {
+        const item = renderer.root
+          .findByType(DropdownMenu)
+          .props.items.find((action: { key: string }) => action.key === 'reinstall');
+        expect(item?.disabled ?? true).toBe(true);
+      } else {
+        const button = renderer.root
+          .findAllByType('button')
+          .find((node) => text(node) === 'plugin_store.reinstall_plugin');
+        expect(button?.props.disabled ?? true).toBe(true);
+      }
+      expect(reinstallConfirmModal().props.open).toBe(false);
+      assertWrites(0, 0);
+    });
+  });
+
   it.each(['installed-read', 'installed-delete', 'store-delete'] as const)(
     'never resumes an old reinstall after capability revoke and restore (%s)',
     async (phase) => {
@@ -661,8 +1020,15 @@ describe('page refresh interactions', () => {
       const installed = matchedInstalledStoreData;
       mocks.plugins.mockResolvedValue(pluginData);
       mocks.pluginStore.mockResolvedValue(installed);
-      mocks.deletePlugin.mockResolvedValue({ restartRequired: false });
-      const element = () => phase === 'store-delete' ? <PluginStorePage /> : <PluginsPage />;
+      mocks.deletePlugin.mockResolvedValue({
+        status: 'deleted',
+        id: 'retained-plugin',
+        path: 'plugins/retained.so',
+        fileDeleted: true,
+        configuredRemoved: true,
+        restartRequired: false,
+      });
+      const element = () => (phase === 'store-delete' ? <PluginStorePage /> : <PluginsPage />);
       const open = async () => {
         if (phase === 'store-delete') {
           clickButton('plugin_store.reinstall_plugin');

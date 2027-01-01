@@ -104,6 +104,8 @@ export interface PluginOAuthProviderEntry {
 }
 
 export interface PluginListEntry {
+  /** Missing or malformed wire values, before display defaults are applied. */
+  unavailable?: string[];
   id: string;
   oauthProvider?: string;
   oauthProviders?: string[];
@@ -130,12 +132,16 @@ export interface PluginListEntry {
 }
 
 export interface PluginListResponse {
+  /** Missing or malformed wire values, before display defaults are applied. */
+  unavailable?: string[];
   pluginsEnabled: boolean;
   pluginsDir: string;
   plugins: PluginListEntry[];
 }
 
 export interface PluginDeleteResult {
+  /** Missing or malformed wire values, before display defaults are applied. */
+  unavailable?: string[];
   status: string;
   id: string;
   path: string;
@@ -159,6 +165,8 @@ export interface PluginCPAMPAdaptation {
 export type PluginInstallSourceStatus = 'matched' | 'different' | 'unknown' | 'assumed';
 
 export interface PluginStoreEntry {
+  /** Missing or malformed wire values, before display defaults are applied. */
+  unavailable?: string[];
   storeId: string;
   sourceId: string;
   sourceName: string;
@@ -199,6 +207,7 @@ export interface PluginStorePlatform {
 }
 
 export interface PluginStoreSource {
+  unavailable?: string[];
   id: string;
   name: string;
   url: string;
@@ -225,6 +234,8 @@ export interface PluginStoreSourceStatus {
 }
 
 export interface PluginStoreResponse {
+  /** Missing or malformed wire values, before display defaults are applied. */
+  unavailable?: string[];
   pluginsEnabled: boolean;
   pluginsDir: string;
   sources: PluginStoreSource[];
@@ -233,6 +244,8 @@ export interface PluginStoreResponse {
 }
 
 export interface PluginStoreInstallResult {
+  /** Missing or malformed wire values, before display defaults are applied. */
+  unavailable?: string[];
   status: string;
   sourceId: string;
   sourceName: string;

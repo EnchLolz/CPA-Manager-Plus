@@ -183,6 +183,8 @@ export interface PluginOperationSnapshot {
   targetVersion: string;
   pinTargetVersion: boolean;
   enabledBefore: boolean | null;
+  configuredBefore?: boolean;
+  previewInvalid?: boolean;
   runtimeGeneration?: number;
   artifactSha256?: string;
   provenanceStatus: PluginProvenanceStatus;
@@ -480,7 +482,10 @@ const isPluginEnabledForWrite = (
   installedPlugin: PluginListEntry | null | undefined,
   entry: PluginStoreEntry
 ): boolean => {
-  if (installedPlugin && installedPlugin.enabled !== true) {
+  if (
+    installedPlugin &&
+    (installedPlugin.enabled !== true || installedPlugin.unavailable?.includes('enabled'))
+  ) {
     return false;
   }
   if (entry.enabled !== true) {
@@ -1276,6 +1281,34 @@ export const buildPluginProvenanceMap = (
   return map;
 };
 
+// Resolve only evidence for the selected source. Never substitute a display
+// name or default registry URL for an address omitted by an older CPA.
+export function operationSourceUrl(
+  entry: PluginStoreEntry,
+  store?: Pick<PluginStoreResponse, 'sources' | 'sourceErrors'>
+): string | null {
+  const id = normalizeSourceId(entry.sourceId);
+  const sources = store?.sources?.filter((source) => normalizeSourceId(source.id) === id) ?? [];
+  const urls = new Set(
+    [entry.sourceUrl.trim(), ...sources.map((source) => source.url.trim())].filter(Boolean)
+  );
+  if (
+    !id ||
+    urls.size > 1 ||
+    sources.some((source) => source.unavailable?.length) ||
+    store?.sourceErrors?.some(
+      (error) =>
+        normalizeSourceId(error.sourceId) === id || (!error.sourceId && urls.has(error.sourceUrl))
+    )
+  )
+    return null;
+  return [...urls][0] ?? '';
+}
+
+const incompleteSlot = (store: PluginStoreResponse, id: string) =>
+  store.unavailable?.length ||
+  store.plugins.some((item) => item.id === id && item.unavailable?.length);
+
 /**
  * Captures an immutable snapshot of the user-confirmed target so any drift
  * before submission (source, repo, installType, version, install state,
@@ -1286,6 +1319,7 @@ export const createPluginOperationSnapshot = (params: {
   action: PluginOperationKind;
   scopeKey: string;
   entry: PluginStoreEntry;
+  store?: PluginStoreResponse | null;
   installedPlugin?: PluginListEntry | null;
   targetVersion: string;
   pinTargetVersion?: boolean;
@@ -1301,13 +1335,12 @@ export const createPluginOperationSnapshot = (params: {
     provenanceStatus,
   } = params;
 
+  const sourceUrl = operationSourceUrl(entry, params.store ?? undefined);
   const installedVersion =
     installedPlugin?.metadata?.version?.trim() || entry.installedVersion.trim();
   const installedPath = installedPlugin?.path?.trim() || entry.path.trim();
   const enabledBefore =
-    action === 'install'
-      ? null
-      : isPluginEnabledForWrite(installedPlugin, entry);
+    action === 'install' ? null : isPluginEnabledForWrite(installedPlugin, entry);
 
   return {
     action,
@@ -1315,7 +1348,15 @@ export const createPluginOperationSnapshot = (params: {
     pluginId: entry.id,
     storeId: getStoreEntryKey(entry),
     sourceId: normalizeSourceId(entry.sourceId),
-    sourceUrl: entry.sourceUrl.trim(),
+    sourceUrl: action === 'delete' ? entry.sourceUrl.trim() : (sourceUrl ?? ''),
+    previewInvalid: Boolean(
+      sourceUrl === null ||
+      entry.unavailable?.some((key) => key !== 'path' || action === 'reinstall') ||
+      params.store?.unavailable?.includes('plugins') ||
+      (action === 'reinstall' &&
+        (installedPlugin?.unavailable?.length ||
+          (params.store && incompleteSlot(params.store, entry.id))))
+    ),
     repositoryIdentity: normalizePluginRepositoryIdentity(entry.repository),
     rawRepository: decodePlainHtmlEntities(entry.repository).trim(),
     trustTier: classifyPluginStoreOrigin(entry),
@@ -1328,6 +1369,7 @@ export const createPluginOperationSnapshot = (params: {
     targetVersion: targetVersion.trim(),
     pinTargetVersion,
     enabledBefore,
+    configuredBefore: installedPlugin?.configured,
     runtimeGeneration: installedPlugin?.runtimeGeneration,
     artifactSha256: installedPlugin?.artifactSha256,
     provenanceStatus,
@@ -1383,18 +1425,20 @@ export const validateLocalPluginDeleteSnapshot = (
   return { valid: true, plugin: freshPlugin };
 };
 
-const findExactSnapshotStoreEntry = (
+export const findExactSnapshotStoreEntry = (
   snapshot: PluginOperationSnapshot,
   freshStore: PluginStoreResponse
-): PluginStoreEntry | null =>
-  freshStore.plugins.find(
+): PluginStoreEntry | null => {
+  const candidates = freshStore.plugins.filter(
     (item) =>
-      item.id === snapshot.pluginId &&
-      getStoreEntryKey(item) === snapshot.storeId &&
-      normalizeSourceId(item.sourceId) === snapshot.sourceId
-  ) ?? null;
+      item.id === snapshot.pluginId && normalizeSourceId(item.sourceId) === snapshot.sourceId
+  );
+  return candidates.length === 1 && getStoreEntryKey(candidates[0]) === snapshot.storeId
+    ? candidates[0]
+    : null;
+};
 
-const repositoryMatchesSnapshot = (
+export const repositoryMatchesSnapshot = (
   entry: PluginStoreEntry,
   snapshot: PluginOperationSnapshot
 ): boolean => {
@@ -1406,9 +1450,10 @@ const repositoryMatchesSnapshot = (
   return currentRawRepo === snapshot.rawRepository;
 };
 
-const trustMatchesSnapshot = (
+export const trustMatchesSnapshot = (
   entry: PluginStoreEntry,
-  snapshot: PluginOperationSnapshot
+  snapshot: PluginOperationSnapshot,
+  store?: PluginStoreResponse
 ): boolean => {
   if (isTrustedOfficialStorePlugin(entry) !== snapshot.isTrustedOfficial) {
     return false;
@@ -1416,7 +1461,13 @@ const trustMatchesSnapshot = (
   if (classifyPluginStoreOrigin(entry) !== snapshot.trustTier) {
     return false;
   }
-  if (entry.sourceUrl.trim() !== snapshot.sourceUrl) {
+  const url =
+    snapshot.action === 'delete' ? entry.sourceUrl.trim() : operationSourceUrl(entry, store);
+  if (
+    entry.authRequired !== snapshot.authRequired ||
+    (entry.authRequired && entry.authConfigured !== snapshot.authConfigured) ||
+    url !== snapshot.sourceUrl
+  ) {
     return false;
   }
   if (snapshot.isTrustedOfficial) {
@@ -1455,22 +1506,38 @@ export const validatePluginOperationSnapshot = (
     return { valid: false, reason: 'install_type_changed' };
   }
 
-  if (!trustMatchesSnapshot(targetEntry, snapshot)) {
-    return { valid: false, reason: 'trust_changed' };
-  }
-
   if (snapshot.action !== 'delete' && targetEntry.authRequired && !targetEntry.authConfigured) {
     return { valid: false, reason: 'auth_required_unconfigured' };
   }
 
+  if (!trustMatchesSnapshot(targetEntry, snapshot, freshStore)) {
+    return { valid: false, reason: 'trust_changed' };
+  }
+
   if (
-    (snapshot.action === 'update' || snapshot.action === 'reinstall' || snapshot.pinTargetVersion) &&
+    (snapshot.action === 'update' ||
+      snapshot.action === 'reinstall' ||
+      snapshot.pinTargetVersion) &&
     !isPinnedPluginVersionTag(snapshot.targetVersion)
   ) {
     return { valid: false, reason: 'target_version_unresolvable' };
   }
 
-  if (!freshPlugins) {
+  if (
+    !freshPlugins ||
+    (snapshot.action !== 'delete' &&
+      (snapshot.previewInvalid ||
+        targetEntry.unavailable?.some((key) => key !== 'path') ||
+        freshPlugins.plugins.some(
+          (item) => item.id === snapshot.pluginId && item.unavailable?.includes('response')
+        ))) ||
+    freshPlugins.unavailable?.includes('plugins') ||
+    freshStore.unavailable?.includes('plugins') ||
+    freshPlugins.plugins.filter((item) => item.id === snapshot.pluginId).length > 1 ||
+    targetEntry.unavailable?.some((key) =>
+      ['installed', 'sourceId', 'repository', 'installType', 'response'].includes(key)
+    )
+  ) {
     return { valid: false, reason: 'install_state_changed' };
   }
 
@@ -1484,7 +1551,15 @@ export const validatePluginOperationSnapshot = (
   });
 
   if (snapshot.action === 'install') {
-    if (entryResolution.status !== 'not_installed' || installedPlugin) {
+    if (
+      entryResolution.status !== 'not_installed' ||
+      installedPlugin ||
+      freshStore.plugins.some(
+        (item) =>
+          item.id === snapshot.pluginId &&
+          (item.path || item.installedVersion || item.installedSourceId || item.installSourceStatus)
+      )
+    ) {
       return { valid: false, reason: 'install_state_changed' };
     }
     if (
@@ -1534,6 +1609,20 @@ export const validatePluginOperationSnapshot = (
     return { valid: true, entry: targetEntry, installedPlugin };
   }
 
+  if (
+    snapshot.action === 'reinstall' &&
+    (incompleteSlot(freshStore, snapshot.pluginId) ||
+      freshPlugins.unavailable?.length ||
+      installedPlugin.unavailable?.length ||
+      (!snapshot.installedPath && !snapshot.configuredBefore) ||
+      installedPlugin.configured !== snapshot.configuredBefore ||
+      (Boolean(installedPlugin.path) && !targetEntry.installed) ||
+      (!targetEntry.installed && !targetEntry.configured && !targetEntry.registered) ||
+      installedPlugin.path !== snapshot.installedPath ||
+      (targetEntry.path && installedPlugin.path !== targetEntry.path))
+  )
+    return { valid: false, reason: 'install_state_changed' };
+
   const liveEnabled = isPluginEnabledForWrite(installedPlugin, targetEntry);
   if (!liveEnabled) {
     return { valid: false, reason: 'disabled_cannot_preserve_state' };
@@ -1576,22 +1665,31 @@ export const validatePostDeleteReinstallTarget = (
     return { valid: false, reason: 'scope_changed' };
   }
 
-  const remainingPlugin = freshPlugins.plugins.find(
-    (item) =>
-      item.id === snapshot.pluginId &&
-      (item.configured || item.registered || Boolean(item.path.trim()))
-  );
-  if (remainingPlugin) {
+  if (freshPlugins.unavailable?.length || incompleteSlot(freshStore, snapshot.pluginId)) {
+    return { valid: false, reason: 'delete_incomplete' };
+  }
+  if (
+    freshPlugins.plugins.some((item) => item.id === snapshot.pluginId) ||
+    freshStore.plugins.some(
+      (item) =>
+        item.id === snapshot.pluginId &&
+        (item.installed ||
+          item.configured ||
+          item.registered ||
+          item.enabled ||
+          item.effectiveEnabled ||
+          item.installedVersion?.trim() ||
+          item.installedSourceId?.trim() ||
+          item.installSourceStatus?.trim() ||
+          item.path?.trim())
+    )
+  ) {
     return { valid: false, reason: 'delete_incomplete' };
   }
 
   const targetEntry = findExactSnapshotStoreEntry(snapshot, freshStore);
   if (!targetEntry) {
     return { valid: false, reason: 'target_missing' };
-  }
-
-  if (targetEntry.installed || targetEntry.configured || targetEntry.registered) {
-    return { valid: false, reason: 'delete_incomplete' };
   }
 
   if (!repositoryMatchesSnapshot(targetEntry, snapshot)) {
@@ -1602,12 +1700,12 @@ export const validatePostDeleteReinstallTarget = (
     return { valid: false, reason: 'install_type_changed' };
   }
 
-  if (!trustMatchesSnapshot(targetEntry, snapshot)) {
-    return { valid: false, reason: 'trust_changed' };
-  }
-
   if (targetEntry.authRequired && !targetEntry.authConfigured) {
     return { valid: false, reason: 'auth_required_unconfigured' };
+  }
+
+  if (!trustMatchesSnapshot(targetEntry, snapshot, freshStore)) {
+    return { valid: false, reason: 'trust_changed' };
   }
 
   if (
@@ -2058,7 +2156,7 @@ const TERMINAL_CPA_INSTALL_ERROR_CODES: Record<string, true> = {
   plugin_store_installed_source_unknown: true,
   plugin_store_source_conflict: true,
   plugin_manifest_invalid: true,
-  plugin_install_failed: true,
+  // plugin_install_failed can follow removal of the previous Windows binary.
   plugin_store_rate_limited: true,
 };
 
@@ -2069,7 +2167,7 @@ const readPayloadErrorCode = (payload: unknown): string => {
 
 /**
  * Returns true ONLY when an install failure carries a recognized structured
- * CPA pre-write / failed-install error code (so an immediate empty `/plugins`
+ * CPA pre-write error code (so an immediate empty `/plugins`
  * read can safely report definitive absence).
  *
  * Transport timeouts (no status), Manager reverse-proxy 502s, external 504s,
