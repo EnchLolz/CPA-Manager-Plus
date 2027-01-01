@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Kiwi's unattended stable-release updater. Run from a dedicated checkout."""
 import fcntl
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -178,33 +177,27 @@ def _verify(log):
     test_image = 'cpa-manager-plus:verify-node'
     docker('build', '-f', 'bin/personal/Dockerfile.verify', '--build-arg',
            'NODE_IMAGE=' + node, '--build-arg', 'GO_IMAGE=' + go, '-t', test_image, '.', log=log)
-    # Frontend and Go checks use separate source trees and can run together.
-    # Bound test concurrency so scheduled checks leave headroom for live traffic.
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        checks = [
-            # Type-checking 2.x needs more heap than Node allows itself by default.
-            pool.submit(docker, 'run', '--rm', '--cpus', '2', '--cpu-shares', '128',
-                        '--memory', '6g', '--memory-swap', '6g', '--user', uid, '-e', 'HOME=/tmp',
-                        '-e', 'NODE_OPTIONS=--max-old-space-size=4096',
-                        '-e', 'GIT_CONFIG_COUNT=1', '-e', 'GIT_CONFIG_KEY_0=safe.directory',
-                        '-e', 'GIT_CONFIG_VALUE_0=/src', '-e', 'GIT_OPTIONAL_LOCKS=0',
-                        '-v', str(ROOT) + ':/src', *metadata_mounts, '-w', '/src', test_image, 'sh', '-ec',
-                        'npm ci && npm run lint && npm run type-check && '
-                        'npm run test:web -- --maxWorkers=4 && npm run test:repo -- --maxWorkers=4', log=log),
-            pool.submit(docker, 'run', '--rm', '--cpus', '4', '--cpu-shares', '128',
-                        '--memory', '6g', '--memory-swap', '6g', '--user', uid, '-e', 'HOME=/tmp',
-                        '-e', 'GOCACHE=/tmp/go-cache', '-e', 'GOMAXPROCS=4', '-e', 'GIT_OPTIONAL_LOCKS=0',
-                        '-v', str(ROOT) + ':/src', *metadata_mounts, '-w', '/src/apps/manager-server', go,
-                        'sh', '-ec', 'go test -p 4 -timeout 40m ./...', log=log),
-        ]
-        failures = []
-        for check in checks:
-            try:
-                check.result()
-            except Exception as exc:
-                failures.append(exc)
-        if failures:
-            raise failures[0]
+    # One after the other: together they take the memory and disk the live manager,
+    # on the same host, needs to answer. Both report, so one repair can fix both.
+    checks = [
+        # Type-checking 2.x needs more heap than Node allows itself by default.
+        ['--memory', '6g', '--memory-swap', '6g', '-e', 'NODE_OPTIONS=--max-old-space-size=4096',
+         '-e', 'GIT_CONFIG_COUNT=1', '-e', 'GIT_CONFIG_KEY_0=safe.directory',
+         '-e', 'GIT_CONFIG_VALUE_0=/src', '-w', '/src', test_image, 'sh', '-ec',
+         'npm ci && npm run lint && npm run type-check && '
+         'npm run test:web -- --maxWorkers=4 && npm run test:repo -- --maxWorkers=4'],
+        ['--memory', '4g', '--memory-swap', '4g', '-e', 'GOCACHE=/tmp/go-cache', '-e', 'GOMAXPROCS=4',
+         '-w', '/src/apps/manager-server', go, 'sh', '-ec', 'go test -p 4 -timeout 40m ./...'],
+    ]
+    failures = []
+    for check in checks:
+        try:
+            docker('run', '--rm', '--cpus', '4', '--cpu-shares', '128', '--user', uid, '-e', 'HOME=/tmp',
+                   '-e', 'GIT_OPTIONAL_LOCKS=0', '-v', str(ROOT) + ':/src', *metadata_mounts, *check, log=log)
+        except Exception as exc:
+            failures.append(exc)
+    if failures:
+        raise failures[0]
     # Repository-controlled tests cannot replace Git/publisher configuration or
     # smuggle source edits into the image after the agent review boundary.
     run('git', 'diff', '--no-ext-diff', '--no-textconv', '--exit-code', 'HEAD')

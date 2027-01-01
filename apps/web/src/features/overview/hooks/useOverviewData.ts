@@ -178,7 +178,7 @@ export function useOverviewData(): OverviewData {
         managerBase,
         managementKey ?? undefined,
         accounts,
-        { includePreviousPeriodEvidence: false }
+        { latestOnly: true }
       );
       setLimitsLoaded(true);
       setSnapshots(new Map(response.items.map((item) => [item.row_key, item.windows])));

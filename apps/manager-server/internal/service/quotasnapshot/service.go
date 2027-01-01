@@ -151,6 +151,9 @@ type QueryRequest struct {
 	NowMS                         int64          `json:"now_ms,omitempty"`
 	IncludeInactive               bool           `json:"include_inactive,omitempty"`
 	IncludePreviousPeriodEvidence *bool          `json:"include_previous_period_evidence,omitempty"`
+	// LatestOnly reads the current limits without the accounting cycle and
+	// forecast, which re-read a week of observations for every window.
+	LatestOnly bool `json:"latest_only,omitempty"`
 }
 
 type FieldSource struct {
@@ -644,8 +647,10 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 		})
 	}
 	skipPreviousPeriodEvidence := req.IncludePreviousPeriodEvidence != nil && !*req.IncludePreviousPeriodEvidence
-	if err := s.projectQuotaWindows(ctx, items, nowMS, skipPreviousPeriodEvidence); err != nil {
-		return QueryResponse{}, err
+	if !req.LatestOnly {
+		if err := s.projectQuotaWindows(ctx, items, nowMS, skipPreviousPeriodEvidence); err != nil {
+			return QueryResponse{}, err
+		}
 	}
 	if len(pending) > 0 {
 		// Recheck after all quota reads: a revoke, conflicting claim or binding

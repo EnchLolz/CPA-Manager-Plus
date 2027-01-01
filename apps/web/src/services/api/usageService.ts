@@ -4054,6 +4054,8 @@ export const accountQuotaSnapshotApi = {
       nowMs?: number;
       includeInactive?: boolean;
       includePreviousPeriodEvidence?: boolean;
+      /** Current limits only, without the accounting cycle and forecast. */
+      latestOnly?: boolean;
     } = {},
     signal?: AbortSignal
   ): Promise<AccountQuotaSnapshotQueryResponse> => {
@@ -4063,6 +4065,7 @@ export const accountQuotaSnapshotApi = {
         now_ms?: number;
         include_inactive?: boolean;
         include_previous_period_evidence?: boolean;
+        latest_only?: boolean;
       } = {
         accounts,
         now_ms: options.nowMs,
@@ -4071,6 +4074,7 @@ export const accountQuotaSnapshotApi = {
       if (options.includePreviousPeriodEvidence !== undefined) {
         payload.include_previous_period_evidence = options.includePreviousPeriodEvidence;
       }
+      if (options.latestOnly) payload.latest_only = true;
       const response = await usageAxios.post<AccountQuotaSnapshotQueryResponse>(
         buildUrl(base, '/v0/management/quota-snapshots/query'),
         payload,
