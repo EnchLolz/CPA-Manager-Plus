@@ -118,6 +118,10 @@ func createEmpty(ctx context.Context, path string) error {
 		return err
 	}
 	err = st.EnsureSharedKeys(ctx)
+	if err == nil {
+		// 2.x refuses a database nobody has set up.
+		err = st.SaveBootstrapState(ctx, store.BootstrapState{Version: 1})
+	}
 	if closeErr := st.Close(); err == nil {
 		err = closeErr
 	}
