@@ -578,15 +578,17 @@ func TestWrappedAPIKeyIndexCacheStabilityAndScanBudget(t *testing.T) {
 	}
 
 	// 2. Verify active-year cache does NOT bust when a new event arrives (TTL-bounded stability).
+	// Anchor to Jan 1 00:00:00 UTC of the current year so seeded events remain inside the
+	// elapsed-year window ([Jan 1, tomorrow)) on every calendar day including Jan 1-15.
 	nowYear := time.Now().UTC().Year()
-	base := time.Date(nowYear, time.January, 15, 10, 0, 0, 0, time.UTC)
+	base := time.Date(nowYear, time.January, 1, 0, 0, 0, 0, time.UTC)
 	lat := int64(2500)
 	keyHash := strings.Repeat("a", 64)
 	seedEvents := make([]usage.Event, 0, 6)
 	for i := 0; i < 6; i++ {
 		ev := monitoringEvent(
 			"cache-ev-"+string(rune('a'+i)),
-			base.Add(time.Duration(i)*time.Second).UnixMilli(),
+			base.Add(time.Duration(i)*time.Millisecond).UnixMilli(),
 			"gemini-4-neon-xhigh",
 			"auth-1",
 			"src-1",
@@ -621,7 +623,7 @@ func TestWrappedAPIKeyIndexCacheStabilityAndScanBudget(t *testing.T) {
 
 	// Insert 1 fresh event WITHOUT running CatchUp yet (simulating live write ahead
 	// of background cube tick): live TTL cache must hold steady without falling back to raw scan.
-	extra := monitoringEvent("cache-ev-live", base.Add(30*time.Second).UnixMilli(), "gemini-4-neon-xhigh", "auth-1", "src-1", false, 100, 50, 0, 0, 150, &lat)
+	extra := monitoringEvent("cache-ev-live", base.Add(30*time.Millisecond).UnixMilli(), "gemini-4-neon-xhigh", "auth-1", "src-1", false, 100, 50, 0, 0, 150, &lat)
 	extra.APIKeyHash = keyHash
 	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{extra}); err != nil {
 		t.Fatalf("InsertBatch extra: %v", err)
