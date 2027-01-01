@@ -70,7 +70,8 @@ def smoke_test(image):
     docker('rm', '-f', smoke, check=False)
     try:
         docker('run', '-d', '--name', smoke, '--network', 'none', '--entrypoint', 'sh', image, '-c',
-               'cpa-manager-plus adopt-v1-data --create-empty --db-path /data/usage.sqlite && exec cpa-manager-plus')
+               'cpa-manager-plus adopt-v1-data --create-empty --db-path /data/usage.sqlite && '
+               'cpa-manager-plus reset-admin-key > /dev/null && exec cpa-manager-plus')
         healthy(smoke, stable=2)
     finally:
         docker('rm', '-f', smoke, check=False)
