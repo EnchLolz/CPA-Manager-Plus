@@ -5,6 +5,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const CHECK_NAMES = [
   'frontend',
   'repo_contracts',
+  'repo_panel_lite',
+  'repo_upgrade_scripts',
+  'repo_packaged_preflight',
   'manager_server',
   'manager_fresh_race',
   'runtime_supervisor',
@@ -13,6 +16,7 @@ const CHECK_NAMES = [
   'windows_preflight',
   'bundle_boundary',
   'manager_runtime',
+  'fresh_adoption_cpa',
   'runtime_lifecycle',
   'runtime_e2e',
   'native_control',
@@ -62,11 +66,47 @@ const triggersFrontend = (filePath) =>
   filePath === 'bin/ci/design-token-baseline.json' ||
   filePath === 'bin/ci/design-token-runtime-properties.json';
 
-const triggersRepoContracts = (filePath) =>
-  startsWithPath(filePath, '.github/workflows') ||
-  startsWithPath(filePath, 'tests') ||
+const triggersRepoPanelLite = (filePath) =>
+  filePath === 'bin/ci/panel-lite-cpa-v8.mjs' ||
+  filePath === 'bin/ci/panel-lite-cpa-v8.test.mjs' ||
+  filePath === 'bin/release/cpa-v8-pins.json' ||
+  filePath === 'Dockerfile' ||
+  filePath === 'apps/web/vite.config.ts' ||
+  filePath === 'apps/web/src/services/api/config.ts' ||
+  filePath === 'apps/web/src/panel/managementTarget.ts' ||
+  filePath === 'package.json' ||
+  filePath === 'package-lock.json';
+
+const triggersRepoUpgradeScripts = (filePath) =>
+  filePath === 'bin/ci/fresh-adopt-network.mjs' ||
+  filePath === 'bin/ci/fresh-adopt-lifecycle.test.mjs' ||
+  filePath === 'bin/ci/fresh-adopt-redaction.mjs' ||
+  filePath === 'bin/ci/readiness-gate-bc.mjs' ||
+  filePath === 'bin/ci/readiness-gate-bc.test.mjs' ||
+  filePath === 'bin/upgrade-cpamp-v2.sh' ||
+  filePath === 'bin/cpamp-docker-storage.sh' ||
+  filePath === 'docker-compose.bind.yml' ||
+  startsWithPath(filePath, 'bin/upgrade') ||
+  filePath === 'bin/ci/upgrade-docker.mjs' ||
+  filePath === 'bin/ci/upgrade-docker.test.mjs' ||
+  startsWithPath(filePath, 'docs/architecture/evidence');
+
+const triggersRepoPackagedPreflight = (filePath) =>
+  startsWithPath(filePath, 'bin/build') ||
+  startsWithPath(filePath, 'apps/web/fullweb') ||
+  filePath === 'apps/web/vite.fullweb.config.ts' ||
+  filePath === 'apps/manager-server/cmd/cpa-manager-plus/startup_discovery.go' ||
+  filePath === 'apps/manager-server/cmd/cpa-manager-plus/startup_readonly_wizard_test.go' ||
   filePath === 'package.json' ||
   filePath === 'package-lock.json' ||
+  filePath === 'apps/manager-server/go.mod';
+
+const triggersRepoContracts = (filePath) =>
+  triggersRepoPanelLite(filePath) ||
+  triggersRepoUpgradeScripts(filePath) ||
+  triggersRepoPackagedPreflight(filePath) ||
+  startsWithPath(filePath, '.github/workflows') ||
+  startsWithPath(filePath, 'tests') ||
   // The legacy Pages redirect site is covered by tests/pagesRedirect.test.mjs,
   // which the Repo Contracts job runs: a redirect edit must schedule it.
   startsWithPath(filePath, 'bin/pages-redirect') ||
@@ -80,9 +120,6 @@ const triggersRepoContracts = (filePath) =>
   filePath === 'apps/runtime-supervisor/go.mod' ||
   filePath === '.github/dependabot.yml' ||
   filePath === 'bin/install-cpamp.sh' ||
-  startsWithPath(filePath, 'bin/build') ||
-  startsWithPath(filePath, 'apps/web/fullweb') ||
-  filePath === 'apps/manager-server/cmd/cpa-manager-plus/startup_readonly_wizard_test.go' ||
   filePath === 'bin/ci/validate-cpa-v8-evidence.mjs' ||
   filePath === 'bin/ci/run-cpa-v8-qualification.mjs' ||
   filePath === 'bin/ci/prepare-cpa-v8-artifact.py' ||
@@ -90,25 +127,9 @@ const triggersRepoContracts = (filePath) =>
   filePath === 'bin/ci/cpa-v8-usage-fixtures.mjs' ||
   filePath === 'bin/ci/cpa-v8-stage-fixtures.mjs' ||
   filePath === 'bin/ci/cpa-v8-extension-fixtures.mjs' ||
-  // Native `node:test` acceptance suites under bin/ci and bin/upgrade run in
-  // the Repo Contracts job.
-  filePath === 'bin/ci/fresh-adopt-network.mjs' ||
-  filePath === 'bin/ci/fresh-adopt-lifecycle.test.mjs' ||
-  filePath === 'bin/ci/fresh-adopt-redaction.mjs' ||
-  filePath === 'bin/ci/panel-lite-cpa-v8.mjs' ||
-  filePath === 'bin/ci/panel-lite-cpa-v8.test.mjs' ||
-  filePath === 'bin/ci/readiness-gate-bc.mjs' ||
-  filePath === 'bin/ci/readiness-gate-bc.test.mjs' ||
-  filePath === 'bin/upgrade-cpamp-v2.sh' ||
-  filePath === 'bin/cpamp-docker-storage.sh' ||
-  filePath === 'docker-compose.bind.yml' ||
-  startsWithPath(filePath, 'bin/upgrade') ||
-  filePath === 'bin/ci/upgrade-docker.mjs' ||
-  filePath === 'bin/ci/upgrade-docker.test.mjs' ||
   filePath === 'bin/ci/check-design-tokens.mjs' ||
   filePath === 'bin/ci/design-token-baseline.json' ||
   filePath === 'bin/ci/design-token-runtime-properties.json' ||
-  startsWithPath(filePath, 'docs/architecture/evidence') ||
   startsWithPath(filePath, 'bin/release');
 
 const triggersManagerServer = (filePath) =>
@@ -173,6 +194,16 @@ const triggersBundleBoundary = (filePath) =>
   managerServerModuleFile(filePath, 'internal/service/legacyartifact') ||
   managerServerModuleFile(filePath, 'internal/command/legacyartifact') ||
   triggersWindowsSQLite(filePath) ||
+  managerServerDependencyFile(filePath);
+
+const triggersFreshAdoptionCPA = (filePath) =>
+  filePath === 'bin/release/cpa-v8-pins.json' ||
+  filePath === 'apps/manager-server/internal/model/runtime.go' ||
+  managerServerModuleFile(filePath, 'internal/service/freshstrategy') ||
+  managerServerModuleFile(filePath, 'internal/service/runtime') ||
+  filePath === 'apps/manager-server/internal/service/cpa/legacy_adoption.go' ||
+  filePath === 'apps/runtime-supervisor/internal/privateconfig/authority.go' ||
+  startsWithPath(filePath, 'apps/runtime-supervisor/internal/lifecycle') ||
   managerServerDependencyFile(filePath);
 
 const triggersManagerRuntime = (filePath) =>
@@ -257,7 +288,12 @@ const triggersNativeControl = (filePath) =>
   filePath === 'package-lock.json';
 
 const triggersDocker = (filePath) =>
-  startsWithPath(filePath, 'apps/web') ||
+  filePath === 'apps/web/package.json' ||
+  filePath === 'apps/web/vite.config.ts' ||
+  filePath === 'apps/web/vite.fullweb.config.ts' ||
+  startsWithPath(filePath, 'apps/web/build') ||
+  startsWithPath(filePath, 'apps/web/fullweb') ||
+  startsWithPath(filePath, 'bin/build') ||
   startsWithPath(filePath, 'apps/manager-server') ||
   startsWithPath(filePath, 'apps/runtime-supervisor') ||
   startsWithPath(filePath, 'apps/ingress') ||
@@ -313,6 +349,9 @@ export const classifyChangedFiles = (changedFiles) => {
   return {
     frontend,
     repo_contracts: files.some(triggersRepoContracts),
+    repo_panel_lite: files.some(triggersRepoPanelLite),
+    repo_upgrade_scripts: files.some(triggersRepoUpgradeScripts),
+    repo_packaged_preflight: files.some(triggersRepoPackagedPreflight),
     manager_server: managerServer,
     manager_fresh_race: files.some(triggersManagerFreshRace),
     runtime_supervisor: files.some(triggersRuntimeSupervisor),
@@ -321,6 +360,7 @@ export const classifyChangedFiles = (changedFiles) => {
     windows_preflight: files.some(triggersWindowsPreflight),
     bundle_boundary: files.some(triggersBundleBoundary),
     manager_runtime: files.some(triggersManagerRuntime),
+    fresh_adoption_cpa: files.some(triggersFreshAdoptionCPA),
     runtime_lifecycle: files.some(triggersRuntimeLifecycle),
     runtime_e2e: files.some(triggersRuntimeE2E),
     native_control: files.some(triggersNativeControl),

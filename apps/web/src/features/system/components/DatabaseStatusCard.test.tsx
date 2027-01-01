@@ -1,4 +1,5 @@
 import { renderToStaticMarkup } from 'react-dom/server';
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as UseDatabaseMaintenanceModule from '@/components/common/useDatabaseMaintenance';
 import type { UsageServiceStatus } from '@/services/api/usageService';
@@ -15,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   actionPending: false,
   actionError: '',
   actionErrorCode: '',
+  runMaintenance: vi.fn(),
 }));
 
 vi.mock('@/hooks/usePanelFeatureAvailability', () => ({
@@ -36,7 +38,7 @@ vi.mock('@/components/common/useDatabaseMaintenance', async (importOriginal) => 
       actionError: mocks.actionError,
       actionErrorCode: mocks.actionErrorCode,
       refresh: vi.fn(),
-      runMaintenance: vi.fn(),
+      runMaintenance: mocks.runMaintenance,
       cancelMaintenance: vi.fn(),
     }),
   };
@@ -57,6 +59,7 @@ beforeEach(() => {
   mocks.actionPending = false;
   mocks.actionError = '';
   mocks.actionErrorCode = '';
+  mocks.runMaintenance.mockReset();
 });
 
 const status: UsageServiceStatus = {
@@ -331,5 +334,61 @@ describe('DatabaseStatusCard', () => {
     expect(markup).toContain('database_maintenance.offline_job_count');
     expect(markup).toContain('count:3');
     expect(markup).toContain('system_info.database_maintenance_hint');
+  });
+
+  it('shows upfront subscribe-gap notice without duplicating subscribe_mode reason and starts in one click', async () => {
+    mocks.canControl = true;
+    const status: UsageServiceStatus = {
+      databaseMaintenance: {
+        required: true,
+        performanceDegraded: true,
+        deferredIndexes: 1,
+        offlineJobs: 0,
+        reasons: ['deferred_indexes'],
+        execution: {
+          operationId: 'dm-sub',
+          state: 'idle',
+          mode: 'manual',
+          eligibility: 'manual_recommended',
+          onlineEligibleCount: 1,
+          offlineOnlyCount: 0,
+          dbSizeBytes: 1024,
+          walSizeBytes: 128,
+          diskSpaceOk: true,
+          subscribeGapWarning: true,
+          totalSteps: 1,
+          completedSteps: 0,
+          canStart: true,
+          canCancel: false,
+          cancelRequested: false,
+          blockedReasonCode: 'subscribe_mode',
+          lastErrorCode: '',
+          startedAtMs: 0,
+          updatedAtMs: 0,
+          finishedAtMs: 0,
+        },
+      },
+    };
+    const readText = (node: ReactTestInstance): string =>
+      node.children
+        .map((child) => (typeof child === 'string' ? child : readText(child)))
+        .join('');
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(<DatabaseStatusCard status={status} loading={false} error="" />);
+    });
+    const renderedText = readText(renderer.root);
+    expect(renderedText).toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(renderedText).not.toContain('database_maintenance.reason_subscribe_mode');
+
+    const startBtn = renderer.root.findAll(
+      (node) => node.type === 'button' && readText(node).includes('database_maintenance.action_start')
+    )[0];
+    await act(async () => {
+      startBtn.props.onClick();
+    });
+    expect(mocks.runMaintenance).toHaveBeenCalledTimes(1);
+    expect(mocks.runMaintenance).toHaveBeenCalledWith({ acknowledgeSubscribeGap: true });
+    act(() => renderer.unmount());
   });
 });

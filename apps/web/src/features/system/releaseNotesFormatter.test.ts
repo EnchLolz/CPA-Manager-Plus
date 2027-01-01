@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { formatReleaseContent, tokenizeReleaseInline } from './releaseNotesFormatter';
+import {
+  formatReleaseContent,
+  stripCPAReleaseNotesBoilerplate,
+  tokenizeReleaseInline,
+} from './releaseNotesFormatter';
 
 describe('releaseNotesFormatter', () => {
   describe('tokenizeReleaseInline', () => {
@@ -220,6 +224,78 @@ describe('releaseNotesFormatter', () => {
       const elapsedMs = performance.now() - start;
       expect(elapsedMs).toBeLessThan(200);
       expect(tokens.map((token) => token.text).join('')).toContain('cpampctl status');
+    });
+  });
+
+  describe('stripCPAReleaseNotesBoilerplate', () => {
+    const assetBoilerplate = [
+      '<!-- cliproxyapi-linux-release-assets:start -->',
+      '## Linux release assets',
+      '',
+      '- `CLIProxyAPI_<version>_linux_<arch>.tar.gz` is the default Linux build.',
+      '- `CLIProxyAPI_<version>_linux_<arch>_no-plugin.tar.gz` is the portable Linux build.',
+      '',
+      '## FreeBSD release assets',
+      '',
+      '- `CLIProxyAPI_<version>_freebsd_aarch64_no-plugin.tar.gz` is the FreeBSD arm64 build.',
+      '',
+      '<!-- cliproxyapi-linux-release-assets:end -->',
+    ].join('\n');
+
+    it('removes marked Linux/FreeBSD asset boilerplate while preserving real changelog sections', () => {
+      const raw = `${assetBoilerplate}\n\n## Changelog\n\n- fix(claude): preserve continuity (abc1234)\n- feat(auth): share OAuth logic (def5678)\n`;
+      const cleaned = stripCPAReleaseNotesBoilerplate(raw);
+      expect(cleaned).toBe(
+        '## Changelog\n\n- fix(claude): preserve continuity (abc1234)\n- feat(auth): share OAuth logic (def5678)'
+      );
+      expect(formatReleaseContent(cleaned)).toEqual([
+        { kind: 'heading', text: 'Changelog' },
+        {
+          kind: 'list',
+          items: [
+            [{ kind: 'text', text: 'fix(claude): preserve continuity (abc1234)' }],
+            [{ kind: 'text', text: 'feat(auth): share OAuth logic (def5678)' }],
+          ],
+        },
+      ]);
+    });
+
+    it('returns empty string when notes contain only the marked asset boilerplate', () => {
+      expect(stripCPAReleaseNotesBoilerplate(assetBoilerplate)).toBe('');
+      expect(formatReleaseContent(stripCPAReleaseNotesBoilerplate(assetBoilerplate))).toEqual([]);
+    });
+
+    it('preserves text intact when a start marker is unclosed and finishes quickly on repeated markers', () => {
+      const unclosed = `${'<!-- cliproxyapi-linux-release-assets:start -->\n'.repeat(500)}## Changelog\n- fix: keep me`;
+      const start = performance.now();
+      const cleaned = stripCPAReleaseNotesBoilerplate(unclosed);
+      expect(performance.now() - start).toBeLessThan(100);
+      expect(cleaned).toContain('fix: keep me');
+    });
+
+    it('is linear-time and idempotent when orphan start and stray end markers surround a valid block', () => {
+      const malformed = [
+        '<!-- cliproxyapi-linux-release-assets:start -->',
+        '## Changelog',
+        '- fix: keep before',
+        '',
+        assetBoilerplate,
+        '- fix: keep after',
+        '<!-- cliproxyapi-linux-release-assets:end -->',
+      ].join('\n');
+      const pass1 = stripCPAReleaseNotesBoilerplate(malformed);
+      const pass2 = stripCPAReleaseNotesBoilerplate(pass1);
+      expect(pass1).toBe(pass2);
+      expect(pass1).toContain('fix: keep before');
+      expect(pass1).toContain('fix: keep after');
+      expect(pass1).not.toContain('CLIProxyAPI_<version>_linux_<arch>.tar.gz');
+      expect(pass1).not.toContain('cliproxyapi-linux-release-assets');
+
+      const manyStarts = `${'<!-- cliproxyapi-linux-release-assets:start -->\n'.repeat(2000)}keep\n<!-- cliproxyapi-linux-release-assets:end -->`;
+      const t0 = performance.now();
+      const linearOut = stripCPAReleaseNotesBoilerplate(manyStarts);
+      expect(performance.now() - t0).toBeLessThan(100);
+      expect(linearOut).toBe('');
     });
   });
 });

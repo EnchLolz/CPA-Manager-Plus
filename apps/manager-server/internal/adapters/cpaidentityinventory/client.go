@@ -148,9 +148,7 @@ func (c *client) fetchRawAPIKeys(ctx context.Context, baseURL string, management
 	if !errors.Is(err, errLegacyAPIKeysFallback) {
 		return nil, err
 	}
-	// A 404/405 from the v8 route identifies a CPA that predates it; only that
-	// answer is retried once on the legacy path. Authentication refusals and
-	// server errors stay terminal.
+	// Retry once only if neither v8 response ruled out legacy routes.
 	return c.fetchRawAPIKeysAt(reqCtx, base, apiKeysLegacyPath, managementKey)
 }
 
@@ -176,10 +174,12 @@ func (c *client) fetchRawAPIKeysAt(ctx context.Context, base, path, managementKe
 			if res.StatusCode == http.StatusNotFound {
 				errBody, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 				if isV8ConfigLeafNotFound(errBody) {
-					return c.corroborateOmittedAPIKeysFromV8Config(ctx, base, managementKey)
+					return c.corroborateOmittedAPIKeysFromV8Config(ctx, base, managementKey, cpa.CanFallbackToLegacyManagement(res))
 				}
 			}
-			return nil, fmt.Errorf("%w: GET %s: HTTP %d", errLegacyAPIKeysFallback, path, res.StatusCode)
+			if cpa.CanFallbackToLegacyManagement(res) {
+				return nil, fmt.Errorf("%w: GET %s: HTTP %d", errLegacyAPIKeysFallback, path, res.StatusCode)
+			}
 		}
 		return nil, fmt.Errorf("GET %s: HTTP %d", path, res.StatusCode)
 	}
@@ -211,7 +211,7 @@ func (c *client) fetchRawAPIKeysAt(ctx context.Context, base, path, managementKe
 	return rawKeys, nil
 }
 
-func (c *client) corroborateOmittedAPIKeysFromV8Config(ctx context.Context, base, managementKey string) ([]string, error) {
+func (c *client) corroborateOmittedAPIKeysFromV8Config(ctx context.Context, base, managementKey string, allowLegacy bool) ([]string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+configV8Path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("GET %s: %w", configV8Path, err)
@@ -224,7 +224,7 @@ func (c *client) corroborateOmittedAPIKeysFromV8Config(ctx context.Context, base
 	}
 	defer res.Body.Close()
 
-	if res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusMethodNotAllowed {
+	if allowLegacy && cpa.CanFallbackToLegacyManagement(res) {
 		return nil, fmt.Errorf("%w: GET %s: HTTP %d", errLegacyAPIKeysFallback, configV8Path, res.StatusCode)
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {

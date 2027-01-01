@@ -16,7 +16,6 @@ import {
   type AuthFileLookupTarget,
   type AuthFilesApiRequestScope,
 } from '@/services/api';
-import { apiClient, createScopedApiRequestConfig } from '@/services/api/client';
 import { useNotificationStore } from '@/stores';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { getAccountModelExclusionPriority } from '@/features/accounts/model/accountModelRules';
@@ -1954,16 +1953,14 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
 
   const handleDownload = useCallback(
     async (name: string) => {
+      const generation = authFilesOperationGenerationRef.current;
       try {
-        const scopedRequestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : {};
-        const response = await apiClient.getRaw(
-          `/auth-files/download?name=${encodeURIComponent(name)}`,
-          { ...scopedRequestConfig, responseType: 'blob' }
-        );
-        const blob = new Blob([response.data]);
+        const blob = await authFilesApi.downloadBlob(name, requestScope);
+        if (generation !== authFilesOperationGenerationRef.current) return;
         downloadBlob({ filename: name, blob });
         showNotification(t('auth_files.download_success'), 'success');
       } catch (err: unknown) {
+        if (generation !== authFilesOperationGenerationRef.current) return;
         const errorMessage = err instanceof Error ? err.message : '';
         showNotification(`${t('notification.download_failed')}: ${errorMessage}`, 'error');
       }
@@ -3023,19 +3020,15 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       let successCount = 0;
       let failCount = 0;
 
+      const generation = authFilesOperationGenerationRef.current;
       for (const name of uniqueNames) {
         try {
-          const scopedRequestConfig = requestScope
-            ? createScopedApiRequestConfig(requestScope)
-            : {};
-          const response = await apiClient.getRaw(
-            `/auth-files/download?name=${encodeURIComponent(name)}`,
-            { ...scopedRequestConfig, responseType: 'blob' }
-          );
-          const blob = new Blob([response.data]);
+          const blob = await authFilesApi.downloadBlob(name, requestScope);
+          if (generation !== authFilesOperationGenerationRef.current) return;
           downloadBlob({ filename: name, blob });
           successCount++;
         } catch {
+          if (generation !== authFilesOperationGenerationRef.current) return;
           failCount++;
         }
       }

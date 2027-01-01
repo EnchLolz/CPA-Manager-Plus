@@ -7511,3 +7511,22 @@ func TestManualCodexInspectionRunFencesThroughFinalSQLiteWriteAndBlocksUnderTria
 		t.Fatalf("expected ExecuteManualActions under TrialHold to return ErrTrialHoldActive, got %v", err)
 	}
 }
+
+func TestRetiredV0ManagementAPICallDoesNotReplay(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("X-CPA-Version", "8.2.0")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	defer server.Close()
+	s := &Service{client: server.Client()}
+	res, status, err := s.postManagementAPICall(context.Background(), server.URL, "test-key", managementAPICallV8Path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if status != http.StatusMethodNotAllowed || calls.Load() != 1 {
+		t.Fatalf("calls = %d, status = %d", calls.Load(), status)
+	}
+}
