@@ -4374,6 +4374,35 @@ describe('providersApi CPA v8 api-keys support', () => {
     }
   );
 
+  it.each([404, 405])('blocks individual provider retries on CPA 8.2 (HTTP %s)', async (status) => {
+    const error = Object.assign(new Error('route unavailable'), {
+      status,
+      headers: { 'x-cpa-version': '8.2.0' },
+    });
+    mocks.getRawV8
+      .mockRejectedValueOnce(error)
+      .mockRejectedValueOnce(error)
+      .mockRejectedValueOnce(error);
+    await expect(providersApi.getClaudeConfigs()).rejects.toBe(error);
+    await expect(providersApi.getOpenAIProviders()).rejects.toBe(error);
+    await expect(providersApi.saveClaudeConfigs([{ apiKey: 'test-key' }])).rejects.toBe(error);
+    expect(mocks.get).not.toHaveBeenCalled();
+    expect(mocks.put).not.toHaveBeenCalled();
+  });
+
+  it('retains the CPA 8.2 version from an omitted family across a headerless PUT error', async () => {
+    mocks.getRawV8.mockRejectedValueOnce({
+      status: 404,
+      details: { error: 'not_found' },
+      headers: { 'x-cpa-version': '8.2.0' },
+    });
+    const error = Object.assign(new Error('method unavailable'), { status: 405 });
+    mocks.putV8.mockRejectedValueOnce(error);
+    await expect(providersApi.createClaudeConfig({ apiKey: 'test-key' })).rejects.toBe(error);
+    expect(mocks.get).not.toHaveBeenCalled();
+    expect(mocks.put).not.toHaveBeenCalled();
+  });
+
   it('does not treat a Manager proxy error as an empty provider snapshot', async () => {
     const error = Object.assign(new Error('proxy failure'), {
       status: 404,
