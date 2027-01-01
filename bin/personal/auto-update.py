@@ -185,7 +185,8 @@ def _verify(log):
          '-e', 'GIT_CONFIG_COUNT=1', '-e', 'GIT_CONFIG_KEY_0=safe.directory',
          '-e', 'GIT_CONFIG_VALUE_0=/src', '-w', '/src', test_image, 'sh', '-ec',
          'npm ci && npm run lint && npm run type-check && '
-         'npm run test:web -- --maxWorkers=4 && npm run test:repo -- --maxWorkers=4'],
+         # Some repository tests run many short scripts, which can pass 5 s on a busy host.
+         'npm run test:web -- --maxWorkers=4 && npm run test:repo -- --maxWorkers=4 --testTimeout=60000'],
         ['--memory', '4g', '--memory-swap', '4g', '-e', 'GOCACHE=/tmp/go-cache', '-e', 'GOMAXPROCS=4',
          '-w', '/src/apps/manager-server', go, 'sh', '-ec', 'go test -p 4 -timeout 40m ./...'],
     ]

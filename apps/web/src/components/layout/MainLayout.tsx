@@ -16,7 +16,7 @@ import { Button } from '@/components/ui/Button';
 import { acquireOverlayScrollLock } from '@/components/ui/overlayEscapeStack';
 import { AppFooter } from '@/components/common/AppFooter';
 import { AnnualStoryTopbarButton } from '@/components/common/AnnualStoryEntry';
-import { isAnnualStoryAvailable } from '@/components/common/annualStoryPolicy';
+import { ANNUAL_STORY_PATH, isAnnualStoryAvailable } from '@/components/common/annualStoryPolicy';
 import { PageTransition } from '@/components/common/PageTransition';
 import { TopProgressBar } from '@/components/common/TopProgressBar';
 import { DatabaseMaintenanceBanner } from '@/components/common/DatabaseMaintenanceBanner';
@@ -1426,7 +1426,7 @@ function MainLayoutContent({
           </div>
 
           <div className="navbar-right">
-            {!__PANEL_LITE__ && isAnnualStoryAvailable(featureAvailability) ? (
+            {!personal && !__PANEL_LITE__ && isAnnualStoryAvailable(featureAvailability) ? (
               <AnnualStoryTopbarButton from={routePathname} />
             ) : null}
             <Button
@@ -1440,7 +1440,15 @@ function MainLayoutContent({
             </Button>
 
             {personal ? (
-              <HeaderMenu onLogout={handleLogout} logoutDisabled={logoutDisabled} />
+              <HeaderMenu
+                onLogout={handleLogout}
+                logoutDisabled={logoutDisabled}
+                onOpenStory={
+                  isAnnualStoryAvailable(featureAvailability)
+                    ? () => navigate(ANNUAL_STORY_PATH, { state: { from: routePathname } })
+                    : undefined
+                }
+              />
             ) : (
               <>
             <a

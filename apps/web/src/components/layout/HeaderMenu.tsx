@@ -1,6 +1,7 @@
-/** Personal fork: theme, language and sign-out behind one header button. */
+/** Personal fork: theme, language, yearly story and sign-out behind one header button. */
 import { useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { ANNUAL_STORY_FEATURED_YEAR } from '@/components/common/annualStoryPolicy';
 import { Button } from '@/components/ui/Button';
 import { IconSettings } from '@/components/ui/icons';
 import { useLanguageStore, useThemeStore } from '@/stores';
@@ -17,9 +18,12 @@ const THEMES: Array<{ key: Theme; labelKey: string }> = [
 
 export function HeaderMenu({
   onLogout,
+  onOpenStory,
   logoutDisabled = false,
 }: {
   onLogout: () => void;
+  /** Opens upstream's year in review, when the manager has data for it. */
+  onOpenStory?: () => void;
   logoutDisabled?: boolean;
 }) {
   const { t } = useTranslation();
@@ -91,9 +95,21 @@ export function HeaderMenu({
               </option>
             ))}
           </select>
+          {onOpenStory && (
+            <button
+              type="button"
+              className={styles.item}
+              onClick={() => {
+                setOpen(false);
+                onOpenStory();
+              }}
+            >
+              {t('wrapped.story_topbar_label', { year: ANNUAL_STORY_FEATURED_YEAR })}
+            </button>
+          )}
           <button
             type="button"
-            className={styles.logout}
+            className={styles.item}
             disabled={logoutDisabled}
             onClick={onLogout}
           >
