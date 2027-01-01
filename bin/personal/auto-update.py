@@ -182,8 +182,10 @@ def _verify(log):
     # Bound test concurrency so scheduled checks leave headroom for live traffic.
     with ThreadPoolExecutor(max_workers=2) as pool:
         checks = [
+            # Type-checking 2.x needs more heap than Node allows itself by default.
             pool.submit(docker, 'run', '--rm', '--cpus', '2', '--cpu-shares', '128',
-                        '--memory', '3g', '--memory-swap', '3g', '--user', uid, '-e', 'HOME=/tmp',
+                        '--memory', '6g', '--memory-swap', '6g', '--user', uid, '-e', 'HOME=/tmp',
+                        '-e', 'NODE_OPTIONS=--max-old-space-size=4096',
                         '-e', 'GIT_CONFIG_COUNT=1', '-e', 'GIT_CONFIG_KEY_0=safe.directory',
                         '-e', 'GIT_CONFIG_VALUE_0=/src', '-e', 'GIT_OPTIONAL_LOCKS=0',
                         '-v', str(ROOT) + ':/src', *metadata_mounts, '-w', '/src', test_image, 'sh', '-ec',
