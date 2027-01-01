@@ -1420,6 +1420,7 @@ normalize_cpa_url_value() {
   value="${value%"${value##*[!$' \t']}"}"
   while [[ "$value" == */ ]]; do value="${value%/}"; done
   case "$value" in
+    */v8/management) value="${value%/v8/management}" ;;
     */v0/management) value="${value%/v0/management}" ;;
     */v0) value="${value%/v0}" ;;
   esac

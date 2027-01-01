@@ -381,6 +381,9 @@ func NormalizeBaseURL(raw string) string {
 		value = "http://" + value
 	}
 	value = strings.TrimRight(value, "/")
+	if prefix, ok := strings.CutSuffix(value, "/v8/management"); ok {
+		return prefix
+	}
 	value = strings.TrimSuffix(value, "/v0/management")
 	value = strings.TrimSuffix(value, "/v0")
 	return value
@@ -399,7 +402,7 @@ var ErrInvalidBaseURL = errors.New("cpaBaseUrl must be an http(s) URL without cr
 // validator first so a URL carrying credentials, a query, a fragment or a
 // traversal segment can never be persisted or concatenated into an outbound
 // request. Clean reverse-proxied subpath prefixes (for example
-// https://example.com/cpa or https://example.com/cpa/v0/management) are
+// https://example.com/cpa or that prefix with /v0/management or /v8/management) are
 // allowed and normalized to their prefix (https://example.com/cpa).
 func ValidateBaseURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)

@@ -5789,6 +5789,20 @@ exit 22
     }
   });
 
+  it('normalizes management suffixes for import retry comparisons and retains bare v8', () => {
+    const script = readFileSync(installerPath, 'utf8');
+    const normalize = script.match(/^normalize_cpa_url_value\(\) \{[\s\S]*?^\}/m)?.[0];
+    expect(normalize).toBeTruthy();
+    const base = 'https://example.org/edge';
+    for (const suffix of ['', '/', '/v0/management', '/v8/management/', '/v8']) {
+      const result = spawnSync('bash', ['-c', normalize + '\nnormalize_cpa_url_value "$1"', 'test', base + suffix], {
+        encoding: 'utf8',
+      });
+      expect(result.status).toBe(0);
+      expect(result.stdout.trim()).toBe(suffix === '/v8' ? base + suffix : base);
+    }
+  });
+
   it('retries a failed first Docker CPA import from the retained pending state', () => {
     const installDir = mkdtempSync(path.join(os.tmpdir(), 'cpamp-installer-'));
     const fakeBin = mkdtempSync(path.join(os.tmpdir(), 'cpamp-installer-bin-'));
