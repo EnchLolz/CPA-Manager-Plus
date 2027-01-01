@@ -1644,11 +1644,11 @@ export const authFilesApi = {
     }
   },
 
-  downloadText: async (
+  downloadBlob: async (
     name: string,
     requestScope?: AuthFilesApiRequestScope,
     options?: AuthFileRawMutationOptions
-  ): Promise<string> => {
+  ): Promise<Blob> => {
     const encodedName = encodeURIComponent(name);
     const scopedRequestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : {};
     const requestConfig = {
@@ -1656,16 +1656,24 @@ export const authFilesApi = {
       responseType: 'blob' as const,
     };
     const response = options?.v8Only
-      ? await apiClient.getRaw(
+      ? await apiClient.getRaw<Blob>(
           `/credentials/download?name=${encodedName}`,
           withV8RequestConfig(requestConfig)
         )
-      : await v8FirstGetRaw(
+      : await v8FirstGetRaw<Blob>(
           `/credentials/download?name=${encodedName}`,
           `/auth-files/download?name=${encodedName}`,
           requestConfig
         );
-    const blob = response.data as Blob;
+    return response.data;
+  },
+
+  downloadText: async (
+    name: string,
+    requestScope?: AuthFilesApiRequestScope,
+    options?: AuthFileRawMutationOptions
+  ): Promise<string> => {
+    const blob = await authFilesApi.downloadBlob(name, requestScope, options);
     return blob.text();
   },
 
