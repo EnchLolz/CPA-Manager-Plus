@@ -48,7 +48,7 @@ func FetchExternalUsageStatistics(ctx context.Context, baseURL string, key strin
 		if cfgErr != nil {
 			return false, cfgErr
 		}
-		if !isLegacyManagementFallbackStatus(cfgResp.statusCode) {
+		if !resp.legacyFallback || !cfgResp.legacyFallback {
 			if cfgResp.statusCode != http.StatusOK {
 				return false, fmt.Errorf("%w (HTTP %d)", ErrProofUnavailable, cfgResp.statusCode)
 			}
@@ -73,7 +73,7 @@ func FetchExternalUsageStatistics(ctx context.Context, baseURL string, key strin
 		}
 		resp = cfgResp
 	}
-	if isLegacyManagementFallbackStatus(resp.statusCode) {
+	if resp.legacyFallback {
 		resp, err = externalUsageRequest(ctx, http.MethodGet, baseURL, key, externalUsageStatisticsLegacyPath, nil, false, externalUsageStatisticsMaxBytes)
 		if err != nil {
 			return false, err
@@ -130,7 +130,7 @@ func SetExternalUsageStatistics(ctx context.Context, baseURL string, key string,
 	if err != nil {
 		return err
 	}
-	if isLegacyManagementFallbackStatus(resp.statusCode) {
+	if resp.legacyFallback {
 		legacyPayload, err := json.Marshal(map[string]bool{"value": enabled})
 		if err != nil {
 			return ErrProofUnavailable
@@ -153,9 +153,10 @@ func SetExternalUsageStatistics(ctx context.Context, baseURL string, key string,
 }
 
 type externalUsageResponse struct {
-	statusCode int
-	body       []byte
-	preV8      bool
+	statusCode     int
+	body           []byte
+	preV8          bool
+	legacyFallback bool
 }
 
 // externalUsageRequest bounds one usage-statistics exchange: no proxy, no
@@ -207,8 +208,9 @@ func externalUsageRequest(ctx context.Context, method, baseURL, key, path string
 		return externalUsageResponse{}, ErrProofUnavailable
 	}
 	return externalUsageResponse{
-		statusCode: res.StatusCode,
-		body:       body,
-		preV8:      hasPreV8CPAVersionHeader(res),
+		statusCode:     res.StatusCode,
+		body:           body,
+		preV8:          hasPreV8CPAVersionHeader(res),
+		legacyFallback: CanFallbackToLegacyManagement(res),
 	}, nil
 }

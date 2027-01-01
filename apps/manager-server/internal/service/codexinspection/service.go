@@ -1937,15 +1937,8 @@ const (
 	managementAPICallLegacyPath = "/v0/management/api-call"
 )
 
-func isLegacyManagementFallbackStatus(status int) bool {
-	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed
-}
-
 // postManagementAPICall sends one api-call request to the v8 path and retries
-// it once on the legacy v0 path only when the v8 route answers 404/405. A CPA
-// that predates the v8 route is the only server that answer identifies; every
-// other status, including authentication refusals and server errors, is
-// returned to the caller unchanged.
+// it once on the legacy v0 path only for a possible legacy route miss.
 func (s *Service) postManagementAPICall(
 	ctx context.Context,
 	baseURL string,
@@ -1971,7 +1964,7 @@ func (s *Service) postManagementAPICall(
 	if err != nil {
 		return nil, 0, err
 	}
-	if path == managementAPICallV8Path && isLegacyManagementFallbackStatus(res.StatusCode) {
+	if path == managementAPICallV8Path && cpa.CanFallbackToLegacyManagement(res) {
 		// Keep any External saved-credential gate held across the intermediate
 		// v8 404/405 response so only the final v0 fallback response releases it.
 		cpa.ObserveExternalResponseStatus(cpa.WithoutExternalHeaderRelease(ctx), res.StatusCode)

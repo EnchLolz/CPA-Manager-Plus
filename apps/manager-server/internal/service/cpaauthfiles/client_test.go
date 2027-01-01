@@ -1951,3 +1951,24 @@ func TestNativeClaudeOAuthRejectsOtherUpstreamsAndConflictingEvidence(t *testing
 		})
 	}
 }
+
+func TestRetiredV0CredentialsDoNotRetryAmbiguousRoute(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("X-CPA-Version", "v8.2.0")
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+	client := New(upstream.Client())
+	ctx := context.Background()
+	if _, err := client.Download(ctx, upstream.URL, "test-key", "a.json"); err == nil {
+		t.Error("download accepted 404")
+	}
+	if _, err := client.PhysicalFileExists(ctx, upstream.URL, "test-key", "a.json"); err == nil {
+		t.Error("ambiguous route treated as proof of absence")
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("got %d requests, want 2", calls.Load())
+	}
+}
