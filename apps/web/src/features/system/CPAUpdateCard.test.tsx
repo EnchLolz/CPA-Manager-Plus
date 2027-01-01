@@ -133,12 +133,22 @@ afterEach(async () => {
 });
 
 describe('CPA update product controls', () => {
-  it('links installed version, renders compact inline release summary, and opens the CPA release notes drawer', async () => {
+  it('keeps the CPA card compact with only the drawer trigger and strips release-asset boilerplate inside the drawer', async () => {
     await render(
       flowState({
         status: updateStatus({
-          release_notes:
-            "## What's Changed\n* fix: preserve stream retry\n* feat: lower memory usage\n* perf: faster boot\n* chore: extra fourth item",
+          release_notes: [
+            '<!-- cliproxyapi-linux-release-assets:start -->',
+            '## Linux release assets',
+            '- `CLIProxyAPI_<version>_linux_<arch>.tar.gz` is the default Linux build.',
+            '<!-- cliproxyapi-linux-release-assets:end -->',
+            '',
+            "## What's Changed",
+            '* fix: preserve stream retry',
+            '* feat: lower memory usage',
+            '* perf: faster boot',
+            '* chore: extra fourth item',
+          ].join('\n'),
           release_url: 'https://github.com/router-for-me/CLIProxyAPI/releases/tag/v7.2.0',
           published_at: '2026-12-25T18:30:00Z',
         }),
@@ -150,11 +160,11 @@ describe('CPA update product controls', () => {
     ]);
     expect(text(links[0])).toBe('7.1.0');
 
-    // Compact summary shows up to 3 bullets inside calloutSummaryCard; 4th bullet stays inside the drawer.
+    // Main CPA card does not dump inline release notes or asset boilerplate; only the drawer button is shown.
     const pageText = text(renderer!.root);
-    expect(pageText).toContain('fix: preserve stream retry');
-    expect(pageText).toContain('perf: faster boot');
-    expect(pageText).not.toContain('chore: extra fourth item');
+    expect(pageText).not.toContain('CLIProxyAPI_<version>_linux_<arch>.tar.gz');
+    expect(pageText).not.toContain('fix: preserve stream retry');
+    expect(pageText).toContain(en.manager_updates.open_release_drawer);
 
     const openDrawerBtn = renderer!.root.find(
       (node) => node.type === 'button' && text(node) === en.manager_updates.open_release_drawer
@@ -165,6 +175,9 @@ describe('CPA update product controls', () => {
     const drawer = renderer!.root.findByProps({ 'data-testid': 'cpa-release-drawer' });
     const drawerText = text(drawer);
     expect(drawerText).toContain(en.cpa_updates.release_drawer_title);
+    expect(drawerText).not.toContain('cliproxyapi-linux-release-assets');
+    expect(drawerText).not.toContain('CLIProxyAPI_<version>_linux_<arch>.tar.gz');
+    expect(drawerText).toContain('fix: preserve stream retry');
     expect(drawerText).toContain('chore: extra fourth item');
     expect(drawerText).toContain(
       en.cpa_updates.published_at.replace(
@@ -175,6 +188,35 @@ describe('CPA update product controls', () => {
     const fullLink = drawer.findByType('a');
     expect(fullLink.props.href).toBe('https://github.com/router-for-me/CLIProxyAPI/releases/tag/v7.2.0');
     expect(fullLink.props.target).toBe('_blank');
+  });
+
+  it('shows the empty release-notes notice in the drawer when upstream notes contain only asset boilerplate', async () => {
+    await render(
+      flowState({
+        status: updateStatus({
+          release_notes: [
+            '<!-- cliproxyapi-linux-release-assets:start -->',
+            '## Linux release assets',
+            '- `CLIProxyAPI_<version>_linux_<arch>.tar.gz` is the default Linux build.',
+            '<!-- cliproxyapi-linux-release-assets:end -->',
+          ].join('\n'),
+          release_url: 'https://github.com/router-for-me/CLIProxyAPI/releases/tag/v7.2.0',
+        }),
+      })
+    );
+    const openDrawerBtn = renderer!.root.find(
+      (node) => node.type === 'button' && text(node) === en.manager_updates.open_release_drawer
+    );
+    await act(async () => {
+      openDrawerBtn.props.onClick();
+    });
+    const drawer = renderer!.root.findByProps({ 'data-testid': 'cpa-release-drawer' });
+    const drawerText = text(drawer);
+    expect(drawerText).toContain(en.cpa_updates.release_notes_empty);
+    expect(drawerText).not.toContain('Linux release assets');
+    expect(drawer.findByType('a').props.href).toBe(
+      'https://github.com/router-for-me/CLIProxyAPI/releases/tag/v7.2.0'
+    );
   });
 
   it('opens the release drawer with an empty notice when inline release notes are absent, and falls back to the release list for unrecognized targets', async () => {
@@ -277,7 +319,7 @@ describe('CPA update product controls', () => {
       })
     );
     expect(text(renderer!.root)).toContain(en.manager_updates.cached_check_result);
-    expect(text(renderer!.root)).toContain('fix: retained note');
+    expect(text(renderer!.root)).not.toContain('fix: retained note');
     const openDrawerBtn = renderer!.root.find(
       (node) => node.type === 'button' && text(node) === en.manager_updates.open_release_drawer
     );
@@ -285,6 +327,7 @@ describe('CPA update product controls', () => {
       openDrawerBtn.props.onClick();
     });
     const drawer = renderer!.root.findByProps({ 'data-testid': 'cpa-release-drawer' });
+    expect(text(drawer)).toContain('fix: retained note');
     expect(drawer.findByType('a').props.href).toBe(
       'https://github.com/router-for-me/CLIProxyAPI/releases/tag/v7.2.0'
     );

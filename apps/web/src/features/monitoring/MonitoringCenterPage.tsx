@@ -2734,12 +2734,11 @@ export function MonitoringCenterPage() {
         maintenanceActive={maintenanceActive}
         canStart={Boolean(canControlMaintenance && maintenanceExecution?.canStart)}
         actionPending={maintenanceActionPending}
+        subscribeGapWarning={Boolean(maintenanceExecution?.subscribeGapWarning)}
         onStart={() => {
-          if (maintenanceExecution?.subscribeGapWarning) {
-            setMaintenanceBannerCollapsed?.(false);
-            return;
-          }
-          void runMaintenance?.().then((next) => {
+          void runMaintenance?.({
+            acknowledgeSubscribeGap: Boolean(maintenanceExecution?.subscribeGapWarning),
+          }).then((next) => {
             if (!isDatabaseMaintenanceExecutionActive(next?.execution)) {
               setMaintenanceBannerCollapsed?.(false);
             }

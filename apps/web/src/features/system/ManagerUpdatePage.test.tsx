@@ -10153,14 +10153,12 @@ describe('ManagerUpdatePage', () => {
       },
     };
     await renderPage();
+    expect(text(renderer!.root)).toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.action_confirm_start');
     await act(async () => {
       button('database_maintenance.action_start').props.onClick();
     });
-    expect(mocks.maintenance.runMaintenance).not.toHaveBeenCalled();
-    expect(text(renderer!.root)).toContain('database_maintenance.subscribe_gap_confirm_text');
-    await act(async () => {
-      button('database_maintenance.action_confirm_start').props.onClick();
-    });
+    expect(mocks.maintenance.runMaintenance).toHaveBeenCalledTimes(1);
     expect(mocks.maintenance.runMaintenance).toHaveBeenCalledWith({
       acknowledgeSubscribeGap: true,
     });
@@ -10331,38 +10329,25 @@ describe('ManagerUpdatePage', () => {
     ]);
     expect(String(actionButtons[2].props.className)).toContain('btn-sm');
     expect(String(actionButtons[2].props.className)).toContain('btn-secondary');
-    expect(text(renderer!.root)).toContain('database_maintenance.reason_subscribe_mode');
+    // Upfront subscribe-gap notice replaces duplicate reason_subscribe_mode in summary copy.
+    expect(text(renderer!.root)).toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.reason_subscribe_mode');
 
-    // Entering subscribe-gap confirmation hides Later and duplicate blocked reason, placing Cancel before Confirm.
+    // Clicking Start starts immediately in one click without secondary confirmation.
     await act(async () => {
       button('database_maintenance.action_start').props.onClick();
     });
-    expect(text(renderer!.root)).toContain('database_maintenance.subscribe_gap_confirm_text');
-    expect(text(renderer!.root)).not.toContain('database_maintenance.action_later');
-    expect(text(renderer!.root)).not.toContain('database_maintenance.reason_subscribe_mode');
-    const confirmButtons = renderer!.root
-      .findAllByType('button')
-      .filter((node) => {
-        const label = text(node);
-        return (
-          label.includes('database_maintenance.action_cancel') ||
-          label.includes('database_maintenance.action_confirm_start')
-        );
-      });
-    expect(confirmButtons.map((node) => text(node))).toEqual([
-      'database_maintenance.action_cancel',
-      'database_maintenance.action_confirm_start',
-    ]);
-    expect(String(confirmButtons[1].props.className)).toContain('btn-primary');
-
-    // Cancelling confirmation returns to idle row; Details discloses metadata and offline steps.
-    await act(async () => {
-      button('database_maintenance.action_cancel').props.onClick();
+    expect(mocks.maintenance.runMaintenance).toHaveBeenCalledTimes(1);
+    expect(mocks.maintenance.runMaintenance).toHaveBeenCalledWith({
+      acknowledgeSubscribeGap: true,
     });
+
+    // Details discloses metadata and offline steps without repeating subscribe_mode reason already shown upfront.
     await act(async () => {
       button('database_maintenance.action_details').props.onClick();
     });
     expect(text(renderer!.root)).toContain('database_maintenance.detail_db_size');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.reason_subscribe_mode');
     expect(text(renderer!.root)).toContain('database_maintenance.offline_steps_title');
 
     // Clicking Later collapses the inline block and exposes an inline restore trigger.
@@ -10473,17 +10458,15 @@ describe('ManagerUpdatePage', () => {
       'btn-secondary'
     );
 
-    // Open Details AND confirm at the same time -> subscribe_mode reason is not repeated inside Details.
+    // Open Details while upfront subscribe-gap notice is visible -> subscribe_mode reason is not repeated inside Details.
     await act(async () => {
       button('database_maintenance.action_details').props.onClick();
     });
-    await act(async () => {
-      button('database_maintenance.action_start').props.onClick();
-    });
     expect(text(renderer!.root)).toContain('database_maintenance.subscribe_gap_confirm_text');
     expect(text(renderer!.root)).not.toContain('database_maintenance.reason_subscribe_mode');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.action_confirm_start');
 
-    // Temporarily losing canStart on the same operation key invalidates confirmation permanently until clicked again.
+    // Losing canStart hides the upfront start notice; restoring canStart surfaces it again beside Start.
     mocks.maintenance.status = {
       databaseMaintenance: {
         ...mocks.maintenance.status!.databaseMaintenance!,
@@ -10506,7 +10489,7 @@ describe('ManagerUpdatePage', () => {
       },
     };
     await renderPage();
-    expect(text(renderer!.root)).not.toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(text(renderer!.root)).toContain('database_maintenance.subscribe_gap_confirm_text');
 
     // Later is disabled while a maintenance mutation is pending.
     mocks.maintenance.actionPending = true;
@@ -10618,14 +10601,15 @@ describe('ManagerUpdatePage', () => {
       'btn-secondary'
     );
 
-    // Post-await Start response with subscribeGapWarning=true but canStart=false must not queue confirmation.
+    // Clicking Start when subscribeGapWarning=false sends acknowledgeSubscribeGap: false so a live promotion to subscribe mode cannot bypass the notice.
     await act(async () => {
       await button('database_maintenance.action_start').props.onClick();
     });
     expect(runMaintenance).toHaveBeenCalledTimes(1);
-    expect(text(renderer!.root)).not.toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(runMaintenance).toHaveBeenCalledWith({ acknowledgeSubscribeGap: false });
+    expect(text(renderer!.root)).not.toContain('database_maintenance.action_confirm_start');
 
-    // Even after a later refresh restores subscribeGapWarning=true and canStart=true on the same key, no stale confirm appears.
+    // When a later refresh reports subscribeGapWarning=true and canStart=true, the upfront notice renders and clicking Start acknowledges it in one click.
     mocks.maintenance.status = {
       databaseMaintenance: {
         ...mocks.maintenance.status!.databaseMaintenance!,
@@ -10637,6 +10621,11 @@ describe('ManagerUpdatePage', () => {
       },
     };
     await renderPage();
-    expect(text(renderer!.root)).not.toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(text(renderer!.root)).toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(text(renderer!.root)).not.toContain('database_maintenance.action_confirm_start');
+    await act(async () => {
+      await button('database_maintenance.action_start').props.onClick();
+    });
+    expect(runMaintenance).toHaveBeenLastCalledWith({ acknowledgeSubscribeGap: true });
   });
 });
