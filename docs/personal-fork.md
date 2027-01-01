@@ -90,10 +90,10 @@ later 2.x. Then the fork has to move to the hosted mode, and `/share/v1` and the
   feature. Upstream's own single file, Panel Lite, leaves them out.
 - `cpa-manager-plus adopt-v1-data --db-path PATH` moves a copy of a 1.x database to
   2.x. The updater runs it on every copied volume; a 2.x database stays as it is.
+  1.x cannot open the result, so rolling back means the old container and its volume.
 - `latest_only` on `/v0/management/quota-snapshots/query` returns the current limits
   without the accounting cycle and forecast, which re-read a week of observations for
   every window. Overview and the desktop bar poll with it.
-  1.x cannot open the result, so rolling back means the old container and its volume.
 - Shared keys create their own table. Upstream's migration must not contain it,
   because its upgrade tooling verifies the exact set of tables.
 - All calls to CLIProxyAPI use `/v8/management`.
