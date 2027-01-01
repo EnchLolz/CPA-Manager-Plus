@@ -13,6 +13,9 @@ import {
 const noChecks = {
   frontend: false,
   repo_contracts: false,
+  repo_panel_lite: false,
+  repo_upgrade_scripts: false,
+  repo_packaged_preflight: false,
   manager_server: false,
   manager_fresh_race: false,
   runtime_supervisor: false,
@@ -21,6 +24,7 @@ const noChecks = {
   windows_preflight: false,
   bundle_boundary: false,
   manager_runtime: false,
+  fresh_adoption_cpa: false,
   runtime_lifecycle: false,
   runtime_e2e: false,
   native_control: false,
@@ -33,6 +37,9 @@ const noChecks = {
 const allEnabledChecks = {
   frontend: true,
   repo_contracts: true,
+  repo_panel_lite: true,
+  repo_upgrade_scripts: true,
+  repo_packaged_preflight: true,
   manager_server: true,
   manager_fresh_race: true,
   runtime_supervisor: true,
@@ -41,6 +48,7 @@ const allEnabledChecks = {
   windows_preflight: true,
   bundle_boundary: true,
   manager_runtime: true,
+  fresh_adoption_cpa: true,
   runtime_lifecycle: true,
   runtime_e2e: true,
   docker_all_images: true,
@@ -100,7 +108,11 @@ describe('PR check classifier', () => {
       'bin/ci/fresh-adopt-lifecycle.test.mjs',
       'bin/ci/fresh-adopt-redaction.mjs',
     ]) {
-      expect(classifyChangedFiles([filePath])).toEqual({ ...noChecks, repo_contracts: true });
+      expect(classifyChangedFiles([filePath])).toEqual({
+        ...noChecks,
+        repo_contracts: true,
+        repo_upgrade_scripts: true,
+      });
     }
     expect(classifyChangedFiles(['bin/ci/fresh-adopt-network-other.mjs'])).toEqual(noChecks);
   });
@@ -116,7 +128,11 @@ describe('PR check classifier', () => {
       'docs/architecture/evidence/v2-beta-readiness/gate-bc-readiness-report.md',
       'docs/architecture/evidence/v2-beta-readiness/readiness-gate-bc-1a2b3c4d.json',
     ]) {
-      expect(classifyChangedFiles([filePath])).toEqual({ ...noChecks, repo_contracts: true });
+      expect(classifyChangedFiles([filePath])).toEqual({
+        ...noChecks,
+        repo_contracts: true,
+        repo_upgrade_scripts: true,
+      });
     }
     expect(classifyChangedFiles(['bin/ci/readiness-gate-bc-other.mjs'])).toEqual(noChecks);
     expect(classifyChangedFiles(['docs/architecture/other/readiness.md'])).toEqual(noChecks);
@@ -128,7 +144,43 @@ describe('PR check classifier', () => {
       'bin/ci/panel-lite-cpa-v8.mjs',
       'bin/ci/panel-lite-cpa-v8.test.mjs',
     ]) {
-      expect(classifyChangedFiles([filePath])).toEqual({ ...noChecks, repo_contracts: true });
+      expect(classifyChangedFiles([filePath])).toEqual({
+        ...noChecks,
+        repo_contracts: true,
+        repo_panel_lite: true,
+      });
+    }
+    expect(classifyChangedFiles(['apps/web/vite.config.ts'])).toEqual({
+      ...noChecks,
+      frontend: true,
+      repo_contracts: true,
+      repo_panel_lite: true,
+      docker: true,
+    });
+    expect(classifyChangedFiles(['apps/web/vite.fullweb.config.ts'])).toEqual({
+      ...noChecks,
+      frontend: true,
+      repo_contracts: true,
+      repo_packaged_preflight: true,
+      docker: true,
+    });
+    for (const filePath of [
+      'apps/web/src/services/api/config.ts',
+      'apps/web/src/panel/managementTarget.ts',
+    ]) {
+      expect(classifyChangedFiles([filePath]), filePath).toEqual({
+        ...noChecks,
+        frontend: true,
+        repo_contracts: true,
+        repo_panel_lite: true,
+      });
+    }
+    for (const filePath of ['apps/web/package.json', 'apps/web/build/licenseNoticesPlugin.ts']) {
+      expect(classifyChangedFiles([filePath]), filePath).toEqual({
+        ...noChecks,
+        frontend: true,
+        docker: true,
+      });
     }
     expect(classifyChangedFiles(['bin/ci/panel-lite-cpa-v8-other.mjs'])).toEqual(noChecks);
   });
@@ -142,7 +194,11 @@ describe('PR check classifier', () => {
       'bin/ci/upgrade-docker.mjs',
       'bin/ci/upgrade-docker.test.mjs',
     ]) {
-      expect(classifyChangedFiles([filePath])).toEqual({ ...noChecks, repo_contracts: true });
+      expect(classifyChangedFiles([filePath])).toEqual({
+        ...noChecks,
+        repo_contracts: true,
+        repo_upgrade_scripts: true,
+      });
     }
     expect(classifyChangedFiles(['bin/ci/upgrade-docker-other.mjs'])).toEqual(noChecks);
   });
@@ -193,8 +249,12 @@ describe('PR check classifier', () => {
   });
 
   it('omits unrelated Runtime and Ingress image builds for ordinary frontend and Manager changes', () => {
+    expect(classifyChangedFiles(['apps/web/src/features/login/LoginPage.tsx'])).toMatchObject({
+      frontend: true,
+      docker: false,
+      docker_all_images: false,
+    });
     for (const filePath of [
-      'apps/web/src/features/login/LoginPage.tsx',
       'apps/manager-server/internal/worker/rate_limit_auto_disable.go',
       'package-lock.json',
     ]) {
@@ -213,11 +273,10 @@ describe('PR check classifier', () => {
     expect(checks.docker_all_images).toBe(true);
   });
 
-  it('runs frontend and Docker checks for web changes', () => {
+  it('runs frontend checks without PR Docker build for pure web changes', () => {
     expect(classifyChangedFiles(['apps/web/src/features/login/LoginPage.tsx'])).toEqual({
       ...noChecks,
       frontend: true,
-      docker: true,
     });
   });
 
@@ -280,14 +339,46 @@ describe('PR check classifier', () => {
   });
 
   it('runs SQLite, preflight, bundle, and Docker checks for SQLite changes', () => {
+    for (const filePath of [
+      'apps/manager-server/internal/repository/sqlite/db.go',
+      'apps/manager-server/internal/repository/sqlite/derived_cleanup.go',
+      'apps/manager-server/internal/repository/sqlite/legacy_archive_gap.go',
+    ]) {
+      expect(classifyChangedFiles([filePath]), filePath).toEqual({
+        ...noChecks,
+        manager_server: true,
+        windows_sqlite: true,
+        windows_preflight: true,
+        bundle_boundary: true,
+        docker: true,
+      });
+    }
+  });
+
+  it('runs packaged preflight checks for startup_discovery.go changes', () => {
     expect(
-      classifyChangedFiles(['apps/manager-server/internal/repository/sqlite/database.go'])
+      classifyChangedFiles(['apps/manager-server/cmd/cpa-manager-plus/startup_discovery.go'])
+    ).toEqual({
+      ...noChecks,
+      repo_contracts: true,
+      repo_packaged_preflight: true,
+      manager_server: true,
+      manager_fresh_race: true,
+      windows_preflight: true,
+      docker: true,
+    });
+  });
+
+  it('keeps router.go covered by Manager Server, Fresh race and Runtime lifecycle gates', () => {
+    expect(
+      classifyChangedFiles(['apps/manager-server/internal/http/router/router.go'])
     ).toEqual({
       ...noChecks,
       manager_server: true,
-      windows_sqlite: true,
-      windows_preflight: true,
-      bundle_boundary: true,
+      manager_fresh_race: true,
+      manager_runtime: true,
+      runtime_lifecycle: true,
+      docker_all_images: true,
       docker: true,
     });
   });
@@ -393,6 +484,7 @@ describe('PR check classifier', () => {
       manager_server: true,
       runtime_supervisor: true,
       manager_runtime: true,
+      fresh_adoption_cpa: true,
       runtime_lifecycle: true,
       runtime_e2e: true,
       docker_all_images: true,
@@ -411,10 +503,12 @@ describe('PR check classifier', () => {
       docker: true,
     });
     // Dockerfile carries the Ingress, Supervisor, and Manager builds plus the
-    // image bases that tests/ciWorkflowIntegrity.test.mjs asserts.
+    // image bases and CPA v8 pins that tests/ciWorkflowIntegrity.test.mjs and
+    // bin/ci/panel-lite-cpa-v8.test.mjs assert.
     expect(classifyChangedFiles(['Dockerfile'])).toEqual({
       ...noChecks,
       repo_contracts: true,
+      repo_panel_lite: true,
       runtime_supervisor: true,
       ingress: true,
       runtime_lifecycle: true,
@@ -457,6 +551,7 @@ describe('PR check classifier', () => {
     expect(classifyChangedFiles(['Dockerfile'])).toEqual({
       ...noChecks,
       repo_contracts: true,
+      repo_panel_lite: true,
       runtime_supervisor: true,
       ingress: true,
       runtime_lifecycle: true,
@@ -551,10 +646,12 @@ describe('PR check classifier', () => {
     expect(classifyChangedFiles(['bin/cpamp-docker-storage.sh'])).toEqual({
       ...noChecks,
       repo_contracts: true,
+      repo_upgrade_scripts: true,
     });
     expect(classifyChangedFiles(['docker-compose.bind.yml'])).toEqual({
       ...noChecks,
       repo_contracts: true,
+      repo_upgrade_scripts: true,
       runtime_lifecycle: true,
       runtime_e2e: true,
       docker_all_images: true,
@@ -615,15 +712,20 @@ describe('PR check classifier', () => {
     }
   });
 
-  it('runs Node and Docker checks for root dependency changes', () => {
-    expect(classifyChangedFiles(['package-lock.json'])).toEqual({
-      ...noChecks,
-      frontend: true,
-      repo_contracts: true,
-      native_control: true,
-      docker: true,
-    });
-  });
+  it.each(['package.json', 'package-lock.json'])(
+    'runs Native Control alongside Node and Docker checks for root %s changes',
+    (filePath) => {
+      expect(classifyChangedFiles([filePath])).toEqual({
+        ...noChecks,
+        frontend: true,
+        repo_contracts: true,
+        repo_panel_lite: true,
+        repo_packaged_preflight: true,
+        native_control: true,
+        docker: true,
+      });
+    }
+  );
 
   it('fails closed for the PR classifier and its own workflow', () => {
     for (const filePath of [
@@ -700,7 +802,7 @@ describe('PR check classifier', () => {
       );
 
       expect(changedFiles).toEqual([relativePath]);
-      expect(classifyChangedFiles(changedFiles)).toMatchObject({ frontend: true, docker: true });
+      expect(classifyChangedFiles(changedFiles)).toMatchObject({ frontend: true, docker: false });
       expect(scanChangedTextFiles(changedFiles, { root: repository })).toEqual([
         `${relativePath} contains U+202E`,
       ]);
@@ -719,7 +821,9 @@ describe('PR check classifier', () => {
     expect(classifyChangedFiles(['bin/release/cpa-v8-pins.json'])).toEqual({
       ...noChecks,
       repo_contracts: true,
+      repo_panel_lite: true,
       manager_runtime: true,
+      fresh_adoption_cpa: true,
       runtime_lifecycle: true,
       runtime_e2e: true,
       native_control: true,
@@ -735,6 +839,7 @@ describe('PR check classifier', () => {
         manager_server: true,
         manager_fresh_race: true,
         manager_runtime: true,
+        fresh_adoption_cpa: true,
         runtime_lifecycle: true,
         docker: true,
         docker_all_images: true,
@@ -746,11 +851,39 @@ describe('PR check classifier', () => {
       ...noChecks,
       runtime_supervisor: true,
       manager_runtime: true,
+      fresh_adoption_cpa: true,
       runtime_lifecycle: true,
       runtime_e2e: true,
       docker: true,
       docker_all_images: true,
       arm64_linux: true,
     });
+    // Exercised Manager runtime transport, protocol models, and Supervisor
+    // destination lifecycle paths schedule the exact CPA v8 adoption proofs directly.
+    for (const filePath of [
+      'apps/manager-server/internal/model/runtime.go',
+      'apps/manager-server/internal/service/runtime/destination.go',
+    ]) {
+      expect(classifyChangedFiles([filePath]).fresh_adoption_cpa, filePath).toBe(true);
+    }
+    expect(
+      classifyChangedFiles(['apps/runtime-supervisor/internal/lifecycle/recovery.go'])
+    ).toEqual({
+      ...noChecks,
+      runtime_supervisor: true,
+      fresh_adoption_cpa: true,
+      runtime_lifecycle: true,
+      runtime_e2e: true,
+      docker_all_images: true,
+      docker: true,
+      arm64_linux: true,
+    });
+    // Non-transport Manager Runtime config/setting changes stay on Manager
+    // Runtime race tests and runtime_lifecycle without scheduling the CPA v8
+    // adoption sandbox on PRs (main push still runs it).
+    expect(
+      classifyChangedFiles(['apps/manager-server/internal/repository/setting/repository.go'])
+        .fresh_adoption_cpa
+    ).toBe(false);
   });
 });

@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DatabaseMaintenanceOfflineSteps } from '@/components/common/DatabaseMaintenanceOfflineSteps';
 import {
@@ -60,7 +60,6 @@ export function DatabaseStatusCard({ status, loading, error }: DatabaseStatusCar
   const { t, i18n } = useTranslation();
   const { managerServiceAvailable } = usePanelFeatureAvailability();
   const maintenanceContext = useDatabaseMaintenance();
-  const [confirmingGap, setConfirmingGap] = useState(false);
   const database = status?.database;
   const databaseMaintenance =
     maintenanceContext.status?.databaseMaintenance ?? status?.databaseMaintenance;
@@ -164,7 +163,10 @@ export function DatabaseStatusCard({ status, loading, error }: DatabaseStatusCar
     : '';
   const maintenanceActionPending = Boolean(maintenanceContext.actionPending);
   const showStartMaintenance = Boolean(
-    canOperateMaintenance && execution?.canStart && !maintenanceActive && !confirmingGap
+    canOperateMaintenance && execution?.canStart && !maintenanceActive
+  );
+  const showSubscribeGapNotice = Boolean(
+    showStartMaintenance && execution?.subscribeGapWarning
   );
   const showCancelMaintenance = Boolean(
     canOperateMaintenance &&
@@ -172,24 +174,6 @@ export function DatabaseStatusCard({ status, loading, error }: DatabaseStatusCar
       maintenanceActive &&
       (execution.canCancel || execution.cancelRequested)
   );
-  const handleStartMaintenance = async () => {
-    if (execution?.subscribeGapWarning) {
-      setConfirmingGap(true);
-      return;
-    }
-    const next = await maintenanceContext.runMaintenance?.();
-    if (
-      next?.execution?.subscribeGapWarning &&
-      !isDatabaseMaintenanceExecutionActive(next.execution)
-    ) {
-      setConfirmingGap(true);
-    }
-  };
-  const handleConfirmMaintenance = async () => {
-    setConfirmingGap(false);
-    await maintenanceContext.runMaintenance?.({ acknowledgeSubscribeGap: true });
-  };
-
   const checkpointMode = (() => {
     switch (checkpointModeRaw) {
       case 'passive':
@@ -442,13 +426,17 @@ export function DatabaseStatusCard({ status, loading, error }: DatabaseStatusCar
             <span className={styles.maintenanceError}>
               {t('database_maintenance.detail_disk_low')}
             </span>
-          ) : maintenanceBlockedLabel ? (
+          ) : maintenanceBlockedLabel &&
+            !(showSubscribeGapNotice && execution?.blockedReasonCode === 'subscribe_mode') ? (
             <span>{maintenanceBlockedLabel}</span>
+          ) : null}
+          {showSubscribeGapNotice ? (
+            <span>{t('database_maintenance.subscribe_gap_confirm_text')}</span>
           ) : null}
           {maintenanceLastErrorLabel ? (
             <span className={styles.maintenanceError}>{maintenanceLastErrorLabel}</span>
           ) : null}
-          {maintenanceActionErrorLabel && !confirmingGap ? (
+          {maintenanceActionErrorLabel ? (
             <span className={styles.maintenanceError}>{maintenanceActionErrorLabel}</span>
           ) : null}
           {showStartMaintenance || showCancelMaintenance ? (
@@ -460,7 +448,11 @@ export function DatabaseStatusCard({ status, loading, error }: DatabaseStatusCar
                   size="xs"
                   loading={maintenanceActionPending}
                   disabled={maintenanceActionPending}
-                  onClick={() => void handleStartMaintenance()}
+                  onClick={() =>
+                    void maintenanceContext.runMaintenance?.({
+                      acknowledgeSubscribeGap: Boolean(execution?.subscribeGapWarning),
+                    })
+                  }
                 >
                   {execution?.state === 'failed'
                     ? t('database_maintenance.action_retry')
@@ -480,32 +472,6 @@ export function DatabaseStatusCard({ status, loading, error }: DatabaseStatusCar
                     : t('database_maintenance.action_stop_remaining')}
                 </Button>
               ) : null}
-            </div>
-          ) : null}
-          {confirmingGap && !maintenanceActive && execution?.canStart ? (
-            <div className={styles.maintenanceConfirm}>
-              <span>{t('database_maintenance.subscribe_gap_confirm_text')}</span>
-              <div className={styles.maintenanceActions}>
-                <Button
-                  type="button"
-                  variant="primary"
-                  size="xs"
-                  loading={maintenanceActionPending}
-                  disabled={maintenanceActionPending}
-                  onClick={() => void handleConfirmMaintenance()}
-                >
-                  {t('database_maintenance.action_confirm_start')}
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  disabled={maintenanceActionPending}
-                  onClick={() => setConfirmingGap(false)}
-                >
-                  {t('database_maintenance.action_cancel')}
-                </Button>
-              </div>
             </div>
           ) : null}
           {!execution ||

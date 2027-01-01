@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -38,8 +39,10 @@ type stableReleaseSource interface {
 }
 // Keep hot updates within the CPA v8 floor qualified for this product release.
 var (
-	minimumSupportedCPAVersion = stableVersion{parts: [3]string{"8", "0", "55"}}
-	errUnsupportedCPAMajor     = errors.New("CPA hot updates require a v8 release >= 8.0.55")
+	minimumSupportedCPAVersion  = stableVersion{parts: [3]string{"8", "0", "55"}}
+	errUnsupportedCPAMajor      = errors.New("CPA hot updates require a v8 release >= 8.0.55")
+	cpaAssetBoilerplateMarkerRE = regexp.MustCompile(`(?i)<!--\s*cliproxyapi-linux-release-assets:(start|end)\s*-->`)
+	excessBlankLinesRE          = regexp.MustCompile(`\n{3,}`)
 )
 
 func parseSupportedUpdateVersion(version string) (stableVersion, error) {
@@ -200,7 +203,7 @@ func sanitizeReleaseNotes(raw string) string {
 		}
 		b.WriteRune(r)
 	}
-	cleaned := strings.TrimSpace(b.String())
+	cleaned := stripCPAReleaseNotesBoilerplate(b.String())
 	if len(cleaned) <= maxPersistedReleaseNotesBytes {
 		return cleaned
 	}
@@ -219,4 +222,46 @@ func sanitizeReleaseNotes(raw string) string {
 		return ""
 	}
 	return truncated + ellipsis
+}
+
+func stripCPAReleaseNotesBoilerplate(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	matches := cpaAssetBoilerplateMarkerRE.FindAllStringSubmatchIndex(raw, -1)
+	if len(matches) == 0 {
+		return strings.TrimSpace(raw)
+	}
+	var out strings.Builder
+	out.Grow(len(raw))
+	cursor := 0
+	pendingStartEnd := -1
+	for _, m := range matches {
+		mStart, mEnd := m[0], m[1]
+		kind := strings.ToLower(raw[m[2]:m[3]])
+		if kind == "start" {
+			if pendingStartEnd >= 0 {
+				out.WriteString(raw[pendingStartEnd:mStart])
+			} else {
+				out.WriteString(raw[cursor:mStart])
+			}
+			pendingStartEnd = mEnd
+			cursor = mStart
+			continue
+		}
+		if pendingStartEnd >= 0 {
+			pendingStartEnd = -1
+			cursor = mEnd
+			continue
+		}
+		out.WriteString(raw[cursor:mStart])
+		cursor = mEnd
+	}
+	if pendingStartEnd >= 0 {
+		out.WriteString(raw[pendingStartEnd:])
+	} else {
+		out.WriteString(raw[cursor:])
+	}
+	stripped := excessBlankLinesRE.ReplaceAllString(out.String(), "\n\n")
+	return strings.TrimSpace(stripped)
 }

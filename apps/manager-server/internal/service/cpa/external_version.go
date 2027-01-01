@@ -141,9 +141,8 @@ func (t *Transport) observeVersionAndUsage(ctx context.Context, managementKey st
 	if err != nil {
 		return "", UsageConfig{}, err
 	}
-	if isLegacyManagementFallbackStatus(response.StatusCode) {
-		// Only a CPA that predates the v8 configuration route answers 404/405 to
-		// it; that answer is retried on the legacy path once within the same
+	if CanFallbackToLegacyManagement(response) {
+		// Retry a possible legacy route once within the same
 		// five-second budget. Keep any External saved-credential gate held across
 		// the intermediate fallback response.
 		ObserveExternalResponseStatus(WithoutExternalHeaderRelease(probeCtx), response.StatusCode)

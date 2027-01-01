@@ -411,13 +411,7 @@ export function ManagerUpdatePage({
     scope: string;
     key: string;
   } | null>(null);
-  const [confirmingMaintenanceGap, setConfirmingMaintenanceGap] = useState(false);
   const [maintenanceDetailsOpen, setMaintenanceDetailsOpen] = useState(false);
-  const latestInlineMaintenanceRef = useRef({
-    scope: '',
-    key: '',
-    canControl: false,
-  });
   const connectionBase = connection?.base || '';
   const connectionKey = connection?.key || '';
   const hasConnection = Boolean(connectionBase && connectionKey);
@@ -3893,28 +3887,9 @@ export function ManagerUpdatePage({
     !slotCompleted && (cpampHasPrimaryUpdateCTA || cpaHasPrimaryUpdateCTA)
       ? 'secondary'
       : 'primary';
-  const inlineMaintenanceCanConfirm = Boolean(
-    maintenanceContext.canControl &&
-      !inlineMaintenanceActive &&
-      inlineMaintenanceExecution?.canStart &&
-      inlineMaintenanceExecution?.subscribeGapWarning
-  );
-  latestInlineMaintenanceRef.current = {
-    scope: connectionScope,
-    key: inlineMaintenanceKey,
-    canControl: Boolean(maintenanceContext.canControl),
-  };
-
   useEffect(() => {
-    setConfirmingMaintenanceGap(false);
     setMaintenanceDetailsOpen(false);
   }, [connectionScope, inlineMaintenanceKey, inlineMaintenanceActive]);
-
-  useEffect(() => {
-    if (!inlineMaintenanceCanConfirm) {
-      setConfirmingMaintenanceGap(false);
-    }
-  }, [inlineMaintenanceCanConfirm]);
   const hasCPAMPInset = Boolean(
     recoveryRequired ||
       showTrialRollbackBanner ||
@@ -4359,9 +4334,6 @@ export function ManagerUpdatePage({
                 );
                 const maintenanceActionPending = Boolean(maintenanceContext.actionPending);
                 const canControlMaintenance = Boolean(maintenanceContext.canControl);
-                const inlineMaintenanceConfirming = Boolean(
-                  confirmingMaintenanceGap && inlineMaintenanceCanConfirm
-                );
                 const diskSpaceLow = inlineMaintenanceExecution.diskSpaceOk === false;
                 const hasOfflineMaintenanceItems = Boolean(
                   offlineOnlyCount > 0 ||
@@ -4371,8 +4343,10 @@ export function ManagerUpdatePage({
                 const showMaintenanceStart = Boolean(
                   canControlMaintenance &&
                     inlineMaintenanceExecution.canStart &&
-                    !inlineMaintenanceActive &&
-                    !inlineMaintenanceConfirming
+                    !inlineMaintenanceActive
+                );
+                const showSubscribeGapNotice = Boolean(
+                  showMaintenanceStart && inlineMaintenanceExecution.subscribeGapWarning
                 );
                 const showMaintenanceCancel = Boolean(
                   canControlMaintenance &&
@@ -4387,7 +4361,6 @@ export function ManagerUpdatePage({
                   canControlMaintenance &&
                     !inlineMaintenanceActive &&
                     !inlineMaintenanceCompletedAfterUpdate &&
-                    !inlineMaintenanceConfirming &&
                     inlineMaintenance.required
                 );
                 const maintenanceStatusTone = inlineMaintenanceCompletedAfterUpdate
@@ -4407,34 +4380,7 @@ export function ManagerUpdatePage({
                       defaultValue: maintenanceStatusKey,
                     })
                   : '';
-                const handleStartInlineMaintenance = async () => {
-                  if (inlineMaintenanceExecution.subscribeGapWarning) {
-                    setConfirmingMaintenanceGap(true);
-                    return;
-                  }
-                  const startScope = connectionScope;
-                  const startKey = inlineMaintenanceKey;
-                  const next = await maintenanceContext.runMaintenance?.();
-                  const nextExecution = next?.execution;
-                  const sameOperation =
-                    latestInlineMaintenanceRef.current.scope === startScope &&
-                    latestInlineMaintenanceRef.current.key === startKey &&
-                    latestInlineMaintenanceRef.current.canControl;
-                  if (
-                    sameOperation &&
-                    nextExecution?.canStart &&
-                    nextExecution.subscribeGapWarning &&
-                    !isDatabaseMaintenanceExecutionActive(nextExecution)
-                  ) {
-                    setConfirmingMaintenanceGap(true);
-                  }
-                };
-                const handleConfirmInlineMaintenance = async () => {
-                  setConfirmingMaintenanceGap(false);
-                  await maintenanceContext.runMaintenance?.({ acknowledgeSubscribeGap: true });
-                };
                 const handleLaterInlineMaintenance = () => {
-                  setConfirmingMaintenanceGap(false);
                   setMaintenanceDetailsOpen(false);
                   setDismissedMaintenanceState({
                     scope: connectionScope,
@@ -4508,10 +4454,19 @@ export function ManagerUpdatePage({
                               ? `${progressCopy}${stepCopy ? ` · ${stepCopy}` : ''}`
                               : idleCopy}
                         </p>
+                        {showSubscribeGapNotice ? (
+                          <p className={styles.inlineMaintenanceNote}>
+                            {t('database_maintenance.subscribe_gap_confirm_text')}
+                          </p>
+                        ) : null}
                         {!inlineMaintenanceActive &&
                         !inlineMaintenanceCompletedAfterUpdate &&
-                        !inlineMaintenanceConfirming &&
-                        (diskSpaceLow || blockedLabel) ? (
+                        (diskSpaceLow ||
+                          (blockedLabel &&
+                            !(
+                              showSubscribeGapNotice &&
+                              inlineMaintenanceExecution.blockedReasonCode === 'subscribe_mode'
+                            ))) ? (
                           <p
                             className={
                               diskSpaceLow
@@ -4524,7 +4479,7 @@ export function ManagerUpdatePage({
                               : blockedLabel}
                           </p>
                         ) : null}
-                        {actionErrorLabel && !inlineMaintenanceConfirming ? (
+                        {actionErrorLabel ? (
                           <p className={styles.inlineMaintenanceError} role="alert">
                             {actionErrorLabel}
                           </p>
@@ -4598,7 +4553,13 @@ export function ManagerUpdatePage({
                             size="sm"
                             loading={maintenanceActionPending}
                             disabled={maintenanceActionPending}
-                            onClick={() => void handleStartInlineMaintenance()}
+                            onClick={() =>
+                              void maintenanceContext.runMaintenance?.({
+                                acknowledgeSubscribeGap: Boolean(
+                                  inlineMaintenanceExecution.subscribeGapWarning
+                                ),
+                              })
+                            }
                           >
                             {inlineMaintenanceExecution.state === 'failed'
                               ? t('database_maintenance.action_retry')
@@ -4607,39 +4568,6 @@ export function ManagerUpdatePage({
                         ) : null}
                       </div>
                     </div>
-                    {inlineMaintenanceConfirming ? (
-                      <div
-                        className={styles.inlineMaintenanceConfirm}
-                        role="region"
-                        aria-label={t('database_maintenance.update_handoff_title')}
-                        aria-live="polite"
-                      >
-                        <p className={styles.inlineMaintenanceConfirmText}>
-                          {t('database_maintenance.subscribe_gap_confirm_text')}
-                        </p>
-                        <div className={styles.inlineMaintenanceActions}>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            disabled={maintenanceActionPending}
-                            onClick={() => setConfirmingMaintenanceGap(false)}
-                          >
-                            {t('database_maintenance.action_cancel')}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="primary"
-                            size="sm"
-                            loading={maintenanceActionPending}
-                            disabled={maintenanceActionPending}
-                            onClick={() => void handleConfirmInlineMaintenance()}
-                          >
-                            {t('database_maintenance.action_confirm_start')}
-                          </Button>
-                        </div>
-                      </div>
-                    ) : null}
                     {showMaintenanceDetailsToggle && maintenanceDetailsOpen ? (
                       <div className={styles.inlineMaintenanceDetails}>
                         <dl className={styles.inlineMaintenanceMetaList}>
@@ -4676,7 +4604,7 @@ export function ManagerUpdatePage({
                             </div>
                           ) : blockedLabel &&
                             !(
-                              inlineMaintenanceConfirming &&
+                              showSubscribeGapNotice &&
                               inlineMaintenanceExecution.blockedReasonCode === 'subscribe_mode'
                             ) ? (
                             <div className={styles.inlineMaintenanceMetaItem}>

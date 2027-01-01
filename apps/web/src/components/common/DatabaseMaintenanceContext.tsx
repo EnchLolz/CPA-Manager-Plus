@@ -206,8 +206,9 @@ export function DatabaseMaintenanceProvider({ children }: { children: ReactNode 
 
   const setBannerCollapsed = useCallback(
     (collapsed: boolean) => {
-      if (!scope) return;
+      if (!scope || scopeRef.current !== scope) return;
       setSnapshot((previous) => {
+        if (scopeRef.current !== scope) return previous;
         const base = previous?.scope === scope ? previous : emptySnapshot(scope);
         if (base.bannerCollapsed === collapsed) return base;
         return { ...base, bannerCollapsed: collapsed };

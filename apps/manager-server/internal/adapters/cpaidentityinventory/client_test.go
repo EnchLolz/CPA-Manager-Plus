@@ -875,3 +875,25 @@ func TestNewNilClientsUseBoundedRedirectRefusingHTTPClient(t *testing.T) {
 		t.Fatalf("CheckRedirect() = %v, want ErrUseLastResponse", err)
 	}
 }
+
+func TestRetiredV0APIKeysOmittedLeafKeepsVersionAcrossConfigProbe(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch r.URL.Path {
+		case apiKeysV8Path:
+			w.Header().Set("X-CPA-Version", "8.2.0")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"not_found"}`)
+		case configV8Path:
+			http.NotFound(w, r)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer upstream.Close()
+	_, err := New(upstream.Client(), nil).FetchAPIKeys(context.Background(), upstream.URL, "test-key")
+	if err == nil || calls.Load() != 2 {
+		t.Fatalf("calls = %d, error = %v", calls.Load(), err)
+	}
+}

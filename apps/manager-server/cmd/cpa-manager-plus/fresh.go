@@ -1716,6 +1716,8 @@ func (a *freshApplication) executeStrategy(w http.ResponseWriter, r *http.Reques
 			writeFreshStrategyError(w, preflightErr)
 			return
 		}
+		// Probe and persist the same canonical target that the Host permit covers.
+		request.BaseURL = externalBaseURL
 		// Non-secret request identifier, never a credential or authorization.
 		if !validFreshExternalAttemptID(request.AttemptID) {
 			w.WriteHeader(http.StatusBadRequest)

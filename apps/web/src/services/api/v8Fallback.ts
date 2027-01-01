@@ -198,6 +198,16 @@ const parseCpaMajorVersion = (error: unknown): number | undefined => {
   return Number.isFinite(major) ? major : undefined;
 };
 
+// Only an explicit CPA version identifies a server that removed built-in v0 routes.
+// A proxy's own version or an absent header is not sufficient.
+export const hasRetiredV0Management = (error: unknown): boolean => {
+  const version = readHeaderFromContainer(readErrorHeaders(error), ['x-cpa-version']);
+  const match = version?.match(/^v?(\d+)\.(\d+)(?:\.|$)/i);
+  if (!match) return false;
+  const major = Number(match[1]);
+  return major > 8 || (major === 8 && Number(match[2]) >= 2);
+};
+
 export const hasExplicitLegacyCpaVersionHeader = (error: unknown): boolean => {
   const major = parseCpaMajorVersion(error);
   return major !== undefined && major < 8;
@@ -293,6 +303,7 @@ export const isSafeV8FallbackError = (
   options?: V8FallbackClassificationOptions
 ): boolean => {
   const status = readHttpStatus(error);
+  if (hasRetiredV0Management(error)) return false;
   if (status === 405) return true;
   if (status !== 404) return false;
   if (options?.isConfigLeaf && isOmittedV8ConfigLeafError(error)) {

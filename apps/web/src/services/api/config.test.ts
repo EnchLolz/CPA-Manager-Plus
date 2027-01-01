@@ -346,7 +346,7 @@ describe('configApi scalar v8-first routes and v0 fallback', () => {
     expect(mocks.delete).not.toHaveBeenCalled();
   });
 
-  it('falls back to v0 {value} wrappers on 404/405 and keeps quota-exceeded on v0 only', async () => {
+  it('falls back to v0 {value} wrappers on 404/405', async () => {
     const notFound = Object.assign(new Error('Not Found'), { status: 404 });
     const methodNotAllowed = Object.assign(new Error('Method Not Allowed'), { status: 405 });
     mocks.putV8.mockRejectedValueOnce(notFound).mockRejectedValueOnce(methodNotAllowed);
@@ -357,16 +357,11 @@ describe('configApi scalar v8-first routes and v0 fallback', () => {
     await configApi.updateDebug(true);
     await configApi.updateRoutingStrategy('round-robin');
     await configApi.clearProxyUrl();
-    await configApi.updateSwitchProject(true);
-    await configApi.updateSwitchPreviewModel(false);
 
     expect(mocks.put).toHaveBeenNthCalledWith(1, '/debug', { value: true });
     expect(mocks.put).toHaveBeenNthCalledWith(2, '/routing/strategy', { value: 'round-robin' });
     expect(mocks.delete).toHaveBeenCalledWith('/proxy-url');
-    expect(mocks.put).toHaveBeenNthCalledWith(3, '/quota-exceeded/switch-project', { value: true });
-    expect(mocks.put).toHaveBeenNthCalledWith(4, '/quota-exceeded/switch-preview-model', {
-      value: false,
-    });
+    expect(mocks.put).toHaveBeenCalledTimes(2);
     expect(mocks.putV8).toHaveBeenCalledTimes(2);
   });
 

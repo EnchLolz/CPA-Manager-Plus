@@ -19,6 +19,38 @@ const TRAILING_UPGRADE_NOTE_SPLIT_RE =
   /^(.+)(?:。\s*|\.\s+)((?:支持从|可直接从|Supports direct|Supports in-app).*)$/i;
 const SEMICOLON_CLAUSE_SEPARATOR_RE = /；|;\s+/;
 const SEMICOLON_SPLIT_RE = /[；;]\s*/;
+const CPA_ASSET_MARKER_RE = /<!--\s*cliproxyapi-linux-release-assets:(start|end)\s*-->/gi;
+
+export function stripCPAReleaseNotesBoilerplate(raw: string): string {
+  if (!raw) return '';
+  const normalized = raw.replace(/\r\n?/g, '\n');
+  const matcher = new RegExp(CPA_ASSET_MARKER_RE.source, CPA_ASSET_MARKER_RE.flags);
+  const parts: string[] = [];
+  let cursor = 0;
+  let pendingStartEnd = -1;
+
+  for (let match = matcher.exec(normalized); match !== null; match = matcher.exec(normalized)) {
+    const mStart = match.index;
+    const mEnd = mStart + match[0].length;
+    const kind = (match[1] ?? '').toLowerCase();
+    if (kind === 'start') {
+      parts.push(normalized.slice(pendingStartEnd >= 0 ? pendingStartEnd : cursor, mStart));
+      pendingStartEnd = mEnd;
+      cursor = mStart;
+      continue;
+    }
+    if (pendingStartEnd >= 0) {
+      pendingStartEnd = -1;
+      cursor = mEnd;
+      continue;
+    }
+    parts.push(normalized.slice(cursor, mStart));
+    cursor = mEnd;
+  }
+
+  parts.push(normalized.slice(pendingStartEnd >= 0 ? pendingStartEnd : cursor));
+  return parts.join('').replace(/\n{3,}/g, '\n\n').trim();
+}
 
 function pushTextToken(tokens: ReleaseInlineToken[], text: string): void {
   if (!text) return;

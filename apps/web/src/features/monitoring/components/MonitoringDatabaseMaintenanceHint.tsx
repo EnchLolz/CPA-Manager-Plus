@@ -9,6 +9,7 @@ interface MonitoringDatabaseMaintenanceHintProps {
   maintenanceActive?: boolean;
   canStart?: boolean;
   actionPending?: boolean;
+  subscribeGapWarning?: boolean;
   onStart?: () => void;
   onShowDetails?: () => void;
 }
@@ -20,6 +21,7 @@ export function MonitoringDatabaseMaintenanceHint({
   maintenanceActive = false,
   canStart = false,
   actionPending = false,
+  subscribeGapWarning = false,
   onStart,
   onShowDetails,
 }: MonitoringDatabaseMaintenanceHintProps) {
@@ -33,6 +35,9 @@ export function MonitoringDatabaseMaintenanceHint({
         <strong>{t('monitoring.database_maintenance_hint_title')}</strong>
         <span>{t('monitoring.database_maintenance_hint_body')}</span>
         {longRange ? <span>{t('monitoring.database_maintenance_long_range_hint')}</span> : null}
+        {canStart && onStart && subscribeGapWarning ? (
+          <span>{t('database_maintenance.subscribe_gap_confirm_text')}</span>
+        ) : null}
       </div>
       {canStart || onShowDetails ? (
         <div className={styles.databaseMaintenanceHintActions}>

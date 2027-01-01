@@ -39,7 +39,7 @@ import {
 } from './cpaUpdateApi';
 import type { CPAUpdateIntent, CPAUpdateRecordSnapshot } from './cpaUpdateIntentStorage';
 import { ReleaseNotesContent } from './ManagerUpdateDrawer';
-import { formatReleaseContent } from './releaseNotesFormatter';
+import { formatReleaseContent, stripCPAReleaseNotesBoilerplate } from './releaseNotesFormatter';
 import type { CPAUpdateFlow } from './useCPAUpdateFlow';
 import styles from './ManagerUpdatePage.module.scss';
 
@@ -465,7 +465,10 @@ export function CPAUpdateCard({
     transitionTarget && status?.target_version && transitionTarget === status.target_version
   );
   const releaseNotesBlocks = useMemo(
-    () => formatReleaseContent(targetMatchesDiscovery ? (status?.release_notes ?? '') : ''),
+    () =>
+      formatReleaseContent(
+        targetMatchesDiscovery ? stripCPAReleaseNotesBoilerplate(status?.release_notes ?? '') : ''
+      ),
     [status?.release_notes, targetMatchesDiscovery]
   );
   const publishedDate =
@@ -853,30 +856,29 @@ export function CPAUpdateCard({
                       </strong>
                     </div>
                     <p className={styles.calloutDesc}>{t('cpa_updates.callout_available_hint')}</p>
-                    {releaseNotesBlocks.length === 0 &&
-                      (canOpenReleaseDrawer ? (
-                        <div>
-                          <button
-                            type="button"
-                            className={styles.inlineTextButton}
-                            onClick={() => setReleaseDrawerTarget(transitionTarget)}
-                          >
-                            {t('manager_updates.open_release_drawer')}
-                          </button>
-                        </div>
-                      ) : hasReleaseTarget ? (
-                        <div>
-                          <a
-                            className={styles.secondaryLink}
-                            href={CPA_RELEASES_URL}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            {t('cpa_updates.official_releases')}
-                            <IconExternalLink size={12} aria-hidden="true" />
-                          </a>
-                        </div>
-                      ) : null)}
+                    {canOpenReleaseDrawer ? (
+                      <div>
+                        <button
+                          type="button"
+                          className={styles.inlineTextButton}
+                          onClick={() => setReleaseDrawerTarget(transitionTarget)}
+                        >
+                          {t('manager_updates.open_release_drawer')}
+                        </button>
+                      </div>
+                    ) : hasReleaseTarget ? (
+                      <div>
+                        <a
+                          className={styles.secondaryLink}
+                          href={CPA_RELEASES_URL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {t('cpa_updates.official_releases')}
+                          <IconExternalLink size={12} aria-hidden="true" />
+                        </a>
+                      </div>
+                    ) : null}
                   </div>
                   <div className={styles.calloutActions}>
                     <SegmentedTabs
@@ -910,21 +912,6 @@ export function CPAUpdateCard({
                     </Button>
                   </div>
                 </div>
-                {releaseNotesBlocks.length > 0 && (
-                  <div className={styles.calloutSummaryCard}>
-                    <ReleaseNotesContent blocks={releaseNotesBlocks} compact maxListItems={3} />
-                    <div className={styles.calloutSummaryFooter}>
-                      <button
-                        type="button"
-                        className={styles.inlineTextButton}
-                        onClick={() => setReleaseDrawerTarget(transitionTarget)}
-                      >
-                        {t('manager_updates.open_release_drawer')}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
                 {sourceMode === 'cdn' && (
                   <div className={styles.calloutSourceFields}>
                     <div className={styles.presetChips}>
