@@ -8,6 +8,8 @@ import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { LogsPage } from './LogsPage';
 
 const mocks = vi.hoisted(() => ({
+  tab: 'errors',
+  fetchLogs: vi.fn(),
   fetchErrorLogs: vi.fn(),
   downloadErrorLog: vi.fn(),
   config: { requestLog: true, loggingToFile: true },
@@ -18,7 +20,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 vi.mock('react-router-dom', () => ({
-  useSearchParams: () => [new URLSearchParams('tab=errors'), vi.fn()],
+  useSearchParams: () => [new URLSearchParams({ tab: mocks.tab }), vi.fn()],
 }));
 
 vi.mock('@/stores', () => ({
@@ -37,7 +39,7 @@ vi.mock('@/services/api/logs', () => ({
   logsApi: {
     fetchErrorLogs: mocks.fetchErrorLogs,
     downloadErrorLog: mocks.downloadErrorLog,
-    fetchLogs: vi.fn(),
+    fetchLogs: mocks.fetchLogs,
   },
 }));
 
@@ -52,7 +54,14 @@ vi.mock('@/components/ui/Modal', () => ({
     title?: ReactNode;
     footer?: ReactNode;
     children?: ReactNode;
-  }) => (open ? <div data-testid="mock-modal">{title}{children}{footer}</div> : null),
+  }) =>
+    open ? (
+      <div data-testid="mock-modal">
+        {title}
+        {children}
+        {footer}
+      </div>
+    ) : null,
 }));
 
 vi.mock('@/hooks/useLocalStorage', async () => {
@@ -99,6 +108,7 @@ const createDeferred = <T,>() => {
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  mocks.tab = 'errors';
   mocks.config.requestLog = true;
   mocks.config.loggingToFile = true;
 });
@@ -107,6 +117,29 @@ afterEach(async () => {
   if (renderer) await act(async () => renderer?.unmount());
   renderer = undefined;
   vi.clearAllMocks();
+});
+
+it('hides both management namespaces behind a proxy and restores them on toggle', async () => {
+  mocks.tab = 'logs';
+  mocks.fetchLogs.mockResolvedValue({
+    lines: [
+      'GET /edge/v0/management/config',
+      'GET /edge/v8/management/credentials',
+      'POST /v1/chat/completions',
+    ],
+  });
+  await act(async () => {
+    renderer = create(<LogsPage />);
+  });
+  expect(pageText()).toContain('/v1/chat/completions');
+  expect(pageText()).not.toContain('/edge/v0/');
+  expect(pageText()).not.toContain('/edge/v8/');
+  const toggle = renderer!.root
+    .findAllByType(ToggleSwitch)
+    .find((item) => item.props.label?.props?.children?.includes('logs.hide_management_logs'));
+  await act(async () => toggle!.props.onChange(false));
+  expect(pageText()).toContain('/edge/v0/');
+  expect(pageText()).toContain('/edge/v8/');
 });
 
 describe('LogsPage error log listing', () => {
@@ -203,7 +236,9 @@ describe('LogsPage error log listing', () => {
     expect(mocks.downloadErrorLog).toHaveBeenCalledWith('error-second.log');
 
     await act(async () => {
-      secondResp.resolve({ data: new Blob(['second file diagnostic payload'], { type: 'text/plain' }) });
+      secondResp.resolve({
+        data: new Blob(['second file diagnostic payload'], { type: 'text/plain' }),
+      });
     });
     expect(pageText()).toContain('second file diagnostic payload');
 
@@ -231,7 +266,11 @@ describe('LogsPage error log listing', () => {
     expect(footer.props.pageSize).toBe(20);
     expect(footer.props.totalPages).toBe(2);
     expect(
-      tree.root.findAll((node) => node.type === 'button' && String(node.props['data-testid'] ?? '').startsWith('error-log-view-'))
+      tree.root.findAll(
+        (node) =>
+          node.type === 'button' &&
+          String(node.props['data-testid'] ?? '').startsWith('error-log-view-')
+      )
     ).toHaveLength(20);
 
     await act(async () => {
@@ -241,7 +280,11 @@ describe('LogsPage error log listing', () => {
     expect(updatedFooter.props.pageSize).toBe(50);
     expect(updatedFooter.props.totalPages).toBe(1);
     expect(
-      tree.root.findAll((node) => node.type === 'button' && String(node.props['data-testid'] ?? '').startsWith('error-log-view-'))
+      tree.root.findAll(
+        (node) =>
+          node.type === 'button' &&
+          String(node.props['data-testid'] ?? '').startsWith('error-log-view-')
+      )
     ).toHaveLength(25);
 
     await act(async () => {
@@ -259,8 +302,8 @@ describe('LogsPage error log listing', () => {
       tree.root.findByType(ToggleSwitch).props.onChange(false);
     });
 
-    const previewAfter = tree.root.findByProps({ 'data-testid': 'error-log-preview-content' })
-      .props.className;
+    const previewAfter = tree.root.findByProps({ 'data-testid': 'error-log-preview-content' }).props
+      .className;
     expect(tree.root.findByType(ToggleSwitch).props.checked).toBe(false);
     expect(previewAfter).not.toBe(previewBefore);
   });
