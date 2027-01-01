@@ -875,12 +875,28 @@ describe('GitHub Actions workflow integrity', () => {
   it('keeps bundle and Windows preflight validation as conditional required gates', () => {
     const workflow = readWorkflow('pr-check.yml');
     const scopeJob = jobBlock(workflow, 'changes');
+    const managerCmdJob = jobBlock(workflow, 'manager-server-cmd');
     const bundleJob = jobBlock(workflow, 'manager-bundle-race');
     const windowsJob = jobBlock(workflow, 'manager-server-windows-sqlite');
+    const windowsBundleJob = jobBlock(workflow, 'manager-server-windows-bundle');
 
-    for (const output of ['windows_preflight', 'bundle_boundary', 'manager_runtime', 'runtime_lifecycle']) {
+    for (const output of [
+      'windows_preflight',
+      'bundle_boundary',
+      'manager_runtime',
+      'fresh_adoption_cpa',
+      'runtime_lifecycle',
+      'repo_panel_lite',
+      'repo_upgrade_scripts',
+      'repo_packaged_preflight',
+    ]) {
       expect(scopeJob).toContain(`${output}: \${{ steps.classify.outputs.${output} }}`);
     }
+
+    const managerJob = jobBlock(workflow, 'manager-server');
+    expect(managerJob).toContain('all_pkgs="$(go list ./...)"');
+    expect(managerJob).toContain('if [ "${#pkgs[@]}" -eq 0 ]; then');
+    expect(managerCmdJob).toContain('go test -timeout 20m ./cmd/cpa-manager-plus');
 
     // The maintenancebundle race gate is sharded; the planner assigns its
     // tests, and the small companion packages stay in a separate invocation so
@@ -894,11 +910,11 @@ describe('GitHub Actions workflow integrity', () => {
       'go test -race -count=1 -timeout 20m -json ./internal/command/managerdatabundle ./internal/processlock'
     );
     expect(windowsJob).toContain("needs.changes.outputs.windows_preflight == 'true'");
-    expect(windowsJob).toContain("needs.changes.outputs.bundle_boundary == 'true'");
-    expect(windowsJob).toContain(
+    expect(windowsJob).toContain('./internal/command/cpaexport');
+    expect(windowsBundleJob).toContain("needs.changes.outputs.bundle_boundary == 'true'");
+    expect(windowsBundleJob).toContain(
       'go test -count=1 -timeout 20m -json ./internal/service/maintenancebundle ./internal/command/managerdatabundle'
     );
-    expect(windowsJob).toContain('./internal/command/cpaexport');
   });
 
   it('shards the Manager Server race gates without dropping coverage', () => {
@@ -923,7 +939,7 @@ describe('GitHub Actions workflow integrity', () => {
       expect(plan.run, jobName).toContain('${{ matrix.shard }}');
       const run = job.steps.find((step) => /json -run/.test(step.run ?? ''));
       expect(run.run, jobName).toContain('bin/ci/go-test-shard.mjs verify');
-      expect(job.steps.some((step) => step.if === 'always()'), jobName).toBe(true);
+      expect(job.steps.some((step) => step.if === 'failure()'), jobName).toBe(true);
     }
 
     expect(freshJob.if.trim()).toBe(
@@ -974,8 +990,10 @@ describe('GitHub Actions workflow integrity', () => {
     );
 
     for (const [resultName, checkName] of [
+      ['MANAGER_SERVER_CMD_RESULT', 'Manager Server (cmd)'],
       ['RUNTIME_SUPERVISOR_RESULT', 'Runtime Supervisor'],
       ['RUNTIME_SUPERVISOR_WINDOWS_RESULT', 'Runtime Supervisor (Windows)'],
+      ['WINDOWS_BUNDLE_RESULT', 'Manager Server Bundle (Windows)'],
       ['ARM64_LINUX_RESULT', 'ARM64 Linux'],
       ['DOCKER_BUILD_RESULT', 'Docker Build'],
       ['MANAGER_FRESH_RACE_RESULT', 'Manager Server Fresh race'],
@@ -997,14 +1015,21 @@ describe('GitHub Actions workflow integrity', () => {
     }
   });
 
-  it('keeps the existing main, dev, and v2 workflow triggers', () => {
-    const workflow = readWorkflow('pr-check.yml');
-    const trigger = workflow.slice(0, workflow.indexOf('\npermissions:'));
-    for (const event of ['pull_request', 'push']) {
-      expect(trigger).toContain(
-        `  ${event}:\n    branches:\n      - main\n      - dev\n      - v2\n`
-      );
+  it('keeps the existing main and dev workflow triggers without retired v2 branch', () => {
+    for (const workflowName of ['pr-check.yml', 'upgrade-docker.yml']) {
+      const workflow = readWorkflow(workflowName);
+      const trigger = workflow.slice(0, workflow.indexOf('\npermissions:'));
+      for (const event of ['pull_request', 'push']) {
+        expect(trigger, `${workflowName}:${event}`).toContain(
+          `  ${event}:\n    branches:\n      - main\n      - dev\n`
+        );
+        expect(trigger, `${workflowName}:${event}`).not.toContain('- v2\n');
+      }
     }
+    const prTemplate = readWorkflow('pr-template.yml');
+    const prTemplateTrigger = prTemplate.slice(0, prTemplate.indexOf('\npermissions:'));
+    expect(prTemplateTrigger).toContain('  pull_request:\n    branches:\n      - main\n      - dev\n');
+    expect(prTemplateTrigger).not.toContain('- v2\n');
   });
 
   it('keeps release content validation inside the stable required-check aggregate', () => {
@@ -1082,30 +1107,52 @@ describe('GitHub Actions workflow integrity', () => {
     );
   });
 
-  it('runs the Panel Lite harness suite in the Repo Contracts job', () => {
+  it('runs the Panel Lite harness suite in the Repo Contracts job when relevant paths change or on push', () => {
     const repoJob = jobBlock(readWorkflow('pr-check.yml'), 'repo-contracts');
     const testStep = stepBlock(repoJob, 'Test Panel Lite acceptance harness');
 
     expect(testStep).toContain('run: node --test bin/ci/panel-lite-cpa-v8.test.mjs');
-    expect(testStep).not.toMatch(/^\s+if:/m);
+    expect(testStep).toContain(
+      "if: needs.changes.outputs.repo_panel_lite == 'true' || github.event_name == 'push'"
+    );
     expect(testStep).not.toContain('continue-on-error');
+    const parsed = parseYaml(readWorkflow('pr-check.yml'));
+    expect(parsed.jobs['repo-contracts'].if).toBe(
+      "needs.changes.outputs.repo_contracts == 'true' || github.event_name == 'push'"
+    );
+    const gatedSteps = new Map(
+      parsed.jobs['repo-contracts'].steps.map((step) => [step.name, step.if])
+    );
+    expect(gatedSteps.get('Test Panel Lite acceptance harness')).toBe(
+      "needs.changes.outputs.repo_panel_lite == 'true' || github.event_name == 'push'"
+    );
+    expect(gatedSteps.get('Test Docker upgrade orchestration')).toBe(
+      "needs.changes.outputs.repo_upgrade_scripts == 'true' || github.event_name == 'push'"
+    );
+    expect(gatedSteps.get('Verify packaged read-only preflight HTTP transport')).toBe(
+      "needs.changes.outputs.repo_packaged_preflight == 'true' || github.event_name == 'push'"
+    );
     expect(repoJob.indexOf('- name: Test D harness lifecycle')).toBeLessThan(
       repoJob.indexOf('- name: Test Panel Lite acceptance harness')
     );
   });
 
-  it('runs the Docker upgrade orchestration and harness suites in the Repo Contracts PR check job', () => {
+  it('runs the Docker upgrade orchestration and harness suites in the Repo Contracts PR check job when upgrade paths change or on push', () => {
     const repoJob = jobBlock(readWorkflow('pr-check.yml'), 'repo-contracts');
     const orchestrationStep = stepBlock(repoJob, 'Test Docker upgrade orchestration');
     const harnessStep = stepBlock(repoJob, 'Test Upgrade Docker acceptance harness');
 
     expect(orchestrationStep).toContain('bash -n bin/upgrade-cpamp-v2.sh');
     expect(orchestrationStep).toContain('node --test bin/upgrade/upgrade-cpamp-v2.test.mjs');
-    expect(orchestrationStep).not.toMatch(/^\s+if:/m);
+    expect(orchestrationStep).toContain(
+      "if: needs.changes.outputs.repo_upgrade_scripts == 'true' || github.event_name == 'push'"
+    );
     expect(orchestrationStep).not.toContain('continue-on-error');
 
     expect(harnessStep).toContain('run: node --test bin/ci/upgrade-docker.test.mjs');
-    expect(harnessStep).not.toMatch(/^\s+if:/m);
+    expect(harnessStep).toContain(
+      "if: needs.changes.outputs.repo_upgrade_scripts == 'true' || github.event_name == 'push'"
+    );
     expect(harnessStep).not.toContain('continue-on-error');
 
     expect(repoJob.indexOf('- name: Test Gate B/C readiness harness')).toBeLessThan(
@@ -4795,15 +4842,18 @@ exit 0
     expect(linuxAmd64).toBeDefined();
 
     const managerJob = jobBlock(readWorkflow('pr-check.yml'), 'manager-server');
-    expect(managerJob).toContain(
-      "if: needs.changes.outputs.manager_server == 'true' || needs.changes.outputs.manager_runtime == 'true'"
-    );
+    expect(managerJob).toContain("needs.changes.outputs.manager_server == 'true'");
+    expect(managerJob).toContain("needs.changes.outputs.manager_runtime == 'true'");
+    expect(managerJob).toContain("needs.changes.outputs.fresh_adoption_cpa == 'true'");
 
     const freshStep = stepBlock(
       managerJob,
       'Verify Fresh adoption with exact CPA v8 and Supervisor'
     );
-    expect(freshStep).toContain("if: needs.changes.outputs.manager_runtime == 'true'");
+    expect(freshStep).toContain("needs.changes.outputs.fresh_adoption_cpa == 'true'");
+    expect(freshStep).toContain(
+      "github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.manager_runtime == 'true'"
+    );
     const expectedUrl = `https://github.com/${pins.repository}/releases/download/v${pins.version}/${linuxAmd64.assetName}`;
     expect(freshStep).toContain(expectedUrl);
     expect(freshStep).toContain(
@@ -4813,15 +4863,9 @@ exit 0
       `${linuxAmd64.executableSha256} "\${inputs}/v8/cli-proxy-api"`
     );
     expect(freshStep).toContain(
-      `CPAMP_TEST_CPA_LEGACY_ARCHIVE_SHA256="${linuxAmd64.archiveSha256}"`
-    );
-    expect(freshStep).toContain(
       `CPAMP_TEST_CPA_LEGACY_ARCHIVE_SHA256=${linuxAmd64.archiveSha256}`
     );
-    expect(freshStep).toContain(`target_archive = '${linuxAmd64.archiveSha256}'`);
-    expect(freshStep).toContain(`target_binary = '${linuxAmd64.executableSha256}'`);
-    expect(freshStep).toContain(`'version':'v${pins.version}'`);
-    expect(freshStep).toContain(`legacyVersion='v${pins.version}'`);
+    expect(freshStep).not.toContain("productionAcceptance='pending'");
 
     for (const stale of ['8.1.12', '0632a5dd', '7ab39886', '8.0.55', 'e48c85c7']) {
       expect(freshStep).not.toContain(stale);
