@@ -6552,6 +6552,7 @@
     "clear_login_confirm": "確認清理本地登入資訊並登出？"
   },
   "notification": {
+    "channels_unavailable": "渠道資訊暫時無法使用",
     "debug_updated": "除錯設定已更新",
     "proxy_updated": "代理設定已更新",
     "proxy_cleared": "代理設定已清空",

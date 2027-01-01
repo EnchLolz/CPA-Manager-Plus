@@ -357,7 +357,7 @@ function DashboardPageContent({
       errorLogsLoadedRef.current = healthSnapshot.data.errorLogsLoaded;
       managerCpaBaseRef.current = healthSnapshot.data.managerCpaBase;
       displayMetaRef.current = healthSnapshot.data.displayMeta;
-      channelsSnapshotLoadedRef.current = healthSnapshot.data.displayMeta.channels.length > 0;
+      channelsSnapshotLoadedRef.current = true;
       setCollectorStatus(healthSnapshot.data.collectorStatus);
       setCollectorError('');
       setCollectorLoading(false);
@@ -774,7 +774,7 @@ function DashboardPageContent({
       }
       if (displayMetaRef.current !== cachedHealth.data.displayMeta) {
         displayMetaRef.current = cachedHealth.data.displayMeta;
-        channelsSnapshotLoadedRef.current = cachedHealth.data.displayMeta.channels.length > 0;
+        channelsSnapshotLoadedRef.current = true;
         setDisplayMeta(cachedHealth.data.displayMeta);
       }
       setCollectorError('');
@@ -841,7 +841,7 @@ function DashboardPageContent({
 
     const metaRefreshFailed =
       metaResult.status === 'rejected' ||
-      (metaResult.status === 'fulfilled' && Boolean(metaResult.value.error));
+      !metaResult.value.authFilesLoaded;
 
     const nextManagerCpaBase =
       managerConfigResult.status === 'fulfilled'
@@ -855,7 +855,7 @@ function DashboardPageContent({
       [managerConfigResult, aliasesResult].some((result) => result.status === 'rejected') ||
         metaRefreshFailed
         ? t('notification.refresh_failed')
-        : ''
+        : metaResult.value.error
     );
 
     const nextChannels =

@@ -6553,6 +6553,7 @@
     "clear_login_confirm": "Clear local login data and sign out now?"
   },
   "notification": {
+    "channels_unavailable": "Channel information is temporarily unavailable.",
     "debug_updated": "Debug settings updated",
     "proxy_updated": "Proxy settings updated",
     "proxy_cleared": "Proxy settings cleared",

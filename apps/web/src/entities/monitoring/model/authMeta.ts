@@ -23,16 +23,16 @@ export const normalizeOpenAIChannel = (
     authIndices.add(providerAuthIndex);
   }
 
-  const apiKeyEntries = Array.isArray(value['api-key-entries']) ? value['api-key-entries'] : [];
-  apiKeyEntries.forEach((entry) => {
-    if (!isRecord(entry)) return;
-    const authIndex = normalizeAuthIndex(
-      entry['auth-index'] ?? entry.authIndex ?? entry['auth_index']
-    );
-    if (authIndex) {
-      authIndices.add(authIndex);
+  for (const entries of [value.keys, value['api-key-entries'], value.apiKeyEntries]) {
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (!isRecord(entry)) continue;
+      const authIndex = normalizeAuthIndex(
+        entry['auth-index'] ?? entry.authIndex ?? entry['auth_index']
+      );
+      if (authIndex) authIndices.add(authIndex);
     }
-  });
+  }
 
   const modelNames = Array.isArray(value.models)
     ? value.models
