@@ -9,7 +9,6 @@
     "build:bundle": "npm run build:fullweb && npm run build:panel && node ../../bin/build/check-fullweb-build.mjs && node ../../bin/build/stage-manager-web.mjs",
     "build:fullweb": "vite build --config vite.fullweb.config.ts",
     "build:panel": "vite build --mode panel",
-    "build:manager": "vite build --config vite.manager.config.ts",
     "preview": "vite preview",
     "test": "vitest run",
     "lint": "eslint . --ext ts,tsx --report-unused-disable-directives",

@@ -3,7 +3,7 @@ ARG GO_IMAGE=golang:1.26-alpine
 FROM ${GO_IMAGE} AS go
 
 FROM ${NODE_IMAGE}
-# Upstream's repository tests package releases: GNU tar, OpenSSL and a Go toolchain.
-RUN apk add --no-cache bash git curl jq python3 zip unzip procps tar openssl coreutils findutils
+# Upstream's repository tests package releases: GNU tar, OpenSSL and a Go toolchain with a C compiler (for -race).
+RUN apk add --no-cache bash git curl jq python3 zip unzip procps build-base tar openssl coreutils findutils
 COPY --from=go /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:$PATH

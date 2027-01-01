@@ -42,10 +42,12 @@ const row = (overrides: Partial<UsageRow>): UsageRow => ({
 });
 
 describe('usage model', () => {
-  beforeAll(() => vi.stubEnv('TZ', 'America/Los_Angeles'));
+  let now = 0;
+  beforeAll(() => {
+    vi.stubEnv('TZ', 'America/Los_Angeles');
+    now = new Date(2026, 11, 31, 12, 20).getTime();
+  });
   afterAll(() => vi.unstubAllEnvs());
-
-  const now = new Date(2026, 11, 31, 12, 20).getTime();
 
   it('covers whole buckets that end with the current one', () => {
     const sizes = USAGE_RANGES.map((range) => {
