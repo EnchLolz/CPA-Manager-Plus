@@ -170,9 +170,6 @@ const dockerSurfaceFiles = [
   ...readdirSync(resolve(repoRoot, 'bin', 'ci'))
     .filter(isDockerSurfaceEntry)
     .map((entry) => resolve(repoRoot, 'bin', 'ci', entry)),
-  ...readdirSync(resolve(repoRoot, 'tests', 'fixtures', 'cpa-v8-qualification'))
-    .filter(isDockerSurfaceEntry)
-    .map((entry) => resolve(repoRoot, 'tests', 'fixtures', 'cpa-v8-qualification', entry)),
 ];
 for (const filePath of dockerSurfaceFiles) {
   if (readFileSync(filePath, 'utf8').includes('CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK')) {

@@ -752,13 +752,11 @@ stale or stripped copy. Unsigned component source claims do not replace
 protected-producer attestations, independent legal acceptance, or
 release/readiness authorization.
 
-Focused offline tests (the two unittest modules are also exercised by
-`npm run test:repo` through their Vitest wrappers; the private-candidate audit
-runs in `.github/workflows/pr-check.yml`):
+Focused offline tests (both unittest modules are also exercised by
+`npm run test:repo` through their Vitest wrappers):
 
 ```sh
 python3 -m unittest discover -s tests -p image_evidence_test.py
 python3 -m unittest discover -s tests -p embedded_candidate_contract_test.py
-python3 bin/ci/test-check-v2-private-candidate.py
 ```
 

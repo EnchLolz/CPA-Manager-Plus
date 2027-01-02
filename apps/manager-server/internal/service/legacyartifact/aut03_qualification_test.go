@@ -151,7 +151,7 @@ func TestAUT03Qualification(t *testing.T) {
 		t.Fatal("AUT-03 qualification requires the actual Linux AMD64 integration path")
 	}
 	if len(aut03HarnessCommit) != 40 || len(aut03TestedTree) != 40 || !offlineDigest(aut03HarnessSHA256) {
-		t.Fatal("AUT-03 requires committed-source build provenance; use bin/qualification/run-aut03.py")
+		t.Fatal("AUT-03 requires committed-source build provenance linker flags (aut03HarnessCommit, aut03TestedTree, aut03HarnessSHA256)")
 	}
 	asset := strings.TrimSpace(os.Getenv("CPAMP_AUT03_ASSET"))
 	if asset == "" {

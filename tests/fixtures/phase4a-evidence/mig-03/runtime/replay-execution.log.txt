@@ -1,3 +1,0 @@
-=== RUN   TestQualifyMIG03
---- PASS: TestQualifyMIG03 (0.71s)
-PASS

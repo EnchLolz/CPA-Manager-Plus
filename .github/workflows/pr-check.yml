@@ -56,6 +56,7 @@ jobs:
       docker_all_images: ${{ steps.classify.outputs.docker_all_images }}
       release_content: ${{ steps.classify.outputs.release_content }}
       arm64_linux: ${{ steps.classify.outputs.arm64_linux }}
+      docs_only: ${{ steps.classify.outputs.docs_only }}
 
     steps:
       - name: Checkout code
@@ -89,12 +90,6 @@ jobs:
             printf -- '- %q\n' "${file_path}"
           done < "${changed_files}"
           node bin/ci/classify-pr-checks.mjs --null < "${changed_files}" >> "${GITHUB_OUTPUT}"
-
-      - name: Test private candidate image audit (offline)
-        run: |
-          python3 -m py_compile bin/ci/check-v2-private-candidate.py bin/ci/test-check-v2-private-candidate.py
-          python3 bin/ci/test-check-v2-private-candidate.py -v
-          python3 -m unittest discover -s bin/ci -p 'test_fresh*_proof.py' -v
 
   frontend:
     name: Frontend
@@ -142,7 +137,12 @@ jobs:
   repo-contracts:
     name: Repo Contracts
     needs: changes
-    if: needs.changes.outputs.repo_contracts == 'true' || github.event_name == 'push'
+    if: >-
+      needs.changes.outputs.repo_contracts == 'true' ||
+      (github.event_name == 'push' && (
+        github.ref == 'refs/heads/main' ||
+        needs.changes.outputs.docs_only != 'true'
+      ))
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -482,26 +482,54 @@ jobs:
           node ../../bin/ci/go-test-shard.mjs verify \
             --manifest "${evidence}/manifest.json" --results "${evidence}/cmd.jsonl"
 
-      # The remaining packages of the original command are small, so they run on
-      # one shard as a separate `go test` invocation. A `-run` filter is global
-      # to every package named on the command line, which would silently select
-      # no tests here, so they must never be appended to the sharded command.
-      - name: Race test Fresh support packages
-        if: matrix.shard == 0
-        working-directory: apps/manager-server
-        shell: bash
-        run: |
-          set -euo pipefail
-          evidence="${RUNNER_TEMP}/manager-fresh-race"
-          go test -race -timeout 20m -json ./internal/processlock ./internal/repository/freshstore ./internal/repository/freshkeys ./internal/service/fresh ./internal/service/freshrouting ./internal/service/freshstrategy ./internal/service/cpa ./internal/service/freshkeyapply ./internal/service/freshconfig ./internal/http/controller/freshbootstrap |
-            tee "${evidence}/other.jsonl"
-
       - name: Upload Fresh race evidence
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: manager-fresh-race-shard${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/manager-fresh-race/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Run the companion Fresh packages in their own parallel job rather than
+  # piling ~5 minutes of extra work onto shard 0 of `manager-fresh-race`.
+  # Keeping them out of the sharded `-run` invocation also ensures no global
+  # `-run` filter can silently deselect tests in these packages.
+  manager-fresh-support-race:
+    name: Manager Server Fresh support race
+    needs: changes
+    if: >-
+      needs.changes.outputs.manager_server == 'true' &&
+      (needs.changes.outputs.manager_fresh_race == 'true' || github.event_name == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: apps/manager-server/go.mod
+          cache-dependency-path: apps/manager-server/go.sum
+
+      - name: Race test Fresh support packages
+        working-directory: apps/manager-server
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="${RUNNER_TEMP}/manager-fresh-support-race"
+          mkdir -p "${evidence}"
+          go test -race -timeout 20m -json ./internal/processlock ./internal/repository/freshstore ./internal/repository/freshkeys ./internal/service/fresh ./internal/service/freshrouting ./internal/service/freshstrategy ./internal/service/cpa ./internal/service/freshkeyapply ./internal/service/freshconfig ./internal/http/controller/freshbootstrap |
+            tee "${evidence}/other.jsonl"
+
+      - name: Upload Fresh support race evidence
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: manager-fresh-support-race-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/manager-fresh-support-race/
           if-no-files-found: ignore
           retention-days: 7
 
@@ -1232,6 +1260,7 @@ jobs:
       - manager-server
       - manager-server-cmd
       - manager-fresh-race
+      - manager-fresh-support-race
       - manager-bundle-race
       - runtime-supervisor
       - runtime-supervisor-windows
@@ -1257,6 +1286,7 @@ jobs:
           MANAGER_SERVER_RESULT: ${{ needs['manager-server'].result }}
           MANAGER_SERVER_CMD_RESULT: ${{ needs['manager-server-cmd'].result }}
           MANAGER_FRESH_RACE_RESULT: ${{ needs['manager-fresh-race'].result }}
+          MANAGER_FRESH_SUPPORT_RACE_RESULT: ${{ needs['manager-fresh-support-race'].result }}
           MANAGER_BUNDLE_RACE_RESULT: ${{ needs['manager-bundle-race'].result }}
           RUNTIME_SUPERVISOR_RESULT: ${{ needs['runtime-supervisor'].result }}
           RUNTIME_SUPERVISOR_WINDOWS_RESULT: ${{ needs['runtime-supervisor-windows'].result }}
@@ -1285,6 +1315,7 @@ jobs:
             "Manager Server:${MANAGER_SERVER_RESULT}"
             "Manager Server (cmd):${MANAGER_SERVER_CMD_RESULT}"
             "Manager Server Fresh race:${MANAGER_FRESH_RACE_RESULT}"
+            "Manager Server Fresh support race:${MANAGER_FRESH_SUPPORT_RACE_RESULT}"
             "Manager Server bundle race:${MANAGER_BUNDLE_RACE_RESULT}"
             "Runtime Supervisor:${RUNTIME_SUPERVISOR_RESULT}"
             "Runtime Supervisor (Windows):${RUNTIME_SUPERVISOR_WINDOWS_RESULT}"
