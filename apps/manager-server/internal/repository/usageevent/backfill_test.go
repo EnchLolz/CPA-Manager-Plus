@@ -582,3 +582,74 @@ func TestBackfillClassificationUpgradeFromV2PreservesEmptyUACategory(t *testing.
 		}
 	}
 }
+
+func TestResponseMetadataBackfillPreservesConflictingActiveLimitIdempotently(t *testing.T) {
+	db, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	ctx := context.Background()
+	repo := New(db)
+
+	// Row remains eligible for backfill via unparseable X-Ratelimit-Limit-Requests
+	// while carrying stored active_limit=premium vs raw X-Codex-Active-Limit=imagegen_premium.
+	rawJSON := `{"response_headers":{"X-Codex-Active-Limit":["imagegen_premium"],"X-Ratelimit-Limit-Requests":["not-a-number"]}}`
+	initialMeta := `{"quota":{"active_limit":"premium","used_percent":100}}`
+	_, err = db.ExecContext(ctx, `insert into usage_events (
+		event_hash, timestamp_ms, timestamp, model, raw_json, response_metadata_json, created_at_ms
+	) values ('hash-conflict-idempotent', 1700000000000, '2023-11-14T22:13:20Z', 'gpt-5.4', ?, ?, 1700000000000)`, rawJSON, initialMeta)
+	if err != nil {
+		t.Fatalf("insert usage_event: %v", err)
+	}
+
+	for pass := 1; pass <= 2; pass++ {
+		if _, err := repo.BackfillResponseMetadata(ctx, 100); err != nil {
+			t.Fatalf("BackfillResponseMetadata pass %d: %v", pass, err)
+		}
+		var storedJSON string
+		if err := db.QueryRowContext(ctx, `select response_metadata_json from usage_events where event_hash = 'hash-conflict-idempotent'`).Scan(&storedJSON); err != nil {
+			t.Fatalf("read response_metadata_json pass %d: %v", pass, err)
+		}
+		parsed := usage.ResponseHeaderMetadataFromJSON(storedJSON)
+		if parsed == nil || parsed.Quota == nil || parsed.Quota.ActiveLimit != "premium" {
+			t.Fatalf("pass %d changed conflicting active_limit: json=%s parsed=%+v", pass, storedJSON, parsed)
+		}
+	}
+}
+
+func TestResponseMetadataBackfillPreservesDuplicateStoredActiveLimitConflict(t *testing.T) {
+	db, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	ctx := context.Background()
+	repo := New(db)
+
+	rawJSON := `{"response_headers":{"X-Codex-Active-Limit":["imagegen_premium"],"X-Ratelimit-Limit-Requests":["100"]}}`
+	duplicateStoredMeta := `{"quota":{"active_limit":"premium","active_limit":"imagegen_premium"}}`
+	_, err = db.ExecContext(ctx, `insert into usage_events (
+		event_hash, timestamp_ms, timestamp, model, raw_json, response_metadata_json, created_at_ms
+	) values ('hash-dup-stored-conflict', 1700000000000, '2023-11-14T22:13:20Z', 'gpt-5.4', ?, ?, 1700000000000)`, rawJSON, duplicateStoredMeta)
+	if err != nil {
+		t.Fatalf("insert usage_event: %v", err)
+	}
+
+	if _, err := repo.BackfillResponseMetadata(ctx, 100); err != nil {
+		t.Fatalf("BackfillResponseMetadata: %v", err)
+	}
+	var storedJSON string
+	if err := db.QueryRowContext(ctx, `select response_metadata_json from usage_events where event_hash = 'hash-dup-stored-conflict'`).Scan(&storedJSON); err != nil {
+		t.Fatalf("read response_metadata_json: %v", err)
+	}
+	parsed := usage.ResponseHeaderMetadataFromJSON(storedJSON)
+	if parsed == nil || parsed.Quota == nil || !parsed.Quota.ActiveLimitConflict || parsed.Quota.ActiveLimit != "" {
+		t.Fatalf("backfill erased stored duplicate active_limit conflict: json=%s parsed=%+v", storedJSON, parsed)
+	}
+	if parsed.RateLimit == nil || parsed.RateLimit.Requests == nil || parsed.RateLimit.Requests.Limit == nil || *parsed.RateLimit.Requests.Limit != 100 {
+		t.Fatalf("expected sibling rate_limit enrichment to succeed: json=%s parsed=%+v", storedJSON, parsed)
+	}
+}

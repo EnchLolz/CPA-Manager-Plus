@@ -1074,7 +1074,7 @@ func NormalizeRaw(raw []byte) (Event, error) {
 	}
 	event.AnalyticsModel = usageidentity.AnalyticsModelForRequest(event.Model, event.RequestedModel)
 	NormalizeRequestMetadata(&event)
-	AttachResponseHeaderMetadata(&event, ResponseHeaderMetadataFromRecord(record, time.UnixMilli(timestampMS)))
+	AttachResponseHeaderMetadata(&event, ResponseHeaderMetadataFromRawRecord(raw, record, time.UnixMilli(timestampMS)))
 	event.EventHash = buildEventHash(event)
 	return event, nil
 }
