@@ -6,7 +6,15 @@ import styles from './PluginOperationStatus.module.scss';
 export function PluginOperationStatus({ result }: { result: PluginOperationResult | null }) {
   const { t } = useTranslation();
   const panel = useRef<HTMLElement>(null);
-  const operation = result && result.id + result.state;
+  const operation = result
+    ? [
+        result.id,
+        result.state,
+        result.reason ?? '',
+        result.cleared ? '1' : '0',
+        result.fields?.join(',') ?? '',
+      ].join('\u0000')
+    : '';
   useEffect(() => {
     const node = panel.current;
     if (!operation || !node || node.closest('[hidden]')) return;

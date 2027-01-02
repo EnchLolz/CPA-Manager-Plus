@@ -164,17 +164,6 @@ export interface OperationRead {
   store?: PluginStoreResponse;
 }
 
-function onReadFailure(error: unknown): undefined {
-  if (
-    error &&
-    typeof error === 'object' &&
-    'status' in error &&
-    (error.status === 401 || error.status === 403)
-  )
-    throw error;
-  return undefined;
-}
-
 export async function pollPluginOperation(
   requestScope: ApiClientRequestScope,
   signal: AbortSignal,
@@ -193,13 +182,32 @@ export async function pollPluginOperation(
   try {
     while (current() && Date.now() < deadline) {
       throwIfAborted(signal);
-      const pair = await Promise.race([
-        Promise.all([
-          Promise.resolve(pluginsApi.list(requestScope)).catch(onReadFailure),
-          Promise.resolve(pluginStoreApi.list(requestScope)).catch(onReadFailure),
-        ]),
-        timeout,
+      let raceSettled = false;
+      const onFailure = (error: unknown): undefined => {
+        if (
+          !raceSettled &&
+          current() &&
+          error &&
+          typeof error === 'object' &&
+          'status' in error &&
+          (error.status === 401 || error.status === 403)
+        )
+          throw error;
+        return undefined;
+      };
+      const reads = Promise.all([
+        Promise.resolve(pluginsApi.list(requestScope)).catch(onFailure),
+        Promise.resolve(pluginStoreApi.list(requestScope)).catch(onFailure),
       ]);
+      // Suppress unhandled rejections if the race already settled via timeout or abort
+      // before an in-flight read rejects with 401/403.
+      void reads.catch(() => undefined);
+      let pair: [PluginListResponse | undefined, PluginStoreResponse | undefined] | null;
+      try {
+        pair = await Promise.race([reads, timeout]);
+      } finally {
+        raceSettled = true;
+      }
       throwIfAborted(signal);
       if (!pair || !current()) break;
       latest = { list: pair[0], store: pair[1] };

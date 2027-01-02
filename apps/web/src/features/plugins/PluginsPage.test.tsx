@@ -1569,6 +1569,41 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
     }
   );
 
+  it.each([401, 403])(
+    'resets catalog and shows error without continuing reinstall when delete returns HTTP %s',
+    async (status) => {
+      mocks.catalog.reset.mockReset();
+      const store = {
+        plugins: [matchedEntryA],
+        sources: [],
+        sourceErrors: [],
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+      };
+      mocks.storeList.mockResolvedValue(store);
+      mocks.pluginsList.mockResolvedValue({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        plugins: [installedPlugin],
+      });
+      mocks.deletePlugin.mockRejectedValueOnce(
+        Object.assign(new Error(`access denied (${status})`), { status })
+      );
+      await renderPage();
+      await act(async () => {
+        await getMenuItem('reinstall').onClick?.();
+      });
+      await act(async () => {
+        await renderer!.root.findByType(PluginReinstallConfirmModal).props.onConfirm();
+      });
+      expect(mocks.deletePlugin).toHaveBeenCalledOnce();
+      expect(mocks.storeInstall).not.toHaveBeenCalled();
+      expect(mocks.catalog.reset).toHaveBeenCalledOnce();
+      expect(mocks.noop).not.toHaveBeenCalled();
+      expect(JSON.stringify(renderer!.toJSON())).toContain(`access denied (${status})`);
+    }
+  );
+
   it('02/03/09: always selects matched A over different B regardless of [B, A] order and even when an unrelated source fails', async () => {
     const storeBefore = {
       pluginsEnabled: true,

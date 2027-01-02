@@ -910,7 +910,11 @@ function InstalledPluginsView({
           },
           t,
           notify: showNotification,
-          revoke: clearPluginData,
+          revoke: (error) => {
+            clearPluginData();
+            resetPluginCatalog();
+            setLocalError(getErrorMessage(error, t('plugin_management.load_failed')));
+          },
         });
       } finally {
         if (pollingAbortControllerRef.current === controller)
@@ -928,6 +932,7 @@ function InstalledPluginsView({
       endMutation,
       onStoreSnapshotChange,
       requestScope,
+      resetPluginCatalog,
       showNotification,
       t,
       editingPlugin?.id,

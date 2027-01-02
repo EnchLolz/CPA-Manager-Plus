@@ -4,6 +4,7 @@ import type { PluginListEntry, PluginStoreEntry } from '@/types';
 import {
   isPluginPollingAbortError,
   isPluginStoreInstallSettled,
+  pollPluginOperation,
   waitForPluginState,
   waitForPluginStoreState,
 } from './pluginPolling';
@@ -281,5 +282,61 @@ describe('waitForPluginState and waitForPluginStoreState cancellation and scope'
     });
     await expect(inFlightPromise).rejects.toSatisfy(isPluginPollingAbortError);
     expect(storeListSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not leak an unhandled rejection when a lagged read rejects with 403 after pollPluginOperation times out', async () => {
+    vi.useFakeTimers();
+    const rawProcess: unknown = Reflect.get(globalThis, 'process');
+    const hasProcessEvents = (
+      value: unknown
+    ): value is {
+      on: (event: string, listener: (reason: unknown) => void) => void;
+      off: (event: string, listener: (reason: unknown) => void) => void;
+    } =>
+      typeof value === 'object' &&
+      value !== null &&
+      typeof Reflect.get(value, 'on') === 'function' &&
+      typeof Reflect.get(value, 'off') === 'function';
+    expect(hasProcessEvents(rawProcess)).toBe(true);
+    const nodeProcess = hasProcessEvents(rawProcess) ? rawProcess : undefined;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    nodeProcess?.on('unhandledRejection', onUnhandled);
+    try {
+      let rejectList!: (error: unknown) => void;
+      vi.spyOn(pluginsApi, 'list').mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectList = reject;
+          })
+      );
+      vi.spyOn(pluginStoreApi, 'list').mockResolvedValue({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        sources: [],
+        sourceErrors: [],
+        plugins: [],
+      });
+
+      const controller = new AbortController();
+      const pollPromise = pollPluginOperation(
+        { apiBase: 'https://cpa-a.test', managementKey: 'key-a' },
+        controller.signal,
+        () => false,
+        () => true
+      );
+
+      await vi.advanceTimersByTimeAsync(16_000);
+      await expect(pollPromise).resolves.toEqual({});
+
+      rejectList(Object.assign(new Error('forbidden'), { status: 403 }));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      nodeProcess?.off('unhandledRejection', onUnhandled);
+    }
   });
 });
