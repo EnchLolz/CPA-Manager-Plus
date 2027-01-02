@@ -36,6 +36,9 @@ type CodexTierPriorityWorker struct {
 	pin     *RoutingPin
 	pinPath string
 	pins    chan routingPinRequest
+	stale   cooldownClearer
+	// cooling holds the credentials that were out of quota at the last poll.
+	cooling map[string]bool
 }
 
 func NewCodexTierPriorityWorker(config codexTierConfig) *CodexTierPriorityWorker {
@@ -91,7 +94,50 @@ func (w *CodexTierPriorityWorker) poll(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("account inventory unavailable")
 	}
-	return w.apply(ctx, setup, files)
+	if err := w.apply(ctx, setup, files); err != nil || !w.enabled {
+		return err
+	}
+	return w.recover(ctx, setup, files, time.Now())
+}
+
+// recover returns accounts to use as soon as they have quota again. It clears
+// cooldowns OpenAI has already lifted, then releases the sessions that moved to
+// less preferred accounts in the meantime, because CPA keeps a session on its
+// account even after a preferred one recovers.
+func (w *CodexTierPriorityWorker) recover(ctx context.Context, setup store.Setup, files []cpaauthfiles.File, now time.Time) error {
+	plan := planCodexTierPriorities(files, w.order, pinnedAuthIndex(w.pin))
+	cooling := map[string]bool{}
+	recovered := -1
+	var failure error
+	for i, item := range plan {
+		_, blocked := quotaCooldownUntil(item.file, now)
+		cleared := false
+		if w.stale.due(item.file, now) {
+			ready, err := codexHasQuota(ctx, w.client, setup, item.file)
+			if err == nil && ready {
+				err = w.stale.clear(ctx, w.client, setup, item.file, now)
+				cleared = err == nil
+			}
+			if err != nil {
+				failure = err
+			}
+		}
+		if blocked && !cleared {
+			cooling[item.file.AuthIndex] = true
+		} else if recovered < 0 && (cleared || w.cooling[item.file.AuthIndex]) {
+			recovered = i
+		}
+	}
+	w.cooling = cooling
+	if recovered < 0 {
+		return failure
+	}
+	for _, item := range plan[recovered+1:] {
+		if err := releaseSessions(ctx, w.client, setup, item.file); err != nil {
+			failure = err
+		}
+	}
+	return failure
 }
 
 // setPin puts one enabled Codex credential ahead of the tier order until it is

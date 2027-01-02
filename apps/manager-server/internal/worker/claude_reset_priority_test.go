@@ -3,6 +3,7 @@ package worker
 import (
 	"encoding/json"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -23,8 +24,8 @@ func planOrderWithSessions(t *testing.T, files []cpaauthfiles.File, windows map[
 	}
 	order := []string{}
 	for i, item := range plan {
-		if item.priority != (len(plan)-i)*10 {
-			t.Fatalf("position %d has priority %d", i, item.priority)
+		if i > 0 && item.priority >= plan[i-1].priority && (item.tier != tierReady || item.priority > plan[i-1].priority) {
+			t.Fatalf("position %d has priority %d after %d", i, item.priority, plan[i-1].priority)
 		}
 		order = append(order, item.file.AuthIndex)
 	}
@@ -112,10 +113,10 @@ func TestResetPriorityRanksPastAnUnreadableAccount(t *testing.T) {
 		"jdoe": {CycleEndMS: hours(64), ObservedAtMS: now.Add(-74 * time.Hour).UnixMilli(), UsedPercent: pct(26)},
 	}
 	unixMS := now.UnixMilli()
-	assertOrder(t, planOrder(t, files, windows, unixMS, ""), "max-pineapple", "team-pineapple", "enchlolzpro", "nathanqye", "jdoe")
+	assertOrder(t, planOrder(t, files, windows, unixMS, ""), "max-pineapple", "team-pineapple", "nathanqye", "enchlolzpro", "jdoe")
 	assertOrder(t, planOrder(t, files, windows, unixMS, "nathanqye"), "nathanqye", "max-pineapple", "team-pineapple", "enchlolzpro", "jdoe")
 	// A pin on the unreadable account is still honored; nothing says it is exhausted.
-	assertOrder(t, planOrder(t, files, windows, unixMS, "jdoe"), "jdoe", "max-pineapple", "team-pineapple", "enchlolzpro", "nathanqye")
+	assertOrder(t, planOrder(t, files, windows, unixMS, "jdoe"), "jdoe", "max-pineapple", "team-pineapple", "nathanqye", "enchlolzpro")
 
 	plan, _ := planResetPriorities(files, windows, nil, unixMS, "")
 	if warning, paused := routingWarning(plan); paused || warning != "1 account has no current weekly quota and is ranked after accounts with quota left" {
@@ -157,118 +158,159 @@ func TestResetPriorityWithoutQuotasMovesOnlyThePin(t *testing.T) {
 	}
 }
 
-func TestResetPriorityTwoClassLaxityAndMaxFlush(t *testing.T) {
-	now := time.Date(2026, 12, 25, 12, 15, 0, 0, time.UTC)
-	nowMS := now.UnixMilli()
-	hours := func(h float64) *int64 {
-		v := now.Add(time.Duration(h * float64(time.Hour))).UnixMilli()
-		return &v
-	}
-	pct := func(v float64) *float64 { return &v }
-	meta := func(orgType, tier string) map[string]any {
-		return map[string]any{"organization_type": orgType, "rate_limit_tier": tier}
-	}
-
-	files := []cpaauthfiles.File{
-		{Name: "claude-jdoe.json", AuthIndex: "jdoe", Provider: "claude", Raw: meta("claude_team", "default_claude_max_5x")},
-		{Name: "claude-ench.json", AuthIndex: "ench", Provider: "claude", Raw: meta("claude_team", "default_claude_max_5x")},
-		{Name: "claude-andrew.json", AuthIndex: "andrew", Provider: "claude", Raw: meta("claude_pro", "default_claude_ai")},
-		{Name: "claude-team-pine.json", AuthIndex: "team-pine", Provider: "claude", Raw: meta("claude_team", "default_claude_max_5x")},
-		{Name: "claude-max-nathan.json", AuthIndex: "max-nathan", Provider: "claude", Raw: meta("claude_max", "default_claude_max_20x")},
-		{Name: "claude-max-pine.json", AuthIndex: "max-pine", Provider: "claude", Raw: meta("claude_max", "default_claude_max_20x")},
-	}
-
-	weekly := map[string]quotasvc.WindowInput{
-		"jdoe":       {CycleEndMS: hours(46.8), ObservedAtMS: nowMS, UsedPercent: pct(0)},
-		"ench":       {CycleEndMS: hours(130.8), ObservedAtMS: nowMS, UsedPercent: pct(0)},
-		"andrew":     {CycleEndMS: hours(156.8), ObservedAtMS: nowMS, UsedPercent: pct(15)},
-		"team-pine":  {CycleEndMS: hours(162.8), ObservedAtMS: nowMS, UsedPercent: pct(16)},
-		"max-nathan": {CycleEndMS: hours(149.8), ObservedAtMS: nowMS, UsedPercent: pct(36)},
-		"max-pine":   {CycleEndMS: hours(151.8), ObservedAtMS: nowMS, UsedPercent: pct(63)},
-	}
-	sessions := map[string]quotasvc.WindowInput{
-		"jdoe":      {ObservedAtMS: nowMS, UsedPercent: pct(0)},
-		"ench":      {ObservedAtMS: nowMS, UsedPercent: pct(0)},
-		"andrew":    {ObservedAtMS: nowMS, UsedPercent: pct(0)},
-		"team-pine": {ObservedAtMS: nowMS, UsedPercent: pct(0)},
-	}
-
-	// Normal regime: all 5h-capped accounts outrank both Max accounts even when
-	// Max resets earlier than andrew and team-pine; jdoe is critical (laxity ~17h).
-	assertOrder(t, planOrderWithSessions(t, files, weekly, sessions, nowMS, ""),
-		"jdoe", "ench", "andrew", "team-pine", "max-nathan", "max-pine")
-
-	// When a 5h-capped account hits 100% 5h, it drops below active Max accounts
-	// and a manual pin on it is bypassed until its 5h window resets.
-	sessions["andrew"] = quotasvc.WindowInput{CycleEndMS: hours(0.4), ObservedAtMS: nowMS, UsedPercent: pct(100)}
-	assertOrder(t, planOrderWithSessions(t, files, weekly, sessions, nowMS, ""),
-		"jdoe", "ench", "team-pine", "max-nathan", "max-pine", "andrew")
-	assertOrder(t, planOrderWithSessions(t, files, weekly, sessions, nowMS, "andrew"),
-		"jdoe", "ench", "team-pine", "max-nathan", "max-pine", "andrew")
-
-	// Once its 5h reset timestamp passes (even before the next poll), it stays
-	// classified as 5h-capped with an idle window and returns above Max.
-	sessions["andrew"] = quotasvc.WindowInput{CycleEndMS: hours(-0.1), ObservedAtMS: nowMS, UsedPercent: pct(100)}
-	assertOrder(t, planOrderWithSessions(t, files, weekly, sessions, nowMS, ""),
-		"jdoe", "ench", "andrew", "team-pine", "max-nathan", "max-pine")
-
-	// Active partial 5h window expiring within 2h finishes before opening idle
-	// normal 5h-capped accounts, without preempting critical 5h-capped accounts.
-	sessions["team-pine"] = quotasvc.WindowInput{CycleEndMS: hours(1.5), ObservedAtMS: nowMS, UsedPercent: pct(45)}
-	assertOrder(t, planOrderWithSessions(t, files, weekly, sessions, nowMS, ""),
-		"jdoe", "team-pine", "ench", "andrew", "max-nathan", "max-pine")
-	sessions["team-pine"] = quotasvc.WindowInput{ObservedAtMS: nowMS, UsedPercent: pct(0)}
-
-	// Max flush guardrail: when max-nathan enters its flush window (64% rem -> 21.3h),
-	// it promotes above non-critical 5h-capped accounts while staying below critical jdoe.
-	weekly["max-nathan"] = quotasvc.WindowInput{CycleEndMS: hours(20), ObservedAtMS: nowMS, UsedPercent: pct(36)}
-	assertOrder(t, planOrderWithSessions(t, files, weekly, sessions, nowMS, ""),
-		"jdoe", "max-nathan", "ench", "andrew", "team-pine", "max-pine")
-
-	// Pro gets a head start over Team at the same reset date & remaining %
-	// because Pro burns less weekly % per 5h window (13.5% vs 16.7%).
-	sameEnd := hours(100)
-	weekly["andrew"] = quotasvc.WindowInput{CycleEndMS: sameEnd, ObservedAtMS: nowMS, UsedPercent: pct(0)}
-	weekly["ench"] = quotasvc.WindowInput{CycleEndMS: sameEnd, ObservedAtMS: nowMS, UsedPercent: pct(0)}
-	weekly["max-nathan"] = quotasvc.WindowInput{CycleEndMS: hours(149.8), ObservedAtMS: nowMS, UsedPercent: pct(36)}
-	assertOrder(t, planOrderWithSessions(t, files, weekly, sessions, nowMS, ""),
-		"jdoe", "andrew", "ench", "team-pine", "max-nathan", "max-pine")
+type claudeFixture struct {
+	files            []cpaauthfiles.File
+	weekly, sessions map[string]quotasvc.WindowInput
+	now              time.Time
 }
 
-func TestResetPriorityMultiTierHealthIsInOrder(t *testing.T) {
-	now := time.Date(2026, 12, 25, 12, 15, 0, 0, time.UTC)
-	nowMS := now.UnixMilli()
-	hours := func(h float64) *int64 {
-		v := now.Add(time.Duration(h * float64(time.Hour))).UnixMilli()
-		return &v
+// kiwiFixture is Kiwi on 2027-01-02, when a fixed order sent every session to
+// jdoe while five accounts sat at 100%.
+func kiwiFixture() claudeFixture {
+	f := claudeFixture{now: time.Date(2027, 1, 2, 11, 24, 0, 0, time.UTC), weekly: map[string]quotasvc.WindowInput{}, sessions: map[string]quotasvc.WindowInput{}}
+	for _, a := range []struct {
+		name, org, tier   string
+		used, reset       float64
+		fiveUsed, fiveEnd float64
+	}{
+		{"jdoe", "claude_team", "default_claude_max_5x", 5, 23.6, 3, 1.77},
+		{"ench", "claude_team", "default_claude_max_5x", 0, 107, 0, 0},
+		{"andrew", "claude_pro", "default_claude_ai", 0, 133, 0, 0},
+		{"team-pine", "claude_team", "default_claude_max_5x", 0, 139, 0, 0},
+		{"max-nathan", "claude_max", "default_claude_max_20x", 0, 126, -1, 0},
+		{"max-pine", "claude_max", "default_claude_max_20x", 0, 128, -1, 0},
+	} {
+		f.files = append(f.files, cpaauthfiles.File{Name: "claude-" + a.name + ".json", AuthIndex: a.name, Provider: "claude",
+			Raw: map[string]any{"organization_type": a.org, "rate_limit_tier": a.tier}})
+		f.set(f.weekly, a.name, a.used, a.reset)
+		if a.fiveUsed >= 0 {
+			f.set(f.sessions, a.name, a.fiveUsed, a.fiveEnd)
+		}
 	}
-	pct := func(v float64) *float64 { return &v }
-	files := []cpaauthfiles.File{
-		{Name: "team-late.json", AuthIndex: "team", Provider: "claude"},
-		{Name: "max-early.json", AuthIndex: "max", Provider: "claude"},
+	return f
+}
+
+// set records a window; zero hours means it has not started.
+func (f claudeFixture) set(windows map[string]quotasvc.WindowInput, name string, used, hours float64) {
+	q := quotasvc.WindowInput{ObservedAtMS: f.now.UnixMilli(), UsedPercent: &used}
+	if hours != 0 {
+		end := f.now.Add(time.Duration(hours * float64(time.Hour))).UnixMilli()
+		q.CycleEndMS = &end
 	}
-	weekly := map[string]quotasvc.WindowInput{
-		"team": {CycleEndMS: hours(160), ObservedAtMS: nowMS, UsedPercent: pct(10)},
-		"max":  {CycleEndMS: hours(140), ObservedAtMS: nowMS, UsedPercent: pct(30)},
-	}
-	sessions := map[string]quotasvc.WindowInput{
-		"team": {ObservedAtMS: nowMS, UsedPercent: pct(0)},
-	}
-	plan, err := planResetPriorities(files, weekly, sessions, nowMS, "")
+	windows[name] = q
+}
+
+func (f claudeFixture) plan(t *testing.T, pinned string) map[string]resetPriority {
+	t.Helper()
+	plan, err := planResetPriorities(f.files, f.weekly, f.sessions, f.now.UnixMilli(), pinned)
 	if err != nil {
 		t.Fatal(err)
 	}
-	order := make([]RoutingAccount, 0, len(plan))
+	out := map[string]resetPriority{}
 	for _, item := range plan {
-		order = append(order, RoutingAccount{
-			Name: item.file.Name, AuthIndex: item.file.AuthIndex, Priority: item.priority,
-			Tier: routingTierLabel(item.tier), CycleEndMS: item.weekly.CycleEndMS, UsedPercent: item.weekly.UsedPercent,
-			orderChecked: true, orderTier: int(item.tier), orderKey: item.sortKey,
-		})
+		out[item.file.AuthIndex] = item
 	}
-	// Team resets later than Max (160h vs 140h) yet legitimately ranks first;
-	// routing health must treat this as in-order.
+	return out
+}
+
+func (f claudeFixture) apply(plan map[string]resetPriority) {
+	for _, file := range f.files {
+		file.Raw["weight"] = json.Number(strconv.Itoa(plan[file.AuthIndex].weight))
+	}
+}
+
+func TestClaudeAccountsShareTrafficByPace(t *testing.T) {
+	f := kiwiFixture()
+	plan := f.plan(t, "")
+	total := 0
+	for name, item := range plan {
+		if item.priority != 10 || item.weight < 1 {
+			t.Fatalf("%s is not in the pool: priority %d weight %d", name, item.priority, item.weight)
+		}
+		total += item.weight
+	}
+	if total < 97 || total > 103 {
+		t.Fatalf("weights add up to %d", total)
+	}
+	// jdoe's quota expires within a day, so it leads without taking everything.
+	if w := plan["jdoe"].weight; w < 35 || w > 50 {
+		t.Fatalf("jdoe gets %d%%", w)
+	}
+	// Otherwise the bigger plans carry more.
+	if !(plan["max-nathan"].weight > plan["ench"].weight && plan["ench"].weight > plan["andrew"].weight) {
+		t.Fatalf("shares do not follow plan size: %+v", plan)
+	}
+
+	// A nearly spent 5-hour window takes traffic off an account before it is full.
+	f.set(f.sessions, "jdoe", 97, 1.77)
+	if w := f.plan(t, "")["jdoe"].weight; w > 10 {
+		t.Fatalf("jdoe still gets %d%% with 3%% of its 5-hour window left", w)
+	}
+	// A Max account about to reset with quota left is used up first.
+	f.set(f.weekly, "max-pine", 40, 3)
+	if w := f.plan(t, "")["max-pine"].weight; w < 80 {
+		t.Fatalf("expiring Max quota gets only %d%%", w)
+	}
+}
+
+func TestClaudeExhaustedAccountsLeaveThePool(t *testing.T) {
+	f := kiwiFixture()
+	f.set(f.sessions, "andrew", 100, 0.4)
+	f.set(f.weekly, "ench", 100, 50)
+	delete(f.weekly, "team-pine")
+	plan := f.plan(t, "")
+	if plan["jdoe"].priority != 40 || plan["max-pine"].priority != 40 || plan["andrew"].priority != 30 || plan["team-pine"].priority != 20 || plan["ench"].priority != 10 {
+		t.Fatalf("unexpected priorities %+v", plan)
+	}
+	// A pin on an exhausted account waits; on a usable one it goes ahead alone.
+	if pinned := f.plan(t, "andrew"); pinned["andrew"].priority != 30 {
+		t.Fatalf("exhausted pin has priority %d", pinned["andrew"].priority)
+	}
+	if pinned := f.plan(t, "max-pine"); pinned["max-pine"].priority != 50 || pinned["jdoe"].priority != 40 {
+		t.Fatalf("pin is not alone at the top: %+v", pinned)
+	}
+	// An ended 5-hour window puts the account back before the next reading.
+	f.set(f.sessions, "andrew", 100, -0.1)
+	if back := f.plan(t, ""); back["andrew"].priority != back["jdoe"].priority {
+		t.Fatalf("andrew did not return: %+v", back["andrew"])
+	}
+}
+
+// CPA restarts its rotation whenever a weight changes, so ordinary movement
+// between polls must not touch them.
+func TestClaudeWeightsAreStableBetweenPolls(t *testing.T) {
+	f := kiwiFixture()
+	before := f.plan(t, "")
+	f.apply(before)
+	f.set(f.weekly, "jdoe", 8, 22.8)
+	f.set(f.weekly, "max-nathan", 2, 125)
+	for name, item := range f.plan(t, "") {
+		if item.weight != before[name].weight {
+			t.Fatalf("%s moved from %d to %d", name, before[name].weight, item.weight)
+		}
+	}
+	f.set(f.weekly, "jdoe", 80, 15)
+	if after := f.plan(t, ""); after["jdoe"].weight >= before["jdoe"].weight/2 {
+		t.Fatalf("jdoe kept %d%% with its quota mostly spent", after["jdoe"].weight)
+	}
+}
+
+func TestBalancedPoolHealthIsInOrder(t *testing.T) {
+	f := kiwiFixture()
+	plan, err := planResetPriorities(f.files, f.weekly, f.sessions, f.now.UnixMilli(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shares := poolShares(plan)
+	order := []RoutingAccount{}
+	for i, item := range plan {
+		order = append(order, RoutingAccount{Priority: item.priority, Share: shares[i], orderChecked: true, orderTier: int(item.tier), orderKey: item.sortKey})
+	}
 	if h := summarizeRouting(RoutingStatus{Enabled: true, Order: order}); h.OutOfOrder {
-		t.Fatalf("two-class order falsely flagged out_of_order: %+v", h)
+		t.Fatalf("balanced accounts flagged out of order: %+v", order)
+	}
+	order[1].Share = 0
+	if h := summarizeRouting(RoutingStatus{Enabled: true, Order: order}); !h.OutOfOrder {
+		t.Fatal("missed two unbalanced accounts at one priority")
 	}
 }

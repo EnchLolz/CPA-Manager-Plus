@@ -46,6 +46,7 @@ type ClaudeQuotaWorker struct {
 	pin       *RoutingPin
 	pinPath   string
 	pins      chan routingPinRequest
+	stale     cooldownClearer
 	// lastWarning keeps a persistent ranking warning to one log line.
 	lastWarning string
 }
@@ -100,6 +101,7 @@ func (w *ClaudeQuotaWorker) Start(ctx context.Context, usage fableReader) {
 
 func (w *ClaudeQuotaWorker) poll(ctx context.Context) error {
 	defer reportRoutingHealth("claude")
+	started := w.now()
 	setup, ok, err := w.config.ResolveSetup(ctx)
 	if err != nil || !ok {
 		return err
@@ -132,13 +134,37 @@ func (w *ClaudeQuotaWorker) poll(ctx context.Context) error {
 	}
 	updateRoutingStatus("claude", func(status *RoutingStatus) {
 		status.Enabled = w.resetPriority
-		status.Strategy = "5h laxity first, Max overflow & flush"
+		status.Strategy = "balanced by quota left and time to reset"
 		status.LastPollAtMS = time.Now().UnixMilli()
 	})
 	if w.resetPriority {
+		w.clearStaleCooldowns(ctx, setup, files, started)
 		return w.applyAndReport(ctx, setup, files)
 	}
 	return nil
+}
+
+// clearStaleCooldowns lets CPA use accounts again whose limits Anthropic reset
+// early. Only readings from this poll count, since an older one may predate the
+// rejection that started the cooldown.
+func (w *ClaudeQuotaWorker) clearStaleCooldowns(ctx context.Context, setup store.Setup, files []cpaauthfiles.File, started time.Time) {
+	left := func(windows map[string]quotasvc.WindowInput, index string) (ready, known bool) {
+		q, ok := windows[index]
+		return ok && q.UsedPercent != nil && *q.UsedPercent < 100 && q.ObservedAtMS >= started.UnixMilli(), ok
+	}
+	for _, file := range files {
+		if !strings.EqualFold(file.Provider, "claude") || !w.stale.due(file, started) {
+			continue
+		}
+		weekly, _ := left(w.weekly, file.AuthIndex)
+		session, capped := left(w.session, file.AuthIndex)
+		if !weekly || (capped && !session) {
+			continue
+		}
+		if err := w.stale.clear(ctx, w.client, setup, file, started); err != nil {
+			log.Printf("[claude-quota] %v", err)
+		}
+	}
 }
 
 // readUsage reads an account's limits. CPA fills in the token, which never

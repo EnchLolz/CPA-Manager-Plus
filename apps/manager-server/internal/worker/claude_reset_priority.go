@@ -15,11 +15,6 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
-// routingQuotaMaxAge bounds how long a weekly observation keeps ranking an
-// account whose quota can no longer be read. A weekly reset is fixed for its
-// cycle and usage only grows within it, so an observation stays a sound sort
-// key through the hour-long quota backoff, but not for a credential that has
-// stopped working.
 const (
 	// routingQuotaMaxAge bounds how long a weekly observation keeps ranking an
 	// account whose quota can no longer be read. A weekly reset is fixed for its
@@ -32,20 +27,27 @@ const (
 	// Team 5x averages ~16.7% (6 windows = 30h), Pro 1x averages ~13.5% (7.4 windows = 37h).
 	claudeTeamPctPerFiveHour = 16.7
 	claudeProPctPerFiveHour  = 13.5
-	fiveHourWindowMS         = int64(5 * time.Hour / time.Millisecond)
 
-	// 5h-capped accounts with <= 24h of slack left stay ahead of Max flush
-	// windows so they do not permanently lose irrecoverable 5-hour slots.
-	cappedCriticalLaxitySec = int64(24 * time.Hour / time.Second)
+	// Weekly allowance of each plan relative to Pro. Measured on Kiwi over Nov-Dec
+	// 2026 as API-equivalent usage per weekly percent: about $22 on Max 20x,
+	// $11.50 on Team 5x and $2.70 on Pro. The plan names overstate the
+	// difference, since 20x and 5x describe the 5-hour limit.
+	claudeMaxWeeklySize  = 8.0
+	claudeTeamWeeklySize = 4.0
+	claudeProWeeklySize  = 1.0
 
-	// Within normal 5h-capped accounts, an already-ticking partial 5h window
-	// expiring within 2 hours finishes before opening an idle account.
-	activeFiveHourFinishWindowMS = int64(2 * time.Hour / time.Millisecond)
+	weeklyHours  = 168.0
+	sessionHours = 5.0
+	// Quota about to reset is worth spending now, but one account must not get
+	// an unbounded weight in its final minutes.
+	minWeeklyHours  = 1.0
+	minSessionHours = 0.1
 
-	// Uncapped Max accounts enter their end-of-cycle flush window when
-	// time-to-reset <= max(6h, remainingPercent / 3% per hour).
-	maxFlushMinWindowMS  = int64(6 * time.Hour / time.Millisecond)
-	maxFlushMSPerPercent = int64(20 * time.Minute / time.Millisecond)
+	// CPA forgets how it has spread sessions whenever a weight changes, and then
+	// starts again from the largest account. Weights are kept until an account's
+	// share is off by both of these.
+	shareTolerancePoints   = 4.0
+	shareToleranceRelative = 0.25
 )
 
 var errNoWeeklyQuotas = errors.New("reset priority unchanged: no current weekly quotas")
@@ -53,11 +55,7 @@ var errNoWeeklyQuotas = errors.New("reset priority unchanged: no current weekly 
 type quotaTier int
 
 const (
-	tierCappedCritical quotaTier = iota
-	tierUncappedFlush
-	tierCappedActiveFinish
-	tierCappedNormal
-	tierUncappedNormal
+	tierReady quotaTier = iota
 	tierSessionExhausted
 	tierUnknown
 	tierWeeklyExhausted
@@ -67,15 +65,16 @@ type resetPriority struct {
 	file     cpaauthfiles.File
 	priority int
 	tier     quotaTier
-	// sortKey is the primary ascending sort key within tier (quantized to seconds).
+	// sortKey is the primary ascending sort key within tier.
 	sortKey int64
-	// laxitySec is the remaining slack in seconds for 5h-capped accounts.
-	laxitySec int64
+	// pace is how fast a ready account should be used, in Pro-sized weekly
+	// percent per hour.
+	pace float64
+	// weight is the account's share of the balanced pool in percent, or 0 for an
+	// account outside it.
+	weight int
 	// weekly is the observation the account was ranked by; zero when unknown.
 	weekly quotasvc.WindowInput
-	// session is the current 5-hour observation when the account is 5h-capped.
-	session    quotasvc.WindowInput
-	hasSession bool
 }
 
 // currentWeekly returns an account's weekly window when it is recent enough to
@@ -135,64 +134,80 @@ func claudePctPerFiveHour(file cpaauthfiles.File) float64 {
 	return claudeTeamPctPerFiveHour
 }
 
-func cappedLaxitySec(file cpaauthfiles.File, weekly quotasvc.WindowInput, now int64) int64 {
-	if weekly.CycleEndMS == nil || weekly.UsedPercent == nil {
-		return math.MaxInt64
+func claudeWeeklySize(file cpaauthfiles.File) float64 {
+	tier, _ := file.Raw["rate_limit_tier"].(string)
+	org, _ := file.Raw["organization_type"].(string)
+	switch tier, org = strings.ToLower(strings.TrimSpace(tier)), strings.ToLower(strings.TrimSpace(org)); {
+	case strings.HasSuffix(tier, "_20x"):
+		return claudeMaxWeeklySize
+	case strings.HasSuffix(tier, "_5x"):
+		return claudeTeamWeeklySize
+	case tier == "default_claude_ai" || org == "claude_pro":
+		return claudeProWeeklySize
+	case org == "claude_max":
+		return claudeMaxWeeklySize
+	default:
+		return claudeTeamWeeklySize
 	}
-	remPct := math.Max(0, 100.0-*weekly.UsedPercent)
-	requiredMS := int64(math.Round((remPct / claudePctPerFiveHour(file)) * float64(fiveHourWindowMS)))
-	return (*weekly.CycleEndMS - now - requiredMS) / 1000
 }
 
-func maxFlushWindowMS(weekly quotasvc.WindowInput) int64 {
-	if weekly.UsedPercent == nil {
-		return maxFlushMinWindowMS
+func hoursUntil(end *int64, now int64, idle, least float64) float64 {
+	if end == nil {
+		return idle
 	}
-	remPct := math.Max(0, 100.0-*weekly.UsedPercent)
-	windowMS := int64(math.Round(remPct * float64(maxFlushMSPerPercent)))
-	if windowMS < maxFlushMinWindowMS {
-		return maxFlushMinWindowMS
-	}
-	return windowMS
+	return math.Max(least, float64(*end-now)/float64(time.Hour/time.Millisecond))
 }
 
-func classifyClaudeAccount(file cpaauthfiles.File, weekly quotasvc.WindowInput, session quotasvc.WindowInput, hasSession bool, now int64) (quotaTier, int64, int64) {
-	weeklyReset := resetSortKey(weekly)
-	if *weekly.UsedPercent >= 100 {
-		return tierWeeklyExhausted, weeklyReset, math.MaxInt64
-	}
+// claudePace is the rate that would use up an account's weekly quota exactly at
+// its reset, limited by what its current 5-hour window still allows. Steering
+// traffic in proportion to it drains every account evenly, and favors quota
+// that would otherwise expire.
+func claudePace(file cpaauthfiles.File, weekly, session quotasvc.WindowInput, hasSession bool, now int64) float64 {
+	pace := (100 - *weekly.UsedPercent) / hoursUntil(weekly.CycleEndMS, now, weeklyHours, minWeeklyHours)
 	if hasSession {
-		sessionReset := resetSortKey(session)
-		if session.UsedPercent != nil && *session.UsedPercent >= 100 {
-			return tierSessionExhausted, sessionReset, math.MaxInt64
-		}
-		laxity := cappedLaxitySec(file, weekly, now)
-		if laxity <= cappedCriticalLaxitySec {
-			return tierCappedCritical, laxity, laxity
-		}
-		if session.CycleEndMS != nil && session.UsedPercent != nil && *session.UsedPercent > 0 && *session.CycleEndMS-now <= activeFiveHourFinishWindowMS {
-			return tierCappedActiveFinish, sessionReset, laxity
-		}
-		return tierCappedNormal, laxity, laxity
+		allowed := (100 - *session.UsedPercent) / 100 * claudePctPerFiveHour(file)
+		pace = math.Min(pace, allowed/hoursUntil(session.CycleEndMS, now, sessionHours, minSessionHours))
 	}
-	if weekly.CycleEndMS != nil && *weekly.CycleEndMS-now <= maxFlushWindowMS(weekly) {
-		return tierUncappedFlush, weeklyReset, math.MaxInt64
+	return pace * claudeWeeklySize(file)
+}
+
+// balanceWeights turns paces into percentages for CPA's weighted round robin.
+// It returns the weights CPA already has while they are still close enough.
+// Every account keeps at least 1, because CPA never uses a weight of 0.
+func balanceWeights(pool []resetPriority) []int {
+	var pace, held float64
+	for _, item := range pool {
+		pace += item.pace
+		weight, ok := currentWeight(item.file)
+		if !ok || weight <= 0 {
+			held = math.NaN()
+		}
+		held += float64(weight)
 	}
-	return tierUncappedNormal, weeklyReset, math.MaxInt64
+	target, current := make([]int, len(pool)), make([]int, len(pool))
+	keep := !math.IsNaN(held)
+	for i, item := range pool {
+		share := 100.0 / float64(len(pool))
+		if pace > 0 {
+			share = 100 * item.pace / pace
+		}
+		target[i] = int(math.Max(1, math.Round(share)))
+		if keep {
+			current[i], _ = currentWeight(item.file)
+			drift := math.Abs(100*float64(current[i])/held - share)
+			keep = drift <= math.Max(shareTolerancePoints, shareToleranceRelative*share)
+		}
+	}
+	if keep {
+		return current
+	}
+	return target
 }
 
 func routingTierLabel(tier quotaTier) string {
 	switch tier {
-	case tierCappedCritical:
-		return "5h critical"
-	case tierUncappedFlush:
-		return "max flush"
-	case tierCappedActiveFinish:
-		return "5h active"
-	case tierCappedNormal:
-		return "5h capped"
-	case tierUncappedNormal:
-		return "max overflow"
+	case tierReady:
+		return "balanced"
 	case tierSessionExhausted:
 		return "5h full"
 	case tierWeeklyExhausted:
@@ -202,42 +217,55 @@ func routingTierLabel(tier quotaTier) string {
 	}
 }
 
-// planResetPriorities ranks enabled Claude credentials using a two-class
-// laxity + Max flush policy:
-//  1. Critical 5h-capped accounts (<= 24h slack) by lowest laxity first.
-//  2. Uncapped Max accounts inside their end-of-cycle flush window by earliest reset.
-//  3. Active 5h-capped accounts whose partial 5h window expires within 2h.
-//  4. Normal 5h-capped accounts by lowest laxity first (so 5h clocks stay busy
-//     before touching uncapped Max capacity).
-//  5. Uncapped Max accounts outside their flush window by earliest reset (burst overflow).
-//  6. 5h-exhausted accounts by earliest 5h reset.
-//  7. Accounts with unknown weekly quota in their current priority order.
-//  8. Weekly-exhausted accounts by earliest weekly reset.
+// planResetPriorities decides how CPA spreads sessions over the enabled Claude
+// credentials:
+//  1. Accounts with quota left share the top priority. CPA spreads sessions over
+//     them by weight, in proportion to claudePace.
+//  2. 5h-exhausted accounts by earliest 5h reset.
+//  3. Accounts with unknown weekly quota in their current priority order.
+//  4. Weekly-exhausted accounts by earliest weekly reset.
 //
-// A manual pin goes first unless its weekly or 5-hour limit is known to be exhausted.
+// A manual pin goes first, alone, unless its weekly or 5-hour limit is known to
+// be exhausted.
 func planResetPriorities(files []cpaauthfiles.File, windows map[string]quotasvc.WindowInput, sessions map[string]quotasvc.WindowInput, now int64, pinned string) ([]resetPriority, error) {
-	ranked := []resetPriority{}
+	pool, rest := []resetPriority{}, []resetPriority{}
 	known := 0
 	for _, file := range files {
 		if !strings.EqualFold(file.Provider, "claude") || file.Disabled {
 			continue
 		}
-		item := resetPriority{file: file, tier: tierUnknown, laxitySec: math.MaxInt64}
-		if q, ok := currentWeekly(windows, file.AuthIndex, now); ok {
-			s, hasSession := currentSession(sessions, file.AuthIndex, now)
-			item.weekly = q
-			item.session = s
-			item.hasSession = hasSession
-			item.tier, item.sortKey, item.laxitySec = classifyClaudeAccount(file, q, s, hasSession, now)
+		item := resetPriority{file: file, tier: tierUnknown}
+		if weekly, ok := currentWeekly(windows, file.AuthIndex, now); ok {
 			known++
+			item.weekly = weekly
+			session, hasSession := currentSession(sessions, file.AuthIndex, now)
+			switch {
+			case *weekly.UsedPercent >= 100:
+				item.tier, item.sortKey = tierWeeklyExhausted, resetSortKey(weekly)
+			case hasSession && *session.UsedPercent >= 100:
+				item.tier, item.sortKey = tierSessionExhausted, resetSortKey(session)
+			default:
+				item.tier, item.pace = tierReady, claudePace(file, weekly, session, hasSession, now)
+				pool = append(pool, item)
+				continue
+			}
 		}
-		ranked = append(ranked, item)
+		rest = append(rest, item)
 	}
-	if known == 0 && len(ranked) > 0 && pinned == "" {
+	if known == 0 && len(rest) > 0 && pinned == "" {
 		return nil, errNoWeeklyQuotas
 	}
-	sort.SliceStable(ranked, func(i, j int) bool {
-		a, b := ranked[i], ranked[j]
+	for i, weight := range balanceWeights(pool) {
+		pool[i].weight, pool[i].sortKey = weight, -int64(weight)
+	}
+	sort.SliceStable(pool, func(i, j int) bool {
+		if pool[i].weight != pool[j].weight {
+			return pool[i].weight > pool[j].weight
+		}
+		return pool[i].file.Name < pool[j].file.Name
+	})
+	sort.SliceStable(rest, func(i, j int) bool {
+		a, b := rest[i], rest[j]
 		if a.tier != b.tier {
 			return a.tier < b.tier
 		}
@@ -247,26 +275,45 @@ func planResetPriorities(files []cpaauthfiles.File, windows map[string]quotasvc.
 			if pa != pb {
 				return pa > pb
 			}
-		} else {
-			if a.sortKey != b.sortKey {
-				return a.sortKey < b.sortKey
-			}
-			if a.laxitySec != b.laxitySec {
-				return a.laxitySec < b.laxitySec
-			}
-			if ka, kb := resetSortKey(a.weekly), resetSortKey(b.weekly); ka != kb {
-				return ka < kb
-			}
+		} else if a.sortKey != b.sortKey {
+			return a.sortKey < b.sortKey
 		}
 		return a.file.Name < b.file.Name
 	})
-	ranked = pinFirst(ranked, func(item resetPriority) bool {
+	// Priorities count up from the back. The whole pool shares one.
+	top := (len(rest) + 1) * 10
+	for i := range pool {
+		pool[i].priority = top
+	}
+	for i := range rest {
+		rest[i].priority = (len(rest) - i) * 10
+	}
+	ranked := pinFirst(append(pool, rest...), func(item resetPriority) bool {
 		return pinned != "" && item.file.AuthIndex == pinned && item.tier != tierWeeklyExhausted && item.tier != tierSessionExhausted
 	})
-	for i := range ranked {
-		ranked[i].priority = (len(ranked) - i) * 10
+	if len(ranked) > 0 && pinned != "" && ranked[0].file.AuthIndex == pinned {
+		ranked[0].priority = top + 10
 	}
 	return ranked, nil
+}
+
+// poolShares returns each account's percentage of its provider's traffic when
+// several accounts share the top priority, and zeros when one account is alone.
+func poolShares(plan []resetPriority) []int {
+	shares := make([]int, len(plan))
+	total, members := 0, 0
+	for _, item := range plan {
+		if item.priority == plan[0].priority {
+			total += item.weight
+			members++
+		}
+	}
+	for i, item := range plan {
+		if members > 1 && item.priority == plan[0].priority && total > 0 {
+			shares[i] = int(math.Max(1, math.Round(100*float64(item.weight)/float64(total))))
+		}
+	}
+	return shares
 }
 
 // routingWarning describes accounts ranked without a current quota. When none
@@ -374,7 +421,8 @@ func (w *ClaudeQuotaWorker) applyResetPriority(ctx context.Context, setup store.
 		w.lastWarning = warning
 	}
 	order := make([]RoutingAccount, 0, len(plan))
-	for _, item := range plan {
+	shares := poolShares(plan)
+	for i, item := range plan {
 		failure := w.retries[item.file.AuthIndex]
 		orderKey := item.sortKey
 		if item.tier == tierUnknown {
@@ -384,7 +432,7 @@ func (w *ClaudeQuotaWorker) applyResetPriority(ctx context.Context, setup store.
 			Name: item.file.Name, AuthIndex: item.file.AuthIndex, Priority: item.priority,
 			Tier: routingTierLabel(item.tier), CycleEndMS: item.weekly.CycleEndMS, UsedPercent: item.weekly.UsedPercent,
 			Pinned: item.file.AuthIndex == pinned, QuotaUnknown: item.tier == tierUnknown,
-			QuotaError: failure.Error, QuotaErrorStatus: failure.Status,
+			QuotaError: failure.Error, QuotaErrorStatus: failure.Status, Share: shares[i],
 			orderChecked: true, orderTier: int(item.tier), orderKey: orderKey,
 		})
 	}
@@ -394,13 +442,20 @@ func (w *ClaudeQuotaWorker) applyResetPriority(ctx context.Context, setup store.
 		status.LastAppliedAtMS = now
 	})
 	for _, item := range plan {
-		if current, ok := currentPriority(item.file); ok && current == item.priority {
+		fields := map[string]any{}
+		if current, ok := currentPriority(item.file); !ok || current != item.priority {
+			fields["priority"] = item.priority
+		}
+		if current, ok := currentWeight(item.file); item.weight > 0 && (!ok || current != item.weight) {
+			fields["weight"] = item.weight
+		}
+		if len(fields) == 0 {
 			continue
 		}
-		if err := patchAuthFilePriority(ctx, w.client, setup, item.file, item.priority); err != nil {
+		if err := patchAuthFileRouting(ctx, w.client, setup, item.file, fields); err != nil {
 			return fmt.Errorf("reset priority: %w", err)
 		}
-		log.Printf("[claude-reset-priority] updated %s to %d", item.file.Name, item.priority)
+		log.Printf("[claude-reset-priority] updated %s to %v", item.file.Name, fields)
 	}
 	return planErr
 }

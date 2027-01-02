@@ -37,9 +37,9 @@ func TestRoutingHealthRedactsAccountsAndRespectsPins(t *testing.T) {
 
 	// Ordered multi-tier accounts validate (orderTier, orderKey) rather than raw reset timestamps.
 	multi := RoutingStatus{Enabled: true, Order: []RoutingAccount{
-		{Priority: 30, CycleEndMS: &late, UsedPercent: &used, orderChecked: true, orderTier: int(tierCappedNormal), orderKey: 500},
-		{Priority: 20, CycleEndMS: &early, UsedPercent: &used, orderChecked: true, orderTier: int(tierUncappedNormal), orderKey: 100},
-		{Priority: 10, CycleEndMS: &late, UsedPercent: &used, orderChecked: true, orderTier: int(tierUncappedNormal), orderKey: 200},
+		{Priority: 30, CycleEndMS: &late, UsedPercent: &used, orderChecked: true, orderTier: int(tierReady), orderKey: 500},
+		{Priority: 20, CycleEndMS: &early, UsedPercent: &used, orderChecked: true, orderTier: int(tierSessionExhausted), orderKey: 100},
+		{Priority: 10, CycleEndMS: &late, UsedPercent: &used, orderChecked: true, orderTier: int(tierSessionExhausted), orderKey: 200},
 	}}
 	if summarizeRouting(multi).OutOfOrder {
 		t.Fatal("valid multi-tier order flagged out_of_order")
@@ -48,7 +48,7 @@ func TestRoutingHealthRedactsAccountsAndRespectsPins(t *testing.T) {
 	if !summarizeRouting(multi).OutOfOrder {
 		t.Fatal("missed intra-tier key inversion")
 	}
-	multi.Order[1].orderTier, multi.Order[2].orderTier = int(tierUncappedNormal), int(tierCappedNormal)
+	multi.Order[1].orderTier, multi.Order[2].orderTier = int(tierSessionExhausted), int(tierReady)
 	if !summarizeRouting(multi).OutOfOrder {
 		t.Fatal("missed tier inversion")
 	}

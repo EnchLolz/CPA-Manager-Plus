@@ -26,25 +26,29 @@ func TestResetPriorityPinGoesFirstUnlessExhausted(t *testing.T) {
 		"b": {CycleEndMS: &b, ObservedAtMS: now, UsedPercent: &usedB},
 		"c": {CycleEndMS: &c, ObservedAtMS: now, UsedPercent: &usedC},
 	}
-	check := func(pinned string, want ...string) {
+	check := func(pinned string, a, b, c int) {
 		t.Helper()
 		plan, err := planResetPriorities(files, windows, nil, now, pinned)
-		if err != nil || len(plan) != len(want) {
+		if err != nil || len(plan) != 3 {
 			t.Fatalf("plan=%v err=%v", plan, err)
 		}
-		for i, item := range plan {
-			if item.file.AuthIndex != want[i] || item.priority != (len(want)-i)*10 {
-				t.Fatalf("pin %q position %d: got %s/%d, want %s", pinned, i, item.file.AuthIndex, item.priority, want[i])
+		want := map[string]int{"a": a, "b": b, "c": c}
+		for _, item := range plan {
+			if item.priority != want[item.file.AuthIndex] {
+				t.Fatalf("pin %q: %s has priority %d, want %d", pinned, item.file.AuthIndex, item.priority, want[item.file.AuthIndex])
 			}
 		}
+		if pinned != "" && want[pinned] == 20 && usedB < 100 && plan[0].file.AuthIndex != pinned {
+			t.Fatalf("pin %q is not listed first", pinned)
+		}
 	}
-	check("", "a", "b", "c")
-	check("b", "b", "a", "c")
-	check("c", "c", "a", "b")
-	check("missing", "a", "b", "c")
+	check("", 10, 10, 10)
+	check("b", 10, 20, 10)
+	check("c", 10, 10, 20)
+	check("missing", 10, 10, 10)
 	// An exhausted pinned account cannot serve traffic, so it keeps its automatic slot.
 	usedB = 100
-	check("b", "a", "c", "b")
+	check("b", 20, 10, 20)
 }
 
 func TestCodexPinGoesAheadOfTierOrder(t *testing.T) {
@@ -68,6 +72,7 @@ type fakeClaudeCPA struct {
 	denied     map[string]bool
 	disabled   map[string]bool
 	priorities map[string]int
+	weights    map[string]int
 	patches    int
 }
 
@@ -78,7 +83,11 @@ func (f *fakeClaudeCPA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/v8/management/credentials":
 		files := []map[string]any{}
 		for _, index := range []string{"a", "b"} {
-			files = append(files, map[string]any{"name": index + ".json", "provider": "claude", "auth_index": index, "disabled": f.disabled[index], "priority": f.priorities[index]})
+			file := map[string]any{"name": index + ".json", "provider": "claude", "auth_index": index, "disabled": f.disabled[index], "priority": f.priorities[index]}
+			if weight, ok := f.weights[index]; ok {
+				file["weight"] = weight
+			}
+			files = append(files, file)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"files": files})
 	case "/v8/management/requests/api-call":
@@ -94,10 +103,20 @@ func (f *fakeClaudeCPA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/v8/management/credentials/fields":
 		var req struct {
 			Name     string `json:"name"`
-			Priority int    `json:"priority"`
+			Priority *int   `json:"priority"`
+			Weight   *int   `json:"weight"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		f.priorities[req.Name[:len(req.Name)-len(".json")]] = req.Priority
+		index := req.Name[:len(req.Name)-len(".json")]
+		if req.Priority != nil {
+			f.priorities[index] = *req.Priority
+		}
+		if req.Weight != nil {
+			if f.weights == nil {
+				f.weights = map[string]int{}
+			}
+			f.weights[index] = *req.Weight
+		}
 		f.patches++
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	default:
@@ -139,8 +158,11 @@ func TestClaudePinAppliesImmediatelyPersistsAndEnds(t *testing.T) {
 	if err := worker.poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := cpa.snapshot(); got["a"] != 20 || got["b"] != 10 {
-		t.Fatalf("automatic order not applied: %v", got)
+	if got, _ := cpa.snapshot(); got["a"] != 10 || got["b"] != 10 {
+		t.Fatalf("accounts do not share the top priority: %v", got)
+	}
+	if cpa.weights["a"] < 1 || cpa.weights["b"] <= cpa.weights["a"] {
+		t.Fatalf("weights do not follow quota left: %v", cpa.weights)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -205,7 +227,7 @@ func TestClaudePinAppliesImmediatelyPersistsAndEnds(t *testing.T) {
 	if err := restarted.poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := cpa.snapshot(); restarted.pin != nil || got["a"] != 20 || got["b"] != 10 {
+	if got, _ := cpa.snapshot(); restarted.pin != nil || got["a"] != 10 || got["b"] != 10 {
 		t.Fatalf("expired pin still applied: %+v %v", restarted.pin, got)
 	}
 	if _, err := os.Stat(routingPinPath(dataDir, "claude")); !os.IsNotExist(err) {

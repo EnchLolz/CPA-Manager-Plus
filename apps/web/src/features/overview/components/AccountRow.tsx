@@ -71,9 +71,11 @@ export function AccountRow({
       ? { text: 'In use', title: `${live.calls} requests in the last 30 minutes` }
       : pinned
         ? { text: 'Pinned', title: 'New sessions start on this account.' }
-        : routing?.rank === 1
+        : routing?.rank === 1 && !routing.account.share
           ? { text: 'Next', title: 'New sessions start on this account.' }
           : null;
+
+  const share = credential.disabled ? 0 : (routing?.account.share ?? 0);
 
   return (
     <li
@@ -90,6 +92,13 @@ export function AccountRow({
           {status && (
             <span className={styles.status} title={status.title}>
               {status.text}
+            </span>
+          )}
+          {share > 0 && (
+            <span
+              title={`New sessions are spread over the accounts with quota left. About ${share}% of requests go to this one.`}
+            >
+              {share}% share
             </span>
           )}
         </span>

@@ -73,8 +73,12 @@ func summarizeRouting(s RoutingStatus) routingHealth {
 				}
 			}
 		}
-		if i > 0 && a.Priority >= s.Order[i-1].Priority {
-			h.OutOfOrder = true
+		if i > 0 {
+			prev := s.Order[i-1]
+			balanced := a.Share > 0 && prev.Share > 0
+			if a.Priority > prev.Priority || (a.Priority == prev.Priority && !balanced) {
+				h.OutOfOrder = true
+			}
 		}
 		if a.QuotaUnknown {
 			h.Unknown++

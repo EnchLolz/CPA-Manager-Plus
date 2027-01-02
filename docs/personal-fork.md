@@ -51,19 +51,27 @@ custom features below. Kiwi tests and deploys the result automatically.
   account-wide and model-family weekly windows as quota snapshots. Rejected logins
   back off for up to an hour, but a renewed credential is read on the next poll.
 - **Reset-priority routing** (`claude_reset_priority.go`): when
-  `CLAUDE_RESET_PRIORITY=true`, enabled Claude credentials get CPA `priority`
-  values using a two-class laxity and Max flush policy. Five-hour-capped
-  accounts (Team/Pro) rank ahead of uncapped Max accounts by lowest laxity
-  (time to weekly reset minus the minimum 5-hour cycles needed to spend the
-  remaining weekly quota), with critical capped accounts (`<= 24h` slack) first,
-  Max accounts promoting only inside their end-of-cycle flush window, and
-  5-hour or weekly exhausted accounts dropping to the bottom.
+  `CLAUDE_RESET_PRIORITY=true`, enabled Claude credentials with quota left share
+  one CPA `priority`, and CPA spreads sessions over them by `weight`. A weight
+  follows the pace that would use up the account's weekly quota exactly at its
+  reset: plan size x quota left / time to reset, limited by what its 5-hour window
+  still allows. Plan sizes are measured weekly allowances (Max 20x : Team : Pro =
+  8 : 4 : 1). Weights change only when a share drifts, because CPA restarts its
+  rotation on every change. Accounts with a spent 5-hour window, an unknown quota
+  or a spent weekly quota follow at lower priorities. This needs
+  `routing.strategy: weighted-round-robin` in CPA's config; with `round-robin`
+  the accounts are used equally.
 - **Codex tier routing** (`codex_tier_priority.go`): when `CODEX_TIER_PRIORITY=true`,
   enabled Codex credentials are prioritized by subscription tier, default
   `CODEX_TIER_ORDER=plus,pro,promax`, so the Plus subscription is spent first.
+  When a preferred account has quota again, sessions that moved to a later tier
+  are released so they return to it.
   The tier comes from the credential's `plan_type` or the file name suffix.
 - Both workers report to `GET /v0/management/routing-priority`, which the
   Overview uses to order accounts.
+- **Stale cooldowns** (`cpa_cooldown.go`): CPA benches an account until the reset
+  time in the provider's rejection and does not look again. When the provider
+  reports quota left before then, both workers clear the cooldown.
 - **Manual pin** (`routing_pin.go`): the pin on an Overview row puts that
   credential at #1 while the worker keeps ordering the rest. It applies at once
   through `PUT /v0/management/routing-priority/pin` (`DELETE ?provider=` to unpin)

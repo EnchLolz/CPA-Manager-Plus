@@ -1,22 +1,20 @@
 package worker
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"sync"
 
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
 // RoutingAccount is one enabled credential in a provider's routing order.
-// Higher priority is preferred by CLIProxyAPI, so index 0 receives traffic first.
+// Higher priority is preferred by CLIProxyAPI, so index 0 receives traffic first,
+// shared with the accounts after it that have the same priority.
 type RoutingAccount struct {
 	Fable *FableQuota `json:"fable,omitempty"`
 	// Plan is the subscription, such as plan_max, once it is known.
@@ -28,6 +26,9 @@ type RoutingAccount struct {
 	CycleEndMS  *int64   `json:"cycle_end_ms,omitempty"`
 	UsedPercent *float64 `json:"used_percent,omitempty"`
 	Pinned      bool     `json:"pinned,omitempty"`
+	// Share is the percentage of the provider's traffic steered to an account
+	// that is balanced with others at the same priority.
+	Share int `json:"share,omitempty"`
 	// QuotaUnknown marks an account ranked without a current quota observation.
 	QuotaUnknown bool `json:"quota_unknown,omitempty"`
 	// QuotaError is the latest failed quota read, kept until one succeeds, with
@@ -108,28 +109,33 @@ func currentPriority(file cpaauthfiles.File) (int, bool) {
 	return 0, false
 }
 
+// currentWeight reads the routing weight CLIProxyAPI currently holds for a file.
+func currentWeight(file cpaauthfiles.File) (int, bool) {
+	number, ok := file.Raw["weight"].(json.Number)
+	if !ok {
+		return 0, false
+	}
+	weight, err := number.Int64()
+	return int(weight), err == nil
+}
+
 // patchAuthFilePriority sets only the priority field of one credential through
 // the CPA management API. It never touches enabled state or tokens.
 func patchAuthFilePriority(ctx context.Context, client *http.Client, setup store.Setup, file cpaauthfiles.File, priority int) error {
-	selector := file.ID
-	if selector == "" {
-		selector = file.Name
+	return patchAuthFileRouting(ctx, client, setup, file, map[string]any{"priority": priority})
+}
+
+func patchAuthFileRouting(ctx context.Context, client *http.Client, setup store.Setup, file cpaauthfiles.File, fields map[string]any) error {
+	body := map[string]any{"name": file.ID}
+	if file.ID == "" {
+		body["name"] = file.Name
 	}
-	body, _ := json.Marshal(map[string]any{"name": selector, "priority": priority})
-	req, err := http.NewRequestWithContext(ctx, "PATCH", cpa.NormalizeBaseURL(setup.CPAUpstreamURL)+"/v8/management/credentials/fields", bytes.NewReader(body))
+	for key, value := range fields {
+		body[key] = value
+	}
+	raw, err := cpaManagementCall(ctx, client, setup, http.MethodPatch, "/v8/management/credentials/fields", body)
 	if err != nil {
-		return fmt.Errorf("priority update: invalid endpoint")
-	}
-	req.Header.Set("Authorization", "Bearer "+setup.ManagementKey)
-	req.Header.Set("Content-Type", "application/json")
-	res, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("priority update unavailable")
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(res.Body, 65536))
-	res.Body.Close()
-	if readErr != nil || res.StatusCode < 200 || res.StatusCode >= 300 {
-		return fmt.Errorf("priority update HTTP %d", res.StatusCode)
+		return fmt.Errorf("priority update: %w", err)
 	}
 	var status struct {
 		Status string `json:"status"`

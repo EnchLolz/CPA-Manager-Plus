@@ -19,6 +19,8 @@ export interface RoutingAccount {
   cycle_end_ms?: number;
   used_percent?: number;
   pinned?: boolean;
+  /** Percentage of traffic steered here while several accounts share the top priority. */
+  share?: number;
   /** Ranked without a current quota observation, after accounts with quota left. */
   quota_unknown?: boolean;
   /** Latest failed quota read, kept until one succeeds; 401 means the login was rejected. */

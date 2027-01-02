@@ -23,8 +23,10 @@ Preserve the personal fork's behavior:
   if upstream removes that path.
 - Shared keys creating their own table outside `internal/repository/sqlite/migrate.go`,
   and all CLIProxyAPI calls using `/v8/management`.
-- Claude weekly-reset priority, quota polling/backoff, and manual routing pins.
-- Codex subscription-tier priority and its routing status.
+- Claude sessions balanced over all accounts with quota left by CPA weight, quota
+  polling/backoff, and manual routing pins.
+- Codex subscription-tier priority and its routing status, including clearing CPA
+  cooldowns the provider already lifted and returning sessions to the first tier.
 - Shared access keys, concurrent requests, usage accounting, and gateway routes.
 - Existing credentials, configuration, data formats, and migration compatibility.
 
