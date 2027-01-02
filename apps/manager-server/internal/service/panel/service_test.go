@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -260,5 +261,32 @@ func TestPanelHTMLDocumentCarriesSingleNoIndexRobotsTagOnGetAndHead(t *testing.T
 		if got := rr.Header().Values("X-Robots-Tag"); !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s X-Robots-Tag = %v, want %v", method, got, want)
 		}
+	}
+}
+
+type countingFS struct {
+	inner fs.FS
+	opens int
+}
+
+func (c *countingFS) Open(name string) (fs.File, error) {
+	c.opens++
+	return c.inner.Open(name)
+}
+
+func TestNewWithEdgeAuthDoesNotEagerlyReadEmbeddedPanel(t *testing.T) {
+	cfs := &countingFS{
+		inner: fstest.MapFS{embeddedPanelFile: &fstest.MapFile{Data: []byte(embeddedPanelBody)}},
+	}
+	s := NewWithEdgeAuth("", cfs, false)
+	if cfs.opens != 0 {
+		t.Fatalf("NewWithEdgeAuth opened embedded fs %d times, want 0 (lazy load)", cfs.opens)
+	}
+	rr := serve(t, s, http.MethodGet, "/management.html", nil)
+	if rr.Code != http.StatusOK || rr.Body.String() != embeddedPanelBody {
+		t.Fatalf("lazy serve failed: status=%d body=%q", rr.Code, rr.Body.String())
+	}
+	if cfs.opens != 1 {
+		t.Fatalf("expected 1 open after ServeManagementHTML, got %d", cfs.opens)
 	}
 }
