@@ -181,6 +181,73 @@ func TestHandleWriteAndQueryCustomPluginProviderQuotaSnapshots(t *testing.T) {
 	}
 }
 
+func TestHandleWriteGenericPluginMixedBatchAndEmptyCompleteProtection(t *testing.T) {
+	handler := newQuotaSnapshotHandler(t)
+	write := executeQuotaSnapshotRequest(t, handler, "/v0/management/quota-snapshots", `{
+		"entries": [
+			{
+				"row_key": "row-skip-first",
+				"provider": "workbuddy",
+				"account": {"auth_file_snapshot": "wb-1.json", "auth_provider_snapshot": "workbuddy", "auth_index": "wb-1"},
+				"observation": {"source": "api_query", "inventory_scope_key": "generic-plugin:wb-quota", "inventory_mode": "complete"},
+				"windows": []
+			},
+			{
+				"row_key": "row-write-middle",
+				"provider": "workbuddy",
+				"account": {"auth_file_snapshot": "wb-2.json", "auth_provider_snapshot": "workbuddy", "auth_index": "wb-2"},
+				"observation": {"source": "api_query", "inventory_scope_key": "generic-plugin:wb-quota", "inventory_mode": "complete"},
+				"windows": [{
+					"provider_window_id": "generic:bucket:Chat:5h",
+					"window_kind": "five_hour",
+					"window_mode": "unknown",
+					"model_scope_kind": "family",
+					"model_scope_key": "Chat",
+					"source": "api_query",
+					"boundary_accuracy": "unknown",
+					"used_percent": 40,
+					"remaining_percent": 60
+				}]
+			},
+			{
+				"row_key": "row-skip-last",
+				"provider": "workbuddy",
+				"account": {"auth_file_snapshot": "wb-3.json", "auth_provider_snapshot": "workbuddy", "auth_index": "wb-3"},
+				"observation": {"source": "api_query", "inventory_scope_key": "generic-plugin:wb-quota", "inventory_mode": "complete"},
+				"windows": []
+			}
+		]
+	}`)
+	if write.Code != http.StatusOK {
+		t.Fatalf("mixed write status = %d body = %s", write.Code, write.Body.String())
+	}
+	var resp quotasnapshotsvc.WriteResponse
+	if err := json.Unmarshal(write.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode mixed write response: %v", err)
+	}
+	if len(resp.Items) != 3 {
+		t.Fatalf("items len = %d, want 3 (%+v)", len(resp.Items), resp)
+	}
+	if resp.Items[0].RowKey != "row-skip-first" || resp.Items[0].InsertedCount != 0 ||
+		resp.Items[1].RowKey != "row-write-middle" || resp.Items[1].InsertedCount != 1 ||
+		resp.Items[2].RowKey != "row-skip-last" || resp.Items[2].InsertedCount != 0 {
+		t.Fatalf("unexpected mixed write items = %+v", resp.Items)
+	}
+
+	emptyPartial := executeQuotaSnapshotRequest(t, handler, "/v0/management/quota-snapshots", `{
+		"entries": [{
+			"row_key": "row-empty-partial",
+			"provider": "workbuddy",
+			"account": {"auth_file_snapshot": "wb-1.json", "auth_provider_snapshot": "workbuddy", "auth_index": "wb-1"},
+			"observation": {"source": "api_query", "inventory_scope_key": "generic-plugin:wb-quota", "inventory_mode": "partial"},
+			"windows": []
+		}]
+	}`)
+	if emptyPartial.Code != http.StatusBadRequest {
+		t.Fatalf("empty partial status = %d, want 400 (body=%s)", emptyPartial.Code, emptyPartial.Body.String())
+	}
+}
+
 func newQuotaSnapshotHandler(t *testing.T) *Handler {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))

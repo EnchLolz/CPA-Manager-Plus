@@ -40,6 +40,7 @@ type logicalWindowRow struct {
 	lastSeenAtMS              int64
 	missingSinceMS            sql.NullInt64
 	deactivatedAtMS           sql.NullInt64
+	lastObservationID         sql.NullInt64
 	relationshipKind          string
 	containerProviderWindowID string
 }
@@ -69,7 +70,7 @@ func insertObservationWrites(ctx context.Context, tx *sql.Tx, writes []model.Acc
 			return err
 		}
 		write.Observation.LifecycleApplied = lifecycleApplied
-		observationID, inserted, err := insertObservation(ctx, tx, write.Observation)
+		observationID, inserted, err := insertObservation(ctx, tx, write.Observation, write.LegacyObservationHash)
 		if err != nil {
 			return err
 		}
@@ -146,6 +147,7 @@ func persistObservationSnapshots(ctx context.Context, tx *sql.Tx, write *model.A
 		return err
 	}
 	reported := make(map[string]struct{}, len(write.Snapshots))
+	appliedCount := 0
 	earlyClosedCycleIDs := make([]int64, 0, len(write.Snapshots))
 	for snapshotIndex := range write.Snapshots {
 		snapshot := &write.Snapshots[snapshotIndex]
@@ -211,6 +213,7 @@ func persistObservationSnapshots(ctx context.Context, tx *sql.Tx, write *model.A
 			return err
 		}
 		write.InsertedSnapshotCount++
+		appliedCount++
 		reported[windowIdentity(snapshot.ProviderWindowID, snapshot.ScopeFingerprint)] = struct{}{}
 	}
 	if len(earlyClosedCycleIDs) > 1 {
@@ -220,6 +223,18 @@ func persistObservationSnapshots(ctx context.Context, tx *sql.Tx, write *model.A
 				write.Observation.ObservedAtMS, cycleID); err != nil {
 				return err
 			}
+		}
+	}
+	if isGenericPluginInventoryScopeKey(write.Observation.InventoryScopeKey) &&
+		write.Observation.InventoryMode == "partial" &&
+		appliedCount == 0 &&
+		len(write.Removed) == 0 {
+		if _, err := tx.ExecContext(
+			ctx,
+			`update account_quota_observations set lifecycle_applied = 0 where id = ?`,
+			observationID,
+		); err != nil {
+			return err
 		}
 	}
 	if err := restoreCodexRelationships(ctx, tx, write.Observation); err != nil {
@@ -372,7 +387,20 @@ func observationAdvancesLifecycle(
 	return !hasHighest || compareObservationOrder(observation, highest) > 0, nil
 }
 
-func insertObservation(ctx context.Context, tx *sql.Tx, observation model.AccountQuotaObservation) (int64, bool, error) {
+func insertObservation(ctx context.Context, tx *sql.Tx, observation model.AccountQuotaObservation, legacyObservationHash string) (int64, bool, error) {
+	if legacyObservationHash != "" && legacyObservationHash != observation.ObservationHash {
+		var existingID int64
+		err := tx.QueryRowContext(ctx,
+			`select id from account_quota_observations where observation_hash = ?`,
+			legacyObservationHash,
+		).Scan(&existingID)
+		if err == nil {
+			return existingID, false, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return 0, false, err
+		}
+	}
 	result, err := tx.ExecContext(ctx, `insert or ignore into account_quota_observations (
 		observation_hash, account_key, provider, source, source_observation_id,
 		inventory_scope_key, inventory_mode, observed_at_ms, window_count,
@@ -476,30 +504,96 @@ func reconcileReportedWindow(
 			containerProviderWindowID: snapshot.ContainerWindowID,
 		}
 	} else {
+		scopeReplaced := false
 		if window.inventoryScopeKey != observation.InventoryScopeKey {
-			return window, 0, false, nil
+			// When a credential switches from one generic plugin scope to another and a newer
+			// valid observation arrives, retire the previous plugin's activation/cycle and hand
+			// over the logical window under a new generation so the replacement plugin's
+			// snapshots persist and reload cleanly while late observations from the old plugin
+			// (ObservedAtMS < lastSeenAtMS) remain rejected.
+			if isGenericPluginInventoryScopeKey(window.inventoryScopeKey) &&
+				isGenericPluginInventoryScopeKey(observation.InventoryScopeKey) &&
+				observation.ObservedAtMS > window.lastSeenAtMS {
+				if err := deactivateWindowWithReason(
+					ctx,
+					tx,
+					window,
+					observation.ID,
+					observation.ObservedAtMS,
+					observation.CreatedAtMS,
+					"scope_replaced",
+					"scope_replaced",
+					false,
+				); err != nil {
+					return logicalWindowRow{}, 0, false, err
+				}
+				window.inventoryScopeKey = observation.InventoryScopeKey
+				window.availability = "inactive"
+				window.deactivatedAtMS = sql.NullInt64{Int64: observation.ObservedAtMS, Valid: true}
+				scopeReplaced = true
+			} else {
+				return window, 0, false, nil
+			}
+		} else if isGenericPluginInventoryScopeKey(window.inventoryScopeKey) {
+			prevSourceObservationID, prevErr := activeActivationSourceObservationID(ctx, tx, window)
+			if prevErr != nil {
+				return logicalWindowRow{}, 0, false, prevErr
+			}
+			prevProvenance := genericObservationProvenance(prevSourceObservationID)
+			nextProvenance := genericObservationProvenance(observation.SourceObservationID)
+			if prevProvenance != nextProvenance {
+				// Missing provenance on an incoming legacy/untagged observation is unknown,
+				// never proof of replacement: keep the proven activation and cycle intact.
+				if prevProvenance != "" && nextProvenance == "" {
+					return window, 0, false, nil
+				}
+				if observation.ObservedAtMS > window.lastSeenAtMS {
+					if err := deactivateWindowWithReason(
+						ctx,
+						tx,
+						window,
+						observation.ID,
+						observation.ObservedAtMS,
+						observation.CreatedAtMS,
+						"provenance_replaced",
+						"provenance_replaced",
+						false,
+					); err != nil {
+						return logicalWindowRow{}, 0, false, err
+					}
+					window.availability = "inactive"
+					window.deactivatedAtMS = sql.NullInt64{Int64: observation.ObservedAtMS, Valid: true}
+					scopeReplaced = true
+				} else {
+					return window, 0, false, nil
+				}
+			}
 		}
-		if snapshot.WindowKind == "unknown" && window.windowKind != "" && window.windowKind != "unknown" {
-			snapshot.WindowKind = window.windowKind
-		}
-		if snapshot.WindowMode == "unknown" && window.windowMode != "" && window.windowMode != "unknown" {
-			snapshot.WindowMode = window.windowMode
+		if !scopeReplaced {
+			if snapshot.WindowKind == "unknown" && window.windowKind != "" && window.windowKind != "unknown" {
+				snapshot.WindowKind = window.windowKind
+			}
+			if snapshot.WindowMode == "unknown" && window.windowMode != "" && window.windowMode != "unknown" {
+				snapshot.WindowMode = window.windowMode
+			}
 		}
 		if observation.Provider == "claude" && window.lastSeenAtMS > observation.ObservedAtMS {
 			return window, 0, false, nil
 		}
-		restoredSameTimestampRemoval, restoreErr := restoreSameTimestampRemoval(
-			ctx,
-			tx,
-			observation,
-			window,
-		)
-		if restoreErr != nil {
-			return logicalWindowRow{}, 0, false, restoreErr
-		}
-		if restoredSameTimestampRemoval {
-			window.availability = "active"
-			window.deactivatedAtMS = sql.NullInt64{}
+		if !scopeReplaced {
+			restoredSameTimestampRemoval, restoreErr := restoreSameTimestampRemoval(
+				ctx,
+				tx,
+				observation,
+				window,
+			)
+			if restoreErr != nil {
+				return logicalWindowRow{}, 0, false, restoreErr
+			}
+			if restoredSameTimestampRemoval {
+				window.availability = "active"
+				window.deactivatedAtMS = sql.NullInt64{}
+			}
 		}
 		relationshipKind, containerWindowID, relationErr := resolveWindowRelationship(ctx, tx, observation, *snapshot, &window)
 		if relationErr != nil {
@@ -2787,7 +2881,7 @@ func findLogicalWindow(ctx context.Context, tx *sql.Tx, accountKey, provider, pr
 	err := tx.QueryRowContext(ctx, `select
 		id, provider_window_id, window_kind, window_mode, scope_fingerprint, inventory_scope_key,
 		availability, generation, absence_count, first_seen_at_ms, last_seen_at_ms,
-		missing_since_ms, deactivated_at_ms,
+		missing_since_ms, deactivated_at_ms, last_observation_id,
 		coalesce(relationship_kind, ''), coalesce(container_provider_window_id, '')
 		from account_quota_windows
 		where account_key = ? and provider = ? and provider_window_id = ? and scope_fingerprint = ?`,
@@ -2797,10 +2891,54 @@ func findLogicalWindow(ctx context.Context, tx *sql.Tx, accountKey, provider, pr
 		&window.scopeFingerprint,
 		&window.inventoryScopeKey, &window.availability, &window.generation,
 		&window.absenceCount, &window.firstSeenAtMS, &window.lastSeenAtMS,
-		&window.missingSinceMS, &window.deactivatedAtMS,
+		&window.missingSinceMS, &window.deactivatedAtMS, &window.lastObservationID,
 		&window.relationshipKind, &window.containerProviderWindowID,
 	)
 	return window, err
+}
+
+func isGenericPluginInventoryScopeKey(scopeKey string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(scopeKey)), "generic-plugin:")
+}
+
+func genericObservationProvenance(sourceObservationID string) string {
+	trimmed := strings.TrimSpace(sourceObservationID)
+	idx := strings.IndexByte(trimmed, '|')
+	if idx < 0 {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(trimmed[idx+1:]))
+}
+
+func activeActivationSourceObservationID(ctx context.Context, tx *sql.Tx, window logicalWindowRow) (string, error) {
+	var sourceObservationID string
+	err := tx.QueryRowContext(
+		ctx,
+		`select coalesce(o.source_observation_id, '')
+		 from account_quota_window_activations a
+		 join account_quota_observations o on o.id = a.activate_observation_id
+		 where a.window_id = ? and a.deactivated_at_ms is null
+		 order by a.generation desc limit 1`,
+		window.id,
+	).Scan(&sourceObservationID)
+	if err == nil {
+		return sourceObservationID, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if !window.lastObservationID.Valid {
+		return "", nil
+	}
+	err = tx.QueryRowContext(
+		ctx,
+		`select coalesce(source_observation_id, '') from account_quota_observations where id = ?`,
+		window.lastObservationID.Int64,
+	).Scan(&sourceObservationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return sourceObservationID, err
 }
 
 func activeActivationID(ctx context.Context, tx *sql.Tx, windowID int64) (int64, error) {
