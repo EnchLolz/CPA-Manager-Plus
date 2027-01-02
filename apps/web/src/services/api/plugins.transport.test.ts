@@ -18,7 +18,7 @@ vi.mock('axios', async (importOriginal) => {
 });
 
 import { apiClient } from './client';
-import { pluginStoreApi } from './plugins';
+import { pluginsApi, pluginStoreApi } from './plugins';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -64,6 +64,29 @@ describe('Panel plugin store through the real ApiClient interceptor', () => {
       method: 'post',
       headers: { Authorization: 'Bearer panel-cpa-key' },
     });
+  });
+
+  it.each([
+    [409, { error: 'plugin_update_requires_restart', restart_required: true }],
+    [409, { error: 'plugin_delete_requires_restart', restart_required: true }],
+    [500, { error: 'config_save_failed', file_deleted: true }],
+    [500, { error: 'plugin_manifest_failed' }],
+    [502, { error: 'plugin_install_failed' }],
+    [502, 'Bad gateway'],
+    [504, 'Gateway timeout'],
+  ] as const)('does not replay either mutation after HTTP %s (%j)', async (status, data) => {
+    vi.stubGlobal('window', { dispatchEvent: vi.fn(), location: new URL('http://panel.local') });
+    apiClient.setConfig({ apiBase: 'http://cpa.local:8317', managementKey: 'fixture' });
+    adapter.mockImplementation(async (config) => {
+      throw {
+        isAxiosError: true,
+        response: { status, data, headers: {} },
+        config,
+      };
+    });
+    await expect(pluginsApi.deletePlugin('demo')).rejects.toMatchObject({ status, data });
+    await expect(pluginStoreApi.install('demo')).rejects.toMatchObject({ status, data });
+    expect(adapter.mock.calls.map(([config]) => config.method)).toEqual(['delete', 'post']);
   });
 
   it('rejects path-separator plugin IDs before sending any v8 or v0 request', async () => {

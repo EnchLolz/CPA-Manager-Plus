@@ -627,6 +627,16 @@ describe('PluginsPage installed view features', () => {
     mocks.showConfirmation.mockClear();
     mocks.deletePlugin.mockClear();
     mocks.storeInstall.mockClear();
+    mocks.deletePlugin.mockResolvedValue({
+      status: 'deleted',
+      restartRequired: false,
+      ...{
+        id: baseInstalledPlugin.id,
+        path: baseInstalledPlugin.path,
+        fileDeleted: true,
+        configuredRemoved: true,
+      },
+    });
     const nonOfficialStoreEntry: Record<string, unknown> = {
       storeId: 'thirdparty/oauth-plugin',
       sourceId: 'third-party',
@@ -672,6 +682,10 @@ describe('PluginsPage installed view features', () => {
           installed: false,
           configured: false,
           registered: false,
+          effectiveEnabled: false,
+          installedVersion: '',
+          installedSourceId: '',
+          enabled: false,
           installSourceStatus: '',
         },
       ],
@@ -781,6 +795,10 @@ describe('PluginsPage installed view features', () => {
           installed: false,
           configured: false,
           registered: false,
+          effectiveEnabled: false,
+          installedVersion: '',
+          installedSourceId: '',
+          enabled: false,
           installSourceStatus: '',
         },
       ],
@@ -1434,6 +1452,26 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
     updateAvailable: true,
   };
 
+  const deleted = {
+    status: 'deleted',
+    id: installedPlugin.id,
+    path: installedPlugin.path,
+    fileDeleted: true,
+    configuredRemoved: true,
+    restartRequired: false,
+  };
+  const installed = {
+    status: 'installed',
+    id: installedPlugin.id,
+    path: installedPlugin.path,
+    sourceId: matchedEntryA.sourceId,
+    sourceUrl: matchedEntryA.sourceUrl,
+    version: matchedEntryA.version,
+    installType: matchedEntryA.installType,
+    pluginsEnabled: true,
+    restartRequired: false,
+  };
+
   const differentEntryB = {
     ...matchedEntryA,
     storeId: 'mirror-b:multi-source-plugin',
@@ -1482,7 +1520,7 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
     mocks.catalog.error = null;
     mocks.catalog.errorStatus = null;
     mocks.catalog.catalogRevision = 1;
-    mocks.deletePlugin.mockReset().mockResolvedValue({ status: 'ok', restartRequired: false });
+    mocks.deletePlugin.mockReset().mockResolvedValue(deleted);
     mocks.storeList.mockReset();
     mocks.storeInstall.mockReset().mockResolvedValue({ status: 'ok', restartRequired: false });
     mocks.pluginsList.mockReset();
@@ -1501,6 +1539,71 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
     }
   });
 
+  it.each([{}, { id: 'other' }, { status: 'ok' }, { configuredRemoved: false }])(
+    'shows unconfirmed deletion and never installs after %j',
+    async (patch) => {
+      mocks.storeList.mockResolvedValue({
+        plugins: [matchedEntryA],
+        ...{ sources: [], sourceErrors: [], pluginsEnabled: true, pluginsDir: 'plugins' },
+      });
+      mocks.pluginsList.mockResolvedValue({
+        pluginsEnabled: true, pluginsDir: 'plugins', plugins: [installedPlugin],
+      });
+      mocks.deletePlugin.mockResolvedValue(Object.keys(patch).length
+        ? { ...deleted, ...patch }
+        : { status: '', restartRequired: false });
+      await renderPage();
+      await act(async () => {
+        await getMenuItem('reinstall').onClick?.();
+      });
+      await act(async () => {
+        await renderer!.root.findByType(PluginReinstallConfirmModal).props.onConfirm();
+      });
+      expect(mocks.deletePlugin).toHaveBeenCalledOnce();
+      expect(mocks.storeInstall).not.toHaveBeenCalled();
+      expect(mocks.noop).toHaveBeenCalledWith(
+        expect.stringContaining(enLocale.plugin_operation.delete_unknown), 'warning'
+      );
+      expect(JSON.stringify(renderer!.toJSON())).toContain(enLocale.plugin_operation.unknown);
+      expect(renderer!.root.findByType(PluginReinstallConfirmModal).props.open).toBe(false);
+    }
+  );
+
+  it.each([401, 403])(
+    'resets catalog and shows error without continuing reinstall when delete returns HTTP %s',
+    async (status) => {
+      mocks.catalog.reset.mockReset();
+      const store = {
+        plugins: [matchedEntryA],
+        sources: [],
+        sourceErrors: [],
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+      };
+      mocks.storeList.mockResolvedValue(store);
+      mocks.pluginsList.mockResolvedValue({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        plugins: [installedPlugin],
+      });
+      mocks.deletePlugin.mockRejectedValueOnce(
+        Object.assign(new Error(`access denied (${status})`), { status })
+      );
+      await renderPage();
+      await act(async () => {
+        await getMenuItem('reinstall').onClick?.();
+      });
+      await act(async () => {
+        await renderer!.root.findByType(PluginReinstallConfirmModal).props.onConfirm();
+      });
+      expect(mocks.deletePlugin).toHaveBeenCalledOnce();
+      expect(mocks.storeInstall).not.toHaveBeenCalled();
+      expect(mocks.catalog.reset).toHaveBeenCalledOnce();
+      expect(mocks.noop).not.toHaveBeenCalled();
+      expect(JSON.stringify(renderer!.toJSON())).toContain(`access denied (${status})`);
+    }
+  );
+
   it('02/03/09: always selects matched A over different B regardless of [B, A] order and even when an unrelated source fails', async () => {
     const storeBefore = {
       pluginsEnabled: true,
@@ -1518,16 +1621,21 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
     const storeAfterDelete = {
       ...storeBefore,
       plugins: [
-        { ...differentEntryB, installed: false, configured: false, registered: false, installSourceStatus: '' },
-        { ...matchedEntryA, installed: false, configured: false, registered: false, installSourceStatus: '' },
+        { ...differentEntryB, installed: false, configured: false, registered: false, enabled: false, effectiveEnabled: false, installedVersion: '', installedSourceId: '', installSourceStatus: '' },
+        { ...matchedEntryA, installed: false, configured: false, registered: false, enabled: false, effectiveEnabled: false, installedVersion: '', installedSourceId: '', installSourceStatus: '' },
       ],
     };
     mocks.storeList
       .mockResolvedValueOnce(storeBefore)
       .mockResolvedValueOnce(storeBefore)
-      .mockResolvedValueOnce(storeAfterDelete);
+      .mockResolvedValueOnce(storeAfterDelete)
+      .mockResolvedValue({
+        ...storeBefore,
+        plugins: [{ ...matchedEntryA, installedVersion: '1.2.0' }],
+      });
     const reinstalledPlugin = {
       ...installedPlugin,
+      runtimeGeneration: 3,
       metadata: { ...installedPlugin.metadata!, version: '1.2.0' },
     };
     mocks.pluginsList
@@ -1550,11 +1658,11 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
     const callOrder: string[] = [];
     mocks.deletePlugin.mockImplementationOnce(async () => {
       callOrder.push('delete');
-      return { status: 'ok', restartRequired: false };
+      return deleted;
     });
     mocks.storeInstall.mockImplementationOnce(async () => {
       callOrder.push('install');
-      return { status: 'ok', restartRequired: false };
+      return installed;
     });
 
     await act(async () => {
@@ -1563,6 +1671,7 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
     });
 
     expect(callOrder).toEqual(['delete', 'install']);
+    expect(mocks.noop).toHaveBeenCalledWith(enLocale.plugin_operation.verified, 'success');
     expect(mocks.deletePlugin).toHaveBeenCalledTimes(1);
     expect(mocks.storeInstall).toHaveBeenCalledTimes(1);
     expect(mocks.storeInstall).toHaveBeenCalledWith(
@@ -1701,8 +1810,8 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
     const storeAfterDelete = {
       ...storeBefore,
       plugins: [
-        { ...matchedEntryA, installed: false, configured: false, registered: false, installSourceStatus: '' },
-        { ...differentEntryB, installed: false, configured: false, registered: false, installSourceStatus: '' },
+        { ...matchedEntryA, installed: false, configured: false, registered: false, enabled: false, effectiveEnabled: false, installedVersion: '', installedSourceId: '', installSourceStatus: '' },
+        { ...differentEntryB, installed: false, configured: false, registered: false, enabled: false, effectiveEnabled: false, installedVersion: '', installedSourceId: '', installSourceStatus: '' },
       ],
     };
 
@@ -1723,7 +1832,7 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
     expect(mocks.storeInstall).not.toHaveBeenCalled();
 
     // Case 19: deletePlugin returns restartRequired -> 0 storeInstall calls.
-    mocks.deletePlugin.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: true });
+    mocks.deletePlugin.mockReset().mockResolvedValueOnce({ ...deleted, restartRequired: true });
     mocks.storeInstall.mockReset();
     mocks.storeList.mockReset().mockResolvedValue(storeBefore);
     mocks.pluginsList.mockReset().mockResolvedValue({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [installedPlugin] });
@@ -1739,11 +1848,11 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
     expect(mocks.storeInstall).not.toHaveBeenCalled();
 
     // Case 20: deletePlugin succeeds, post-delete clean, storeInstall returns structured CPA rejection -> accurate error, 0 fallback source calls.
-    mocks.deletePlugin.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: false });
+    mocks.deletePlugin.mockReset().mockResolvedValueOnce(deleted);
     mocks.storeInstall.mockReset().mockRejectedValueOnce(
       Object.assign(new Error('release download failed'), {
         status: 502,
-        data: { error: 'plugin_install_failed', message: 'release download failed' },
+        data: { error: 'plugin_not_found', message: 'release not found' },
       })
     );
     mocks.noop.mockReset();
@@ -1774,13 +1883,13 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
       expect.objectContaining({ sourceId: 'cpamp', version: '1.2.0' })
     );
     expect(mocks.noop).toHaveBeenCalledWith(
-      expect.stringContaining('already deleted'),
+      expect.stringContaining(enLocale.plugin_operation.cleared),
       'error'
     );
 
     // Case 20b: storeInstall rejects (e.g. config_save_failed) AFTER binary landed -> reconcile finds local file -> warning (NOT "already deleted")!
-    mocks.deletePlugin.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: false });
-    mocks.storeInstall.mockReset().mockRejectedValueOnce(new Error('config_save_failed'));
+    mocks.deletePlugin.mockReset().mockResolvedValueOnce(deleted);
+    mocks.storeInstall.mockReset().mockRejectedValueOnce({ status: 500, data: { error: 'config_save_failed' } });
     mocks.noop.mockReset();
     mocks.storeList
       .mockReset()
@@ -1803,7 +1912,7 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
     });
 
     expect(mocks.noop).toHaveBeenCalledWith(
-      expect.stringContaining('local plugin files or configuration are currently present'),
+      expect.stringContaining(enLocale.plugin_operation.partial),
       'warning'
     );
     expect(mocks.noop).not.toHaveBeenCalledWith(
@@ -1812,7 +1921,7 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
     );
 
     // Case 20c: transport timeout/lost response (no HTTP status) with empty /plugins read -> stay unknown warning (CPA may still be writing).
-    mocks.deletePlugin.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: false });
+    mocks.deletePlugin.mockReset().mockResolvedValueOnce(deleted);
     mocks.storeInstall.mockReset().mockRejectedValueOnce(new Error('network timeout'));
     mocks.noop.mockReset();
     mocks.storeList
@@ -1836,7 +1945,7 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
     });
 
     expect(mocks.noop).toHaveBeenCalledWith(
-      expect.stringContaining('local state could not be verified'),
+      [enLocale.plugin_operation.partial, enLocale.plugin_operation.install_unknown, enLocale.plugin_operation.cleared].join(' · '),
       'warning'
     );
     expect(mocks.noop).not.toHaveBeenCalledWith(
@@ -1852,7 +1961,7 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
       }),
       Object.assign(new Error('Gateway Timeout'), { status: 504 }),
     ]) {
-      mocks.deletePlugin.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: false });
+      mocks.deletePlugin.mockReset().mockResolvedValueOnce(deleted);
       mocks.storeInstall.mockReset().mockRejectedValueOnce(gatewayErr);
       mocks.noop.mockReset();
       mocks.storeList
@@ -1880,7 +1989,7 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
       });
 
       expect(mocks.noop).toHaveBeenCalledWith(
-        expect.stringContaining('local state could not be verified'),
+        [enLocale.plugin_operation.partial, enLocale.plugin_operation.install_unknown, enLocale.plugin_operation.cleared].join(' · '),
         'warning'
       );
       expect(mocks.noop).not.toHaveBeenCalledWith(
@@ -1911,7 +2020,7 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
     };
     const storeAfterDelete = {
       ...storeBefore,
-      plugins: [{ ...matchedEntryA, installed: false, configured: false, registered: false, installSourceStatus: '' }],
+      plugins: [{ ...matchedEntryA, installed: false, configured: false, registered: false, enabled: false, effectiveEnabled: false, installedVersion: '', installedSourceId: '', installSourceStatus: '' }],
     };
     mocks.storeList
       .mockReset()
@@ -1920,6 +2029,7 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
       .mockResolvedValueOnce(storeAfterDelete);
     const reinstalledPlugin = {
       ...installedPlugin,
+      runtimeGeneration: 3,
       metadata: { ...installedPlugin.metadata!, version: '1.2.0' },
     };
     mocks.pluginsList
@@ -1974,8 +2084,8 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
 
     // 2. Post-install sync failure after storeInstall succeeds emits warning, NOT "already deleted".
     mocks.noop.mockReset();
-    mocks.deletePlugin.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: false });
-    mocks.storeInstall.mockReset().mockResolvedValueOnce({ status: 'ok', restartRequired: false });
+    mocks.deletePlugin.mockReset().mockResolvedValueOnce(deleted);
+    mocks.storeInstall.mockReset().mockResolvedValueOnce(installed);
     const storeBefore = {
       pluginsEnabled: true,
       pluginsDir: 'plugins',
@@ -1991,6 +2101,10 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
           installed: false,
           configured: false,
           registered: false,
+          effectiveEnabled: false,
+          installedVersion: '',
+          installedSourceId: '',
+          enabled: false,
           installSourceStatus: '',
         },
       ],
@@ -2018,7 +2132,7 @@ describe('G11-01 PluginsPage source consistency and reinstall safety matrix', ()
 
     expect(mocks.storeInstall).toHaveBeenCalledTimes(1);
     expect(mocks.noop).toHaveBeenCalledWith(
-      expect.stringContaining('succeeded, but refreshing plugin status failed'),
+      expect.stringContaining(enLocale.plugin_operation.read_failed),
       'warning'
     );
     expect(mocks.noop).not.toHaveBeenCalledWith(

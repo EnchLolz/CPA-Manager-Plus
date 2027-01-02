@@ -93,6 +93,42 @@ const asString = (value: unknown): string => {
   return String(value);
 };
 
+// Display defaults must never stand in for evidence used to authorize a write.
+const wireEvidence = (
+  source: Record<string, unknown>,
+  booleans: string[],
+  strings: string[] = [],
+  unavailable: string[] = [],
+  optional: string[] = []
+) => {
+  if (source.error || source.success === false) unavailable.push('response');
+  for (const key of [...booleans, ...strings, ...optional]) {
+    const snake = key.replace(/[A-Z]/g, (letter) => '_' + letter.toLowerCase());
+    const value = source[snake] ?? source[key];
+    if (optional.includes(key) && source[snake] === undefined && source[key] === undefined) continue;
+    if (
+      typeof value !== (booleans.includes(key) ? 'boolean' : 'string') ||
+      (snake in source && key in source && source[snake] !== source[key])
+    ) {
+      unavailable.push(key);
+    }
+  }
+  return unavailable.length ? { unavailable } : {};
+};
+
+const listEvidence = (
+  source: Record<string, unknown>,
+  plugins: (PluginListEntry | PluginStoreEntry)[]
+) => {
+  const complete =
+    !source.error &&
+    source.success !== false &&
+    Array.isArray(source.plugins) &&
+    plugins.length === source.plugins.length &&
+    plugins.every((item) => !item.unavailable?.includes('id'));
+  return wireEvidence(source, ['pluginsEnabled'], [], complete ? [] : ['plugins']);
+};
+
 const asBoolean = (value: unknown): boolean => value === true;
 
 const hasOwn = (source: object, key: string): boolean =>
@@ -367,6 +403,16 @@ const normalizePluginEntry = (value: unknown): PluginListEntry | null => {
     ...(credentialProvider ? { credentialProvider } : {}),
     ...(credentialProviders.length > 0 ? { credentialProviders } : {}),
     ...(quotaProvider ? { quotaProvider } : {}),
+    ...wireEvidence(
+      value,
+      ['configured', 'registered', 'enabled', 'effectiveEnabled'],
+      ['id', 'path'],
+      isRecord(value.metadata) &&
+        value.metadata.version !== undefined &&
+        typeof value.metadata.version !== 'string'
+        ? ['version']
+        : []
+    ),
     path: asString(value.path).trim(),
     configured: asBoolean(value.configured),
     registered: asBoolean(value.registered),
@@ -394,6 +440,7 @@ export const normalizePluginList = (value: unknown): PluginListResponse => {
     : [];
 
   return {
+    ...listEvidence(source, plugins),
     pluginsEnabled: asBoolean(source.plugins_enabled ?? source.pluginsEnabled),
     pluginsDir: asString(source.plugins_dir ?? source.pluginsDir).trim() || 'plugins',
     plugins,
@@ -751,6 +798,11 @@ const normalizePluginConfig = (value: unknown): PluginConfigObject =>
 export const normalizePluginDeleteResult = (value: unknown): PluginDeleteResult => {
   const source = isRecord(value) ? value : {};
   return {
+    ...wireEvidence(
+      source,
+      ['fileDeleted', 'configuredRemoved', 'restartRequired'],
+      ['status', 'id', 'path']
+    ),
     status: asString(source.status).trim(),
     id: asString(source.id).trim(),
     path: asString(source.path).trim(),
@@ -880,6 +932,13 @@ const normalizeStoreEntry = (value: unknown): PluginStoreEntry | null => {
       ? { isCpampRepository: asBoolean(value.is_cpamp_repository ?? value.isCpampRepository) }
       : {}),
     ...(cpampAdaptation ? { cpampAdaptation } : {}),
+    ...wireEvidence(
+      value,
+      ['installed', 'configured', 'registered', 'enabled', 'effectiveEnabled'],
+      ['id', 'path', 'sourceId', 'installType', 'repository'],
+      [],
+      ['storeId', 'version', 'sourceUrl', 'installedVersion', 'installedSourceId', 'installSourceStatus']
+    ),
     installed: asBoolean(value.installed),
     installedVersion: asString(value.installed_version ?? value.installedVersion).trim(),
     ...(installedSourceId ? { installedSourceId } : {}),
@@ -902,6 +961,7 @@ const normalizeStoreSource = (value: unknown): PluginStoreSource | null => {
     id,
     name: asString(value.name).trim(),
     url,
+    ...wireEvidence(value, [], [], [], ['id', 'url']),
     ...(value.is_cpamp !== undefined || value.isCpamp !== undefined
       ? { isCpamp: asBoolean(value.is_cpamp ?? value.isCpamp) }
       : {}),
@@ -948,6 +1008,7 @@ export const normalizePluginStoreList = (value: unknown): PluginStoreResponse =>
     : [];
 
   return {
+    ...listEvidence(source, plugins),
     pluginsEnabled: asBoolean(source.plugins_enabled ?? source.pluginsEnabled),
     pluginsDir: asString(source.plugins_dir ?? source.pluginsDir).trim() || 'plugins',
     sources: normalizeStoreSources(source.sources),
@@ -959,6 +1020,13 @@ export const normalizePluginStoreList = (value: unknown): PluginStoreResponse =>
 export const normalizePluginStoreInstallResult = (value: unknown): PluginStoreInstallResult => {
   const source = isRecord(value) ? value : {};
   return {
+    ...wireEvidence(
+      source,
+      ['pluginsEnabled', 'restartRequired'],
+      ['status', 'id', 'sourceId', 'installType', 'version', 'path'],
+      [],
+      ['sourceUrl']
+    ),
     status: asString(source.status).trim(),
     sourceId: asString(source.source_id ?? source.sourceId).trim(),
     sourceName: asString(source.source_name ?? source.sourceName).trim(),

@@ -986,8 +986,8 @@ describe('G11-01 unified plugin provenance resolution and snapshot validation', 
         {
           ...baseStore,
           plugins: [
-            { ...entryA, installed: false, configured: false, registered: false, installSourceStatus: '' },
-            { ...entryB, installed: false, configured: false, registered: false, installSourceStatus: '' },
+            { ...entryA, installed: false, configured: false, registered: false, enabled: false, effectiveEnabled: false, installedVersion: '', installedSourceId: '', installSourceStatus: '' },
+            { ...entryB, installed: false, configured: false, registered: false, enabled: false, effectiveEnabled: false, installedVersion: '', installedSourceId: '', installSourceStatus: '' },
           ],
         },
         'scope-1'
@@ -1000,7 +1000,7 @@ describe('G11-01 unified plugin provenance resolution and snapshot validation', 
         { ...basePlugins, plugins: [] },
         {
           ...baseStore,
-          plugins: [{ ...entryB, installed: false, configured: false, registered: false }],
+          plugins: [{ ...entryB, installed: false, configured: false, registered: false, enabled: false, effectiveEnabled: false, installedVersion: '', installedSourceId: '', installSourceStatus: '' }],
         },
         'scope-1'
       )
@@ -1255,7 +1255,7 @@ describe('G11-01 unified plugin provenance resolution and snapshot validation', 
           data: { error: 'plugin_install_failed', message: 'asset missing' },
         })
       )
-    ).toBe(true);
+    ).toBe(false);
     expect(
       isTerminalCpaInstallRejection(
         Object.assign(new Error('not found'), {
