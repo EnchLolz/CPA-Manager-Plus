@@ -6,7 +6,7 @@ import type { ModelPrice, UsageDetailWithEndpoint } from '@/utils/usage';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
 import { sha256Hex } from '@/utils/apiKeyHash';
 import { buildEventRows } from './eventRows';
-import { buildAccountRows } from './rowBuilders';
+import { buildAccountRows, buildApiKeyRows, buildMonitoringSummary } from './rowBuilders';
 
 const buildRows = (
   overrides: Partial<UsageDetailWithEndpoint> = {},
@@ -865,5 +865,225 @@ describe('buildEventRows', () => {
     // Reasoning already inside output for OpenAI/Claude: 100 * 1.25 + 10 * 10 = 225 micros.
     expect(Math.round(openaiRow.totalCost * 1_000_000)).toBe(225);
     expect(Math.round(claudeRow.totalCost * 1_000_000)).toBe(225);
+  });
+
+  it('propagates costStatus, fallback reasons, and missing components for parity cases', () => {
+    const [fallbackRow] = buildRows(
+      {
+        __modelName: 'custom-model',
+        tokens: { input_tokens: 1_000_000, output_tokens: 0, cache_read_tokens: 1_000_000 },
+      },
+      {
+        'custom-model': {
+          prompt: 10,
+          completion: 0,
+          cache: 0,
+          promptConfigured: true,
+          cacheReadConfigured: false,
+        },
+      }
+    );
+    expect(fallbackRow.totalCost).toBeCloseTo(1.0, 9);
+    expect(fallbackRow.costStatus).toBe('estimated_fallback');
+    expect(fallbackRow.costFallbackReasons).toEqual(['cache_read_prompt_ratio_fallback']);
+
+    const [explicitZeroRow] = buildRows(
+      {
+        __modelName: 'custom-model',
+        tokens: { input_tokens: 1_000_000, output_tokens: 0, cache_read_tokens: 1_000_000 },
+      },
+      {
+        'custom-model': {
+          prompt: 10,
+          completion: 0,
+          cache: 0,
+          cacheRead: 0,
+          promptConfigured: true,
+          cacheReadConfigured: true,
+        },
+      }
+    );
+    expect(explicitZeroRow.totalCost).toBe(0);
+    expect(explicitZeroRow.costStatus).toBe('configured_zero');
+    expect(explicitZeroRow.costFallbackReasons).toBeUndefined();
+
+    const [unpricedRow] = buildRows(
+      {
+        __modelName: 'unknown-model',
+        tokens: { input_tokens: 1_000_000, output_tokens: 0 },
+      },
+      {
+        'other-model': { prompt: 10, completion: 20, cache: 1, promptConfigured: true, completionConfigured: true },
+      }
+    );
+    expect(unpricedRow.totalCost).toBe(0);
+    expect(unpricedRow.costStatus).toBe('unpriced');
+    expect(unpricedRow.costMissingComponents).toEqual(['model']);
+
+    const [partialRow] = buildRows(
+      {
+        __modelName: 'custom-model',
+        tokens: { input_tokens: 1_000_000, output_tokens: 500_000 },
+      },
+      {
+        'custom-model': {
+          prompt: 0,
+          completion: 20,
+          cache: 0,
+          promptConfigured: false,
+          completionConfigured: true,
+        },
+      }
+    );
+    expect(partialRow.totalCost).toBeCloseTo(10.0, 9);
+    expect(partialRow.costStatus).toBe('partial');
+    expect(partialRow.costMissingComponents).toEqual(['prompt']);
+  });
+
+  it('reconciles the 5-event mixed dataset ($1.50 complete+fallback, $1.80 all-known subtotal, all 5 events retained)', () => {
+    const prices: Record<string, ModelPrice> = {
+      'model-complete': { prompt: 10, completion: 0, cache: 0, promptConfigured: true },
+      'model-fallback': { prompt: 5, completion: 0, cache: 0, promptConfigured: true, cacheReadConfigured: false },
+      'model-partial': { prompt: 0, completion: 30, cache: 0, promptConfigured: false, completionConfigured: true },
+      'model-free': {
+        prompt: 0,
+        completion: 0,
+        cache: 0,
+        cacheRead: 0,
+        promptConfigured: true,
+        cacheReadConfigured: true,
+      },
+    };
+    const rows = buildEventRows(
+      [
+        {
+          timestamp: '2026-12-20T10:01:00Z',
+          __timestampMs: Date.parse('2026-12-20T10:01:00Z'),
+          __endpoint: 'POST /v1/chat/completions',
+          source: 'acct-mix',
+          auth_index: 'auth-mix',
+          failed: false,
+          __modelName: 'model-complete',
+          tokens: { input_tokens: 100_000, output_tokens: 0, total_tokens: 100_000 },
+        },
+        {
+          timestamp: '2026-12-20T10:02:00Z',
+          __timestampMs: Date.parse('2026-12-20T10:02:00Z'),
+          __endpoint: 'POST /v1/chat/completions',
+          source: 'acct-mix',
+          auth_index: 'auth-mix',
+          failed: false,
+          __modelName: 'model-fallback',
+          tokens: { input_tokens: 1_000_000, cache_read_tokens: 1_000_000, output_tokens: 0, total_tokens: 1_000_000 },
+        },
+        {
+          timestamp: '2026-12-20T10:03:00Z',
+          __timestampMs: Date.parse('2026-12-20T10:03:00Z'),
+          __endpoint: 'POST /v1/chat/completions',
+          source: 'acct-mix',
+          auth_index: 'auth-mix',
+          failed: false,
+          __modelName: 'model-partial',
+          tokens: { input_tokens: 100_000, output_tokens: 10_000, total_tokens: 110_000 },
+        },
+        {
+          timestamp: '2026-12-20T10:04:00Z',
+          __timestampMs: Date.parse('2026-12-20T10:04:00Z'),
+          __endpoint: 'POST /v1/chat/completions',
+          source: 'acct-mix',
+          auth_index: 'auth-mix',
+          failed: false,
+          __modelName: 'model-unpriced',
+          tokens: { input_tokens: 100_000, output_tokens: 0, total_tokens: 100_000 },
+        },
+        {
+          timestamp: '2026-12-20T10:05:00Z',
+          __timestampMs: Date.parse('2026-12-20T10:05:00Z'),
+          __endpoint: 'POST /v1/chat/completions',
+          source: 'acct-mix',
+          auth_index: 'auth-mix',
+          failed: false,
+          __modelName: 'model-free',
+          tokens: { input_tokens: 100_000, cache_read_tokens: 100_000, output_tokens: 0, total_tokens: 100_000 },
+        },
+      ],
+      new Map(),
+      new Map(),
+      { byAuthIndex: new Map(), bySource: new Map(), byIdentityKey: new Map() },
+      new Map(),
+      prices,
+      new Map()
+    );
+
+    expect(rows).toHaveLength(5);
+    const byModel = new Map(rows.map((r) => [r.model, r]));
+    expect(byModel.get('model-complete')).toMatchObject({ totalCost: 1.0, costStatus: 'complete' });
+    expect(byModel.get('model-fallback')).toMatchObject({
+      totalCost: 0.5,
+      costStatus: 'estimated_fallback',
+      costFallbackReasons: ['cache_read_prompt_ratio_fallback'],
+    });
+    expect(byModel.get('model-partial')).toMatchObject({
+      totalCost: 0.3,
+      costStatus: 'partial',
+      costMissingComponents: ['prompt'],
+    });
+    expect(byModel.get('model-unpriced')).toMatchObject({
+      totalCost: 0,
+      costStatus: 'unpriced',
+      costMissingComponents: ['model'],
+    });
+    expect(byModel.get('model-free')).toMatchObject({ totalCost: 0, costStatus: 'configured_zero' });
+
+    const completePlusFallback = rows
+      .filter((r) => r.costStatus === 'complete' || r.costStatus === 'estimated_fallback' || r.costStatus === 'configured_zero')
+      .reduce((acc, r) => acc + r.totalCost, 0);
+    const allKnownSubtotal = rows.reduce((acc, r) => acc + r.totalCost, 0);
+    const totalTokens = rows.reduce((acc, r) => acc + r.totalTokens, 0);
+
+    expect(completePlusFallback).toBeCloseTo(1.5, 9);
+    expect(allKnownSubtotal).toBeCloseTo(1.8, 9);
+    expect(totalTokens).toBe(1_410_000);
+
+    // Browser fallback summary matches server complete-only contract ($1.50, pricingPartial=true).
+    const summary = buildMonitoringSummary(rows);
+    expect(summary.totalCalls).toBe(5);
+    expect(summary.totalTokens).toBe(1_410_000);
+    expect(summary.totalCost).toBeCloseTo(1.5, 9);
+    expect(summary.pricingPartial).toBe(true);
+    expect(summary.pricingUnavailable).toBeUndefined();
+
+    const accountRows = buildAccountRows(rows);
+    expect(accountRows).toHaveLength(1);
+    expect(accountRows[0].totalCost).toBeCloseTo(1.5, 9);
+    expect(accountRows[0].pricingPartial).toBe(true);
+    expect(accountRows[0].pricingUnavailable).toBeUndefined();
+
+    const apiKeyRows = buildApiKeyRows(rows);
+    expect(apiKeyRows).toHaveLength(1);
+    expect(apiKeyRows[0].totalCost).toBeCloseTo(1.5, 9);
+    expect(apiKeyRows[0].pricingPartial).toBe(true);
+    expect(apiKeyRows[0].pricingUnavailable).toBeUndefined();
+
+    // All-partial slice preserves both pricingUnavailable=true and pricingPartial=true (matching Go server).
+    const allPartialRows = rows.filter((r) => r.model === 'model-partial');
+    const partialSummary = buildMonitoringSummary(allPartialRows);
+    expect(partialSummary.totalCost).toBe(0);
+    expect(partialSummary.pricingUnavailable).toBe(true);
+    expect(partialSummary.pricingPartial).toBe(true);
+
+    const partialAccountRows = buildAccountRows(allPartialRows);
+    expect(partialAccountRows[0].totalCost).toBe(0);
+    expect(partialAccountRows[0].pricingUnavailable).toBe(true);
+    expect(partialAccountRows[0].pricingPartial).toBe(true);
+    expect(partialAccountRows[0].models[0].pricingUnavailable).toBe(true);
+    expect(partialAccountRows[0].models[0].pricingPartial).toBe(true);
+
+    const partialApiKeyRows = buildApiKeyRows(allPartialRows);
+    expect(partialApiKeyRows[0].totalCost).toBe(0);
+    expect(partialApiKeyRows[0].pricingUnavailable).toBe(true);
+    expect(partialApiKeyRows[0].pricingPartial).toBe(true);
+    expect(partialApiKeyRows[0].models[0].pricingUnavailable).toBe(true);
+    expect(partialApiKeyRows[0].models[0].pricingPartial).toBe(true);
   });
 });

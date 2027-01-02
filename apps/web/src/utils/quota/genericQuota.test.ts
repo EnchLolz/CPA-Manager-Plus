@@ -90,7 +90,7 @@ describe('generic quota parser and formatters', () => {
     expect(resolveGenericQuotaPlanType(parsed.data.subscription)).toBe('Pro Tier');
   });
 
-  it('parses snake_case payloads, clamps fractions, and filters non-finite values', () => {
+  it('parses snake_case payloads, preserves exact [0,1] bounds, and rejects out-of-range or non-finite values', () => {
     const parsed = parseGenericQuotaResponse({
       subscription: { plan: 'starter', tier_name: '  ', tier_id: 'starter-01' },
       server_time_offset_ms: -2000,
@@ -105,6 +105,9 @@ describe('generic quota parser and formatters', () => {
           buckets: [
             { window: 'over', remaining_fraction: 1.4, reset_time: '2026-12-09T00:00:00Z' },
             { window: 'under', remaining_fraction: -0.3 },
+            { window: 'zero', remaining_fraction: 0 },
+            { window: 'mid', remaining_fraction: 0.6 },
+            { window: 'full', remaining_fraction: 1, reset_time: '2026-12-09T00:00:00Z' },
             { window: 'invalid', remaining_fraction: 'not-a-number' },
           ],
         },
@@ -116,6 +119,9 @@ describe('generic quota parser and formatters', () => {
     });
 
     expect(parsed.ok).toBe(true);
+    expect(parsed.meta.hadPartialLoss).toBe(true);
+    expect(parsed.meta.droppedBucketCount).toBe(4);
+    expect(parsed.meta.droppedSummaryCount).toBe(2);
     expect(parsed.data.serverTimeOffsetMs).toBe(-2000);
     expect(parsed.data.subscription).toEqual({
       plan: 'starter',
@@ -130,8 +136,9 @@ describe('generic quota parser and formatters', () => {
       {
         displayName: 'Reasoning',
         buckets: [
-          { window: 'over', remainingFraction: 1, resetTime: '2026-12-09T00:00:00Z' },
-          { window: 'under', remainingFraction: 0 },
+          { window: 'zero', remainingFraction: 0 },
+          { window: 'mid', remainingFraction: 0.6 },
+          { window: 'full', remainingFraction: 1, resetTime: '2026-12-09T00:00:00Z' },
         ],
       },
     ]);

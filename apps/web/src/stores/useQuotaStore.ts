@@ -166,6 +166,69 @@ const filterPersistableCodexQuota = (
   );
 };
 
+const isValidPersistedFraction = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+
+const normalizePersistedGenericQuotaState = (
+  item: GenericQuotaState & { authFileKey: string; pluginId: string; provider: string }
+): GenericQuotaState & { authFileKey: string } => {
+  const sanitizedGroups = Array.isArray(item.groups)
+    ? item.groups
+        .map((group) => ({
+          ...group,
+          buckets: Array.isArray(group.buckets)
+            ? group.buckets.filter((bucket) => isValidPersistedFraction(bucket?.remainingFraction))
+            : [],
+        }))
+        .filter((group) => group.buckets.length > 0)
+    : [];
+  const sanitizedSummary = Array.isArray(item.summary)
+    ? item.summary.filter(
+        (metric) => typeof metric?.value === 'number' && Number.isFinite(metric.value)
+      )
+    : [];
+  const rest = { ...item };
+  delete rest.latestPersistableWindowKeys;
+  delete rest.latestPersistableObservationAtMs;
+  return {
+    ...rest,
+    pluginId: item.pluginId.trim(),
+    provider: item.provider.trim(),
+    groups: sanitizedGroups,
+    summary: sanitizedSummary,
+    quotaInventoryObserved: false,
+  };
+};
+
+const filterPersistableGenericQuota = (
+  quota: Record<string, GenericQuotaState> | undefined
+): Record<string, GenericQuotaState> => {
+  if (!quota) return {};
+
+  return Object.fromEntries(
+    Object.values(quota)
+      .filter(
+        (
+          item
+        ): item is GenericQuotaState & { authFileKey: string; pluginId: string; provider: string } =>
+          isPersistableQuotaState(item) &&
+          typeof item.pluginId === 'string' &&
+          item.pluginId.trim().length > 0 &&
+          typeof item.provider === 'string' &&
+          item.provider.trim().length > 0
+      )
+      .map((item) => normalizePersistedGenericQuotaState(item))
+      .filter(
+        (normalized) =>
+          normalized.status !== 'success' ||
+          normalized.groups.length > 0 ||
+          normalized.summary.length > 0 ||
+          Boolean(normalized.subscription)
+      )
+      .map((normalized) => [normalized.authFileKey, normalized])
+  );
+};
+
 export const useQuotaStore = create<QuotaStoreState>()(
   persist(
     (set) => ({
@@ -228,7 +291,7 @@ export const useQuotaStore = create<QuotaStoreState>()(
         codexQuota: filterPersistableCodexQuota(state.codexQuota),
         kimiQuota: filterPersistableQuotaStates(state.kimiQuota),
         xaiQuota: filterPersistableQuotaStates(state.xaiQuota),
-        genericQuota: filterPersistableQuotaStates(state.genericQuota),
+        genericQuota: filterPersistableGenericQuota(state.genericQuota),
       }),
       merge: (persistedState, currentState) => {
         const persisted = persistedState as Partial<QuotaStoreState> | undefined;
@@ -240,7 +303,7 @@ export const useQuotaStore = create<QuotaStoreState>()(
           codexQuota: filterPersistableCodexQuota(persisted?.codexQuota),
           kimiQuota: filterPersistableQuotaStates(persisted?.kimiQuota),
           xaiQuota: filterPersistableQuotaStates(persisted?.xaiQuota),
-          genericQuota: filterPersistableQuotaStates(persisted?.genericQuota),
+          genericQuota: filterPersistableGenericQuota(persisted?.genericQuota),
         };
       },
     }

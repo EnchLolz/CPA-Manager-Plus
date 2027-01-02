@@ -792,6 +792,10 @@ export interface GenericQuotaMetric {
   unit?: string;
   format?: 'number' | 'currency' | string;
   currency?: string;
+  /** False when key was synthesized from display label and cannot stably map to a snapshot window. */
+  stableIdentity?: boolean;
+  /** Observation timestamp of this metric when retained across partial updates. */
+  observedAtMs?: number;
 }
 
 export interface GenericQuotaBucket {
@@ -800,6 +804,12 @@ export interface GenericQuotaBucket {
   remainingFraction: number;
   resetTime?: string;
   description?: string;
+  /** False when neither bucket id nor window label is present to form a stable identity. */
+  stableIdentity?: boolean;
+  /** Observation timestamp of this bucket when retained across partial updates. */
+  observedAtMs?: number;
+  /** Server clock offset captured on the observation that produced this bucket. */
+  serverTimeOffsetMs?: number | null;
 }
 
 export interface GenericQuotaGroup {
@@ -818,11 +828,26 @@ export interface GenericQuotaState extends CredentialScopedQuotaState {
   status: 'idle' | 'loading' | 'success' | 'error';
   pluginId?: string;
   provider?: string;
+  credentialProvider?: string;
+  /** Provable runtime instance revision (runtimeGeneration / artifactSha256) when available. */
+  pluginInstanceRevision?: string;
   subscription?: GenericQuotaSubscription | null;
+  subscriptionObservedAtMs?: number;
   summary: GenericQuotaMetric[];
   groups: GenericQuotaGroup[];
   serverTimeOffsetMs?: number | null;
   quotaInventoryObserved?: boolean;
+  /** Timestamp of the latest successful observation (including subscription/display-only updates). */
+  lastObservationAtMs?: number;
+  /**
+   * Timestamp of the latest observation that produced persistable stable windows,
+   * or null when the latest observation had no persistable windows (subscription-only / unmappable / error).
+   */
+  latestPersistableObservationAtMs?: number | null;
+  /** Exact stable provider window IDs observed in the latest persistable refresh. */
+  latestPersistableWindowKeys?: string[];
+  hasPartialParseLoss?: boolean;
+  partialLossCount?: number;
   error?: string;
   errorStatus?: number;
 }

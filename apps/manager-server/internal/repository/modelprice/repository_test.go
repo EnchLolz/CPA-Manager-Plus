@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"math"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/modelprice"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/pricing"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -1388,5 +1390,124 @@ func TestModelPriceStateABudgetFallbackSavesAndRebuilds(t *testing.T) {
 				t.Fatalf("rebuilt calls=%d tokens=%d target=%d, want 1025/%d/%d", calls, tokens, targetCalls, 1025*150, wantTarget)
 			}
 		})
+	}
+}
+
+func TestExplicitZeroModelPricesPersistAcrossSaveLoadAndJSONRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	_, repo := openTestDB(t)
+	input := map[string]model.ModelPrice{
+		"zero-cache-read": {
+			Prompt:                  10,
+			Completion:              20,
+			Cache:                   0,
+			CacheRead:               0,
+			CacheCreation:           0,
+			PromptConfigured:        true,
+			CompletionConfigured:    true,
+			CacheReadConfigured:     true,
+			CacheCreationConfigured: false,
+			ContextTiers: []model.ModelPriceContextTier{
+				{
+					ThresholdTokens:         200_000,
+					Prompt:                  8,
+					Cache:                   0,
+					CacheRead:               0,
+					PromptConfigured:        true,
+					CacheConfigured:         true,
+					CacheReadConfigured:     true,
+					CompletionConfigured:    false,
+					CacheCreationConfigured: false,
+				},
+			},
+			ServiceTiers: []model.ModelPriceServiceTier{
+				{
+					Mode:                    "fast",
+					ServiceTier:             "priority",
+					Prompt:                  0,
+					Completion:              15,
+					Cache:                   0,
+					PromptConfigured:        true,
+					CompletionConfigured:    true,
+					CacheConfigured:         true,
+					CacheReadConfigured:     false,
+					CacheCreationConfigured: false,
+				},
+			},
+		},
+		"free-all": {
+			Prompt:                  0,
+			Completion:              0,
+			CacheRead:               0,
+			CacheCreation:           0,
+			PromptConfigured:        true,
+			CompletionConfigured:    true,
+			CacheReadConfigured:     true,
+			CacheCreationConfigured: true,
+		},
+	}
+
+	if err := repo.ReplaceAll(ctx, input); err != nil {
+		t.Fatalf("ReplaceAll: %v", err)
+	}
+	loaded, err := repo.LoadAll(ctx)
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+
+	// Simulate API JSON round-trip after SQLite reload.
+	wire, err := json.Marshal(loaded)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decoded map[string]model.ModelPrice
+	if err := json.Unmarshal(wire, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+
+	zcr := decoded["zero-cache-read"]
+	if !zcr.PromptConfigured || zcr.Prompt != 10 {
+		t.Fatalf("zero-cache-read prompt = (%v, %v), want (10, true)", zcr.Prompt, zcr.PromptConfigured)
+	}
+	if !zcr.CacheReadConfigured || zcr.CacheRead != 0 {
+		t.Fatalf("zero-cache-read cacheRead = (%v, %v), want (0, true)", zcr.CacheRead, zcr.CacheReadConfigured)
+	}
+	if zcr.CacheCreationConfigured {
+		t.Fatalf("zero-cache-read cacheCreationConfigured = true, want false")
+	}
+	if len(zcr.ContextTiers) != 1 || !zcr.ContextTiers[0].CacheConfigured || !zcr.ContextTiers[0].CacheReadConfigured {
+		t.Fatalf("zero-cache-read context tier flags lost: %+v", zcr.ContextTiers)
+	}
+	if len(zcr.ServiceTiers) != 1 || !zcr.ServiceTiers[0].PromptConfigured || zcr.ServiceTiers[0].Prompt != 0 || !zcr.ServiceTiers[0].CacheConfigured {
+		t.Fatalf("zero-cache-read service tier flags lost: %+v", zcr.ServiceTiers)
+	}
+
+	freeAll := decoded["free-all"]
+	if !freeAll.PromptConfigured || !freeAll.CompletionConfigured || !freeAll.CacheReadConfigured || !freeAll.CacheCreationConfigured {
+		t.Fatalf("free-all explicit zero flags lost: %+v", freeAll)
+	}
+
+	// Verify evaluated costs match identically before save and after SQLite + JSON reload.
+	tokensCacheRead := pricing.ModelTokens{InputTokens: 1_000_000, CacheReadTokens: 1_000_000}
+	beforeZCR := pricing.EvaluateCostForModel("zero-cache-read", tokensCacheRead, input)
+	afterZCR := pricing.EvaluateCostForModel("zero-cache-read", tokensCacheRead, decoded)
+	if beforeZCR.Cost != 0 || afterZCR.Cost != 0 || beforeZCR.Status != pricing.CostStatusConfiguredZero || afterZCR.Status != pricing.CostStatusConfiguredZero {
+		t.Fatalf("zero-cache-read eval drift: before=%+v after=%+v", beforeZCR, afterZCR)
+	}
+
+	tokensTierCache := pricing.ModelTokens{InputTokens: 1_000_000, CachedTokens: 1_000_000}
+	beforeTier := pricing.EvaluateCostForModelWithServiceTier("zero-cache-read", "priority", tokensTierCache, input)
+	afterTier := pricing.EvaluateCostForModelWithServiceTier("zero-cache-read", "priority", tokensTierCache, decoded)
+	if beforeTier.Cost != 0 || afterTier.Cost != 0 || beforeTier.Status != pricing.CostStatusConfiguredZero || afterTier.Status != pricing.CostStatusConfiguredZero {
+		t.Fatalf("service-tier explicit zero cache eval drift: before=%+v after=%+v", beforeTier, afterTier)
+	}
+
+	// Base CacheConfigured is not part of the JSON wire contract (no DB column in Stage 1).
+	var rawBase model.ModelPrice
+	if err := json.Unmarshal([]byte(`{"prompt":10,"promptConfigured":true,"cache":0,"cacheConfigured":true}`), &rawBase); err != nil {
+		t.Fatalf("unmarshal base cacheConfigured: %v", err)
+	}
+	if rawBase.CacheConfigured {
+		t.Fatalf("base wire JSON must not set unpersisted CacheConfigured=true")
 	}
 }

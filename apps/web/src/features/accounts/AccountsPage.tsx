@@ -77,6 +77,7 @@ import {
   XAI_CONFIG,
   buildObservedCodexQuotaState,
   buildQuotaFailureState,
+  invalidateGenericQuotaRefresh,
   refreshQuotaWithConfig,
   refreshGenericPluginQuota,
   type QuotaConfig,
@@ -260,7 +261,6 @@ import {
 } from '@/features/accounts/model/accountWindowUsageRows';
 import {
   buildAccountQuotaDisplayWindows,
-  buildGenericQuotaDisplayWindows,
   createTranslateQuotaWindowLabel,
   type AccountQuotaDisplayWindow,
 } from '@/features/accounts/model/accountQuotaDisplayWindows';
@@ -273,11 +273,14 @@ import { statusBarDataFromRecentRequests } from '@/utils/recentRequests';
 import {
   buildAccountQuotaSnapshotQueryAccounts,
   buildAccountQuotaSnapshotWriteEntries,
+  buildGenericQuotaSnapshotWriteEntriesForRow,
   extractPlanTypeFromQuotaSnapshots,
+  filterPersistedAccountQuotaSnapshotsForRow,
   getConfirmedApiQueryQuotaSnapshotAtMs,
   mergeCodexResetCreditsFromQuotaSnapshots,
   mergeAccountQuotaSnapshotWindows,
   resolveGenericQuotaSnapshotLabel,
+  resolveGenericQuotaSnapshotObservation,
 } from '@/features/accounts/model/accountQuotaSnapshots';
 import {
   ACCOUNT_OVERVIEW_ACTIVITY_RANGE_MS,
@@ -331,7 +334,12 @@ import {
   requiresConfirmedQuotaLifecycle,
   resolveAccountQuotaWindowUsageAndForecast,
 } from '@/features/accounts/model/accountQuotaWindowUsagePresentation';
-import { formatCompactNumber, formatCompactUsd, formatUsd } from '@/utils/usage';
+import {
+  formatCompactNumber,
+  formatCompactUsd,
+  formatUsd,
+  UNAVAILABLE_COST_DISPLAY,
+} from '@/utils/usage';
 import { formatDateTime } from '@/utils/format';
 import { resolveCredentialIdentity } from '@/utils/authFileCredentialIdentity';
 import {
@@ -461,7 +469,6 @@ import {
   isCodexResetCreditLockActive,
   isCredentialQuotaSupported,
   isNativeQuotaProvider,
-  isValidQuotaSnapshotProvider,
   resolveCredentialQuotaCapability,
   mergeCodexResetCreditsEvidence,
   parseCodexResetCreditTimestampMs,
@@ -497,6 +504,7 @@ import {
   useQuotaStore,
   useThemeStore,
 } from '@/stores';
+import { isQuotaCacheGenerationCurrent } from '@/stores/useQuotaStore';
 import {
   getPluginInstanceKey,
   parsePluginDetailTabId,
@@ -517,9 +525,13 @@ import {
   isUsageHeaderQuotaSnapshotExpired,
 } from '@/utils/usageHeaderSnapshots';
 import {
+  areGenericQuotaBindingsEqual,
   buildQuotaCredentialIdentity,
   getCredentialScopedQuotaState,
+  getGenericQuotaBindingSignature,
   getQuotaCredentialStoreKey,
+  getScopedGenericQuotaState,
+  resolveGenericQuotaBinding,
 } from '@/utils/quota/credentialScope';
 import {
   buildProviderCredentialTaskPlan,
@@ -2297,6 +2309,32 @@ export function AccountsPage() {
   const filesRef = useRef(files);
   filesRef.current = files;
   const quotaRequestVersionsRef = useRef<Map<string, number>>(new Map());
+  const genericBindingSignaturesRef = useRef<Map<string, string>>(new Map());
+
+  useEffect(() => {
+    const previous = genericBindingSignaturesRef.current;
+    const next = new Map<string, string>();
+    files.forEach((file) => {
+      const storeKey = getQuotaCredentialStoreKey(file);
+      const binding = resolveGenericQuotaBinding(file);
+      const signature = getGenericQuotaBindingSignature(binding);
+      if (signature) {
+        next.set(storeKey, signature);
+      }
+      const prevSignature = previous.get(storeKey);
+      if (prevSignature !== undefined && prevSignature !== signature) {
+        beginAccountQuotaRequest(quotaRequestVersionsRef.current, `generic:${storeKey}`);
+        invalidateGenericQuotaRefresh(storeKey);
+      }
+    });
+    previous.forEach((_, storeKey) => {
+      if (!next.has(storeKey)) {
+        beginAccountQuotaRequest(quotaRequestVersionsRef.current, `generic:${storeKey}`);
+        invalidateGenericQuotaRefresh(storeKey);
+      }
+    });
+    genericBindingSignaturesRef.current = next;
+  }, [catalogPlugins, files]);
   const resettingQuotaKeysRef = useRef<Map<string, string>>(new Map());
   const activeCodexResetLocksRef = useRef<Map<string, CodexResetCreditLockHandle>>(new Map());
   const activeCodexResetTxRef = useRef<ActiveCodexResetTransaction | null>(null);
@@ -4529,11 +4567,38 @@ export function AccountsPage() {
     },
     [credentialStatusBoundaries, getCredentialEvidenceBoundary, requestEvidenceBySelectionKey]
   );
+  const filteredQuotaSnapshotWindowsByRowKey = useMemo(() => {
+    void catalogPlugins;
+    if (quotaSnapshotWindowsByRowKey.size === 0) return quotaSnapshotWindowsByRowKey;
+    const fileBySelectionKey = new Map<string, AuthFileItem>();
+    files.forEach((file) => {
+      fileBySelectionKey.set(getAuthFileSelectionKey(file), file);
+    });
+    const next = new Map<string, AccountQuotaSnapshotWindow[]>();
+    quotaSnapshotWindowsByRowKey.forEach((windows, rowKey) => {
+      const file = fileBySelectionKey.get(rowKey);
+      if (!file) {
+        next.set(rowKey, windows);
+        return;
+      }
+      const capability = resolveCredentialQuotaCapability(file);
+      const provider =
+        (capability.supported ? capability.provider : '') ||
+        (typeof file.provider === 'string' && file.provider.trim()) ||
+        (typeof file.type === 'string' && file.type.trim()) ||
+        '';
+      next.set(
+        rowKey,
+        filterPersistedAccountQuotaSnapshotsForRow({ provider, raw: file }, windows)
+      );
+    });
+    return next;
+  }, [catalogPlugins, files, quotaSnapshotWindowsByRowKey]);
   const persistedQuotaAuthAtMsByRowKeyRef = useRef<Map<string, number>>(new Map());
   const persistedQuotaAuthAtMsByRowKey = useMemo(() => {
     const prev = persistedQuotaAuthAtMsByRowKeyRef.current;
     const next = new Map<string, number>();
-    quotaSnapshotWindowsByRowKey.forEach((windows, rowKey) => {
+    filteredQuotaSnapshotWindowsByRowKey.forEach((windows, rowKey) => {
       const confirmedAtMs = getConfirmedApiQueryQuotaSnapshotAtMs(windows);
       if (confirmedAtMs > 0) {
         next.set(rowKey, confirmedAtMs);
@@ -4553,7 +4618,7 @@ export function AccountsPage() {
     }
     persistedQuotaAuthAtMsByRowKeyRef.current = next;
     return next;
-  }, [quotaSnapshotWindowsByRowKey]);
+  }, [filteredQuotaSnapshotWindowsByRowKey]);
   const getDatedAuthProofAtMs = useCallback(
     (file: AuthFileItem): number =>
       Math.max(
@@ -4763,20 +4828,8 @@ export function AccountsPage() {
           break;
         }
         default: {
-          const capability = resolveCredentialQuotaCapability(row);
-          if (capability.mode !== 'plugin') return undefined;
-          const state = getCredentialScopedQuotaState(baseQuotaStores.genericQuota ?? {}, row.raw);
-          if (
-            state?.status === 'success' &&
-            (state.quotaInventoryObserved === true ||
-              state.groups.length > 0 ||
-              state.summary.length > 0)
-          ) {
-            fetchedAtMs = state.fetchedAtMs;
-            inventoryScopeKey = `generic-plugin:${state.pluginId || capability.pluginId}`;
-            inventoryMode = 'complete';
-          }
-          break;
+          const state = getScopedGenericQuotaState(baseQuotaStores.genericQuota ?? {}, row.raw);
+          return resolveGenericQuotaSnapshotObservation(row, state);
         }
       }
       if (typeof fetchedAtMs !== 'number' || !Number.isFinite(fetchedAtMs) || fetchedAtMs <= 0) {
@@ -4916,32 +4969,37 @@ export function AccountsPage() {
     return {
       codexQuotaBySelectionKey,
       codexHeaderSnapshotBySelectionKey,
-      claudeQuotaSnapshotsBySelectionKey: quotaSnapshotWindowsByRowKey,
-      quotaSnapshotsBySelectionKey: quotaSnapshotWindowsByRowKey,
+      claudeQuotaSnapshotsBySelectionKey: filteredQuotaSnapshotWindowsByRowKey,
+      quotaSnapshotsBySelectionKey: filteredQuotaSnapshotWindowsByRowKey,
     };
-  }, [files, getDisplayCodexHeaderSnapshot, getDisplayCodexQuota, quotaSnapshotWindowsByRowKey]);
+  }, [
+    files,
+    filteredQuotaSnapshotWindowsByRowKey,
+    getDisplayCodexHeaderSnapshot,
+    getDisplayCodexQuota,
+  ]);
 
-  const rows = useMemo(
-    () =>
-      buildAccountRows(
-        files,
-        baseQuotaStores,
-        effectiveInspectionResults,
-        accountQuotaOverrides,
-        freshAccountInspectionBySelectionKey,
-        credentialEvidenceBoundariesBySelectionKey,
-        credentialStatusBoundaries
-      ),
-    [
-      accountQuotaOverrides,
-      baseQuotaStores,
+  const rows = useMemo(() => {
+    void catalogPlugins;
+    return buildAccountRows(
       files,
-      credentialEvidenceBoundariesBySelectionKey,
-      credentialStatusBoundaries,
+      baseQuotaStores,
       effectiveInspectionResults,
+      accountQuotaOverrides,
       freshAccountInspectionBySelectionKey,
-    ]
-  );
+      credentialEvidenceBoundariesBySelectionKey,
+      credentialStatusBoundaries
+    );
+  }, [
+    accountQuotaOverrides,
+    baseQuotaStores,
+    catalogPlugins,
+    files,
+    credentialEvidenceBoundariesBySelectionKey,
+    credentialStatusBoundaries,
+    effectiveInspectionResults,
+    freshAccountInspectionBySelectionKey,
+  ]);
   const codexStatusBySelectionKey = useMemo(() => {
     const statusMap = new Map<string, ReturnType<typeof getAuthFileCodexStatus>>();
     rows.forEach((row) => {
@@ -5964,6 +6022,7 @@ export function AccountsPage() {
   );
   const buildQuotaDisplayWindows = useCallback(
     (row: AccountRow): AccountQuotaDisplayWindow[] => {
+      void catalogPlugins;
       return buildAccountQuotaDisplayWindows(row, {
         stores: baseQuotaStores,
         getDisplayCodexQuota,
@@ -5972,7 +6031,14 @@ export function AccountsPage() {
         locale: i18n.language,
       });
     },
-    [baseQuotaStores, getDisplayCodexQuota, i18n.language, t, translateQuotaWindowLabel]
+    [
+      baseQuotaStores,
+      catalogPlugins,
+      getDisplayCodexQuota,
+      i18n.language,
+      t,
+      translateQuotaWindowLabel,
+    ]
   );
   const buildCodexSnapshotDefinitions = useCallback(
     (row: AccountRow, quota: CodexQuotaState | undefined): AccountQuotaWindowDefinition[] =>
@@ -6052,17 +6118,19 @@ export function AccountsPage() {
     [i18n.language, t]
   );
   const effectiveQuotaWindowDefinitionsByRowKey = useMemo(() => {
-    const providerByRowKey = new Map<string, string>();
+    void catalogPlugins;
+    const rowByKey = new Map<string, AccountRow>();
     pageRows.forEach((row) => {
-      providerByRowKey.set(row.selectionKey, row.provider);
+      rowByKey.set(row.selectionKey, row);
     });
     if (selectedRow) {
-      providerByRowKey.set(selectedRow.selectionKey, selectedRow.provider);
+      rowByKey.set(selectedRow.selectionKey, selectedRow);
     }
     const result = new Map<string, AccountQuotaWindowDefinition[]>();
     quotaWindowDefinitionsByRowKey.forEach((definitions, rowKey) => {
-      const provider = providerByRowKey.get(rowKey);
-      const snapshotWindows = quotaSnapshotWindowsByRowKey.get(rowKey) ?? [];
+      const targetRow = rowByKey.get(rowKey);
+      const provider = targetRow?.provider;
+      const snapshotWindows = filteredQuotaSnapshotWindowsByRowKey.get(rowKey) ?? [];
       const isDegraded = quotaSnapshotDegradedRowKeys.has(rowKey);
       const shouldMarkSnapshotUnavailable =
         isDegraded && (requiresConfirmedQuotaLifecycle(provider) || snapshotWindows.length > 0);
@@ -6081,10 +6149,11 @@ export function AccountsPage() {
     });
     return result;
   }, [
+    catalogPlugins,
+    filteredQuotaSnapshotWindowsByRowKey,
     mergeQuotaSnapshotWindowsForRow,
     pageRows,
     quotaSnapshotDegradedRowKeys,
-    quotaSnapshotWindowsByRowKey,
     quotaWindowDefinitionsByRowKey,
     selectedRow,
   ]);
@@ -7530,7 +7599,7 @@ export function AccountsPage() {
               new Map([[row.selectionKey, localDefinitions]]),
               {
                 getGenericQuota: (targetRow) =>
-                  getCredentialScopedQuotaState(baseQuotaStores.genericQuota ?? {}, targetRow.raw),
+                  getScopedGenericQuotaState(baseQuotaStores.genericQuota ?? {}, targetRow.raw),
                 getObservation: getQuotaSnapshotObservation,
               }
             )
@@ -8019,8 +8088,12 @@ export function AccountsPage() {
         isCurrentRequest
       );
       if (!isCurrentRequest()) return;
-      const snapshotWindows = snapshotSync?.windowsByRowKey.get(selectedRow.selectionKey);
-      if (snapshotWindows) {
+      const rawSnapshotWindows = snapshotSync?.windowsByRowKey.get(selectedRow.selectionKey);
+      if (rawSnapshotWindows) {
+        const snapshotWindows = filterPersistedAccountQuotaSnapshotsForRow(
+          selectedRow,
+          rawSnapshotWindows
+        );
         const mergedDefinitions = mergeQuotaSnapshotWindowsForRow(
           selectedRow.provider,
           localDefinitions,
@@ -10147,51 +10220,51 @@ export function AccountsPage() {
           if (capability.mode !== 'plugin') {
             return { status: 'ignored' };
           }
-          const storeKey = getQuotaCredentialStoreKey(row.raw);
+          const capturedBinding = resolveGenericQuotaBinding(row.raw);
+          if (!capturedBinding || capturedBinding.pluginId !== capability.pluginId) {
+            return { status: 'ignored' };
+          }
+          const storeKey = capturedBinding.authFileKey;
+          const capturedCacheGeneration = captureQuotaCacheGeneration();
+          const isRequestCurrent = beginAccountQuotaRequest(
+            quotaRequestVersionsRef.current,
+            `generic:${storeKey}`
+          );
+          const resolveCurrentBinding = () => {
+            const liveFile = filesRef.current.find(
+              (candidate) => getQuotaCredentialStoreKey(candidate) === storeKey
+            );
+            return liveFile ? resolveGenericQuotaBinding(liveFile) : null;
+          };
           const result = await refreshGenericPluginQuota({
             file: row.raw,
-            pluginId: capability.pluginId,
-            provider: capability.quotaProvider,
+            pluginId: capturedBinding.pluginId,
+            provider: capturedBinding.provider,
             setQuota: setGenericQuota,
             t,
-            isCurrent: beginAccountQuotaRequest(
-              quotaRequestVersionsRef.current,
-              `generic:${storeKey}`
-            ),
+            isCurrent: isRequestCurrent,
             requestScope: authFilesRequestScope,
-            currentState: getCredentialScopedQuotaState(baseQuotaStores.genericQuota ?? {}, row.raw),
+            currentState: getScopedGenericQuotaState(baseQuotaStores.genericQuota ?? {}, row.raw, {
+              expectedBinding: capturedBinding,
+            }),
+            resolveCurrentBinding,
           });
           if (
             result?.status === 'success' &&
             managerStorageAvailable &&
             featureAvailability.managerServiceBase &&
             managementKey &&
-            isValidQuotaSnapshotProvider(row.provider) &&
-            typeof result.state.fetchedAtMs === 'number' &&
-            Number.isFinite(result.state.fetchedAtMs) &&
-            result.state.fetchedAtMs > 0
+            isRequestCurrent() &&
+            isQuotaCacheGenerationCurrent(capturedCacheGeneration) &&
+            areGenericQuotaBindingsEqual(capturedBinding, resolveCurrentBinding())
           ) {
-            const observedAtMs = Math.trunc(result.state.fetchedAtMs);
-            const definitions = buildAccountQuotaWindowDefinitions(
-              buildGenericQuotaDisplayWindows(result.state, {
-                locale: i18n.language,
-                t,
-              })
-            );
-            const writeEntries = buildAccountQuotaSnapshotWriteEntries(
-              [row],
-              new Map([[row.selectionKey, definitions]]),
-              {
-                getGenericQuota: () => result.state,
-                getObservation: () => ({
-                  source: 'api_query',
-                  source_observation_id: `accounts-provider-query:${observedAtMs}`,
-                  observed_at_ms: observedAtMs,
-                  inventory_scope_key: `generic-plugin:${capability.pluginId}`,
-                  inventory_mode: 'complete',
-                }),
-              }
-            );
+            const writeEntries = buildGenericQuotaSnapshotWriteEntriesForRow({
+              row,
+              state: result.state,
+              binding: capturedBinding,
+              locale: i18n.language,
+              t,
+            });
             if (writeEntries.length > 0) {
               void accountQuotaSnapshotApi
                 .write(featureAvailability.managerServiceBase, managementKey, writeEntries)
@@ -10762,10 +10835,10 @@ export function AccountsPage() {
               const liveDisplayWindows =
                 quotaDisplayWindowsByRowKey.get(row.selectionKey) ??
                 localDefinitions.map((definition) => definition.display);
-              const snapshotWindows =
-                snapshotSync.windowsByRowKey.get(row.selectionKey) ??
-                quotaSnapshotWindowsByRowKey.get(row.selectionKey) ??
-                [];
+              const rawSnapshotWindows = snapshotSync.windowsByRowKey.get(row.selectionKey);
+              const snapshotWindows = rawSnapshotWindows
+                ? filterPersistedAccountQuotaSnapshotsForRow(row, rawSnapshotWindows)
+                : (filteredQuotaSnapshotWindowsByRowKey.get(row.selectionKey) ?? []);
               const isDegraded = snapshotSync.degradedRowKeys.has(row.selectionKey);
               const shouldMarkSnapshotUnavailable =
                 isDegraded &&
@@ -10839,9 +10912,9 @@ export function AccountsPage() {
       managementKey,
       managerStorageAvailable,
       mergeQuotaSnapshotWindowsForRow,
+      filteredQuotaSnapshotWindowsByRowKey,
       pageRows.length,
       quotaDisplayWindowsByRowKey,
-      quotaSnapshotWindowsByRowKey,
       quotaWindowDefinitionsByRowKey,
       selectEffectiveListDefinitions,
       shouldSyncListQuotaSnapshots,
@@ -15215,13 +15288,47 @@ export function AccountsPage() {
         : window,
       matchingListWindowUsageByKey
     );
-    const hasActual =
+    const hasActualTokens =
       windowUsageData.hasTrustedCurrentActual &&
-      windowUsageData.currentCost !== null &&
       windowUsageData.currentTokens !== null;
-    const hasForecast =
-      windowUsageData.forecastCost !== null &&
-      windowUsageData.forecastTokens !== null;
+    const hasActualCost =
+      windowUsageData.hasTrustedCurrentActual &&
+      windowUsageData.currentCost !== null;
+    const hasActualPartialCost =
+      windowUsageData.hasTrustedCurrentActual &&
+      !hasActualCost &&
+      windowUsageData.currentUsage?.pricingPartial === true &&
+      windowUsageData.currentUsage?.pricingUnavailable !== true;
+    const hasActual = hasActualCost || hasActualTokens;
+
+    const hasForecastTokens = windowUsageData.forecastTokens !== null;
+    const hasForecastCost = windowUsageData.forecastCost !== null;
+    const hasForecast = hasForecastCost || hasForecastTokens;
+
+    const actualCostDisplay = hasActualCost
+      ? formatCompactUsd(windowUsageData.currentCost!)
+      : hasActualPartialCost
+        ? `≈${formatCompactUsd(windowUsageData.currentUsage!.totalCost)}`
+        : UNAVAILABLE_COST_DISPLAY;
+    const actualTokensDisplay = hasActualTokens
+      ? formatCompactNumber(windowUsageData.currentTokens!)
+      : null;
+    const actualPricingNote =
+      hasActual && !hasActualCost
+        ? hasActualPartialCost
+          ? t('monitoring.cost_status_partial')
+          : t('usage_analytics.pricing_unavailable_short')
+        : '';
+
+    const forecastCostDisplay = hasForecastCost
+      ? formatCompactUsd(windowUsageData.forecastCost!)
+      : UNAVAILABLE_COST_DISPLAY;
+    const forecastTokensDisplay = hasForecastTokens
+      ? formatCompactNumber(windowUsageData.forecastTokens!)
+      : null;
+    const forecastPricingNote =
+      hasForecast && !hasForecastCost ? t('usage_analytics.pricing_unavailable_short') : '';
+
     const monitoringForecastActive =
       managerStorageAvailable && featureAvailability.requestMonitoringAvailable;
     const effectiveUsedPercent = quotaDefinition?.usedPercent ?? window.usedPercent;
@@ -15243,19 +15350,24 @@ export function AccountsPage() {
     const percentText = windowRemaining !== null ? formatPercent(windowRemaining) : '-';
     const remainingParts = formatQuotaRemainingPercentParts(percentText, i18n.language);
     const remainingText = formatQuotaRemainingPercentDisplay(percentText, i18n.language);
+    const tokensUnit = t('accounts.history_tokens', { defaultValue: 'tokens' });
+    const actualTitleSummary = hasActual
+      ? `${t('accounts.quota_used_short')} ${actualCostDisplay}${
+          actualTokensDisplay ? ` (${actualTokensDisplay} ${tokensUnit})` : ''
+        }`
+      : '';
+    const forecastTitleSummary = hasForecast
+      ? `${t('accounts.quota_forecast_short')} ${forecastCostDisplay}${
+          forecastTokensDisplay ? ` (${forecastTokensDisplay} ${tokensUnit})` : ''
+        }`
+      : '';
     const cardTitle = [
       `${readableLabel}: ${remainingText}${relativeReset ? ` | ${relativeReset}` : ''}`,
       window.description || '',
-      hasActual
-        ? `${t('accounts.quota_used_short')} ${formatCompactUsd(
-            windowUsageData.currentCost!
-          )} (${formatCompactNumber(windowUsageData.currentTokens!)} ${t('accounts.history_tokens', { defaultValue: 'tokens' })})`
-        : '',
-      hasForecast
-        ? `${t('accounts.quota_forecast_short')} ${formatCompactUsd(
-            windowUsageData.forecastCost!
-          )} (${formatCompactNumber(windowUsageData.forecastTokens!)} ${t('accounts.history_tokens', { defaultValue: 'tokens' })})`
-        : '',
+      actualTitleSummary,
+      actualPricingNote,
+      forecastTitleSummary,
+      forecastPricingNote && forecastPricingNote !== actualPricingNote ? forecastPricingNote : '',
       quotaDefinition?.accountingCycle?.complete === false || windowUsageData.currentUsage?.coverageIncomplete
         ? t('accounts.detail_forecast_incomplete')
         : '',
@@ -15336,9 +15448,14 @@ export function AccountsPage() {
           {hasActual ? (
             <span
               className={styles.quotaUsageGroup}
-              title={`${t('accounts.quota_used_short')}: ${formatCompactUsd(
-                windowUsageData.currentCost!
-              )} (${formatCompactNumber(windowUsageData.currentTokens!)} tokens)`}
+              title={[
+                `${t('accounts.quota_used_short')}: ${actualCostDisplay}${
+                  actualTokensDisplay ? ` (${actualTokensDisplay} ${tokensUnit})` : ''
+                }`,
+                actualPricingNote,
+              ]
+                .filter(Boolean)
+                .join('. ')}
             >
               <span
                 className={styles.quotaUsageIcon}
@@ -15347,14 +15464,18 @@ export function AccountsPage() {
                 <IconChartLine size={10} />
               </span>
               <span className={styles.quotaWindowCost}>
-                {formatCompactUsd(windowUsageData.currentCost!)}
+                {actualCostDisplay}
               </span>
-              <span className={styles.quotaWindowSlash} aria-hidden="true">
-                /
-              </span>
-              <span className={styles.quotaWindowTokenCompact}>
-                {formatCompactNumber(windowUsageData.currentTokens!)}
-              </span>
+              {actualTokensDisplay ? (
+                <>
+                  <span className={styles.quotaWindowSlash} aria-hidden="true">
+                    /
+                  </span>
+                  <span className={styles.quotaWindowTokenCompact}>
+                    {actualTokensDisplay}
+                  </span>
+                </>
+              ) : null}
             </span>
           ) : !hasForecast && window.source === 'generic' && window.description ? (
             <span className={styles.quotaWindowDescription} title={window.description}>
@@ -15375,14 +15496,18 @@ export function AccountsPage() {
                 <IconTrendingUp size={10} />
               </span>
               <span className={styles.quotaWindowCostPredicted}>
-                {formatCompactUsd(windowUsageData.forecastCost!)}
+                {forecastCostDisplay}
               </span>
-              <span className={styles.quotaWindowSlash} aria-hidden="true">
-                /
-              </span>
-              <span className={styles.quotaWindowTokenPredictedCompact}>
-                {formatCompactNumber(windowUsageData.forecastTokens!)}
-              </span>
+              {forecastTokensDisplay ? (
+                <>
+                  <span className={styles.quotaWindowSlash} aria-hidden="true">
+                    /
+                  </span>
+                  <span className={styles.quotaWindowTokenPredictedCompact}>
+                    {forecastTokensDisplay}
+                  </span>
+                </>
+              ) : null}
             </span>
           ) : showDegradedForecast && windowUsageData.forecastState === 'recalibrating' &&
             quotaDefinition?.forecastSegment ? (
@@ -15523,10 +15648,12 @@ export function AccountsPage() {
     const displayCodexQuota =
       row.provider === CODEX_CONFIG.type ? getDisplayCodexQuota(row.raw) : undefined;
     const genericQuotaState = !isNativeQuotaProvider(row.provider)
-      ? getCredentialScopedQuotaState(baseQuotaStores.genericQuota ?? {}, row.raw)
+      ? getScopedGenericQuotaState(baseQuotaStores.genericQuota ?? {}, row.raw)
       : undefined;
     const snapshotPlanType = !isNativeQuotaProvider(row.provider)
-      ? extractPlanTypeFromQuotaSnapshots(quotaSnapshotWindowsByRowKey.get(row.selectionKey))
+      ? extractPlanTypeFromQuotaSnapshots(
+          filteredQuotaSnapshotWindowsByRowKey.get(row.selectionKey)
+        )
       : null;
     const subscriptionPresentation = buildAccountSubscriptionPresentation({
       row,
@@ -17081,11 +17208,11 @@ export function AccountsPage() {
           ? getCredentialScopedQuotaState(xaiQuota, selectedRow.raw)
           : undefined,
       genericQuota: !isNativeQuotaProvider(selectedRow.provider)
-        ? getCredentialScopedQuotaState(baseQuotaStores.genericQuota ?? {}, selectedRow.raw)
+        ? getScopedGenericQuotaState(baseQuotaStores.genericQuota ?? {}, selectedRow.raw)
         : undefined,
       snapshotPlanType: !isNativeQuotaProvider(selectedRow.provider)
         ? extractPlanTypeFromQuotaSnapshots(
-            quotaSnapshotWindowsByRowKey.get(selectedRow.selectionKey)
+            filteredQuotaSnapshotWindowsByRowKey.get(selectedRow.selectionKey)
           )
         : null,
       diagnosticsSummary: rowEventsSummary,

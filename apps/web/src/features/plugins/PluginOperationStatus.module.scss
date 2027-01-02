@@ -1,0 +1,27 @@
+.status {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 12px;
+  padding: 16px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-lg);
+  color: var(--text-primary);
+  font-size: 14px;
+  scroll-margin-block-start: 72px;
+  overflow-wrap: anywhere;
+
+  > div {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  summary {
+    cursor: pointer;
+  }
+
+  code {
+    font-family: var(--font-mono);
+  }
+}

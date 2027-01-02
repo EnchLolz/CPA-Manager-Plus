@@ -99,6 +99,14 @@ func (r *repository) LoadAggregate(ctx context.Context, filter AnalyticsFilter) 
 }
 
 func (r *repository) LoadModelStats(ctx context.Context, filter AnalyticsFilter) ([]ModelStat, State, bool, error) {
+	return r.loadModelStats(ctx, filter, false)
+}
+
+func (r *repository) LoadModelStatsForPricing(ctx context.Context, filter AnalyticsFilter) ([]ModelStat, State, bool, error) {
+	return r.loadModelStats(ctx, filter, true)
+}
+
+func (r *repository) loadModelStats(ctx context.Context, filter AnalyticsFilter, preserveComponents bool) ([]ModelStat, State, bool, error) {
 	if !SupportsEventProjectionFilter(filter) {
 		return nil, State{}, false, nil
 	}
@@ -124,6 +132,7 @@ func (r *repository) LoadModelStats(ctx context.Context, filter AnalyticsFilter)
 			projectionComplete,
 			revision,
 			filter,
+			preserveComponents,
 		)
 		if err != nil {
 			return nil, state, false, err
@@ -197,7 +206,7 @@ func (r *repository) LoadModelStats(ctx context.Context, filter AnalyticsFilter)
 		coalesce(sum(total_tokens), 0)
 	from banded_events
 		group by analytics_model, billing_model_value, pricing_model_value,
-		context_threshold_tokens_value, service_tier
+		context_threshold_tokens_value, service_tier`+projectedComponentGroupBySQL(preserveComponents)+`
 	order by count(*) desc`, source, model.ModelPriceBaseContextThreshold, usage.LongContextInputTokenThreshold)
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {

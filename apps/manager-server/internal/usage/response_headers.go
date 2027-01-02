@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"regexp"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type ResponseHeaderMetadata struct {
@@ -26,6 +28,7 @@ type ResponseHeaderMetadata struct {
 type HeaderQuotaMetadata struct {
 	PlanType                         string             `json:"plan_type,omitempty"`
 	ActiveLimit                      string             `json:"active_limit,omitempty"`
+	ActiveLimitConflict              bool               `json:"active_limit_conflict,omitempty"`
 	RateLimitReachedType             string             `json:"rate_limit_reached_type,omitempty"`
 	SummaryWindowKind                string             `json:"summary_window_kind,omitempty"`
 	SummaryWindowSource              string             `json:"summary_window_source,omitempty"`
@@ -127,7 +130,21 @@ type ResponseHeaderDerived struct {
 	TraceID          string
 }
 
-const maxResponseHeaderMetadataValueBytes = 1024
+const (
+	maxResponseHeaderMetadataValueBytes = 1024
+	codexActiveLimitHeaderKey           = "x-codex-active-limit"
+	CodexImageGenActiveLimit            = "imagegen_premium"
+	maxCodexActiveLimitRawJSONDepth     = 4
+)
+
+// IsCodexImageGenActiveLimit reports whether value explicitly identifies
+// Codex's image generation quota pool (X-Codex-Active-Limit: imagegen_premium).
+func IsCodexImageGenActiveLimit(value string) bool {
+	if strings.ContainsFunc(value, unicode.IsControl) {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(value), CodexImageGenActiveLimit)
+}
 
 var traceparentPattern = regexp.MustCompile(`^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$`)
 
@@ -137,8 +154,18 @@ func ParseResponseHeaderMetadata(raw any, base time.Time) *ResponseHeaderMetadat
 		return nil
 	}
 
+	quota := parseQuotaHeaders(headers, base)
+	if activeLimit, conflict := codexActiveLimitFromHeadersRaw(raw); conflict {
+		if quota == nil {
+			quota = &HeaderQuotaMetadata{}
+		}
+		quota.ActiveLimit = ""
+		quota.ActiveLimitConflict = true
+	} else if quota != nil {
+		quota.ActiveLimit = activeLimit
+	}
 	metadata := &ResponseHeaderMetadata{
-		Quota:       parseQuotaHeaders(headers, base),
+		Quota:       quota,
 		ClaudeQuota: parseClaudeQuotaHeaders(headers),
 		Errors:      parseErrorHeaders(headers, base),
 		Trace:       parseTraceHeaders(headers),
@@ -165,29 +192,91 @@ func ParseResponseHeaderMetadataFromRawJSON(rawJSON string, base time.Time) *Res
 	}
 	clearConflictingClaudeRawHeaders([]byte(trimmed), record)
 	metadata := ParseResponseHeaderMetadata(first(record, "response_headers", "responseHeaders", "headers"), base)
-	return attachProviderUsageMetadata(metadata, ProviderUsageMetadataFromRecord(record, base))
+	metadata = attachProviderUsageMetadata(metadata, ProviderUsageMetadataFromRecord(record, base))
+	resolved, conflict := CodexActiveLimitFromRawJSON(trimmed)
+	return applyResolvedCodexActiveLimit(metadata, resolved, conflict)
 }
 
 func ResponseHeaderMetadataFromRecord(record map[string]any, base time.Time) *ResponseHeaderMetadata {
+	return ResponseHeaderMetadataFromRawRecord(nil, record, base)
+}
+
+// ResponseHeaderMetadataFromRawRecord builds structured response metadata while
+// resolving Codex ActiveLimit from the original raw JSON bytes (when provided)
+// so duplicate keys and nested raw_json conflicts are preserved as an explicit
+// ActiveLimitConflict state rather than collapsing into "missing".
+func ResponseHeaderMetadataFromRawRecord(raw []byte, record map[string]any, base time.Time) *ResponseHeaderMetadata {
 	if record == nil {
 		return nil
 	}
-	var metadata *ResponseHeaderMetadata
-	if raw := first(record, "response_metadata", "responseMetadata"); raw != nil {
-		metadata = responseHeaderMetadataFromAny(raw)
+	rawStored := first(record, "response_metadata", "responseMetadata")
+	var storedMetadata *ResponseHeaderMetadata
+	if rawStored != nil {
+		storedMetadata = responseHeaderMetadataFromAny(rawStored)
 	}
+	rawJSON := readString(record, "raw_json", "rawJson")
+	rawHeaders := first(record, "response_headers", "responseHeaders", "headers")
+	rawMetadata := ParseResponseHeaderMetadataFromRawJSON(rawJSON, base)
+	headerMetadata := ParseResponseHeaderMetadata(rawHeaders, base)
+
 	// Imported JSONL can contain metadata produced by an older CPAMP version
 	// alongside newer signals in raw_json or response_headers. Enrich the stored
 	// metadata instead of letting its presence hide those same-record signals.
-	metadata = MergeResponseHeaderMetadata(
-		metadata,
-		ParseResponseHeaderMetadataFromRawJSON(readString(record, "raw_json", "rawJson"), base),
-	)
-	metadata = MergeResponseHeaderMetadata(
-		metadata,
-		ParseResponseHeaderMetadata(first(record, "response_headers", "responseHeaders", "headers"), base),
-	)
-	return attachProviderUsageMetadata(metadata, ProviderUsageMetadataFromRecord(record, base))
+	metadata := MergeResponseHeaderMetadata(storedMetadata, rawMetadata)
+	metadata = MergeResponseHeaderMetadata(metadata, headerMetadata)
+	metadata = attachProviderUsageMetadata(metadata, ProviderUsageMetadataFromRecord(record, base))
+
+	var resolved string
+	var conflict bool
+	if len(bytes.TrimSpace(raw)) > 0 {
+		resolved, conflict = CodexActiveLimitFromRawJSON(string(raw))
+	} else {
+		sources := make([]activeLimitSource, 0, 6)
+		sources = appendAliasGroupSources(sources, record, []string{"response_metadata", "responseMetadata"}, func(v any) (string, bool) {
+			return codexActiveLimitFromMetadataAny(v)
+		})
+		sources = appendAliasGroupSources(sources, record, []string{"raw_json", "rawJson"}, func(v any) (string, bool) {
+			if s, ok := v.(string); ok {
+				return CodexActiveLimitFromRawJSON(s)
+			}
+			return "", false
+		})
+		sources = appendAliasGroupSources(sources, record, []string{"response_headers", "responseHeaders", "headers"}, func(v any) (string, bool) {
+			return codexActiveLimitFromHeadersRaw(v)
+		})
+		resolved, conflict = resolveActiveLimitSources(sources...)
+	}
+	return applyResolvedCodexActiveLimit(metadata, resolved, conflict)
+}
+
+func applyResolvedCodexActiveLimit(metadata *ResponseHeaderMetadata, resolved string, conflict bool) *ResponseHeaderMetadata {
+	if conflict {
+		if metadata == nil {
+			metadata = &ResponseHeaderMetadata{}
+		}
+		if metadata.Quota == nil {
+			metadata.Quota = &HeaderQuotaMetadata{}
+		}
+		metadata.Quota.ActiveLimit = ""
+		metadata.Quota.ActiveLimitConflict = true
+		sanitizeResponseHeaderMetadata(metadata)
+		if metadata.isEmpty() {
+			return nil
+		}
+		return metadata
+	}
+	if resolved != "" {
+		if metadata == nil {
+			metadata = &ResponseHeaderMetadata{}
+		}
+		if metadata.Quota == nil {
+			metadata.Quota = &HeaderQuotaMetadata{}
+		}
+		metadata.Quota.ActiveLimit = resolved
+		metadata.Quota.ActiveLimitConflict = false
+		sanitizeResponseHeaderMetadata(metadata)
+	}
+	return metadata
 }
 
 func attachProviderUsageMetadata(metadata *ResponseHeaderMetadata, providerUsage *ProviderUsageMetadata) *ResponseHeaderMetadata {
@@ -212,6 +301,13 @@ func ResponseHeaderMetadataFromJSON(raw string) *ResponseHeaderMetadata {
 	if err := json.Unmarshal([]byte(trimmed), &metadata); err != nil {
 		return nil
 	}
+	if _, conflict := CodexActiveLimitFromMetadataJSON(trimmed); conflict {
+		if metadata.Quota == nil {
+			metadata.Quota = &HeaderQuotaMetadata{}
+		}
+		metadata.Quota.ActiveLimit = ""
+		metadata.Quota.ActiveLimitConflict = true
+	}
 	sanitizeResponseHeaderMetadata(&metadata)
 	if metadata.isEmpty() {
 		return nil
@@ -222,6 +318,9 @@ func ResponseHeaderMetadataFromJSON(raw string) *ResponseHeaderMetadata {
 func responseHeaderMetadataFromAny(raw any) *ResponseHeaderMetadata {
 	if raw == nil {
 		return nil
+	}
+	if text, ok := raw.(string); ok {
+		return ResponseHeaderMetadataFromJSON(text)
 	}
 	data, err := json.Marshal(raw)
 	if err != nil {
@@ -277,6 +376,18 @@ func MergeResponseHeaderMetadata(existing *ResponseHeaderMetadata, overlay *Resp
 	}
 	merged.ProviderUsage = providerUsage
 	merged.ClaudeQuota = claudeQuota
+	if left.Quota != nil && right.Quota != nil && merged.Quota != nil {
+		if left.Quota.ActiveLimitConflict || right.Quota.ActiveLimitConflict {
+			merged.Quota.ActiveLimit = ""
+			merged.Quota.ActiveLimitConflict = true
+		} else if strings.TrimSpace(left.Quota.ActiveLimit) != "" {
+			// Preserve an existing persisted ActiveLimit so repeated backfill
+			// passes stay idempotent instead of flipping stored values.
+			merged.Quota.ActiveLimit = left.Quota.ActiveLimit
+		} else {
+			merged.Quota.ActiveLimit = right.Quota.ActiveLimit
+		}
+	}
 	if left.Trace != nil && right.Trace != nil && merged.Trace != nil {
 		merged.Trace.AnthropicRequestID = mergeClaudeField(left.Trace.AnthropicRequestID, right.Trace.AnthropicRequestID)
 	}
@@ -369,7 +480,11 @@ func sanitizeResponseHeaderMetadata(metadata *ResponseHeaderMetadata) {
 	metadata.ClaudeQuota = validatedClaudeQuota(metadata.ClaudeQuota)
 	if metadata.Quota != nil {
 		metadata.Quota.PlanType = normalizeHeaderValue(metadata.Quota.PlanType)
-		metadata.Quota.ActiveLimit = normalizeHeaderValue(metadata.Quota.ActiveLimit)
+		if metadata.Quota.ActiveLimitConflict {
+			metadata.Quota.ActiveLimit = ""
+		} else {
+			metadata.Quota.ActiveLimit = normalizeHeaderValue(metadata.Quota.ActiveLimit)
+		}
 		metadata.Quota.RateLimitReachedType = normalizeHeaderValue(metadata.Quota.RateLimitReachedType)
 		metadata.Quota.SummaryWindowKind = normalizeQuotaWindowKind(metadata.Quota.SummaryWindowKind)
 		metadata.Quota.SummaryWindowSource = normalizeQuotaWindowSource(metadata.Quota.SummaryWindowSource)
@@ -517,7 +632,7 @@ func normalizeResponseHeaders(raw any) map[string][]string {
 		if normalizedKey == "" || !isResponseHeaderAllowed(normalizedKey) {
 			continue
 		}
-		if isClaudeHeader(normalizedKey) {
+		if isClaudeHeader(normalizedKey) || normalizedKey == codexActiveLimitHeaderKey {
 			headers[normalizedKey] = append(headers[normalizedKey], strictHeaderValues(value)...)
 			continue
 		}
@@ -676,9 +791,10 @@ func headerFirst(headers map[string][]string, keys ...string) string {
 }
 
 func parseQuotaHeaders(headers map[string][]string, base time.Time) *HeaderQuotaMetadata {
+	activeLimit, _ := unambiguousCaseInsensitiveHeader(headers, codexActiveLimitHeaderKey)
 	quota := &HeaderQuotaMetadata{
 		PlanType:             normalizeHeaderValue(headerFirst(headers, "x-codex-plan-type")),
-		ActiveLimit:          normalizeHeaderValue(headerFirst(headers, "x-codex-active-limit")),
+		ActiveLimit:          activeLimit,
 		RateLimitReachedType: normalizeHeaderValue(headerFirst(headers, "x-codex-rate-limit-reached-type")),
 		CreditsBalance:       normalizeHeaderValue(headerFirst(headers, "x-codex-credits-balance")),
 		Primary: parseQuotaWindowHeaders(
@@ -1247,6 +1363,7 @@ func (q *HeaderQuotaMetadata) isEmpty() bool {
 	return q == nil ||
 		(q.PlanType == "" &&
 			q.ActiveLimit == "" &&
+			!q.ActiveLimitConflict &&
 			q.RateLimitReachedType == "" &&
 			q.SummaryWindowKind == "" &&
 			q.SummaryWindowSource == "" &&
@@ -1339,4 +1456,447 @@ func (m *HeaderRateLimitMetadata) isEmpty() bool {
 
 func (m *HeaderDataPolicyMetadata) isEmpty() bool {
 	return m == nil || (m.RetentionMode == "" && m.ZeroRetention == nil)
+}
+
+type activeLimitSource struct {
+	value    string
+	conflict bool
+}
+
+func resolveActiveLimitSources(sources ...activeLimitSource) (string, bool) {
+	resolved := ""
+	for _, src := range sources {
+		if src.conflict {
+			return "", true
+		}
+		trimmed := strings.TrimSpace(src.value)
+		if trimmed == "" {
+			continue
+		}
+		if strings.ContainsFunc(src.value, unicode.IsControl) {
+			return "", true
+		}
+		normalized := normalizeHeaderValue(trimmed)
+		if normalized == "" || normalized != trimmed {
+			return "", true
+		}
+		if resolved == "" {
+			resolved = normalized
+			continue
+		}
+		if !strings.EqualFold(resolved, normalized) {
+			return "", true
+		}
+	}
+	return resolved, false
+}
+
+func unambiguousCaseInsensitiveHeader(headers map[string][]string, key string) (string, bool) {
+	values := headers[key]
+	if len(values) == 0 {
+		return "", false
+	}
+	resolved := ""
+	for _, value := range values {
+		if strings.ContainsFunc(value, unicode.IsControl) {
+			return "", true
+		}
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			if len(values) > 1 {
+				return "", true
+			}
+			continue
+		}
+		normalized := normalizeHeaderValue(trimmed)
+		if normalized == "" || normalized != trimmed {
+			return "", true
+		}
+		if resolved == "" {
+			resolved = normalized
+			continue
+		}
+		if !strings.EqualFold(resolved, normalized) {
+			return "", true
+		}
+	}
+	return resolved, false
+}
+
+// strictActiveLimitHeaderValues extracts string values for an explicit
+// X-Codex-Active-Limit header entry and reports malformed non-string types
+// (including null, booleans, numbers, objects, or empty arrays) as conflicts so
+// rejected or malformed headers cannot silently disappear.
+func strictActiveLimitHeaderValues(raw any) ([]string, bool) {
+	switch typed := raw.(type) {
+	case string:
+		return []string{typed}, false
+	case []string:
+		if len(typed) == 0 {
+			return nil, true
+		}
+		return typed, false
+	case []any:
+		if len(typed) == 0 {
+			return nil, true
+		}
+		values := make([]string, 0, len(typed))
+		for _, item := range typed {
+			str, ok := item.(string)
+			if !ok {
+				return nil, true
+			}
+			values = append(values, str)
+		}
+		return values, false
+	default:
+		return nil, true
+	}
+}
+
+func codexActiveLimitFromHeadersRaw(raw any) (string, bool) {
+	record, ok := raw.(map[string]any)
+	if !ok || len(record) == 0 {
+		return "", false
+	}
+	keys := make([]string, 0, len(record))
+	for key := range record {
+		if strings.ToLower(strings.TrimSpace(key)) == codexActiveLimitHeaderKey {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return "", false
+	}
+	sort.Strings(keys)
+	values := make([]string, 0, len(keys))
+	for _, key := range keys {
+		extracted, malformed := strictActiveLimitHeaderValues(record[key])
+		if malformed {
+			return "", true
+		}
+		values = append(values, extracted...)
+	}
+	return unambiguousCaseInsensitiveHeader(map[string][]string{codexActiveLimitHeaderKey: values}, codexActiveLimitHeaderKey)
+}
+
+func codexActiveLimitFromMetadataAny(raw any) (string, bool) {
+	if raw == nil {
+		return "", false
+	}
+	if text, ok := raw.(string); ok {
+		return CodexActiveLimitFromMetadataJSON(text)
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return "", true
+	}
+	return CodexActiveLimitFromMetadataJSON(string(data))
+}
+
+func codexActiveLimitFromRawMetadataJSON(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", false
+	}
+	if trimmed[0] == '"' {
+		var text string
+		if err := json.Unmarshal(trimmed, &text); err != nil {
+			return "", true
+		}
+		return CodexActiveLimitFromMetadataJSON(text)
+	}
+	return CodexActiveLimitFromMetadataJSON(string(trimmed))
+}
+
+// CodexActiveLimitFromRawJSON extracts X-Codex-Active-Limit across all
+// same-record sources retained inside raw_json (response_metadata, nested
+// raw_json, and response_headers) and reports whether any source was malformed
+// or conflicted with another source.
+func CodexActiveLimitFromRawJSON(rawJSON string) (string, bool) {
+	return codexActiveLimitFromRawJSONDepth(rawJSON, 0)
+}
+
+func collectJSONObjectFieldValues(raw []byte, targetKey string) []json.RawMessage {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil
+	}
+	var values []json.RawMessage
+	for dec.More() {
+		tok, err := dec.Token()
+		key, ok := tok.(string)
+		if err != nil || !ok {
+			return nil
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil
+		}
+		if strings.EqualFold(strings.TrimSpace(key), targetKey) {
+			values = append(values, value)
+		}
+	}
+	return values
+}
+
+func jsonRawValuesConflict(values []json.RawMessage) bool {
+	if len(values) <= 1 {
+		return false
+	}
+	for _, value := range values[1:] {
+		if !bytes.Equal(values[0], value) {
+			return true
+		}
+	}
+	return false
+}
+
+// codexActiveLimitFromRawHeaderObjectBytes parses all X-Codex-Active-Limit
+// entries (including repeated or case-split JSON keys) in a raw header object
+// using semantic case-insensitive comparison rather than raw JSON byte equality.
+func codexActiveLimitFromRawHeaderObjectBytes(rawContainer json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(rawContainer)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", false
+	}
+	rawValues := collectJSONObjectFieldValues(trimmed, codexActiveLimitHeaderKey)
+	if len(rawValues) == 0 {
+		return "", false
+	}
+	values := make([]string, 0, len(rawValues))
+	for _, rawVal := range rawValues {
+		var decoded any
+		if err := json.Unmarshal(rawVal, &decoded); err != nil {
+			return "", true
+		}
+		extracted, malformed := strictActiveLimitHeaderValues(decoded)
+		if malformed {
+			return "", true
+		}
+		values = append(values, extracted...)
+	}
+	return unambiguousCaseInsensitiveHeader(map[string][]string{codexActiveLimitHeaderKey: values}, codexActiveLimitHeaderKey)
+}
+
+func codexActiveLimitFromRawJSONDepth(rawJSON string, depth int) (string, bool) {
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" {
+		return "", false
+	}
+	if depth > maxCodexActiveLimitRawJSONDepth {
+		// Fail closed rather than silently dropping deeper nested raw_json evidence.
+		return "", true
+	}
+	var record map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &record); err != nil || record == nil {
+		return "", false
+	}
+	rawBytes := []byte(trimmed)
+	sources := make([]activeLimitSource, 0, 3)
+
+	// 1. Same-record response_metadata / responseMetadata (map or JSON string).
+	// Preserve first() alias precedence for positive selection (including a
+	// present null primary alias), while letting any contradictory or conflicting
+	// evidence in remaining aliases veto an exemption.
+	sources = appendRawAliasGroupSources(sources, record, []string{"response_metadata", "responseMetadata"}, func(key string, rawMeta any) (string, bool) {
+		occurrences := collectJSONObjectFieldValuesExact(rawBytes, key)
+		if jsonRawValuesConflict(occurrences) {
+			for _, occ := range occurrences {
+				if val, conflict := codexActiveLimitFromRawMetadataJSON(occ); val != "" || conflict {
+					return "", true
+				}
+			}
+			return "", false
+		}
+		if len(occurrences) > 0 {
+			return codexActiveLimitFromRawMetadataJSON(occurrences[0])
+		}
+		if rawMeta != nil {
+			return codexActiveLimitFromMetadataAny(rawMeta)
+		}
+		return "", false
+	})
+
+	// 2. Nested raw_json / rawJson strings (fail closed if depth cap is exceeded).
+	sources = appendRawAliasGroupSources(sources, record, []string{"raw_json", "rawJson"}, func(key string, nestedRaw any) (string, bool) {
+		occurrences := collectJSONObjectFieldValuesExact(rawBytes, key)
+		if jsonRawValuesConflict(occurrences) {
+			for _, occ := range occurrences {
+				var nestedText string
+				if json.Unmarshal(occ, &nestedText) != nil || strings.TrimSpace(nestedText) == "" {
+					continue
+				}
+				if val, conflict := codexActiveLimitFromRawJSONDepth(nestedText, depth+1); val != "" || conflict {
+					return "", true
+				}
+			}
+			return "", false
+		}
+		if len(occurrences) > 0 {
+			var nestedText string
+			if json.Unmarshal(occurrences[0], &nestedText) == nil && strings.TrimSpace(nestedText) != "" {
+				return codexActiveLimitFromRawJSONDepth(nestedText, depth+1)
+			}
+			return "", false
+		}
+		if nestedText, ok := nestedRaw.(string); ok && strings.TrimSpace(nestedText) != "" {
+			return codexActiveLimitFromRawJSONDepth(nestedText, depth+1)
+		}
+		return "", false
+	})
+
+	// 3. Direct response_headers / responseHeaders / headers containers.
+	sources = appendRawAliasGroupSources(sources, record, []string{"response_headers", "responseHeaders", "headers"}, func(name string, rawContainer any) (string, bool) {
+		occurrences := collectJSONObjectFieldValuesExact(rawBytes, name)
+		if jsonRawValuesConflict(occurrences) {
+			for _, occ := range occurrences {
+				if len(collectJSONObjectFieldValues(occ, codexActiveLimitHeaderKey)) > 0 {
+					return "", true
+				}
+			}
+			return "", false
+		}
+		if len(occurrences) > 0 {
+			return codexActiveLimitFromRawHeaderObjectBytes(occurrences[0])
+		}
+		headersMap, ok := rawContainer.(map[string]any)
+		if !ok || headersMap == nil {
+			return "", false
+		}
+		return codexActiveLimitFromHeadersRaw(headersMap)
+	})
+
+	return resolveActiveLimitSources(sources...)
+}
+
+// collectJSONObjectFieldValuesExact matches an exact JSON object key name
+// (used for camelCase vs snake_case alias groups such as response_headers vs
+// responseHeaders so each alias is inspected independently).
+func collectJSONObjectFieldValuesExact(raw []byte, exactKey string) []json.RawMessage {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil
+	}
+	var values []json.RawMessage
+	for dec.More() {
+		tok, err := dec.Token()
+		key, ok := tok.(string)
+		if err != nil || !ok {
+			return nil
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil
+		}
+		if key == exactKey {
+			values = append(values, value)
+		}
+	}
+	return values
+}
+
+func appendAliasGroupSources(sources []activeLimitSource, record map[string]any, keys []string, eval func(any) (string, bool)) []activeLimitSource {
+	return appendRawAliasGroupSources(sources, record, keys, func(_ string, value any) (string, bool) {
+		return eval(value)
+	})
+}
+
+// appendRawAliasGroupSources evaluates a precedence-ordered group of alias keys.
+// The first present alias determines any positive value (preserving first() and
+// explicit-null precedence), while remaining present aliases can veto via
+// conflicts or contradictory pool evidence without supplying a fresh exemption.
+func appendRawAliasGroupSources(sources []activeLimitSource, record map[string]any, keys []string, eval func(string, any) (string, bool)) []activeLimitSource {
+	primaryMatched := false
+	primaryVal := ""
+	for _, key := range keys {
+		rawVal, exists := record[key]
+		if !exists {
+			continue
+		}
+		val, conflict := eval(key, rawVal)
+		if !primaryMatched {
+			primaryMatched = true
+			primaryVal = val
+			sources = append(sources, activeLimitSource{value: val, conflict: conflict})
+			continue
+		}
+		if conflict {
+			sources = append(sources, activeLimitSource{conflict: true})
+			continue
+		}
+		if val == "" {
+			continue
+		}
+		if primaryVal != "" && !strings.EqualFold(primaryVal, val) {
+			sources = append(sources, activeLimitSource{conflict: true})
+			continue
+		}
+		if !IsCodexImageGenActiveLimit(val) {
+			sources = append(sources, activeLimitSource{value: val})
+		}
+	}
+	return sources
+}
+
+// CodexActiveLimitFromMetadataJSON extracts quota.active_limit from persisted
+// response_metadata_json and reports whether the metadata JSON is malformed,
+// already carries ActiveLimitConflict, or contains conflicting active_limit keys.
+func CodexActiveLimitFromMetadataJSON(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	var metadata ResponseHeaderMetadata
+	if err := json.Unmarshal([]byte(trimmed), &metadata); err != nil {
+		return "", true
+	}
+	if metadata.Quota != nil && metadata.Quota.ActiveLimitConflict {
+		return "", true
+	}
+	rawBytes := []byte(trimmed)
+	quotaOccs := collectJSONObjectFieldValues(rawBytes, "quota")
+	if jsonRawValuesConflict(quotaOccs) {
+		for _, qOcc := range quotaOccs {
+			qTrimmed := bytes.TrimSpace(qOcc)
+			if len(qTrimmed) == 0 || bytes.Equal(qTrimmed, []byte("null")) {
+				continue
+			}
+			if len(collectJSONObjectFieldValues(qTrimmed, "active_limit")) > 0 || len(collectJSONObjectFieldValues(qTrimmed, "active_limit_conflict")) > 0 {
+				return "", true
+			}
+		}
+		return "", false
+	}
+	if len(quotaOccs) > 0 {
+		qTrimmed := bytes.TrimSpace(quotaOccs[0])
+		if len(qTrimmed) == 0 || bytes.Equal(qTrimmed, []byte("null")) {
+			return "", false
+		}
+		for _, conflictRaw := range collectJSONObjectFieldValues(qTrimmed, "active_limit_conflict") {
+			var flag bool
+			if bytes.Equal(bytes.TrimSpace(conflictRaw), []byte("null")) || json.Unmarshal(conflictRaw, &flag) != nil || flag {
+				return "", true
+			}
+		}
+		limitRaws := collectJSONObjectFieldValues(qTrimmed, "active_limit")
+		sources := make([]activeLimitSource, 0, len(limitRaws))
+		for _, limitRaw := range limitRaws {
+			var limitStr string
+			if err := json.Unmarshal(limitRaw, &limitStr); err != nil || bytes.Equal(bytes.TrimSpace(limitRaw), []byte("null")) {
+				return "", true
+			}
+			if len(limitRaws) > 1 && strings.TrimSpace(limitStr) == "" {
+				return "", true
+			}
+			sources = append(sources, activeLimitSource{value: limitStr})
+		}
+		return resolveActiveLimitSources(sources...)
+	}
+	if metadata.Quota == nil {
+		return "", false
+	}
+	return resolveActiveLimitSources(activeLimitSource{value: metadata.Quota.ActiveLimit})
 }

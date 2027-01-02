@@ -23,12 +23,22 @@ import {
   type AccountQuotaForecastSegmentDefinition,
   type AccountQuotaWindowDefinition,
 } from './accountQuotaWindowDefinitions';
+import type { TFunction } from 'i18next';
 import type {
   AccountQuotaDisplayWindow,
   AccountQuotaWindowKind,
   AccountQuotaWindowSource,
 } from './accountQuotaDisplayWindows';
-import { remainingPercentFromUsed } from './accountQuotaDisplayWindows';
+import {
+  buildGenericQuotaDisplayWindows,
+  remainingPercentFromUsed,
+} from './accountQuotaDisplayWindows';
+import { buildAccountQuotaWindowDefinitions } from './accountQuotaWindowDefinitions';
+import {
+  doesGenericQuotaStateMatchBinding,
+  resolveGenericQuotaBinding,
+  type GenericQuotaSourceBinding,
+} from '@/utils/quota/credentialScope';
 import {
   CODEX_MAIN_QUOTA_SCOPE_KEY,
   canonicalizeCodexProviderWindowIdForScope,
@@ -622,6 +632,187 @@ const applySnapshotWindowRelationships = (
   });
 };
 
+const isGenericPluginObservation = (
+  rowProvider: string,
+  observation: AccountQuotaSnapshotObservationInput | undefined,
+  definitions: readonly AccountQuotaWindowDefinition[]
+): boolean => {
+  if (!isNativeQuotaProvider(rowProvider)) return true;
+  if (observation?.inventory_scope_key?.trim().toLowerCase().startsWith('generic-plugin:')) {
+    return true;
+  }
+  return definitions.some((definition) => definition.provider === 'generic');
+};
+
+const compactGenericPluginInstanceRevision = (revision?: string): string | undefined => {
+  const trimmed = typeof revision === 'string' ? revision.trim() : '';
+  if (!trimmed) return undefined;
+  // Format from resolveGenericQuotaPluginInstanceRevision: "gen:<n>|sha:<hex>"
+  const match = /^gen:([^|]*)\|sha:(.*)$/i.exec(trimmed);
+  if (match) {
+    const gen = match[1].trim();
+    const sha = match[2].trim().toLowerCase().slice(0, 16);
+    return `g${gen}s${sha}`;
+  }
+  return trimmed.slice(0, 32);
+};
+
+const formatGenericQuotaSourceObservationId = (
+  observedAtMs: number,
+  binding: Pick<GenericQuotaSourceBinding, 'provider' | 'pluginInstanceRevision'>
+): string => {
+  const parts = [`accounts-provider-query:${observedAtMs}`];
+  if (binding.provider) {
+    parts.push(`qp=${encodeURIComponent(binding.provider)}`);
+  }
+  const compactRev = compactGenericPluginInstanceRevision(binding.pluginInstanceRevision);
+  if (compactRev) {
+    parts.push(`rev=${encodeURIComponent(compactRev)}`);
+  }
+  return parts.join('|');
+};
+
+const parseGenericQuotaSourceObservationProvenance = (
+  sourceObservationId?: string | null
+): { quotaProvider?: string; compactRevision?: string } => {
+  if (typeof sourceObservationId !== 'string' || !sourceObservationId.includes('|')) {
+    return {};
+  }
+  const segments = sourceObservationId.split('|').slice(1);
+  let quotaProvider: string | undefined;
+  let compactRevision: string | undefined;
+  for (const segment of segments) {
+    if (segment.startsWith('qp=')) {
+      try {
+        quotaProvider = decodeURIComponent(segment.slice(3)).trim().toLowerCase() || undefined;
+      } catch {
+        quotaProvider = segment.slice(3).trim().toLowerCase() || undefined;
+      }
+    } else if (segment.startsWith('rev=')) {
+      try {
+        compactRevision = decodeURIComponent(segment.slice(4)).trim() || undefined;
+      } catch {
+        compactRevision = segment.slice(4).trim() || undefined;
+      }
+    }
+  }
+  return { quotaProvider, compactRevision };
+};
+
+export const resolveGenericQuotaInventoryScopeKey = (
+  binding: Pick<GenericQuotaSourceBinding, 'pluginId'>
+): string => `generic-plugin:${binding.pluginId}`;
+
+export const filterPersistedAccountQuotaSnapshotsForRow = (
+  row: Pick<AccountRow, 'provider' | 'raw'>,
+  snapshots: readonly AccountQuotaSnapshotWindow[] | undefined,
+  binding?: GenericQuotaSourceBinding | null
+): AccountQuotaSnapshotWindow[] => {
+  if (!snapshots || snapshots.length === 0) return [];
+  if (isNativeQuotaProvider(row.provider)) return [...snapshots];
+  const effectiveBinding = binding !== undefined ? binding : resolveGenericQuotaBinding(row.raw);
+  if (!effectiveBinding) return [];
+  const expectedScopeKey = resolveGenericQuotaInventoryScopeKey(effectiveBinding).toLowerCase();
+  const expectedCompactRev = compactGenericPluginInstanceRevision(
+    effectiveBinding.pluginInstanceRevision
+  );
+  return snapshots.filter((snapshot) => {
+    if (
+      typeof snapshot.inventory_scope_key !== 'string' ||
+      snapshot.inventory_scope_key.trim().toLowerCase() !== expectedScopeKey
+    ) {
+      return false;
+    }
+    const { quotaProvider, compactRevision } = parseGenericQuotaSourceObservationProvenance(
+      snapshot.source_observation_id
+    );
+    if (quotaProvider !== undefined) {
+      if (quotaProvider !== effectiveBinding.provider) return false;
+    } else if (effectiveBinding.provider !== effectiveBinding.credentialProvider) {
+      return false;
+    }
+    if (expectedCompactRev !== undefined) {
+      if (compactRevision !== expectedCompactRev) return false;
+    } else if (compactRevision !== undefined) {
+      return false;
+    }
+    return true;
+  });
+};
+
+export const resolveGenericQuotaSnapshotObservation = (
+  row: AccountRow,
+  state: GenericQuotaState | undefined,
+  binding?: GenericQuotaSourceBinding | null
+): AccountQuotaSnapshotObservationInput | undefined => {
+  const effectiveBinding = binding !== undefined ? binding : resolveGenericQuotaBinding(row.raw);
+  if (!effectiveBinding || !isValidQuotaSnapshotProvider(row.provider)) return undefined;
+  if (!doesGenericQuotaStateMatchBinding(state, effectiveBinding)) return undefined;
+  if (state.status !== 'success') return undefined;
+  if (
+    typeof state.latestPersistableObservationAtMs !== 'number' ||
+    !Number.isFinite(state.latestPersistableObservationAtMs) ||
+    state.latestPersistableObservationAtMs <= 0
+  ) {
+    return undefined;
+  }
+  if (
+    !Array.isArray(state.latestPersistableWindowKeys) ||
+    state.latestPersistableWindowKeys.length === 0
+  ) {
+    return undefined;
+  }
+  const observedAtMs = Math.trunc(state.latestPersistableObservationAtMs);
+  return {
+    source: 'api_query',
+    source_observation_id: formatGenericQuotaSourceObservationId(observedAtMs, effectiveBinding),
+    observed_at_ms: observedAtMs,
+    inventory_scope_key: resolveGenericQuotaInventoryScopeKey(effectiveBinding),
+    inventory_mode: 'partial',
+  };
+};
+
+export const buildGenericQuotaSnapshotWriteEntriesForRow = ({
+  row,
+  state,
+  binding,
+  definitions,
+  locale,
+  t,
+  nowMs,
+}: {
+  row: AccountRow;
+  state: GenericQuotaState | undefined;
+  binding?: GenericQuotaSourceBinding | null;
+  definitions?: AccountQuotaWindowDefinition[];
+  locale?: string;
+  t?: TFunction;
+  nowMs?: number;
+}): AccountQuotaSnapshotWriteEntry[] => {
+  const effectiveBinding = binding !== undefined ? binding : resolveGenericQuotaBinding(row.raw);
+  const observation = resolveGenericQuotaSnapshotObservation(row, state, effectiveBinding);
+  if (!observation || !state) return [];
+
+  const rowDefinitions =
+    definitions ??
+    buildAccountQuotaWindowDefinitions(
+      buildGenericQuotaDisplayWindows(state, {
+        locale,
+        t,
+        nowMs,
+      })
+    );
+  return buildAccountQuotaSnapshotWriteEntries(
+    [row],
+    new Map([[row.selectionKey, rowDefinitions]]),
+    {
+      nowMs,
+      getGenericQuota: () => state,
+      getObservation: () => observation,
+    }
+  );
+};
+
 export const buildAccountQuotaSnapshotWriteEntries = (
   rows: AccountRow[],
   definitionsByRowKey: ReadonlyMap<string, AccountQuotaWindowDefinition[]>,
@@ -641,18 +832,53 @@ export const buildAccountQuotaSnapshotWriteEntries = (
     const rawDefinitions = (definitionsByRowKey.get(row.selectionKey) ?? []).filter(
       (definition) => definition.provider !== 'summary'
     );
-    const definitions = rawDefinitions.filter(
-      (definition) => definition.display.ambiguousIdentity !== true
+    const stableDefinitions = rawDefinitions.filter(
+      (definition) =>
+        definition.display.ambiguousIdentity !== true &&
+        definition.display.unmappableIdentity !== true
     );
-    const droppedAmbiguousDefinitions = definitions.length < rawDefinitions.length;
+    const droppedUnpersistableDefinitions = stableDefinitions.length < rawDefinitions.length;
     const target = targets.get(row.selectionKey);
     if (!target || !isValidQuotaSnapshotProvider(row.provider)) return [];
     const observation = options.getObservation?.(row);
     if (observationProviderConfigured && !isUsableObservation(observation)) return [];
-    const effectiveObservation =
-      observation && droppedAmbiguousDefinitions
-        ? { ...observation, inventory_mode: 'partial' as const }
-        : observation;
+
+    const genericQuota = options.getGenericQuota?.(row);
+    const genericObservation = isGenericPluginObservation(row.provider, observation, rawDefinitions);
+    let definitions = stableDefinitions;
+    if (genericObservation) {
+      if (genericQuota?.status === 'error' || genericQuota?.latestPersistableObservationAtMs === null) {
+        return [];
+      }
+      if (Array.isArray(genericQuota?.latestPersistableWindowKeys)) {
+        const allowedKeys = new Set(genericQuota.latestPersistableWindowKeys);
+        if (allowedKeys.size === 0) return [];
+        definitions = stableDefinitions.filter((definition) =>
+          allowedKeys.has(definition.providerWindowId)
+        );
+      } else if (
+        observation &&
+        typeof observation.observed_at_ms === 'number' &&
+        Number.isFinite(observation.observed_at_ms)
+      ) {
+        const observationMs = Math.trunc(observation.observed_at_ms);
+        definitions = stableDefinitions.filter(
+          (definition) =>
+            definition.observedAtMs === null ||
+            definition.observedAtMs === undefined ||
+            Math.trunc(definition.observedAtMs) === observationMs
+        );
+      }
+    }
+
+    let effectiveObservation = observation;
+    if (effectiveObservation && droppedUnpersistableDefinitions && effectiveObservation.inventory_mode === 'complete') {
+      effectiveObservation = { ...effectiveObservation, inventory_mode: 'partial' as const };
+    }
+    if (genericObservation && effectiveObservation?.inventory_mode === 'complete') {
+      effectiveObservation = { ...effectiveObservation, inventory_mode: 'partial' as const };
+    }
+
     if (definitions.length === 0 && !effectiveObservation) return [];
     if (definitions.length === 0 && effectiveObservation?.inventory_mode === 'partial') return [];
     const windows = definitions.map((definition) =>
@@ -661,7 +887,7 @@ export const buildAccountQuotaSnapshotWriteEntries = (
         nowMs,
         options.getCodexQuota?.(row),
         effectiveObservation,
-        options.getGenericQuota?.(row)
+        genericQuota
       )
     );
     applySnapshotWindowRelationships(row.provider, definitions, windows);
@@ -984,7 +1210,10 @@ export const mergeAccountQuotaSnapshotWindows = (
     if (definition.modelScope.kind === 'all' && definition.modelScope.complete === false) {
       return definition;
     }
-    if (definition.display.ambiguousIdentity === true) {
+    if (
+      definition.display.ambiguousIdentity === true ||
+      definition.display.unmappableIdentity === true
+    ) {
       const ambiguousKey = snapshotScopeKey({
         provider_window_id: definition.providerWindowId,
         model_scope_kind: definition.modelScope.kind,

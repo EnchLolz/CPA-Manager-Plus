@@ -276,6 +276,26 @@ describe('wrapped monograph scenes & truth helpers', () => {
     expect(lever.actualText).toBe('$42.5');
   });
 
+  it('keeps actual cost while marking counterfactual unavailable when estimated_cache_net_saving_usd is null', () => {
+    const summary = makeSummary({
+      totals: {
+        ...makeSummary().totals,
+        estimated_cost_usd: 1.0,
+        estimated_cache_net_saving_usd: null,
+        cache_hit_ratio: 1,
+      },
+    });
+    const lever = computeReconciledCostLeverage(summary);
+    expect(lever.available).toBe(false);
+    expect(lever.unavailableReason).toBe('unpriced');
+    expect(lever.actualExact).toBe(1.0);
+    expect(lever.actualText).toBe('$1.00');
+    expect(lever.savingExact).toBeNull();
+    expect(lever.savingText).toBeNull();
+    expect(lever.uncachedExact).toBeNull();
+    expect(lever.uncachedText).toBeNull();
+  });
+
   it('exposes all 7 ordered monograph chapters and formats compact tokens per locale', () => {
     expect(MONOGRAPH_CHAPTERS.map((c) => c.id)).toEqual([
       'act-cover',

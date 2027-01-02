@@ -170,6 +170,7 @@ type Window struct {
 	ModelIDs              []string                           `json:"model_ids,omitempty"`
 	Source                string                             `json:"source"`
 	SourceObservationID   string                             `json:"source_observation_id,omitempty"`
+	InventoryScopeKey     string                             `json:"inventory_scope_key,omitempty"`
 	ObservedAtMS          int64                              `json:"observed_at_ms"`
 	BoundaryAccuracy      string                             `json:"boundary_accuracy"`
 	CycleStartMS          *int64                             `json:"cycle_start_ms,omitempty"`
@@ -262,7 +263,8 @@ func (s *Service) Write(ctx context.Context, req WriteRequest) (WriteResponse, e
 		if len(entry.Windows) == 0 && observation.InventoryMode == "partial" && len(entry.RemovedWindows) == 0 {
 			return WriteResponse{}, errors.New("windows are required for partial observations")
 		}
-		write := model.AccountQuotaObservationWrite{Observation: observation, ResponseIndex: len(writes)}
+		responseIndex := len(items)
+		write := model.AccountQuotaObservationWrite{Observation: observation, ResponseIndex: responseIndex}
 		for windowIndex, input := range entry.Windows {
 			snapshot, err := normalizeWindowInput(accountKey, provider, input, nowMS)
 			if err != nil {
@@ -292,15 +294,27 @@ func (s *Service) Write(ctx context.Context, req WriteRequest) (WriteResponse, e
 		if err := validateWindowMutations(observation, write.Snapshots, write.Removed); err != nil {
 			return WriteResponse{}, err
 		}
-		write.Observation.WindowCount = len(write.Snapshots)
-		writes = append(writes, write)
-		totalMutations += len(write.Snapshots) + len(write.Removed)
 		items = append(items, WriteItem{
 			RowKey: entry.RowKey, AccountKey: accountKey, Provider: provider,
 		})
+		if observation.InventoryMode == "complete" && isUnattestedGenericPluginObservation(provider, observation, entry.Windows) {
+			if len(write.Snapshots) == 0 {
+				// Valid unattested empty generic complete without explicit removal intent:
+				// preserve response slot with zero writes and avoid advancing absence or watermark.
+				continue
+			}
+			write.Observation.InventoryMode = "partial"
+			write.LegacyObservationHash = "pending-legacy-complete"
+		}
+		write.Observation.WindowCount = len(write.Snapshots)
+		writes = append(writes, write)
+		totalMutations += len(write.Snapshots) + len(write.Removed)
 	}
 	if totalMutations > maxWriteEntries {
 		return WriteResponse{}, fmt.Errorf("window mutations must be less than or equal to %d", maxWriteEntries)
+	}
+	if len(writes) == 0 {
+		return WriteResponse{ObservedAtMS: nowMS, Items: items}, nil
 	}
 	if err := s.stabilizeNewDerivedFixedBoundaries(ctx, writes); err != nil {
 		return WriteResponse{}, err
@@ -309,6 +323,11 @@ func (s *Service) Write(ctx context.Context, req WriteRequest) (WriteResponse, e
 		for snapshotIndex := range writes[writeIndex].Snapshots {
 			snapshot := &writes[writeIndex].Snapshots[snapshotIndex]
 			snapshot.ContentHash = snapshotContentHash(*snapshot)
+		}
+		if writes[writeIndex].LegacyObservationHash != "" {
+			legacyWrite := writes[writeIndex]
+			legacyWrite.Observation.InventoryMode = "complete"
+			writes[writeIndex].LegacyObservationHash = observationHash(legacyWrite)
 		}
 		writes[writeIndex].Observation.ObservationHash = observationHash(writes[writeIndex])
 	}
@@ -321,6 +340,30 @@ func (s *Service) Write(ctx context.Context, req WriteRequest) (WriteResponse, e
 		}
 	}
 	return WriteResponse{ObservedAtMS: nowMS, Items: items}, nil
+}
+
+func isGenericPluginScopeKey(scopeKey string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(scopeKey)), "generic-plugin:")
+}
+
+func isUnattestedGenericPluginObservation(
+	provider string,
+	observation model.AccountQuotaObservation,
+	windows []WindowInput,
+) bool {
+	if !builtinProviders[provider] {
+		return true
+	}
+	scopeKey := strings.ToLower(strings.TrimSpace(observation.InventoryScopeKey))
+	if strings.HasPrefix(scopeKey, "generic-plugin:") {
+		return true
+	}
+	for _, window := range windows {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(window.ProviderWindowID)), "generic:") {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeObservationInput(accountKey, provider string, entry WriteEntry, nowMS int64) (model.AccountQuotaObservation, error) {
@@ -1213,6 +1256,27 @@ func selectWindows(
 			continue
 		}
 		candidatesForSelection := filterStalePredecessorCandidates(group, state, hasLifecycleState)
+		if hasLifecycleState && isGenericPluginScopeKey(state.InventoryScopeKey) {
+			activeActivationID := int64(0)
+			if state.CurrentCycle != nil && state.CurrentCycle.ActivationID > 0 {
+				activeActivationID = state.CurrentCycle.ActivationID
+			}
+			scoped := make([]model.AccountQuotaSnapshot, 0, len(candidatesForSelection))
+			for _, candidate := range candidatesForSelection {
+				if activeActivationID > 0 && candidate.ActivationID != activeActivationID {
+					continue
+				}
+				if candidate.InventoryScopeKey != "" &&
+					!strings.EqualFold(strings.TrimSpace(candidate.InventoryScopeKey), strings.TrimSpace(state.InventoryScopeKey)) {
+					continue
+				}
+				scoped = append(scoped, candidate)
+			}
+			if len(scoped) == 0 {
+				continue
+			}
+			candidatesForSelection = scoped
+		}
 		lastSeenAtMS := state.LastSeenAtMS
 		selectionWatermarkMS := lastSeenAtMS
 		if hasLifecycleState {
@@ -1485,6 +1549,15 @@ func mergeLifecycleWindows(
 		if state.Availability == "inactive" && !includeInactive {
 			continue
 		}
+		if window.InventoryScopeKey != "" &&
+			state.InventoryScopeKey != "" &&
+			!strings.EqualFold(strings.TrimSpace(window.InventoryScopeKey), strings.TrimSpace(state.InventoryScopeKey)) &&
+			(isGenericPluginScopeKey(window.InventoryScopeKey) || isGenericPluginScopeKey(state.InventoryScopeKey)) {
+			continue
+		}
+		if state.InventoryScopeKey != "" {
+			window.InventoryScopeKey = state.InventoryScopeKey
+		}
 		window.LogicalWindowID = state.ID
 		window.ActivationGeneration = state.Generation
 		window.Availability = state.Availability
@@ -1749,6 +1822,7 @@ func snapshotWindow(snapshot model.AccountQuotaSnapshot, stale bool) Window {
 		ModelScopeKey:         modelScopeKey,
 		ModelIDs:              modelIDs,
 		Source:                snapshot.Source, SourceObservationID: snapshot.SourceObservationID,
+		InventoryScopeKey:     snapshot.InventoryScopeKey,
 		ObservedAtMS: snapshot.ObservedAtMS, BoundaryAccuracy: snapshot.BoundaryAccuracy,
 		CycleStartMS: snapshot.CycleStartMS, CycleEndMS: snapshot.CycleEndMS,
 		DurationSeconds: snapshot.DurationSeconds, UsedPercent: snapshot.UsedPercent,

@@ -396,8 +396,28 @@ const supportsLongContextPremium = (modelName: string): boolean => {
 };
 
 const isConfiguredPriceValue = (value: unknown, configured?: boolean): boolean => {
+  if (configured === true) {
+    if (value === undefined) return true;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed >= 0;
+  }
   const parsed = Number(value);
-  return configured === true || (Number.isFinite(parsed) && parsed > 0);
+  return Number.isFinite(parsed) && parsed > 0;
+};
+
+type EffectiveModelPrice = ModelPrice & {
+  tierCacheConfigured?: boolean;
+};
+
+const lookupModelPrice = (
+  modelPrices: Record<string, ModelPrice>,
+  modelName: string
+): ModelPrice | undefined => {
+  const key = modelName.trim();
+  if (!key || !Object.prototype.hasOwnProperty.call(modelPrices, key)) {
+    return undefined;
+  }
+  return modelPrices[key];
 };
 
 const getOfficialGpt56Price = (modelName: string): ModelPrice | undefined => {
@@ -1697,57 +1717,129 @@ export function extractTotalTokens(detail: unknown): number {
   );
 }
 
-export function calculateCost(
-  detail: Pick<
-    UsageDetail,
-    | 'tokens'
-    | '__modelName'
-    | '__requestedModel'
-    | '__resolvedModel'
-    | 'service_tier'
-    | 'serviceTier'
-    | 'request_service_tier'
-    | 'requestServiceTier'
-    | 'response_service_tier'
-    | 'responseServiceTier'
-    | 'executor_type'
-    | 'executorType'
-    | 'provider'
-    | 'auth_provider_snapshot'
-    | 'authProviderSnapshot'
-    | 'auth_type'
-    | 'authType'
-  >,
+export type CostPricingStatus =
+  | 'complete'
+  | 'configured_zero'
+  | 'estimated_fallback'
+  | 'partial'
+  | 'unpriced';
+
+export type CostFallbackReason =
+  | 'cache_read_legacy_cache_fallback'
+  | 'cache_read_prompt_ratio_fallback'
+  | 'cache_creation_prompt_fallback'
+  | 'gpt56_official_fallback'
+  | 'gpt56_cache_read_prompt_ratio_fallback'
+  | 'gpt56_cache_creation_prompt_ratio_fallback';
+
+export type CostMissingComponent =
+  | 'model'
+  | 'prompt'
+  | 'completion'
+  | 'cache'
+  | 'cache_read'
+  | 'cache_creation';
+
+export interface CostEvaluation {
+  cost: number;
+  matched: boolean;
+  complete: boolean;
+  status: CostPricingStatus;
+  fallbackReasons: CostFallbackReason[];
+  missingComponents: CostMissingComponent[];
+}
+
+export type CostCalculationDetail = Pick<
+  UsageDetail,
+  | 'tokens'
+  | '__modelName'
+  | '__requestedModel'
+  | '__resolvedModel'
+  | 'service_tier'
+  | 'serviceTier'
+  | 'request_service_tier'
+  | 'requestServiceTier'
+  | 'response_service_tier'
+  | 'responseServiceTier'
+  | 'executor_type'
+  | 'executorType'
+  | 'provider'
+  | 'auth_provider_snapshot'
+  | 'authProviderSnapshot'
+  | 'auth_type'
+  | 'authType'
+>;
+
+const FALLBACK_MASK_CACHE_READ_LEGACY = 1 << 0;
+const FALLBACK_MASK_CACHE_READ_PROMPT_RATIO = 1 << 1;
+const FALLBACK_MASK_CACHE_CREATION_PROMPT = 1 << 2;
+const FALLBACK_MASK_GPT56_OFFICIAL = 1 << 3;
+const FALLBACK_MASK_GPT56_CACHE_READ_RATIO = 1 << 4;
+const FALLBACK_MASK_GPT56_CACHE_CREATION_RATIO = 1 << 5;
+
+const MISSING_MASK_PROMPT = 1 << 0;
+const MISSING_MASK_COMPLETION = 1 << 1;
+const MISSING_MASK_CACHE = 1 << 2;
+const MISSING_MASK_CACHE_READ = 1 << 3;
+const MISSING_MASK_CACHE_CREATION = 1 << 4;
+
+function decodeCostFallbackReasons(mask: number): CostFallbackReason[] {
+  if (mask === 0) return [];
+  const reasons: CostFallbackReason[] = [];
+  if (mask & FALLBACK_MASK_CACHE_READ_LEGACY) reasons.push('cache_read_legacy_cache_fallback');
+  if (mask & FALLBACK_MASK_CACHE_READ_PROMPT_RATIO) {
+    reasons.push('cache_read_prompt_ratio_fallback');
+  }
+  if (mask & FALLBACK_MASK_CACHE_CREATION_PROMPT) reasons.push('cache_creation_prompt_fallback');
+  if (mask & FALLBACK_MASK_GPT56_OFFICIAL) reasons.push('gpt56_official_fallback');
+  if (mask & FALLBACK_MASK_GPT56_CACHE_READ_RATIO) {
+    reasons.push('gpt56_cache_read_prompt_ratio_fallback');
+  }
+  if (mask & FALLBACK_MASK_GPT56_CACHE_CREATION_RATIO) {
+    reasons.push('gpt56_cache_creation_prompt_ratio_fallback');
+  }
+  return reasons;
+}
+
+function decodeCostMissingComponents(mask: number): CostMissingComponent[] {
+  if (mask === 0) return [];
+  const missing: CostMissingComponent[] = [];
+  if (mask & MISSING_MASK_PROMPT) missing.push('prompt');
+  if (mask & MISSING_MASK_COMPLETION) missing.push('completion');
+  if (mask & MISSING_MASK_CACHE) missing.push('cache');
+  if (mask & MISSING_MASK_CACHE_READ) missing.push('cache_read');
+  if (mask & MISSING_MASK_CACHE_CREATION) missing.push('cache_creation');
+  return missing;
+}
+
+export function evaluateCost(
+  detail: CostCalculationDetail,
   modelPrices: Record<string, ModelPrice>
-): number {
-  const resolvedModel = detail.__resolvedModel || '';
-  const analyticsModel = detail.__modelName || '';
-  const requestedModel = detail.__requestedModel || analyticsModel;
-  const resolvedPrice = resolvedModel ? modelPrices[resolvedModel] : undefined;
-  const analyticsPrice = analyticsModel ? modelPrices[analyticsModel] : undefined;
-  const requestedPrice = requestedModel ? modelPrices[requestedModel] : undefined;
+): CostEvaluation {
+  const resolvedModel = (detail.__resolvedModel || '').trim();
+  const analyticsModel = (detail.__modelName || '').trim();
+  const requestedModel = (detail.__requestedModel || analyticsModel).trim();
+  const resolvedPrice = lookupModelPrice(modelPrices, resolvedModel);
+  const analyticsPrice = lookupModelPrice(modelPrices, analyticsModel);
+  const requestedPrice = lookupModelPrice(modelPrices, requestedModel);
   const behaviorModel = resolvedModel || analyticsModel || requestedModel;
-  const behaviorFallback = getOfficialGpt56Price(behaviorModel);
   const officialCandidatePrice =
     getOfficialGpt56Price(resolvedModel) ||
     getOfficialGpt56Price(analyticsModel) ||
     getOfficialGpt56Price(requestedModel);
   const configuredPrice = resolvedPrice || analyticsPrice || requestedPrice;
-  const basePrice = configuredPrice
-    ? {
-        ...configuredPrice,
-        prompt: isConfiguredPriceValue(configuredPrice.prompt, configuredPrice.promptConfigured)
-          ? Number(configuredPrice.prompt)
-          : (behaviorFallback?.prompt ?? 0),
-        completion: isConfiguredPriceValue(
-          configuredPrice.completion,
-          configuredPrice.completionConfigured
-        )
-          ? Number(configuredPrice.completion)
-          : (behaviorFallback?.completion ?? 0),
-      }
-    : officialCandidatePrice;
-  if (!basePrice) return 0;
+  const usedOfficialFallback = !configuredPrice && Boolean(officialCandidatePrice);
+  const basePrice = configuredPrice ?? officialCandidatePrice;
+  if (!basePrice) {
+    return {
+      cost: 0,
+      matched: false,
+      complete: false,
+      status: 'unpriced',
+      fallbackReasons: [],
+      missingComponents: ['model'],
+    };
+  }
 
   const identity = [
     detail.executor_type,
@@ -1802,45 +1894,238 @@ export function calculateCost(
     !contextTier && !longContextOverridesServiceTier
       ? selectServiceTierPrice(basePrice, serviceTier)
       : undefined;
-  const price = contextTier
+  const price: EffectiveModelPrice = contextTier
     ? applyContextTierPrice(basePrice, contextTier)
     : serviceTierPrice
       ? applyServiceTierPrice(basePrice, serviceTierPrice)
       : basePrice;
-  const promptPrice = Number(price.prompt) || 0;
-  const completionPrice = Number(price.completion) || 0;
-  const configuredCacheReadPrice = Number(price.cacheRead) || 0;
-  const cacheReadPrice = isConfiguredPriceValue(configuredCacheReadPrice, price.cacheReadConfigured)
-    ? configuredCacheReadPrice
-    : isGpt56Model(behaviorModel)
-      ? promptPrice * 0.1
-      : Number(price.cache) || 0;
-  const configuredCacheCreationPrice = Number(price.cacheCreation) || 0;
-  const cacheCreationPrice = isConfiguredPriceValue(
-    configuredCacheCreationPrice,
-    price.cacheCreationConfigured
-  )
-    ? configuredCacheCreationPrice
-    : promptPrice * (isGpt56Model(behaviorModel) ? 1.25 : 1);
+
+  const gpt56 = isGpt56Model(behaviorModel);
+  const officialBehaviorFallback = getOfficialGpt56Price(behaviorModel);
+
+  let promptPrice = 0;
+  let hasPrompt = false;
+  let promptFallback = 0;
+  if (isConfiguredPriceValue(price.prompt, price.promptConfigured)) {
+    promptPrice = Number(price.prompt) || 0;
+    hasPrompt = true;
+    if (usedOfficialFallback) {
+      promptFallback = FALLBACK_MASK_GPT56_OFFICIAL;
+    }
+  } else if (gpt56 && officialBehaviorFallback) {
+    promptPrice = officialBehaviorFallback.prompt;
+    hasPrompt = true;
+    promptFallback = FALLBACK_MASK_GPT56_OFFICIAL;
+  }
+
+  let completionPrice = 0;
+  let hasCompletion = false;
+  let completionFallback = 0;
+  if (isConfiguredPriceValue(price.completion, price.completionConfigured)) {
+    completionPrice = Number(price.completion) || 0;
+    hasCompletion = true;
+    if (usedOfficialFallback) {
+      completionFallback = FALLBACK_MASK_GPT56_OFFICIAL;
+    }
+  } else if (gpt56 && officialBehaviorFallback) {
+    completionPrice = officialBehaviorFallback.completion;
+    hasCompletion = true;
+    completionFallback = FALLBACK_MASK_GPT56_OFFICIAL;
+  }
+
+  let cachePrice = 0;
+  let hasCache = false;
+  let cacheFallback = 0;
+  if (isConfiguredPriceValue(price.cache, price.tierCacheConfigured)) {
+    cachePrice = Number(price.cache) || 0;
+    hasCache = true;
+    if (usedOfficialFallback) {
+      cacheFallback = FALLBACK_MASK_GPT56_OFFICIAL;
+    }
+  } else if (usedOfficialFallback && officialBehaviorFallback) {
+    cachePrice = officialBehaviorFallback.cache;
+    hasCache = true;
+    cacheFallback = FALLBACK_MASK_GPT56_OFFICIAL;
+  }
+
+  let cacheReadPrice = 0;
+  let hasCacheRead = false;
+  let cacheReadFallback = 0;
+  if (isConfiguredPriceValue(price.cacheRead, price.cacheReadConfigured)) {
+    cacheReadPrice = price.cacheRead === undefined ? 0 : Number(price.cacheRead);
+    hasCacheRead = true;
+    if (usedOfficialFallback) {
+      cacheReadFallback = FALLBACK_MASK_GPT56_OFFICIAL;
+    }
+  } else if (gpt56 && officialBehaviorFallback) {
+    if (hasPrompt) {
+      cacheReadPrice = promptPrice * 0.1;
+      hasCacheRead = true;
+      cacheReadFallback = FALLBACK_MASK_GPT56_CACHE_READ_RATIO | promptFallback;
+    }
+  } else if (hasCache) {
+    cacheReadPrice = cachePrice;
+    hasCacheRead = true;
+    cacheReadFallback = FALLBACK_MASK_CACHE_READ_LEGACY | cacheFallback;
+  } else if (hasPrompt) {
+    cacheReadPrice = promptPrice * 0.1;
+    hasCacheRead = true;
+    cacheReadFallback = FALLBACK_MASK_CACHE_READ_PROMPT_RATIO | promptFallback;
+  }
+
+  let cacheCreationPrice = 0;
+  let hasCacheCreation = false;
+  let cacheCreationFallback = 0;
+  if (isConfiguredPriceValue(price.cacheCreation, price.cacheCreationConfigured)) {
+    cacheCreationPrice = price.cacheCreation === undefined ? 0 : Number(price.cacheCreation);
+    hasCacheCreation = true;
+    if (usedOfficialFallback) {
+      cacheCreationFallback = FALLBACK_MASK_GPT56_OFFICIAL;
+    }
+  } else if (gpt56 && officialBehaviorFallback) {
+    if (hasPrompt) {
+      cacheCreationPrice = promptPrice * 1.25;
+      hasCacheCreation = true;
+      cacheCreationFallback = FALLBACK_MASK_GPT56_CACHE_CREATION_RATIO | promptFallback;
+    }
+  } else if (hasPrompt) {
+    cacheCreationPrice = promptPrice;
+    hasCacheCreation = true;
+    cacheCreationFallback = FALLBACK_MASK_CACHE_CREATION_PROMPT | promptFallback;
+  }
+
   const readTokens = cachedTokens + cacheReadTokens;
   const promptTokens = Math.max(inputTokens - readTokens - cacheCreationTokens, 0);
+  const billableOutputTokens = completionTokens + billableReasoningTokens;
   const inputMultiplier = longContext ? 2 : 1;
   const outputMultiplier = longContext ? 1.5 : 1;
-  const standardCost =
-    ((promptTokens / TOKENS_PER_PRICE_UNIT) * promptPrice +
-      (cachedTokens / TOKENS_PER_PRICE_UNIT) * (Number(price.cache) || 0) +
-      (cacheReadTokens / TOKENS_PER_PRICE_UNIT) * cacheReadPrice +
-      (cacheCreationTokens / TOKENS_PER_PRICE_UNIT) * cacheCreationPrice) *
-      inputMultiplier +
-    (completionTokens / TOKENS_PER_PRICE_UNIT) * completionPrice * outputMultiplier +
-    (billableReasoningTokens / TOKENS_PER_PRICE_UNIT) * completionPrice * outputMultiplier;
-
   const multiplier =
     longContextOverridesServiceTier || contextTier || serviceTierPrice
       ? 1
       : getServiceTierMultiplier(behaviorModel, serviceTier);
-  const total = standardCost * multiplier;
-  return Number.isFinite(total) && total > 0 ? total : 0;
+
+  let consumed = 0;
+  let covered = 0;
+  let fallbackMask = 0;
+  let missingMask = 0;
+  let rawCost = 0;
+
+  if (promptTokens > 0) {
+    consumed++;
+    if (hasPrompt) {
+      covered++;
+      rawCost += (promptTokens / TOKENS_PER_PRICE_UNIT) * promptPrice * inputMultiplier;
+      fallbackMask |= promptFallback;
+    } else {
+      missingMask |= MISSING_MASK_PROMPT;
+    }
+  }
+  if (cachedTokens > 0) {
+    consumed++;
+    if (hasCache) {
+      covered++;
+      rawCost += (cachedTokens / TOKENS_PER_PRICE_UNIT) * cachePrice * inputMultiplier;
+      fallbackMask |= cacheFallback;
+    } else {
+      missingMask |= MISSING_MASK_CACHE;
+    }
+  }
+  if (cacheReadTokens > 0) {
+    consumed++;
+    if (hasCacheRead) {
+      covered++;
+      rawCost += (cacheReadTokens / TOKENS_PER_PRICE_UNIT) * cacheReadPrice * inputMultiplier;
+      fallbackMask |= cacheReadFallback;
+    } else {
+      missingMask |= MISSING_MASK_CACHE_READ;
+    }
+  }
+  if (cacheCreationTokens > 0) {
+    consumed++;
+    if (hasCacheCreation) {
+      covered++;
+      rawCost +=
+        (cacheCreationTokens / TOKENS_PER_PRICE_UNIT) * cacheCreationPrice * inputMultiplier;
+      fallbackMask |= cacheCreationFallback;
+    } else {
+      missingMask |= MISSING_MASK_CACHE_CREATION;
+    }
+  }
+  if (billableOutputTokens > 0) {
+    consumed++;
+    if (hasCompletion) {
+      covered++;
+      rawCost +=
+        (billableOutputTokens / TOKENS_PER_PRICE_UNIT) * completionPrice * outputMultiplier;
+      fallbackMask |= completionFallback;
+    } else {
+      missingMask |= MISSING_MASK_COMPLETION;
+    }
+  }
+
+  const total = rawCost * multiplier;
+  const fallbackReasons = decodeCostFallbackReasons(fallbackMask);
+  const missingComponents = decodeCostMissingComponents(missingMask);
+  if (!Number.isFinite(total) || total < 0) {
+    return {
+      cost: 0,
+      matched: true,
+      complete: false,
+      status: 'unpriced',
+      fallbackReasons,
+      missingComponents,
+    };
+  }
+  const cost = total > 0 ? total : 0;
+
+  if (consumed === 0) {
+    const anyRate = hasPrompt || hasCompletion || hasCache || hasCacheRead || hasCacheCreation;
+    return {
+      cost: 0,
+      matched: true,
+      complete: anyRate,
+      status: anyRate ? 'complete' : 'unpriced',
+      fallbackReasons,
+      missingComponents,
+    };
+  }
+  if (covered === 0) {
+    return {
+      cost: 0,
+      matched: true,
+      complete: false,
+      status: 'unpriced',
+      fallbackReasons,
+      missingComponents,
+    };
+  }
+  if (covered < consumed) {
+    return {
+      cost,
+      matched: true,
+      complete: false,
+      status: 'partial',
+      fallbackReasons,
+      missingComponents,
+    };
+  }
+  const status: CostPricingStatus =
+    fallbackMask !== 0 ? 'estimated_fallback' : cost === 0 ? 'configured_zero' : 'complete';
+  return {
+    cost,
+    matched: true,
+    complete: true,
+    status,
+    fallbackReasons,
+    missingComponents,
+  };
+}
+
+export function calculateCost(
+  detail: CostCalculationDetail,
+  modelPrices: Record<string, ModelPrice>
+): number {
+  return evaluateCost(detail, modelPrices).cost;
 }
 
 function selectContextTierPrice(
@@ -1857,7 +2142,10 @@ function selectContextTierPrice(
   );
 }
 
-function applyContextTierPrice(price: ModelPrice, tier: ModelPriceContextTier): ModelPrice {
+function applyContextTierPrice(
+  price: EffectiveModelPrice,
+  tier: ModelPriceContextTier
+): EffectiveModelPrice {
   return {
     ...price,
     prompt: tier.promptConfigured ? tier.prompt : price.prompt,
@@ -1867,6 +2155,7 @@ function applyContextTierPrice(price: ModelPrice, tier: ModelPriceContextTier): 
     cacheCreation: tier.cacheCreationConfigured ? tier.cacheCreation : price.cacheCreation,
     promptConfigured: tier.promptConfigured ? true : price.promptConfigured,
     completionConfigured: tier.completionConfigured ? true : price.completionConfigured,
+    tierCacheConfigured: tier.cacheConfigured ? true : price.tierCacheConfigured,
     cacheReadConfigured: tier.cacheReadConfigured ? true : price.cacheReadConfigured,
     cacheCreationConfigured: tier.cacheCreationConfigured ? true : price.cacheCreationConfigured,
   };
@@ -1885,7 +2174,10 @@ function selectServiceTierPrice(
   );
 }
 
-function applyServiceTierPrice(price: ModelPrice, tier: ModelPriceServiceTier): ModelPrice {
+function applyServiceTierPrice(
+  price: EffectiveModelPrice,
+  tier: ModelPriceServiceTier
+): EffectiveModelPrice {
   return {
     ...price,
     prompt: tier.promptConfigured ? tier.prompt : price.prompt,
@@ -1895,6 +2187,7 @@ function applyServiceTierPrice(price: ModelPrice, tier: ModelPriceServiceTier): 
     cacheCreation: tier.cacheCreationConfigured ? tier.cacheCreation : price.cacheCreation,
     promptConfigured: tier.promptConfigured ? true : price.promptConfigured,
     completionConfigured: tier.completionConfigured ? true : price.completionConfigured,
+    tierCacheConfigured: tier.cacheConfigured ? true : price.tierCacheConfigured,
     cacheReadConfigured: tier.cacheReadConfigured ? true : price.cacheReadConfigured,
     cacheCreationConfigured: tier.cacheCreationConfigured ? true : price.cacheCreationConfigured,
   };

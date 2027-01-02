@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"html"
+	"io"
 	"io/fs"
 	"mime"
 	"net/http"
@@ -136,15 +137,30 @@ func (h Handler) serveAsset(w http.ResponseWriter, r *http.Request, name string)
 		http.NotFound(w, r)
 		return
 	}
-	data, err := fs.ReadFile(h.Dist, name)
+	file, err := h.Dist.Open(name)
 	if err != nil {
 		http.NotFound(w, r)
 		return
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil || info.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	content, ok := file.(io.ReadSeeker)
+	if !ok {
+		data, readErr := io.ReadAll(file)
+		if readErr != nil {
+			http.NotFound(w, r)
+			return
+		}
+		content = bytes.NewReader(data)
 	}
 	w.Header().Set("Content-Type", mime.TypeByExtension(path.Ext(name)))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if w.Header().Get("Cache-Control") != "no-store" {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
-	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+	http.ServeContent(w, r, name, time.Time{}, content)
 }

@@ -32,6 +32,7 @@ import type {
   AuthFileItem,
   CodexQuotaState,
   CodexRateLimitResetCredit,
+  GenericQuotaState,
   OAuthModelAliasEntry,
 } from '@/types';
 import type {
@@ -26205,7 +26206,7 @@ describe('AccountsPage replacement flows', () => {
         pluginId: 'acme-quota',
         provider: 'acme-ai',
         subscription: { plan: 'team', tierName: 'Team', tierId: 'team-1' },
-        quotaInventoryObserved: true,
+        quotaInventoryObserved: false,
       });
       expect(vi.mocked(accountQuotaSnapshotApi.write)).toHaveBeenCalledWith(
         'http://manager.local:18317',
@@ -26216,7 +26217,7 @@ describe('AccountsPage replacement flows', () => {
             observation: expect.objectContaining({
               source: 'api_query',
               inventory_scope_key: 'generic-plugin:acme-quota',
-              inventory_mode: 'complete',
+              inventory_mode: 'partial',
             }),
             windows: expect.arrayContaining([
               expect.objectContaining({
@@ -26227,6 +26228,152 @@ describe('AccountsPage replacement flows', () => {
           }),
         ])
       );
+    });
+
+    it('preserves prior generic windows on subscription-only refresh without writing empty complete snapshots', async () => {
+      const pluginFile: AuthFileItem = {
+        name: 'acme-subonly.json',
+        type: 'acme-ai',
+        provider: 'acme-ai',
+        auth_index: 'auth-acme-subonly',
+        email: 'subonly@example.com',
+        supports_quota: true,
+        quota_provider: 'acme-ai',
+        quota_plugin_id: 'acme-quota',
+      };
+      const storeKey = getQuotaCredentialStoreKey(pluginFile);
+      mocks.files = [pluginFile];
+      mocks.panelFeatureAvailability.requestMonitoringAvailable = true;
+      mocks.quotaState.setGenericQuota.mockImplementation(
+        (
+          updater:
+            | Record<string, unknown>
+            | ((prev: Record<string, unknown>) => Record<string, unknown>)
+        ) => {
+          mocks.quotaState.genericQuota =
+            typeof updater === 'function' ? updater(mocks.quotaState.genericQuota) : updater;
+        }
+      );
+      mocks.fetchPluginQuota
+        .mockResolvedValueOnce({
+          subscription: { plan: 'free', tierName: 'Free' },
+          groups: [
+            {
+              displayName: 'Chat',
+              buckets: [{ window: 'weekly', remainingFraction: 0.6 }],
+            },
+          ],
+        })
+        .mockResolvedValueOnce({
+          subscription: { plan: 'pro', tierName: 'Pro' },
+        });
+
+      const renderer = await renderAccountsPage();
+      const pluginCard = findAccountCardByKey(renderer, getAuthFileSelectionKey(pluginFile));
+      const refreshButton = pluginCard.find(
+        (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.refresh_quota'
+      );
+
+      vi.mocked(accountQuotaSnapshotApi.write).mockClear();
+      await act(async () => {
+        await refreshButton.props.onClick();
+      });
+      const firstState = mocks.quotaState.genericQuota[storeKey] as GenericQuotaState | undefined;
+      const initialFetchedAtMs = firstState?.fetchedAtMs;
+      expect(vi.mocked(accountQuotaSnapshotApi.write)).toHaveBeenCalled();
+      for (const call of vi.mocked(accountQuotaSnapshotApi.write).mock.calls) {
+        for (const entry of call[2]) {
+          expect(entry.observation?.inventory_mode).toBe('partial');
+        }
+      }
+
+      vi.mocked(accountQuotaSnapshotApi.write).mockClear();
+      await act(async () => {
+        await refreshButton.props.onClick();
+      });
+
+      expect(vi.mocked(accountQuotaSnapshotApi.write)).not.toHaveBeenCalled();
+      const secondState = mocks.quotaState.genericQuota[storeKey] as GenericQuotaState | undefined;
+      expect(secondState).toMatchObject({
+        status: 'success',
+        pluginId: 'acme-quota',
+        subscription: { plan: 'pro', tierName: 'Pro', tierId: null },
+        fetchedAtMs: initialFetchedAtMs,
+        latestPersistableObservationAtMs: null,
+        quotaInventoryObserved: false,
+      });
+      expect(secondState?.groups[0]?.buckets[0]?.remainingFraction).toBe(0.6);
+    });
+
+    it('handles generic plugin refresh in Lite mode without writing Manager snapshots and blocks cross-plugin inheritance on failure', async () => {
+      const pluginFileA: AuthFileItem = {
+        name: 'acme-lite.json',
+        type: 'acme-ai',
+        provider: 'acme-ai',
+        auth_index: 'auth-acme-lite',
+        email: 'lite@example.com',
+        supports_quota: true,
+        quota_provider: 'acme-ai',
+        quota_plugin_id: 'plugin-a',
+      };
+      const pluginFileB: AuthFileItem = {
+        ...pluginFileA,
+        quota_plugin_id: 'plugin-b',
+      };
+      const storeKey = getQuotaCredentialStoreKey(pluginFileB);
+      mocks.files = [pluginFileB];
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: '',
+        requestMonitoringAvailable: false,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.quotaState.setGenericQuota.mockImplementation(
+        (
+          updater:
+            | Record<string, unknown>
+            | ((prev: Record<string, unknown>) => Record<string, unknown>)
+        ) => {
+          mocks.quotaState.genericQuota =
+            typeof updater === 'function' ? updater(mocks.quotaState.genericQuota) : updater;
+        }
+      );
+      // Seed cache with plugin-a's 60% quota
+      mocks.quotaState.genericQuota[storeKey] = {
+        authFileKey: storeKey,
+        authFileName: pluginFileA.name,
+        authIndex: pluginFileA.auth_index ?? null,
+        authFileIdentityVerified: true,
+        status: 'success',
+        pluginId: 'plugin-a',
+        provider: 'acme-ai',
+        subscription: { plan: 'pro', tierName: 'Pro-A', tierId: null },
+        summary: [],
+        groups: [{ displayName: 'Chat', buckets: [{ window: 'weekly', remainingFraction: 0.6 }] }],
+        fetchedAtMs: 1_774_000_000_000,
+      };
+      mocks.fetchPluginQuota.mockResolvedValueOnce({});
+
+      const renderer = await renderAccountsPage();
+      const pluginCard = findAccountCardByKey(renderer, getAuthFileSelectionKey(pluginFileB));
+      const refreshButton = pluginCard.find(
+        (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.refresh_quota'
+      );
+
+      await act(async () => {
+        await refreshButton.props.onClick();
+      });
+
+      expect(vi.mocked(accountQuotaSnapshotApi.write)).not.toHaveBeenCalled();
+      const finalState = mocks.quotaState.genericQuota[storeKey] as GenericQuotaState | undefined;
+      expect(finalState).toMatchObject({
+        status: 'error',
+        pluginId: 'plugin-b',
+        groups: [],
+        summary: [],
+        subscription: null,
+      });
+      expect(finalState?.fetchedAtMs).toBeUndefined();
     });
 
     it('renders persisted generic bucket description after page reload without live generic quota state', async () => {
@@ -26271,6 +26418,7 @@ describe('AccountsPage replacement flows', () => {
                 window_mode: 'unknown',
                 model_scope_kind: 'all',
                 source: 'api_query',
+                inventory_scope_key: 'generic-plugin:workbuddy-quota',
                 observed_at_ms: observedAtMs,
                 boundary_accuracy: 'unknown',
                 used_percent: 11.42,
@@ -26347,6 +26495,7 @@ describe('AccountsPage replacement flows', () => {
                 window_mode: 'unknown',
                 model_scope_kind: 'all',
                 source: 'api_query',
+                inventory_scope_key: 'generic-plugin:workbuddy-quota',
                 observed_at_ms: observedAtMs,
                 boundary_accuracy: 'unknown',
                 used_percent: 11.42,
@@ -26540,6 +26689,7 @@ describe('AccountsPage replacement flows', () => {
                 window_mode: 'unknown',
                 model_scope_kind: 'all',
                 source: 'api_query',
+                inventory_scope_key: 'generic-plugin:workbuddy-quota',
                 observed_at_ms: observedAtMs,
                 boundary_accuracy: 'unknown',
                 used_percent: 11.42,
@@ -28574,6 +28724,7 @@ describe('AccountsPage replacement flows', () => {
             windows: [
               {
                 provider_window_id: 'generic:bucket:Main:daily',
+                inventory_scope_key: 'generic-plugin:wb-plugin',
                 window_kind: 'daily',
                 window_mode: 'fixed',
                 model_scope_kind: 'family',
@@ -28592,6 +28743,7 @@ describe('AccountsPage replacement flows', () => {
               },
               {
                 provider_window_id: 'generic:bucket:Legacy:weekly',
+                inventory_scope_key: 'generic-plugin:wb-plugin',
                 window_kind: 'weekly',
                 window_mode: 'fixed',
                 model_scope_kind: 'family',
@@ -29874,6 +30026,224 @@ describe('AccountsPage replacement flows', () => {
 
         await act(async () => {
           renderer.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps actual and forecast tokens visible in compact list when cost is unavailable or partial while preserving explicit zero', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-20T12:00:00Z');
+        vi.setSystemTime(nowMs);
+        const fiveHourStartMs = nowMs - 1 * 3600 * 1000;
+        const fiveHourResetAtMs = nowMs + 4 * 3600 * 1000;
+        const sevenDayStartMs = nowMs - 2 * 24 * 3600 * 1000;
+        const sevenDayResetAtMs = nowMs + 5 * 24 * 3600 * 1000;
+        const { selectionKey } = arrangeClaudeListAccount({
+          nowMs,
+          fiveHourUsedPercent: 25,
+          sevenDayUsedPercent: 25,
+          fiveHourResetAtMs,
+          sevenDayResetAtMs,
+        });
+        const snapshotResp: AccountQuotaSnapshotQueryResponse = {
+          generated_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'claude',
+              windows: [
+                {
+                  provider_window_id: 'five-hour',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 5 * 3600,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  remaining_percent: 75,
+                  used_percent: 25,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 31,
+                    activation_id: 1,
+                    state: 'active',
+                    scheduled_start_ms: fiveHourStartMs,
+                    scheduled_end_ms: fiveHourResetAtMs,
+                    actual_start_ms: fiveHourStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 5 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: 30,
+                    forecast_eligible: true,
+                  },
+                },
+                {
+                  provider_window_id: 'seven-day',
+                  window_kind: 'weekly',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 7 * 24 * 3600,
+                  cycle_start_ms: sevenDayStartMs,
+                  cycle_end_ms: sevenDayResetAtMs,
+                  remaining_percent: 75,
+                  used_percent: 25,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 32,
+                    activation_id: 1,
+                    state: 'active',
+                    scheduled_start_ms: sevenDayStartMs,
+                    scheduled_end_ms: sevenDayResetAtMs,
+                    actual_start_ms: sevenDayStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: 31,
+                    forecast_eligible: true,
+                  },
+                },
+              ],
+            },
+          ],
+        };
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({ observed_at_ms: nowMs, items: [] });
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue(snapshotResp);
+
+        // Case 1: five-hour unavailable cost ($0 placeholder), seven-day partial cost ($1 subtotal)
+        mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+          generated_at_ms: nowMs,
+          items: request.windows.map((w) =>
+            w.provider_window_id === 'five-hour'
+              ? {
+                  request_key: w.request_key,
+                  row_key: w.row_key,
+                  window_key: w.window_key,
+                  provider_window_id: w.provider_window_id,
+                  period: w.period,
+                  from_ms: w.from_ms,
+                  to_ms: w.to_ms,
+                  matched: true,
+                  total_requests: 1,
+                  success_calls: 1,
+                  failure_calls: 0,
+                  total_tokens: 1_500_000,
+                  total_cost: 0,
+                  pricing_unavailable: true,
+                  pricing_partial: true,
+                  success_rate: 1,
+                  last_seen_ms: nowMs - 1_000,
+                  scope_match_status: 'complete',
+                  unmatched_requests: 0,
+                  sync_status: 'ready',
+                }
+              : {
+                  request_key: w.request_key,
+                  row_key: w.row_key,
+                  window_key: w.window_key,
+                  provider_window_id: w.provider_window_id,
+                  period: w.period,
+                  from_ms: w.from_ms,
+                  to_ms: w.to_ms,
+                  matched: true,
+                  total_requests: 2,
+                  success_calls: 2,
+                  failure_calls: 0,
+                  total_tokens: 2_500_000,
+                  total_cost: 1.0,
+                  pricing_partial: true,
+                  success_rate: 1,
+                  last_seen_ms: nowMs - 1_000,
+                  scope_match_status: 'complete',
+                  unmatched_requests: 0,
+                  sync_status: 'ready',
+                }
+          ),
+        }));
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        const listCard = findAccountCardByKey(renderer, selectionKey);
+        const fiveHourCard = listCard.findByProps({ 'data-account-quota-window': 'five-hour' });
+        const fiveHourText = readText(fiveHourCard);
+        expect(fiveHourText).toContain('—');
+        expect(fiveHourText).toContain('1.5M');
+        expect(fiveHourText).toContain('6.0M');
+        expect(fiveHourText).not.toContain('$0');
+        expect(String(fiveHourCard.props.title)).toContain('usage_analytics.pricing_unavailable_short');
+        expect(String(fiveHourCard.props.title)).not.toContain(
+          'accounts.detail_forecast_state_insufficient_evidence'
+        );
+
+        const sevenDayCard = listCard.findByProps({ 'data-account-quota-window': 'seven-day' });
+        const sevenDayText = readText(sevenDayCard);
+        expect(sevenDayText).toContain('≈$1.00');
+        expect(sevenDayText).toContain('2.5M');
+        expect(sevenDayText).toContain('—');
+        expect(sevenDayText).toContain('10.0M');
+        expect(String(sevenDayCard.props.title)).toContain('monitoring.cost_status_partial');
+        expect(String(sevenDayCard.props.title)).toContain('usage_analytics.pricing_unavailable_short');
+
+        await act(async () => {
+          renderer.unmount();
+        });
+
+        // Case 2: explicit $0 complete window renders $0.00 actual & forecast alongside tokens.
+        mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+          generated_at_ms: nowMs,
+          items: request.windows.map((w) => ({
+            request_key: w.request_key,
+            row_key: w.row_key,
+            window_key: w.window_key,
+            provider_window_id: w.provider_window_id,
+            period: w.period,
+            from_ms: w.from_ms,
+            to_ms: w.to_ms,
+            matched: true,
+            total_requests: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            total_tokens: 1_000_000,
+            total_cost: 0,
+            success_rate: 1,
+            last_seen_ms: nowMs - 1_000,
+            scope_match_status: 'complete',
+            unmatched_requests: 0,
+            sync_status: 'ready',
+          })),
+        }));
+
+        const freeRenderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        const freeCard = findAccountCardByKey(freeRenderer, selectionKey);
+        const freeFiveHour = freeCard.findByProps({ 'data-account-quota-window': 'five-hour' });
+        const freeText = readText(freeFiveHour);
+        expect(freeText).toContain('$0.00');
+        expect(freeText).toContain('1.0M');
+        expect(freeText).toContain('4.0M');
+        expect(String(freeFiveHour.props.title)).not.toContain('usage_analytics.pricing_unavailable_short');
+
+        await act(async () => {
+          freeRenderer.unmount();
         });
       } finally {
         vi.useRealTimers();

@@ -1,7 +1,7 @@
 import type { CredentialInfo } from '@/types/sourceInfo';
 import { buildSourceInfoMap, resolveSourceDisplay } from '@/utils/sourceResolver';
 import {
-  calculateCost,
+  evaluateCost,
   isOpaqueUsageSourceId,
   isReasoningSeparateFromOutput,
   normalizeAuthIndex,
@@ -215,7 +215,8 @@ export const buildEventRows = (
       const latencyMs = toDurationMs(detail.latency_ms);
       const ttftMs = toDurationMs(detail.ttft_ms);
       const tokensPerSecond = calculateOutputTokensPerSecond(outputTokens, latencyMs);
-      const totalCost = calculateCost(detail, modelPrices);
+      const costEvaluation = evaluateCost(detail, modelPrices);
+      const totalCost = costEvaluation.cost;
       const statsIncluded = detail.failed === true || inputTokens > 0 || outputTokens > 0;
       const dayKey = buildLocalDayKey(timestampMs);
       const hourLabel = buildHourLabel(timestampMs);
@@ -336,6 +337,13 @@ export const buildEventRows = (
         cacheCreationTokens,
         totalTokens,
         totalCost,
+        costStatus: costEvaluation.status,
+        ...(costEvaluation.fallbackReasons.length > 0
+          ? { costFallbackReasons: costEvaluation.fallbackReasons }
+          : {}),
+        ...(costEvaluation.missingComponents.length > 0
+          ? { costMissingComponents: costEvaluation.missingComponents }
+          : {}),
         reasoningEffort,
         serviceTier,
         requestServiceTier,

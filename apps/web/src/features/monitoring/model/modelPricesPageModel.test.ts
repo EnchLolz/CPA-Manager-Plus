@@ -7,6 +7,7 @@ import {
   buildSyncPriceModelsFromSummary,
   createPriceDraft,
   filterModelPriceRows,
+  formatConfiguredPriceUnit,
   formatContextThreshold,
   formatServiceTierRule,
   getModelPriceCandidateIdentity,
@@ -362,5 +363,47 @@ describe('modelPricesPageModel', () => {
         completion: 30,
       }
     );
+  });
+
+  it('distinguishes explicit zero from unconfigured missing price units', () => {
+    // Explicit zero with omitted wire value (Go json:"cacheRead,omitempty")
+    expect(formatConfiguredPriceUnit(undefined, true)).toBe('$0.0000/1M');
+    expect(formatConfiguredPriceUnit(0, true)).toBe('$0.0000/1M');
+    // Unconfigured zero (including Go omitempty omitting configured=false) must render as missing
+    expect(formatConfiguredPriceUnit(0, false)).toBe('--');
+    expect(formatConfiguredPriceUnit(0, undefined)).toBe('--');
+    expect(formatConfiguredPriceUnit(undefined, false)).toBe('--');
+    expect(formatConfiguredPriceUnit(undefined, undefined)).toBe('--');
+    // Positive values render regardless of configured flag
+    expect(formatConfiguredPriceUnit(2.5, false)).toBe('$2.5000/1M');
+    expect(formatConfiguredPriceUnit(2.5, true)).toBe('$2.5000/1M');
+  });
+
+  it('round-trips explicit zero cacheRead through createPriceDraft and buildPriceFromDraft', () => {
+    const draft = createPriceDraft('custom-model', {
+      prompt: 10,
+      completion: 20,
+      cache: 0,
+      cacheRead: undefined,
+      promptConfigured: true,
+      completionConfigured: true,
+      cacheReadConfigured: true,
+      cacheCreationConfigured: false,
+    });
+    expect(draft.cacheRead).toBe('0');
+    expect(draft.cacheCreation).toBe('');
+    const rebuilt = buildPriceFromDraft(draft);
+    expect(rebuilt).not.toBeNull();
+    expect(rebuilt?.cacheRead).toBe(0);
+    expect(rebuilt?.cacheReadConfigured).toBe(true);
+    expect(rebuilt?.cacheCreationConfigured).toBe(false);
+  });
+
+  it('rejects negative base price inputs instead of coercing them into explicit zero', () => {
+    const draft = createPriceDraft('custom-model');
+    draft.prompt = '10';
+    draft.cacheRead = '-1';
+    expect(validatePriceDraft(draft)).toBe('base_price');
+    expect(buildPriceFromDraft(draft)).toBeNull();
   });
 });

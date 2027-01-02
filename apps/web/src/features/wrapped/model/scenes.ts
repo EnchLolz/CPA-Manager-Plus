@@ -165,7 +165,24 @@ export function computeReconciledCostLeverage(
     };
   }
 
-  const saving = rawSaving !== null && Number.isFinite(rawSaving) ? Math.max(0, rawSaving) : 0;
+  if (rawSaving === null || !Number.isFinite(rawSaving)) {
+    return {
+      available: false,
+      unavailableReason: 'unpriced',
+      hasPositiveSaving: false,
+      actualExact: actual,
+      savingExact: null,
+      uncachedExact: null,
+      actualText: formatUsdAtPrecision(actual, 2),
+      savingText: null,
+      uncachedText: null,
+      paidPct: 100,
+      savedPct: 0,
+      efficiencyMultiple: null,
+    };
+  }
+
+  const saving = Math.max(0, rawSaving);
   const uncachedExact = actual + saving;
 
   if (uncachedExact <= 0) {

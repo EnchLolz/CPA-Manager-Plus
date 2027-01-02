@@ -653,6 +653,7 @@ func (r *repository) listCandidates(
 			&item.WindowLabel,
 			&item.Description,
 			&item.CreatedAtMS,
+			&item.InventoryScopeKey,
 		); err != nil {
 			return nil, err
 		}

@@ -97,6 +97,7 @@ import {
   CODEX_CONFIG,
   KIMI_CONFIG,
   XAI_CONFIG,
+  invalidateGenericQuotaRefresh,
   refreshQuotaWithConfig,
   refreshGenericPluginQuota,
   type QuotaConfig,
@@ -157,6 +158,7 @@ import { useRequestMonitoringSwitch } from '@/hooks/useRequestMonitoringSwitch';
 import { configurationText as workspaceText } from '@/i18n/configurationWorkspace';
 import { isFileLogsAvailable } from '@/features/logs/logFeatureAvailability';
 import { useAuthStore, useConfigStore, useNotificationStore, useQuotaStore } from '@/stores';
+import { usePluginCatalogStore } from '@/stores/usePluginCatalogStore';
 import { useUsageHeaderSnapshotStore } from '@/stores/useUsageHeaderSnapshotStore';
 import { useAccountCredentialMutationRevisionStore } from '@/stores/useAccountCredentialMutationRevisionStore';
 import { createCodexInspectionConnectionFingerprint } from '@/features/monitoring/codexInspection';
@@ -176,7 +178,10 @@ import {
 } from '@/utils/usageHeaderSnapshots';
 import {
   getCredentialScopedQuotaState,
+  getGenericQuotaBindingSignature,
   getQuotaCredentialStoreKey,
+  getScopedGenericQuotaState,
+  resolveGenericQuotaBinding,
 } from '@/utils/quota/credentialScope';
 import { buildSourceInfoMap, buildSourceProviderStateMap } from '@/utils/sourceResolver';
 import styles from './MonitoringCenterPage.module.scss';
@@ -1503,10 +1508,39 @@ export function MonitoringCenterPage() {
     setCurrentAccountPage(accountPagination.currentPage);
   }, [accountPage, accountPagination.currentPage, overallLoading, setCurrentAccountPage]);
 
-  const accountQuotaTargetsByRowId = useMemo(
-    () => buildMonitoringAccountQuotaTargetsByRowId(accountRows, accountAuthStateByRowId),
-    [accountAuthStateByRowId, accountRows]
-  );
+  const catalogPlugins = usePluginCatalogStore((state) => state.plugins);
+  const accountQuotaTargetsByRowId = useMemo(() => {
+    void catalogPlugins;
+    return buildMonitoringAccountQuotaTargetsByRowId(accountRows, accountAuthStateByRowId);
+  }, [accountAuthStateByRowId, accountRows, catalogPlugins]);
+  const accountQuotaTargetsByRowIdRef = useRef(accountQuotaTargetsByRowId);
+  accountQuotaTargetsByRowIdRef.current = accountQuotaTargetsByRowId;
+  const genericBindingSignaturesRef = useRef<Map<string, string>>(new Map());
+
+  useEffect(() => {
+    const previous = genericBindingSignaturesRef.current;
+    const next = new Map<string, string>();
+    accountQuotaTargetsByRowId.forEach((targets) => {
+      targets.forEach((target) => {
+        if (target.provider !== 'generic') return;
+        const storeKey = getQuotaCredentialStoreKey(target.file);
+        const signature = getGenericQuotaBindingSignature(resolveGenericQuotaBinding(target.file));
+        if (signature) {
+          next.set(storeKey, signature);
+        }
+        const prevSignature = previous.get(storeKey);
+        if (prevSignature !== undefined && prevSignature !== signature) {
+          invalidateGenericQuotaRefresh(storeKey);
+        }
+      });
+    });
+    previous.forEach((_, storeKey) => {
+      if (!next.has(storeKey)) {
+        invalidateGenericQuotaRefresh(storeKey);
+      }
+    });
+    genericBindingSignaturesRef.current = next;
+  }, [accountQuotaTargetsByRowId, catalogPlugins]);
   const headerSnapshotLookup = useMemo(
     () =>
       buildUsageHeaderSnapshotLookup(
@@ -1943,18 +1977,36 @@ export function MonitoringCenterPage() {
           );
         case 'generic': {
           if (!target.pluginId) return null;
+          const capturedBinding = resolveGenericQuotaBinding(target.file);
+          if (!capturedBinding || capturedBinding.pluginId !== target.pluginId) return null;
+          const storeKey = capturedBinding.authFileKey;
+          const resolveCurrentBinding = () => {
+            for (const rowTargets of accountQuotaTargetsByRowIdRef.current.values()) {
+              const liveTarget = rowTargets.find(
+                (candidate) =>
+                  candidate.provider === 'generic' &&
+                  getQuotaCredentialStoreKey(candidate.file) === storeKey
+              );
+              if (liveTarget) {
+                return resolveGenericQuotaBinding(liveTarget.file);
+              }
+            }
+            return null;
+          };
           const result = await refreshGenericPluginQuota({
             file: target.file,
-            pluginId: target.pluginId,
-            provider: target.quotaProvider || target.provider,
+            pluginId: capturedBinding.pluginId,
+            provider: capturedBinding.provider,
             setQuota: setGenericQuota,
             t,
             isCurrent,
             requestScope: quotaRequestScope,
-            currentState: getCredentialScopedQuotaState(
+            currentState: getScopedGenericQuotaState(
               sharedQuotaStores.genericQuota ?? {},
-              target.file
+              target.file,
+              { expectedBinding: capturedBinding }
             ),
+            resolveCurrentBinding,
           });
           if (!result) return null;
           return result.status === 'error'
@@ -2079,6 +2131,18 @@ export function MonitoringCenterPage() {
         );
         if (!isCurrentRequest()) return;
         if (settled.some(({ result }) => result.status === 'fulfilled' && result.value === null)) {
+          // A mid-flight binding/revision invalidation discarded the refresh result;
+          // settle out of 'loading' so the row is not stranded and can be retried.
+          setAccountQuotaStatesByRowId((prev) => {
+            const existing = prev[rowId];
+            if (!existing || existing.status !== 'loading' || existing.targetKey !== targetKey) {
+              return prev;
+            }
+            const next = { ...prev };
+            delete next[rowId];
+            accountQuotaStatesByRowIdRef.current = next;
+            return next;
+          });
           return;
         }
 

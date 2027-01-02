@@ -131,6 +131,7 @@ type hourlyKey struct {
 	serviceTier            string
 	contextThresholdTokens int64
 	failed                 bool
+	componentMask          uint16
 }
 
 type accountKey struct {
@@ -1010,8 +1011,10 @@ func mergeStoredHourlyRows(
 ) error {
 	conditions, args := storedHourlyConditions(revision, filter, fromMS, toMS)
 	bucketExpr := "bucket_ms"
+	extraGroupBy := ""
 	if filter.CollapseBuckets {
 		bucketExpr = "0"
+		extraGroupBy = usage.SQLRollupPricingComponentGroupBy()
 	}
 	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`select
 		%s,
@@ -1023,8 +1026,8 @@ func mergeStoredHourlyRows(
 		sum(total_tokens), sum(latency_sum_ms), sum(latency_samples), sum(zero_token_calls)
 	from usage_pricing_hourly_rollups_v1
 	where %s
-	group by 1, 2, 3, 4, 5, 6, 7
-	order by 1, 2, 3, 4, 5, 6, 7`, bucketExpr, strings.Join(conditions, " and ")), args...)
+	group by 1, 2, 3, 4, 5, 6, 7%s
+	order by 1, 2, 3, 4, 5, 6, 7`, bucketExpr, strings.Join(conditions, " and "), extraGroupBy), args...)
 	if err != nil {
 		return err
 	}
@@ -1089,6 +1092,14 @@ func hourlyStatementFromEvents(filter HourlyFilter, fromMS, toMS, afterID int64,
 	if filter.CollapseBuckets {
 		bucketExpr = "0"
 	}
+	extraGroupBy := usage.SQLRawPricingComponentGroupBy(
+		"normalized_input_tokens_value",
+		"output_tokens",
+		"reasoning_tokens",
+		"compatible_cached_tokens_value",
+		"cache_read_tokens",
+		"cache_creation_tokens",
+	)
 	query := bandedEventsFromSourceCTE(strings.Join(conditions, " and "), source) + fmt.Sprintf(`
 	select
 		%s,
@@ -1110,7 +1121,7 @@ func hourlyStatementFromEvents(filter HourlyFilter, fromMS, toMS, afterID int64,
 		count(nullif(latency_ms, 0)),
 		coalesce(sum(case when total_tokens = 0 and failed = 0 then 1 else 0 end), 0)
 	from banded_events
-	group by 1, 2, 3, 4, 5, 6, 7
+	group by 1, 2, 3, 4, 5, 6, 7%s
 	order by 1, 2, 3, 4, 5, 6, 7`,
 		bucketExpr,
 		usage.LongContextInputTokenThreshold,
@@ -1118,6 +1129,7 @@ func hourlyStatementFromEvents(filter HourlyFilter, fromMS, toMS, afterID int64,
 		usage.LongContextInputTokenThreshold,
 		usage.LongContextInputTokenThreshold,
 		usage.LongContextInputTokenThreshold,
+		extraGroupBy,
 	)
 	return query, args
 }
@@ -1159,6 +1171,18 @@ func scanAndMergeHourlyRows(rows *sql.Rows, grouped map[hourlyKey]*HourlyRow) er
 	return rows.Err()
 }
 
+func hourlyRowComponentMask(row HourlyRow) uint16 {
+	return usage.PricingComponentMask(
+		row.InputTokens,
+		row.OutputTokens,
+		row.ReasoningTokens,
+		row.CachedTokens,
+		row.CacheReadTokens,
+		row.CacheCreationTokens,
+		row.LongContextTokens,
+	)
+}
+
 func mergeHourlyRow(grouped map[hourlyKey]*HourlyRow, row HourlyRow) {
 	key := hourlyKey{
 		bucketMS:               row.BucketMS,
@@ -1168,6 +1192,7 @@ func mergeHourlyRow(grouped map[hourlyKey]*HourlyRow, row HourlyRow) {
 		serviceTier:            row.ServiceTier,
 		contextThresholdTokens: row.ContextThresholdTokens,
 		failed:                 row.Failed,
+		componentMask:          hourlyRowComponentMask(row),
 	}
 	entry := grouped[key]
 	if entry == nil {
@@ -1218,7 +1243,10 @@ func sortedHourlyRows(grouped map[hourlyKey]*HourlyRow) []HourlyRow {
 		if left.ContextThresholdTokens != right.ContextThresholdTokens {
 			return left.ContextThresholdTokens < right.ContextThresholdTokens
 		}
-		return !left.Failed && right.Failed
+		if left.Failed != right.Failed {
+			return !left.Failed && right.Failed
+		}
+		return hourlyRowComponentMask(left) < hourlyRowComponentMask(right)
 	})
 	return result
 }

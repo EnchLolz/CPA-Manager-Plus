@@ -1,3 +1,0 @@
-=== RUN   TestReplayRET07
---- PASS: TestReplayRET07 (0.70s)
-PASS

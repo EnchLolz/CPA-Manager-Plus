@@ -653,7 +653,55 @@ group by f.analytics_model_value, billing_model, f.pricing_model_value, f.contex
 order by max(t.model_calls) desc, f.analytics_model_value, calls desc`
 		args = append(args, limit)
 	}
-	rows, err := r.db.QueryContext(ctx, query, args...)
+	return scanModelStatsQuery(ctx, r.db, query, args...)
+}
+
+// ModelStatsForPricingWithFilter retains per-component token presence distinctions
+// when grouping raw usage events so complete calls are not merged with incomplete
+// partial calls for the same model before pricing evaluation.
+func (r *repository) ModelStatsForPricingWithFilter(ctx context.Context, filter AnalyticsFilter) ([]ModelStat, error) {
+	where, args := analyticsWhere(filter)
+	query := pricingBandedUsageEventsCTE + `
+select
+	analytics_model_value as model,
+	billing_model_value as billing_model,
+	pricing_model_value,
+	context_threshold_tokens_value,
+	coalesce(service_tier, '') as service_tier,
+	count(*) as calls,
+	sum(case when failed = 0 then 1 else 0 end) as success,
+	coalesce(sum(` + normalizedInputExpr + `), 0),
+	coalesce(sum(output_tokens), 0),
+	coalesce(sum(reasoning_tokens), 0),
+	coalesce(sum(` + compatCachedExpr + `), 0),
+	coalesce(sum(cache_read_tokens), 0),
+	coalesce(sum(cache_creation_tokens), 0),
+	coalesce(sum(` + longInputExpr + `), 0),
+	coalesce(sum(` + longOutputExpr + `), 0),
+	coalesce(sum(` + longCachedExpr + `), 0),
+	coalesce(sum(` + longCacheReadExpr + `), 0),
+	coalesce(sum(` + longCacheCreationExpr + `), 0),
+	coalesce(sum(total_tokens), 0)
+from banded_usage_events ` + where + `
+group by
+	analytics_model_value,
+	billing_model,
+	pricing_model_value,
+	context_threshold_tokens_value,
+	coalesce(service_tier, '')` + usage.SQLRawPricingComponentGroupBy(
+		normalizedInputExpr,
+		"output_tokens",
+		"reasoning_tokens",
+		compatCachedExpr,
+		"cache_read_tokens",
+		"cache_creation_tokens",
+	) + `
+order by calls desc`
+	return scanModelStatsQuery(ctx, r.db, query, args...)
+}
+
+func scanModelStatsQuery(ctx context.Context, db *sql.DB, query string, args ...any) ([]ModelStat, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1680,7 +1728,26 @@ order by sum(case when failed = 1 then 1 else 0 end) desc, max(timestamp_ms) des
 }
 
 func (r *repository) AccountModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]AccountModelStat, error) {
+	return r.accountModelStatsWithFilter(ctx, filter, false)
+}
+
+func (r *repository) AccountModelStatsForPricingWithFilter(ctx context.Context, filter AnalyticsFilter) ([]AccountModelStat, error) {
+	return r.accountModelStatsWithFilter(ctx, filter, true)
+}
+
+func (r *repository) accountModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter, preserveComponents bool) ([]AccountModelStat, error) {
 	where, args := analyticsWhere(filter)
+	extraGroupBy := ""
+	if preserveComponents {
+		extraGroupBy = usage.SQLRawPricingComponentGroupBy(
+			normalizedInputExpr,
+			"output_tokens",
+			"reasoning_tokens",
+			compatCachedExpr,
+			"cache_read_tokens",
+			"cache_creation_tokens",
+		)
+	}
 	rows, err := r.db.QueryContext(ctx, pricingBandedUsageEventsCTE+`
 select
 	coalesce(account_snapshot, ''),
@@ -1717,7 +1784,7 @@ select
 	avg(nullif(latency_ms, 0)),
 	count(nullif(latency_ms, 0))
 from banded_usage_events `+where+`
-group by account_snapshot, auth_label_snapshot, coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''), auth_account_id_snapshot, auth_index, source_hash, analytics_model_value, billing_model, pricing_model_value, context_threshold_tokens_value, coalesce(service_tier, '')
+group by account_snapshot, auth_label_snapshot, coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''), auth_account_id_snapshot, auth_index, source_hash, analytics_model_value, billing_model, pricing_model_value, context_threshold_tokens_value, coalesce(service_tier, '')`+extraGroupBy+`
 order by max(timestamp_ms) desc, count(*) desc`, args...)
 	if err != nil {
 		return nil, err
@@ -2697,7 +2764,26 @@ func mergeCredentialTimelineParts(parts [][]CredentialTimelinePoint) []Credentia
 }
 
 func (r *repository) APIKeyModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]APIKeyModelStat, error) {
+	return r.apiKeyModelStatsWithFilter(ctx, filter, false)
+}
+
+func (r *repository) APIKeyModelStatsForPricingWithFilter(ctx context.Context, filter AnalyticsFilter) ([]APIKeyModelStat, error) {
+	return r.apiKeyModelStatsWithFilter(ctx, filter, true)
+}
+
+func (r *repository) apiKeyModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter, preserveComponents bool) ([]APIKeyModelStat, error) {
 	where, args := analyticsWhere(filter)
+	extraGroupBy := ""
+	if preserveComponents {
+		extraGroupBy = usage.SQLRawPricingComponentGroupBy(
+			normalizedInputExpr,
+			"output_tokens",
+			"reasoning_tokens",
+			compatCachedExpr,
+			"cache_read_tokens",
+			"cache_creation_tokens",
+		)
+	}
 	rows, err := r.db.QueryContext(ctx, pricingBandedUsageEventsCTE+`
 select
 	coalesce(api_key_hash, ''),
@@ -2732,7 +2818,7 @@ select
 	avg(nullif(latency_ms, 0)),
 	count(nullif(latency_ms, 0))
 from banded_usage_events `+where+`
-group by api_key_hash, account_snapshot, auth_label_snapshot, coalesce(nullif(auth_provider_snapshot, ''), provider, ''), auth_account_id_snapshot, auth_index, source_hash, analytics_model_value, billing_model, pricing_model_value, context_threshold_tokens_value, coalesce(service_tier, '')
+group by api_key_hash, account_snapshot, auth_label_snapshot, coalesce(nullif(auth_provider_snapshot, ''), provider, ''), auth_account_id_snapshot, auth_index, source_hash, analytics_model_value, billing_model, pricing_model_value, context_threshold_tokens_value, coalesce(service_tier, '')`+extraGroupBy+`
 order by max(timestamp_ms) desc, count(*) desc`, args...)
 	if err != nil {
 		return nil, err

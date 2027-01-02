@@ -145,6 +145,7 @@ func applyModelPriceContextTier(price ModelPrice, tier ModelPriceContextTier) Mo
 	}
 	if tier.CacheConfigured {
 		effective.Cache = tier.Cache
+		effective.CacheConfigured = true
 	}
 	if tier.CacheReadConfigured {
 		effective.CacheRead = tier.CacheRead
@@ -236,6 +237,7 @@ func ModelPriceForServiceTier(price ModelPrice, serviceTier string) (ModelPrice,
 	}
 	if tier.CacheConfigured {
 		effective.Cache = tier.Cache
+		effective.CacheConfigured = true
 	}
 	if tier.CacheReadConfigured {
 		effective.CacheRead = tier.CacheRead

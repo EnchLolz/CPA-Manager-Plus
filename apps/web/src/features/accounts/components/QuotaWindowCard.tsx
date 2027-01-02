@@ -40,7 +40,7 @@ import type {
   AccountDetailWindowUsageSummary,
 } from '@/features/accounts/model/accountDetailViewModel';
 import { formatQuotaResetDisplay } from '@/features/accounts/model/accountsPagePresentation';
-import { formatCompactNumber, formatUsd } from '@/utils/usage';
+import { formatCompactNumber, formatUsd, UNAVAILABLE_COST_DISPLAY } from '@/utils/usage';
 import { QuotaProgressBar } from './QuotaProgressBar';
 import styles from './QuotaWindowCard.module.scss';
 
@@ -388,7 +388,13 @@ const UsageMetricList = ({
       icon={<IconDollarSign size={16} />}
       tone="amber"
       label={labels.cost}
-      value={formatMoney(usage.totalCost)}
+      value={
+        usage.pricingUnavailable
+          ? UNAVAILABLE_COST_DISPLAY
+          : usage.pricingPartial
+            ? `≈${formatMoney(usage.totalCost)}`
+            : formatMoney(usage.totalCost)
+      }
     />
     <MetricItem
       icon={<IconCheck size={16} />}
@@ -515,7 +521,11 @@ const ForecastColumn = ({
           icon={<IconDollarSign size={16} />}
           tone="amber"
           label={labels.cost}
-          value={formatMoney(forecast.cost)}
+          value={
+            forecast.costUnavailable
+              ? UNAVAILABLE_COST_DISPLAY
+              : formatMoney(forecast.cost)
+          }
         />
         <div
           className={styles.forecastNotice}
@@ -791,7 +801,9 @@ export const QuotaWindowCard = ({
           {showForecast && q.forecastRemaining ? (
             <span className={styles.amountLabel}>
               {t('accounts.detail_forecast_remaining', {
-                cost: formatMoney(q.forecastRemaining.cost),
+                cost: q.forecastRemaining.costUnavailable
+                  ? UNAVAILABLE_COST_DISPLAY
+                  : formatMoney(q.forecastRemaining.cost),
                 tokens: formatCompactNumber(q.forecastRemaining.tokens),
                 requests: formatCompactNumber(q.forecastRemaining.requests),
               })}
