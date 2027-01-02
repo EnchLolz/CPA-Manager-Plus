@@ -5,6 +5,7 @@ import {
   calculateCacheHitRate,
   calculateCacheHitRateFromTotals,
   calculateCost,
+  evaluateCost,
   collectUsageDetails,
   collectUsageDetailsWithEndpoint,
   compatibleCachedTokens,
@@ -30,6 +31,7 @@ import {
 import { sha256Hex } from './apiKeyHash';
 import { maskSensitiveText } from './format';
 import cacheInputAccountingFixtures from './cacheInputAccounting.fixtures.json';
+import sharedParityVectorsFixture from '../../../../tests/fixtures/usage-pricing-parity-vectors.json';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -2813,5 +2815,130 @@ describe('#162 token-accounting conversion vectors parity (TS vs Go)', () => {
         },
       })
     ).toMatchObject({ mode: 'included_in_input', uncachedInputTokens: 80, totalInputTokens: 100 });
+  });
+});
+
+describe('shared usage pricing parity vectors', () => {
+  const fixture = sharedParityVectorsFixture as unknown as {
+    schemaVersion: number;
+    vectors: Array<{
+      id: string;
+      description: string;
+      model: string;
+      resolvedModel?: string;
+      requestedModel?: string;
+      serviceTier?: string;
+      tokens: {
+        inputTokens: number;
+        outputTokens: number;
+        reasoningTokens: number;
+        cachedTokens: number;
+        cacheReadTokens: number;
+        cacheCreationTokens: number;
+      };
+      prices: Record<string, ModelPrice>;
+      expected: {
+        cost: number;
+        matched: boolean;
+        complete: boolean;
+        status: string;
+        fallbackReasons: string[];
+        missingComponents: string[];
+      };
+    }>;
+  };
+
+  for (const vec of fixture.vectors) {
+    it(vec.id, () => {
+      const detail = {
+        __modelName: vec.model,
+        __resolvedModel: vec.resolvedModel || '',
+        __requestedModel: vec.requestedModel || vec.model,
+        service_tier: vec.serviceTier || '',
+        tokens: {
+          input_tokens: vec.tokens.inputTokens,
+          output_tokens: vec.tokens.outputTokens,
+          reasoning_tokens: vec.tokens.reasoningTokens,
+          cached_tokens: vec.tokens.cachedTokens,
+          cache_read_tokens: vec.tokens.cacheReadTokens,
+          cache_creation_tokens: vec.tokens.cacheCreationTokens,
+        },
+      };
+      const got = evaluateCost(detail, vec.prices);
+      expect(got.cost).toBeCloseTo(vec.expected.cost, 9);
+      expect(got.matched).toBe(vec.expected.matched);
+      expect(got.complete).toBe(vec.expected.complete);
+      expect(got.status).toBe(vec.expected.status);
+      expect(got.fallbackReasons).toEqual(vec.expected.fallbackReasons);
+      expect(got.missingComponents).toEqual(vec.expected.missingComponents);
+      expect(calculateCost(detail, vec.prices)).toBeCloseTo(vec.expected.cost, 9);
+    });
+  }
+
+  it('uses own-property lookup so prototype names like constructor fall back to official GPT-5.6', () => {
+    const evalResult = evaluateCost(
+      {
+        __modelName: 'constructor',
+        __resolvedModel: 'gpt-5.6-sol',
+        __requestedModel: 'constructor',
+        tokens: {
+          input_tokens: 100_000,
+          output_tokens: 0,
+          cached_tokens: 100_000,
+        },
+      },
+      {}
+    );
+    expect(evalResult.matched).toBe(true);
+    expect(evalResult.complete).toBe(true);
+    expect(evalResult.cost).toBeCloseTo(0.05, 9);
+    expect(evalResult.status).toBe('estimated_fallback');
+    expect(evalResult.fallbackReasons).toEqual(['gpt56_official_fallback']);
+  });
+
+  it('computes finite cost for large rates matching Go divide-before-multiply order', () => {
+    const evalResult = evaluateCost(
+      {
+        __modelName: 'huge-rate',
+        tokens: { input_tokens: 2, output_tokens: 0 },
+      },
+      {
+        'huge-rate': {
+          prompt: 1e308,
+          completion: 0,
+          cache: 0,
+          promptConfigured: true,
+        },
+      }
+    );
+    expect(evalResult.complete).toBe(true);
+    expect(Number.isFinite(evalResult.cost)).toBe(true);
+    expect(Math.abs(evalResult.cost - 2e302) / 2e302).toBeLessThan(1e-12);
+  });
+
+  it('rejects NaN cacheRead/cacheCreation rates even when configured flag is true', () => {
+    const evalResult = evaluateCost(
+      {
+        __modelName: 'nan-cache',
+        tokens: {
+          input_tokens: 1_000_000,
+          output_tokens: 0,
+          cache_read_tokens: 1_000_000,
+        },
+      },
+      {
+        'nan-cache': {
+          prompt: 0,
+          completion: 0,
+          cache: 0,
+          cacheRead: Number.NaN,
+          cacheReadConfigured: true,
+        },
+      }
+    );
+    expect(evalResult.complete).toBe(false);
+    expect(evalResult.status).toBe('unpriced');
+    expect(evalResult.cost).toBe(0);
+    expect(evalResult.missingComponents).toEqual(['cache_read']);
   });
 });

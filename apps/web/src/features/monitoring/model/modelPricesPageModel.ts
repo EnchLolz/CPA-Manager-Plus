@@ -36,6 +36,7 @@ export type PriceDraft = {
 };
 
 export type PriceDraftValidationError =
+  | 'base_price'
   | 'context_threshold'
   | 'context_duplicate_threshold'
   | 'context_price'
@@ -153,6 +154,7 @@ const hasInvalidRulePrice = (draft: PriceRuleDraft) =>
   });
 
 export const validatePriceDraft = (draft: PriceDraft): PriceDraftValidationError | null => {
+  if (hasInvalidRulePrice(draft)) return 'base_price';
   const contextThresholds = new Set<number>();
   for (const tier of draft.contextTiers) {
     const threshold = Number(tier.thresholdTokens);
@@ -374,6 +376,21 @@ export const filterModelPriceRows = (
 export const formatPriceUnit = (value: number | undefined) => {
   const num = Number(value);
   return Number.isFinite(num) ? `$${num.toFixed(4)}/1M` : '--';
+};
+
+export const formatConfiguredPriceUnit = (
+  value: number | undefined,
+  configured?: boolean
+) => {
+  if (configured === true) {
+    const num = Number(value);
+    return `$${(Number.isFinite(num) && num >= 0 ? num : 0).toFixed(4)}/1M`;
+  }
+  const num = Number(value);
+  if (Number.isFinite(num) && num > 0) {
+    return `$${num.toFixed(4)}/1M`;
+  }
+  return '--';
 };
 
 export const resolveContextTierDisplayPrice = (

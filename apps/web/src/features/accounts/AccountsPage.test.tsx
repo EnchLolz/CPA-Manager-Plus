@@ -30032,6 +30032,224 @@ describe('AccountsPage replacement flows', () => {
       }
     });
 
+    it('keeps actual and forecast tokens visible in compact list when cost is unavailable or partial while preserving explicit zero', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-20T12:00:00Z');
+        vi.setSystemTime(nowMs);
+        const fiveHourStartMs = nowMs - 1 * 3600 * 1000;
+        const fiveHourResetAtMs = nowMs + 4 * 3600 * 1000;
+        const sevenDayStartMs = nowMs - 2 * 24 * 3600 * 1000;
+        const sevenDayResetAtMs = nowMs + 5 * 24 * 3600 * 1000;
+        const { selectionKey } = arrangeClaudeListAccount({
+          nowMs,
+          fiveHourUsedPercent: 25,
+          sevenDayUsedPercent: 25,
+          fiveHourResetAtMs,
+          sevenDayResetAtMs,
+        });
+        const snapshotResp: AccountQuotaSnapshotQueryResponse = {
+          generated_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'claude',
+              windows: [
+                {
+                  provider_window_id: 'five-hour',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 5 * 3600,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  remaining_percent: 75,
+                  used_percent: 25,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 31,
+                    activation_id: 1,
+                    state: 'active',
+                    scheduled_start_ms: fiveHourStartMs,
+                    scheduled_end_ms: fiveHourResetAtMs,
+                    actual_start_ms: fiveHourStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 5 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: 30,
+                    forecast_eligible: true,
+                  },
+                },
+                {
+                  provider_window_id: 'seven-day',
+                  window_kind: 'weekly',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 7 * 24 * 3600,
+                  cycle_start_ms: sevenDayStartMs,
+                  cycle_end_ms: sevenDayResetAtMs,
+                  remaining_percent: 75,
+                  used_percent: 25,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 32,
+                    activation_id: 1,
+                    state: 'active',
+                    scheduled_start_ms: sevenDayStartMs,
+                    scheduled_end_ms: sevenDayResetAtMs,
+                    actual_start_ms: sevenDayStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: 31,
+                    forecast_eligible: true,
+                  },
+                },
+              ],
+            },
+          ],
+        };
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({ observed_at_ms: nowMs, items: [] });
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue(snapshotResp);
+
+        // Case 1: five-hour unavailable cost ($0 placeholder), seven-day partial cost ($1 subtotal)
+        mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+          generated_at_ms: nowMs,
+          items: request.windows.map((w) =>
+            w.provider_window_id === 'five-hour'
+              ? {
+                  request_key: w.request_key,
+                  row_key: w.row_key,
+                  window_key: w.window_key,
+                  provider_window_id: w.provider_window_id,
+                  period: w.period,
+                  from_ms: w.from_ms,
+                  to_ms: w.to_ms,
+                  matched: true,
+                  total_requests: 1,
+                  success_calls: 1,
+                  failure_calls: 0,
+                  total_tokens: 1_500_000,
+                  total_cost: 0,
+                  pricing_unavailable: true,
+                  pricing_partial: true,
+                  success_rate: 1,
+                  last_seen_ms: nowMs - 1_000,
+                  scope_match_status: 'complete',
+                  unmatched_requests: 0,
+                  sync_status: 'ready',
+                }
+              : {
+                  request_key: w.request_key,
+                  row_key: w.row_key,
+                  window_key: w.window_key,
+                  provider_window_id: w.provider_window_id,
+                  period: w.period,
+                  from_ms: w.from_ms,
+                  to_ms: w.to_ms,
+                  matched: true,
+                  total_requests: 2,
+                  success_calls: 2,
+                  failure_calls: 0,
+                  total_tokens: 2_500_000,
+                  total_cost: 1.0,
+                  pricing_partial: true,
+                  success_rate: 1,
+                  last_seen_ms: nowMs - 1_000,
+                  scope_match_status: 'complete',
+                  unmatched_requests: 0,
+                  sync_status: 'ready',
+                }
+          ),
+        }));
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        const listCard = findAccountCardByKey(renderer, selectionKey);
+        const fiveHourCard = listCard.findByProps({ 'data-account-quota-window': 'five-hour' });
+        const fiveHourText = readText(fiveHourCard);
+        expect(fiveHourText).toContain('—');
+        expect(fiveHourText).toContain('1.5M');
+        expect(fiveHourText).toContain('6.0M');
+        expect(fiveHourText).not.toContain('$0');
+        expect(String(fiveHourCard.props.title)).toContain('usage_analytics.pricing_unavailable_short');
+        expect(String(fiveHourCard.props.title)).not.toContain(
+          'accounts.detail_forecast_state_insufficient_evidence'
+        );
+
+        const sevenDayCard = listCard.findByProps({ 'data-account-quota-window': 'seven-day' });
+        const sevenDayText = readText(sevenDayCard);
+        expect(sevenDayText).toContain('≈$1.00');
+        expect(sevenDayText).toContain('2.5M');
+        expect(sevenDayText).toContain('—');
+        expect(sevenDayText).toContain('10.0M');
+        expect(String(sevenDayCard.props.title)).toContain('monitoring.cost_status_partial');
+        expect(String(sevenDayCard.props.title)).toContain('usage_analytics.pricing_unavailable_short');
+
+        await act(async () => {
+          renderer.unmount();
+        });
+
+        // Case 2: explicit $0 complete window renders $0.00 actual & forecast alongside tokens.
+        mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+          generated_at_ms: nowMs,
+          items: request.windows.map((w) => ({
+            request_key: w.request_key,
+            row_key: w.row_key,
+            window_key: w.window_key,
+            provider_window_id: w.provider_window_id,
+            period: w.period,
+            from_ms: w.from_ms,
+            to_ms: w.to_ms,
+            matched: true,
+            total_requests: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            total_tokens: 1_000_000,
+            total_cost: 0,
+            success_rate: 1,
+            last_seen_ms: nowMs - 1_000,
+            scope_match_status: 'complete',
+            unmatched_requests: 0,
+            sync_status: 'ready',
+          })),
+        }));
+
+        const freeRenderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        const freeCard = findAccountCardByKey(freeRenderer, selectionKey);
+        const freeFiveHour = freeCard.findByProps({ 'data-account-quota-window': 'five-hour' });
+        const freeText = readText(freeFiveHour);
+        expect(freeText).toContain('$0.00');
+        expect(freeText).toContain('1.0M');
+        expect(freeText).toContain('4.0M');
+        expect(String(freeFiveHour.props.title)).not.toContain('usage_analytics.pricing_unavailable_short');
+
+        await act(async () => {
+          freeRenderer.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('commits the surviving caller snapshot and degraded state when a concurrent caller aborts', async () => {
       vi.useFakeTimers();
       try {

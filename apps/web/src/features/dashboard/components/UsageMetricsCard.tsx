@@ -5,7 +5,12 @@ import { MetricSummaryGrid, type MetricSummaryCardProps } from '@/components/com
 import { ChartCardSkeleton } from '@/components/ui/Skeleton';
 import { ModelPriceAttentionLink } from '@/features/model-price-attention';
 import type { DashboardSummaryResponse } from '@/services/api/usageService';
-import { formatCompactNumber, formatDurationMs, formatUsd } from '@/utils/usage';
+import {
+  formatCompactNumber,
+  formatDurationMs,
+  formatUsd,
+  UNAVAILABLE_COST_DISPLAY,
+} from '@/utils/usage';
 import styles from './UsageMetricsCard.module.scss';
 interface UsageMetricsCardProps {
   summary: DashboardSummaryResponse | null;
@@ -92,10 +97,26 @@ export function UsageMetricsCard({
     },
     {
       label: t('dashboard.today_cost'),
-      value: isInitialLoading ? '...' : today ? formatUsd(today.total_cost) : loadingText,
-      meta: today
-        ? t('dashboard.metric_total_tokens', { value: formatCompactNumber(today.total_tokens) })
-        : '',
+      value: isInitialLoading
+        ? '...'
+        : today
+          ? today.pricing_unavailable
+            ? UNAVAILABLE_COST_DISPLAY
+            : today.pricing_partial
+              ? `≈${formatUsd(today.total_cost)}`
+              : formatUsd(today.total_cost)
+          : loadingText,
+      valueTitle: today?.pricing_unavailable
+        ? t('usage_analytics.pricing_unavailable_short')
+        : today?.pricing_partial
+          ? t('monitoring.cost_status_partial')
+          : undefined,
+      meta: today?.pricing_unavailable
+        ? t('usage_analytics.pricing_unavailable_short')
+        : today
+          ? t('dashboard.metric_total_tokens', { value: formatCompactNumber(today.total_tokens) })
+          : '',
+      tone: today?.pricing_unavailable ? 'warn' : undefined,
       icon: 'cost',
       accent: 'amber',
       headerAccessory: <ModelPriceAttentionLink variant="inline" />,
@@ -169,7 +190,13 @@ export function UsageMetricsCard({
                 </div>
               </div>
               <div className={styles.rankValue}>
-                <div className={styles.cost}>{formatUsd(model.cost)}</div>
+                <div className={styles.cost}>
+                  {model.pricing_unavailable
+                    ? UNAVAILABLE_COST_DISPLAY
+                    : model.pricing_partial
+                      ? `≈${formatUsd(model.cost)}`
+                      : formatUsd(model.cost)}
+                </div>
                 <div className={styles.share}>
                   {hasCostShare
                     ? `${(costShareOfTotal * 100).toFixed(1)}%`

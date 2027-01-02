@@ -157,12 +157,22 @@ const buildApiKeySummaryMetrics = (
     key: 'estimated-cost',
     label: shortLabel(t, 'monitoring.estimated_cost_short', 'monitoring.estimated_cost'),
     fullLabel: t('monitoring.estimated_cost'),
-    value: pricingUnavailable
-      ? UNAVAILABLE_COST_DISPLAY
-      : hasPrices
-        ? formatUsd(row.totalCost)
-        : '--',
-    valueTitle: pricingUnavailable ? t('usage_analytics.pricing_unavailable_short') : undefined,
+    value:
+      pricingUnavailable || row.pricingUnavailable
+        ? UNAVAILABLE_COST_DISPLAY
+        : hasPrices
+          ? row.pricingPartial
+            ? `≈${formatUsd(row.totalCost)}`
+            : formatUsd(row.totalCost)
+          : '--',
+    valueTitle:
+      pricingUnavailable || row.pricingUnavailable
+        ? row.pricingPartial
+          ? t('monitoring.cost_status_partial')
+          : t('usage_analytics.pricing_unavailable_short')
+        : row.pricingPartial
+          ? t('monitoring.cost_status_partial')
+          : undefined,
   },
   {
     key: 'latest-request-time',

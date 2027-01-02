@@ -1284,4 +1284,106 @@ describe('QuotaWindowCard', () => {
       readText(unavailable.root.findByProps({ 'data-quota-usage-period': 'previous' }))
     ).toContain('accounts.detail_model_window_usage_unavailable');
   });
+
+  it('renders unavailable and partial cost states without formatting unavailable zero as $0.00', () => {
+    const startMs = Date.UTC(2026, 3, 1, 0, 0, 0);
+    const endMs = startMs + 5 * 3_600_000;
+
+    const allPartialUsage = {
+      fromMs: startMs,
+      toMs: endMs,
+      matched: true,
+      totalRequests: 1,
+      successCalls: 1,
+      failureCalls: 0,
+      totalTokens: 1_500_000,
+      totalCost: 0,
+      pricingUnavailable: true,
+      pricingPartial: true,
+      successRate: 100,
+      lastSeenMs: endMs,
+      syncStatus: 'ready',
+      scopeMatchStatus: 'complete',
+      unmatchedRequests: 0,
+    };
+    const allPartialCard = renderCard(
+      makeWindow({
+        usage: allPartialUsage,
+        currentUsage: allPartialUsage,
+        previousUsage: null,
+        forecast: {
+          requests: 4,
+          tokens: 6_000_000,
+          cost: 0,
+          costUnavailable: true,
+          basis: 'quota',
+        },
+      })
+    );
+    const allPartialCurrentText = readText(
+      allPartialCard.root.findByProps({ 'data-quota-usage-period': 'current' })
+    );
+    const allPartialForecastText = readText(
+      allPartialCard.root.findByProps({ 'data-quota-usage-forecast': 'true' })
+    );
+    expect(allPartialCurrentText).toContain('—');
+    expect(allPartialCurrentText).not.toContain('$0.00');
+    expect(allPartialForecastText).toContain('—');
+    expect(allPartialForecastText).not.toContain('$0.00');
+
+    const mixedUsage = {
+      fromMs: startMs,
+      toMs: endMs,
+      matched: true,
+      totalRequests: 2,
+      successCalls: 2,
+      failureCalls: 0,
+      totalTokens: 2_500_000,
+      totalCost: 1.0,
+      pricingPartial: true,
+      successRate: 100,
+      lastSeenMs: endMs,
+      syncStatus: 'ready',
+      scopeMatchStatus: 'complete',
+      unmatchedRequests: 0,
+    };
+    const mixedCard = renderCard(
+      makeWindow({
+        usage: mixedUsage,
+        currentUsage: mixedUsage,
+        previousUsage: null,
+        forecast: null,
+      })
+    );
+    expect(
+      readText(mixedCard.root.findByProps({ 'data-quota-usage-period': 'current' }))
+    ).toContain('≈$1.00');
+
+    const freeUsage = {
+      fromMs: startMs,
+      toMs: endMs,
+      matched: true,
+      totalRequests: 1,
+      successCalls: 1,
+      failureCalls: 0,
+      totalTokens: 1_000_000,
+      totalCost: 0,
+      successRate: 100,
+      lastSeenMs: endMs,
+      syncStatus: 'ready',
+      scopeMatchStatus: 'complete',
+      unmatchedRequests: 0,
+    };
+    const freeCard = renderCard(
+      makeWindow({
+        usage: freeUsage,
+        currentUsage: freeUsage,
+        previousUsage: null,
+        forecast: null,
+      })
+    );
+    expect(
+      readText(freeCard.root.findByProps({ 'data-quota-usage-period': 'current' }))
+    ).toContain('$0.00');
+  });
 });

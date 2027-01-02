@@ -474,6 +474,8 @@ type AccountWindowUsageItem struct {
 	FailureCalls       int64    `json:"failure_calls"`
 	TotalTokens        int64    `json:"total_tokens"`
 	TotalCost          float64  `json:"total_cost"`
+	PricingUnavailable bool     `json:"pricing_unavailable,omitempty"`
+	PricingPartial     bool     `json:"pricing_partial,omitempty"`
 	SuccessRate        *float64 `json:"success_rate"`
 	LastSeenMS         *int64   `json:"last_seen_ms"`
 	SyncStatus         string   `json:"sync_status"`
@@ -496,6 +498,8 @@ type Summary struct {
 	ReasoningTokens       int64    `json:"reasoning_tokens"`
 	TotalTokens           int64    `json:"total_tokens"`
 	TotalCost             float64  `json:"total_cost"`
+	PricingUnavailable    bool     `json:"pricing_unavailable,omitempty"`
+	PricingPartial        bool     `json:"pricing_partial,omitempty"`
 	AverageCostPerCall    float64  `json:"average_cost_per_call"`
 	AverageLatencyMS      *float64 `json:"average_latency_ms"`
 	P95LatencyMS          *float64 `json:"p95_latency_ms"`
@@ -693,6 +697,8 @@ type AccountStatRow struct {
 	CacheCreationTokens  int64                 `json:"cache_creation_tokens"`
 	TotalTokens          int64                 `json:"total_tokens"`
 	Cost                 float64               `json:"cost"`
+	PricingUnavailable   bool                  `json:"pricing_unavailable,omitempty"`
+	PricingPartial       bool                  `json:"pricing_partial,omitempty"`
 	AvgLatencyMS         *float64              `json:"average_latency_ms"`
 	LastSeenMS           int64                 `json:"last_seen_ms"`
 	Models               []AccountModelStatRow `json:"models,omitempty"`
@@ -793,6 +799,8 @@ type AccountModelStatRow struct {
 	CacheHitRate        float64 `json:"cache_hit_rate"`
 	TotalTokens         int64   `json:"total_tokens"`
 	Cost                float64 `json:"cost"`
+	PricingUnavailable  bool    `json:"pricing_unavailable,omitempty"`
+	PricingPartial      bool    `json:"pricing_partial,omitempty"`
 	LastSeenMS          int64   `json:"last_seen_ms"`
 }
 
@@ -816,6 +824,8 @@ type APIKeyStatRow struct {
 	CacheCreationTokens  int64                 `json:"cache_creation_tokens"`
 	TotalTokens          int64                 `json:"total_tokens"`
 	Cost                 float64               `json:"cost"`
+	PricingUnavailable   bool                  `json:"pricing_unavailable,omitempty"`
+	PricingPartial       bool                  `json:"pricing_partial,omitempty"`
 	AvgLatencyMS         *float64              `json:"average_latency_ms"`
 	LastSeenMS           int64                 `json:"last_seen_ms"`
 	Models               []AccountModelStatRow `json:"models,omitempty"`
@@ -1196,7 +1206,7 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 	needsModelStats := req.Include.Summary || req.Include.ModelShare || req.Include.ModelStats
 	if needsModelStats {
 		if hourlySnapshotAvailable {
-			modelStats = hourlySnapshot.ModelStats
+			modelStats = hourlySnapshot.PricingModelStats()
 			modelStatsDerived = true
 		} else {
 			modelStats, modelStatsDerived, err = s.modelStatsWithSource(ctx, filter)
@@ -2531,6 +2541,8 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 			FailureCalls:       total.failureCalls,
 			TotalTokens:        total.totalTokens,
 			TotalCost:          total.cost,
+			PricingUnavailable: total.requests > 0 && total.pricedCalls == 0 && total.pricingIncomplete,
+			PricingPartial:     total.pricingPartial || (total.pricedCalls > 0 && total.pricingIncomplete),
 			SuccessRate:        successRate,
 			LastSeenMS:         nullableMSPointer(total.lastSeenMS),
 			SyncStatus:         "ready",
@@ -2868,10 +2880,10 @@ func (s *Service) accountModelStats(ctx context.Context, filter store.AnalyticsF
 }
 
 func (s *Service) accountModelStatsWithSource(ctx context.Context, filter store.AnalyticsFilter) ([]store.AccountModelStat, bool, error) {
-	if rows, available := s.monitoringReader.AccountStats(ctx, filter); available {
+	if rows, available := s.monitoringReader.AccountStatsForPricing(ctx, filter); available {
 		return rows, true, nil
 	}
-	rows, err := s.store.AccountModelStatsWithFilter(ctx, filter)
+	rows, err := s.store.AccountModelStatsForPricingWithFilter(ctx, filter)
 	return rows, false, err
 }
 
@@ -2881,10 +2893,10 @@ func (s *Service) apiKeyModelStats(ctx context.Context, filter store.AnalyticsFi
 }
 
 func (s *Service) apiKeyModelStatsWithSource(ctx context.Context, filter store.AnalyticsFilter) ([]store.APIKeyModelStat, bool, error) {
-	if rows, available := s.monitoringReader.APIKeyStats(ctx, filter); available {
+	if rows, available := s.monitoringReader.APIKeyStatsForPricing(ctx, filter); available {
 		return rows, true, nil
 	}
-	rows, err := s.store.APIKeyModelStatsWithFilter(ctx, filter)
+	rows, err := s.store.APIKeyModelStatsForPricingWithFilter(ctx, filter)
 	return rows, false, err
 }
 
@@ -3256,10 +3268,10 @@ func (s *Service) modelStats(ctx context.Context, filter store.AnalyticsFilter) 
 }
 
 func (s *Service) modelStatsWithSource(ctx context.Context, filter store.AnalyticsFilter) ([]store.ModelStat, bool, error) {
-	if rows, available := s.monitoringReader.ModelStats(ctx, filter); available {
+	if rows, available := s.monitoringReader.ModelStatsForPricing(ctx, filter); available {
 		return rows, true, nil
 	}
-	rows, err := s.store.ModelStatsWithFilter(ctx, filter, 0)
+	rows, err := s.store.ModelStatsForPricingWithFilter(ctx, filter)
 	return rows, false, err
 }
 
@@ -3401,6 +3413,51 @@ func resolveAnalyticsLocation(timeZone string) (*time.Location, error) {
 	return location, nil
 }
 
+func summarizeMonitoringModelStatsCost(modelStats []store.ModelStat, prices map[string]store.ModelPrice) (totalCost float64, completeCalls int64, pricingUnavailable bool, pricingPartial bool) {
+	if prices == nil {
+		return 0, 0, false, false
+	}
+	var partialCalls int64
+	var unpricedCalls int64
+	for _, stat := range modelStats {
+		cost, complete, status := pricing.EvaluateCostSummaryForModelCandidatesWithServiceTier(
+			[]string{stat.BillingModel, stat.Model},
+			stat.ServiceTier,
+			pricing.ModelTokens{
+				PricingModel:            stat.PricingModel,
+				ContextThresholdTokens:  stat.ContextThresholdTokens,
+				InputTokens:             stat.InputTokens,
+				OutputTokens:            stat.OutputTokens,
+				ReasoningTokens:         stat.ReasoningTokens,
+				CachedTokens:            stat.CachedTokens,
+				CacheReadTokens:         stat.CacheReadTokens,
+				CacheCreationTokens:     stat.CacheCreationTokens,
+				LongInputTokens:         stat.LongInputTokens,
+				LongOutputTokens:        stat.LongOutputTokens,
+				LongCachedTokens:        stat.LongCachedTokens,
+				LongCacheReadTokens:     stat.LongCacheReadTokens,
+				LongCacheCreationTokens: stat.LongCacheCreationTokens,
+			},
+			prices,
+		)
+		if complete {
+			totalCost += cost
+			completeCalls += stat.Calls
+		} else if status == pricing.CostStatusPartial {
+			partialCalls += stat.Calls
+		} else if stat.Calls > 0 {
+			unpricedCalls += stat.Calls
+		}
+	}
+	if completeCalls == 0 && (partialCalls > 0 || (unpricedCalls > 0 && len(prices) > 0)) {
+		return 0, 0, true, partialCalls > 0
+	}
+	if partialCalls > 0 || (completeCalls > 0 && unpricedCalls > 0) {
+		return totalCost, completeCalls, false, true
+	}
+	return totalCost, completeCalls, false, false
+}
+
 func buildSummary(agg store.Aggregate, latencySummary store.LatencySummary, rolling store.Aggregate, activeDays int64, modelStats []store.ModelStat, taskSummary store.TaskBucketSummary, prices map[string]store.ModelPrice, zeroTokenModels []string) *Summary {
 	dayCount := activeDays
 	if dayCount <= 0 {
@@ -3408,7 +3465,11 @@ func buildSummary(agg store.Aggregate, latencySummary store.LatencySummary, roll
 	}
 	approxTasks := taskSummary.ApproxTasks
 	taskFailures := taskSummary.ApproxTaskFailures
-	totalCost := sumCost(modelStats, prices)
+	totalCost, completeCalls, pricingUnavailable, pricingPartial := summarizeMonitoringModelStatsCost(modelStats, prices)
+	if agg.TotalCalls == 0 {
+		pricingUnavailable = false
+		pricingPartial = false
+	}
 	return &Summary{
 		TotalCalls:            agg.TotalCalls,
 		SuccessCalls:          agg.SuccessCalls,
@@ -3423,7 +3484,9 @@ func buildSummary(agg store.Aggregate, latencySummary store.LatencySummary, roll
 		ReasoningTokens:       agg.ReasoningTokens,
 		TotalTokens:           agg.TotalTokens,
 		TotalCost:             totalCost,
-		AverageCostPerCall:    ratioFloat(totalCost, agg.TotalCalls),
+		PricingUnavailable:    pricingUnavailable,
+		PricingPartial:        pricingPartial,
+		AverageCostPerCall:    ratioFloat(totalCost, completeCalls),
 		AverageLatencyMS:      nullableFloat(agg.AvgLatencyMS.Valid, agg.AvgLatencyMS.Float64),
 		P95LatencyMS:          nullableFloat(latencySummary.P95LatencyMS.Valid, latencySummary.P95LatencyMS.Float64),
 		P95TTFTMS:             nullableFloat(latencySummary.P95TTFTMS.Valid, latencySummary.P95TTFTMS.Float64),
@@ -4037,12 +4100,40 @@ func buildFailureSources(stats []store.FailureSourceStat) []FailureSourceRow {
 	return result
 }
 
+type rowPricingAccumulator struct {
+	completeCalls int64
+	partialCalls  int64
+	unpricedCalls int64
+}
+
+func (a *rowPricingAccumulator) record(calls int64, complete bool, status pricing.CostStatus) {
+	if complete {
+		a.completeCalls += calls
+	} else if status == pricing.CostStatusPartial {
+		a.partialCalls += calls
+	} else if status == pricing.CostStatusUnpriced {
+		a.unpricedCalls += calls
+	}
+}
+
+func (a rowPricingAccumulator) flags(totalCalls int64, hasPrices bool) (unavailable bool, partial bool) {
+	if totalCalls <= 0 {
+		return false, false
+	}
+	if a.completeCalls == 0 && (a.partialCalls > 0 || (a.unpricedCalls > 0 && hasPrices)) {
+		return true, a.partialCalls > 0
+	}
+	return false, a.partialCalls > 0 || (a.completeCalls > 0 && a.unpricedCalls > 0)
+}
+
 type accountStatAccumulator struct {
 	row            AccountStatRow
 	authIndices    map[string]struct{}
 	sources        map[string]struct{}
 	sourceHashes   map[string]struct{}
 	models         map[string]*AccountModelStatRow
+	modelPricing   map[string]*rowPricingAccumulator
+	pricing        rowPricingAccumulator
 	latencySum     float64
 	latencySamples int64
 }
@@ -4053,6 +4144,8 @@ type apiKeyStatAccumulator struct {
 	sources        map[string]struct{}
 	sourceHashes   map[string]struct{}
 	models         map[string]*AccountModelStatRow
+	modelPricing   map[string]*rowPricingAccumulator
+	pricing        rowPricingAccumulator
 	contexts       map[string]*apiKeyContextAccumulator
 	latencySum     float64
 	latencySamples int64
@@ -4096,6 +4189,7 @@ func buildAccountStats(stats []store.AccountModelStat, prices map[string]store.M
 				sources:      map[string]struct{}{},
 				sourceHashes: map[string]struct{}{},
 				models:       map[string]*AccountModelStatRow{},
+				modelPricing: map[string]*rowPricingAccumulator{},
 			}
 			grouped[id] = entry
 		}
@@ -4103,7 +4197,18 @@ func buildAccountStats(stats []store.AccountModelStat, prices map[string]store.M
 		addSetValue(entry.authIndices, stat.AuthIndex)
 		addSetValue(entry.sources, stat.Source)
 		addSetValue(entry.sourceHashes, stat.SourceHash)
-		cost := costForAccountModelStat(stat, prices)
+		cost, complete, status := evaluateAccountModelStat(stat, prices)
+		entry.pricing.record(stat.Calls, complete, status)
+		modelKey := stat.Model
+		if strings.TrimSpace(modelKey) == "" {
+			modelKey = "-"
+		}
+		mp := entry.modelPricing[modelKey]
+		if mp == nil {
+			mp = &rowPricingAccumulator{}
+			entry.modelPricing[modelKey] = mp
+		}
+		mp.record(stat.Calls, complete, status)
 		addAccountTotals(
 			&entry.row.Calls,
 			&entry.row.SuccessCalls,
@@ -4142,6 +4247,12 @@ func buildAccountStats(stats []store.AccountModelStat, prices map[string]store.M
 		entry.row.AuthIndices = sortedSetValues(entry.authIndices)
 		entry.row.Sources = sortedSetValues(entry.sources)
 		entry.row.SourceHashes = sortedSetValues(entry.sourceHashes)
+		entry.row.PricingUnavailable, entry.row.PricingPartial = entry.pricing.flags(entry.row.Calls, len(prices) > 0)
+		for modelKey, mRow := range entry.models {
+			if mp := entry.modelPricing[modelKey]; mp != nil {
+				mRow.PricingUnavailable, mRow.PricingPartial = mp.flags(mRow.Calls, len(prices) > 0)
+			}
+		}
 		entry.row.Models = sortedAccountModelStats(entry.models)
 		if entry.latencySamples > 0 {
 			value := entry.latencySum / float64(entry.latencySamples)
@@ -4384,6 +4495,7 @@ func buildAPIKeyStats(stats []store.APIKeyModelStat, prices map[string]store.Mod
 				sources:      map[string]struct{}{},
 				sourceHashes: map[string]struct{}{},
 				models:       map[string]*AccountModelStatRow{},
+				modelPricing: map[string]*rowPricingAccumulator{},
 				contexts:     map[string]*apiKeyContextAccumulator{},
 			}
 			grouped[id] = entry
@@ -4392,7 +4504,18 @@ func buildAPIKeyStats(stats []store.APIKeyModelStat, prices map[string]store.Mod
 		addSetValue(entry.authIndices, stat.AuthIndex)
 		addSetValue(entry.sources, stat.Source)
 		addSetValue(entry.sourceHashes, stat.SourceHash)
-		cost := costForAPIKeyModelStat(stat, prices)
+		cost, complete, status := evaluateAPIKeyModelStat(stat, prices)
+		entry.pricing.record(stat.Calls, complete, status)
+		modelKey := stat.Model
+		if strings.TrimSpace(modelKey) == "" {
+			modelKey = "-"
+		}
+		mp := entry.modelPricing[modelKey]
+		if mp == nil {
+			mp = &rowPricingAccumulator{}
+			entry.modelPricing[modelKey] = mp
+		}
+		mp.record(stat.Calls, complete, status)
 		addAccountTotals(
 			&entry.row.Calls,
 			&entry.row.SuccessCalls,
@@ -4432,6 +4555,12 @@ func buildAPIKeyStats(stats []store.APIKeyModelStat, prices map[string]store.Mod
 		entry.row.AuthIndices = sortedSetValues(entry.authIndices)
 		entry.row.Sources = sortedSetValues(entry.sources)
 		entry.row.SourceHashes = sortedSetValues(entry.sourceHashes)
+		entry.row.PricingUnavailable, entry.row.PricingPartial = entry.pricing.flags(entry.row.Calls, len(prices) > 0)
+		for modelKey, mRow := range entry.models {
+			if mp := entry.modelPricing[modelKey]; mp != nil {
+				mRow.PricingUnavailable, mRow.PricingPartial = mp.flags(mRow.Calls, len(prices) > 0)
+			}
+		}
 		entry.row.Models = sortedAccountModelStats(entry.models)
 		entry.row.Contexts = sortedAPIKeyContextStats(entry.contexts)
 		if entry.latencySamples > 0 {
@@ -5056,14 +5185,17 @@ func buildAccountRecentBucketsByTarget(
 }
 
 type accountHistoryTotal struct {
-	requests      int64
-	successCalls  int64
-	failureCalls  int64
-	totalTokens   int64
-	cost          float64
-	costAvailable bool
-	firstSeenMS   int64
-	lastSeenMS    int64
+	requests          int64
+	successCalls      int64
+	failureCalls      int64
+	totalTokens       int64
+	cost              float64
+	costAvailable     bool
+	pricedCalls       int64
+	pricingIncomplete bool
+	pricingPartial    bool
+	firstSeenMS       int64
+	lastSeenMS        int64
 }
 
 func accountHistoryTargetKey(target AccountHistoryTarget) (string, bool) {
@@ -5204,7 +5336,7 @@ func buildPricingAccountHistoryTotals(rows []store.UsagePricingAccountRow, price
 		total.successCalls += row.SuccessCalls
 		total.failureCalls += row.FailureCalls
 		total.totalTokens += row.TotalTokens
-		total.cost += pricing.CostForModelCandidatesWithServiceTier(
+		evalCost, complete, status := pricing.EvaluateCostSummaryForModelCandidatesWithServiceTier(
 			[]string{row.BillingModel, row.Model},
 			row.ServiceTier,
 			pricing.ModelTokens{
@@ -5224,6 +5356,25 @@ func buildPricingAccountHistoryTotals(rows []store.UsagePricingAccountRow, price
 			},
 			prices,
 		)
+		zeroTokenFailedOnly := row.Calls > 0 &&
+			row.FailureCalls == row.Calls &&
+			row.InputTokens == 0 &&
+			row.OutputTokens == 0 &&
+			row.ReasoningTokens == 0 &&
+			row.CachedTokens == 0 &&
+			row.CacheReadTokens == 0 &&
+			row.CacheCreationTokens == 0 &&
+			row.TotalTokens == 0
+		if complete {
+			total.cost += evalCost
+			total.pricedCalls += row.Calls
+		} else if !zeroTokenFailedOnly {
+			total.pricingIncomplete = true
+			if status == pricing.CostStatusPartial {
+				total.pricingPartial = true
+			}
+			total.costAvailable = false
+		}
 		if total.firstSeenMS == 0 || (row.FirstSeenMS > 0 && row.FirstSeenMS < total.firstSeenMS) {
 			total.firstSeenMS = row.FirstSeenMS
 		}
@@ -5514,7 +5665,7 @@ func buildAccountWindowUsageTotals(rows []store.AccountWindowModelStat, prices m
 		total.successCalls += row.SuccessCalls
 		total.failureCalls += row.FailureCalls
 		total.totalTokens += row.TotalTokens
-		total.cost += pricing.CostForModelCandidatesWithServiceTier(
+		evalCost, complete, status := pricing.EvaluateCostSummaryForModelCandidatesWithServiceTier(
 			[]string{row.BillingModel, row.Model},
 			row.ServiceTier,
 			pricing.ModelTokens{
@@ -5534,6 +5685,15 @@ func buildAccountWindowUsageTotals(rows []store.AccountWindowModelStat, prices m
 			},
 			prices,
 		)
+		if complete {
+			total.cost += evalCost
+			total.pricedCalls += row.Calls
+		} else {
+			total.pricingIncomplete = true
+			if status == pricing.CostStatusPartial {
+				total.pricingPartial = true
+			}
+		}
 		if total.firstSeenMS == 0 || (row.FirstSeenMS > 0 && row.FirstSeenMS < total.firstSeenMS) {
 			total.firstSeenMS = row.FirstSeenMS
 		}
@@ -5573,7 +5733,11 @@ func monitoringModelCost(modelNames []string, serviceTier string, tokens pricing
 	if prices == nil {
 		return 0
 	}
-	return pricing.CostForModelCandidatesWithServiceTier(modelNames, serviceTier, tokens, prices)
+	cost, complete, _ := pricing.EvaluateCostSummaryForModelCandidatesWithServiceTier(modelNames, serviceTier, tokens, prices)
+	if !complete {
+		return 0
+	}
+	return cost
 }
 
 func costForStat(stat store.ModelStat, prices map[string]store.ModelPrice) float64 {
@@ -5667,39 +5831,73 @@ func costForChannelProviderStat(stat store.ChannelProviderModelStat, prices map[
 }
 
 func costForAccountModelStat(stat store.AccountModelStat, prices map[string]store.ModelPrice) float64 {
-	return monitoringModelCost([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
-		PricingModel:            stat.PricingModel,
-		ContextThresholdTokens:  stat.ContextThresholdTokens,
-		InputTokens:             stat.InputTokens,
-		OutputTokens:            stat.OutputTokens,
-		ReasoningTokens:         stat.ReasoningTokens,
-		CachedTokens:            stat.CachedTokens,
-		CacheReadTokens:         stat.CacheReadTokens,
-		CacheCreationTokens:     stat.CacheCreationTokens,
-		LongInputTokens:         stat.LongInputTokens,
-		LongOutputTokens:        stat.LongOutputTokens,
-		LongCachedTokens:        stat.LongCachedTokens,
-		LongCacheReadTokens:     stat.LongCacheReadTokens,
-		LongCacheCreationTokens: stat.LongCacheCreationTokens,
-	}, prices)
+	cost, _, _ := evaluateAccountModelStat(stat, prices)
+	return cost
 }
 
 func costForAPIKeyModelStat(stat store.APIKeyModelStat, prices map[string]store.ModelPrice) float64 {
-	return monitoringModelCost([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
-		PricingModel:            stat.PricingModel,
-		ContextThresholdTokens:  stat.ContextThresholdTokens,
-		InputTokens:             stat.InputTokens,
-		OutputTokens:            stat.OutputTokens,
-		ReasoningTokens:         stat.ReasoningTokens,
-		CachedTokens:            stat.CachedTokens,
-		CacheReadTokens:         stat.CacheReadTokens,
-		CacheCreationTokens:     stat.CacheCreationTokens,
-		LongInputTokens:         stat.LongInputTokens,
-		LongOutputTokens:        stat.LongOutputTokens,
-		LongCachedTokens:        stat.LongCachedTokens,
-		LongCacheReadTokens:     stat.LongCacheReadTokens,
-		LongCacheCreationTokens: stat.LongCacheCreationTokens,
-	}, prices)
+	cost, _, _ := evaluateAPIKeyModelStat(stat, prices)
+	return cost
+}
+
+func evaluateAccountModelStat(stat store.AccountModelStat, prices map[string]store.ModelPrice) (float64, bool, pricing.CostStatus) {
+	if prices == nil {
+		return 0, false, pricing.CostStatusUnpriced
+	}
+	cost, complete, status := pricing.EvaluateCostSummaryForModelCandidatesWithServiceTier(
+		[]string{stat.BillingModel, stat.Model},
+		stat.ServiceTier,
+		pricing.ModelTokens{
+			PricingModel:            stat.PricingModel,
+			ContextThresholdTokens:  stat.ContextThresholdTokens,
+			InputTokens:             stat.InputTokens,
+			OutputTokens:            stat.OutputTokens,
+			ReasoningTokens:         stat.ReasoningTokens,
+			CachedTokens:            stat.CachedTokens,
+			CacheReadTokens:         stat.CacheReadTokens,
+			CacheCreationTokens:     stat.CacheCreationTokens,
+			LongInputTokens:         stat.LongInputTokens,
+			LongOutputTokens:        stat.LongOutputTokens,
+			LongCachedTokens:        stat.LongCachedTokens,
+			LongCacheReadTokens:     stat.LongCacheReadTokens,
+			LongCacheCreationTokens: stat.LongCacheCreationTokens,
+		},
+		prices,
+	)
+	if !complete {
+		return 0, false, status
+	}
+	return cost, true, status
+}
+
+func evaluateAPIKeyModelStat(stat store.APIKeyModelStat, prices map[string]store.ModelPrice) (float64, bool, pricing.CostStatus) {
+	if prices == nil {
+		return 0, false, pricing.CostStatusUnpriced
+	}
+	cost, complete, status := pricing.EvaluateCostSummaryForModelCandidatesWithServiceTier(
+		[]string{stat.BillingModel, stat.Model},
+		stat.ServiceTier,
+		pricing.ModelTokens{
+			PricingModel:            stat.PricingModel,
+			ContextThresholdTokens:  stat.ContextThresholdTokens,
+			InputTokens:             stat.InputTokens,
+			OutputTokens:            stat.OutputTokens,
+			ReasoningTokens:         stat.ReasoningTokens,
+			CachedTokens:            stat.CachedTokens,
+			CacheReadTokens:         stat.CacheReadTokens,
+			CacheCreationTokens:     stat.CacheCreationTokens,
+			LongInputTokens:         stat.LongInputTokens,
+			LongOutputTokens:        stat.LongOutputTokens,
+			LongCachedTokens:        stat.LongCachedTokens,
+			LongCacheReadTokens:     stat.LongCacheReadTokens,
+			LongCacheCreationTokens: stat.LongCacheCreationTokens,
+		},
+		prices,
+	)
+	if !complete {
+		return 0, false, status
+	}
+	return cost, true, status
 }
 
 func costForCredentialModelStat(stat store.CredentialModelStat, prices map[string]store.ModelPrice) float64 {

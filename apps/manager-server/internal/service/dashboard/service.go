@@ -66,6 +66,8 @@ type TodaySummary struct {
 	ReasoningTokens     int64    `json:"reasoning_tokens"`
 	TotalTokens         int64    `json:"total_tokens"`
 	TotalCost           float64  `json:"total_cost"`
+	PricingUnavailable  bool     `json:"pricing_unavailable,omitempty"`
+	PricingPartial      bool     `json:"pricing_partial,omitempty"`
 	AverageLatencyMS    *float64 `json:"average_latency_ms"`
 	ZeroTokenCalls      int64    `json:"zero_token_calls"`
 }
@@ -78,11 +80,13 @@ type RollingSummary struct {
 }
 
 type TopModel struct {
-	Model       string  `json:"model"`
-	Calls       int64   `json:"calls"`
-	Tokens      int64   `json:"tokens"`
-	Cost        float64 `json:"cost"`
-	SuccessRate float64 `json:"success_rate"`
+	Model              string  `json:"model"`
+	Calls              int64   `json:"calls"`
+	Tokens             int64   `json:"tokens"`
+	Cost               float64 `json:"cost"`
+	PricingUnavailable bool    `json:"pricing_unavailable,omitempty"`
+	PricingPartial     bool    `json:"pricing_partial,omitempty"`
+	SuccessRate        float64 `json:"success_rate"`
 }
 
 type TrafficPoint struct {
@@ -135,12 +139,14 @@ type TokenMixSegment struct {
 }
 
 type ModelCostRank struct {
-	Model       string  `json:"model"`
-	Calls       int64   `json:"calls"`
-	Tokens      int64   `json:"tokens"`
-	Cost        float64 `json:"cost"`
-	SuccessRate float64 `json:"success_rate"`
-	CostShare   float64 `json:"cost_share"`
+	Model              string  `json:"model"`
+	Calls              int64   `json:"calls"`
+	Tokens             int64   `json:"tokens"`
+	Cost               float64 `json:"cost"`
+	PricingUnavailable bool    `json:"pricing_unavailable,omitempty"`
+	PricingPartial     bool    `json:"pricing_partial,omitempty"`
+	SuccessRate        float64 `json:"success_rate"`
+	CostShare          float64 `json:"cost_share"`
 }
 
 type ChannelHealth struct {
@@ -387,14 +393,15 @@ func (s *Service) loadTodayMetrics(ctx context.Context, fromMS, toMS int64, topL
 	if err != nil {
 		return store.Aggregate{}, nil, nil, nil, nil, err
 	}
-	modelStats, err := s.store.ModelStatsBetween(ctx, fromMS, toMS)
+	modelStats, err := s.store.ModelStatsForPricingWithFilter(ctx, store.AnalyticsFilter{
+		FromMS:        fromMS,
+		ToMS:          toMS,
+		IncludeFailed: true,
+	})
 	if err != nil {
 		return store.Aggregate{}, nil, nil, nil, nil, err
 	}
-	topStats, err := s.store.TopModelsBetween(ctx, fromMS, toMS, topLimit)
-	if err != nil {
-		return store.Aggregate{}, nil, nil, nil, nil, err
-	}
+	topStats := selectTopModelStats(modelStats, topLimit)
 	timeline, err := s.store.HourlyTimelineBetween(ctx, fromMS, toMS)
 	if err != nil {
 		return store.Aggregate{}, nil, nil, nil, nil, err
@@ -418,7 +425,7 @@ func (s *Service) loadTodayMetricsFromRollup(ctx context.Context, fromMS, toMS i
 	if !ok {
 		return store.Aggregate{}, nil, nil, nil, false, nil
 	}
-	return snapshot.Aggregate, snapshot.ModelStats, timeline, snapshot.Prices, true, nil
+	return snapshot.Aggregate, snapshot.PricingModelStats(), timeline, snapshot.Prices, true, nil
 }
 
 func selectTopModelStats(stats []store.ModelStat, limit int) []store.ModelStat {
@@ -455,7 +462,55 @@ func selectTopModelStats(stats []store.ModelStat, limit int) []store.ModelStat {
 	return result
 }
 
+func summarizeModelStatsCost(modelStats []store.ModelStat, prices map[string]store.ModelPrice) (total float64, pricingUnavailable bool, pricingPartial bool) {
+	var completeCalls int64
+	var partialCalls int64
+	var unpricedCalls int64
+	for _, stat := range modelStats {
+		cost, complete, status := pricing.EvaluateCostSummaryForModelCandidatesWithServiceTier(
+			[]string{stat.BillingModel, stat.Model},
+			stat.ServiceTier,
+			pricing.ModelTokens{
+				PricingModel:            stat.PricingModel,
+				ContextThresholdTokens:  stat.ContextThresholdTokens,
+				InputTokens:             stat.InputTokens,
+				OutputTokens:            stat.OutputTokens,
+				ReasoningTokens:         stat.ReasoningTokens,
+				CachedTokens:            stat.CachedTokens,
+				CacheReadTokens:         stat.CacheReadTokens,
+				CacheCreationTokens:     stat.CacheCreationTokens,
+				LongInputTokens:         stat.LongInputTokens,
+				LongOutputTokens:        stat.LongOutputTokens,
+				LongCachedTokens:        stat.LongCachedTokens,
+				LongCacheReadTokens:     stat.LongCacheReadTokens,
+				LongCacheCreationTokens: stat.LongCacheCreationTokens,
+			},
+			prices,
+		)
+		if complete {
+			total += cost
+			completeCalls += stat.Calls
+		} else if status == pricing.CostStatusPartial {
+			partialCalls += stat.Calls
+		} else if stat.Calls > 0 {
+			unpricedCalls += stat.Calls
+		}
+	}
+	if completeCalls == 0 && (partialCalls > 0 || unpricedCalls > 0) {
+		return 0, true, partialCalls > 0
+	}
+	if partialCalls > 0 || (completeCalls > 0 && unpricedCalls > 0) {
+		return total, false, true
+	}
+	return total, false, false
+}
+
 func buildTodaySummary(agg store.Aggregate, modelStats []store.ModelStat, prices map[string]store.ModelPrice) TodaySummary {
+	costTotal, pricingUnavailable, pricingPartial := summarizeModelStatsCost(modelStats, prices)
+	if agg.TotalCalls == 0 {
+		pricingUnavailable = false
+		pricingPartial = false
+	}
 	return TodaySummary{
 		TotalCalls:          agg.TotalCalls,
 		SuccessCalls:        agg.SuccessCalls,
@@ -468,7 +523,9 @@ func buildTodaySummary(agg store.Aggregate, modelStats []store.ModelStat, prices
 		CacheCreationTokens: agg.CacheCreationTokens,
 		ReasoningTokens:     agg.ReasoningTokens,
 		TotalTokens:         agg.TotalTokens,
-		TotalCost:           totalCost(modelStats, prices),
+		TotalCost:           costTotal,
+		PricingUnavailable:  pricingUnavailable,
+		PricingPartial:      pricingPartial,
 		AverageLatencyMS:    nullableFloat(agg.AvgLatencyMS.Valid, agg.AvgLatencyMS.Float64),
 		ZeroTokenCalls:      agg.ZeroTokenCalls,
 	}
@@ -488,11 +545,13 @@ func buildTopModels(stats []store.ModelStat, prices map[string]store.ModelPrice)
 	result := make([]TopModel, 0, len(aggregated))
 	for _, stat := range aggregated {
 		result = append(result, TopModel{
-			Model:       stat.Model,
-			Calls:       stat.Calls,
-			Tokens:      stat.TotalTokens,
-			Cost:        stat.Cost,
-			SuccessRate: rate(stat.SuccessCalls, stat.Calls),
+			Model:              stat.Model,
+			Calls:              stat.Calls,
+			Tokens:             stat.TotalTokens,
+			Cost:               stat.Cost,
+			PricingUnavailable: stat.PricingUnavailable,
+			PricingPartial:     stat.PricingPartial,
+			SuccessRate:        rate(stat.SuccessCalls, stat.Calls),
 		})
 	}
 	return result
@@ -657,11 +716,13 @@ func buildModelCostRank(stats []store.ModelStat, prices map[string]store.ModelPr
 			maxCost = stat.Cost
 		}
 		rows = append(rows, ModelCostRank{
-			Model:       stat.Model,
-			Calls:       stat.Calls,
-			Tokens:      stat.TotalTokens,
-			Cost:        stat.Cost,
-			SuccessRate: rate(stat.SuccessCalls, stat.Calls),
+			Model:              stat.Model,
+			Calls:              stat.Calls,
+			Tokens:             stat.TotalTokens,
+			Cost:               stat.Cost,
+			PricingUnavailable: stat.PricingUnavailable,
+			PricingPartial:     stat.PricingPartial,
+			SuccessRate:        rate(stat.SuccessCalls, stat.Calls),
 		})
 	}
 	for index := range rows {
@@ -840,11 +901,16 @@ func totalCost(stats []store.ModelStat, prices map[string]store.ModelPrice) floa
 }
 
 type aggregatedModelStat struct {
-	Model        string
-	Calls        int64
-	SuccessCalls int64
-	TotalTokens  int64
-	Cost         float64
+	Model              string
+	Calls              int64
+	SuccessCalls       int64
+	TotalTokens        int64
+	Cost               float64
+	PricingUnavailable bool
+	PricingPartial     bool
+	completeCalls      int64
+	partialCalls       int64
+	unpricedCalls      int64
 }
 
 func aggregateModelStats(stats []store.ModelStat, prices map[string]store.ModelPrice) []aggregatedModelStat {
@@ -860,11 +926,45 @@ func aggregateModelStats(stats []store.ModelStat, prices map[string]store.ModelP
 		entry.Calls += stat.Calls
 		entry.SuccessCalls += stat.SuccessCalls
 		entry.TotalTokens += stat.TotalTokens
-		entry.Cost += costForStat(stat, prices)
+		cost, complete, status := pricing.EvaluateCostSummaryForModelCandidatesWithServiceTier(
+			[]string{stat.BillingModel, stat.Model},
+			stat.ServiceTier,
+			pricing.ModelTokens{
+				PricingModel:            stat.PricingModel,
+				ContextThresholdTokens:  stat.ContextThresholdTokens,
+				InputTokens:             stat.InputTokens,
+				OutputTokens:            stat.OutputTokens,
+				ReasoningTokens:         stat.ReasoningTokens,
+				CachedTokens:            stat.CachedTokens,
+				CacheReadTokens:         stat.CacheReadTokens,
+				CacheCreationTokens:     stat.CacheCreationTokens,
+				LongInputTokens:         stat.LongInputTokens,
+				LongOutputTokens:        stat.LongOutputTokens,
+				LongCachedTokens:        stat.LongCachedTokens,
+				LongCacheReadTokens:     stat.LongCacheReadTokens,
+				LongCacheCreationTokens: stat.LongCacheCreationTokens,
+			},
+			prices,
+		)
+		if complete {
+			entry.Cost += cost
+			entry.completeCalls += stat.Calls
+		} else if status == pricing.CostStatusPartial {
+			entry.partialCalls += stat.Calls
+		} else if stat.Calls > 0 {
+			entry.unpricedCalls += stat.Calls
+		}
 	}
 	result := make([]aggregatedModelStat, 0, len(order))
 	for _, model := range order {
-		result = append(result, *grouped[model])
+		entry := grouped[model]
+		if entry.completeCalls == 0 && (entry.partialCalls > 0 || entry.unpricedCalls > 0) {
+			entry.PricingUnavailable = true
+			entry.PricingPartial = entry.partialCalls > 0
+		} else if entry.partialCalls > 0 || (entry.completeCalls > 0 && entry.unpricedCalls > 0) {
+			entry.PricingPartial = true
+		}
+		result = append(result, *entry)
 	}
 	sort.SliceStable(result, func(i, j int) bool {
 		return result[i].Calls > result[j].Calls
@@ -873,7 +973,7 @@ func aggregateModelStats(stats []store.ModelStat, prices map[string]store.ModelP
 }
 
 func costForStat(stat store.ModelStat, prices map[string]store.ModelPrice) float64 {
-	return pricing.CostForModelCandidatesWithServiceTier([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
+	cost, complete, _ := pricing.EvaluateCostSummaryForModelCandidatesWithServiceTier([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
 		PricingModel:            stat.PricingModel,
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
@@ -888,10 +988,14 @@ func costForStat(stat store.ModelStat, prices map[string]store.ModelPrice) float
 		LongCacheReadTokens:     stat.LongCacheReadTokens,
 		LongCacheCreationTokens: stat.LongCacheCreationTokens,
 	}, prices)
+	if !complete {
+		return 0
+	}
+	return cost
 }
 
 func costForChannelStat(stat store.ChannelModelStat, prices map[string]store.ModelPrice) float64 {
-	return pricing.CostForModelCandidatesWithServiceTier([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
+	cost, complete, _ := pricing.EvaluateCostSummaryForModelCandidatesWithServiceTier([]string{stat.BillingModel, stat.Model}, stat.ServiceTier, pricing.ModelTokens{
 		PricingModel:            stat.PricingModel,
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
@@ -906,6 +1010,10 @@ func costForChannelStat(stat store.ChannelModelStat, prices map[string]store.Mod
 		LongCacheReadTokens:     stat.LongCacheReadTokens,
 		LongCacheCreationTokens: stat.LongCacheCreationTokens,
 	}, prices)
+	if !complete {
+		return 0
+	}
+	return cost
 }
 
 func rate(part, total int64) float64 {

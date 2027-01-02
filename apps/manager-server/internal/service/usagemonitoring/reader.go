@@ -57,6 +57,25 @@ func (r *Reader) AccountStats(ctx context.Context, filter store.AnalyticsFilter)
 	return rows, true
 }
 
+func (r *Reader) AccountStatsForPricing(ctx context.Context, filter store.AnalyticsFilter) ([]store.AccountModelStat, bool) {
+	if r == nil || r.store == nil {
+		return nil, false
+	}
+	if !monitoringrepo.SupportsEventProjectionFilter(filter) {
+		return nil, false
+	}
+	rows, state, available, err := r.store.UsageMonitoringAccountStatsForPricing(ctx, filter)
+	if err != nil {
+		r.logFallback(fmt.Sprintf("account daily pricing rollup query failed: %v", err))
+		return nil, false
+	}
+	if !available {
+		r.logFallback(fmt.Sprintf("account daily pricing rollup unavailable: schema_version=%d status=%s", state.SchemaVersion, state.Status))
+		return nil, false
+	}
+	return rows, true
+}
+
 func (r *Reader) AccountWindowStats(ctx context.Context, windows []store.AccountWindowUsageQuery) ([]store.AccountWindowModelStat, bool) {
 	if r == nil || r.store == nil {
 		return nil, false
@@ -87,6 +106,25 @@ func (r *Reader) APIKeyStats(ctx context.Context, filter store.AnalyticsFilter) 
 	}
 	if !available {
 		r.logFallback(fmt.Sprintf("api key daily rollup unavailable: schema_version=%d status=%s", state.SchemaVersion, state.Status))
+		return nil, false
+	}
+	return rows, true
+}
+
+func (r *Reader) APIKeyStatsForPricing(ctx context.Context, filter store.AnalyticsFilter) ([]store.APIKeyModelStat, bool) {
+	if r == nil || r.store == nil {
+		return nil, false
+	}
+	if !monitoringrepo.SupportsEventProjectionFilter(filter) {
+		return nil, false
+	}
+	rows, state, available, err := r.store.UsageMonitoringAPIKeyStatsForPricing(ctx, filter)
+	if err != nil {
+		r.logFallback(fmt.Sprintf("api key daily pricing rollup query failed: %v", err))
+		return nil, false
+	}
+	if !available {
+		r.logFallback(fmt.Sprintf("api key daily pricing rollup unavailable: schema_version=%d status=%s", state.SchemaVersion, state.Status))
 		return nil, false
 	}
 	return rows, true
@@ -163,6 +201,25 @@ func (r *Reader) ModelStats(ctx context.Context, filter store.AnalyticsFilter) (
 	}
 	if !available {
 		r.logFallback(fmt.Sprintf("event projection model stats unavailable: schema_version=%d status=%s", state.SchemaVersion, state.Status))
+		return nil, false
+	}
+	return rows, true
+}
+
+func (r *Reader) ModelStatsForPricing(ctx context.Context, filter store.AnalyticsFilter) ([]store.ModelStat, bool) {
+	if r == nil || r.store == nil {
+		return nil, false
+	}
+	if !monitoringrepo.SupportsEventProjectionFilter(filter) {
+		return nil, false
+	}
+	rows, state, available, err := r.store.UsageMonitoringModelStatsForPricing(ctx, filter)
+	if err != nil {
+		r.logFallback(fmt.Sprintf("event projection pricing model stats query failed: %v", err))
+		return nil, false
+	}
+	if !available {
+		r.logFallback(fmt.Sprintf("event projection pricing model stats unavailable: schema_version=%d status=%s", state.SchemaVersion, state.Status))
 		return nil, false
 	}
 	return rows, true

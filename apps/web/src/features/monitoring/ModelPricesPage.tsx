@@ -56,6 +56,7 @@ import {
   createPriceDraft,
   filterModelPriceRows,
   formatContextThreshold,
+  formatConfiguredPriceUnit,
   formatPriceUnit,
   formatServiceTierRule,
   getModelPriceCandidateIdentity,
@@ -1263,11 +1264,36 @@ export function ModelPricesPage() {
                         </div>
                       </td>
                       <td>{row.calls}</td>
-                      <td>{formatPriceUnit(row.price?.prompt)}</td>
-                      <td>{formatPriceUnit(row.price?.completion)}</td>
-                      <td>{formatPriceUnit(row.price?.cache)}</td>
-                      <td>{formatPriceUnit(row.price?.cacheRead)}</td>
-                      <td>{formatPriceUnit(row.price?.cacheCreation)}</td>
+                      <td>
+                        {row.price
+                          ? formatConfiguredPriceUnit(row.price.prompt, row.price.promptConfigured)
+                          : '--'}
+                      </td>
+                      <td>
+                        {row.price
+                          ? formatConfiguredPriceUnit(
+                              row.price.completion,
+                              row.price.completionConfigured
+                            )
+                          : '--'}
+                      </td>
+                      <td>{row.price ? formatConfiguredPriceUnit(row.price.cache) : '--'}</td>
+                      <td>
+                        {row.price
+                          ? formatConfiguredPriceUnit(
+                              row.price.cacheRead,
+                              row.price.cacheReadConfigured
+                            )
+                          : '--'}
+                      </td>
+                      <td>
+                        {row.price
+                          ? formatConfiguredPriceUnit(
+                              row.price.cacheCreation,
+                              row.price.cacheCreationConfigured
+                            )
+                          : '--'}
+                      </td>
                       <td className={styles.tierCell}>
                         {contextTiers.length > 0 || serviceTiers.length > 0 ? (
                           <div className={styles.tierList}>

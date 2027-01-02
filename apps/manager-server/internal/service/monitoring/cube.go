@@ -561,6 +561,7 @@ func encodeCubeRows(
 	pricedRows := make([]cubeSourceEvaluatedRow, len(sourceRows))
 	var totalRequests int64
 	var pricedRequests int64
+	var partialCardMatched bool
 	for i, row := range sourceRows {
 		if err := ctx.Err(); err != nil {
 			return encodedCubePayload{}, err
@@ -568,7 +569,7 @@ func encodeCubeRows(
 		costUSD := 0.0
 		var pricedCalls int64
 		if !pricingUnavailableBySnapshot {
-			cost, matched := pricing.CostForModelCandidatesWithServiceTierMatched(
+			evalCost, complete, status := pricing.EvaluateCostSummaryForModelCandidatesWithServiceTier(
 				[]string{row.BillingModel, row.AnalyticsModel},
 				row.ServiceTier,
 				pricing.ModelTokens{
@@ -588,9 +589,14 @@ func encodeCubeRows(
 				},
 				prices,
 			)
-			if matched {
-				costUSD = cost
+			if complete {
+				costUSD = evalCost
 				pricedCalls = row.Calls
+			} else if status == pricing.CostStatusPartial {
+				// Keep costUSD and pricedCalls strictly paired on completely priced
+				// rows so unit-cost ratios (costUSD / pricedCalls) are never inflated,
+				// while recording partial_model_prices for coverage reporting.
+				partialCardMatched = true
 			}
 		}
 		totalRequests += row.Calls
@@ -603,7 +609,7 @@ func encodeCubeRows(
 		}
 	}
 
-	pricingInfo := buildCubePricingInfo(totalRequests, pricedRequests, historicalBandingPartial, pricingUnavailableBySnapshot)
+	pricingInfo := buildCubePricingInfo(totalRequests, pricedRequests, historicalBandingPartial, pricingUnavailableBySnapshot, partialCardMatched)
 
 	if summaryOnly {
 		bucketSummary, totals, err := summarizeCubeForGranularity(ctx, pricedRows, granularity, loc, maxRows)
@@ -1102,7 +1108,8 @@ func resolveCubeComparisonWindow(fromMS, toMS int64, compareMode string, loc *ti
 	}
 }
 
-func buildCubePricingInfo(totalRequests, pricedRequests int64, historicalBandingPartial, snapshotUnavailable bool) AnalyticsCubePricing {
+func buildCubePricingInfo(totalRequests, pricedRequests int64, historicalBandingPartial, snapshotUnavailable bool, partialCardMatched ...bool) AnalyticsCubePricing {
+	hasPartialCard := len(partialCardMatched) > 0 && partialCardMatched[0]
 	info := AnalyticsCubePricing{
 		TotalRequests:            totalRequests,
 		PricedRequests:           pricedRequests,
@@ -1119,7 +1126,11 @@ func buildCubePricingInfo(totalRequests, pricedRequests int64, historicalBanding
 		info.DegradedReason = "pricing_coverage_incomplete"
 	case totalRequests > 0 && pricedRequests == 0:
 		info.PricingUnavailable = true
-		info.DegradedReason = "no_matching_model_prices"
+		if hasPartialCard {
+			info.DegradedReason = "partial_model_prices"
+		} else {
+			info.DegradedReason = "no_matching_model_prices"
+		}
 	case pricedRequests > 0 && pricedRequests < totalRequests:
 		info.DegradedReason = "partial_model_prices"
 	case historicalBandingPartial:
