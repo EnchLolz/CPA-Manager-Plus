@@ -12,6 +12,7 @@ export {
 } from './quotaConfigs';
 export type { QuotaConfig } from './quotaConfigs';
 export {
+  invalidateGenericQuotaRefresh,
   refreshGenericPluginQuota,
   refreshQuotaWithConfig,
   type QuotaRefreshResult,

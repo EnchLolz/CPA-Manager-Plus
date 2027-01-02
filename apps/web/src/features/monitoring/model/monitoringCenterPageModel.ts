@@ -61,13 +61,19 @@ import {
   formatGenericQuotaMetricValue,
   formatKimiResetHint,
   formatQuotaResetTime,
+  isValidGenericQuotaFraction,
   resolveAbsoluteQuotaReset,
   findCodexProviderWindowMatch,
   resolveCodexUsageQuotaScope,
   resolveGenericQuotaPlanType,
   sanitizeQuotaDescription,
 } from '@/utils/quota';
-import { getCredentialScopedQuotaState } from '@/utils/quota/credentialScope';
+import {
+  doesGenericQuotaStateMatchBinding,
+  getCredentialScopedQuotaState,
+  getScopedGenericQuotaState,
+  resolveGenericQuotaBinding,
+} from '@/utils/quota/credentialScope';
 import {
   buildObservedCodexQuotaFromHeaderSnapshot,
   getHeaderSnapshotErrorCode,
@@ -1468,12 +1474,16 @@ const buildGenericAccountQuotaWindows = (
       explicitId: Boolean(groupId),
     });
     group.buckets.forEach((bucket) => {
-      if (typeof bucket.remainingFraction !== 'number' || !Number.isFinite(bucket.remainingFraction)) {
+      if (!isValidGenericQuotaFraction(bucket.remainingFraction)) {
         return;
       }
       const remainingPercent = Math.max(0, Math.min(100, bucket.remainingFraction * 100));
       const reset = resolveAbsoluteQuotaReset(bucket.resetTime);
-      const adjustedResetAtMs = adjustQuotaResetAtMs(reset.resetAtMs, quota.serverTimeOffsetMs);
+      const effectiveOffsetMs =
+        bucket.serverTimeOffsetMs !== undefined
+          ? bucket.serverTimeOffsetMs
+          : quota.serverTimeOffsetMs;
+      const adjustedResetAtMs = adjustQuotaResetAtMs(reset.resetAtMs, effectiveOffsetMs);
       const resetLabel =
         adjustedResetAtMs !== null
           ? formatQuotaResetTime(adjustedResetAtMs)
@@ -1492,6 +1502,12 @@ const buildGenericAccountQuotaWindows = (
           : bucketLabel;
       const rawDescription = bucket.description?.trim() ?? '';
       const usageLabel = sanitizeQuotaDescription(bucket.description) ?? null;
+      const bucketObservedAtMs =
+        typeof bucket.observedAtMs === 'number' && Number.isFinite(bucket.observedAtMs)
+          ? Math.trunc(bucket.observedAtMs)
+          : typeof quota.fetchedAtMs === 'number' && Number.isFinite(quota.fetchedAtMs)
+            ? Math.trunc(quota.fetchedAtMs)
+            : null;
       pending.push({
         baseId: `generic:bucket:${groupSegment}:${bucketSegment}`,
         discriminator: JSON.stringify([
@@ -1506,6 +1522,7 @@ const buildGenericAccountQuotaWindows = (
           remainingPercent,
           resetLabel,
           resetAtMs: adjustedResetAtMs,
+          ...(bucketObservedAtMs !== null ? { observedAtMs: bucketObservedAtMs } : {}),
           usageLabel,
         },
       });
@@ -1532,6 +1549,11 @@ const buildGenericAccountQuotaWindows = (
         remainingPercent: null,
         resetLabel: '-',
         resetAtMs: null,
+        ...(typeof metric.observedAtMs === 'number' && Number.isFinite(metric.observedAtMs)
+          ? { observedAtMs: Math.trunc(metric.observedAtMs) }
+          : typeof quota.fetchedAtMs === 'number' && Number.isFinite(quota.fetchedAtMs)
+            ? { observedAtMs: Math.trunc(quota.fetchedAtMs) }
+            : {}),
         usageLabel: formatGenericQuotaMetricValue(metric),
       },
     });
@@ -1759,6 +1781,10 @@ export const buildAccountQuotaEntryFromProviderState = (
     }
     case 'generic': {
       const quota = state as GenericQuotaState;
+      const binding = resolveGenericQuotaBinding(target.file);
+      if (!binding || !doesGenericQuotaStateMatchBinding(quota, binding)) {
+        return null;
+      }
       const planType = resolveGenericQuotaPlanType(quota.subscription) ?? target.planType;
       const planLabel = getPlanPresentation({
         provider: target.quotaProvider || target.provider,
@@ -1840,7 +1866,7 @@ export const buildCachedAccountQuotaEntry = (
       return buildAccountQuotaEntryFromProviderState(
         target,
         stores.genericQuota
-          ? getCredentialScopedQuotaState(stores.genericQuota, target.file)
+          ? getScopedGenericQuotaState(stores.genericQuota, target.file)
           : undefined,
         t
       );

@@ -1,6 +1,9 @@
 import type { AccountQuotaSnapshotWindow } from '@/services/api/usageService';
 import type { TFunction } from 'i18next';
-import { getCredentialScopedQuotaState } from '@/utils/quota/credentialScope';
+import {
+  getCredentialScopedQuotaState,
+  getScopedGenericQuotaState,
+} from '@/utils/quota/credentialScope';
 import type {
   AuthFileItem,
   ClaudeExtraUsage,
@@ -29,6 +32,7 @@ import {
   encodeGenericQuotaIdentitySegment,
   encodeGenericQuotaMetricUnit,
   formatGenericQuotaMetricValue,
+  isValidGenericQuotaFraction,
   resolveGenericQuotaPlanType,
   sanitizeQuotaDescription,
 } from '@/utils/quota/genericQuota';
@@ -89,6 +93,7 @@ export interface AccountQuotaDisplayWindow {
   modelScope?: QuotaModelScope;
   providerWindowAliases?: string[];
   ambiguousIdentity?: boolean;
+  unmappableIdentity?: boolean;
   stale?: boolean;
   availability?: string;
 }
@@ -1010,6 +1015,7 @@ export const buildGenericQuotaDisplayWindows = (
   interface PendingWindow {
     baseKey: string;
     discriminator: string;
+    unmappableIdentity: boolean;
     build: (key: string) => AccountQuotaDisplayWindow;
   }
   const pending: PendingWindow[] = [];
@@ -1025,22 +1031,30 @@ export const buildGenericQuotaDisplayWindows = (
 
     group.buckets.forEach((bucket) => {
       const rawFraction = bucket.remainingFraction;
-      if (typeof rawFraction !== 'number' || !Number.isFinite(rawFraction)) return;
+      if (!isValidGenericQuotaFraction(rawFraction)) return;
 
       const remainingPercent = clampDisplayPercent(rawFraction * 100);
       const usedPercent = clampDisplayPercent(100 - remainingPercent);
       const bucketId = bucket.id?.trim() ?? '';
       const bucketWindow = bucket.window.trim();
+      const bucketUnmappable =
+        bucket.stableIdentity === false || (!bucketId && !bucketWindow);
       const bucketSegment = encodeGenericQuotaIdentitySegment(
         bucketId || bucketWindow,
         'default',
         { explicitId: Boolean(bucketId) }
       );
-      const baseKey = `generic:bucket:${groupSegment}:${bucketSegment}`;
+      const baseKey = bucketUnmappable
+        ? `generic:unmappable:bucket:${groupSegment}:${bucketSegment}`
+        : `generic:bucket:${groupSegment}:${bucketSegment}`;
       const label =
         bucketWindow || groupDisplayName || options.t?.('accounts.col_quota') || 'Quota';
       const reset = resolveAbsoluteQuotaReset(bucket.resetTime);
-      const adjustedResetAtMs = adjustQuotaResetAtMs(reset.resetAtMs, state.serverTimeOffsetMs);
+      const effectiveOffsetMs =
+        bucket.serverTimeOffsetMs !== undefined
+          ? bucket.serverTimeOffsetMs
+          : state.serverTimeOffsetMs;
+      const adjustedResetAtMs = adjustQuotaResetAtMs(reset.resetAtMs, effectiveOffsetMs);
       const resetLabel =
         adjustedResetAtMs !== null
           ? formatQuotaResetTime(adjustedResetAtMs, { locale: options.locale })
@@ -1058,6 +1072,10 @@ export const buildGenericQuotaDisplayWindows = (
         }) ?? undefined;
       const rawDescription = bucket.description?.trim() ?? '';
       const description = sanitizeQuotaDescription(bucket.description);
+      const bucketObservedAtMs =
+        typeof bucket.observedAtMs === 'number' && Number.isFinite(bucket.observedAtMs)
+          ? Math.trunc(bucket.observedAtMs)
+          : observedAtMs;
       const discriminator = JSON.stringify([
         groupDisplayName,
         bucketWindow,
@@ -1069,6 +1087,7 @@ export const buildGenericQuotaDisplayWindows = (
       pending.push({
         baseKey,
         discriminator,
+        unmappableIdentity: bucketUnmappable,
         build: (key) =>
           buildAccountQuotaDisplayWindow({
             key,
@@ -1085,7 +1104,7 @@ export const buildGenericQuotaDisplayWindows = (
             planType,
             source: 'generic',
             observationSource: 'api_query',
-            observedAtMs,
+            observedAtMs: bucketObservedAtMs,
             windowMode: adjustedResetAtMs !== null && hasFixedWindowDuration ? 'fixed' : 'unknown',
             modelScope: groupDisplayName
               ? { kind: 'family', key: groupDisplayName, complete: true }
@@ -1098,15 +1117,22 @@ export const buildGenericQuotaDisplayWindows = (
 
   state.summary.forEach((metric) => {
     if (typeof metric.value !== 'number' || !Number.isFinite(metric.value)) return;
+    const metricUnmappable = metric.stableIdentity === false;
     const metricKeySegment = encodeGenericQuotaIdentitySegment(
       metric.key || metric.label,
       'default'
     );
-    const baseKey = `generic:summary:${metricKeySegment}`;
+    const baseKey = metricUnmappable
+      ? `generic:unmappable:summary:${metricKeySegment}`
+      : `generic:summary:${metricKeySegment}`;
     const label =
       metric.label?.trim() || metric.key?.trim() || options.t?.('accounts.col_quota') || 'Quota';
     const amountLabel = formatGenericQuotaMetricValue(metric, options.locale);
     const quotaUnit = encodeGenericQuotaMetricUnit(metric) ?? '';
+    const metricObservedAtMs =
+      typeof metric.observedAtMs === 'number' && Number.isFinite(metric.observedAtMs)
+        ? Math.trunc(metric.observedAtMs)
+        : observedAtMs;
     const discriminator = JSON.stringify([
       label,
       metric.unit?.trim() ?? '',
@@ -1118,6 +1144,7 @@ export const buildGenericQuotaDisplayWindows = (
     pending.push({
       baseKey,
       discriminator,
+      unmappableIdentity: metricUnmappable,
       build: (key) =>
         buildAccountQuotaDisplayWindow({
           key,
@@ -1134,7 +1161,7 @@ export const buildGenericQuotaDisplayWindows = (
           planType,
           source: 'generic',
           observationSource: 'api_query',
-          observedAtMs,
+          observedAtMs: metricObservedAtMs,
           windowMode: 'non_window',
           modelScope: { kind: 'feature', key: label, complete: true },
           nowMs: options.nowMs,
@@ -1153,9 +1180,13 @@ export const buildGenericQuotaDisplayWindows = (
   );
   return pending.map((item, index) => {
     const window = item.build(assignedKeys[index]);
-    return (baseKeyCounts.get(item.baseKey) ?? 0) > 1
-      ? { ...window, ambiguousIdentity: true }
-      : window;
+    const isAmbiguous = !item.unmappableIdentity && (baseKeyCounts.get(item.baseKey) ?? 0) > 1;
+    if (!isAmbiguous && !item.unmappableIdentity) return window;
+    return {
+      ...window,
+      ...(isAmbiguous ? { ambiguousIdentity: true } : {}),
+      ...(item.unmappableIdentity ? { unmappableIdentity: true } : {}),
+    };
   });
 };
 
@@ -1209,7 +1240,7 @@ export const buildAccountQuotaDisplayWindows = (
   }
 
   const genericQuota = options.stores.genericQuota
-    ? getCredentialScopedQuotaState(options.stores.genericQuota, row.raw)
+    ? getScopedGenericQuotaState(options.stores.genericQuota, row.raw)
     : undefined;
   if (genericQuota && genericQuota.status !== 'idle') {
     const windows = buildGenericQuotaDisplayWindows(genericQuota, {

@@ -32,6 +32,7 @@ import type {
   AuthFileItem,
   CodexQuotaState,
   CodexRateLimitResetCredit,
+  GenericQuotaState,
   OAuthModelAliasEntry,
 } from '@/types';
 import type {
@@ -26205,7 +26206,7 @@ describe('AccountsPage replacement flows', () => {
         pluginId: 'acme-quota',
         provider: 'acme-ai',
         subscription: { plan: 'team', tierName: 'Team', tierId: 'team-1' },
-        quotaInventoryObserved: true,
+        quotaInventoryObserved: false,
       });
       expect(vi.mocked(accountQuotaSnapshotApi.write)).toHaveBeenCalledWith(
         'http://manager.local:18317',
@@ -26216,7 +26217,7 @@ describe('AccountsPage replacement flows', () => {
             observation: expect.objectContaining({
               source: 'api_query',
               inventory_scope_key: 'generic-plugin:acme-quota',
-              inventory_mode: 'complete',
+              inventory_mode: 'partial',
             }),
             windows: expect.arrayContaining([
               expect.objectContaining({
@@ -26227,6 +26228,152 @@ describe('AccountsPage replacement flows', () => {
           }),
         ])
       );
+    });
+
+    it('preserves prior generic windows on subscription-only refresh without writing empty complete snapshots', async () => {
+      const pluginFile: AuthFileItem = {
+        name: 'acme-subonly.json',
+        type: 'acme-ai',
+        provider: 'acme-ai',
+        auth_index: 'auth-acme-subonly',
+        email: 'subonly@example.com',
+        supports_quota: true,
+        quota_provider: 'acme-ai',
+        quota_plugin_id: 'acme-quota',
+      };
+      const storeKey = getQuotaCredentialStoreKey(pluginFile);
+      mocks.files = [pluginFile];
+      mocks.panelFeatureAvailability.requestMonitoringAvailable = true;
+      mocks.quotaState.setGenericQuota.mockImplementation(
+        (
+          updater:
+            | Record<string, unknown>
+            | ((prev: Record<string, unknown>) => Record<string, unknown>)
+        ) => {
+          mocks.quotaState.genericQuota =
+            typeof updater === 'function' ? updater(mocks.quotaState.genericQuota) : updater;
+        }
+      );
+      mocks.fetchPluginQuota
+        .mockResolvedValueOnce({
+          subscription: { plan: 'free', tierName: 'Free' },
+          groups: [
+            {
+              displayName: 'Chat',
+              buckets: [{ window: 'weekly', remainingFraction: 0.6 }],
+            },
+          ],
+        })
+        .mockResolvedValueOnce({
+          subscription: { plan: 'pro', tierName: 'Pro' },
+        });
+
+      const renderer = await renderAccountsPage();
+      const pluginCard = findAccountCardByKey(renderer, getAuthFileSelectionKey(pluginFile));
+      const refreshButton = pluginCard.find(
+        (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.refresh_quota'
+      );
+
+      vi.mocked(accountQuotaSnapshotApi.write).mockClear();
+      await act(async () => {
+        await refreshButton.props.onClick();
+      });
+      const firstState = mocks.quotaState.genericQuota[storeKey] as GenericQuotaState | undefined;
+      const initialFetchedAtMs = firstState?.fetchedAtMs;
+      expect(vi.mocked(accountQuotaSnapshotApi.write)).toHaveBeenCalled();
+      for (const call of vi.mocked(accountQuotaSnapshotApi.write).mock.calls) {
+        for (const entry of call[2]) {
+          expect(entry.observation?.inventory_mode).toBe('partial');
+        }
+      }
+
+      vi.mocked(accountQuotaSnapshotApi.write).mockClear();
+      await act(async () => {
+        await refreshButton.props.onClick();
+      });
+
+      expect(vi.mocked(accountQuotaSnapshotApi.write)).not.toHaveBeenCalled();
+      const secondState = mocks.quotaState.genericQuota[storeKey] as GenericQuotaState | undefined;
+      expect(secondState).toMatchObject({
+        status: 'success',
+        pluginId: 'acme-quota',
+        subscription: { plan: 'pro', tierName: 'Pro', tierId: null },
+        fetchedAtMs: initialFetchedAtMs,
+        latestPersistableObservationAtMs: null,
+        quotaInventoryObserved: false,
+      });
+      expect(secondState?.groups[0]?.buckets[0]?.remainingFraction).toBe(0.6);
+    });
+
+    it('handles generic plugin refresh in Lite mode without writing Manager snapshots and blocks cross-plugin inheritance on failure', async () => {
+      const pluginFileA: AuthFileItem = {
+        name: 'acme-lite.json',
+        type: 'acme-ai',
+        provider: 'acme-ai',
+        auth_index: 'auth-acme-lite',
+        email: 'lite@example.com',
+        supports_quota: true,
+        quota_provider: 'acme-ai',
+        quota_plugin_id: 'plugin-a',
+      };
+      const pluginFileB: AuthFileItem = {
+        ...pluginFileA,
+        quota_plugin_id: 'plugin-b',
+      };
+      const storeKey = getQuotaCredentialStoreKey(pluginFileB);
+      mocks.files = [pluginFileB];
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: '',
+        requestMonitoringAvailable: false,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.quotaState.setGenericQuota.mockImplementation(
+        (
+          updater:
+            | Record<string, unknown>
+            | ((prev: Record<string, unknown>) => Record<string, unknown>)
+        ) => {
+          mocks.quotaState.genericQuota =
+            typeof updater === 'function' ? updater(mocks.quotaState.genericQuota) : updater;
+        }
+      );
+      // Seed cache with plugin-a's 60% quota
+      mocks.quotaState.genericQuota[storeKey] = {
+        authFileKey: storeKey,
+        authFileName: pluginFileA.name,
+        authIndex: pluginFileA.auth_index ?? null,
+        authFileIdentityVerified: true,
+        status: 'success',
+        pluginId: 'plugin-a',
+        provider: 'acme-ai',
+        subscription: { plan: 'pro', tierName: 'Pro-A', tierId: null },
+        summary: [],
+        groups: [{ displayName: 'Chat', buckets: [{ window: 'weekly', remainingFraction: 0.6 }] }],
+        fetchedAtMs: 1_774_000_000_000,
+      };
+      mocks.fetchPluginQuota.mockResolvedValueOnce({});
+
+      const renderer = await renderAccountsPage();
+      const pluginCard = findAccountCardByKey(renderer, getAuthFileSelectionKey(pluginFileB));
+      const refreshButton = pluginCard.find(
+        (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.refresh_quota'
+      );
+
+      await act(async () => {
+        await refreshButton.props.onClick();
+      });
+
+      expect(vi.mocked(accountQuotaSnapshotApi.write)).not.toHaveBeenCalled();
+      const finalState = mocks.quotaState.genericQuota[storeKey] as GenericQuotaState | undefined;
+      expect(finalState).toMatchObject({
+        status: 'error',
+        pluginId: 'plugin-b',
+        groups: [],
+        summary: [],
+        subscription: null,
+      });
+      expect(finalState?.fetchedAtMs).toBeUndefined();
     });
 
     it('renders persisted generic bucket description after page reload without live generic quota state', async () => {
@@ -26271,6 +26418,7 @@ describe('AccountsPage replacement flows', () => {
                 window_mode: 'unknown',
                 model_scope_kind: 'all',
                 source: 'api_query',
+                inventory_scope_key: 'generic-plugin:workbuddy-quota',
                 observed_at_ms: observedAtMs,
                 boundary_accuracy: 'unknown',
                 used_percent: 11.42,
@@ -26347,6 +26495,7 @@ describe('AccountsPage replacement flows', () => {
                 window_mode: 'unknown',
                 model_scope_kind: 'all',
                 source: 'api_query',
+                inventory_scope_key: 'generic-plugin:workbuddy-quota',
                 observed_at_ms: observedAtMs,
                 boundary_accuracy: 'unknown',
                 used_percent: 11.42,
@@ -26540,6 +26689,7 @@ describe('AccountsPage replacement flows', () => {
                 window_mode: 'unknown',
                 model_scope_kind: 'all',
                 source: 'api_query',
+                inventory_scope_key: 'generic-plugin:workbuddy-quota',
                 observed_at_ms: observedAtMs,
                 boundary_accuracy: 'unknown',
                 used_percent: 11.42,
