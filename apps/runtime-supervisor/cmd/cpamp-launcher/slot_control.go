@@ -27,7 +27,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/lifecycle"
+	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/plugindir"
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/update"
 )
 
@@ -1325,7 +1325,7 @@ func isPluginDirRollbackBlocked(store *SlotStore, baseVersion, rollbackTargetSlo
 		gatewayAuth = filepath.Join(runtimeRoot, "gateway", "auth")
 	}
 
-	usesGatewayDir, err := lifecycle.DestinationUsesGatewayPluginDir(destRoot, gatewayAuth)
+	usesGatewayDir, err := plugindir.DestinationUsesGatewayPluginDir(destRoot, gatewayAuth)
 	if err != nil {
 		return true
 	}
