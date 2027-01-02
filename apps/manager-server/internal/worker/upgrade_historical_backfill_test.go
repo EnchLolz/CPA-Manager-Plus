@@ -644,7 +644,7 @@ func TestUpgradeHistoricalBackfillConcurrentLiveInsertAndRollupOrdering(t *testi
 		UpdatedAtMS:          hotCutoff,
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	t.Cleanup(cancel)
 
 	accountWorker := NewAccountHistoryRollupWorker(st)
@@ -747,12 +747,15 @@ func TestUpgradeHistoricalBackfillConcurrentLiveInsertAndRollupOrdering(t *testi
 	if err := st.SQLDB().QueryRow(`select coalesce(max(id), 0) from usage_events`).Scan(&maxEventID); err != nil {
 		t.Fatalf("read max usage_events id: %v", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	// A worker that meets a locked database waits out SQLite's 5s busy timeout and
+	// then retries, so a busy host needs room for more than one such wait.
+	caughtUp := false
+	for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); {
 		var acctCP, metadataCP int64
 		_ = st.SQLDB().QueryRow(`select coalesce(last_event_id, 0) from usage_rollup_checkpoints where name = 'account_history'`).Scan(&acctCP)
 		_ = st.SQLDB().QueryRow(`select coalesce(coverage_event_id, 0) from usage_monitoring_rollup_state where rollup_name = 'metadata_v1'`).Scan(&metadataCP)
 		if acctCP >= maxEventID && metadataCP >= maxEventID {
+			caughtUp = true
 			break
 		}
 		accountWorker.Wake()
@@ -762,6 +765,9 @@ func TestUpgradeHistoricalBackfillConcurrentLiveInsertAndRollupOrdering(t *testi
 	cancel()
 	accountWorker.Wait()
 	pricingWorker.Wait()
+	if !caughtUp {
+		t.Fatalf("rollup workers did not catch up to event %d", maxEventID)
+	}
 
 	var totalEvents int64
 	if err := st.SQLDB().QueryRow(`select count(*) from usage_events`).Scan(&totalEvents); err != nil {
