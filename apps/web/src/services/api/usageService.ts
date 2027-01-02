@@ -1390,6 +1390,7 @@ export interface AccountQuotaSnapshotForecastSegment {
 }
 
 export interface AccountQuotaSnapshotWindow extends AccountQuotaSnapshotWindowInput {
+  inventory_scope_key?: string;
   stale: boolean;
   field_sources?: Record<string, { source: AccountQuotaSnapshotSource; observed_at_ms: number }>;
   logical_window_id?: number;

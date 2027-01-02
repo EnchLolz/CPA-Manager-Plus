@@ -11,6 +11,7 @@ import type {
   PluginListEntry,
   PluginListResponse,
 } from '@/types';
+import { registerGenericQuotaPluginCatalogReader } from '@/utils/quota/credentialScope';
 import { normalizeApiBase } from '@/utils/connection';
 import { getErrorMessage, isRecord } from '@/utils/helpers';
 import { decodePlainHtmlEntities } from '@/utils/plainHtmlEntities';
@@ -1153,6 +1154,7 @@ export function initPluginCatalogSubscriptions(): () => void {
   return cleanup;
 }
 
+registerGenericQuotaPluginCatalogReader(() => usePluginCatalogStore.getState());
 initPluginCatalogSubscriptions();
 
 if (import.meta.hot) {

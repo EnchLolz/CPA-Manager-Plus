@@ -186,11 +186,14 @@ function AccountQuotaPanel({
       })
     : null;
 
-  const buildQuotaInfoRows = (entry: AccountQuotaEntry) => {
+  const buildQuotaInfoRows = (entry: AccountQuotaEntry, windowObservedAtMs?: number | null) => {
     const fromUsageHeaders = entry.observedFromUsageHeaders === true;
-    const timestampMs = fromUsageHeaders
-      ? entry.observedAtMs
-      : (entry.fetchedAtMs ?? lastQuotaSyncMs);
+    const timestampMs =
+      typeof windowObservedAtMs === 'number' && Number.isFinite(windowObservedAtMs)
+        ? windowObservedAtMs
+        : fromUsageHeaders
+          ? entry.observedAtMs
+          : (entry.fetchedAtMs ?? lastQuotaSyncMs);
     const formattedTime =
       timestampMs && Number.isFinite(timestampMs)
         ? new Date(timestampMs).toLocaleString(locale)
@@ -212,8 +215,12 @@ function AccountQuotaPanel({
     ];
   };
 
-  const renderQuotaInfo = (entry: AccountQuotaEntry, windowLabel: string) => {
-    const rows = buildQuotaInfoRows(entry);
+  const renderQuotaInfo = (
+    entry: AccountQuotaEntry,
+    windowLabel: string,
+    windowObservedAtMs?: number | null
+  ) => {
+    const rows = buildQuotaInfoRows(entry, windowObservedAtMs);
 
     return (
       <span
@@ -255,7 +262,7 @@ function AccountQuotaPanel({
             <div className={styles.quotaWindowHeader}>
               <span className={styles.quotaWindowLabel}>
                 <span>{window.label}</span>
-                {renderQuotaInfo(entry, window.label)}
+                {renderQuotaInfo(entry, window.label, window.observedAtMs)}
               </span>
               <strong>{valueLabel}</strong>
             </div>

@@ -14,6 +14,7 @@ export type AccountQuotaWindow = {
   resetLabel: string;
   resetAtMs?: number | null;
   resetAccuracy?: QuotaResetAccuracy;
+  observedAtMs?: number | null;
   usageLabel: string | null;
   modelScope?: QuotaModelScope;
   providerWindowAliases?: string[];

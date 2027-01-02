@@ -7,6 +7,7 @@ import {
   resolveCodexPlanType,
   resolveCredentialQuotaCapability,
 } from '@/utils/quota';
+import { resolveGenericQuotaPluginInstanceRevision } from '@/utils/quota/credentialScope';
 import type { MonitoringAccountAuthState } from './accountOverviewState';
 import type { MonitoringAccountRow } from './hooks/useMonitoringData';
 
@@ -24,6 +25,7 @@ export type MonitoringAccountQuotaTarget = {
   credentialProvider?: string;
   pluginId?: string;
   quotaProvider?: string;
+  pluginInstanceRevision?: string;
   authIndex: string;
   authLabel: string;
   fileName: string;
@@ -132,9 +134,13 @@ export const buildMonitoringAccountQuotaTargetsByRowId = (
 
         const provider: MonitoringAccountQuotaProvider =
           capability.mode === 'native' ? capability.provider : 'generic';
+        const pluginInstanceRevision =
+          capability.mode === 'plugin'
+            ? resolveGenericQuotaPluginInstanceRevision(capability.pluginId)
+            : undefined;
         const dedupeKey =
           capability.mode === 'plugin'
-            ? `generic::${capability.pluginId}::${authIndex}::${file.name}`
+            ? `generic::${capability.pluginId}::${capability.quotaProvider}::${pluginInstanceRevision ?? ''}::${authIndex}::${file.name}`
             : `${provider}::${authIndex}::${file.name}`;
         if (bucket.has(dedupeKey)) return;
 
@@ -146,6 +152,7 @@ export const buildMonitoringAccountQuotaTargetsByRowId = (
                 credentialProvider: capability.provider,
                 pluginId: capability.pluginId,
                 quotaProvider: capability.quotaProvider,
+                ...(pluginInstanceRevision ? { pluginInstanceRevision } : {}),
               }
             : {}),
           authIndex,

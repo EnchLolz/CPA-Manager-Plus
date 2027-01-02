@@ -45,6 +45,10 @@ type AccountQuotaObservationWrite struct {
 	// entry. They are intentionally not part of the database schema.
 	ResponseIndex         int
 	InsertedSnapshotCount int
+	// LegacyObservationHash optionally holds the pre-downgrade complete observation
+	// hash so exact replays of pre-upgrade legacy generic complete writes deduplicate
+	// against existing observation rows without weakening native or delta dedup.
+	LegacyObservationHash string
 }
 
 type AccountQuotaCycle struct {

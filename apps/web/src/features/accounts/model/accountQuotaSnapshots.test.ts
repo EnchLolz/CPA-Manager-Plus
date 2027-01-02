@@ -3382,7 +3382,7 @@ describe('account quota snapshots', () => {
     expect(writeEntry.observation).toMatchObject({
       source: 'api_query',
       inventory_scope_key: 'generic-plugin:acme-quota',
-      inventory_mode: 'complete',
+      inventory_mode: 'partial',
     });
     expect(writeEntry.windows).toHaveLength(2);
     expect(writeEntry.windows[0]).toMatchObject({
