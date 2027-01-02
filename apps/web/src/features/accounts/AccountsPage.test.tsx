@@ -28724,6 +28724,7 @@ describe('AccountsPage replacement flows', () => {
             windows: [
               {
                 provider_window_id: 'generic:bucket:Main:daily',
+                inventory_scope_key: 'generic-plugin:wb-plugin',
                 window_kind: 'daily',
                 window_mode: 'fixed',
                 model_scope_kind: 'family',
@@ -28742,6 +28743,7 @@ describe('AccountsPage replacement flows', () => {
               },
               {
                 provider_window_id: 'generic:bucket:Legacy:weekly',
+                inventory_scope_key: 'generic-plugin:wb-plugin',
                 window_kind: 'weekly',
                 window_mode: 'fixed',
                 model_scope_kind: 'family',
