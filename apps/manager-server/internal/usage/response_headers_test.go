@@ -535,3 +535,275 @@ func TestClaudeRawHeadersRejectRepeatedJSONKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexActiveLimitHeaderConflictAndMergeSemantics(t *testing.T) {
+	base := time.Unix(1_780_000_000, 0)
+
+	t.Run("consistent_case_insensitive_values_accepted", func(t *testing.T) {
+		got := ParseResponseHeaderMetadata(map[string]any{
+			"X-Codex-Active-Limit": []any{"imagegen_premium", "IMAGEGEN_PREMIUM"},
+		}, base)
+		if got == nil || got.Quota == nil || !IsCodexImageGenActiveLimit(got.Quota.ActiveLimit) {
+			t.Fatalf("expected unambiguous imagegen_premium, got %+v", got)
+		}
+	})
+
+	t.Run("conflicting_multi_value_and_case_keys_cleared", func(t *testing.T) {
+		for name, headers := range map[string]map[string]any{
+			"multi_value_array": {
+				"X-Codex-Active-Limit":         []any{"imagegen_premium", "premium"},
+				"X-Codex-Primary-Used-Percent": []any{"100"},
+			},
+			"case_split_keys": {
+				"X-Codex-Active-Limit":         []any{"imagegen_premium"},
+				"x-codex-active-limit":         []any{"premium"},
+				"X-Codex-Primary-Used-Percent": []any{"100"},
+			},
+			"empty_mixed_with_value": {
+				"X-Codex-Active-Limit":         []any{"", "imagegen_premium"},
+				"X-Codex-Primary-Used-Percent": []any{"100"},
+			},
+			"control_char_value": {
+				"X-Codex-Active-Limit":         []any{"imagegen_premium\r\n"},
+				"X-Codex-Primary-Used-Percent": []any{"100"},
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				got := ParseResponseHeaderMetadata(headers, base)
+				if got == nil || got.Quota == nil {
+					t.Fatalf("expected sibling quota field preserved, got %+v", got)
+				}
+				if got.Quota.ActiveLimit != "" {
+					t.Fatalf("conflicting/malformed active_limit must be cleared, got %q", got.Quota.ActiveLimit)
+				}
+			})
+		}
+	})
+
+	t.Run("raw_json_duplicate_active_limit_key_cleared_and_flagged", func(t *testing.T) {
+		raw := `{"timestamp":"2026-11-13T04:20:00Z","provider":"codex","response_headers":{"x-codex-active-limit":"premium","x-codex-active-limit":"imagegen_premium","x-codex-primary-used-percent":["100"]}}`
+		event, err := NormalizeRaw([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if event.ResponseMetadata == nil || event.ResponseMetadata.Quota == nil {
+			t.Fatalf("sibling quota metadata missing: %+v", event.ResponseMetadata)
+		}
+		if event.ResponseMetadata.Quota.ActiveLimit != "" {
+			t.Fatalf("duplicate raw active_limit was trusted: %q", event.ResponseMetadata.Quota.ActiveLimit)
+		}
+		if limit, conflict := CodexActiveLimitFromRawJSON(raw); limit != "" || !conflict {
+			t.Fatalf("CodexActiveLimitFromRawJSON = (%q, %v), want (\"\", true)", limit, conflict)
+		}
+	})
+
+	t.Run("record_three_source_conflict_does_not_revive_active_limit", func(t *testing.T) {
+		got := ResponseHeaderMetadataFromRecord(map[string]any{
+			"response_metadata": map[string]any{
+				"quota": map[string]any{"active_limit": "premium", "used_percent": 100},
+			},
+			"raw_json": `{"response_headers":{"X-Codex-Active-Limit":["imagegen_premium"]}}`,
+			"response_headers": map[string]any{
+				"X-Codex-Active-Limit": []any{"imagegen_premium"},
+			},
+		}, base)
+		if got == nil || got.Quota == nil {
+			t.Fatalf("expected quota metadata, got %+v", got)
+		}
+		if got.Quota.ActiveLimit != "" {
+			t.Fatalf("three-source conflict revived active_limit = %q, want empty", got.Quota.ActiveLimit)
+		}
+	})
+
+	t.Run("record_missing_stored_active_limit_enriched_from_raw_json", func(t *testing.T) {
+		got := ResponseHeaderMetadataFromRecord(map[string]any{
+			"response_metadata": map[string]any{
+				"quota": map[string]any{"used_percent": 100},
+			},
+			"raw_json": `{"response_headers":{"X-Codex-Active-Limit":["imagegen_premium"]}}`,
+		}, base)
+		if got == nil || got.Quota == nil || got.Quota.ActiveLimit != "imagegen_premium" {
+			t.Fatalf("expected active_limit enriched from raw_json, got %+v", got)
+		}
+	})
+
+	t.Run("metadata_json_conflict_and_malformed_detection", func(t *testing.T) {
+		if limit, conflict := CodexActiveLimitFromMetadataJSON(`{"quota":{"active_limit":"imagegen_premium"}}`); limit != "imagegen_premium" || conflict {
+			t.Fatalf("valid metadata JSON = (%q, %v)", limit, conflict)
+		}
+		if limit, conflict := CodexActiveLimitFromMetadataJSON(`{}`); limit != "" || conflict {
+			t.Fatalf("empty object metadata JSON = (%q, %v)", limit, conflict)
+		}
+		for _, bad := range []string{
+			`{"quota":{"active_limit":`,
+			`{"quota":{"active_limit":123}}`,
+			`{"quota":{"active_limit":null}}`,
+			`{"quota":{"active_limit":"imagegen_premium","active_limit_conflict":null}}`,
+			`{"quota":{"active_limit":"","active_limit":"imagegen_premium"}}`,
+			`{"quota":{"active_limit":"premium","active_limit":"imagegen_premium"}}`,
+		} {
+			if limit, conflict := CodexActiveLimitFromMetadataJSON(bad); limit != "" || !conflict {
+				t.Fatalf("bad metadata JSON %s = (%q, %v), want (\"\", true)", bad, limit, conflict)
+			}
+		}
+	})
+
+	t.Run("singleton_non_string_headers_are_rejected_and_veto_stored_image_limit", func(t *testing.T) {
+		for name, badVal := range map[string]any{
+			"null":        nil,
+			"bool":        true,
+			"number":      123,
+			"object":      map[string]any{"pool": "imagegen_premium"},
+			"empty_array": []any{},
+		} {
+			t.Run(name, func(t *testing.T) {
+				got := ResponseHeaderMetadataFromRecord(map[string]any{
+					"response_metadata": map[string]any{
+						"quota": map[string]any{"active_limit": "imagegen_premium", "used_percent": 100},
+					},
+					"response_headers": map[string]any{
+						"X-Codex-Active-Limit": badVal,
+					},
+				}, base)
+				if got == nil || got.Quota == nil {
+					t.Fatalf("expected sibling quota metadata preserved, got %+v", got)
+				}
+				if got.Quota.ActiveLimit != "" {
+					t.Fatalf("malformed singleton header %s failed to veto stored active_limit: %q", name, got.Quota.ActiveLimit)
+				}
+			})
+		}
+	})
+
+	t.Run("string_form_response_metadata_supports_image_and_vetoes_conflict", func(t *testing.T) {
+		positive := ResponseHeaderMetadataFromRecord(map[string]any{
+			"response_metadata": `{"quota":{"active_limit":"imagegen_premium","used_percent":100}}`,
+		}, base)
+		if positive == nil || positive.Quota == nil || positive.Quota.ActiveLimit != "imagegen_premium" {
+			t.Fatalf("string-form response_metadata failed to supply imagegen_premium: %+v", positive)
+		}
+
+		conflicting := ResponseHeaderMetadataFromRecord(map[string]any{
+			"response_metadata": `{"quota":{"active_limit":"premium","used_percent":100}}`,
+			"response_headers": map[string]any{
+				"X-Codex-Active-Limit": []any{"imagegen_premium"},
+			},
+		}, base)
+		if conflicting == nil || conflicting.Quota == nil {
+			t.Fatalf("expected sibling quota metadata preserved, got %+v", conflicting)
+		}
+		if conflicting.Quota.ActiveLimit != "" {
+			t.Fatalf("string-form premium metadata failed to veto conflicting raw image header: %q", conflicting.Quota.ActiveLimit)
+		}
+	})
+
+	t.Run("duplicate_response_headers_container_without_active_limit_in_last_still_conflicts", func(t *testing.T) {
+		raw := `{"timestamp":"2026-11-13T04:20:00Z","provider":"codex","response_metadata":{"quota":{"active_limit":"imagegen_premium"}},"response_headers":{"X-Codex-Active-Limit":"premium"},"response_headers":{"X-Codex-Primary-Used-Percent":["100"]}}`
+		ev, err := NormalizeRaw([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.ResponseMetadata == nil || ev.ResponseMetadata.Quota == nil || !ev.ResponseMetadata.Quota.ActiveLimitConflict || ev.ResponseMetadata.Quota.ActiveLimit != "" {
+			t.Fatalf("duplicate container conflict not preserved on ResponseMetadata: %+v", ev.ResponseMetadata)
+		}
+		if limit, conflict := CodexActiveLimitFromMetadataJSON(ev.ResponseMetadataJSON); limit != "" || !conflict {
+			t.Fatalf("CodexActiveLimitFromMetadataJSON(ev.ResponseMetadataJSON) = (%q, %v), want (\"\", true)", limit, conflict)
+		}
+	})
+
+	t.Run("present_null_response_headers_matches_first_precedence", func(t *testing.T) {
+		raw := `{"response_headers":null,"headers":{"X-Codex-Active-Limit":["imagegen_premium"]}}`
+		if limit, conflict := CodexActiveLimitFromRawJSON(raw); limit != "" || conflict {
+			t.Fatalf("present null response_headers fell through to headers alias: (%q, %v)", limit, conflict)
+		}
+	})
+
+	t.Run("conflicting_secondary_alias_vetoes_primary_imagegen", func(t *testing.T) {
+		for name, raw := range map[string]string{
+			"response_headers_vs_responseHeaders": `{"response_headers":{"X-Codex-Active-Limit":["imagegen_premium"]},"responseHeaders":{"X-Codex-Active-Limit":["premium"]}}`,
+			"response_metadata_vs_responseMetadata": `{"response_metadata":{"quota":{"active_limit":"imagegen_premium"}},"responseMetadata":{"quota":{"active_limit":"premium"}}}`,
+			"raw_json_vs_rawJson": `{"raw_json":"{\"response_headers\":{\"X-Codex-Active-Limit\":[\"imagegen_premium\"]}}","rawJson":"{\"response_headers\":{\"X-Codex-Active-Limit\":[\"premium\"]}}"}`,
+			"null_primary_header_with_secondary_premium_vetoes_stored_imagegen": `{"response_metadata":{"quota":{"active_limit":"imagegen_premium"}},"response_headers":null,"headers":{"X-Codex-Active-Limit":["premium"]}}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				if limit, conflict := CodexActiveLimitFromRawJSON(raw); limit != "" || !conflict {
+					t.Fatalf("alias conflict %s = (%q, %v), want (\"\", true)", name, limit, conflict)
+				}
+			})
+		}
+	})
+
+	t.Run("merge_preserves_existing_active_limit_idempotently", func(t *testing.T) {
+		existing := &ResponseHeaderMetadata{
+			Quota: &HeaderQuotaMetadata{ActiveLimit: "premium", UsedPercent: float64Pointer(100)},
+		}
+		overlay := &ResponseHeaderMetadata{
+			Quota: &HeaderQuotaMetadata{ActiveLimit: "imagegen_premium"},
+		}
+		pass1 := MergeResponseHeaderMetadata(existing, overlay)
+		pass2 := MergeResponseHeaderMetadata(pass1, overlay)
+		if pass1 == nil || pass1.Quota == nil || pass1.Quota.ActiveLimit != "premium" {
+			t.Fatalf("pass1 active_limit = %+v, want premium", pass1)
+		}
+		if pass2 == nil || pass2.Quota == nil || pass2.Quota.ActiveLimit != "premium" {
+			t.Fatalf("pass2 active_limit = %+v, want premium (idempotent)", pass2)
+		}
+	})
+
+	t.Run("duplicate_response_metadata_preserves_string_form_sibling_diagnostics", func(t *testing.T) {
+		raw := `{"timestamp":"2026-11-13T04:20:00Z","provider":"codex","response_metadata":{"quota":{"active_limit":"premium"}},"response_metadata":"{\"errors\":{\"retry_after_recover_at_ms\":1794542400000},\"trace\":{\"request_id\":\"req-keep\"}}"}`
+		ev, err := NormalizeRaw([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.ResponseMetadata == nil || ev.ResponseMetadata.Errors == nil || ev.ResponseMetadata.Errors.RetryAfterRecoverAtMS != 1794542400000 {
+			t.Fatalf("sibling retry_after_recover_at_ms lost on duplicate response_metadata conflict: %+v", ev.ResponseMetadata)
+		}
+		if ev.ResponseMetadata.Trace == nil || ev.ResponseMetadata.Trace.RequestID != "req-keep" {
+			t.Fatalf("sibling trace lost on duplicate response_metadata conflict: %+v", ev.ResponseMetadata)
+		}
+		if ev.ResponseMetadata.Quota == nil || !ev.ResponseMetadata.Quota.ActiveLimitConflict || ev.ResponseMetadata.Quota.ActiveLimit != "" {
+			t.Fatalf("conflicting active_limit state not preserved: %+v", ev.ResponseMetadata.Quota)
+		}
+		if limit, conflict := CodexActiveLimitFromMetadataJSON(ev.ResponseMetadataJSON); limit != "" || !conflict {
+			t.Fatalf("CodexActiveLimitFromMetadataJSON(ev.ResponseMetadataJSON) = (%q, %v), want (\"\", true)", limit, conflict)
+		}
+	})
+
+	t.Run("nested_raw_json_duplicate_active_limit_and_identical_duplicate_containers_conflict", func(t *testing.T) {
+		nestedDupMeta := `{"raw_json":"{\"response_metadata\":{\"quota\":{\"active_limit\":\"premium\",\"active_limit\":\"imagegen_premium\"}}}"}`
+		if limit, conflict := CodexActiveLimitFromRawJSON(nestedDupMeta); limit != "" || !conflict {
+			t.Fatalf("nested duplicate metadata active_limit = (%q, %v), want (\"\", true)", limit, conflict)
+		}
+		identicalDupContainers := `{"response_headers":{"x-codex-active-limit":"premium","x-codex-active-limit":"imagegen_premium"},"response_headers":{"x-codex-active-limit":"premium","x-codex-active-limit":"imagegen_premium"}}`
+		if limit, conflict := CodexActiveLimitFromRawJSON(identicalDupContainers); limit != "" || !conflict {
+			t.Fatalf("identical duplicate containers with conflicting inner header = (%q, %v), want (\"\", true)", limit, conflict)
+		}
+	})
+
+	t.Run("case_split_semantically_equal_active_limit_keys_accepted_across_normalize_raw", func(t *testing.T) {
+		raw := `{"timestamp":"2026-11-13T04:20:00Z","provider":"codex","response_headers":{"X-Codex-Active-Limit":"imagegen_premium","x-codex-active-limit":"IMAGEGEN_PREMIUM"}}`
+		ev, err := NormalizeRaw([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.ResponseMetadata == nil || ev.ResponseMetadata.Quota == nil || ev.ResponseMetadata.Quota.ActiveLimitConflict || !IsCodexImageGenActiveLimit(ev.ResponseMetadata.Quota.ActiveLimit) {
+			t.Fatalf("semantically equal case-split active_limit wrongly rejected: %+v", ev.ResponseMetadata)
+		}
+		if limit, conflict := CodexActiveLimitFromRawJSON(raw); conflict || !IsCodexImageGenActiveLimit(limit) {
+			t.Fatalf("CodexActiveLimitFromRawJSON = (%q, %v), want imagegen_premium without conflict", limit, conflict)
+		}
+	})
+
+	t.Run("deep_nested_raw_json_exceeding_depth_cap_fails_closed", func(t *testing.T) {
+		leaf := `{"response_headers":{"X-Codex-Active-Limit":["premium"]}}`
+		nested := leaf
+		for range 6 {
+			b, _ := json.Marshal(map[string]any{"raw_json": nested})
+			nested = string(b)
+		}
+		if limit, conflict := CodexActiveLimitFromRawJSON(nested); limit != "" || !conflict {
+			t.Fatalf("deeply nested raw_json = (%q, %v), want fail-closed conflict", limit, conflict)
+		}
+	})
+}

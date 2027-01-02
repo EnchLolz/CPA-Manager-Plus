@@ -5291,3 +5291,954 @@ func TestClaudeCooldownSkipsUnverifiedOrPreDisabledCredential(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexImageGenQuotaAutoDisableMatrix(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	futureResetSec := now.Add(24 * time.Hour).Unix()
+	textResetSec := now.Add(5 * time.Hour).Unix()
+
+	baseEvent := func() usage.Event {
+		return usage.Event{
+			EventHash:             "evt-codex-matrix",
+			TimestampMS:           now.UnixMilli(),
+			Failed:                true,
+			FailStatusCode:        http.StatusTooManyRequests,
+			FailBody:              fmt.Sprintf(`{"error":{"type":"usage_limit_reached","resets_at":%d,"resets_in_seconds":3600}}`, futureResetSec),
+			AuthFileSnapshot:      "codex-team.json",
+			AuthIndex:             "auth-codex-1",
+			AccountSnapshot:       "alice@example.com",
+			AuthAccountIDSnapshot: "ws-team-1",
+			Provider:              "codex",
+			Model:                 "gpt-5.4",
+		}
+	}
+
+	normalizedEvent := func(t *testing.T, payload string) usage.Event {
+		t.Helper()
+		ev, err := usage.NormalizeRaw([]byte(payload))
+		if err != nil {
+			t.Fatalf("NormalizeRaw: %v", err)
+		}
+		return ev
+	}
+
+	cases := []struct {
+		name          string
+		build         func(t *testing.T) usage.Event
+		wantCandidate bool
+		wantProvider  string
+		wantResetUnix int64
+	}{
+		{
+			name: "A_imagegen_premium_with_usage_limit_reached_and_retry_after_skips_candidate",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadata = usage.ParseResponseHeaderMetadata(map[string]any{
+					"X-Codex-Active-Limit": []any{"imagegen_premium"},
+					"Retry-After":          []any{"3600"},
+				}, now)
+				ev.HeaderErrorKind = "rate_limit"
+				ev.HeaderErrorCode = "usage_limit_reached"
+				return ev
+			},
+			wantCandidate: false,
+		},
+		{
+			name: "B_imagegen_premium_with_full_exhausted_headers_skips_candidate",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadata = usage.ParseResponseHeaderMetadata(map[string]any{
+					"X-Codex-Plan-Type":                   []any{"team"},
+					"X-Codex-Active-Limit":                []any{"IMAGEGEN_PREMIUM"},
+					"X-Codex-Rate-Limit-Reached-Type":     []any{"primary"},
+					"X-Codex-Primary-Used-Percent":        []any{"100"},
+					"X-Codex-Primary-Reset-At":            []any{fmt.Sprint(futureResetSec)},
+					"X-Codex-Primary-Reset-After-Seconds": []any{"86400"},
+					"X-Codex-Primary-Window-Minutes":      []any{"1440"},
+					"Retry-After":                         []any{"86400"},
+				}, now)
+				return ev
+			},
+			wantCandidate: false,
+		},
+		{
+			name: "C_premium_text_pool_header_exhausted_still_creates_candidate",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.FailBody = `{"error":{"message":"rate limited"}}`
+				ev.ResponseMetadata = usage.ParseResponseHeaderMetadata(map[string]any{
+					"X-Codex-Plan-Type":                   []any{"team"},
+					"X-Codex-Active-Limit":                []any{"premium"},
+					"X-Codex-Rate-Limit-Reached-Type":     []any{"primary"},
+					"X-Codex-Primary-Used-Percent":        []any{"100"},
+					"X-Codex-Primary-Reset-At":            []any{fmt.Sprint(textResetSec)},
+					"X-Codex-Primary-Window-Minutes":      []any{"300"},
+				}, now)
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: textResetSec,
+		},
+		{
+			name: "D_legacy_event_without_active_limit_keeps_original_behavior",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.Model = "gpt-image-1"
+				ev.RequestedModel = "gpt-image-1"
+				ev.Path = "/v1/images/generations"
+				ev.Endpoint = "POST /v1/images/generations"
+				ev.FailBody = fmt.Sprintf(`{"error":{"type":"usage_limit_reached","message":"Image generation quota exhausted","resets_at":%d}}`, textResetSec)
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: textResetSec,
+		},
+		{
+			name: "E_unknown_active_limit_does_not_expand_exemption",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadataJSON = `{"quota":{"active_limit":"spark","used_percent":100}}`
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: futureResetSec,
+		},
+		{
+			name: "E_hyphenated_active_limit_variant_does_not_expand_exemption",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadataJSON = `{"quota":{"active_limit":"imagegen-premium","used_percent":100}}`
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: futureResetSec,
+		},
+		{
+			name: "E_empty_active_limit_keeps_original_behavior",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadataJSON = `{"quota":{"active_limit":"   "}}`
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: futureResetSec,
+		},
+		{
+			name: "E_malformed_metadata_json_does_not_exempt",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadataJSON = `{"quota":{"active_limit":`
+				ev.RawJSON = `{"response_headers":{"X-Codex-Active-Limit":["imagegen_premium"]}}`
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: futureResetSec,
+		},
+		{
+			name: "E_invalid_active_limit_type_in_metadata_json_does_not_exempt",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadataJSON = `{"quota":{"active_limit":123}}`
+				ev.RawJSON = `{"response_headers":{"X-Codex-Active-Limit":["imagegen_premium"]}}`
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: futureResetSec,
+		},
+		{
+			name: "H_structured_event_via_normalize_raw_reaches_decision",
+			build: func(t *testing.T) usage.Event {
+				payload := fmt.Sprintf(`{
+					"timestamp": %q,
+					"failed": true,
+					"fail": {"status_code": 429, "body": "{\"error\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":3600}}"},
+					"provider": "codex",
+					"model": "gpt-image-1",
+					"endpoint": "POST /v1/images/generations",
+					"auth_file_snapshot": "codex-team.json",
+					"auth_index": "auth-codex-1",
+					"account_snapshot": "alice@example.com",
+					"auth_account_id_snapshot": "ws-team-1",
+					"response_headers": {
+						"X-Codex-Active-Limit": ["imagegen_premium"],
+						"X-Codex-Rate-Limit-Reached-Type": ["primary"],
+						"X-Codex-Primary-Used-Percent": ["100"],
+						"X-Codex-Primary-Reset-After-Seconds": ["86400"],
+						"X-Codex-Primary-Window-Minutes": ["1440"]
+					}
+				}`, now.Format(time.RFC3339Nano))
+				ev := normalizedEvent(t, payload)
+				ev.RawJSON = ""
+				return ev
+			},
+			wantCandidate: false,
+		},
+		{
+			name: "H_case_split_semantically_equal_active_limit_via_normalize_raw_skips_candidate",
+			build: func(t *testing.T) usage.Event {
+				payload := fmt.Sprintf(`{
+					"timestamp": %q,
+					"failed": true,
+					"fail": {"status_code": 429, "body": "{\"error\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":3600}}"},
+					"provider": "codex",
+					"model": "gpt-5.4",
+					"endpoint": "POST /v1/responses",
+					"auth_file_snapshot": "codex-team.json",
+					"auth_index": "auth-codex-1",
+					"account_snapshot": "alice@example.com",
+					"auth_account_id_snapshot": "ws-team-1",
+					"response_headers": {
+						"X-Codex-Active-Limit": "imagegen_premium",
+						"x-codex-active-limit": "IMAGEGEN_PREMIUM"
+					}
+				}`, now.Format(time.RFC3339Nano))
+				return normalizedEvent(t, payload)
+			},
+			wantCandidate: false,
+		},
+		{
+			name: "H_persisted_metadata_json_only_reaches_decision",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadata = nil
+				ev.RawJSON = ""
+				ev.ResponseMetadataJSON = fmt.Sprintf(`{"quota":{"active_limit":"imagegen_premium","rate_limit_reached_type":"primary","primary":{"used_percent":100,"reset_at_ms":%d,"window_minutes":1440}}}`, now.Add(24*time.Hour).UnixMilli())
+				return ev
+			},
+			wantCandidate: false,
+		},
+		{
+			name: "H_legacy_raw_json_only_reaches_decision",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadata = nil
+				ev.ResponseMetadataJSON = ""
+				ev.RawJSON = `{"response_headers":{"X-Codex-Active-Limit":["imagegen_premium"],"X-Codex-Primary-Used-Percent":["100"]}}`
+				return ev
+			},
+			wantCandidate: false,
+		},
+		{
+			name: "E_control_char_in_active_limit_does_not_exempt",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadata = &usage.ResponseHeaderMetadata{
+					Quota: &usage.HeaderQuotaMetadata{ActiveLimit: "imagegen_premium\n"},
+				}
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: futureResetSec,
+		},
+		{
+			name: "H_partial_metadata_missing_active_limit_falls_back_to_raw_json",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadata = &usage.ResponseHeaderMetadata{
+					Quota: &usage.HeaderQuotaMetadata{
+						RateLimitReachedType: "primary",
+						Primary: &usage.HeaderQuotaWindow{
+							UsedPercent: new(100.0),
+							ResetAtMS:   now.Add(24 * time.Hour).UnixMilli(),
+						},
+					},
+				}
+				ev.ResponseMetadataJSON = fmt.Sprintf(`{"quota":{"rate_limit_reached_type":"primary","primary":{"used_percent":100,"reset_at_ms":%d}}}`, now.Add(24*time.Hour).UnixMilli())
+				ev.RawJSON = `{"response_headers":{"X-Codex-Active-Limit":["imagegen_premium"]}}`
+				return ev
+			},
+			wantCandidate: false,
+		},
+		{
+			name: "I_non_429_codex_still_ignored",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.FailStatusCode = http.StatusBadGateway
+				return ev
+			},
+			wantCandidate: false,
+		},
+		{
+			name: "I_claude_shared_quota_unaffected",
+			build: func(t *testing.T) usage.Event {
+				ev := claudeCooldownTestEvent(now)
+				ev.ResponseMetadata.Quota = &usage.HeaderQuotaMetadata{ActiveLimit: "imagegen_premium"}
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "claude",
+		},
+		{
+			name: "I_xai_free_usage_unaffected",
+			build: func(t *testing.T) usage.Event {
+				return usage.Event{
+					EventHash:            "evt-xai-unaffected",
+					TimestampMS:          now.UnixMilli(),
+					Failed:               true,
+					FailStatusCode:       http.StatusTooManyRequests,
+					FailBody:             `{"code":"subscription:free-usage-exhausted"}`,
+					AuthFileSnapshot:     "xai-auth.json",
+					AuthIndex:            "auth-xai-1",
+					Provider:             "xai",
+					ResponseMetadataJSON: `{"quota":{"active_limit":"imagegen_premium"}}`,
+				}
+			},
+			wantCandidate: true,
+			wantProvider:  "xai",
+			wantResetUnix: now.Add(24 * time.Hour).Unix(),
+		},
+		{
+			name: "J_conflict_structured_premium_vs_raw_imagegen_does_not_exempt",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadata = &usage.ResponseHeaderMetadata{
+					Quota: &usage.HeaderQuotaMetadata{
+						ActiveLimit:          "premium",
+						RateLimitReachedType: "primary",
+						Primary: &usage.HeaderQuotaWindow{
+							UsedPercent: new(100.0),
+							ResetAtMS:   textResetSec * 1000,
+						},
+					},
+				}
+				ev.RawJSON = `{"response_headers":{"X-Codex-Active-Limit":["imagegen_premium"]}}`
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: textResetSec,
+		},
+		{
+			name: "J_conflict_duplicate_active_limit_key_in_metadata_json_does_not_exempt",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadataJSON = `{"quota":{"active_limit":"premium","active_limit":"imagegen_premium"}}`
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: futureResetSec,
+		},
+		{
+			name: "J_conflict_structured_imagegen_vs_raw_premium_does_not_exempt",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadata = &usage.ResponseHeaderMetadata{
+					Quota: &usage.HeaderQuotaMetadata{
+						ActiveLimit: "imagegen_premium",
+					},
+				}
+				ev.RawJSON = `{"response_headers":{"X-Codex-Active-Limit":["premium"]}}`
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: futureResetSec,
+		},
+		{
+			name: "J_conflict_metadata_json_imagegen_vs_raw_premium_does_not_exempt",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadataJSON = `{"quota":{"active_limit":"imagegen_premium"}}`
+				ev.RawJSON = `{"response_headers":{"X-Codex-Active-Limit":["premium"]}}`
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: futureResetSec,
+		},
+		{
+			name: "J_conflict_raw_multi_value_active_limit_does_not_exempt",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.RawJSON = `{"response_headers":{"X-Codex-Active-Limit":["imagegen_premium","premium"]}}`
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: futureResetSec,
+		},
+		{
+			name: "J_conflict_raw_duplicate_json_key_active_limit_does_not_exempt",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.RawJSON = `{"response_headers":{"x-codex-active-limit":"premium","x-codex-active-limit":"imagegen_premium"}}`
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: futureResetSec,
+		},
+		{
+			name: "J_conflict_structured_imagegen_with_conflicting_raw_header_does_not_exempt",
+			build: func(t *testing.T) usage.Event {
+				ev := baseEvent()
+				ev.ResponseMetadata = &usage.ResponseHeaderMetadata{
+					Quota: &usage.HeaderQuotaMetadata{ActiveLimit: "imagegen_premium"},
+				}
+				ev.RawJSON = `{"response_headers":{"X-Codex-Active-Limit":["imagegen_premium","premium"]}}`
+				return ev
+			},
+			wantCandidate: true,
+			wantProvider:  "codex",
+			wantResetUnix: futureResetSec,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := tc.build(t)
+			candidate, ok := quotaAutoDisableCandidateFromEvent(ev, "http://cpa", "key", now)
+			if ok != tc.wantCandidate {
+				t.Fatalf("quotaAutoDisableCandidateFromEvent ok = %v, want %v (candidate=%#v)", ok, tc.wantCandidate, candidate)
+			}
+			if !tc.wantCandidate {
+				if _, hdrOK := codexUsageLimitResetTimeFromHeaders(ev, now); hdrOK {
+					t.Fatalf("codexUsageLimitResetTimeFromHeaders unexpectedly returned reset for non-candidate event")
+				}
+				if ev.FailStatusCode == http.StatusTooManyRequests && ev.ResponseMetadata != nil && codexUsageLimitSignalFromHeaders(ev, ev.ResponseMetadata) {
+					t.Fatalf("codexUsageLimitSignalFromHeaders unexpectedly returned true for imagegen event")
+				}
+				return
+			}
+			if tc.wantProvider != "" && candidate.Provider != tc.wantProvider {
+				t.Fatalf("provider = %q, want %q", candidate.Provider, tc.wantProvider)
+			}
+			if tc.wantResetUnix > 0 && candidate.ResetAt.Unix() != tc.wantResetUnix {
+				t.Fatalf("reset unix = %d, want %d", candidate.ResetAt.Unix(), tc.wantResetUnix)
+			}
+		})
+	}
+}
+
+func TestRateLimitAutoDisableWorkerCodexImageGenBoundaryAndSequences(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	buildNormalizedCodexEvent := func(t *testing.T, hash string, activeLimit string, resetAt time.Time, authIndex string, accountID string) usage.Event {
+		t.Helper()
+		headers := map[string]any{
+			"X-Codex-Plan-Type":               []any{"team"},
+			"X-Codex-Rate-Limit-Reached-Type": []any{"primary"},
+			"X-Codex-Primary-Used-Percent":    []any{"100"},
+			"X-Codex-Primary-Reset-At":        []any{fmt.Sprint(resetAt.Unix())},
+			"X-Codex-Primary-Window-Minutes":  []any{"300"},
+		}
+		if activeLimit != "" {
+			headers["X-Codex-Active-Limit"] = []any{activeLimit}
+		}
+		rawObj := map[string]any{
+			"timestamp":                now.Format(time.RFC3339Nano),
+			"failed":                   true,
+			"fail":                     map[string]any{"status_code": 429, "body": fmt.Sprintf(`{"error":{"type":"usage_limit_reached","resets_at":%d}}`, resetAt.Unix())},
+			"provider":                 "codex",
+			"model":                    "gpt-5.4",
+			"endpoint":                 "POST /v1/responses",
+			"auth_file_snapshot":       "codex-team.json",
+			"auth_index":               authIndex,
+			"account_snapshot":         "alice@example.com",
+			"auth_account_id_snapshot": accountID,
+			"response_headers":         headers,
+		}
+		rawBytes, err := json.Marshal(rawObj)
+		if err != nil {
+			t.Fatalf("marshal raw event: %v", err)
+		}
+		ev, err := usage.NormalizeRaw(rawBytes)
+		if err != nil {
+			t.Fatalf("NormalizeRaw: %v", err)
+		}
+		if hash != "" {
+			ev.EventHash = hash
+		}
+		return ev
+	}
+
+	drainWorkerJobs := func(w *RateLimitAutoDisableWorker) int {
+		processed := 0
+		for {
+			select {
+			case candidate := <-w.jobs:
+				w.handleCandidate(ctx, candidate)
+				processed++
+			default:
+				return processed
+			}
+		}
+	}
+
+	t.Run("imagegen_only_produces_zero_management_calls_and_zero_cooldowns", func(t *testing.T) {
+		st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer st.Close()
+
+		var managementCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			managementCalls.Add(1)
+			http.Error(w, "unexpected call", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		cfg := collectorpkg.RuntimeConfig{CPAUpstreamURL: srv.URL, ManagementKey: "test-key"}
+		worker := NewRateLimitAutoDisableWorker(st, cfg)
+		ev := buildNormalizedCodexEvent(t, "evt-img-only", "imagegen_premium", now.Add(24*time.Hour), "auth-codex-1", "ws-team-1")
+		worker.HandleUsageEvents(ctx, cfg, []usage.Event{ev})
+
+		if processed := drainWorkerJobs(worker); processed != 0 {
+			t.Fatalf("processed jobs = %d, want 0", processed)
+		}
+		if got := managementCalls.Load(); got != 0 {
+			t.Fatalf("management calls = %d, want 0", got)
+		}
+		active, err := st.QuotaCooldowns.ListActive(ctx)
+		if err != nil || len(active) != 0 {
+			t.Fatalf("active cooldowns = %#v (err=%v), want empty", active, err)
+		}
+	})
+
+	t.Run("F_existing_text_cooldown_not_cleared_shortened_or_extended_by_imagegen", func(t *testing.T) {
+		st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer st.Close()
+
+		disabled := false
+		var patches []bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
+				_ = json.NewEncoder(w).Encode([]map[string]any{{
+					"id":         "runtime-codex-1",
+					"name":       "codex-team.json",
+					"auth_index": "auth-codex-1",
+					"provider":   "codex",
+					"email":      "alice@example.com",
+					"account_id": "ws-team-1",
+					"disabled":   disabled,
+				}})
+			case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
+				var body struct {
+					Disabled bool `json:"disabled"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				disabled = body.Disabled
+				patches = append(patches, body.Disabled)
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cfg := collectorpkg.RuntimeConfig{CPAUpstreamURL: srv.URL, ManagementKey: "test-key"}
+		worker := NewRateLimitAutoDisableWorker(st, cfg)
+
+		textReset := now.Add(5 * time.Hour)
+		textEvent := buildNormalizedCodexEvent(t, "evt-text-1", "premium", textReset, "auth-codex-1", "ws-team-1")
+		worker.HandleUsageEvents(ctx, cfg, []usage.Event{textEvent})
+		if processed := drainWorkerJobs(worker); processed != 1 {
+			t.Fatalf("processed text jobs = %d, want 1", processed)
+		}
+		if !disabled || len(patches) != 1 || !patches[0] {
+			t.Fatalf("after text disable: disabled=%v patches=%#v", disabled, patches)
+		}
+		beforeRows, err := st.QuotaCooldowns.ListActive(ctx)
+		if err != nil || len(beforeRows) != 1 {
+			t.Fatalf("active cooldowns after text disable = %#v (err=%v)", beforeRows, err)
+		}
+
+		// Follow-up longer (24h) and shorter (10m) imagegen events must not modify the active text cooldown.
+		imgLong := buildNormalizedCodexEvent(t, "evt-img-long", "imagegen_premium", now.Add(24*time.Hour), "auth-codex-1", "ws-team-1")
+		imgShort := buildNormalizedCodexEvent(t, "evt-img-short", "imagegen_premium", now.Add(10*time.Minute), "auth-codex-1", "ws-team-1")
+		worker.HandleUsageEvents(ctx, cfg, []usage.Event{imgLong, imgShort})
+		if processed := drainWorkerJobs(worker); processed != 0 {
+			t.Fatalf("processed imagegen jobs = %d, want 0", processed)
+		}
+		if len(patches) != 1 {
+			t.Fatalf("patches after imagegen events = %#v, want unchanged [true]", patches)
+		}
+		afterRows, err := st.QuotaCooldowns.ListActive(ctx)
+		if err != nil || len(afterRows) != 1 {
+			t.Fatalf("active cooldowns after imagegen = %#v (err=%v)", afterRows, err)
+		}
+		if afterRows[0].RecoverAtMS != beforeRows[0].RecoverAtMS || afterRows[0].EventHash != beforeRows[0].EventHash || afterRows[0].UpdatedAtMS != beforeRows[0].UpdatedAtMS {
+			t.Fatalf("cooldown mutated by imagegen event: before=%#v after=%#v", beforeRows[0], afterRows[0])
+		}
+
+		// Text cooldown still recovers normally once due.
+		worker.enableDue(ctx, textReset.Add(time.Second))
+		if disabled || len(patches) != 2 || patches[1] {
+			t.Fatalf("after due recovery: disabled=%v patches=%#v", disabled, patches)
+		}
+	})
+
+	t.Run("G_manually_disabled_credential_receiving_imagegen_is_not_recovered", func(t *testing.T) {
+		st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer st.Close()
+
+		disabled := true
+		var patchCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
+				_ = json.NewEncoder(w).Encode([]map[string]any{{
+					"id":         "runtime-codex-manual",
+					"name":       "codex-team.json",
+					"auth_index": "auth-codex-1",
+					"provider":   "codex",
+					"email":      "alice@example.com",
+					"account_id": "ws-team-1",
+					"disabled":   disabled,
+				}})
+			case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
+				patchCount.Add(1)
+				http.Error(w, "manual disable must not be patched", http.StatusInternalServerError)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cfg := collectorpkg.RuntimeConfig{CPAUpstreamURL: srv.URL, ManagementKey: "test-key"}
+		worker := NewRateLimitAutoDisableWorker(st, cfg)
+		imgEv := buildNormalizedCodexEvent(t, "evt-manual-img", "imagegen_premium", now.Add(time.Hour), "auth-codex-1", "ws-team-1")
+		worker.HandleUsageEvents(ctx, cfg, []usage.Event{imgEv})
+		if processed := drainWorkerJobs(worker); processed != 0 {
+			t.Fatalf("processed jobs = %d, want 0", processed)
+		}
+		worker.enableDue(ctx, now.Add(48*time.Hour))
+		if !disabled || patchCount.Load() != 0 {
+			t.Fatalf("manual disable altered: disabled=%v patches=%d", disabled, patchCount.Load())
+		}
+		active, err := st.QuotaCooldowns.ListActive(ctx)
+		if err != nil || len(active) != 0 {
+			t.Fatalf("active cooldowns = %#v (err=%v), want empty", active, err)
+		}
+	})
+
+	t.Run("H_sqlite_persisted_event_preserves_active_limit_and_skips_auto_disable", func(t *testing.T) {
+		st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer st.Close()
+
+		ev := buildNormalizedCodexEvent(t, "", "imagegen_premium", now.Add(24*time.Hour), "auth-codex-1", "ws-team-1")
+		if _, err := st.UsageEvents.InsertBatch(ctx, []model.UsageEvent{ev}); err != nil {
+			t.Fatalf("insert usage event: %v", err)
+		}
+		loaded, err := st.UsageEvents.ListRecent(ctx, 10)
+		if err != nil || len(loaded) != 1 {
+			t.Fatalf("list recent usage events = %#v (err=%v)", loaded, err)
+		}
+		if loaded[0].ResponseMetadata == nil || loaded[0].ResponseMetadata.Quota == nil || loaded[0].ResponseMetadata.Quota.ActiveLimit != "imagegen_premium" {
+			t.Fatalf("persisted active_limit lost after SQLite round-trip: metadata=%#v json=%q", loaded[0].ResponseMetadata, loaded[0].ResponseMetadataJSON)
+		}
+		if _, ok := quotaAutoDisableCandidateFromEvent(loaded[0], "http://cpa", "test-key", now); ok {
+			t.Fatalf("persisted imagegen event must not create auto-disable candidate")
+		}
+		// Verify pure ResponseMetadataJSON path after clearing in-memory struct and raw JSON.
+		jsonOnly := loaded[0]
+		jsonOnly.ResponseMetadata = nil
+		jsonOnly.RawJSON = ""
+		if _, ok := quotaAutoDisableCandidateFromEvent(jsonOnly, "http://cpa", "test-key", now); ok {
+			t.Fatalf("persisted ResponseMetadataJSON-only imagegen event must not create auto-disable candidate")
+		}
+	})
+
+	t.Run("J_sequence_imagegen_then_text_and_identity_protection_intact", func(t *testing.T) {
+		st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer st.Close()
+
+		disabled := false
+		var patches []bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
+				_ = json.NewEncoder(w).Encode([]map[string]any{{
+					"id":         "runtime-codex-1",
+					"name":       "codex-team.json",
+					"auth_index": "auth-codex-1",
+					"provider":   "codex",
+					"email":      "alice@example.com",
+					"account_id": "ws-team-1",
+					"disabled":   disabled,
+				}})
+			case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
+				var body struct {
+					Disabled bool `json:"disabled"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				disabled = body.Disabled
+				patches = append(patches, body.Disabled)
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cfg := collectorpkg.RuntimeConfig{CPAUpstreamURL: srv.URL, ManagementKey: "test-key"}
+		worker := NewRateLimitAutoDisableWorker(st, cfg)
+
+		// 1) Imagegen 429 first: must not disable.
+		imgEv := buildNormalizedCodexEvent(t, "evt-seq-img", "imagegen_premium", now.Add(24*time.Hour), "auth-codex-1", "ws-team-1")
+		worker.HandleUsageEvents(ctx, cfg, []usage.Event{imgEv})
+		if processed := drainWorkerJobs(worker); processed != 0 {
+			t.Fatalf("step 1 processed jobs = %d, want 0", processed)
+		}
+		if disabled || len(patches) != 0 {
+			t.Fatalf("step 1 unexpected mutation: disabled=%v patches=%#v", disabled, patches)
+		}
+
+		// 2) Text 429 for a mismatched workspace (distinct 6h reset): drained alone
+		// and verified to produce zero PATCHes and zero cooldown rows.
+		wrongWsText := buildNormalizedCodexEvent(t, "evt-seq-wrong-ws", "premium", now.Add(6*time.Hour), "auth-codex-1", "ws-other-999")
+		worker.HandleUsageEvents(ctx, cfg, []usage.Event{wrongWsText})
+		if processed := drainWorkerJobs(worker); processed != 1 {
+			t.Fatalf("step 2 processed jobs = %d, want 1", processed)
+		}
+		if disabled || len(patches) != 0 {
+			t.Fatalf("step 2 wrong-workspace text mutated credential: disabled=%v patches=%#v", disabled, patches)
+		}
+		if active, err := st.QuotaCooldowns.ListActive(ctx); err != nil || len(active) != 0 {
+			t.Fatalf("step 2 active cooldowns = %#v (err=%v), want empty", active, err)
+		}
+
+		// 3) Genuine text 429 for the matching credential (5h reset): must disable cleanly.
+		goodTextReset := now.Add(5 * time.Hour)
+		goodText := buildNormalizedCodexEvent(t, "evt-seq-good-text", "premium", goodTextReset, "auth-codex-1", "ws-team-1")
+		worker.HandleUsageEvents(ctx, cfg, []usage.Event{goodText})
+		if processed := drainWorkerJobs(worker); processed != 1 {
+			t.Fatalf("step 3 processed jobs = %d, want 1", processed)
+		}
+		if !disabled || len(patches) != 1 || !patches[0] {
+			t.Fatalf("step 3 state: disabled=%v patches=%#v", disabled, patches)
+		}
+		beforeLate, err := st.QuotaCooldowns.ListActive(ctx)
+		if err != nil || len(beforeLate) != 1 {
+			t.Fatalf("step 3 active cooldowns = %#v (err=%v), want 1", beforeLate, err)
+		}
+		if beforeLate[0].EventHash != "evt-seq-good-text" || beforeLate[0].RecoverAtMS != goodTextReset.UnixMilli() {
+			t.Fatalf("step 3 active cooldown = %#v, want good text event with 5h reset", beforeLate[0])
+		}
+
+		// 4) Out-of-order late imagegen 429 with an older observation timestamp:
+		// must not alter or extend the active text cooldown.
+		lateImg := buildNormalizedCodexEvent(t, "evt-seq-late-img", "imagegen_premium", now.Add(48*time.Hour), "auth-codex-1", "ws-team-1")
+		lateImg.TimestampMS = now.Add(-2 * time.Minute).UnixMilli()
+		lateImg.Timestamp = now.Add(-2 * time.Minute).Format(time.RFC3339Nano)
+		worker.HandleUsageEvents(ctx, cfg, []usage.Event{lateImg})
+		if processed := drainWorkerJobs(worker); processed != 0 {
+			t.Fatalf("step 4 processed jobs = %d, want 0", processed)
+		}
+		if !disabled || len(patches) != 1 || !patches[0] {
+			t.Fatalf("step 4 state: disabled=%v patches=%#v", disabled, patches)
+		}
+		afterLate, err := st.QuotaCooldowns.ListActive(ctx)
+		if err != nil || len(afterLate) != 1 {
+			t.Fatalf("step 4 active cooldowns = %#v (err=%v), want 1", afterLate, err)
+		}
+		if afterLate[0].EventHash != beforeLate[0].EventHash || afterLate[0].RecoverAtMS != beforeLate[0].RecoverAtMS || afterLate[0].UpdatedAtMS != beforeLate[0].UpdatedAtMS {
+			t.Fatalf("step 4 cooldown mutated by out-of-order imagegen: before=%#v after=%#v", beforeLate[0], afterLate[0])
+		}
+	})
+
+	t.Run("J_normalize_raw_to_worker_preserves_conflicts_and_does_not_revive_exemption", func(t *testing.T) {
+		resetUnix := now.Add(5 * time.Hour).Unix()
+		baseBody := fmt.Sprintf(`{"error":{"type":"usage_limit_reached","resets_at":%d}}`, resetUnix)
+
+		payloads := map[string]string{
+			"stored_premium_vs_header_imagegen": fmt.Sprintf(`{
+				"timestamp": %q, "failed": true,
+				"fail": {"status_code": 429, "body": %q},
+				"provider": "codex", "model": "gpt-5.4", "endpoint": "POST /v1/responses",
+				"auth_file_snapshot": "codex-team.json", "auth_index": "auth-codex-1",
+				"account_snapshot": "alice@example.com", "auth_account_id_snapshot": "ws-team-1",
+				"response_metadata": {"quota": {"active_limit": "premium"}},
+				"response_headers": {"X-Codex-Active-Limit": ["imagegen_premium"]}
+			}`, now.Format(time.RFC3339Nano), baseBody),
+			"string_stored_premium_vs_header_imagegen": fmt.Sprintf(`{
+				"timestamp": %q, "failed": true,
+				"fail": {"status_code": 429, "body": %q},
+				"provider": "codex", "model": "gpt-5.4", "endpoint": "POST /v1/responses",
+				"auth_file_snapshot": "codex-team.json", "auth_index": "auth-codex-1",
+				"account_snapshot": "alice@example.com", "auth_account_id_snapshot": "ws-team-1",
+				"response_metadata": "{\"quota\":{\"active_limit\":\"premium\"}}",
+				"response_headers": {"X-Codex-Active-Limit": ["imagegen_premium"]}
+			}`, now.Format(time.RFC3339Nano), baseBody),
+			"nested_raw_json_premium_vs_header_imagegen": fmt.Sprintf(`{
+				"timestamp": %q, "failed": true,
+				"fail": {"status_code": 429, "body": %q},
+				"provider": "codex", "model": "gpt-5.4", "endpoint": "POST /v1/responses",
+				"auth_file_snapshot": "codex-team.json", "auth_index": "auth-codex-1",
+				"account_snapshot": "alice@example.com", "auth_account_id_snapshot": "ws-team-1",
+				"raw_json": "{\"response_headers\":{\"X-Codex-Active-Limit\":[\"premium\"]}}",
+				"response_headers": {"X-Codex-Active-Limit": ["imagegen_premium"]}
+			}`, now.Format(time.RFC3339Nano), baseBody),
+			"stored_imagegen_vs_duplicate_header_key_conflict": fmt.Sprintf(`{
+				"timestamp": %q, "failed": true,
+				"fail": {"status_code": 429, "body": %q},
+				"provider": "codex", "model": "gpt-5.4", "endpoint": "POST /v1/responses",
+				"auth_file_snapshot": "codex-team.json", "auth_index": "auth-codex-1",
+				"account_snapshot": "alice@example.com", "auth_account_id_snapshot": "ws-team-1",
+				"response_metadata": {"quota": {"active_limit": "imagegen_premium"}},
+				"response_headers": {"x-codex-active-limit": "premium", "x-codex-active-limit": "imagegen_premium"}
+			}`, now.Format(time.RFC3339Nano), baseBody),
+			"stored_imagegen_vs_singleton_bool_header": fmt.Sprintf(`{
+				"timestamp": %q, "failed": true,
+				"fail": {"status_code": 429, "body": %q},
+				"provider": "codex", "model": "gpt-5.4", "endpoint": "POST /v1/responses",
+				"auth_file_snapshot": "codex-team.json", "auth_index": "auth-codex-1",
+				"account_snapshot": "alice@example.com", "auth_account_id_snapshot": "ws-team-1",
+				"response_metadata": {"quota": {"active_limit": "imagegen_premium"}},
+				"response_headers": {"X-Codex-Active-Limit": true}
+			}`, now.Format(time.RFC3339Nano), baseBody),
+			"stored_imagegen_vs_duplicate_container_omitting_limit_in_last": fmt.Sprintf(`{
+				"timestamp": %q, "failed": true,
+				"fail": {"status_code": 429, "body": %q},
+				"provider": "codex", "model": "gpt-5.4", "endpoint": "POST /v1/responses",
+				"auth_file_snapshot": "codex-team.json", "auth_index": "auth-codex-1",
+				"account_snapshot": "alice@example.com", "auth_account_id_snapshot": "ws-team-1",
+				"response_metadata": {"quota": {"active_limit": "imagegen_premium"}},
+				"response_headers": {"X-Codex-Active-Limit": "premium"},
+				"response_headers": {"X-Codex-Primary-Used-Percent": ["100"]}
+			}`, now.Format(time.RFC3339Nano), baseBody),
+			"nested_raw_json_object_metadata_duplicate_active_limit": fmt.Sprintf(`{
+				"timestamp": %q, "failed": true,
+				"fail": {"status_code": 429, "body": %q},
+				"provider": "codex", "model": "gpt-5.4", "endpoint": "POST /v1/responses",
+				"auth_file_snapshot": "codex-team.json", "auth_index": "auth-codex-1",
+				"account_snapshot": "alice@example.com", "auth_account_id_snapshot": "ws-team-1",
+				"raw_json": "{\"response_metadata\":{\"quota\":{\"active_limit\":\"premium\",\"active_limit\":\"imagegen_premium\"}}}"
+			}`, now.Format(time.RFC3339Nano), baseBody),
+			"duplicate_outer_raw_json_premium_then_empty_with_imagegen_header": fmt.Sprintf(`{
+				"timestamp": %q, "failed": true,
+				"fail": {"status_code": 429, "body": %q},
+				"provider": "codex", "model": "gpt-5.4", "endpoint": "POST /v1/responses",
+				"auth_file_snapshot": "codex-team.json", "auth_index": "auth-codex-1",
+				"account_snapshot": "alice@example.com", "auth_account_id_snapshot": "ws-team-1",
+				"raw_json": "{\"response_headers\":{\"X-Codex-Active-Limit\":[\"premium\"]}}",
+				"raw_json": "{}",
+				"response_headers": {"X-Codex-Active-Limit": ["imagegen_premium"]}
+			}`, now.Format(time.RFC3339Nano), baseBody),
+			"nested_raw_json_identical_duplicate_containers_with_conflicting_inner_header": fmt.Sprintf(`{
+				"timestamp": %q, "failed": true,
+				"fail": {"status_code": 429, "body": %q},
+				"provider": "codex", "model": "gpt-5.4", "endpoint": "POST /v1/responses",
+				"auth_file_snapshot": "codex-team.json", "auth_index": "auth-codex-1",
+				"account_snapshot": "alice@example.com", "auth_account_id_snapshot": "ws-team-1",
+				"raw_json": "{\"response_headers\":{\"x-codex-active-limit\":\"premium\",\"x-codex-active-limit\":\"imagegen_premium\"},\"response_headers\":{\"x-codex-active-limit\":\"premium\",\"x-codex-active-limit\":\"imagegen_premium\"}}"
+			}`, now.Format(time.RFC3339Nano), baseBody),
+			"alias_response_headers_imagegen_vs_responseHeaders_premium": fmt.Sprintf(`{
+				"timestamp": %q, "failed": true,
+				"fail": {"status_code": 429, "body": %q},
+				"provider": "codex", "model": "gpt-5.4", "endpoint": "POST /v1/responses",
+				"auth_file_snapshot": "codex-team.json", "auth_index": "auth-codex-1",
+				"account_snapshot": "alice@example.com", "auth_account_id_snapshot": "ws-team-1",
+				"response_headers": {"X-Codex-Active-Limit": ["imagegen_premium"]},
+				"responseHeaders": {"X-Codex-Active-Limit": ["premium"]}
+			}`, now.Format(time.RFC3339Nano), baseBody),
+			"double_nested_raw_json_premium_vs_outer_imagegen_header": func() string {
+				innerLeaf, _ := json.Marshal(map[string]any{
+					"response_headers": map[string]any{"X-Codex-Active-Limit": []any{"premium"}},
+				})
+				midLayer, _ := json.Marshal(map[string]any{
+					"raw_json": string(innerLeaf),
+				})
+				outer, _ := json.Marshal(map[string]any{
+					"timestamp":                now.Format(time.RFC3339Nano),
+					"failed":                   true,
+					"fail":                     map[string]any{"status_code": 429, "body": baseBody},
+					"provider":                 "codex",
+					"model":                    "gpt-5.4",
+					"endpoint":                 "POST /v1/responses",
+					"auth_file_snapshot":       "codex-team.json",
+					"auth_index":               "auth-codex-1",
+					"account_snapshot":         "alice@example.com",
+					"auth_account_id_snapshot": "ws-team-1",
+					"response_headers":         map[string]any{"X-Codex-Active-Limit": []any{"imagegen_premium"}},
+					"raw_json":                 string(midLayer),
+				})
+				return string(outer)
+			}(),
+		}
+
+		for name, raw := range payloads {
+			t.Run(name, func(t *testing.T) {
+				st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+				if err != nil {
+					t.Fatalf("open store: %v", err)
+				}
+				defer st.Close()
+
+				disabled := false
+				var patches []bool
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
+						_ = json.NewEncoder(w).Encode([]map[string]any{{
+							"id": "runtime-codex-1", "name": "codex-team.json", "auth_index": "auth-codex-1",
+							"provider": "codex", "email": "alice@example.com", "account_id": "ws-team-1", "disabled": disabled,
+						}})
+					case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
+						var body struct {
+							Disabled bool `json:"disabled"`
+						}
+						if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+							http.Error(w, err.Error(), http.StatusBadRequest)
+							return
+						}
+						disabled = body.Disabled
+						patches = append(patches, body.Disabled)
+						w.WriteHeader(http.StatusOK)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				ev, err := usage.NormalizeRaw([]byte(raw))
+				if err != nil {
+					t.Fatalf("NormalizeRaw: %v", err)
+				}
+				cfg := collectorpkg.RuntimeConfig{CPAUpstreamURL: srv.URL, ManagementKey: "test-key"}
+				worker := NewRateLimitAutoDisableWorker(st, cfg)
+				worker.HandleUsageEvents(ctx, cfg, []usage.Event{ev})
+				if processed := drainWorkerJobs(worker); processed != 1 {
+					t.Fatalf("conflicting event was wrongly exempted: processed=%d, want 1", processed)
+				}
+				if !disabled || len(patches) != 1 || !patches[0] {
+					t.Fatalf("expected text cooldown disable on conflict: disabled=%v patches=%#v", disabled, patches)
+				}
+				active, err := st.QuotaCooldowns.ListActive(ctx)
+				if err != nil || len(active) != 1 || active[0].RecoverAtMS != resetUnix*1000 {
+					t.Fatalf("active cooldowns = %#v (err=%v), want 1 with reset %d", active, err, resetUnix*1000)
+				}
+			})
+		}
+	})
+}

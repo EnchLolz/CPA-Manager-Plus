@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	collectorpkg "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
@@ -1897,6 +1898,9 @@ func codexUsageLimitResetTimeFromEvent(event usage.Event, now time.Time) (time.T
 	if provider != "codex" {
 		return time.Time{}, false
 	}
+	if codexEventIsExplicitImageGenLimit(event, nil) {
+		return time.Time{}, false
+	}
 	if resetAt, ok := codexUsageLimitResetTimeFromHeaders(event, now); ok {
 		return resetAt, true
 	}
@@ -1919,6 +1923,9 @@ func codexUsageLimitResetTimeFromEvent(event usage.Event, now time.Time) (time.T
 }
 
 func codexUsageLimitResetTimeFromHeaders(event usage.Event, now time.Time) (time.Time, bool) {
+	if codexEventIsExplicitImageGenLimit(event, nil) {
+		return time.Time{}, false
+	}
 	metadata := event.ResponseMetadata
 	if metadata == nil && event.ResponseMetadataJSON != "" {
 		metadata = usage.ResponseHeaderMetadataFromJSON(event.ResponseMetadataJSON)
@@ -1944,7 +1951,7 @@ func codexUsageLimitResetTimeFromHeaders(event usage.Event, now time.Time) (time
 }
 
 func codexUsageLimitSignalFromHeaders(event usage.Event, metadata *usage.ResponseHeaderMetadata) bool {
-	if metadata == nil {
+	if metadata == nil || codexEventIsExplicitImageGenLimit(event, metadata) {
 		return false
 	}
 	if metadata.Quota != nil && strings.TrimSpace(metadata.Quota.RateLimitReachedType) != "" {
@@ -1976,6 +1983,64 @@ func isCodexUsageLimitSignalText(value string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(value))
 	normalized = strings.ReplaceAll(normalized, "-", "_")
 	return strings.Contains(normalized, "usage_limit_reached")
+}
+
+// codexEventIsExplicitImageGenLimit reports whether the event unambiguously
+// identifies Codex's image generation quota pool (imagegen_premium).
+//
+// Metadata precedence and conflict policy:
+//   - Inspects structured ResponseMetadata, persisted ResponseMetadataJSON, and
+//     legacy RawJSON response headers (plus an explicit metadata parameter when
+//     codexUsageLimitSignalFromHeaders is called directly).
+//   - Missing fields in higher-priority metadata fall back to lower-priority
+//     sources so legacy/partial metadata does not hide X-Codex-Active-Limit.
+//   - Malformed metadata, control characters, multi-value/duplicate-key header
+//     conflicts, or conflicting pools across sources (e.g. premium vs
+//     imagegen_premium) fail closed and return false so exemptions never expand
+//     or override trusted text-pool evidence.
+func codexEventIsExplicitImageGenLimit(event usage.Event, extraMetadata *usage.ResponseHeaderMetadata) bool {
+	resolved := ""
+	observe := func(raw string, conflict bool) bool {
+		if conflict {
+			return false
+		}
+		if strings.ContainsFunc(raw, unicode.IsControl) {
+			return false
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return true
+		}
+		if resolved == "" {
+			resolved = trimmed
+			return true
+		}
+		return strings.EqualFold(resolved, trimmed)
+	}
+
+	if extraMetadata != nil && extraMetadata != event.ResponseMetadata && extraMetadata.Quota != nil {
+		if !observe(extraMetadata.Quota.ActiveLimit, extraMetadata.Quota.ActiveLimitConflict) {
+			return false
+		}
+	}
+	if event.ResponseMetadata != nil && event.ResponseMetadata.Quota != nil {
+		if !observe(event.ResponseMetadata.Quota.ActiveLimit, event.ResponseMetadata.Quota.ActiveLimitConflict) {
+			return false
+		}
+	}
+	if strings.TrimSpace(event.ResponseMetadataJSON) != "" {
+		limit, conflict := usage.CodexActiveLimitFromMetadataJSON(event.ResponseMetadataJSON)
+		if !observe(limit, conflict) {
+			return false
+		}
+	}
+	if strings.TrimSpace(event.RawJSON) != "" {
+		limit, conflict := usage.CodexActiveLimitFromRawJSON(event.RawJSON)
+		if !observe(limit, conflict) {
+			return false
+		}
+	}
+	return usage.IsCodexImageGenActiveLimit(resolved)
 }
 
 func codexQuotaReachedResetAtMS(quota *usage.HeaderQuotaMetadata) int64 {
