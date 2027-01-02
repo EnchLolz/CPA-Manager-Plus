@@ -1231,9 +1231,6 @@ def stage_mock_candidate_repo(source):
         dst.write_bytes((repo_root / rel).read_bytes())
     _, runner = stage_renderer(source / "bin/release", mock_cpa_sha, mock_arm64_cpa_sha)
     (source / "bin/release/render-embedded-compose.mjs").write_bytes(runner.read_bytes())
-    qual = source / "tests/fixtures/cpa-v8-qualification/.keep"
-    qual.parent.mkdir(parents=True, exist_ok=True)
-    qual.write_bytes(b"")
 MOCK_VERIFIER_SCRIPT = """\
 import gzip
 import hashlib
