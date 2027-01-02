@@ -5,7 +5,12 @@ import type {
 } from '@/services/api/usageService';
 import type { AuthFileItem } from '@/types/authFile';
 import type { Config } from '@/types/config';
-import type { ModelPrice } from '@/utils/usage';
+import type {
+  CostFallbackReason,
+  CostMissingComponent,
+  CostPricingStatus,
+  ModelPrice,
+} from '@/utils/usage';
 import type {
   ApiKeyDisplayInfo,
   MonitoringAuthMeta,
@@ -189,6 +194,9 @@ export type MonitoringEventRow = {
   cacheCreationTokens: number;
   totalTokens: number;
   totalCost: number;
+  costStatus?: CostPricingStatus;
+  costFallbackReasons?: CostFallbackReason[];
+  costMissingComponents?: CostMissingComponent[];
   reasoningEffort?: string;
   serviceTier?: string;
   requestServiceTier?: string;
@@ -221,6 +229,8 @@ export type MonitoringSummary = {
   cacheHitRate?: number;
   totalTokens: number;
   totalCost: number;
+  pricingUnavailable?: boolean;
+  pricingPartial?: boolean;
   averageLatencyMs: number | null;
   rpm30m: number;
   tpm30m: number;
@@ -246,6 +256,8 @@ export type MonitoringAccountModelSpendRow = {
   cacheCreationTokens: number;
   totalTokens: number;
   totalCost: number;
+  pricingUnavailable?: boolean;
+  pricingPartial?: boolean;
   lastSeenAt: number;
 };
 
@@ -273,6 +285,8 @@ export type MonitoringAccountRow = {
   cacheCreationTokens: number;
   totalTokens: number;
   totalCost: number;
+  pricingUnavailable?: boolean;
+  pricingPartial?: boolean;
   averageLatencyMs: number | null;
   lastSeenAt: number;
   recentPattern: boolean[];
@@ -306,6 +320,8 @@ export type MonitoringApiKeyRow = {
   cacheCreationTokens: number;
   totalTokens: number;
   totalCost: number;
+  pricingUnavailable?: boolean;
+  pricingPartial?: boolean;
   averageLatencyMs: number | null;
   lastSeenAt: number;
   models: MonitoringApiKeyModelSpendRow[];

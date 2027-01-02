@@ -84,7 +84,8 @@ const candidateHydrationColumns = `
 		s.used_percent, s.remaining_percent, s.used_value, s.limit_value,
 		coalesce(s.quota_unit, ''), s.reset_credits_available,
 		coalesce(s.reset_credits_json, ''), coalesce(s.plan_type, ''),
-		coalesce(s.window_label, ''), coalesce(s.description, ''), s.created_at_ms`
+		coalesce(s.window_label, ''), coalesce(s.description, ''), s.created_at_ms,
+		coalesce(window.inventory_scope_key, '')`
 
 const candidateAvailabilityOrderExpr = `case when coalesce(s.observation_id, 0) = 0 then 0 else case coalesce(window.availability, 'inactive') when 'active' then 0 when 'pending_absent' then 1 else 2 end end`
 

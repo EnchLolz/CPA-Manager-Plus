@@ -32,6 +32,7 @@ const noChecks = {
   docker_all_images: false,
   release_content: false,
   arm64_linux: false,
+  docs_only: false,
 };
 
 const allEnabledChecks = {
@@ -56,32 +57,10 @@ const allEnabledChecks = {
   docker: true,
   release_content: true,
   arm64_linux: true,
+  docs_only: false,
 };
 
 describe('PR check classifier', () => {
-  it('runs repo checks for each AQ-01/02 evidence and runner path independently', () => {
-    for (const filePath of [
-      'bin/ci/validate-cpa-v8-evidence.mjs',
-      'bin/ci/run-cpa-v8-qualification.mjs',
-      'bin/ci/prepare-cpa-v8-artifact.py',
-      'bin/ci/cpa-v8-external-fixtures.mjs',
-      'tests/cpaV8ExternalSafety.test.mjs',
-      'bin/ci/cpa-v8-usage-fixtures.mjs',
-      'bin/ci/cpa-v8-stage-fixtures.mjs',
-      'tests/cpaV8UsageStage.test.mjs',
-      'bin/ci/cpa-v8-extension-fixtures.mjs',
-      'tests/cpaV8ExtensionGuard.test.mjs',
-      'tests/fixtures/cpa-v8-qualification/Dockerfile.runner',
-      'tests/cpaV8QualificationRunner.test.mjs',
-      'tests/fixtures/cpa-v8-qualification/manifest.json',
-      'tests/fixtures/cpa-v8-qualification/README.md',
-      'tests/cpaV8EvidenceContract.test.mjs',
-    ]) {
-      expect(classifyChangedFiles([filePath])).toEqual({ ...noChecks, repo_contracts: true });
-    }
-    expect(classifyChangedFiles(['bin/ci/validate-cpa-v8-evidence-other.mjs'])).toEqual(noChecks);
-  });
-
   // The toolchain baseline assertions live in tests/ciWorkflowIntegrity.test.mjs,
   // which Repo Contracts runs, so a PR that only moves a baseline must still
   // run it (otherwise the Go/Node/image pins could regress unchecked).
@@ -135,7 +114,10 @@ describe('PR check classifier', () => {
       });
     }
     expect(classifyChangedFiles(['bin/ci/readiness-gate-bc-other.mjs'])).toEqual(noChecks);
-    expect(classifyChangedFiles(['docs/architecture/other/readiness.md'])).toEqual(noChecks);
+    expect(classifyChangedFiles(['docs/architecture/other/readiness.md'])).toEqual({
+      ...noChecks,
+      docs_only: true,
+    });
   });
 
   // The Panel Lite acceptance and its native `node:test` suite run in Repo Contracts.
@@ -229,8 +211,23 @@ describe('PR check classifier', () => {
     expect(classifyChangedFiles([])).toEqual(allEnabledChecks);
   });
 
-  it('skips application checks for ordinary non-site docs changes', () => {
-    expect(classifyChangedFiles(['docs/release.md'])).toEqual(noChecks);
+  it('marks documentation-only changes with docs_only and skips application checks', () => {
+    expect(classifyChangedFiles(['docs/release.md'])).toEqual({
+      ...noChecks,
+      docs_only: true,
+    });
+    expect(classifyChangedFiles(['.gitattributes'])).toEqual(noChecks);
+    expect(classifyChangedFiles(['bin/ci/fresh-new-installation.mjs'])).toEqual({
+      ...noChecks,
+      repo_contracts: true,
+    });
+    expect(
+      classifyChangedFiles(['docs/release.md', 'bin/ci/fresh-new-installation.mjs'])
+    ).toEqual({
+      ...noChecks,
+      repo_contracts: true,
+    });
+    expect(classifyChangedFiles(['docs/release.md', '.gitattributes'])).toEqual(noChecks);
   });
 
   it('retains full images for shared context and Runtime changes', () => {
@@ -282,7 +279,10 @@ describe('PR check classifier', () => {
 
   it('skips build and frontend jobs for README changes (Scope already scans them)', () => {
     for (const filePath of ['README.md', 'README_CN.md', 'README_JA.md']) {
-      expect(classifyChangedFiles([filePath])).toEqual(noChecks);
+      expect(classifyChangedFiles([filePath])).toEqual({
+        ...noChecks,
+        docs_only: true,
+      });
     }
   });
 
@@ -307,10 +307,12 @@ describe('PR check classifier', () => {
     expect(classifyChangedFiles(['docs/release-notes/v1.2.3-zh.md'])).toEqual({
       ...noChecks,
       release_content: true,
+      docs_only: true,
     });
     expect(classifyChangedFiles(['docs/release-posts/v1.2.3-telegram.html'])).toEqual({
       ...noChecks,
       release_content: true,
+      docs_only: true,
     });
     expect(classifyChangedFiles(['bin/release/validate-release.mjs'])).toEqual({
       ...noChecks,
@@ -749,7 +751,7 @@ describe('PR check classifier', () => {
   it('runs workflow integrity without expanding unrelated product gates', () => {
     for (const filePath of [
       '.github/workflows/release.yml',
-      '.github/workflows/qualification-src11.yml',
+      '.github/workflows/security.yml',
     ]) {
       expect(classifyChangedFiles([filePath])).toEqual({
         ...noChecks,

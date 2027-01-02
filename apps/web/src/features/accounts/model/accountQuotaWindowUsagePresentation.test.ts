@@ -3192,5 +3192,443 @@ describe('accountQuotaWindowUsagePresentation', () => {
       expect(exactObsPlusOne.forecastState).toBe('insufficient_evidence');
       expect(exactObsPlusOne.currentCost).toBe(1.1);
     });
+
+    it('separates unavailable/partial cost from trusted request/token forecasts while preserving explicit $0', () => {
+      const startMs = Date.UTC(2026, 3, 1, 0, 0, 0);
+      const obsMs = startMs + 3_600_000;
+      const nowMs = obsMs;
+      const claudeRow = makeAccountRow({ provider: 'claude' });
+      const weekEndMs = startMs + 7 * 86_400_000;
+      const baseWindow: AccountQuotaWindowUsagePresentationInput = {
+        key: 'seven-day',
+        providerWindowId: 'seven-day',
+        windowMode: 'fixed',
+        observationSource: 'api_query',
+        availability: 'active',
+        limitWindowSeconds: 7 * 86_400,
+        usedPercent: 25,
+        remainingPercent: 75,
+        cycleStartMs: startMs,
+        cycleEndMs: weekEndMs,
+        observedAtMs: obsMs,
+        quotaProgressObservedAtMs: obsMs,
+        currentCycle: {
+          id: 21,
+          activationId: 2,
+          state: 'active',
+          scheduledStartMs: startMs,
+          scheduledEndMs: weekEndMs,
+          actualStartMs: startMs,
+          actualEndMs: null,
+          durationSeconds: 7 * 86_400,
+          boundaryAccuracy: 'exact',
+          endReason: '',
+          parentCycleId: 20,
+          forecastEligible: true,
+        },
+        accountingCycle: {
+          startMs,
+          endMs: weekEndMs,
+          refillCount: 0,
+          complete: true,
+        },
+        forecastSegment: {
+          startMs,
+          baselineObservedAtMs: startMs,
+          baselineUsedPercent: 0,
+          observedAtMs: obsMs,
+          usedPercent: 25,
+          transitionKind: 'scheduled',
+          eligible: true,
+        },
+      };
+
+      // All-partial window: pricing_unavailable=true, total_cost=0 -> must withhold currentCost/forecastCost while keeping valid token forecast.
+      const allPartial = resolveAccountQuotaWindowUsageAndForecast(
+        claudeRow,
+        baseWindow,
+        new Map([
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: startMs,
+              to_ms: nowMs,
+              total_requests: 1,
+              total_tokens: 1_500_000,
+              total_cost: 0,
+              pricing_unavailable: true,
+              pricing_partial: true,
+              last_seen_ms: obsMs,
+            }),
+          ],
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current', undefined, 'observed'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: startMs,
+              to_ms: obsMs + 1,
+              total_requests: 1,
+              total_tokens: 1_500_000,
+              total_cost: 0,
+              pricing_unavailable: true,
+              pricing_partial: true,
+              last_seen_ms: obsMs,
+            }),
+          ],
+        ])
+      );
+      expect(allPartial.currentUsage?.pricingUnavailable).toBe(true);
+      expect(allPartial.currentCost).toBeNull();
+      expect(allPartial.forecastCost).toBeNull();
+      expect(allPartial.currentTokens).toBe(1_500_000);
+      expect(allPartial.forecastTokens).toBe(6_000_000);
+      expect(allPartial.forecast?.costUnavailable).toBe(true);
+      expect(allPartial.forecastRemaining?.costUnavailable).toBe(true);
+
+      // Mixed window: pricing_partial=true, complete subtotal=$1 -> must not publish unqualified trusted spend or spend forecast.
+      const mixed = resolveAccountQuotaWindowUsageAndForecast(
+        claudeRow,
+        baseWindow,
+        new Map([
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: startMs,
+              to_ms: nowMs,
+              total_requests: 2,
+              total_tokens: 2_500_000,
+              total_cost: 1.0,
+              pricing_partial: true,
+              last_seen_ms: obsMs,
+            }),
+          ],
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current', undefined, 'observed'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: startMs,
+              to_ms: obsMs + 1,
+              total_requests: 2,
+              total_tokens: 2_500_000,
+              total_cost: 1.0,
+              pricing_partial: true,
+              last_seen_ms: obsMs,
+            }),
+          ],
+        ])
+      );
+      expect(mixed.currentUsage?.pricingPartial).toBe(true);
+      expect(mixed.currentCost).toBeNull();
+      expect(mixed.forecastCost).toBeNull();
+      expect(mixed.forecastTokens).toBe(10_000_000);
+      expect(mixed.forecast?.costUnavailable).toBe(true);
+
+      // Explicitly free complete window: total_cost=0 without pricingUnavailable/pricingPartial -> stays trusted $0.
+      const explicitZero = resolveAccountQuotaWindowUsageAndForecast(
+        claudeRow,
+        baseWindow,
+        new Map([
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: startMs,
+              to_ms: nowMs,
+              total_requests: 1,
+              total_tokens: 1_000_000,
+              total_cost: 0,
+              last_seen_ms: obsMs,
+            }),
+          ],
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current', undefined, 'observed'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: startMs,
+              to_ms: obsMs + 1,
+              total_requests: 1,
+              total_tokens: 1_000_000,
+              total_cost: 0,
+              last_seen_ms: obsMs,
+            }),
+          ],
+        ])
+      );
+      expect(explicitZero.currentCost).toBe(0);
+      expect(explicitZero.forecastCost).toBe(0);
+      expect(explicitZero.forecast?.costUnavailable).toBeUndefined();
+
+      // Observation-boundary transition: current ($1 complete, 1 req, 1M tok) -> observed + 1ms ($0 unavailable, 2 req, 2.5M tok).
+      // Must NOT reject valid request/token forecast on 0 < 1 cost drop, while keeping forecast/remaining cost unavailable.
+      const boundaryTransition = resolveAccountQuotaWindowUsageAndForecast(
+        claudeRow,
+        baseWindow,
+        new Map([
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: startMs,
+              to_ms: nowMs,
+              total_requests: 1,
+              total_tokens: 1_000_000,
+              total_cost: 1.0,
+              last_seen_ms: obsMs - 1_000,
+            }),
+          ],
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current', undefined, 'observed'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: startMs,
+              to_ms: obsMs + 1,
+              total_requests: 2,
+              total_tokens: 2_500_000,
+              total_cost: 0,
+              pricing_unavailable: true,
+              pricing_partial: true,
+              last_seen_ms: obsMs,
+            }),
+          ],
+        ])
+      );
+      expect(boundaryTransition.forecast).not.toBeNull();
+      expect(boundaryTransition.forecast?.requests).toBe(8);
+      expect(boundaryTransition.forecastTokens).toBe(10_000_000);
+      expect(boundaryTransition.currentCost).toBe(1.0);
+      expect(boundaryTransition.forecastCost).toBeNull();
+      expect(boundaryTransition.forecast?.costUnavailable).toBe(true);
+      expect(boundaryTransition.forecastRemaining?.costUnavailable).toBe(true);
+
+      // Previous-cycle fallback ($12 complete) with current partial ($1 partial):
+      // forecast total ($12) stays valid, while remaining cost MUST be unavailable (never fabricated $11).
+      const prevStartMs = startMs - 7 * 86_400_000;
+      const prevFallbackWithPartialCurrent = resolveAccountQuotaWindowUsageAndForecast(
+        claudeRow,
+        {
+          ...baseWindow,
+          accountingCycle: undefined,
+          usedPercent: 0,
+          remainingPercent: 100,
+          previousCycle: {
+            id: 20,
+            activationId: 1,
+            state: 'closed',
+            scheduledStartMs: prevStartMs,
+            scheduledEndMs: startMs,
+            actualStartMs: prevStartMs,
+            actualEndMs: startMs,
+            durationSeconds: 7 * 86_400,
+            boundaryAccuracy: 'exact',
+            endReason: 'scheduled',
+            parentCycleId: null,
+            forecastEligible: true,
+          },
+          forecastSegment: {
+            startMs,
+            baselineObservedAtMs: startMs,
+            baselineUsedPercent: 0,
+            observedAtMs: obsMs,
+            usedPercent: 0,
+            transitionKind: 'scheduled',
+            eligible: false,
+          },
+        },
+        new Map([
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: startMs,
+              to_ms: nowMs,
+              total_requests: 2,
+              total_tokens: 2_500_000,
+              total_cost: 1.0,
+              pricing_partial: true,
+              last_seen_ms: obsMs - 1_000,
+            }),
+          ],
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'previous'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              period: 'previous',
+              from_ms: prevStartMs,
+              to_ms: startMs,
+              total_requests: 12,
+              total_tokens: 12_000_000,
+              total_cost: 12.0,
+              last_seen_ms: startMs - 1_000,
+            }),
+          ],
+        ])
+      );
+      expect(prevFallbackWithPartialCurrent.forecast?.basis).toBe('previous');
+      expect(prevFallbackWithPartialCurrent.forecastCost).toBe(12.0);
+      expect(prevFallbackWithPartialCurrent.forecast?.costUnavailable).toBeUndefined();
+      expect(prevFallbackWithPartialCurrent.currentCost).toBeNull();
+      expect(prevFallbackWithPartialCurrent.forecastRemaining?.tokens).toBe(9_500_000);
+      expect(prevFallbackWithPartialCurrent.forecastRemaining?.costUnavailable).toBe(true);
+
+      // Non-zero baseline segment-delta: pre-baseline $10 partial + post-baseline $1 complete.
+      // Merged cumulative window has 2 req / 2.5M tok / $0 unavailable; post-baseline segment has 1 req / 1M tok / $1 complete.
+      // At 25% -> 50% progress, must produce 4 req / 4.5M tok forecast (not rejected by $0 < $1) with cost unavailable.
+      const baselineMs = startMs + 1_800_000;
+      const segDeltaResult = resolveAccountQuotaWindowUsageAndForecast(
+        claudeRow,
+        {
+          ...baseWindow,
+          usedPercent: 50,
+          remainingPercent: 50,
+          forecastSegment: {
+            startMs,
+            baselineObservedAtMs: baselineMs,
+            baselineUsedPercent: 25,
+            observedAtMs: obsMs,
+            usedPercent: 50,
+            transitionKind: 'scheduled',
+            eligible: true,
+          },
+        },
+        new Map([
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: startMs,
+              to_ms: nowMs,
+              total_requests: 2,
+              total_tokens: 2_500_000,
+              total_cost: 0,
+              pricing_unavailable: true,
+              pricing_partial: true,
+              last_seen_ms: obsMs,
+            }),
+          ],
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current', undefined, 'observed'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: startMs,
+              to_ms: obsMs + 1,
+              total_requests: 2,
+              total_tokens: 2_500_000,
+              total_cost: 0,
+              pricing_unavailable: true,
+              pricing_partial: true,
+              last_seen_ms: obsMs,
+            }),
+          ],
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current', undefined, 'segment'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: baselineMs + 1,
+              to_ms: obsMs + 1,
+              total_requests: 1,
+              total_tokens: 1_000_000,
+              total_cost: 1.0,
+              last_seen_ms: obsMs,
+            }),
+          ],
+        ])
+      );
+      expect(segDeltaResult.forecast?.basis).toBe('segment_delta');
+      expect(segDeltaResult.forecast?.requests).toBe(4);
+      expect(segDeltaResult.forecastTokens).toBe(4_500_000);
+      expect(segDeltaResult.forecastCost).toBeNull();
+      expect(segDeltaResult.forecast?.costUnavailable).toBe(true);
+      expect(segDeltaResult.forecastRemaining?.requests).toBe(2);
+      expect(segDeltaResult.forecastRemaining?.tokens).toBe(2_000_000);
+      expect(segDeltaResult.forecastRemaining?.costUnavailable).toBe(true);
+
+      // Regular quota path with an untrusted huge partial cost subtotal must not fail finiteness
+      // or hide a valid request/token forecast.
+      const hugePartialResult = resolveAccountQuotaWindowUsageAndForecast(
+        claudeRow,
+        baseWindow,
+        new Map([
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: startMs,
+              to_ms: nowMs,
+              total_requests: 2,
+              total_tokens: 1_500_000,
+              total_cost: 1e308,
+              pricing_partial: true,
+              last_seen_ms: obsMs,
+            }),
+          ],
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current', undefined, 'observed'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: startMs,
+              to_ms: obsMs + 1,
+              total_requests: 2,
+              total_tokens: 1_500_000,
+              total_cost: 1e308,
+              pricing_partial: true,
+              last_seen_ms: obsMs,
+            }),
+          ],
+        ])
+      );
+      expect(hugePartialResult.forecastState).toBe('ready');
+      expect(hugePartialResult.forecastTokens).toBe(6_000_000);
+      expect(hugePartialResult.forecast?.requests).toBe(8);
+      expect(hugePartialResult.forecastCost).toBeNull();
+      expect(hugePartialResult.forecast?.costUnavailable).toBe(true);
+
+      // Legacy rc.4 path (no observedUsage, no forecastSegment) must also pass costUnavailable
+      // so an untrusted huge partial cost cannot overflow and hide the request/token forecast.
+      const legacyHugePartialResult = resolveAccountQuotaWindowUsageAndForecast(
+        claudeRow,
+        {
+          ...baseWindow,
+          forecastSegment: undefined,
+        },
+        new Map([
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'current'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              from_ms: startMs,
+              to_ms: nowMs,
+              total_requests: 2,
+              total_tokens: 1_500_000,
+              total_cost: 1e308,
+              pricing_partial: true,
+              last_seen_ms: obsMs - 1_000,
+            }),
+          ],
+        ])
+      );
+      expect(legacyHugePartialResult.forecastState).toBe('ready');
+      expect(legacyHugePartialResult.forecastTokens).toBe(6_000_000);
+      expect(legacyHugePartialResult.forecast?.requests).toBe(8);
+      expect(legacyHugePartialResult.forecastCost).toBeNull();
+      expect(legacyHugePartialResult.forecast?.costUnavailable).toBe(true);
+    });
   });
 });

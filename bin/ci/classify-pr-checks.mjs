@@ -24,6 +24,7 @@ const CHECK_NAMES = [
   'docker_all_images',
   'release_content',
   'arm64_linux',
+  'docs_only',
 ];
 
 const FORBIDDEN_INVISIBLE_CODE_POINTS = new Set([
@@ -120,13 +121,7 @@ const triggersRepoContracts = (filePath) =>
   filePath === 'apps/runtime-supervisor/go.mod' ||
   filePath === '.github/dependabot.yml' ||
   filePath === 'bin/install-cpamp.sh' ||
-  filePath === 'bin/ci/validate-cpa-v8-evidence.mjs' ||
-  filePath === 'bin/ci/run-cpa-v8-qualification.mjs' ||
-  filePath === 'bin/ci/prepare-cpa-v8-artifact.py' ||
-  filePath === 'bin/ci/cpa-v8-external-fixtures.mjs' ||
-  filePath === 'bin/ci/cpa-v8-usage-fixtures.mjs' ||
-  filePath === 'bin/ci/cpa-v8-stage-fixtures.mjs' ||
-  filePath === 'bin/ci/cpa-v8-extension-fixtures.mjs' ||
+  filePath === 'bin/ci/fresh-new-installation.mjs' ||
   filePath === 'bin/ci/check-design-tokens.mjs' ||
   filePath === 'bin/ci/design-token-baseline.json' ||
   filePath === 'bin/ci/design-token-runtime-properties.json' ||
@@ -339,9 +334,21 @@ const triggersArm64Linux = (filePath) =>
   filePath === 'Dockerfile' ||
   startsWithPath(filePath, 'docker/runtime');
 
+const isDocsOnlyFile = (filePath) =>
+  !triggersRepoContracts(filePath) &&
+  (startsWithPath(filePath, 'docs') ||
+    /^README([._-][^/]+)?\.md$/i.test(filePath) ||
+    filePath === 'CHANGELOG.md' ||
+    filePath === 'SECURITY.md' ||
+    filePath === 'CONTRIBUTING.md' ||
+    filePath === 'CODE_OF_CONDUCT.md' ||
+    filePath === 'LICENSE');
+
 export const classifyChangedFiles = (changedFiles) => {
   const files = normalizeChangedFiles(changedFiles);
-  if (files.length === 0 || files.some(triggersAllChecks)) return allChecks(true);
+  if (files.length === 0 || files.some(triggersAllChecks)) {
+    return { ...allChecks(true), docs_only: false };
+  }
 
   const frontend = files.some(triggersFrontend);
   const managerServer = files.some(triggersManagerServer);
@@ -368,6 +375,7 @@ export const classifyChangedFiles = (changedFiles) => {
     docker_all_images: files.some(triggersDockerAllImages),
     release_content: files.some(triggersReleaseContent),
     arm64_linux: files.some(triggersArm64Linux),
+    docs_only: files.every(isDocsOnlyFile),
   };
 };
 

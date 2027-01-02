@@ -194,7 +194,14 @@ func queryCubeRowsOn(ctx context.Context, q cubeReadQueryer, filter AnalyticsFil
 		coalesce(sum(case when coalesce(stream, 0) = 1 and ttft_ms is not null and ttft_ms > 0 and latency_ms is not null and latency_ms > ttft_ms and stream_eff_output_value > 0 and reasoning_separate_value = 1 then max(coalesce(reasoning_tokens, 0), 0) else 0 end), 0),
 		coalesce(sum(case when coalesce(stream, 0) = 1 and ttft_ms is not null and ttft_ms > 0 and latency_ms is not null and latency_ms > ttft_ms and stream_eff_output_value > 0 then latency_ms - ttft_ms else 0 end), 0)
 	from banded_events
-	group by 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+	group by 1, 2, 3, 4, 5, 6, 7, 8, 9, 10`+usage.SQLRawPricingComponentGroupBy(
+		"normalized_total_input_value",
+		"coalesce(output_tokens, 0)",
+		"coalesce(reasoning_tokens, 0)",
+		"compatible_cached_tokens_value",
+		"coalesce(cache_read_tokens, 0)",
+		"coalesce(cache_creation_tokens, 0)",
+	)+`
 	order by 1, 2, 3, 4, 5, 6, 7, 8, 9, 10`,
 		requestedModelExpr,
 		analyticsModelExpr,

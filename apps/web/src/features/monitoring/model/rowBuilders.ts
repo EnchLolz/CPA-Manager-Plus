@@ -323,7 +323,26 @@ export const buildMonitoringSummary = (rows: MonitoringEventRow[]): MonitoringSu
     { hitTokens: 0, inputTokens: 0 }
   );
   const totalTokens = rows.reduce((sum, row) => sum + row.totalTokens, 0);
-  const totalCost = rows.reduce((sum, row) => sum + row.totalCost, 0);
+  let totalCost = 0;
+  let completeCostCalls = 0;
+  let partialCostCalls = 0;
+  let unpricedCostCalls = 0;
+  rows.forEach((row) => {
+    if (row.costStatus === 'partial') {
+      partialCostCalls += 1;
+      return;
+    }
+    if (row.costStatus === 'unpriced') {
+      unpricedCostCalls += 1;
+      return;
+    }
+    totalCost += row.totalCost;
+    completeCostCalls += 1;
+  });
+  const pricingUnavailable =
+    totalCalls > 0 && completeCostCalls === 0 && (partialCostCalls > 0 || unpricedCostCalls > 0);
+  const pricingPartial =
+    partialCostCalls > 0 || (completeCostCalls > 0 && unpricedCostCalls > 0);
 
   let latencySum = 0;
   let latencyCount = 0;
@@ -369,6 +388,8 @@ export const buildMonitoringSummary = (rows: MonitoringEventRow[]): MonitoringSu
     ),
     totalTokens,
     totalCost,
+    ...(pricingUnavailable ? { pricingUnavailable: true } : {}),
+    ...(pricingPartial ? { pricingPartial: true } : {}),
     averageLatencyMs: latencyCount > 0 ? latencySum / latencyCount : null,
     rpm30m: recentRows.length / 30,
     tpm30m: recentTokens / 30,
@@ -413,6 +434,9 @@ export const buildAccountRows = (rows: MonitoringEventRow[]): MonitoringAccountR
           cacheCreationTokens: number;
           totalTokens: number;
           totalCost: number;
+          completeCostCalls: number;
+          partialCostCalls: number;
+          unpricedCostCalls: number;
           lastSeenAt: number;
         }
       >;
@@ -427,6 +451,9 @@ export const buildAccountRows = (rows: MonitoringEventRow[]): MonitoringAccountR
       cacheCreationTokens: number;
       totalTokens: number;
       totalCost: number;
+      completeCostCalls: number;
+      partialCostCalls: number;
+      unpricedCostCalls: number;
       latencySum: number;
       latencyCount: number;
       lastSeenAt: number;
@@ -472,6 +499,9 @@ export const buildAccountRows = (rows: MonitoringEventRow[]): MonitoringAccountR
       cacheCreationTokens: 0,
       totalTokens: 0,
       totalCost: 0,
+      completeCostCalls: 0,
+      partialCostCalls: 0,
+      unpricedCostCalls: 0,
       latencySum: 0,
       latencyCount: 0,
       lastSeenAt: 0,
@@ -498,7 +528,14 @@ export const buildAccountRows = (rows: MonitoringEventRow[]): MonitoringAccountR
     existing.cacheReadTokens += row.cacheReadTokens;
     existing.cacheCreationTokens += row.cacheCreationTokens;
     existing.totalTokens += row.totalTokens;
-    existing.totalCost += row.totalCost;
+    if (row.costStatus === 'partial') {
+      existing.partialCostCalls += 1;
+    } else if (row.costStatus === 'unpriced') {
+      existing.unpricedCostCalls += 1;
+    } else {
+      existing.totalCost += row.totalCost;
+      existing.completeCostCalls += 1;
+    }
     existing.lastSeenAt = Math.max(existing.lastSeenAt, row.timestampMs);
 
     if (row.latencyMs !== null) {
@@ -518,6 +555,9 @@ export const buildAccountRows = (rows: MonitoringEventRow[]): MonitoringAccountR
       cacheCreationTokens: 0,
       totalTokens: 0,
       totalCost: 0,
+      completeCostCalls: 0,
+      partialCostCalls: 0,
+      unpricedCostCalls: 0,
       lastSeenAt: 0,
     };
 
@@ -530,7 +570,14 @@ export const buildAccountRows = (rows: MonitoringEventRow[]): MonitoringAccountR
     modelEntry.cacheReadTokens += row.cacheReadTokens;
     modelEntry.cacheCreationTokens += row.cacheCreationTokens;
     modelEntry.totalTokens += row.totalTokens;
-    modelEntry.totalCost += row.totalCost;
+    if (row.costStatus === 'partial') {
+      modelEntry.partialCostCalls += 1;
+    } else if (row.costStatus === 'unpriced') {
+      modelEntry.unpricedCostCalls += 1;
+    } else {
+      modelEntry.totalCost += row.totalCost;
+      modelEntry.completeCostCalls += 1;
+    }
     modelEntry.lastSeenAt = Math.max(modelEntry.lastSeenAt, row.timestampMs);
     existing.modelMap.set(row.model, modelEntry);
 
@@ -544,6 +591,12 @@ export const buildAccountRows = (rows: MonitoringEventRow[]): MonitoringAccountR
       const sourceKeys = Array.from(item.sourceKeys).sort();
       const sourceHashes = Array.from(item.sourceHashes).sort();
       const apiKeyHashes = Array.from(item.apiKeyHashes).sort();
+      const itemPricingUnavailable =
+        item.totalCalls > 0 &&
+        item.completeCostCalls === 0 &&
+        (item.partialCostCalls > 0 || item.unpricedCostCalls > 0);
+      const itemPricingPartial =
+        item.partialCostCalls > 0 || (item.completeCostCalls > 0 && item.unpricedCostCalls > 0);
       return {
         id: item.id,
         account: item.account,
@@ -574,14 +627,38 @@ export const buildAccountRows = (rows: MonitoringEventRow[]): MonitoringAccountR
         cacheCreationTokens: item.cacheCreationTokens,
         totalTokens: item.totalTokens,
         totalCost: item.totalCost,
+        ...(itemPricingUnavailable ? { pricingUnavailable: true } : {}),
+        ...(itemPricingPartial ? { pricingPartial: true } : {}),
         averageLatencyMs: item.latencyCount > 0 ? item.latencySum / item.latencyCount : null,
         lastSeenAt: item.lastSeenAt,
         recentPattern: buildRecentPattern(item.rows),
         models: Array.from(item.modelMap.values())
-          .map((model) => ({
-            ...model,
-            successRate: model.totalCalls > 0 ? model.successCalls / model.totalCalls : 1,
-          }))
+          .map((model) => {
+            const mUnavailable =
+              model.totalCalls > 0 &&
+              model.completeCostCalls === 0 &&
+              (model.partialCostCalls > 0 || model.unpricedCostCalls > 0);
+            const mPartial =
+              model.partialCostCalls > 0 ||
+              (model.completeCostCalls > 0 && model.unpricedCostCalls > 0);
+            return {
+              model: model.model,
+              totalCalls: model.totalCalls,
+              successCalls: model.successCalls,
+              failureCalls: model.failureCalls,
+              successRate: model.totalCalls > 0 ? model.successCalls / model.totalCalls : 1,
+              inputTokens: model.inputTokens,
+              outputTokens: model.outputTokens,
+              cachedTokens: model.cachedTokens,
+              cacheReadTokens: model.cacheReadTokens,
+              cacheCreationTokens: model.cacheCreationTokens,
+              totalTokens: model.totalTokens,
+              totalCost: model.totalCost,
+              ...(mUnavailable ? { pricingUnavailable: true } : {}),
+              ...(mPartial ? { pricingPartial: true } : {}),
+              lastSeenAt: model.lastSeenAt,
+            };
+          })
           .sort(
             (left, right) => right.totalCost - left.totalCost || right.totalCalls - left.totalCalls
           ),
@@ -629,6 +706,9 @@ export const buildApiKeyRows = (
           cacheCreationTokens: number;
           totalTokens: number;
           totalCost: number;
+          completeCostCalls: number;
+          partialCostCalls: number;
+          unpricedCostCalls: number;
           lastSeenAt: number;
         }
       >;
@@ -642,6 +722,9 @@ export const buildApiKeyRows = (
       cacheCreationTokens: number;
       totalTokens: number;
       totalCost: number;
+      completeCostCalls: number;
+      partialCostCalls: number;
+      unpricedCostCalls: number;
       latencySum: number;
       latencyCount: number;
       lastSeenAt: number;
@@ -698,6 +781,9 @@ export const buildApiKeyRows = (
       cacheCreationTokens: 0,
       totalTokens: 0,
       totalCost: 0,
+      completeCostCalls: 0,
+      partialCostCalls: 0,
+      unpricedCostCalls: 0,
       latencySum: 0,
       latencyCount: 0,
       lastSeenAt: 0,
@@ -747,7 +833,14 @@ export const buildApiKeyRows = (
     existing.cacheReadTokens += row.cacheReadTokens;
     existing.cacheCreationTokens += row.cacheCreationTokens;
     existing.totalTokens += row.totalTokens;
-    existing.totalCost += row.totalCost;
+    if (row.costStatus === 'partial') {
+      existing.partialCostCalls += 1;
+    } else if (row.costStatus === 'unpriced') {
+      existing.unpricedCostCalls += 1;
+    } else {
+      existing.totalCost += row.totalCost;
+      existing.completeCostCalls += 1;
+    }
     existing.lastSeenAt = Math.max(existing.lastSeenAt, row.timestampMs);
 
     if (row.latencyMs !== null) {
@@ -767,6 +860,9 @@ export const buildApiKeyRows = (
       cacheCreationTokens: 0,
       totalTokens: 0,
       totalCost: 0,
+      completeCostCalls: 0,
+      partialCostCalls: 0,
+      unpricedCostCalls: 0,
       lastSeenAt: 0,
     };
 
@@ -779,7 +875,14 @@ export const buildApiKeyRows = (
     modelEntry.cacheReadTokens += row.cacheReadTokens;
     modelEntry.cacheCreationTokens += row.cacheCreationTokens;
     modelEntry.totalTokens += row.totalTokens;
-    modelEntry.totalCost += row.totalCost;
+    if (row.costStatus === 'partial') {
+      modelEntry.partialCostCalls += 1;
+    } else if (row.costStatus === 'unpriced') {
+      modelEntry.unpricedCostCalls += 1;
+    } else {
+      modelEntry.totalCost += row.totalCost;
+      modelEntry.completeCostCalls += 1;
+    }
     modelEntry.lastSeenAt = Math.max(modelEntry.lastSeenAt, row.timestampMs);
     existing.modelMap.set(row.model, modelEntry);
 
@@ -787,42 +890,72 @@ export const buildApiKeyRows = (
   });
 
   return Array.from(grouped.values())
-    .map((item) => ({
-      id: item.id,
-      apiKeyHash: item.apiKeyHash,
-      apiKeyLabel: item.apiKeyLabel || item.apiKeyMasked || formatApiKeyHashLabel(item.apiKeyHash),
-      apiKeyMasked: item.apiKeyMasked || item.apiKeyLabel || formatApiKeyHashLabel(item.apiKeyHash),
-      ...(item.apiKeyDisplayName ? { apiKeyDisplayName: item.apiKeyDisplayName } : {}),
-      ...(item.apiKeyIsRevoked ? { apiKeyIsRevoked: item.apiKeyIsRevoked } : {}),
-      ...(item.apiKeyIsRotated ? { apiKeyIsRotated: item.apiKeyIsRotated } : {}),
-      ...(item.apiKeyLifecycle ? { apiKeyLifecycle: item.apiKeyLifecycle } : {}),
-      apiKeyCopyValue: item.apiKeyCopyValue,
-      isUnknown: item.isUnknown,
-      authLabels: Array.from(item.authLabels).filter(Boolean).sort(),
-      sourceLabels: Array.from(item.sourceLabels).filter(Boolean).sort(),
-      channels: Array.from(item.channels).filter(Boolean).sort(),
-      totalCalls: item.totalCalls,
-      successCalls: item.successCalls,
-      failureCalls: item.failureCalls,
-      successRate: item.totalCalls > 0 ? item.successCalls / item.totalCalls : 1,
-      inputTokens: item.inputTokens,
-      outputTokens: item.outputTokens,
-      cachedTokens: item.cachedTokens,
-      cacheReadTokens: item.cacheReadTokens,
-      cacheCreationTokens: item.cacheCreationTokens,
-      totalTokens: item.totalTokens,
-      totalCost: item.totalCost,
-      averageLatencyMs: item.latencyCount > 0 ? item.latencySum / item.latencyCount : null,
-      lastSeenAt: item.lastSeenAt,
-      models: Array.from(item.modelMap.values())
-        .map((model) => ({
-          ...model,
-          successRate: model.totalCalls > 0 ? model.successCalls / model.totalCalls : 1,
-        }))
-        .sort(
-          (left, right) => right.totalCost - left.totalCost || right.totalCalls - left.totalCalls
-        ),
-    }))
+    .map((item) => {
+      const itemPricingUnavailable =
+        item.totalCalls > 0 &&
+        item.completeCostCalls === 0 &&
+        (item.partialCostCalls > 0 || item.unpricedCostCalls > 0);
+      const itemPricingPartial =
+        item.partialCostCalls > 0 || (item.completeCostCalls > 0 && item.unpricedCostCalls > 0);
+      return {
+        id: item.id,
+        apiKeyHash: item.apiKeyHash,
+        apiKeyLabel: item.apiKeyLabel || item.apiKeyMasked || formatApiKeyHashLabel(item.apiKeyHash),
+        apiKeyMasked: item.apiKeyMasked || item.apiKeyLabel || formatApiKeyHashLabel(item.apiKeyHash),
+        ...(item.apiKeyDisplayName ? { apiKeyDisplayName: item.apiKeyDisplayName } : {}),
+        ...(item.apiKeyIsRevoked ? { apiKeyIsRevoked: item.apiKeyIsRevoked } : {}),
+        ...(item.apiKeyIsRotated ? { apiKeyIsRotated: item.apiKeyIsRotated } : {}),
+        ...(item.apiKeyLifecycle ? { apiKeyLifecycle: item.apiKeyLifecycle } : {}),
+        apiKeyCopyValue: item.apiKeyCopyValue,
+        isUnknown: item.isUnknown,
+        authLabels: Array.from(item.authLabels).filter(Boolean).sort(),
+        sourceLabels: Array.from(item.sourceLabels).filter(Boolean).sort(),
+        channels: Array.from(item.channels).filter(Boolean).sort(),
+        totalCalls: item.totalCalls,
+        successCalls: item.successCalls,
+        failureCalls: item.failureCalls,
+        successRate: item.totalCalls > 0 ? item.successCalls / item.totalCalls : 1,
+        inputTokens: item.inputTokens,
+        outputTokens: item.outputTokens,
+        cachedTokens: item.cachedTokens,
+        cacheReadTokens: item.cacheReadTokens,
+        cacheCreationTokens: item.cacheCreationTokens,
+        totalTokens: item.totalTokens,
+        totalCost: item.totalCost,
+        ...(itemPricingUnavailable ? { pricingUnavailable: true } : {}),
+        ...(itemPricingPartial ? { pricingPartial: true } : {}),
+        averageLatencyMs: item.latencyCount > 0 ? item.latencySum / item.latencyCount : null,
+        lastSeenAt: item.lastSeenAt,
+        models: Array.from(item.modelMap.values())
+          .map((model) => {
+            const mUnavailable =
+              model.totalCalls > 0 &&
+              model.completeCostCalls === 0 &&
+              (model.partialCostCalls > 0 || model.unpricedCostCalls > 0);
+            const mPartial =
+              model.partialCostCalls > 0 ||
+              (model.completeCostCalls > 0 && model.unpricedCostCalls > 0);
+            return {
+              model: model.model,
+              totalCalls: model.totalCalls,
+              successCalls: model.successCalls,
+              failureCalls: model.failureCalls,
+              successRate: model.totalCalls > 0 ? model.successCalls / model.totalCalls : 1,
+              inputTokens: model.inputTokens,
+              outputTokens: model.outputTokens,
+              cachedTokens: model.cachedTokens,
+              cacheReadTokens: model.cacheReadTokens,
+              cacheCreationTokens: model.cacheCreationTokens,
+              totalTokens: model.totalTokens,
+              totalCost: model.totalCost,
+              ...(mUnavailable ? { pricingUnavailable: true } : {}),
+              ...(mPartial ? { pricingPartial: true } : {}),
+              lastSeenAt: model.lastSeenAt,
+            };
+          })
+          .sort((left, right) => right.totalCost - left.totalCost || right.totalCalls - left.totalCalls),
+      };
+    })
     .sort(
       (left, right) =>
         right.lastSeenAt - left.lastSeenAt ||

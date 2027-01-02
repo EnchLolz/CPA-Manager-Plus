@@ -56,6 +56,11 @@ type modelStatKey struct {
 	contextThresholdTokens int64
 }
 
+type pricingModelStatKey struct {
+	modelStatKey
+	componentMask uint16
+}
+
 type analyticsTimelineKey struct {
 	bucketMS               int64
 	model                  string
@@ -408,28 +413,113 @@ func sortedModelStats(grouped map[modelStatKey]*store.ModelStat) []store.ModelSt
 func modelStatsFromPricingRows(rows []store.UsagePricingHourlyRow) []store.ModelStat {
 	grouped := make(map[modelStatKey]*store.ModelStat)
 	for _, row := range rows {
-		successCalls := int64(0)
-		if !row.Failed {
-			successCalls = row.Calls
-		}
-		addModelStat(grouped, store.ModelStat{
-			LongContextTokens:   row.LongContextTokens,
-			PricingBand:         row.PricingBand,
-			Model:               row.Model,
-			BillingModel:        row.BillingModel,
-			ServiceTier:         row.ServiceTier,
-			Calls:               row.Calls,
-			SuccessCalls:        successCalls,
-			InputTokens:         row.InputTokens,
-			OutputTokens:        row.OutputTokens,
-			ReasoningTokens:     row.ReasoningTokens,
-			CachedTokens:        row.CachedTokens,
-			CacheReadTokens:     row.CacheReadTokens,
-			CacheCreationTokens: row.CacheCreationTokens,
-			TotalTokens:         row.TotalTokens,
-		})
+		addModelStat(grouped, modelStatFromPricingRow(row))
 	}
 	return sortedModelStats(grouped)
+}
+
+func modelStatFromPricingRow(row store.UsagePricingHourlyRow) store.ModelStat {
+	successCalls := int64(0)
+	if !row.Failed {
+		successCalls = row.Calls
+	}
+	return store.ModelStat{
+		LongContextTokens:   row.LongContextTokens,
+		PricingBand:         row.PricingBand,
+		Model:               row.Model,
+		BillingModel:        row.BillingModel,
+		ServiceTier:         row.ServiceTier,
+		Calls:               row.Calls,
+		SuccessCalls:        successCalls,
+		InputTokens:         row.InputTokens,
+		OutputTokens:        row.OutputTokens,
+		ReasoningTokens:     row.ReasoningTokens,
+		CachedTokens:        row.CachedTokens,
+		CacheReadTokens:     row.CacheReadTokens,
+		CacheCreationTokens: row.CacheCreationTokens,
+		TotalTokens:         row.TotalTokens,
+	}
+}
+
+func pricingComponentMask(stat store.ModelStat) uint16 {
+	return usage.PricingComponentMask(
+		stat.InputTokens,
+		stat.OutputTokens,
+		stat.ReasoningTokens,
+		stat.CachedTokens,
+		stat.CacheReadTokens,
+		stat.CacheCreationTokens,
+		stat.LongContextTokens,
+	)
+}
+
+// PricingModelStats returns model stats grouped with per-component token presence
+// preserved across hourly pricing rows, preventing complete hourly buckets from
+// merging with partial hourly buckets for the same model prior to cost evaluation.
+func (s Snapshot) PricingModelStats() []store.ModelStat {
+	if len(s.pricingRows) == 0 {
+		return s.ModelStats
+	}
+	grouped := make(map[pricingModelStatKey]*store.ModelStat, len(s.pricingRows))
+	for _, row := range s.pricingRows {
+		stat := modelStatFromPricingRow(row)
+		mapKey := pricingModelStatKey{
+			modelStatKey: modelStatKey{
+				model:                  stat.Model,
+				billingModel:           stat.BillingModel,
+				pricingModel:           stat.PricingModel,
+				serviceTier:            stat.ServiceTier,
+				contextThresholdTokens: stat.ContextThresholdTokens,
+			},
+			componentMask: pricingComponentMask(stat),
+		}
+		entry := grouped[mapKey]
+		if entry == nil {
+			copy := stat
+			grouped[mapKey] = &copy
+			continue
+		}
+		entry.Calls += stat.Calls
+		entry.SuccessCalls += stat.SuccessCalls
+		entry.InputTokens += stat.InputTokens
+		entry.OutputTokens += stat.OutputTokens
+		entry.ReasoningTokens += stat.ReasoningTokens
+		entry.CachedTokens += stat.CachedTokens
+		entry.CacheReadTokens += stat.CacheReadTokens
+		entry.CacheCreationTokens += stat.CacheCreationTokens
+		entry.LongInputTokens += stat.LongInputTokens
+		entry.LongOutputTokens += stat.LongOutputTokens
+		entry.LongCachedTokens += stat.LongCachedTokens
+		entry.LongCacheReadTokens += stat.LongCacheReadTokens
+		entry.LongCacheCreationTokens += stat.LongCacheCreationTokens
+		entry.TotalTokens += stat.TotalTokens
+	}
+	result := make([]store.ModelStat, 0, len(grouped))
+	for _, stat := range grouped {
+		result = append(result, *stat)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Calls != result[j].Calls {
+			return result[i].Calls > result[j].Calls
+		}
+		if result[i].Model != result[j].Model {
+			return result[i].Model < result[j].Model
+		}
+		if result[i].BillingModel != result[j].BillingModel {
+			return result[i].BillingModel < result[j].BillingModel
+		}
+		if result[i].PricingModel != result[j].PricingModel {
+			return result[i].PricingModel < result[j].PricingModel
+		}
+		if result[i].ServiceTier != result[j].ServiceTier {
+			return result[i].ServiceTier < result[j].ServiceTier
+		}
+		if result[i].ContextThresholdTokens != result[j].ContextThresholdTokens {
+			return result[i].ContextThresholdTokens < result[j].ContextThresholdTokens
+		}
+		return pricingComponentMask(result[i]) < pricingComponentMask(result[j])
+	})
+	return result
 }
 
 func dashboardTimelineFromRows(rows []store.UsageHourlyAggregateRow) []store.TimelinePoint {

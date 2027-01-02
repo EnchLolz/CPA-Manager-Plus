@@ -137,6 +137,48 @@ describe('plugin API normalizers', () => {
     expect(result.plugins[1]?.oauthProvider).toBeUndefined();
   });
 
+  it('distinguishes missing, malformed and empty lists, and keeps wire facts separate from display defaults', () => {
+    for (const normalize of [normalizePluginList, normalizePluginStoreList]) {
+      for (const plugins of [undefined, null, {}, [null], [{ id: 3 }]]) {
+        expect(normalize({ plugins }).unavailable).toContain('plugins');
+      }
+      expect(normalize({ plugins: [] }).unavailable).not.toContain('plugins');
+    }
+    const list = normalizePluginList({ plugins: [{ id: 'demo', configured: true }] });
+    expect(list.plugins[0].enabled).toBe(true);
+    expect(list.plugins[0].unavailable).toContain('enabled');
+    expect(normalizePluginDeleteResult({ file_deleted: 'false' }).unavailable).toContain(
+      'fileDeleted'
+    );
+    expect(normalizePluginDeleteResult({ configured_removed: false }).unavailable).not.toContain(
+      'configuredRemoved'
+    );
+    expect(normalizePluginStoreInstallResult({ restart_required: 0 }).unavailable).toContain(
+      'restartRequired'
+    );
+    expect(
+      normalizePluginStoreInstallResult({ restart_required: true, restartRequired: false })
+        .unavailable
+    ).toContain('restartRequired');
+  });
+
+  it.each([
+    ['installSourceStatus', 'install_source_status', 'matched'],
+    ['installedSourceId', 'installed_source_id', 'store'],
+    ['sourceUrl', 'source_url', 'https://fixture.test'],
+    ['installedVersion', 'installed_version', '1.0'],
+    ['version', 'version', '2.0'],
+  ])('preserves invalid wire evidence for %s', (key, field, value) => {
+    const issues = (patch: object) =>
+      normalizePluginStoreList({ plugins: [{ id: 'demo', ...patch }] }).plugins[0].unavailable;
+    for (const invalid of [[value], 2, {}, null]) {
+      expect(issues({ [field]: invalid })).toContain(key);
+    }
+    if (key !== field) expect(issues({ [key]: value, [field]: 'conflict' })).toContain(key);
+    expect(issues({ [field]: value })).not.toContain(key);
+    expect(issues({})).not.toContain(key);
+  });
+
   it('normalizes plugin delete results', () => {
     expect(
       normalizePluginDeleteResult({

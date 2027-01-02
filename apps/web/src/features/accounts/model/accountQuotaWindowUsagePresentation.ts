@@ -46,6 +46,8 @@ export interface AccountDetailWindowUsageSummary {
   failureCalls: number;
   totalTokens: number;
   totalCost: number;
+  pricingUnavailable?: boolean;
+  pricingPartial?: boolean;
   successRate: number | null;
   lastSeenMs: number | null;
   syncStatus: string;
@@ -97,6 +99,8 @@ export const toWindowUsageSummary = (
     failureCalls: item.failure_calls,
     totalTokens: item.total_tokens,
     totalCost: item.total_cost,
+    ...(item.pricing_unavailable === true ? { pricingUnavailable: true } : {}),
+    ...(item.pricing_partial === true ? { pricingPartial: true } : {}),
     successRate: item.success_rate === null ? null : item.success_rate * 100,
     lastSeenMs: item.last_seen_ms,
     syncStatus: item.sync_status,
@@ -105,6 +109,14 @@ export const toWindowUsageSummary = (
     ...(item.coverage_incomplete === true ? { coverageIncomplete: true } : {}),
   };
 };
+
+const isTrustedCostSummary = (
+  item: AccountDetailWindowUsageSummary | null | undefined
+): boolean =>
+  item !== null &&
+  item !== undefined &&
+  item.pricingUnavailable !== true &&
+  item.pricingPartial !== true;
 
 const isReliableLifecycleAccuracy = (accuracy: string | undefined): boolean =>
   accuracy === 'exact' || accuracy === 'derived';
@@ -479,6 +491,7 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
         }
       : null;
   const hasTrustedCurrentActual = trustedCurrentActual !== null;
+  const hasTrustedCurrentCost = hasTrustedCurrentActual && isTrustedCostSummary(currentUsage);
 
   if (!lifecycleActive) {
     return {
@@ -490,7 +503,7 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
       forecastRemaining: null,
       forecastObservedAtMs: null,
       hasTrustedCurrentActual,
-      currentCost: trustedCurrentActual?.cost ?? null,
+      currentCost: hasTrustedCurrentCost && trustedCurrentActual ? trustedCurrentActual.cost : null,
       currentTokens: trustedCurrentActual?.tokens ?? null,
       forecastCost: null,
       forecastTokens: null,
@@ -543,12 +556,13 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
   const resolveObservedSuperset = (
     current: AccountDetailWindowUsageSummary,
     observed: AccountDetailWindowUsageSummary
-  ): { now: { requests: number; tokens: number; cost: number } } | null => {
+  ): { now: { requests: number; tokens: number; cost: number }; costTrusted: boolean } | null => {
+    const costTrusted = isTrustedCostSummary(current) && isTrustedCostSummary(observed);
     if (current.toMs >= observed.toMs) {
       if (
         current.totalRequests < observed.totalRequests ||
         current.totalTokens < observed.totalTokens ||
-        current.totalCost + FORECAST_COST_EPSILON < observed.totalCost
+        (costTrusted && current.totalCost + FORECAST_COST_EPSILON < observed.totalCost)
       ) {
         return null;
       }
@@ -558,12 +572,13 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
           tokens: current.totalTokens,
           cost: current.totalCost,
         },
+        costTrusted,
       };
     }
     if (
       observed.totalRequests < current.totalRequests ||
       observed.totalTokens < current.totalTokens ||
-      observed.totalCost + FORECAST_COST_EPSILON < current.totalCost
+      (costTrusted && observed.totalCost + FORECAST_COST_EPSILON < current.totalCost)
     ) {
       return null;
     }
@@ -573,16 +588,18 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
         tokens: observed.totalTokens,
         cost: observed.totalCost,
       },
+      costTrusted,
     };
   };
 
   const isTotalConsistentWithActual = (
     candidate: WindowUsageForecast,
-    actual: { requests: number; tokens: number; cost: number }
+    actual: { requests: number; tokens: number; cost: number },
+    compareCost: boolean
   ): boolean =>
     candidate.requests >= actual.requests &&
     candidate.tokens >= actual.tokens &&
-    candidate.cost + FORECAST_COST_EPSILON >= actual.cost;
+    (!compareCost || candidate.cost + FORECAST_COST_EPSILON >= actual.cost);
 
   const codexIdleZeroPreviousFallbackEligible =
     row.provider === 'codex' &&
@@ -691,6 +708,7 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
             requests: alignedObservedUsage.totalRequests,
             tokens: alignedObservedUsage.totalTokens,
             cost: alignedObservedUsage.totalCost,
+            ...(isTrustedCostSummary(alignedObservedUsage) ? {} : { costUnavailable: true }),
           };
           let candidate: WindowUsageForecast | null = null;
           if (isInclusiveStartForecastSegment(forecastSegmentObj, accountingStartMs)) {
@@ -723,6 +741,7 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
                     requests: alignedSegmentUsage.totalRequests,
                     tokens: alignedSegmentUsage.totalTokens,
                     cost: alignedSegmentUsage.totalCost,
+                    ...(isTrustedCostSummary(alignedSegmentUsage) ? {} : { costUnavailable: true }),
                   },
                   baselineUsedPercent: forecastSegmentObj.baselineUsedPercent,
                   usedPercent: forecastSegmentObj.usedPercent,
@@ -733,7 +752,14 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
               });
             }
           }
-          if (candidate !== null && isTotalConsistentWithActual(candidate, superset.now)) {
+          if (
+            candidate !== null &&
+            isTotalConsistentWithActual(
+              candidate,
+              superset.now,
+              superset.costTrusted && candidate.costUnavailable !== true
+            )
+          ) {
             resolvedForecast = candidate;
             forecastRemaining = computeRemainingForecastMetrics(candidate, superset.now);
             forecastObservedAtMs = obsMs;
@@ -753,7 +779,14 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
           cost: previousUsage.totalCost,
           basis: 'previous',
         };
-        if (trustedCurrentActual === null || isTotalConsistentWithActual(candidate, trustedCurrentActual)) {
+        if (
+          trustedCurrentActual === null ||
+          isTotalConsistentWithActual(
+            candidate,
+            trustedCurrentActual,
+            isTrustedCostSummary(previousUsage) && hasTrustedCurrentCost
+          )
+        ) {
           resolvedForecast = candidate;
           forecastRemaining = trustedCurrentActual
             ? computeRemainingForecastMetrics(candidate, trustedCurrentActual)
@@ -792,19 +825,21 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
         currentUsage.lastSeenMs !== null && currentUsage.lastSeenMs > quotaProgressObservedAtMs;
       const superset = resolveObservedSuperset(currentUsage, observedUsage);
       if (superset !== null && !currentUsageAheadOfObserved) {
+        const observedCostTrusted = isTrustedCostSummary(observedUsage);
         const candidate = estimateWindowUsage({
           usedPercent,
           current: {
             requests: observedUsage.totalRequests,
             tokens: observedUsage.totalTokens,
-            cost: observedUsage.totalCost,
+            cost: observedCostTrusted ? observedUsage.totalCost : 0,
+            ...(observedCostTrusted ? {} : { costUnavailable: true }),
           },
           forecastEligible: true,
           forecastInputAligned: true,
           previousEligible: false,
         });
         if (candidate !== null) {
-          if (isTotalConsistentWithActual(candidate, superset.now)) {
+          if (isTotalConsistentWithActual(candidate, superset.now, superset.costTrusted)) {
             resolvedForecast = candidate;
             forecastRemaining = computeRemainingForecastMetrics(candidate, superset.now);
             forecastObservedAtMs = quotaProgressObservedAtMs;
@@ -820,7 +855,13 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
             cost: previousUsage.totalCost,
             basis: 'previous',
           };
-          if (isTotalConsistentWithActual(prevCandidate, superset.now)) {
+          if (
+            isTotalConsistentWithActual(
+              prevCandidate,
+              superset.now,
+              isTrustedCostSummary(previousUsage) && superset.costTrusted
+            )
+          ) {
             resolvedForecast = prevCandidate;
             forecastRemaining = computeRemainingForecastMetrics(prevCandidate, superset.now);
             forecastObservedAtMs = null;
@@ -859,7 +900,13 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
       hasTrustedCurrentActual &&
       hasReliableQuotaProgress &&
       progressAlignedWithUsage;
-    const currentForecastUsage = forecastInputAligned ? trustedCurrentActual : null;
+    const currentForecastUsage =
+      forecastInputAligned && trustedCurrentActual
+        ? {
+            ...trustedCurrentActual,
+            ...(hasTrustedCurrentCost ? {} : { costUnavailable: true }),
+          }
+        : null;
 
     // A complete scheduled previous window does not depend on current percentage
     // progress; only an ahead-of-observation current usage rejects fallback.
@@ -872,6 +919,7 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
             requests: previousUsage.totalRequests,
             tokens: previousUsage.totalTokens,
             cost: previousUsage.totalCost,
+            ...(isTrustedCostSummary(previousUsage) ? {} : { costUnavailable: true }),
           }
         : null;
     const candidate = estimateWindowUsage({
@@ -885,7 +933,13 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
     const consistent =
       candidate === null ||
       trustedCurrentActual === null ||
-      isTotalConsistentWithActual(candidate, trustedCurrentActual);
+      isTotalConsistentWithActual(
+        candidate,
+        trustedCurrentActual,
+        (candidate.basis === 'previous'
+          ? isTrustedCostSummary(previousUsage)
+          : hasTrustedCurrentCost) && hasTrustedCurrentCost
+      );
     if (candidate !== null && consistent) {
       resolvedForecast = candidate;
       forecastRemaining = trustedCurrentActual
@@ -925,24 +979,50 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
     usedPercent === 0 &&
     (codexIdleZeroPreviousFallbackEligible || currentUsageConfirmedEmpty);
 
+  const hasTrustedForecastCost =
+    resolvedForecast !== null &&
+    resolvedForecast.costUnavailable !== true &&
+    (resolvedForecast.basis === 'previous'
+      ? isTrustedCostSummary(previousUsage)
+      : resolvedForecast.basis === 'segment_delta'
+        ? hasTrustedCurrentCost &&
+          (observedUsage ? isTrustedCostSummary(observedUsage) : true) &&
+          isTrustedCostSummary(segmentUsage)
+        : hasTrustedCurrentCost &&
+          (observedUsage ? isTrustedCostSummary(observedUsage) : true));
+  const hasTrustedForecastRemainingCost =
+    hasTrustedForecastCost &&
+    (currentUsage === null ? true : hasTrustedCurrentCost) &&
+    (observedUsage !== null ? isTrustedCostSummary(observedUsage) : true);
+  const publishedForecast =
+    resolvedForecast !== null && !hasTrustedForecastCost
+      ? { ...resolvedForecast, costUnavailable: true }
+      : resolvedForecast;
+  const publishedForecastRemaining =
+    forecastRemaining !== null && !hasTrustedForecastRemainingCost
+      ? { ...forecastRemaining, costUnavailable: true }
+      : forecastRemaining;
+
   return {
     providerWindowId,
     currentUsage,
     previousUsage,
     previousPeriod,
-    forecast: resolvedForecast,
-    forecastRemaining,
+    forecast: publishedForecast,
+    forecastRemaining: publishedForecastRemaining,
     forecastObservedAtMs,
     hasTrustedCurrentActual,
-    currentCost: trustedCurrentActual?.cost ?? null,
+    currentCost: hasTrustedCurrentCost && trustedCurrentActual ? trustedCurrentActual.cost : null,
     currentTokens: trustedCurrentActual?.tokens ?? null,
     forecastCost:
-      (hasTrustedCurrentActual || canPublishStandalonePreviousForecast) && resolvedForecast
-        ? resolvedForecast.cost
+      (hasTrustedCurrentActual || canPublishStandalonePreviousForecast) &&
+      publishedForecast &&
+      hasTrustedForecastCost
+        ? publishedForecast.cost
         : null,
     forecastTokens:
-      (hasTrustedCurrentActual || canPublishStandalonePreviousForecast) && resolvedForecast
-        ? resolvedForecast.tokens
+      (hasTrustedCurrentActual || canPublishStandalonePreviousForecast) && publishedForecast
+        ? publishedForecast.tokens
         : null,
     forecastState,
   };

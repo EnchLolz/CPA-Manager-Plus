@@ -18,11 +18,27 @@ export const isPluginStoreInstallSettled = (
   plugin: PluginStoreEntry,
   requestedVersion = ''
 ): boolean => {
-  if (!plugin.installed) return false;
-  if ((plugin.installSourceStatus ?? '').trim().toLowerCase() === 'different') return false;
+  if (
+    plugin.unavailable?.some((key) => key !== 'path') ||
+    !plugin.installed ||
+    !plugin.configured ||
+    !plugin.registered ||
+    !plugin.enabled ||
+    !plugin.effectiveEnabled ||
+    !plugin.installedVersion
+  )
+    return false;
+  if (
+    !plugin.sourceId ||
+    plugin.installSourceStatus !== 'matched' ||
+    (plugin.installedSourceId && plugin.installedSourceId !== plugin.sourceId)
+  )
+    return false;
   const version = requestedVersion.trim();
-  if (version) return pluginVersionMatches(plugin.installedVersion, version);
-  return !plugin.updateAvailable;
+  return (
+    Boolean(normalizePluginVersion(version)) &&
+    pluginVersionMatches(plugin.installedVersion, version)
+  );
 };
 
 export interface PluginPollingOptions {
@@ -43,10 +59,7 @@ const createAbortError = (reason?: unknown): Error => {
 };
 
 export const isPluginPollingAbortError = (error: unknown): boolean =>
-  error !== null &&
-  typeof error === 'object' &&
-  'name' in error &&
-  error.name === 'AbortError';
+  error !== null && typeof error === 'object' && 'name' in error && error.name === 'AbortError';
 
 const throwIfAborted = (signal?: AbortSignal): void => {
   if (signal?.aborted) {
@@ -141,5 +154,69 @@ export async function waitForPluginStoreState(
     throwIfAborted(signal);
     latest = await pluginStoreApi.list(requestScope);
     throwIfAborted(signal);
+  }
+}
+
+// Read both views under the captured request scope. A slow request cannot
+// extend the deadline, and a late response never publishes on its own.
+export interface OperationRead {
+  list?: PluginListResponse;
+  store?: PluginStoreResponse;
+}
+
+export async function pollPluginOperation(
+  requestScope: ApiClientRequestScope,
+  signal: AbortSignal,
+  settled: (read: OperationRead) => boolean,
+  current: () => boolean
+): Promise<OperationRead> {
+  const deadline = Date.now() + PLUGIN_STATE_TIMEOUT_MS;
+  let latest: OperationRead = {};
+  const timer = new AbortController();
+  const timeout = wait(PLUGIN_STATE_TIMEOUT_MS, timer.signal).then(
+    () => null,
+    () => null
+  );
+  const cancel = () => timer.abort();
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    while (current() && Date.now() < deadline) {
+      throwIfAborted(signal);
+      let raceSettled = false;
+      const onFailure = (error: unknown): undefined => {
+        if (
+          !raceSettled &&
+          current() &&
+          error &&
+          typeof error === 'object' &&
+          'status' in error &&
+          (error.status === 401 || error.status === 403)
+        )
+          throw error;
+        return undefined;
+      };
+      const reads = Promise.all([
+        Promise.resolve(pluginsApi.list(requestScope)).catch(onFailure),
+        Promise.resolve(pluginStoreApi.list(requestScope)).catch(onFailure),
+      ]);
+      // Suppress unhandled rejections if the race already settled via timeout or abort
+      // before an in-flight read rejects with 401/403.
+      void reads.catch(() => undefined);
+      let pair: [PluginListResponse | undefined, PluginStoreResponse | undefined] | null;
+      try {
+        pair = await Promise.race([reads, timeout]);
+      } finally {
+        raceSettled = true;
+      }
+      throwIfAborted(signal);
+      if (!pair || !current()) break;
+      latest = { list: pair[0], store: pair[1] };
+      if (settled(latest) || !latest.list || !latest.store) break;
+      await wait(Math.min(PLUGIN_STATE_INTERVAL_MS, Math.max(0, deadline - Date.now())), signal);
+    }
+    return latest;
+  } finally {
+    timer.abort();
+    signal.removeEventListener('abort', cancel);
   }
 }

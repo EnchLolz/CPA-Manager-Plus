@@ -21,8 +21,6 @@ type Service struct {
 	Embedded                  fs.FS
 	EdgeAuthSameOriginCookies bool
 
-	embeddedData        []byte
-	embeddedErr         error
 	embeddedContentType string
 }
 
@@ -31,18 +29,12 @@ func New(panelPath string, embedded fs.FS) *Service {
 }
 
 func NewWithEdgeAuth(panelPath string, embedded fs.FS, edgeAuthSameOriginCookies bool) *Service {
-	s := &Service{
+	return &Service{
 		PanelPath:                 panelPath,
 		Embedded:                  embedded,
 		EdgeAuthSameOriginCookies: edgeAuthSameOriginCookies,
 		embeddedContentType:       htmlContentType(),
 	}
-	if embedded == nil {
-		s.embeddedErr = fs.ErrNotExist
-		return s
-	}
-	s.embeddedData, s.embeddedErr = fs.ReadFile(embedded, embeddedPanelPath)
-	return s
 }
 
 func (s *Service) ServeManagementHTML(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) {
@@ -52,11 +44,16 @@ func (s *Service) ServeManagementHTML(w http.ResponseWriter, r *http.Request, wr
 			return
 		}
 	}
-	if s.embeddedErr != nil {
-		writeError(w, http.StatusInternalServerError, s.embeddedErr)
+	if s.Embedded == nil {
+		writeError(w, http.StatusInternalServerError, fs.ErrNotExist)
 		return
 	}
-	s.serveDocument(w, r, s.embeddedData, s.embeddedContentType)
+	document, err := fs.ReadFile(s.Embedded, embeddedPanelPath)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.serveDocument(w, r, document, s.embeddedContentType)
 }
 
 // readPanelFile loads an operator-supplied panel document. It is read per

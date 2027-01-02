@@ -19,7 +19,6 @@
     "dev": "npm --workspace apps/web run dev",
     "build": "npm --workspace apps/web run build",
     "check:design-tokens": "node bin/ci/check-design-tokens.mjs",
-    "evidence:phase2": "node bin/ci/validate-phase2-evidence.mjs",
     "preview": "npm --workspace apps/web run preview",
     "release:validate": "node bin/release/validate-release.mjs",
     "test": "npm run test:web && npm run test:repo",

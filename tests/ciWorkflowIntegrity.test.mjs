@@ -920,10 +920,11 @@ describe('GitHub Actions workflow integrity', () => {
   it('shards the Manager Server race gates without dropping coverage', () => {
     const workflow = parseYaml(readWorkflow('pr-check.yml'));
     const freshJob = workflow.jobs['manager-fresh-race'];
+    const freshSupportJob = workflow.jobs['manager-fresh-support-race'];
     const bundleJob = workflow.jobs['manager-bundle-race'];
 
-    // Both race gates fan out over the same four shards their planner is told
-    // about; a mismatch would leave tests unassigned.
+    // Both sharded race gates fan out over the same four shards their planner
+    // is told about; a mismatch would leave tests unassigned.
     for (const [jobName, job] of [
       ['manager-fresh-race', freshJob],
       ['manager-bundle-race', bundleJob],
@@ -940,34 +941,39 @@ describe('GitHub Actions workflow integrity', () => {
       const run = job.steps.find((step) => /json -run/.test(step.run ?? ''));
       expect(run.run, jobName).toContain('bin/ci/go-test-shard.mjs verify');
       expect(job.steps.some((step) => step.if === 'failure()'), jobName).toBe(true);
-    }
-
-    expect(freshJob.if.trim()).toBe(
-      "needs.changes.outputs.manager_server == 'true' && (needs.changes.outputs.manager_fresh_race == 'true' || github.event_name == 'push')"
-    );
-    expect(bundleJob.if).toBe(
-      "needs.changes.outputs.manager_server == 'true' && needs.changes.outputs.bundle_boundary == 'true'"
-    );
-
-    // The packages outside the sharded command must run on exactly one shard,
-    // in an invocation without `-run`: that filter is global to every named
-    // package, so mixing them in would select nothing.
-    for (const [jobName, job, marker] of [
-      ['manager-fresh-race', freshJob, './cmd/cpa-manager-plus'],
-      ['manager-bundle-race', bundleJob, './internal/service/maintenancebundle'],
-    ]) {
-      const support = job.steps.filter(
-        (step) => step.if === 'matrix.shard == 0' && /go test/.test(step.run ?? '')
-      );
-      expect(support.length, jobName).toBe(1);
-      expect(support[0].run, jobName).not.toContain('-run');
-      expect(support[0].run, jobName).not.toContain(marker);
-      // Only the sharded step may carry a `-run` value.
       expect(
         job.steps.filter((step) => /-json -run/.test(step.run ?? '')).length,
         jobName
       ).toBe(1);
     }
+
+    const expectedFreshIf =
+      "needs.changes.outputs.manager_server == 'true' && (needs.changes.outputs.manager_fresh_race == 'true' || github.event_name == 'push')";
+    expect(freshJob.if.trim()).toBe(expectedFreshIf);
+    expect(bundleJob.if).toBe(
+      "needs.changes.outputs.manager_server == 'true' && needs.changes.outputs.bundle_boundary == 'true'"
+    );
+
+    // Fresh support packages run in their own parallel job without `-run` so
+    // shard 0 is not overloaded and no global `-run` filter can deselect them.
+    expect(freshJob.steps.filter((step) => step.if === 'matrix.shard == 0').length).toBe(0);
+    expect(freshSupportJob).toBeDefined();
+    expect(freshSupportJob.needs).toEqual('changes');
+    expect(freshSupportJob.if.trim()).toBe(expectedFreshIf);
+    const freshSupportStep = freshSupportJob.steps.find((step) => /go test/.test(step.run ?? ''));
+    expect(freshSupportStep).toBeDefined();
+    expect(freshSupportStep.run).not.toContain('-run');
+    expect(freshSupportStep.run).not.toContain('./cmd/cpa-manager-plus');
+    expect(freshSupportStep.run).toContain('./internal/service/freshstrategy');
+    expect(freshSupportJob.steps.some((step) => step.if === 'failure()')).toBe(true);
+
+    // Bundle companion packages stay on shard 0 in a separate invocation without `-run`.
+    const bundleSupport = bundleJob.steps.filter(
+      (step) => step.if === 'matrix.shard == 0' && /go test/.test(step.run ?? '')
+    );
+    expect(bundleSupport.length).toBe(1);
+    expect(bundleSupport[0].run).not.toContain('-run');
+    expect(bundleSupport[0].run).not.toContain('./internal/service/maintenancebundle');
   });
 
   // The aggregate is what branch protection reads, so every job in the file
@@ -997,6 +1003,7 @@ describe('GitHub Actions workflow integrity', () => {
       ['ARM64_LINUX_RESULT', 'ARM64 Linux'],
       ['DOCKER_BUILD_RESULT', 'Docker Build'],
       ['MANAGER_FRESH_RACE_RESULT', 'Manager Server Fresh race'],
+      ['MANAGER_FRESH_SUPPORT_RACE_RESULT', 'Manager Server Fresh support race'],
       ['MANAGER_BUNDLE_RACE_RESULT', 'Manager Server bundle race'],
     ]) {
       for (const result of ['success', 'skipped', 'failure', 'cancelled']) {
@@ -1107,7 +1114,7 @@ describe('GitHub Actions workflow integrity', () => {
     );
   });
 
-  it('runs the Panel Lite harness suite in the Repo Contracts job when relevant paths change or on push', () => {
+  it('runs the Panel Lite harness suite in the Repo Contracts job when relevant paths change or on push', async () => {
     const repoJob = jobBlock(readWorkflow('pr-check.yml'), 'repo-contracts');
     const testStep = stepBlock(repoJob, 'Test Panel Lite acceptance harness');
 
@@ -1117,9 +1124,45 @@ describe('GitHub Actions workflow integrity', () => {
     );
     expect(testStep).not.toContain('continue-on-error');
     const parsed = parseYaml(readWorkflow('pr-check.yml'));
-    expect(parsed.jobs['repo-contracts'].if).toBe(
-      "needs.changes.outputs.repo_contracts == 'true' || github.event_name == 'push'"
+    const repoJobIf = parsed.jobs['repo-contracts'].if.trim().replace(/\s+/g, ' ');
+    expect(repoJobIf).toBe(
+      "needs.changes.outputs.repo_contracts == 'true' || (github.event_name == 'push' && ( github.ref == 'refs/heads/main' || needs.changes.outputs.docs_only != 'true' ))"
     );
+    expect(parsed.jobs.changes.outputs.docs_only).toBe('${{ steps.classify.outputs.docs_only }}');
+
+    // Evaluate the exact `repo-contracts` condition across PR and branch-push
+    // scenarios using the live classifier so non-doc `dev` pushes never slip
+    // through while docs-only `dev` pushes skip the 9-minute repo suite.
+    const { classifyChangedFiles } = await import('../bin/ci/classify-pr-checks.mjs');
+    const evalRepoContractsIf = (files, eventName, ref) => {
+      const raw = classifyChangedFiles(files);
+      const outputs = Object.fromEntries(
+        Object.entries(raw).map(([key, value]) => [key, String(value)])
+      );
+      const expr = repoJobIf
+        .replace(/needs\.changes\.outputs\.([a-z0-9_]+)/g, (_, key) => JSON.stringify(outputs[key] ?? ''))
+        .replace(/github\.event_name/g, JSON.stringify(eventName))
+        .replace(/github\.ref/g, JSON.stringify(ref));
+      return Boolean(new Function(`return (${expr});`)());
+    };
+
+    expect(evalRepoContractsIf(['docs/releases/v2.0.5.md'], 'pull_request', 'refs/heads/dev')).toBe(false);
+    expect(evalRepoContractsIf(['docs/releases/v2.0.5.md'], 'push', 'refs/heads/dev')).toBe(false);
+    expect(evalRepoContractsIf(['README.md'], 'push', 'refs/heads/dev')).toBe(false);
+    expect(
+      evalRepoContractsIf(
+        ['docs/architecture/evidence/v2-beta-readiness/gate-bc-readiness-report.md'],
+        'push',
+        'refs/heads/dev'
+      )
+    ).toBe(true);
+    expect(evalRepoContractsIf(['bin/ci/fresh-new-installation.mjs'], 'push', 'refs/heads/dev')).toBe(true);
+    expect(
+      evalRepoContractsIf(['bin/ci/fresh-new-installation.mjs', 'docs/releases/v2.0.5.md'], 'push', 'refs/heads/dev')
+    ).toBe(true);
+    expect(evalRepoContractsIf(['.gitattributes'], 'push', 'refs/heads/dev')).toBe(true);
+    expect(evalRepoContractsIf(['docs/releases/v2.0.5.md'], 'push', 'refs/heads/main')).toBe(true);
+    expect(evalRepoContractsIf([], 'push', 'refs/heads/dev')).toBe(true);
     const gatedSteps = new Map(
       parsed.jobs['repo-contracts'].steps.map((step) => [step.name, step.if])
     );
@@ -4820,18 +4863,18 @@ exit 0
     expect(dependabotConfig).toContain('interval: weekly');
   });
 
-  it('keeps Phase 4a qualification workflows archived as manual workflow_dispatch runs', () => {
+  it('does not retain retired Phase 4a qualification workflows or Beta private candidate audit steps', () => {
     for (const name of [
       'qualification-aut03.yml',
       'qualification-bak01.yml',
       'qualification-bak02.yml',
       'qualification-src11.yml',
     ]) {
-      const workflow = parseYaml(readWorkflow(name));
-      expect(workflow, name).toBeTruthy();
-      expect(workflow.on.pull_request, name).toBeUndefined();
-      expect(Object.keys(workflow.on), name).toEqual(['workflow_dispatch']);
+      expect(existsSync(path.join(repoRoot, '.github', 'workflows', name)), name).toBe(false);
     }
+    const scopeJob = jobBlock(readWorkflow('pr-check.yml'), 'changes');
+    expect(scopeJob).not.toContain('check-v2-private-candidate.py');
+    expect(scopeJob).not.toContain('test_fresh*_proof.py');
   });
 
   it('keeps pr-check Fresh adoption pinned to the exact linux/amd64 CPA v8 entry in cpa-v8-pins.json', () => {

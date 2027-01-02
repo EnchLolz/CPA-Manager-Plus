@@ -79,21 +79,18 @@ import {
   formatProvenanceReasonMessage,
   formatSnapshotValidationMessage,
   getPluginRepositoryDisplayPath,
-  isTerminalCpaInstallRejection,
   resolvePluginInstallProvenance,
   resolveStoreSourceDisplayLabel,
   validateLocalPluginDeleteSnapshot,
-  validatePluginOperationSnapshot,
-  validatePostDeleteReinstallTarget,
   type PluginInstallProvenanceResolution,
   type PluginMutationLockState,
   type PluginOperationSnapshot,
 } from './pluginStoreLogic';
-import {
-  isPluginPollingAbortError,
-  pluginVersionMatches,
-  waitForPluginState,
-} from './pluginPolling';
+import { apiClient } from '@/services/api/client';
+import { PluginOperationStatus } from './PluginOperationStatus';
+import { presentPluginOperation } from './pluginOperation';
+import { usePluginOperationResult, usePluginCatalogRevocation } from './usePluginOperationResult';
+import { isPluginPollingAbortError, waitForPluginState } from './pluginPolling';
 import {
   arePluginFieldValuesEqual,
   buildPluginDisplay,
@@ -132,11 +129,6 @@ const hasStatus = (error: unknown, status: number) => isRecord(error) && error.s
 const hasRestartRequired = (error: unknown) =>
   isRecord(error) && isRecord(error.data) && error.data.restart_required === true;
 
-const getErrorDetailCode = (error: unknown): string => {
-  if (!isRecord(error) || !isRecord(error.details)) return '';
-  const code = error.details.error;
-  return typeof code === 'string' ? code.trim() : '';
-};
 
 const normalizeFieldType = (field: PluginConfigField) => field.type.trim().toLowerCase();
 
@@ -177,7 +169,7 @@ export function PluginsPage() {
   const connectionScope = useAuthStore((state) =>
     JSON.stringify([state.apiBase, state.managementKey])
   );
-  return <PluginsPageContent key={connectionScope} />;
+  return <PluginsPageContent key={connectionScope + apiClient.getConnectionEpoch()} />;
 }
 
 function PluginsPageContent() {
@@ -384,12 +376,14 @@ function InstalledPluginsView({
   connectionScopeKeyRef.current = connectionScopeKey;
   const configRequestSeq = useRef(0);
   const pendingDiscardPromiseRef = useRef<Promise<boolean> | null>(null);
+  const [operation, setOperation] = usePluginOperationResult();
   const pollingAbortControllerRef = useRef<AbortController | null>(null);
 
   const abortActivePolling = useCallback(() => {
+    setOperation(null);
     pollingAbortControllerRef.current?.abort();
     pollingAbortControllerRef.current = null;
-  }, []);
+  }, [setOperation]);
 
   const resetConfigDrawerState = useCallback(() => {
     configRequestSeq.current += 1;
@@ -403,13 +397,21 @@ function InstalledPluginsView({
 
   const canOperate = connected && supportsPlugin && Boolean(data);
   const canOperateRef = useRef(canOperate);
-  canOperateRef.current = canOperate;
+  // Background invalidation can temporarily unset catalog.loaded while
+  // reconciliation is reading directly from the original connection.
+  canOperateRef.current = connected && supportsPlugin &&
+    (Boolean(data) || Boolean(pollingAbortControllerRef.current));
   const operationEpochRef = useRef(0);
   // Captured actions stay invalid after access is revoked, even if access later recovers.
   const operationEpoch = operationEpochRef.current;
+  const connectionEpoch = apiClient.getConnectionEpoch();
   const canContinueOperation = useCallback(
-    () => canOperateRef.current && operationEpochRef.current === operationEpoch,
-    [operationEpoch]
+    () =>
+      canOperateRef.current &&
+      usePluginCatalogStore.getState().status !== 'revoked' &&
+      operationEpochRef.current === operationEpoch &&
+      apiClient.getConnectionEpoch() === connectionEpoch,
+    [operationEpoch, connectionEpoch]
   );
 
   // Only the owning token may release the cross-tab lock; a non-owner clearPluginData
@@ -465,6 +467,7 @@ function InstalledPluginsView({
     resetConfigDrawerState();
     setMutatingID('');
   }, [abortActivePolling, onStoreSnapshotChange, resetConfigDrawerState, sharedMutationLockRef]);
+  usePluginCatalogRevocation(clearPluginData);
   const accessRevoked =
     !connected ||
     !supportsPlugin ||
@@ -517,13 +520,12 @@ function InstalledPluginsView({
       return;
     }
 
-    abortActivePolling();
+    if (pollingAbortControllerRef.current) return;
     setLocalError('');
     setMutationSnapshot(null);
     onStoreSnapshotChange(null);
     await ensurePluginCatalogLoaded({ force: true });
   }, [
-    abortActivePolling,
     clearPluginData,
     connected,
     ensurePluginCatalogLoaded,
@@ -878,250 +880,64 @@ function InstalledPluginsView({
   const executeReinstallPlugin = useCallback(
     async (target: PendingReinstallTarget) => {
       if (!canContinueOperation()) return;
-      const { plugin, snapshot, sourceLabel } = target;
-      const displayName = decodePlainHtmlEntities(getPluginTitle(plugin));
-      const mutationKey = `${plugin.id}:reinstall`;
-      const mutationToken = beginMutation(mutationKey);
+      const { plugin, snapshot } = target;
+      const mutationToken = beginMutation(plugin.id + ':reinstall');
       if (mutationToken === null) return;
-      let stage: 'preflight' | 'deleting' | 'post_delete_verify' | 'installing' | 'reconciling' =
-        'preflight';
+      const baseRevision = catalogRevisionRef.current;
+      abortActivePolling();
+      const controller = new AbortController();
+      pollingAbortControllerRef.current = controller;
       try {
-        // Re-verify live plugin + store provenance right before deletion so any
-        // drift after confirmation invalidates the action with zero writes.
-        const [freshPlugins, freshStore] = await Promise.all([
-          pluginsApi.list(requestScope),
-          pluginStoreApi.list(requestScope),
-        ]);
-        if (!canContinueOperation()) return;
-        onStoreSnapshotChange(freshStore);
-        const preflight = validatePluginOperationSnapshot(
-          snapshot,
-          freshPlugins,
-          freshStore,
-          connectionScopeKeyRef.current
-        );
-        if (!preflight.valid) {
-          showNotification(formatSnapshotValidationMessage(preflight.reason, t), 'warning');
-          return;
-        }
-
-        stage = 'deleting';
-        const deleteResult = await pluginsApi.deletePlugin(plugin.id, requestScope);
-        if (!canContinueOperation()) return;
-        clearConfigCache('plugins');
-        if (editingPlugin?.id === plugin.id) {
-          resetConfigDrawerState();
-        }
-        if (deleteResult.restartRequired) {
-          await loadPluginsAfterMutation(false);
-          if (!canContinueOperation()) return;
-          notifyPluginResourcesChanged();
-          showNotification(t('plugin_management.reinstall_delete_restart_required'), 'warning');
-          return;
-        }
-
-        // Post-delete verification: confirm the local slot is clean and the
-        // exact pre-confirmed source/target still matches (never re-select by ID).
-        stage = 'post_delete_verify';
-        const [postDeletePlugins, postDeleteStore] = await Promise.all([
-          pluginsApi.list(requestScope),
-          pluginStoreApi.list(requestScope),
-        ]);
-        if (!canContinueOperation()) return;
-        onStoreSnapshotChange(postDeleteStore);
-        const postDeleteCheck = validatePostDeleteReinstallTarget(
-          snapshot,
-          postDeletePlugins,
-          postDeleteStore,
-          connectionScopeKeyRef.current
-        );
-        if (!postDeleteCheck.valid) {
-          await loadPluginsAfterMutation(false);
-          if (!canContinueOperation()) return;
-          notifyPluginResourcesChanged();
-          showNotification(
-            postDeleteCheck.reason === 'delete_incomplete'
-              ? t('plugin_store.reinstall_post_delete_incomplete', {
-                  name: displayName,
-                  id: plugin.id,
-                })
-              : t('plugin_store.reinstall_post_delete_target_unavailable', {
-                  name: displayName,
-                  id: plugin.id,
-                  source: sourceLabel,
-                }),
-            'warning'
-          );
-          return;
-        }
-
-        stage = 'installing';
-        const installResult = await pluginStoreApi.install(snapshot.pluginId, {
-          sourceId: snapshot.sourceId,
-          version: snapshot.targetVersion,
+        await presentPluginOperation(snapshot, {
           requestScope,
+          signal: controller.signal,
+          current: canContinueOperation,
+          scopeKey: () => connectionScopeKeyRef.current,
+          publish: onStoreSnapshotChange,
+          onProgress: setOperation,
+          onWrite: () => {
+            clearConfigCache('plugins');
+            if (editingPlugin?.id === plugin.id) resetConfigDrawerState();
+          },
+          refresh: (result) => {
+            onStoreSnapshotChange(null);
+            const response = result.runtime;
+            const unchanged = baseRevision === usePluginCatalogStore.getState().catalogRevision;
+            const listResponse =
+              unchanged && !response?.unavailable?.includes('plugins') ? response : undefined;
+            void ensurePluginCatalogLoaded({ force: true, listResponse }).catch(() => undefined);
+            notifyPluginResourcesChanged();
+          },
+          t,
+          notify: showNotification,
+          revoke: (error) => {
+            clearPluginData();
+            resetPluginCatalog();
+            setLocalError(getErrorMessage(error, t('plugin_management.load_failed')));
+          },
         });
-        if (!canContinueOperation()) return;
-        clearConfigCache('plugins');
-        stage = 'reconciling';
-        if (installResult.restartRequired) {
-          await loadPluginsAfterMutation(false);
-          if (!canContinueOperation()) return;
-          notifyPluginResourcesChanged();
-          showNotification(t('plugin_management.reinstall_restart_required'), 'warning');
-          return;
-        }
-
-        const syncResult = await loadPluginsAfterMutation(
-          true,
-          plugin.id,
-          (item) =>
-            (item.registered || item.configured || item.enabled) &&
-            (!snapshot.targetVersion ||
-              !item.metadata?.version?.trim() ||
-              pluginVersionMatches(item.metadata.version, snapshot.targetVersion))
-        );
-        if (syncResult.aborted || !canContinueOperation()) return;
-        notifyPluginResourcesChanged();
-        if (!syncResult.timedOut) {
-          showNotification(t('plugin_management.reinstall_success'), 'success');
-        }
-      } catch (err: unknown) {
-        if (!canContinueOperation()) return;
-        if (stage === 'reconciling') {
-          notifyPluginResourcesChanged();
-          showNotification(
-            t('plugin_store.reinstall_install_sent_sync_failed', {
-              name: displayName,
-              id: plugin.id,
-              source: sourceLabel,
-              reason: getErrorMessage(err, t('plugin_management.load_failed')),
-            }),
-            'warning'
-          );
-          throw err;
-        }
-        if (stage === 'post_delete_verify') {
-          void loadPluginsAfterMutation(false).catch(() => undefined);
-          notifyPluginResourcesChanged();
-          showNotification(
-            t('plugin_store.reinstall_post_delete_verify_failed', {
-              name: displayName,
-              id: plugin.id,
-              source: sourceLabel,
-              reason: getErrorMessage(err, t('plugin_management.load_failed')),
-            }),
-            'warning'
-          );
-          throw err;
-        }
-        if (stage === 'installing') {
-          notifyPluginResourcesChanged();
-          if (hasRestartRequired(err)) {
-            void loadPluginsAfterMutation(false).catch(() => undefined);
-            showNotification(t('plugin_store.install_restart_before_retry_notice'), 'warning');
-            throw err;
-          }
-          // Reconcile actual local state before advising manual reinstall: CPA may have
-          // written the binary before failing config save, or the response may have dropped.
-          const reason = getErrorMessage(err, t('plugin_management.reinstall_failed'));
-          const isTerminalHttpRejection = isTerminalCpaInstallRejection(err);
-          let reconciledOutcome: 'absent' | 'present' | 'unknown' = 'unknown';
-          try {
-            const observed = await pluginsApi.list(requestScope);
-            if (!canContinueOperation()) return;
-            const remaining = observed.plugins.find(
-              (item) =>
-                item.id === plugin.id &&
-                (item.configured || item.registered || Boolean(item.path.trim()))
-            );
-            reconciledOutcome = remaining
-              ? 'present'
-              : isTerminalHttpRejection
-                ? 'absent'
-                : 'unknown';
-          } catch {
-            if (!canContinueOperation()) return;
-            reconciledOutcome = 'unknown';
-          }
-          void loadPluginsAfterMutation(false).catch(() => undefined);
-          if (reconciledOutcome === 'present') {
-            showNotification(
-              t('plugin_store.reinstall_install_partial_check_state', {
-                name: displayName,
-                id: plugin.id,
-                source: sourceLabel,
-                reason,
-              }),
-              'warning'
-            );
-          } else if (reconciledOutcome === 'unknown') {
-            showNotification(
-              t('plugin_store.reinstall_install_outcome_unknown', {
-                name: displayName,
-                id: plugin.id,
-                source: sourceLabel,
-                reason,
-              }),
-              'warning'
-            );
-          } else {
-            showNotification(
-              t('plugin_store.reinstall_deleted_install_failed', {
-                name: displayName,
-                id: plugin.id,
-                source: sourceLabel,
-                reason,
-              }),
-              'error'
-            );
-          }
-          throw err;
-        }
-        if (stage === 'deleting') {
-          void loadPluginsAfterMutation(false).catch(() => undefined);
-          notifyPluginResourcesChanged();
-          showNotification(
-            hasRestartRequired(err)
-              ? t('plugin_management.reinstall_delete_restart_required')
-              : t('plugin_store.reinstall_delete_failed_check_state', {
-                  name: displayName,
-                  id: plugin.id,
-                  reason: getErrorMessage(err, t('plugin_management.reinstall_failed')),
-                }),
-            hasRestartRequired(err) ? 'warning' : 'error'
-          );
-          throw err;
-        }
-        const sourceRequired = getErrorDetailCode(err) === 'plugin_store_source_required';
-        showNotification(
-          sourceRequired
-            ? t('plugin_management.reinstall_source_required')
-            : hasRestartRequired(err)
-              ? t('plugin_management.reinstall_delete_restart_required')
-              : `${t('plugin_management.reinstall_failed')}: ${getErrorMessage(
-                  err,
-                  t('plugin_management.reinstall_failed')
-                )}`,
-          sourceRequired || hasRestartRequired(err) ? 'warning' : 'error'
-        );
-        throw err;
       } finally {
+        if (pollingAbortControllerRef.current === controller)
+          pollingAbortControllerRef.current = null;
         endMutation(mutationToken);
       }
     },
     [
+      abortActivePolling,
       beginMutation,
+      setOperation,
       canContinueOperation,
       clearConfigCache,
-      editingPlugin?.id,
+      clearPluginData,
       endMutation,
-      loadPluginsAfterMutation,
       onStoreSnapshotChange,
       requestScope,
-      resetConfigDrawerState,
+      resetPluginCatalog,
       showNotification,
       t,
+      editingPlugin?.id,
+      resetConfigDrawerState,
+      ensurePluginCatalogLoaded,
     ]
   );
 
@@ -1131,7 +947,7 @@ function InstalledPluginsView({
 
     // CPA cannot preserve `enabled = false` across install/reinstall; stop early
     // before touching store sources or prompting for deletion.
-    if (!plugin.enabled) {
+    if (!plugin.enabled || plugin.unavailable?.includes('enabled')) {
       showNotification(t('plugin_store.provenance_disabled_cannot_preserve'), 'warning');
       return;
     }
@@ -1187,6 +1003,7 @@ function InstalledPluginsView({
     const sourceLabel = resolveStoreSourceDisplayLabel(entry, t, store.sources);
     const snapshot = createPluginOperationSnapshot({
       action: 'reinstall',
+      store,
       scopeKey: connectionScopeKeyRef.current,
       entry,
       installedPlugin: plugin,
@@ -1217,15 +1034,8 @@ function InstalledPluginsView({
       setReinstallGate(target);
       return;
     }
-    try {
-      await executeReinstallPlugin(target);
-    } catch {
-      // executeReinstallPlugin already surfaces its notification.
-    } finally {
-      if (canContinueOperation()) {
-        setReinstallConfirm(null);
-      }
-    }
+    setReinstallConfirm(null);
+    await executeReinstallPlugin(target);
   }, [canContinueOperation, executeReinstallPlugin, isMutationBusy, mutatingID, reinstallConfirm]);
 
   const handleReinstallGateClose = useCallback(() => {
@@ -1238,11 +1048,7 @@ function InstalledPluginsView({
       return;
     const target = reinstallGate;
     setReinstallGate(null);
-    try {
-      await executeReinstallPlugin(target);
-    } catch {
-      // executeReinstallPlugin already surfaces its notification.
-    }
+    await executeReinstallPlugin(target);
   }, [canContinueOperation, executeReinstallPlugin, isMutationBusy, mutatingID, reinstallGate]);
 
   const handleSaveConfig = async () => {
@@ -1684,6 +1490,7 @@ function InstalledPluginsView({
           </div>
         }
       />
+      <PluginOperationStatus result={operation} />
 
       {data && !data.pluginsEnabled ? (
         <div className={styles.warningBox}>
@@ -1797,7 +1604,8 @@ function InstalledPluginsView({
               })),
               ...(() => {
                 const pluginProvenance = provenanceByPluginId?.get(plugin.id) ?? null;
-                const reinstallBlockedByState = !plugin.enabled;
+                const reinstallBlockedByState =
+                  !plugin.enabled || plugin.unavailable?.includes('enabled') === true;
                 const reinstallBlockedByProvenance = Boolean(
                   pluginProvenance && !pluginProvenance.allowedActions.reinstall
                 );

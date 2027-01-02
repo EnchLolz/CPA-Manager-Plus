@@ -92,9 +92,10 @@ COPY bin/release/collect-third-party-licenses.py ./bin/release/collect-third-par
 COPY bin/release/third-party-license-sources/ ./bin/release/third-party-license-sources/
 RUN python3 ./bin/release/collect-third-party-licenses.py web --root /app --output /out/licenses/web
 COPY apps/web ./apps/web
-# Full Web TypeScript tests import this source-shared R1 fixture.
-# Keep the in-image module path identical to the repository layout.
+# Full Web TypeScript tests import these source-shared fixtures.
+# Keep the in-image module paths identical to the repository layout.
 COPY tests/fixtures/r1-embedded-api-transport.json ./tests/fixtures/r1-embedded-api-transport.json
+COPY tests/fixtures/usage-pricing-parity-vectors.json ./tests/fixtures/usage-pricing-parity-vectors.json
 # The Panel Lite artifact check compares its inline icons with the canonical assets.
 COPY apps/manager-server/internal/httpapi/web/apple-touch-icon.png ./apps/manager-server/internal/httpapi/web/apple-touch-icon.png
 COPY apps/manager-server/internal/httpapi/web/favicon.ico ./apps/manager-server/internal/httpapi/web/favicon.ico

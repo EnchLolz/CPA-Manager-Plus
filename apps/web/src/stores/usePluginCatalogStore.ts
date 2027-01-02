@@ -11,6 +11,7 @@ import type {
   PluginListEntry,
   PluginListResponse,
 } from '@/types';
+import { registerGenericQuotaPluginCatalogReader } from '@/utils/quota/credentialScope';
 import { normalizeApiBase } from '@/utils/connection';
 import { getErrorMessage, isRecord } from '@/utils/helpers';
 import { decodePlainHtmlEntities } from '@/utils/plainHtmlEntities';
@@ -99,6 +100,7 @@ export interface PluginCatalogState extends PluginCatalogSelectorState {
   status: PluginCatalogStatus;
   catalogRevision: number;
   pluginsDir: string | null;
+  listUnavailable?: PluginListResponse['unavailable'];
   manifestStatesByPluginId: Record<string, PluginManifestLoadState>;
   loading: boolean;
   loaded: boolean;
@@ -586,6 +588,7 @@ const emptyCatalogFields = (scopeKey = ''): EmptyCatalogFields => ({
   status: 'idle',
   pluginsEnabled: false,
   pluginsDir: null,
+  listUnavailable: undefined,
   plugins: [],
   manifestsByPluginId: {},
   manifestStatesByPluginId: {},
@@ -863,6 +866,7 @@ export const usePluginCatalogStore = create<PluginCatalogState>((set, get) => ({
           pluginsEnabled: listResponse.pluginsEnabled,
           pluginsDir: listResponse.pluginsDir,
           plugins: listResponse.plugins,
+          listUnavailable: listResponse.unavailable,
           manifestsByPluginId: { ...nextManifests },
           manifestStatesByPluginId: { ...nextStates },
           loading: false,
@@ -882,6 +886,7 @@ export const usePluginCatalogStore = create<PluginCatalogState>((set, get) => ({
         pluginsEnabled: listResponse.pluginsEnabled,
         pluginsDir: listResponse.pluginsDir,
         plugins: listResponse.plugins,
+        listUnavailable: listResponse.unavailable,
         manifestsByPluginId: { ...nextManifests },
         manifestStatesByPluginId: { ...nextStates },
         loading: true,
@@ -963,6 +968,7 @@ export const usePluginCatalogStore = create<PluginCatalogState>((set, get) => ({
         pluginsEnabled: listResponse.pluginsEnabled,
         pluginsDir: listResponse.pluginsDir,
         plugins: listResponse.plugins,
+        listUnavailable: listResponse.unavailable,
         manifestsByPluginId: { ...settledManifests },
         manifestStatesByPluginId: { ...settledStates },
         loading: false,
@@ -1148,6 +1154,7 @@ export function initPluginCatalogSubscriptions(): () => void {
   return cleanup;
 }
 
+registerGenericQuotaPluginCatalogReader(() => usePluginCatalogStore.getState());
 initPluginCatalogSubscriptions();
 
 if (import.meta.hot) {

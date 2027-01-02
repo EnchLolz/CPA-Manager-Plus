@@ -14,6 +14,7 @@ export type AccountQuotaWindow = {
   resetLabel: string;
   resetAtMs?: number | null;
   resetAccuracy?: QuotaResetAccuracy;
+  observedAtMs?: number | null;
   usageLabel: string | null;
   modelScope?: QuotaModelScope;
   providerWindowAliases?: string[];
@@ -176,6 +177,34 @@ export const buildAccountSecondaryText = (row: MonitoringAccountRow) => {
   return '';
 };
 
+export const formatAccountCoverageCost = (
+  totalCost: number,
+  hasPrices: boolean,
+  pricingUnavailable: boolean,
+  rowPricingUnavailable: boolean | undefined,
+  rowPricingPartial: boolean | undefined,
+  t: TFunction
+): { value: string; title?: string } => {
+  if (pricingUnavailable || rowPricingUnavailable) {
+    return {
+      value: UNAVAILABLE_COST_DISPLAY,
+      title: rowPricingPartial
+        ? t('monitoring.cost_status_partial')
+        : t('usage_analytics.pricing_unavailable_short'),
+    };
+  }
+  if (!hasPrices) {
+    return { value: '--' };
+  }
+  if (rowPricingPartial) {
+    return {
+      value: `≈${formatUsd(totalCost)}`,
+      title: t('monitoring.cost_status_partial'),
+    };
+  }
+  return { value: formatUsd(totalCost) };
+};
+
 export const buildAccountSummaryMetrics = (
   row: MonitoringAccountRow,
   hasPrices: boolean,
@@ -238,17 +267,23 @@ export const buildAccountSummaryMetrics = (
     fullLabel: t('monitoring.cache_read_tokens'),
     value: formatCompactNumber(row.cacheReadTokens),
   },
-  {
-    key: 'estimated-cost',
-    label: shortLabel(t, 'monitoring.estimated_cost_short', 'monitoring.estimated_cost'),
-    fullLabel: t('monitoring.estimated_cost'),
-    value: pricingUnavailable
-      ? UNAVAILABLE_COST_DISPLAY
-      : hasPrices
-        ? formatUsd(row.totalCost)
-        : '--',
-    valueTitle: pricingUnavailable ? t('usage_analytics.pricing_unavailable_short') : undefined,
-  },
+  (() => {
+    const costDisplay = formatAccountCoverageCost(
+      row.totalCost,
+      hasPrices,
+      pricingUnavailable,
+      row.pricingUnavailable,
+      row.pricingPartial,
+      t
+    );
+    return {
+      key: 'estimated-cost',
+      label: shortLabel(t, 'monitoring.estimated_cost_short', 'monitoring.estimated_cost'),
+      fullLabel: t('monitoring.estimated_cost'),
+      value: costDisplay.value,
+      valueTitle: costDisplay.title,
+    };
+  })(),
   {
     key: 'latest-request-time',
     label: shortLabel(t, 'monitoring.latest_request_time_short', 'monitoring.latest_request_time'),

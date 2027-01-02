@@ -23,7 +23,7 @@ import type {
   MonitoringAccountModelSpendRow,
   MonitoringAccountRow,
 } from '@/features/monitoring/hooks/useMonitoringData';
-import { formatCompactNumber, formatUsd, UNAVAILABLE_COST_DISPLAY } from '@/utils/usage';
+import { formatCompactNumber } from '@/utils/usage';
 import type { StatusBarData } from '@/utils/recentRequests';
 import { getPlanPresentation } from '@/utils/plans';
 import { MonitoringHealthStatusBar } from './MonitoringHealthStatusBar';
@@ -31,6 +31,7 @@ import {
   buildAccountSecondaryText,
   buildAccountSummaryMetrics,
   buildCacheTokenPresentation,
+  formatAccountCoverageCost,
   formatAccountQuotaResetDisplay,
   formatPercent,
   getAccountStatusDotClassName,
@@ -186,11 +187,14 @@ function AccountQuotaPanel({
       })
     : null;
 
-  const buildQuotaInfoRows = (entry: AccountQuotaEntry) => {
+  const buildQuotaInfoRows = (entry: AccountQuotaEntry, windowObservedAtMs?: number | null) => {
     const fromUsageHeaders = entry.observedFromUsageHeaders === true;
-    const timestampMs = fromUsageHeaders
-      ? entry.observedAtMs
-      : (entry.fetchedAtMs ?? lastQuotaSyncMs);
+    const timestampMs =
+      typeof windowObservedAtMs === 'number' && Number.isFinite(windowObservedAtMs)
+        ? windowObservedAtMs
+        : fromUsageHeaders
+          ? entry.observedAtMs
+          : (entry.fetchedAtMs ?? lastQuotaSyncMs);
     const formattedTime =
       timestampMs && Number.isFinite(timestampMs)
         ? new Date(timestampMs).toLocaleString(locale)
@@ -212,8 +216,12 @@ function AccountQuotaPanel({
     ];
   };
 
-  const renderQuotaInfo = (entry: AccountQuotaEntry, windowLabel: string) => {
-    const rows = buildQuotaInfoRows(entry);
+  const renderQuotaInfo = (
+    entry: AccountQuotaEntry,
+    windowLabel: string,
+    windowObservedAtMs?: number | null
+  ) => {
+    const rows = buildQuotaInfoRows(entry, windowObservedAtMs);
 
     return (
       <span
@@ -255,7 +263,7 @@ function AccountQuotaPanel({
             <div className={styles.quotaWindowHeader}>
               <span className={styles.quotaWindowLabel}>
                 <span>{window.label}</span>
-                {renderQuotaInfo(entry, window.label)}
+                {renderQuotaInfo(entry, window.label, window.observedAtMs)}
               </span>
               <strong>{valueLabel}</strong>
             </div>
@@ -582,18 +590,24 @@ function AccountHealthStatusPanel({
       value: formatCompactNumber(row.failureCalls),
       className: row.failureCalls > 0 ? styles.badText : undefined,
     },
-    {
-      key: 'estimated-cost',
-      label: shortLabel(t, 'monitoring.estimated_cost_short', 'monitoring.estimated_cost'),
-      fullLabel: t('monitoring.estimated_cost'),
-      value: pricingUnavailable
-        ? UNAVAILABLE_COST_DISPLAY
-        : hasPrices
-          ? formatUsd(row.totalCost)
-          : '--',
-      valueTitle: pricingUnavailable ? t('usage_analytics.pricing_unavailable_short') : undefined,
-      className: styles.primaryText,
-    },
+    (() => {
+      const costDisplay = formatAccountCoverageCost(
+        row.totalCost,
+        hasPrices,
+        pricingUnavailable,
+        row.pricingUnavailable,
+        row.pricingPartial,
+        t
+      );
+      return {
+        key: 'estimated-cost',
+        label: shortLabel(t, 'monitoring.estimated_cost_short', 'monitoring.estimated_cost'),
+        fullLabel: t('monitoring.estimated_cost'),
+        value: costDisplay.value,
+        valueTitle: costDisplay.title,
+        className: styles.primaryText,
+      };
+    })(),
     {
       key: 'success-rate',
       label: shortLabel(
@@ -720,16 +734,28 @@ function AccountModelUsageList({
                     <span
                       className={styles.accountModelStat}
                       title={
-                        pricingUnavailable ? t('usage_analytics.pricing_unavailable_short') : undefined
+                        formatAccountCoverageCost(
+                          model.totalCost,
+                          hasPrices,
+                          pricingUnavailable,
+                          model.pricingUnavailable,
+                          model.pricingPartial,
+                          t
+                        ).title
                       }
                     >
                       <small>{t('monitoring.account_overview_model_total_cost_short')}</small>
                       <strong>
-                        {pricingUnavailable
-                          ? UNAVAILABLE_COST_DISPLAY
-                          : hasPrices
-                            ? formatUsd(model.totalCost)
-                            : '--'}
+                        {
+                          formatAccountCoverageCost(
+                            model.totalCost,
+                            hasPrices,
+                            pricingUnavailable,
+                            model.pricingUnavailable,
+                            model.pricingPartial,
+                            t
+                          ).value
+                        }
                       </strong>
                     </span>
                     <span className={styles.accountModelChevron} aria-hidden="true">
@@ -878,17 +904,17 @@ export function AccountModelUsageTable({
                     </span>
                   </td>
                   <td>{formatCompactNumber(model.totalTokens)}</td>
-                  <td
-                    title={
-                      pricingUnavailable ? t('usage_analytics.pricing_unavailable_short') : undefined
-                    }
-                  >
-                    {pricingUnavailable
-                      ? UNAVAILABLE_COST_DISPLAY
-                      : hasPrices
-                        ? formatUsd(model.totalCost)
-                        : '--'}
-                  </td>
+                  {(() => {
+                    const modelCostDisplay = formatAccountCoverageCost(
+                      model.totalCost,
+                      hasPrices,
+                      pricingUnavailable,
+                      model.pricingUnavailable,
+                      model.pricingPartial,
+                      t
+                    );
+                    return <td title={modelCostDisplay.title}>{modelCostDisplay.value}</td>;
+                  })()}
                   <td>{new Date(model.lastSeenAt).toLocaleString(locale)}</td>
                 </tr>
               );

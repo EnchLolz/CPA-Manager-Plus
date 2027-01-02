@@ -1,0 +1,1007 @@
+{
+  "schemaVersion": 1,
+  "description": "Shared Go and Web usage pricing parity vectors (prices in USD per 1M tokens).",
+  "vectors": [
+    {
+      "id": "A_normal_missing_cache_read_fallback_10pct",
+      "description": "Minimal counterexample A: normal custom model, 1M cache_read, prompt=10 (configured), bare cache=0, cacheRead unconfigured -> $1.00 estimated via 10% prompt fallback",
+      "model": "custom-model",
+      "requestedModel": "custom-model",
+      "tokens": {
+        "inputTokens": 1000000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 1000000,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "custom-model": {
+          "prompt": 10,
+          "completion": 0,
+          "cache": 0,
+          "cacheRead": 0,
+          "cacheCreation": 0,
+          "promptConfigured": true,
+          "completionConfigured": false,
+          "cacheConfigured": false,
+          "cacheReadConfigured": false,
+          "cacheCreationConfigured": false
+        }
+      },
+      "expected": {
+        "cost": 1.0,
+        "matched": true,
+        "complete": true,
+        "status": "estimated_fallback",
+        "fallbackReasons": ["cache_read_prompt_ratio_fallback"],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "B_explicit_zero_cache_read_no_fallback",
+      "description": "Acceptance B: explicit cacheRead=0 with cacheReadConfigured=true -> $0 configured zero, no fallback",
+      "model": "custom-model",
+      "requestedModel": "custom-model",
+      "tokens": {
+        "inputTokens": 1000000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 1000000,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "custom-model": {
+          "prompt": 10,
+          "completion": 0,
+          "cache": 0,
+          "cacheRead": 0,
+          "cacheCreation": 0,
+          "promptConfigured": true,
+          "completionConfigured": false,
+          "cacheConfigured": false,
+          "cacheReadConfigured": true,
+          "cacheCreationConfigured": false
+        }
+      },
+      "expected": {
+        "cost": 0.0,
+        "matched": true,
+        "complete": true,
+        "status": "configured_zero",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "C_missing_cache_read_uses_legacy_cache",
+      "description": "Acceptance C: dedicated cacheRead missing, legacy cache=0.4 -> $0.40 via legacy cache fallback",
+      "model": "custom-model",
+      "requestedModel": "custom-model",
+      "tokens": {
+        "inputTokens": 1000000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 1000000,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "custom-model": {
+          "prompt": 10,
+          "completion": 0,
+          "cache": 0.4,
+          "cacheRead": 0,
+          "cacheCreation": 0,
+          "promptConfigured": true,
+          "completionConfigured": false,
+          "cacheConfigured": false,
+          "cacheReadConfigured": false,
+          "cacheCreationConfigured": false
+        }
+      },
+      "expected": {
+        "cost": 0.4,
+        "matched": true,
+        "complete": true,
+        "status": "estimated_fallback",
+        "fallbackReasons": ["cache_read_legacy_cache_fallback"],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "D_explicit_cache_read_overrides_legacy_cache",
+      "description": "Acceptance D: dedicated cacheRead=2 overrides legacy cache=0.4 -> $2.00 complete",
+      "model": "custom-model",
+      "requestedModel": "custom-model",
+      "tokens": {
+        "inputTokens": 1000000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 1000000,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "custom-model": {
+          "prompt": 10,
+          "completion": 0,
+          "cache": 0.4,
+          "cacheRead": 2,
+          "cacheCreation": 0,
+          "promptConfigured": true,
+          "completionConfigured": false,
+          "cacheConfigured": false,
+          "cacheReadConfigured": true,
+          "cacheCreationConfigured": false
+        }
+      },
+      "expected": {
+        "cost": 2.0,
+        "matched": true,
+        "complete": true,
+        "status": "complete",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "E_mixed_prompt_and_cache_read_10pct_fallback",
+      "description": "Acceptance E: prompt=10, 500k uncached prompt + 500k cache_read with 10% fallback -> $5.50",
+      "model": "custom-model",
+      "requestedModel": "custom-model",
+      "tokens": {
+        "inputTokens": 1000000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 500000,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "custom-model": {
+          "prompt": 10,
+          "completion": 0,
+          "cache": 0,
+          "cacheRead": 0,
+          "cacheCreation": 0,
+          "promptConfigured": true,
+          "completionConfigured": false,
+          "cacheConfigured": false,
+          "cacheReadConfigured": false,
+          "cacheCreationConfigured": false
+        }
+      },
+      "expected": {
+        "cost": 5.5,
+        "matched": true,
+        "complete": true,
+        "status": "estimated_fallback",
+        "fallbackReasons": ["cache_read_prompt_ratio_fallback"],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "F1_unmatched_model_is_unpriced",
+      "description": "Acceptance F1: no matching model price -> unpriced, must not display as free $0",
+      "model": "unknown-custom-model",
+      "requestedModel": "unknown-custom-model",
+      "tokens": {
+        "inputTokens": 1000000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 1000000,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "other-model": {
+          "prompt": 10,
+          "completion": 20,
+          "cache": 1,
+          "promptConfigured": true,
+          "completionConfigured": true
+        }
+      },
+      "expected": {
+        "cost": 0.0,
+        "matched": false,
+        "complete": false,
+        "status": "unpriced",
+        "fallbackReasons": [],
+        "missingComponents": ["model"]
+      }
+    },
+    {
+      "id": "F2_matched_card_without_applicable_rate_is_unpriced",
+      "description": "Acceptance F2: matched model with bare unconfigured 0s has no applicable cache_read rate -> unpriced",
+      "model": "custom-model",
+      "requestedModel": "custom-model",
+      "tokens": {
+        "inputTokens": 1000000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 1000000,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "custom-model": {
+          "prompt": 0,
+          "completion": 0,
+          "cache": 0,
+          "cacheRead": 0,
+          "cacheCreation": 0,
+          "promptConfigured": false,
+          "completionConfigured": false,
+          "cacheConfigured": false,
+          "cacheReadConfigured": false,
+          "cacheCreationConfigured": false
+        }
+      },
+      "expected": {
+        "cost": 0.0,
+        "matched": true,
+        "complete": false,
+        "status": "unpriced",
+        "fallbackReasons": [],
+        "missingComponents": ["cache_read"]
+      }
+    },
+    {
+      "id": "F3_partial_cost_prompt_missing_output_configured",
+      "description": "Acceptance F3: prompt rate missing while completion is configured -> partial cost $10.00, not complete",
+      "model": "custom-model",
+      "requestedModel": "custom-model",
+      "tokens": {
+        "inputTokens": 1000000,
+        "outputTokens": 500000,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "custom-model": {
+          "prompt": 0,
+          "completion": 20,
+          "cache": 0,
+          "promptConfigured": false,
+          "completionConfigured": true
+        }
+      },
+      "expected": {
+        "cost": 10.0,
+        "matched": true,
+        "complete": false,
+        "status": "partial",
+        "fallbackReasons": [],
+        "missingComponents": ["prompt"]
+      }
+    },
+    {
+      "id": "F4_explicit_zero_prompt_and_completion",
+      "description": "Acceptance F4: explicit zero prompt and completion -> $0 configured_zero",
+      "model": "free-model",
+      "requestedModel": "free-model",
+      "tokens": {
+        "inputTokens": 1000000,
+        "outputTokens": 500000,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "free-model": {
+          "prompt": 0,
+          "completion": 0,
+          "cache": 0,
+          "promptConfigured": true,
+          "completionConfigured": true
+        }
+      },
+      "expected": {
+        "cost": 0.0,
+        "matched": true,
+        "complete": true,
+        "status": "configured_zero",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "F5_legacy_bare_zero_cache_for_cached_tokens_is_unpriced",
+      "description": "Acceptance F5: residual legacy cached_tokens with unproven bare cache=0 -> unpriced, not free",
+      "model": "custom-model",
+      "requestedModel": "custom-model",
+      "tokens": {
+        "inputTokens": 1000000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 1000000,
+        "cacheReadTokens": 0,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "custom-model": {
+          "prompt": 10,
+          "completion": 0,
+          "cache": 0,
+          "promptConfigured": true,
+          "cacheConfigured": false
+        }
+      },
+      "expected": {
+        "cost": 0.0,
+        "matched": true,
+        "complete": false,
+        "status": "unpriced",
+        "fallbackReasons": [],
+        "missingComponents": ["cache"]
+      }
+    },
+    {
+      "id": "F6_explicit_zero_legacy_cache_for_cached_tokens_via_persisted_tier",
+      "description": "Acceptance F6: residual legacy cached_tokens with explicit cache=0 via persisted service tier (cacheConfigured=true) -> configured_zero",
+      "model": "custom-model",
+      "requestedModel": "custom-model",
+      "serviceTier": "priority",
+      "tokens": {
+        "inputTokens": 1000000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 1000000,
+        "cacheReadTokens": 0,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "custom-model": {
+          "prompt": 10,
+          "completion": 0,
+          "cache": 1,
+          "promptConfigured": true,
+          "serviceTiers": [
+            {
+              "mode": "fast",
+              "serviceTier": "priority",
+              "prompt": 0,
+              "completion": 0,
+              "cache": 0,
+              "cacheRead": 0,
+              "cacheCreation": 0,
+              "promptConfigured": false,
+              "completionConfigured": false,
+              "cacheConfigured": true,
+              "cacheReadConfigured": false,
+              "cacheCreationConfigured": false
+            }
+          ]
+        }
+      },
+      "expected": {
+        "cost": 0.0,
+        "matched": true,
+        "complete": true,
+        "status": "configured_zero",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "G_missing_cache_creation_rate_unused_stays_complete",
+      "description": "Acceptance G: missing cache_creation price with 0 cache_creation tokens does not degrade completeness",
+      "model": "custom-model",
+      "requestedModel": "custom-model",
+      "tokens": {
+        "inputTokens": 500000,
+        "outputTokens": 250000,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "custom-model": {
+          "prompt": 10,
+          "completion": 20,
+          "cache": 0,
+          "cacheRead": 0,
+          "cacheCreation": 0,
+          "promptConfigured": true,
+          "completionConfigured": true,
+          "cacheReadConfigured": false,
+          "cacheCreationConfigured": false
+        }
+      },
+      "expected": {
+        "cost": 10.0,
+        "matched": true,
+        "complete": true,
+        "status": "complete",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H1_gpt56_ignores_legacy_cache_uses_prompt_ratios",
+      "description": "Acceptance H1: GPT-5.6 ignores legacy cache=10 when cacheRead/cacheCreation unconfigured and applies priority 2x",
+      "model": "gpt-5.6-terra",
+      "requestedModel": "gpt-5.6-terra",
+      "serviceTier": "priority",
+      "tokens": {
+        "inputTokens": 200000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 40000,
+        "cacheCreationTokens": 20000
+      },
+      "prices": {
+        "gpt-5.6-terra": {
+          "prompt": 10,
+          "completion": 20,
+          "cache": 10,
+          "promptConfigured": true,
+          "completionConfigured": true
+        }
+      },
+      "expected": {
+        "cost": 3.38,
+        "matched": true,
+        "complete": true,
+        "status": "estimated_fallback",
+        "fallbackReasons": [
+          "gpt56_cache_read_prompt_ratio_fallback",
+          "gpt56_cache_creation_prompt_ratio_fallback"
+        ],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H2_gpt56_explicit_zero_cache_no_fallback",
+      "description": "Acceptance H2: GPT-5.6 respects explicit zero cacheRead and cacheCreation",
+      "model": "gpt-5.6-sol",
+      "requestedModel": "gpt-5.6-sol",
+      "tokens": {
+        "inputTokens": 250000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 150000,
+        "cacheCreationTokens": 100000
+      },
+      "prices": {
+        "gpt-5.6-sol": {
+          "prompt": 5,
+          "completion": 30,
+          "cache": 0.5,
+          "cacheRead": 0,
+          "cacheCreation": 0,
+          "promptConfigured": true,
+          "completionConfigured": true,
+          "cacheReadConfigured": true,
+          "cacheCreationConfigured": true
+        }
+      },
+      "expected": {
+        "cost": 0.0,
+        "matched": true,
+        "complete": true,
+        "status": "configured_zero",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H3_gpt56_explicit_zero_prompt_ignores_nonzero_legacy_cache",
+      "description": "Acceptance H3: GPT-5.6 with explicit prompt=0 and unconfigured cacheRead stays $0 rather than falling back to legacy cache=10",
+      "model": "gpt-5.6-terra",
+      "requestedModel": "gpt-5.6-terra",
+      "tokens": {
+        "inputTokens": 1000000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 1000000,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "gpt-5.6-terra": {
+          "prompt": 0,
+          "completion": 20,
+          "cache": 10,
+          "promptConfigured": true,
+          "completionConfigured": true,
+          "cacheReadConfigured": false
+        }
+      },
+      "expected": {
+        "cost": 0.0,
+        "matched": true,
+        "complete": true,
+        "status": "estimated_fallback",
+        "fallbackReasons": ["gpt56_cache_read_prompt_ratio_fallback"],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H4_gemini_separate_reasoning_billed_at_completion",
+      "description": "Acceptance H4: Gemini separate reasoning tokens bill at completion rate (242 micros)",
+      "model": "gemini-2.5-pro",
+      "requestedModel": "gemini-2.5-pro",
+      "tokens": {
+        "inputTokens": 100,
+        "outputTokens": 30,
+        "reasoningTokens": 10,
+        "cachedTokens": 0,
+        "cacheReadTokens": 20,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "gemini-2.5-pro": {
+          "prompt": 1,
+          "completion": 4,
+          "cache": 0.1,
+          "cacheRead": 0.1,
+          "cacheCreation": 1.25,
+          "promptConfigured": true,
+          "completionConfigured": true,
+          "cacheReadConfigured": true,
+          "cacheCreationConfigured": true
+        }
+      },
+      "expected": {
+        "cost": 0.000242,
+        "matched": true,
+        "complete": true,
+        "status": "complete",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H5_claude_reasoning_included_in_output_no_double_bill",
+      "description": "Acceptance H5: Claude/OpenAI reasoning included in output is not double-billed (242 micros)",
+      "model": "claude-sonnet-4-5",
+      "requestedModel": "claude-sonnet-4-5",
+      "tokens": {
+        "inputTokens": 100,
+        "outputTokens": 40,
+        "reasoningTokens": 10,
+        "cachedTokens": 0,
+        "cacheReadTokens": 20,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "claude-sonnet-4-5": {
+          "prompt": 1,
+          "completion": 4,
+          "cache": 0.1,
+          "cacheRead": 0.1,
+          "cacheCreation": 1.25,
+          "promptConfigured": true,
+          "completionConfigured": true,
+          "cacheReadConfigured": true,
+          "cacheCreationConfigured": true
+        }
+      },
+      "expected": {
+        "cost": 0.000242,
+        "matched": true,
+        "complete": true,
+        "status": "complete",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H6_model_alias_resolved_behavior_requested_price",
+      "description": "Acceptance H6: resolved GPT-5.6 behavior uses requested alias price card (short context <=272k)",
+      "model": "internal-fast",
+      "resolvedModel": "openai/gpt-5.6-luna",
+      "requestedModel": "internal-fast",
+      "tokens": {
+        "inputTokens": 200000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 40000,
+        "cacheCreationTokens": 20000
+      },
+      "prices": {
+        "internal-fast": {
+          "prompt": 2,
+          "completion": 4,
+          "cache": 0,
+          "promptConfigured": true,
+          "completionConfigured": true
+        }
+      },
+      "expected": {
+        "cost": 0.338,
+        "matched": true,
+        "complete": true,
+        "status": "estimated_fallback",
+        "fallbackReasons": [
+          "gpt56_cache_read_prompt_ratio_fallback",
+          "gpt56_cache_creation_prompt_ratio_fallback"
+        ],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H7_context_tier_above_threshold_explicit_zero_cache_read",
+      "description": "Acceptance H7: context tier >200k overrides prompt and keeps explicit zero cacheRead",
+      "model": "tiered-model",
+      "requestedModel": "tiered-model",
+      "tokens": {
+        "contextThresholdTokens": 200000,
+        "inputTokens": 300000,
+        "outputTokens": 100000,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 100000,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "tiered-model": {
+          "prompt": 3,
+          "completion": 5,
+          "cache": 0.5,
+          "promptConfigured": true,
+          "completionConfigured": true,
+          "contextTiers": [
+            {
+              "thresholdTokens": 200000,
+              "prompt": 8,
+              "completion": 0,
+              "cache": 0,
+              "cacheRead": 0,
+              "cacheCreation": 0,
+              "promptConfigured": true,
+              "completionConfigured": false,
+              "cacheConfigured": false,
+              "cacheReadConfigured": true,
+              "cacheCreationConfigured": false
+            }
+          ]
+        }
+      },
+      "expected": {
+        "cost": 2.1,
+        "matched": true,
+        "complete": true,
+        "status": "complete",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H8_context_tier_explicit_zero_legacy_cache_propagates",
+      "description": "Acceptance H8: context tier with explicit cache=0 (cacheConfigured=true) prevents 10% prompt fallback",
+      "model": "tiered-model",
+      "requestedModel": "tiered-model",
+      "tokens": {
+        "contextThresholdTokens": 200000,
+        "inputTokens": 300000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 300000,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "tiered-model": {
+          "prompt": 3,
+          "completion": 5,
+          "cache": 1,
+          "promptConfigured": true,
+          "completionConfigured": true,
+          "contextTiers": [
+            {
+              "thresholdTokens": 200000,
+              "prompt": 8,
+              "completion": 0,
+              "cache": 0,
+              "cacheRead": 0,
+              "cacheCreation": 0,
+              "promptConfigured": true,
+              "completionConfigured": false,
+              "cacheConfigured": true,
+              "cacheReadConfigured": false,
+              "cacheCreationConfigured": false
+            }
+          ]
+        }
+      },
+      "expected": {
+        "cost": 0.0,
+        "matched": true,
+        "complete": true,
+        "status": "estimated_fallback",
+        "fallbackReasons": ["cache_read_legacy_cache_fallback"],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H9_service_tier_explicit_zero_prompt",
+      "description": "Acceptance H9: service tier priority override with explicit zero prompt does not inherit base prompt",
+      "model": "tiered-model",
+      "requestedModel": "tiered-model",
+      "serviceTier": "priority",
+      "tokens": {
+        "inputTokens": 100000,
+        "outputTokens": 100000,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "tiered-model": {
+          "prompt": 3,
+          "completion": 5,
+          "cache": 0.5,
+          "promptConfigured": true,
+          "completionConfigured": true,
+          "serviceTiers": [
+            {
+              "mode": "fast",
+              "serviceTier": "priority",
+              "prompt": 0,
+              "completion": 7,
+              "cache": 0,
+              "cacheRead": 0,
+              "cacheCreation": 0,
+              "promptConfigured": true,
+              "completionConfigured": true,
+              "cacheConfigured": false,
+              "cacheReadConfigured": false,
+              "cacheCreationConfigured": false
+            }
+          ]
+        }
+      },
+      "expected": {
+        "cost": 0.7,
+        "matched": true,
+        "complete": true,
+        "status": "complete",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H10_mixed_cached_cache_read_cache_creation",
+      "description": "Acceptance H10: residual legacy cached + fine-grained cache_read + cache_creation billed without overlap",
+      "model": "mixed-cache",
+      "requestedModel": "mixed-cache",
+      "tokens": {
+        "inputTokens": 1300000,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 100000,
+        "cacheReadTokens": 200000,
+        "cacheCreationTokens": 100000
+      },
+      "prices": {
+        "mixed-cache": {
+          "prompt": 2,
+          "completion": 4,
+          "cache": 1,
+          "cacheRead": 0.5,
+          "cacheCreation": 3,
+          "promptConfigured": true,
+          "completionConfigured": true,
+          "cacheReadConfigured": true,
+          "cacheCreationConfigured": true
+        }
+      },
+      "expected": {
+        "cost": 2.3,
+        "matched": true,
+        "complete": true,
+        "status": "complete",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H11_legacy_bare_positive_rates_without_configured_flags",
+      "description": "Acceptance H11: legacy price object with positive rates and omitted configured flags remains complete",
+      "model": "legacy-model",
+      "requestedModel": "legacy-model",
+      "tokens": {
+        "inputTokens": 1000000,
+        "outputTokens": 500000,
+        "reasoningTokens": 0,
+        "cachedTokens": 250000,
+        "cacheReadTokens": 0,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "legacy-model": {
+          "prompt": 2,
+          "completion": 4,
+          "cache": 1
+        }
+      },
+      "expected": {
+        "cost": 3.75,
+        "matched": true,
+        "complete": true,
+        "status": "complete",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H12_legacy_long_context_gpt55_priority_override",
+      "description": "Acceptance H12: GPT-5.5 legacy long context (>272k) applies 2x input / 1.5x output and overrides priority",
+      "model": "gpt-5.5",
+      "requestedModel": "gpt-5.5",
+      "serviceTier": "priority",
+      "tokens": {
+        "inputTokens": 300000,
+        "outputTokens": 100000,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheCreationTokens": 0,
+        "longInputTokens": 300000,
+        "longOutputTokens": 100000
+      },
+      "prices": {
+        "gpt-5.5": {
+          "prompt": 5,
+          "completion": 30,
+          "cache": 0,
+          "promptConfigured": true,
+          "completionConfigured": true
+        }
+      },
+      "expected": {
+        "cost": 7.5,
+        "matched": true,
+        "complete": true,
+        "status": "complete",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H13_gpt56_builtin_long_context_single_request",
+      "description": "Acceptance H13: built-in GPT-5.6 official fallback price with long context (>272k) single request",
+      "model": "gpt-5.6-sol",
+      "requestedModel": "gpt-5.6-sol",
+      "tokens": {
+        "inputTokens": 1000000,
+        "outputTokens": 100000,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 200000,
+        "cacheCreationTokens": 100000,
+        "longInputTokens": 1000000,
+        "longOutputTokens": 100000,
+        "longCacheReadTokens": 200000,
+        "longCacheCreationTokens": 100000
+      },
+      "prices": {},
+      "expected": {
+        "cost": 12.95,
+        "matched": true,
+        "complete": true,
+        "status": "estimated_fallback",
+        "fallbackReasons": ["gpt56_official_fallback"],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H14_context_tier_exact_threshold_stays_base_band",
+      "description": "Acceptance H14: input exactly at context threshold (200k) remains in base band",
+      "model": "tiered-model",
+      "requestedModel": "tiered-model",
+      "tokens": {
+        "contextThresholdTokens": -1,
+        "inputTokens": 200000,
+        "outputTokens": 100000,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "tiered-model": {
+          "prompt": 3,
+          "completion": 5,
+          "cache": 0.5,
+          "promptConfigured": true,
+          "completionConfigured": true,
+          "contextTiers": [
+            {
+              "thresholdTokens": 200000,
+              "prompt": 8,
+              "completion": 12,
+              "cache": 0,
+              "cacheRead": 0,
+              "cacheCreation": 0,
+              "promptConfigured": true,
+              "completionConfigured": true,
+              "cacheConfigured": false,
+              "cacheReadConfigured": false,
+              "cacheCreationConfigured": false
+            }
+          ]
+        }
+      },
+      "expected": {
+        "cost": 1.1,
+        "matched": true,
+        "complete": true,
+        "status": "complete",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H15_zero_token_call_on_priced_model_not_mislabeled_configured_zero",
+      "description": "Zero-token call on a priced ($10/1M) model returns complete $0 rather than configured_zero",
+      "model": "custom-model",
+      "requestedModel": "custom-model",
+      "tokens": {
+        "inputTokens": 0,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+        "cachedTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheCreationTokens": 0
+      },
+      "prices": {
+        "custom-model": {
+          "prompt": 10,
+          "completion": 20,
+          "cache": 0,
+          "promptConfigured": true,
+          "completionConfigured": true
+        }
+      },
+      "expected": {
+        "cost": 0.0,
+        "matched": true,
+        "complete": true,
+        "status": "complete",
+        "fallbackReasons": [],
+        "missingComponents": []
+      }
+    },
+    {
+      "id": "H14_gpt56_custom_preserves_normal_legacy_cache_boundary",
+      "description": "Custom non-official gpt-5.6-custom slug does not widen official GPT-5.6 cache ratio fallback and uses valid legacy cache rate",
+      "model": "gpt-5.6-custom",
+      "tokens": {
+        "inputTokens": 200000,
+        "cacheReadTokens": 200000
+      },
+      "prices": {
+        "gpt-5.6-custom": {
+          "prompt": 10,
+          "completion": 20,
+          "cache": 2,
+          "promptConfigured": true,
+          "completionConfigured": true,
+          "cacheReadConfigured": false
+        }
+      },
+      "expected": {
+        "cost": 0.4,
+        "matched": true,
+        "complete": true,
+        "status": "estimated_fallback",
+        "fallbackReasons": ["cache_read_legacy_cache_fallback"],
+        "missingComponents": []
+      }
+    }
+  ]
+}

@@ -145,6 +145,8 @@ export interface AccountDetailWindowUsageSummary {
   failureCalls: number;
   totalTokens: number;
   totalCost: number;
+  pricingUnavailable?: boolean;
+  pricingPartial?: boolean;
   successRate: number | null;
   lastSeenMs: number | null;
   syncStatus: string;

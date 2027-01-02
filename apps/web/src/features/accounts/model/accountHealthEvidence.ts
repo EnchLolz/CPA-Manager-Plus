@@ -582,8 +582,9 @@ export const evaluateAccountQuotaWindowEvidence = (
 
   return {
     state: remainingPercent <= 0 ? 'exhausted' : 'available',
-    observedAtMs: latestQualifying.observedAtMs,
-    observationSource: latestQualifying.window.observationSource,
+    observedAtMs: tightest.observedAtMs ?? latestQualifying.observedAtMs,
+    observationSource:
+      tightest.window.observationSource ?? latestQualifying.window.observationSource,
     low: remainingPercent > 0 && remainingPercent < QUOTA_WINDOW_LOW_THRESHOLD,
     remainingPercent,
     usedPercent,

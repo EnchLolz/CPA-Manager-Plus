@@ -27,10 +27,17 @@ import {
   getHeaderSnapshotTraceId,
   hasUsageHeaderDiagnosticSignal,
 } from '@/utils/usageHeaderSnapshots';
-import { getCredentialScopedQuotaState } from '@/utils/quota/credentialScope';
+import {
+  getCredentialScopedQuotaState,
+  getScopedGenericQuotaState,
+} from '@/utils/quota/credentialScope';
 import { isCodexMainQuotaModelScope, isCodexMainQuotaWindow } from '@/utils/quota/codexQuota';
 import { resolveAuthFilePlanType, resolveAntigravityPlanType } from '@/utils/plans';
-import { adjustQuotaResetAtMs, resolveGenericQuotaPlanType } from '@/utils/quota/genericQuota';
+import {
+  adjustQuotaResetAtMs,
+  isValidGenericQuotaFraction,
+  resolveGenericQuotaPlanType,
+} from '@/utils/quota/genericQuota';
 
 export type AccountQuotaStatus =
   | 'unknown'
@@ -1425,40 +1432,66 @@ export const resolveAccountQuota = (
   }
 
   const genericQuota = stores.genericQuota
-    ? getCredentialScopedQuotaState(stores.genericQuota, file)
+    ? getScopedGenericQuotaState(stores.genericQuota, file)
     : undefined;
   if (genericQuota) {
     const planType = resolveGenericQuotaPlanType(genericQuota.subscription) ?? filePlanType;
     if (genericQuota.status === 'loading') return loadingQuota(planType);
-    if (genericQuota.status === 'error') {
-      return quotaFromError(
-        genericQuota.error,
-        planType,
-        genericQuota.errorStatus,
-        genericQuota.failedAtMs
-      );
-    }
     const bucketWindows = genericQuota.groups.flatMap((group) =>
-      group.buckets.map((bucket) => {
-        const reset = resolveAbsoluteQuotaReset(bucket.resetTime);
-        const adjustedResetAtMs = adjustQuotaResetAtMs(
-          reset.resetAtMs,
-          genericQuota.serverTimeOffsetMs
-        );
-        return {
-          groupLabel: group.displayName || undefined,
-          remainingPercent:
-            typeof bucket.remainingFraction === 'number' &&
-            Number.isFinite(bucket.remainingFraction)
-              ? clampPercent(bucket.remainingFraction * 100)
-              : null,
-          resetLabel: bucket.resetTime,
-          resetAtMs: adjustedResetAtMs,
-          resetAccuracy: adjustedResetAtMs !== null ? reset.resetAccuracy : ('unknown' as const),
-        };
-      })
+      group.buckets
+        .filter((bucket) => isValidGenericQuotaFraction(bucket.remainingFraction))
+        .map((bucket) => {
+          const reset = resolveAbsoluteQuotaReset(bucket.resetTime);
+          const effectiveOffsetMs =
+            bucket.serverTimeOffsetMs !== undefined
+              ? bucket.serverTimeOffsetMs
+              : genericQuota.serverTimeOffsetMs;
+          const adjustedResetAtMs = adjustQuotaResetAtMs(reset.resetAtMs, effectiveOffsetMs);
+          const bucketObservedAtMs =
+            typeof bucket.observedAtMs === 'number' && Number.isFinite(bucket.observedAtMs)
+              ? Math.trunc(bucket.observedAtMs)
+              : genericQuota.fetchedAtMs;
+          return {
+            groupLabel: group.displayName || undefined,
+            remainingPercent: clampPercent(bucket.remainingFraction * 100),
+            resetLabel: bucket.resetTime,
+            resetAtMs: adjustedResetAtMs,
+            resetAccuracy: adjustedResetAtMs !== null ? reset.resetAccuracy : ('unknown' as const),
+            observedAtMs: bucketObservedAtMs,
+          };
+        })
     );
-    if (bucketWindows.length > 0) {
+    const resolveDisplayedBucketsObservedAtMs = (
+      displayedRemainingPercent: number | null | undefined,
+      displayedResetAtMs: number | null | undefined
+    ): number | undefined => {
+      const matching = bucketWindows.filter(
+        (item) =>
+          item.observedAtMs !== undefined &&
+          (displayedRemainingPercent === null ||
+            displayedRemainingPercent === undefined ||
+            item.remainingPercent === displayedRemainingPercent) &&
+          (displayedResetAtMs === null ||
+            displayedResetAtMs === undefined ||
+            item.resetAtMs === displayedResetAtMs)
+      );
+      const candidates =
+        matching.length > 0
+          ? matching
+          : bucketWindows.filter(
+              (item) =>
+                item.observedAtMs !== undefined &&
+                (displayedRemainingPercent === null ||
+                  displayedRemainingPercent === undefined ||
+                  item.remainingPercent === displayedRemainingPercent)
+            );
+      const timestamps = (candidates.length > 0 ? candidates : bucketWindows)
+        .map((item) => item.observedAtMs)
+        .filter((ts): ts is number => typeof ts === 'number' && Number.isFinite(ts));
+      if (timestamps.length === 0) return genericQuota.fetchedAtMs;
+      return Math.min(...timestamps);
+    };
+    const buildBucketSummary = () => {
       const distinctNamedGroups = new Set(
         bucketWindows
           .map((item) => item.groupLabel?.trim())
@@ -1476,14 +1509,47 @@ export const resolveAccountQuota = (
             resetAccuracy: availability.resetAccuracy,
             groupedAvailabilityState: availability.state,
             planType,
-            source: 'cache',
-            fetchedAtMs: genericQuota.fetchedAtMs,
+            source: 'cache' as const,
+            fetchedAtMs: resolveDisplayedBucketsObservedAtMs(
+              availability.remainingPercent,
+              availability.resetAtMs
+            ),
           };
         }
       }
-      return quotaFromRemainingWindows(bucketWindows, planType, {
+      const summary = quotaFromRemainingWindows(bucketWindows, planType, {
         fetchedAtMs: genericQuota.fetchedAtMs,
       });
+      return {
+        ...summary,
+        fetchedAtMs: resolveDisplayedBucketsObservedAtMs(
+          summary.remainingPercent,
+          summary.resetAtMs
+        ),
+      };
+    };
+    if (genericQuota.status === 'error') {
+      if (bucketWindows.length > 0) {
+        const retainedSummary = buildBucketSummary();
+        return {
+          ...retainedSummary,
+          error: genericQuota.error,
+          errorStatus: genericQuota.errorStatus,
+          failedAtMs: genericQuota.failedAtMs,
+        };
+      }
+      return {
+        ...quotaFromError(
+          genericQuota.error,
+          planType,
+          genericQuota.errorStatus,
+          genericQuota.failedAtMs
+        ),
+        ...(genericQuota.fetchedAtMs !== undefined ? { fetchedAtMs: genericQuota.fetchedAtMs } : {}),
+      };
+    }
+    if (bucketWindows.length > 0) {
+      return buildBucketSummary();
     }
     if (genericQuota.status === 'success') {
       return {
