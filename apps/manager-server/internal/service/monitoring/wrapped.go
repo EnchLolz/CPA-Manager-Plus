@@ -810,9 +810,12 @@ func assembleWrappedSummary(
 		reasoningTokens     int64
 		longInputTokens     int64
 		totalInputTokens    int64
-		totalCostUSD        float64
-		totalCacheNetSaving float64
-		hasPricedCost       bool
+		totalCostUSD          float64
+		totalCacheNetSaving   float64
+		hasPricedCost         bool
+		hasCacheSaving        bool
+		cacheSavingIncomplete bool
+		partialCardMatched    bool
 		latencySumMS        int64
 		latencySamples      int64
 		ttftSumMS           int64
@@ -878,12 +881,18 @@ func assembleWrappedSummary(
 				LongCacheCreationTokens: row.LongCacheCreationTokens,
 			}
 			candidates := []string{row.BillingModel, row.AnalyticsModel}
-			if c, ok := pricing.CostForModelCandidatesWithServiceTierMatched(candidates, row.ServiceTier, tokens, prices); ok {
+			evalCost, complete, status := pricing.EvaluateCostSummaryForModelCandidatesWithServiceTier(candidates, row.ServiceTier, tokens, prices)
+			if complete {
 				matched = true
-				costUSD = c
+				costUSD = evalCost
 				if s, okSave := pricing.CacheNetSavingForModelCandidatesWithServiceTierMatched(candidates, row.ServiceTier, tokens, prices); okSave {
 					cacheSavingUSD = s
+					hasCacheSaving = true
+				} else if tokens.CachedTokens > 0 || tokens.CacheReadTokens > 0 || tokens.CacheCreationTokens > 0 {
+					cacheSavingIncomplete = true
 				}
+			} else if status == pricing.CostStatusPartial {
+				partialCardMatched = true
 			}
 		}
 
@@ -1201,14 +1210,16 @@ func assembleWrappedSummary(
 		return providers[i].Name < providers[j].Name
 	})
 
-	pricingInfo := buildCubePricingInfo(totalRequests, pricedRequests, historicalBandingPartial, pricingUnavailable)
+	pricingInfo := buildCubePricingInfo(totalRequests, pricedRequests, historicalBandingPartial, pricingUnavailable, partialCardMatched)
 	var estCostPtr *float64
 	var estCacheSavingPtr *float64
 	if !pricingInfo.PricingUnavailable && hasPricedCost {
 		c := roundUSD(totalCostUSD)
 		estCostPtr = &c
-		s := roundUSD(totalCacheNetSaving)
-		estCacheSavingPtr = &s
+		if hasCacheSaving && !cacheSavingIncomplete {
+			s := roundUSD(totalCacheNetSaving)
+			estCacheSavingPtr = &s
+		}
 	}
 
 	var avgLatencyPtr, avgTTFTPtr, avgTPSPtr *float64

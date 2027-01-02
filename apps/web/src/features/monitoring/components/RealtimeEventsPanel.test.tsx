@@ -90,6 +90,17 @@ const t = ((key: string, options?: Record<string, unknown>) => {
     'monitoring.request_service_tier_short': 'Requested tier',
     'monitoring.response_service_tier_short': 'Reported tier',
     'monitoring.this_call_cost': 'Cost',
+    'monitoring.cost_status_unpriced':
+      'Unpriced: no matching model price or required billing rate is missing',
+    'monitoring.cost_status_partial':
+      'Partial estimate: only configured components are totaled; required rate missing',
+    'monitoring.cost_status_configured_zero': 'Configured $0 price',
+    'monitoring.cost_status_estimated_cache_read_ratio':
+      'Compatibility estimate: cache read rate missing, estimated at 10% of input rate',
+    'monitoring.cost_status_estimated_legacy_cache':
+      'Compatibility estimate: dedicated cache read rate missing, using legacy cache rate',
+    'monitoring.cost_status_estimated_fallback':
+      'Compatibility estimate: derived using compatibility fallback rates',
     'monitoring.this_call_usage': 'Usage',
     'monitoring.this_call_cache_rate': 'This Call Cache Rate',
     'monitoring.this_call_cache_rate_short': 'Cache Rate',
@@ -1068,5 +1079,96 @@ describe('RealtimeEventsPanel', () => {
     expect(failedMarkup).toContain('7d 32% (allowed_warning)');
     expect(failedMarkup).toContain('Claim: five_hour');
     expect(failedMarkup).toContain('Overage: rejected (org_level_disabled)');
+  });
+
+  it('distinguishes unpriced, partial, fallback-estimated, configured-zero, and complete row costs', () => {
+    const unpricedMarkup = renderPanel(
+      baseRow({
+        totalCost: 0,
+        costStatus: 'unpriced',
+        costMissingComponents: ['model'],
+      }),
+      { hasPrices: true }
+    );
+    expect(unpricedMarkup).toContain('data-cost-status="unpriced"');
+    expect(unpricedMarkup).toContain('>—</td>');
+    expect(unpricedMarkup).not.toContain('>$0.000</td>');
+
+    const fallbackRatioMarkup = renderPanel(
+      baseRow({
+        totalCost: 1.0,
+        costStatus: 'estimated_fallback',
+        costFallbackReasons: ['cache_read_prompt_ratio_fallback'],
+      }),
+      { hasPrices: true }
+    );
+    expect(fallbackRatioMarkup).toContain('data-cost-status="estimated_fallback"');
+    expect(fallbackRatioMarkup).toContain('>≈$1.000</td>');
+    expect(fallbackRatioMarkup).toContain(
+      'Compatibility estimate: cache read rate missing, estimated at 10% of input rate'
+    );
+
+    const fallbackLegacyMarkup = renderPanel(
+      baseRow({
+        totalCost: 0.4,
+        costStatus: 'estimated_fallback',
+        costFallbackReasons: ['cache_read_legacy_cache_fallback'],
+      }),
+      { hasPrices: true }
+    );
+    expect(fallbackLegacyMarkup).toContain('>≈$0.400</td>');
+    expect(fallbackLegacyMarkup).toContain(
+      'Compatibility estimate: dedicated cache read rate missing, using legacy cache rate'
+    );
+
+    const partialMarkup = renderPanel(
+      baseRow({
+        totalCost: 10.0,
+        costStatus: 'partial',
+        costMissingComponents: ['prompt'],
+      }),
+      { hasPrices: true }
+    );
+    expect(partialMarkup).toContain('data-cost-status="partial"');
+    expect(partialMarkup).toContain('>≈$10.000</td>');
+    expect(partialMarkup).toContain(
+      'Partial estimate: only configured components are totaled; required rate missing'
+    );
+
+    const configuredZeroMarkup = renderPanel(
+      baseRow({
+        totalCost: 0,
+        costStatus: 'configured_zero',
+      }),
+      { hasPrices: true }
+    );
+    expect(configuredZeroMarkup).toContain('data-cost-status="configured_zero"');
+    expect(configuredZeroMarkup).toContain('>$0.000</td>');
+    expect(configuredZeroMarkup).toContain('Configured $0 price');
+
+    const completeMarkup = renderPanel(
+      baseRow({
+        totalCost: 2.0,
+        costStatus: 'complete',
+      }),
+      { hasPrices: true }
+    );
+    expect(completeMarkup).toContain('data-cost-status="complete"');
+    expect(completeMarkup).toContain('>$2.000</td>');
+
+    for (const locale of [enLocale, zhCNLocale, zhTWLocale, ruLocale]) {
+      const monitoring = locale.monitoring as Record<string, unknown>;
+      for (const key of [
+        'cost_status_unpriced',
+        'cost_status_partial',
+        'cost_status_configured_zero',
+        'cost_status_estimated_cache_read_ratio',
+        'cost_status_estimated_legacy_cache',
+        'cost_status_estimated_fallback',
+      ]) {
+        expect(typeof monitoring[key]).toBe('string');
+        expect((monitoring[key] as string).length).toBeGreaterThan(0);
+      }
+    }
   });
 });

@@ -806,8 +806,16 @@ func (s *Store) UsageMonitoringModelStats(ctx context.Context, filter AnalyticsF
 	return s.UsageMonitoring.LoadModelStats(ctx, filter)
 }
 
+func (s *Store) UsageMonitoringModelStatsForPricing(ctx context.Context, filter AnalyticsFilter) ([]ModelStat, UsageMonitoringState, bool, error) {
+	return s.UsageMonitoring.LoadModelStatsForPricing(ctx, filter)
+}
+
 func (s *Store) UsageMonitoringAccountStats(ctx context.Context, filter AnalyticsFilter) ([]AccountModelStat, UsageMonitoringState, bool, error) {
 	return s.UsageMonitoring.LoadAccountStats(ctx, filter)
+}
+
+func (s *Store) UsageMonitoringAccountStatsForPricing(ctx context.Context, filter AnalyticsFilter) ([]AccountModelStat, UsageMonitoringState, bool, error) {
+	return s.UsageMonitoring.LoadAccountStatsForPricing(ctx, filter)
 }
 
 func (s *Store) UsageMonitoringAccountWindowStats(ctx context.Context, windows []AccountWindowUsageQuery) ([]AccountWindowModelStat, UsageMonitoringState, bool, error) {
@@ -816,6 +824,10 @@ func (s *Store) UsageMonitoringAccountWindowStats(ctx context.Context, windows [
 
 func (s *Store) UsageMonitoringAPIKeyStats(ctx context.Context, filter AnalyticsFilter) ([]APIKeyModelStat, UsageMonitoringState, bool, error) {
 	return s.UsageMonitoring.LoadAPIKeyStats(ctx, filter)
+}
+
+func (s *Store) UsageMonitoringAPIKeyStatsForPricing(ctx context.Context, filter AnalyticsFilter) ([]APIKeyModelStat, UsageMonitoringState, bool, error) {
+	return s.UsageMonitoring.LoadAPIKeyStatsForPricing(ctx, filter)
 }
 
 func (s *Store) UsageMonitoringFilterOptions(ctx context.Context, filter AnalyticsFilter) (FilterOptionValues, UsageMonitoringState, bool, error) {
@@ -1409,6 +1421,10 @@ func (s *Store) ModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter
 	return s.UsageEvents.ModelStatsWithFilter(ctx, filter, limit)
 }
 
+func (s *Store) ModelStatsForPricingWithFilter(ctx context.Context, filter AnalyticsFilter) ([]ModelStat, error) {
+	return s.UsageEvents.ModelStatsForPricingWithFilter(ctx, filter)
+}
+
 func (s *Store) TimelineWithFilter(ctx context.Context, filter AnalyticsFilter, granularity string, location *time.Location) ([]TimelinePoint, error) {
 	return s.UsageEvents.TimelineWithFilter(ctx, filter, granularity, location)
 }
@@ -1453,6 +1469,10 @@ func (s *Store) AccountModelStatsWithFilter(ctx context.Context, filter Analytic
 	return s.UsageEvents.AccountModelStatsWithFilter(ctx, filter)
 }
 
+func (s *Store) AccountModelStatsForPricingWithFilter(ctx context.Context, filter AnalyticsFilter) ([]AccountModelStat, error) {
+	return s.UsageEvents.AccountModelStatsForPricingWithFilter(ctx, filter)
+}
+
 func (s *Store) AccountWindowModelStats(ctx context.Context, windows []AccountWindowUsageQuery) ([]AccountWindowModelStat, error) {
 	return s.UsageEvents.AccountWindowModelStats(ctx, windows)
 }
@@ -1471,6 +1491,10 @@ func (s *Store) APIKeyTimelineWithFilter(ctx context.Context, filter AnalyticsFi
 
 func (s *Store) APIKeyModelStatsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]APIKeyModelStat, error) {
 	return s.UsageEvents.APIKeyModelStatsWithFilter(ctx, filter)
+}
+
+func (s *Store) APIKeyModelStatsForPricingWithFilter(ctx context.Context, filter AnalyticsFilter) ([]APIKeyModelStat, error) {
+	return s.UsageEvents.APIKeyModelStatsForPricingWithFilter(ctx, filter)
 }
 
 func (s *Store) TaskBucketsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]TaskBucket, error) {

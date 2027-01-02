@@ -24,6 +24,7 @@ type accountStatKey struct {
 	pricingModel          string
 	contextThreshold      int64
 	serviceTier           string
+	componentMask         uint16
 }
 
 type accountStatAccumulator struct {
@@ -44,6 +45,7 @@ type apiKeyStatKey struct {
 	pricingModel          string
 	contextThreshold      int64
 	serviceTier           string
+	componentMask         uint16
 }
 
 type apiKeyStatAccumulator struct {
@@ -87,6 +89,14 @@ func monitoringBandedProjectedEventsCTE(source string) string {
 }
 
 func (r *repository) LoadAccountStats(ctx context.Context, filter AnalyticsFilter) ([]AccountModelStat, State, bool, error) {
+	return r.loadAccountStats(ctx, filter, false)
+}
+
+func (r *repository) LoadAccountStatsForPricing(ctx context.Context, filter AnalyticsFilter) ([]AccountModelStat, State, bool, error) {
+	return r.loadAccountStats(ctx, filter, true)
+}
+
+func (r *repository) loadAccountStats(ctx context.Context, filter AnalyticsFilter, preserveComponents bool) ([]AccountModelStat, State, bool, error) {
 	if !SupportsEventProjectionFilter(filter) {
 		return nil, State{}, false, nil
 	}
@@ -106,9 +116,9 @@ func (r *repository) LoadAccountStats(ctx context.Context, filter AnalyticsFilte
 
 	grouped := map[accountStatKey]*accountStatAccumulator{}
 	if dailyAvailable && SupportsStatsFilter(filter) {
-		err = loadAccountRange(ctx, tx, state, projectionState.CoverageEventID, projectionComplete, revision, filter, grouped)
+		err = loadAccountRange(ctx, tx, state, projectionState.CoverageEventID, projectionComplete, revision, filter, grouped, preserveComponents)
 	} else {
-		err = mergeProjectedAccountStats(ctx, tx, projectionState.CoverageEventID, projectionComplete, filter, eventSourceOptions{}, grouped)
+		err = mergeProjectedAccountStats(ctx, tx, projectionState.CoverageEventID, projectionComplete, filter, eventSourceOptions{}, grouped, preserveComponents)
 	}
 	if err != nil {
 		return nil, projectionState, false, err
@@ -116,10 +126,18 @@ func (r *repository) LoadAccountStats(ctx context.Context, filter AnalyticsFilte
 	if err := tx.Commit(); err != nil {
 		return nil, projectionState, false, err
 	}
-	return sortedAccountStats(grouped), projectionState, true, nil
+	return sortedAccountStats(grouped, preserveComponents), projectionState, true, nil
 }
 
 func (r *repository) LoadAPIKeyStats(ctx context.Context, filter AnalyticsFilter) ([]APIKeyModelStat, State, bool, error) {
+	return r.loadAPIKeyStats(ctx, filter, false)
+}
+
+func (r *repository) LoadAPIKeyStatsForPricing(ctx context.Context, filter AnalyticsFilter) ([]APIKeyModelStat, State, bool, error) {
+	return r.loadAPIKeyStats(ctx, filter, true)
+}
+
+func (r *repository) loadAPIKeyStats(ctx context.Context, filter AnalyticsFilter, preserveComponents bool) ([]APIKeyModelStat, State, bool, error) {
 	if !SupportsEventProjectionFilter(filter) {
 		return nil, State{}, false, nil
 	}
@@ -139,9 +157,9 @@ func (r *repository) LoadAPIKeyStats(ctx context.Context, filter AnalyticsFilter
 
 	grouped := map[apiKeyStatKey]*apiKeyStatAccumulator{}
 	if dailyAvailable && SupportsStatsFilter(filter) {
-		err = loadAPIKeyRange(ctx, tx, state, projectionState.CoverageEventID, projectionComplete, revision, filter, grouped)
+		err = loadAPIKeyRange(ctx, tx, state, projectionState.CoverageEventID, projectionComplete, revision, filter, grouped, preserveComponents)
 	} else {
-		err = mergeProjectedAPIKeyStats(ctx, tx, projectionState.CoverageEventID, projectionComplete, filter, 0, false, grouped)
+		err = mergeProjectedAPIKeyStats(ctx, tx, projectionState.CoverageEventID, projectionComplete, filter, 0, false, grouped, preserveComponents)
 	}
 	if err != nil {
 		return nil, projectionState, false, err
@@ -149,7 +167,7 @@ func (r *repository) LoadAPIKeyStats(ctx context.Context, filter AnalyticsFilter
 	if err := tx.Commit(); err != nil {
 		return nil, projectionState, false, err
 	}
-	return sortedAPIKeyStats(grouped), projectionState, true, nil
+	return sortedAPIKeyStats(grouped, preserveComponents), projectionState, true, nil
 }
 
 func statsReadState(ctx context.Context, tx *sql.Tx) (State, string, bool, error) {
@@ -179,19 +197,20 @@ func loadAccountRange(
 	revision string,
 	filter AnalyticsFilter,
 	grouped map[accountStatKey]*accountStatAccumulator,
+	preserveComponents bool,
 ) error {
 	fullStartMS := ceilDayMS(filter.FromMS)
 	fullEndMS := floorDayMS(filter.ToMS)
 	if fullStartMS >= fullEndMS {
-		return mergeProjectedAccountStats(ctx, tx, projectionCoverageEventID, projectionComplete, filter, eventSourceOptions{}, grouped)
+		return mergeProjectedAccountStats(ctx, tx, projectionCoverageEventID, projectionComplete, filter, eventSourceOptions{}, grouped, preserveComponents)
 	}
-	if err := mergeStoredAccountStats(ctx, tx, revision, filter, fullStartMS, fullEndMS, grouped); err != nil {
+	if err := mergeStoredAccountStats(ctx, tx, revision, filter, fullStartMS, fullEndMS, grouped, preserveComponents); err != nil {
 		return err
 	}
 	tailFilter := filter
 	tailFilter.FromMS = fullStartMS
 	tailFilter.ToMS = fullEndMS
-	if err := mergeProjectedAccountStats(ctx, tx, projectionCoverageEventID, projectionComplete, tailFilter, eventSourceOptions{AfterID: state.CoverageEventID, UseAfter: true}, grouped); err != nil {
+	if err := mergeProjectedAccountStats(ctx, tx, projectionCoverageEventID, projectionComplete, tailFilter, eventSourceOptions{AfterID: state.CoverageEventID, UseAfter: true}, grouped, preserveComponents); err != nil {
 		return err
 	}
 	if err := mergeProjectedAccountStats(
@@ -206,20 +225,21 @@ func loadAccountRange(
 			CodexMarkerOnly: true,
 		},
 		grouped,
+		preserveComponents,
 	); err != nil {
 		return err
 	}
 	if filter.FromMS < fullStartMS {
 		edgeFilter := filter
 		edgeFilter.ToMS = fullStartMS
-		if err := mergeProjectedAccountStats(ctx, tx, projectionCoverageEventID, projectionComplete, edgeFilter, eventSourceOptions{}, grouped); err != nil {
+		if err := mergeProjectedAccountStats(ctx, tx, projectionCoverageEventID, projectionComplete, edgeFilter, eventSourceOptions{}, grouped, preserveComponents); err != nil {
 			return err
 		}
 	}
 	if fullEndMS < filter.ToMS {
 		edgeFilter := filter
 		edgeFilter.FromMS = fullEndMS
-		if err := mergeProjectedAccountStats(ctx, tx, projectionCoverageEventID, projectionComplete, edgeFilter, eventSourceOptions{}, grouped); err != nil {
+		if err := mergeProjectedAccountStats(ctx, tx, projectionCoverageEventID, projectionComplete, edgeFilter, eventSourceOptions{}, grouped, preserveComponents); err != nil {
 			return err
 		}
 	}
@@ -235,32 +255,33 @@ func loadAPIKeyRange(
 	revision string,
 	filter AnalyticsFilter,
 	grouped map[apiKeyStatKey]*apiKeyStatAccumulator,
+	preserveComponents bool,
 ) error {
 	fullStartMS := ceilDayMS(filter.FromMS)
 	fullEndMS := floorDayMS(filter.ToMS)
 	if fullStartMS >= fullEndMS {
-		return mergeProjectedAPIKeyStats(ctx, tx, projectionCoverageEventID, projectionComplete, filter, 0, false, grouped)
+		return mergeProjectedAPIKeyStats(ctx, tx, projectionCoverageEventID, projectionComplete, filter, 0, false, grouped, preserveComponents)
 	}
-	if err := mergeStoredAPIKeyStats(ctx, tx, revision, filter, fullStartMS, fullEndMS, grouped); err != nil {
+	if err := mergeStoredAPIKeyStats(ctx, tx, revision, filter, fullStartMS, fullEndMS, grouped, preserveComponents); err != nil {
 		return err
 	}
 	tailFilter := filter
 	tailFilter.FromMS = fullStartMS
 	tailFilter.ToMS = fullEndMS
-	if err := mergeProjectedAPIKeyStats(ctx, tx, projectionCoverageEventID, projectionComplete, tailFilter, state.CoverageEventID, true, grouped); err != nil {
+	if err := mergeProjectedAPIKeyStats(ctx, tx, projectionCoverageEventID, projectionComplete, tailFilter, state.CoverageEventID, true, grouped, preserveComponents); err != nil {
 		return err
 	}
 	if filter.FromMS < fullStartMS {
 		edgeFilter := filter
 		edgeFilter.ToMS = fullStartMS
-		if err := mergeProjectedAPIKeyStats(ctx, tx, projectionCoverageEventID, projectionComplete, edgeFilter, 0, false, grouped); err != nil {
+		if err := mergeProjectedAPIKeyStats(ctx, tx, projectionCoverageEventID, projectionComplete, edgeFilter, 0, false, grouped, preserveComponents); err != nil {
 			return err
 		}
 	}
 	if fullEndMS < filter.ToMS {
 		edgeFilter := filter
 		edgeFilter.FromMS = fullEndMS
-		if err := mergeProjectedAPIKeyStats(ctx, tx, projectionCoverageEventID, projectionComplete, edgeFilter, 0, false, grouped); err != nil {
+		if err := mergeProjectedAPIKeyStats(ctx, tx, projectionCoverageEventID, projectionComplete, edgeFilter, 0, false, grouped, preserveComponents); err != nil {
 			return err
 		}
 	}
@@ -274,6 +295,7 @@ func mergeStoredAccountStats(
 	filter AnalyticsFilter,
 	fromMS, toMS int64,
 	grouped map[accountStatKey]*accountStatAccumulator,
+	preserveComponents bool,
 ) error {
 	conditions, args := storedStatsConditions(filter, revision, fromMS, toMS)
 	rows, err := tx.QueryContext(ctx, `select
@@ -314,12 +336,12 @@ func mergeStoredAccountStats(
 	group by account_snapshot, auth_label_snapshot,
 		coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''), auth_account_id_snapshot, auth_index,
 		source_hash, model, billing_model, pricing_model,
-		context_threshold_tokens, service_tier`, args...)
+		context_threshold_tokens, service_tier`+storedDailyComponentGroupBySQL(preserveComponents), args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	return scanAccountStats(rows, grouped)
+	return scanAccountStats(rows, grouped, preserveComponents)
 }
 
 func mergeProjectedAccountStats(
@@ -330,6 +352,7 @@ func mergeProjectedAccountStats(
 	filter AnalyticsFilter,
 	options eventSourceOptions,
 	grouped map[accountStatKey]*accountStatAccumulator,
+	preserveComponents bool,
 ) error {
 	if filter.FromMS >= filter.ToMS {
 		return nil
@@ -402,14 +425,14 @@ func mergeProjectedAccountStats(
 	group by account_snapshot, auth_label_snapshot,
 		coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''), auth_account_id_snapshot, auth_index,
 			source_hash, analytics_model, billing_model_value, pricing_model_value,
-		context_threshold_tokens_value, coalesce(service_tier, '')`
+		context_threshold_tokens_value, coalesce(service_tier, '')` + projectedComponentGroupBySQL(preserveComponents)
 	args = appendLongContextThresholdArgs(args)
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	return scanAccountStats(rows, grouped)
+	return scanAccountStats(rows, grouped, preserveComponents)
 }
 
 func mergeStoredAPIKeyStats(
@@ -419,6 +442,7 @@ func mergeStoredAPIKeyStats(
 	filter AnalyticsFilter,
 	fromMS, toMS int64,
 	grouped map[apiKeyStatKey]*apiKeyStatAccumulator,
+	preserveComponents bool,
 ) error {
 	conditions, args := storedStatsConditions(filter, revision, fromMS, toMS)
 	rows, err := tx.QueryContext(ctx, `select
@@ -458,12 +482,12 @@ func mergeStoredAPIKeyStats(
 	group by api_key_hash, account_snapshot, auth_label_snapshot,
 		coalesce(nullif(auth_provider_snapshot, ''), provider, ''), auth_account_id_snapshot, auth_index,
 		source_hash, model, billing_model, pricing_model,
-		context_threshold_tokens, service_tier`, args...)
+		context_threshold_tokens, service_tier`+storedDailyComponentGroupBySQL(preserveComponents), args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	return scanAPIKeyStats(rows, grouped)
+	return scanAPIKeyStats(rows, grouped, preserveComponents)
 }
 
 func mergeProjectedAPIKeyStats(
@@ -475,6 +499,7 @@ func mergeProjectedAPIKeyStats(
 	afterID int64,
 	useAfterID bool,
 	grouped map[apiKeyStatKey]*apiKeyStatAccumulator,
+	preserveComponents bool,
 ) error {
 	if filter.FromMS >= filter.ToMS {
 		return nil
@@ -542,14 +567,14 @@ func mergeProjectedAPIKeyStats(
 	group by api_key_hash, account_snapshot, auth_label_snapshot,
 		coalesce(nullif(auth_provider_snapshot, ''), provider, ''), auth_account_id_snapshot, auth_index,
 			source_hash, analytics_model, billing_model_value, pricing_model_value,
-		context_threshold_tokens_value, coalesce(service_tier, '')`
+		context_threshold_tokens_value, coalesce(service_tier, '')` + projectedComponentGroupBySQL(preserveComponents)
 	args = appendLongContextThresholdArgs(args)
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	return scanAPIKeyStats(rows, grouped)
+	return scanAPIKeyStats(rows, grouped, preserveComponents)
 }
 
 func appendLongContextThresholdArgs(args []any) []any {
@@ -557,7 +582,7 @@ func appendLongContextThresholdArgs(args []any) []any {
 	return append(args, threshold, threshold, threshold, threshold, threshold)
 }
 
-func scanAccountStats(rows *sql.Rows, grouped map[accountStatKey]*accountStatAccumulator) error {
+func scanAccountStats(rows *sql.Rows, grouped map[accountStatKey]*accountStatAccumulator, preserveComponents bool) error {
 	for rows.Next() {
 		var row AccountModelStat
 		var latencySumMS int64
@@ -598,12 +623,12 @@ func scanAccountStats(rows *sql.Rows, grouped map[accountStatKey]*accountStatAcc
 			return err
 		}
 		row.LatencySumMS = latencySumMS
-		mergeAccountStat(grouped, row, latencySumMS)
+		mergeAccountStat(grouped, row, latencySumMS, preserveComponents)
 	}
 	return rows.Err()
 }
 
-func scanAPIKeyStats(rows *sql.Rows, grouped map[apiKeyStatKey]*apiKeyStatAccumulator) error {
+func scanAPIKeyStats(rows *sql.Rows, grouped map[apiKeyStatKey]*apiKeyStatAccumulator, preserveComponents bool) error {
 	for rows.Next() {
 		var row APIKeyModelStat
 		var latencySumMS int64
@@ -642,12 +667,40 @@ func scanAPIKeyStats(rows *sql.Rows, grouped map[apiKeyStatKey]*apiKeyStatAccumu
 		); err != nil {
 			return err
 		}
-		mergeAPIKeyStat(grouped, row, latencySumMS)
+		mergeAPIKeyStat(grouped, row, latencySumMS, preserveComponents)
 	}
 	return rows.Err()
 }
 
-func mergeAccountStat(grouped map[accountStatKey]*accountStatAccumulator, row AccountModelStat, latencySumMS int64) {
+func accountStatComponentMask(row AccountModelStat) uint16 {
+	return usage.PricingComponentMask(
+		row.InputTokens,
+		row.OutputTokens,
+		row.ReasoningTokens,
+		row.CachedTokens,
+		row.CacheReadTokens,
+		row.CacheCreationTokens,
+		row.LongContextTokens,
+	)
+}
+
+func apiKeyStatComponentMask(row APIKeyModelStat) uint16 {
+	return usage.PricingComponentMask(
+		row.InputTokens,
+		row.OutputTokens,
+		row.ReasoningTokens,
+		row.CachedTokens,
+		row.CacheReadTokens,
+		row.CacheCreationTokens,
+		row.LongContextTokens,
+	)
+}
+
+func mergeAccountStat(grouped map[accountStatKey]*accountStatAccumulator, row AccountModelStat, latencySumMS int64, preserveComponents bool) {
+	var mask uint16
+	if preserveComponents {
+		mask = accountStatComponentMask(row)
+	}
 	key := accountStatKey{
 		accountSnapshot:       row.AccountSnapshot,
 		authLabelSnapshot:     row.AuthLabelSnapshot,
@@ -660,6 +713,7 @@ func mergeAccountStat(grouped map[accountStatKey]*accountStatAccumulator, row Ac
 		pricingModel:          row.PricingModel,
 		contextThreshold:      row.ContextThresholdTokens,
 		serviceTier:           row.ServiceTier,
+		componentMask:         mask,
 	}
 	entry := grouped[key]
 	if entry == nil {
@@ -670,7 +724,11 @@ func mergeAccountStat(grouped map[accountStatKey]*accountStatAccumulator, row Ac
 	entry.latencySumMS += latencySumMS
 }
 
-func mergeAPIKeyStat(grouped map[apiKeyStatKey]*apiKeyStatAccumulator, row APIKeyModelStat, latencySumMS int64) {
+func mergeAPIKeyStat(grouped map[apiKeyStatKey]*apiKeyStatAccumulator, row APIKeyModelStat, latencySumMS int64, preserveComponents bool) {
+	var mask uint16
+	if preserveComponents {
+		mask = apiKeyStatComponentMask(row)
+	}
 	key := apiKeyStatKey{
 		apiKeyHash:            row.APIKeyHash,
 		accountSnapshot:       row.AccountSnapshot,
@@ -684,6 +742,7 @@ func mergeAPIKeyStat(grouped map[apiKeyStatKey]*apiKeyStatAccumulator, row APIKe
 		pricingModel:          row.PricingModel,
 		contextThreshold:      row.ContextThresholdTokens,
 		serviceTier:           row.ServiceTier,
+		componentMask:         mask,
 	}
 	entry := grouped[key]
 	if entry == nil {
@@ -757,7 +816,7 @@ func mergeAPIKeyValues(target *APIKeyModelStat, row APIKeyModelStat) {
 	}
 }
 
-func sortedAccountStats(grouped map[accountStatKey]*accountStatAccumulator) []AccountModelStat {
+func sortedAccountStats(grouped map[accountStatKey]*accountStatAccumulator, preserveComponents bool) []AccountModelStat {
 	result := make([]AccountModelStat, 0, len(grouped))
 	for _, entry := range grouped {
 		if entry.row.LatencySamples > 0 {
@@ -773,12 +832,19 @@ func sortedAccountStats(grouped map[accountStatKey]*accountStatAccumulator) []Ac
 		if result[i].Calls != result[j].Calls {
 			return result[i].Calls > result[j].Calls
 		}
-		return accountSortKey(result[i]) < accountSortKey(result[j])
+		left, right := accountSortKey(result[i]), accountSortKey(result[j])
+		if left != right {
+			return left < right
+		}
+		if preserveComponents {
+			return accountStatComponentMask(result[i]) < accountStatComponentMask(result[j])
+		}
+		return false
 	})
 	return result
 }
 
-func sortedAPIKeyStats(grouped map[apiKeyStatKey]*apiKeyStatAccumulator) []APIKeyModelStat {
+func sortedAPIKeyStats(grouped map[apiKeyStatKey]*apiKeyStatAccumulator, preserveComponents bool) []APIKeyModelStat {
 	result := make([]APIKeyModelStat, 0, len(grouped))
 	for _, entry := range grouped {
 		if entry.row.LatencySamples > 0 {
@@ -794,7 +860,14 @@ func sortedAPIKeyStats(grouped map[apiKeyStatKey]*apiKeyStatAccumulator) []APIKe
 		if result[i].Calls != result[j].Calls {
 			return result[i].Calls > result[j].Calls
 		}
-		return apiKeySortKey(result[i]) < apiKeySortKey(result[j])
+		left, right := apiKeySortKey(result[i]), apiKeySortKey(result[j])
+		if left != right {
+			return left < right
+		}
+		if preserveComponents {
+			return apiKeyStatComponentMask(result[i]) < apiKeyStatComponentMask(result[j])
+		}
+		return false
 	})
 	return result
 }

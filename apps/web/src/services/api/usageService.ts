@@ -868,6 +868,8 @@ export interface DashboardTodaySummary {
   reasoning_tokens: number;
   total_tokens: number;
   total_cost: number;
+  pricing_unavailable?: boolean;
+  pricing_partial?: boolean;
   average_latency_ms: number | null;
   zero_token_calls: number;
 }
@@ -884,6 +886,8 @@ export interface DashboardTopModel {
   calls: number;
   tokens: number;
   cost: number;
+  pricing_unavailable?: boolean;
+  pricing_partial?: boolean;
   success_rate: number;
 }
 
@@ -941,6 +945,8 @@ export interface DashboardModelCostRank {
   calls: number;
   tokens: number;
   cost: number;
+  pricing_unavailable?: boolean;
+  pricing_partial?: boolean;
   success_rate: number;
   cost_share: number;
 }
@@ -1221,6 +1227,8 @@ export interface MonitoringAccountWindowUsageItem {
   failure_calls: number;
   total_tokens: number;
   total_cost: number;
+  pricing_unavailable?: boolean;
+  pricing_partial?: boolean;
   success_rate: number | null;
   last_seen_ms: number | null;
   sync_status: 'ready' | 'empty' | string;
@@ -1435,6 +1443,8 @@ export interface MonitoringAnalyticsSummary {
   reasoning_tokens: number;
   total_tokens: number;
   total_cost: number;
+  pricing_unavailable?: boolean;
+  pricing_partial?: boolean;
   average_cost_per_call?: number;
   average_latency_ms: number | null;
   p95_latency_ms?: number | null;
@@ -1628,6 +1638,8 @@ export interface MonitoringAnalyticsAccountModelStatRow {
   cache_hit_rate?: number;
   total_tokens: number;
   cost: number;
+  pricing_unavailable?: boolean;
+  pricing_partial?: boolean;
   last_seen_ms: number;
 }
 
@@ -1650,6 +1662,8 @@ export interface MonitoringAnalyticsAccountStatRow {
   cache_creation_tokens: number;
   total_tokens: number;
   cost: number;
+  pricing_unavailable?: boolean;
+  pricing_partial?: boolean;
   average_latency_ms: number | null;
   last_seen_ms: number;
   models?: MonitoringAnalyticsAccountModelStatRow[];
@@ -1677,6 +1691,8 @@ export interface MonitoringAnalyticsCredentialStatRow {
   cache_creation_tokens: number;
   total_tokens: number;
   cost: number;
+  pricing_unavailable?: boolean;
+  pricing_partial?: boolean;
   average_latency_ms: number | null;
   last_seen_ms: number;
   models?: MonitoringAnalyticsAccountModelStatRow[];
@@ -1754,6 +1770,8 @@ export interface MonitoringAnalyticsApiKeyStatRow {
   cache_creation_tokens: number;
   total_tokens: number;
   cost: number;
+  pricing_unavailable?: boolean;
+  pricing_partial?: boolean;
   average_latency_ms: number | null;
   last_seen_ms: number;
   models?: MonitoringAnalyticsAccountModelStatRow[];

@@ -331,7 +331,12 @@ import {
   requiresConfirmedQuotaLifecycle,
   resolveAccountQuotaWindowUsageAndForecast,
 } from '@/features/accounts/model/accountQuotaWindowUsagePresentation';
-import { formatCompactNumber, formatCompactUsd, formatUsd } from '@/utils/usage';
+import {
+  formatCompactNumber,
+  formatCompactUsd,
+  formatUsd,
+  UNAVAILABLE_COST_DISPLAY,
+} from '@/utils/usage';
 import { formatDateTime } from '@/utils/format';
 import { resolveCredentialIdentity } from '@/utils/authFileCredentialIdentity';
 import {
@@ -15215,13 +15220,47 @@ export function AccountsPage() {
         : window,
       matchingListWindowUsageByKey
     );
-    const hasActual =
+    const hasActualTokens =
       windowUsageData.hasTrustedCurrentActual &&
-      windowUsageData.currentCost !== null &&
       windowUsageData.currentTokens !== null;
-    const hasForecast =
-      windowUsageData.forecastCost !== null &&
-      windowUsageData.forecastTokens !== null;
+    const hasActualCost =
+      windowUsageData.hasTrustedCurrentActual &&
+      windowUsageData.currentCost !== null;
+    const hasActualPartialCost =
+      windowUsageData.hasTrustedCurrentActual &&
+      !hasActualCost &&
+      windowUsageData.currentUsage?.pricingPartial === true &&
+      windowUsageData.currentUsage?.pricingUnavailable !== true;
+    const hasActual = hasActualCost || hasActualTokens;
+
+    const hasForecastTokens = windowUsageData.forecastTokens !== null;
+    const hasForecastCost = windowUsageData.forecastCost !== null;
+    const hasForecast = hasForecastCost || hasForecastTokens;
+
+    const actualCostDisplay = hasActualCost
+      ? formatCompactUsd(windowUsageData.currentCost!)
+      : hasActualPartialCost
+        ? `≈${formatCompactUsd(windowUsageData.currentUsage!.totalCost)}`
+        : UNAVAILABLE_COST_DISPLAY;
+    const actualTokensDisplay = hasActualTokens
+      ? formatCompactNumber(windowUsageData.currentTokens!)
+      : null;
+    const actualPricingNote =
+      hasActual && !hasActualCost
+        ? hasActualPartialCost
+          ? t('monitoring.cost_status_partial')
+          : t('usage_analytics.pricing_unavailable_short')
+        : '';
+
+    const forecastCostDisplay = hasForecastCost
+      ? formatCompactUsd(windowUsageData.forecastCost!)
+      : UNAVAILABLE_COST_DISPLAY;
+    const forecastTokensDisplay = hasForecastTokens
+      ? formatCompactNumber(windowUsageData.forecastTokens!)
+      : null;
+    const forecastPricingNote =
+      hasForecast && !hasForecastCost ? t('usage_analytics.pricing_unavailable_short') : '';
+
     const monitoringForecastActive =
       managerStorageAvailable && featureAvailability.requestMonitoringAvailable;
     const effectiveUsedPercent = quotaDefinition?.usedPercent ?? window.usedPercent;
@@ -15243,19 +15282,24 @@ export function AccountsPage() {
     const percentText = windowRemaining !== null ? formatPercent(windowRemaining) : '-';
     const remainingParts = formatQuotaRemainingPercentParts(percentText, i18n.language);
     const remainingText = formatQuotaRemainingPercentDisplay(percentText, i18n.language);
+    const tokensUnit = t('accounts.history_tokens', { defaultValue: 'tokens' });
+    const actualTitleSummary = hasActual
+      ? `${t('accounts.quota_used_short')} ${actualCostDisplay}${
+          actualTokensDisplay ? ` (${actualTokensDisplay} ${tokensUnit})` : ''
+        }`
+      : '';
+    const forecastTitleSummary = hasForecast
+      ? `${t('accounts.quota_forecast_short')} ${forecastCostDisplay}${
+          forecastTokensDisplay ? ` (${forecastTokensDisplay} ${tokensUnit})` : ''
+        }`
+      : '';
     const cardTitle = [
       `${readableLabel}: ${remainingText}${relativeReset ? ` | ${relativeReset}` : ''}`,
       window.description || '',
-      hasActual
-        ? `${t('accounts.quota_used_short')} ${formatCompactUsd(
-            windowUsageData.currentCost!
-          )} (${formatCompactNumber(windowUsageData.currentTokens!)} ${t('accounts.history_tokens', { defaultValue: 'tokens' })})`
-        : '',
-      hasForecast
-        ? `${t('accounts.quota_forecast_short')} ${formatCompactUsd(
-            windowUsageData.forecastCost!
-          )} (${formatCompactNumber(windowUsageData.forecastTokens!)} ${t('accounts.history_tokens', { defaultValue: 'tokens' })})`
-        : '',
+      actualTitleSummary,
+      actualPricingNote,
+      forecastTitleSummary,
+      forecastPricingNote && forecastPricingNote !== actualPricingNote ? forecastPricingNote : '',
       quotaDefinition?.accountingCycle?.complete === false || windowUsageData.currentUsage?.coverageIncomplete
         ? t('accounts.detail_forecast_incomplete')
         : '',
@@ -15336,9 +15380,14 @@ export function AccountsPage() {
           {hasActual ? (
             <span
               className={styles.quotaUsageGroup}
-              title={`${t('accounts.quota_used_short')}: ${formatCompactUsd(
-                windowUsageData.currentCost!
-              )} (${formatCompactNumber(windowUsageData.currentTokens!)} tokens)`}
+              title={[
+                `${t('accounts.quota_used_short')}: ${actualCostDisplay}${
+                  actualTokensDisplay ? ` (${actualTokensDisplay} ${tokensUnit})` : ''
+                }`,
+                actualPricingNote,
+              ]
+                .filter(Boolean)
+                .join('. ')}
             >
               <span
                 className={styles.quotaUsageIcon}
@@ -15347,14 +15396,18 @@ export function AccountsPage() {
                 <IconChartLine size={10} />
               </span>
               <span className={styles.quotaWindowCost}>
-                {formatCompactUsd(windowUsageData.currentCost!)}
+                {actualCostDisplay}
               </span>
-              <span className={styles.quotaWindowSlash} aria-hidden="true">
-                /
-              </span>
-              <span className={styles.quotaWindowTokenCompact}>
-                {formatCompactNumber(windowUsageData.currentTokens!)}
-              </span>
+              {actualTokensDisplay ? (
+                <>
+                  <span className={styles.quotaWindowSlash} aria-hidden="true">
+                    /
+                  </span>
+                  <span className={styles.quotaWindowTokenCompact}>
+                    {actualTokensDisplay}
+                  </span>
+                </>
+              ) : null}
             </span>
           ) : !hasForecast && window.source === 'generic' && window.description ? (
             <span className={styles.quotaWindowDescription} title={window.description}>
@@ -15375,14 +15428,18 @@ export function AccountsPage() {
                 <IconTrendingUp size={10} />
               </span>
               <span className={styles.quotaWindowCostPredicted}>
-                {formatCompactUsd(windowUsageData.forecastCost!)}
+                {forecastCostDisplay}
               </span>
-              <span className={styles.quotaWindowSlash} aria-hidden="true">
-                /
-              </span>
-              <span className={styles.quotaWindowTokenPredictedCompact}>
-                {formatCompactNumber(windowUsageData.forecastTokens!)}
-              </span>
+              {forecastTokensDisplay ? (
+                <>
+                  <span className={styles.quotaWindowSlash} aria-hidden="true">
+                    /
+                  </span>
+                  <span className={styles.quotaWindowTokenPredictedCompact}>
+                    {forecastTokensDisplay}
+                  </span>
+                </>
+              ) : null}
             </span>
           ) : showDegradedForecast && windowUsageData.forecastState === 'recalibrating' &&
             quotaDefinition?.forecastSegment ? (

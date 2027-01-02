@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
@@ -22,6 +23,41 @@ type dailyModelStatKey struct {
 	pricingModel     string
 	contextThreshold int64
 	serviceTier      string
+	componentMask    uint16
+}
+
+func modelStatComponentMask(row ModelStat) uint16 {
+	return usage.PricingComponentMask(
+		row.InputTokens,
+		row.OutputTokens,
+		row.ReasoningTokens,
+		row.CachedTokens,
+		row.CacheReadTokens,
+		row.CacheCreationTokens,
+		row.LongContextTokens,
+	)
+}
+
+func projectedComponentGroupBySQL(preserveComponents bool) string {
+	if !preserveComponents {
+		return ""
+	}
+	compatCached := "max(max(cached_tokens, cache_tokens) - max(cache_read_tokens, 0) - max(cache_creation_tokens, 0), 0)"
+	return usage.SQLRawPricingComponentGroupBy(
+		"normalized_total_input_tokens",
+		"output_tokens",
+		"reasoning_tokens",
+		compatCached,
+		"cache_read_tokens",
+		"cache_creation_tokens",
+	)
+}
+
+func storedDailyComponentGroupBySQL(preserveComponents bool) string {
+	if !preserveComponents {
+		return ""
+	}
+	return usage.SQLRollupPricingComponentGroupBy()
 }
 
 func loadDailyAggregate(
@@ -250,18 +286,19 @@ func loadDailyModelStats(
 	projectionComplete bool,
 	revision string,
 	filter AnalyticsFilter,
+	preserveComponents bool,
 ) ([]ModelStat, error) {
 	grouped := map[dailyModelStatKey]*ModelStat{}
 	fullStartMS := ceilDayMS(filter.FromMS)
 	fullEndMS := floorDayMS(filter.ToMS)
 	if fullStartMS >= fullEndMS {
-		if err := mergeProjectedModelStats(ctx, tx, projectionCoverageEventID, projectionComplete, filter, eventSourceOptions{}, grouped); err != nil {
+		if err := mergeProjectedModelStats(ctx, tx, projectionCoverageEventID, projectionComplete, filter, eventSourceOptions{}, grouped, preserveComponents); err != nil {
 			return nil, err
 		}
-		return sortedDailyModelStats(grouped), nil
+		return sortedDailyModelStats(grouped, preserveComponents), nil
 	}
 
-	if err := mergeStoredModelStats(ctx, tx, revision, filter, fullStartMS, fullEndMS, grouped); err != nil {
+	if err := mergeStoredModelStats(ctx, tx, revision, filter, fullStartMS, fullEndMS, grouped, preserveComponents); err != nil {
 		return nil, err
 	}
 	tailFilter := filter
@@ -275,6 +312,7 @@ func loadDailyModelStats(
 		tailFilter,
 		eventSourceOptions{AfterID: state.CoverageEventID, UseAfter: true},
 		grouped,
+		preserveComponents,
 	); err != nil {
 		return nil, err
 	}
@@ -290,24 +328,25 @@ func loadDailyModelStats(
 			CodexMarkerOnly: true,
 		},
 		grouped,
+		preserveComponents,
 	); err != nil {
 		return nil, err
 	}
 	if filter.FromMS < fullStartMS {
 		edgeFilter := filter
 		edgeFilter.ToMS = fullStartMS
-		if err := mergeProjectedModelStats(ctx, tx, projectionCoverageEventID, projectionComplete, edgeFilter, eventSourceOptions{}, grouped); err != nil {
+		if err := mergeProjectedModelStats(ctx, tx, projectionCoverageEventID, projectionComplete, edgeFilter, eventSourceOptions{}, grouped, preserveComponents); err != nil {
 			return nil, err
 		}
 	}
 	if fullEndMS < filter.ToMS {
 		edgeFilter := filter
 		edgeFilter.FromMS = fullEndMS
-		if err := mergeProjectedModelStats(ctx, tx, projectionCoverageEventID, projectionComplete, edgeFilter, eventSourceOptions{}, grouped); err != nil {
+		if err := mergeProjectedModelStats(ctx, tx, projectionCoverageEventID, projectionComplete, edgeFilter, eventSourceOptions{}, grouped, preserveComponents); err != nil {
 			return nil, err
 		}
 	}
-	return sortedDailyModelStats(grouped), nil
+	return sortedDailyModelStats(grouped, preserveComponents), nil
 }
 
 func mergeStoredModelStats(
@@ -318,6 +357,7 @@ func mergeStoredModelStats(
 	fromMS int64,
 	toMS int64,
 	grouped map[dailyModelStatKey]*ModelStat,
+	preserveComponents bool,
 ) error {
 	conditions, args := storedStatsConditions(filter, revision, fromMS, toMS)
 	rows, err := tx.QueryContext(ctx, `select
@@ -332,12 +372,12 @@ func mergeStoredModelStats(
 	from usage_monitoring_account_daily_rollups_v1
 	where `+strings.Join(conditions, " and ")+`
 	group by model, billing_model, pricing_model, context_threshold_tokens,
-		service_tier`, args...)
+		service_tier`+storedDailyComponentGroupBySQL(preserveComponents), args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	return scanDailyModelStats(rows, grouped)
+	return scanDailyModelStats(rows, grouped, preserveComponents)
 }
 
 func mergeProjectedModelStats(
@@ -348,6 +388,7 @@ func mergeProjectedModelStats(
 	filter AnalyticsFilter,
 	options eventSourceOptions,
 	grouped map[dailyModelStatKey]*ModelStat,
+	preserveComponents bool,
 ) error {
 	if filter.FromMS >= filter.ToMS {
 		return nil
@@ -392,17 +433,17 @@ func mergeProjectedModelStats(
 		coalesce(sum(total_tokens), 0)
 	from banded_events
 	group by analytics_model, billing_model_value, pricing_model_value,
-		context_threshold_tokens_value, service_tier`, monitoringBandedProjectedEventsCTE(source))
+		context_threshold_tokens_value, service_tier`+projectedComponentGroupBySQL(preserveComponents), monitoringBandedProjectedEventsCTE(source))
 	args = appendLongContextThresholdArgs(args)
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	return scanDailyModelStats(rows, grouped)
+	return scanDailyModelStats(rows, grouped, preserveComponents)
 }
 
-func scanDailyModelStats(rows *sql.Rows, grouped map[dailyModelStatKey]*ModelStat) error {
+func scanDailyModelStats(rows *sql.Rows, grouped map[dailyModelStatKey]*ModelStat, preserveComponents bool) error {
 	for rows.Next() {
 		var row ModelStat
 		if err := rows.Scan(
@@ -428,12 +469,17 @@ func scanDailyModelStats(rows *sql.Rows, grouped map[dailyModelStatKey]*ModelSta
 		); err != nil {
 			return err
 		}
+		var mask uint16
+		if preserveComponents {
+			mask = modelStatComponentMask(row)
+		}
 		key := dailyModelStatKey{
 			model:            row.Model,
 			billingModel:     row.BillingModel,
 			pricingModel:     row.PricingModel,
 			contextThreshold: row.ContextThresholdTokens,
 			serviceTier:      row.ServiceTier,
+			componentMask:    mask,
 		}
 		entry := grouped[key]
 		if entry == nil {
@@ -459,7 +505,7 @@ func scanDailyModelStats(rows *sql.Rows, grouped map[dailyModelStatKey]*ModelSta
 	return rows.Err()
 }
 
-func sortedDailyModelStats(grouped map[dailyModelStatKey]*ModelStat) []ModelStat {
+func sortedDailyModelStats(grouped map[dailyModelStatKey]*ModelStat, preserveComponents bool) []ModelStat {
 	result := make([]ModelStat, 0, len(grouped))
 	for _, row := range grouped {
 		result = append(result, *row)
@@ -482,7 +528,13 @@ func sortedDailyModelStats(grouped map[dailyModelStatKey]*ModelStat) []ModelStat
 			result[j].ContextThresholdTokens,
 			result[j].ServiceTier,
 		)
-		return left < right
+		if left != right {
+			return left < right
+		}
+		if preserveComponents {
+			return modelStatComponentMask(result[i]) < modelStatComponentMask(result[j])
+		}
+		return false
 	})
 	return result
 }

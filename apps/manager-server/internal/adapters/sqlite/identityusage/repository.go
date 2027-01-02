@@ -560,7 +560,14 @@ func (r *repository) populateWindowDetails(
 		         e.billing_model_value,
 		         e.pricing_model_value,
 		         e.context_threshold_tokens_value,
-		         e.service_tier_value`,
+		         e.service_tier_value`+usage.SQLRawPricingComponentGroupBy(
+		"e.normalized_input_tokens_value",
+		"e.output_tokens_value",
+		"e.reasoning_tokens_value",
+		"e.compat_cached_tokens_value",
+		"e.cache_read_tokens_value",
+		"e.cache_creation_tokens_value",
+	),
 		valuesClause,
 		requestedModelExpr,
 		analyticsModelExpr,
@@ -611,7 +618,7 @@ func (r *repository) populateWindowDetails(
 			longInputTok <= 0 && longOutputTok <= 0 &&
 			longCachedTok <= 0 && longCacheReadTok <= 0 && longCacheCreateTok <= 0 &&
 			totalTok <= 0
-		rowCost, matched := pricing.CostForModelCandidatesWithServiceTierMatched(
+		evalCost, evalComplete, _ := pricing.EvaluateCostSummaryForModelCandidatesWithServiceTier(
 			[]string{billingModel, displayModel},
 			serviceTier,
 			pricing.ModelTokens{
@@ -631,9 +638,9 @@ func (r *repository) populateWindowDetails(
 			},
 			*prices,
 		)
-		if matched {
+		if evalComplete {
 			pricedByKey[id] = true
-			costByKey[id] += rowCost
+			costByKey[id] += evalCost
 		} else if !zeroTokenFailedOnly {
 			unpricedByKey[id] = true
 		}
@@ -650,9 +657,9 @@ func (r *repository) populateWindowDetails(
 			}
 			acc.calls += calls
 			acc.totalTokens += totalTok
-			if matched {
+			if evalComplete {
 				acc.hasPrice = true
-				acc.cost += rowCost
+				acc.cost += evalCost
 			} else if !zeroTokenFailedOnly {
 				acc.hasUnpriced = true
 			}

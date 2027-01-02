@@ -22,6 +22,9 @@ type ModelPrice struct {
 	CacheCreation           float64                 `json:"cacheCreation,omitempty"`
 	PromptConfigured        bool                    `json:"promptConfigured,omitempty"`
 	CompletionConfigured    bool                    `json:"completionConfigured,omitempty"`
+	// CacheConfigured is populated only from persisted context/service tier overlays;
+	// base model_prices rows do not persist an independent cache_configured column.
+	CacheConfigured         bool                    `json:"-"`
 	CacheReadConfigured     bool                    `json:"cacheReadConfigured,omitempty"`
 	CacheCreationConfigured bool                    `json:"cacheCreationConfigured,omitempty"`
 	Source                  string                  `json:"source,omitempty"`

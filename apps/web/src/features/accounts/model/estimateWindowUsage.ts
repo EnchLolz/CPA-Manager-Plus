@@ -2,6 +2,7 @@ export interface WindowUsageForecastMetrics {
   requests: number;
   tokens: number;
   cost: number;
+  costUnavailable?: boolean;
 }
 
 export type WindowUsageForecastBasis = 'quota' | 'previous' | 'segment_delta';
@@ -80,10 +81,18 @@ const estimateSegmentDeltaUsage = (
   if (
     !isUsableMetrics(segment.actualAtObservation) ||
     !isUsableMetrics(segment.usageSinceBaseline) ||
-    !hasUsage(segment.usageSinceBaseline) ||
+    !hasUsage(segment.usageSinceBaseline)
+  ) {
+    return null;
+  }
+  const bothCostsTrusted =
+    segment.actualAtObservation.costUnavailable !== true &&
+    segment.usageSinceBaseline.costUnavailable !== true;
+  if (
     segment.actualAtObservation.requests < segment.usageSinceBaseline.requests ||
     segment.actualAtObservation.tokens < segment.usageSinceBaseline.tokens ||
-    segment.actualAtObservation.cost + FORECAST_COST_EPSILON < segment.usageSinceBaseline.cost ||
+    (bothCostsTrusted &&
+      segment.actualAtObservation.cost + FORECAST_COST_EPSILON < segment.usageSinceBaseline.cost) ||
     !isForecastDeltaPercentUsable(segment.baselineUsedPercent, segment.usedPercent)
   ) {
     return null;
@@ -103,10 +112,13 @@ const estimateSegmentDeltaUsage = (
       segment.actualAtObservation.tokens,
       Math.round(segment.actualAtObservation.tokens + segment.usageSinceBaseline.tokens * factor)
     ),
-    cost: Math.max(
-      segment.actualAtObservation.cost,
-      roundForecastCost(segment.actualAtObservation.cost + segment.usageSinceBaseline.cost * factor)
-    ),
+    cost: bothCostsTrusted
+      ? Math.max(
+          segment.actualAtObservation.cost,
+          roundForecastCost(segment.actualAtObservation.cost + segment.usageSinceBaseline.cost * factor)
+        )
+      : 0,
+    ...(bothCostsTrusted ? {} : { costUnavailable: true }),
     basis: 'segment_delta',
   } satisfies WindowUsageForecast;
   if (
@@ -156,17 +168,22 @@ export const estimateWindowUsage = (input: {
     input.usedPercent !== null
   ) {
     const multiplier = 100 / input.usedPercent;
+    const costUnavailable = input.current.costUnavailable === true;
+    const cost = costUnavailable
+      ? 0
+      : Math.max(input.current.cost, roundForecastCost(input.current.cost * multiplier));
     const forecast = {
       requests: Math.max(input.current.requests, Math.round(input.current.requests * multiplier)),
       tokens: Math.max(input.current.tokens, Math.round(input.current.tokens * multiplier)),
-      cost: Math.max(input.current.cost, roundForecastCost(input.current.cost * multiplier)),
+      cost,
+      ...(costUnavailable ? { costUnavailable: true } : {}),
       basis: 'quota',
     } satisfies WindowUsageForecast;
     if (
       Number.isFinite(multiplier) &&
       Number.isFinite(forecast.requests) &&
       Number.isFinite(forecast.tokens) &&
-      Number.isFinite(forecast.cost)
+      (costUnavailable || Number.isFinite(forecast.cost))
     ) {
       return forecast;
     }

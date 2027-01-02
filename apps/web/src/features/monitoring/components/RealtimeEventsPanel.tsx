@@ -256,6 +256,55 @@ const resolveUsageTooltipPosition = (anchor: HTMLElement): UsageTooltipPosition 
       };
 };
 
+const formatRealtimeCostDisplay = (
+  row: MonitoringEventRow,
+  hasPrices: boolean,
+  pricingUnavailable: boolean
+): string => {
+  if (pricingUnavailable) return UNAVAILABLE_COST_DISPLAY;
+  switch (row.costStatus) {
+    case 'unpriced':
+      return UNAVAILABLE_COST_DISPLAY;
+    case 'partial':
+    case 'estimated_fallback':
+      return `≈${formatUsd(row.totalCost, 3)}`;
+    case 'configured_zero':
+      return formatUsd(0, 3);
+    case 'complete':
+      return formatUsd(row.totalCost, 3);
+    default:
+      return hasPrices ? formatUsd(row.totalCost, 3) : '--';
+  }
+};
+
+const resolveRealtimeCostTitle = (
+  row: MonitoringEventRow,
+  pricingUnavailable: boolean,
+  t: TFunction
+): string | undefined => {
+  if (pricingUnavailable) return t('usage_analytics.pricing_unavailable_short');
+  switch (row.costStatus) {
+    case 'unpriced':
+      return t('monitoring.cost_status_unpriced');
+    case 'partial':
+      return t('monitoring.cost_status_partial');
+    case 'configured_zero':
+      return t('monitoring.cost_status_configured_zero');
+    case 'estimated_fallback': {
+      const reasons = row.costFallbackReasons ?? [];
+      if (reasons.includes('cache_read_prompt_ratio_fallback')) {
+        return t('monitoring.cost_status_estimated_cache_read_ratio');
+      }
+      if (reasons.includes('cache_read_legacy_cache_fallback')) {
+        return t('monitoring.cost_status_estimated_legacy_cache');
+      }
+      return t('monitoring.cost_status_estimated_fallback');
+    }
+    default:
+      return undefined;
+  }
+};
+
 const stripTrailingKeyMaskFromDisplayName = (displayName: string, masked: string): string => {
   if (!displayName) return '';
   const suffixIndex = displayName.indexOf(' · ');
@@ -1588,15 +1637,10 @@ export function RealtimeEventsPanel({
                   </td>
                   <td
                     className={styles.realtimeCostColumn}
-                    title={
-                      pricingUnavailable ? t('usage_analytics.pricing_unavailable_short') : undefined
-                    }
+                    data-cost-status={pricingUnavailable ? 'unavailable' : row.costStatus}
+                    title={resolveRealtimeCostTitle(row, pricingUnavailable, t)}
                   >
-                    {pricingUnavailable
-                      ? UNAVAILABLE_COST_DISPLAY
-                      : hasPrices
-                        ? formatUsd(row.totalCost, 3)
-                        : '--'}
+                    {formatRealtimeCostDisplay(row, hasPrices, pricingUnavailable)}
                   </td>
                 </tr>
               );

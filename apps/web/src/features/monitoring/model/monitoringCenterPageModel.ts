@@ -768,22 +768,29 @@ export const buildPrimarySummaryCards = ({
   {
     label: shortLabel(t, 'monitoring.estimated_cost_short', 'monitoring.estimated_cost'),
     fullLabel: t('monitoring.estimated_cost'),
-    value: pricingUnavailable
-      ? UNAVAILABLE_COST_DISPLAY
-      : hasPrices
-        ? formatUsd(summary.totalCost)
-        : '--',
-    valueTitle: pricingUnavailable
-      ? t('usage_analytics.pricing_unavailable_short')
-      : hasPrices
-        ? formatUsd(summary.totalCost)
-        : undefined,
-    meta: pricingUnavailable
-      ? t('usage_analytics.pricing_unavailable_short')
-      : hasPrices
-        ? t('monitoring.estimated_cost_hint')
-        : t('monitoring.estimated_cost_missing'),
-    tone: pricingUnavailable ? 'warn' : undefined,
+    value:
+      pricingUnavailable || summary.pricingUnavailable
+        ? UNAVAILABLE_COST_DISPLAY
+        : hasPrices
+          ? summary.pricingPartial
+            ? `≈${formatUsd(summary.totalCost)}`
+            : formatUsd(summary.totalCost)
+          : '--',
+    valueTitle:
+      pricingUnavailable || summary.pricingUnavailable
+        ? t('usage_analytics.pricing_unavailable_short')
+        : summary.pricingPartial && hasPrices
+          ? t('monitoring.cost_status_partial')
+          : hasPrices
+            ? formatUsd(summary.totalCost)
+            : undefined,
+    meta:
+      pricingUnavailable || summary.pricingUnavailable
+        ? t('usage_analytics.pricing_unavailable_short')
+        : hasPrices
+          ? t('monitoring.estimated_cost_hint')
+          : t('monitoring.estimated_cost_missing'),
+    tone: pricingUnavailable || summary.pricingUnavailable ? 'warn' : undefined,
     icon: 'cost',
     accent: 'amber',
   },

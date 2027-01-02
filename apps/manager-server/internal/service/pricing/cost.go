@@ -2,6 +2,7 @@
 package pricing
 
 import (
+	"math"
 	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -9,6 +10,99 @@ import (
 
 // PerMillion divides by one million to convert token-priced units (per 1M tokens).
 const PerMillion = 1_000_000.0
+
+// CostStatus classifies the valuation quality independently from the numeric dollar amount.
+type CostStatus string
+
+const (
+	CostStatusComplete          CostStatus = "complete"
+	CostStatusConfiguredZero    CostStatus = "configured_zero"
+	CostStatusEstimatedFallback CostStatus = "estimated_fallback"
+	CostStatusPartial           CostStatus = "partial"
+	CostStatusUnpriced          CostStatus = "unpriced"
+)
+
+const (
+	FallbackReasonCacheReadLegacyCache            = "cache_read_legacy_cache_fallback"
+	FallbackReasonCacheReadPromptRatio            = "cache_read_prompt_ratio_fallback"
+	FallbackReasonCacheCreationPrompt             = "cache_creation_prompt_fallback"
+	FallbackReasonGPT56Official                   = "gpt56_official_fallback"
+	FallbackReasonGPT56CacheReadPromptRatio       = "gpt56_cache_read_prompt_ratio_fallback"
+	FallbackReasonGPT56CacheCreationPromptRatio   = "gpt56_cache_creation_prompt_ratio_fallback"
+)
+
+const (
+	MissingComponentModel         = "model"
+	MissingComponentPrompt        = "prompt"
+	MissingComponentCompletion    = "completion"
+	MissingComponentCache         = "cache"
+	MissingComponentCacheRead     = "cache_read"
+	MissingComponentCacheCreation = "cache_creation"
+)
+
+// CostEvaluation carries the computed dollar amount together with match,
+// completeness, fallback basis, and missing rate component details.
+type CostEvaluation struct {
+	Cost              float64    `json:"cost"`
+	Matched           bool       `json:"matched"`
+	Complete          bool       `json:"complete"`
+	Status            CostStatus `json:"status"`
+	FallbackReasons   []string   `json:"fallbackReasons,omitempty"`
+	MissingComponents []string   `json:"missingComponents,omitempty"`
+}
+
+const (
+	fallbackMaskCacheReadLegacy uint8 = 1 << iota
+	fallbackMaskCacheReadPromptRatio
+	fallbackMaskCacheCreationPrompt
+	fallbackMaskGPT56Official
+	fallbackMaskGPT56CacheReadRatio
+	fallbackMaskGPT56CacheCreationRatio
+)
+
+const (
+	missingMaskPrompt uint8 = 1 << iota
+	missingMaskCompletion
+	missingMaskCache
+	missingMaskCacheRead
+	missingMaskCacheCreation
+)
+
+type segmentRates struct {
+	prompt              float64
+	completion          float64
+	cache               float64
+	cacheRead           float64
+	cacheCreation       float64
+	hasPrompt           bool
+	hasCompletion       bool
+	hasCache            bool
+	hasCacheRead        bool
+	hasCacheCreation    bool
+	promptFallback      uint8
+	completionFallback  uint8
+	cacheFallback       uint8
+	cacheReadFallback   uint8
+	cacheCreateFallback uint8
+}
+
+type segmentEvalAcc struct {
+	cost         float64
+	consumed     int
+	covered      int
+	anyRate      bool
+	fallbackMask uint8
+	missingMask  uint8
+}
+
+func (a *segmentEvalAcc) merge(other segmentEvalAcc) {
+	a.cost += other.cost
+	a.consumed += other.consumed
+	a.covered += other.covered
+	a.anyRate = a.anyRate || other.anyRate
+	a.fallbackMask |= other.fallbackMask
+	a.missingMask |= other.missingMask
+}
 
 // ModelTokens represents the token totals consumed by a single model.
 // CachedTokens is the remaining legacy/OpenAI-style cached input after any
@@ -37,27 +131,39 @@ type ModelTokens struct {
 // must pass the compatibility cached value, not CPA's Claude mirror copy.
 // Older payloads keep the OpenAI-style cached-in-input behavior.
 func CostForModel(modelName string, tokens ModelTokens, prices map[string]model.ModelPrice) float64 {
-	price, ok := resolveModelPrice(modelName, prices)
+	price, usedOfficialFallback, ok := resolveModelPrice(modelName, prices)
 	if !ok {
 		return 0
 	}
-	return costForPrice(modelName, tokens, price)
+	return evaluatePriceWithLegacyLongContext(modelName, tokens, price, true, usedOfficialFallback).cost
+}
+
+func EvaluateCostForModel(modelName string, tokens ModelTokens, prices map[string]model.ModelPrice) CostEvaluation {
+	return EvaluateCostForModelWithServiceTier(modelName, "", tokens, prices)
+}
+
+func EvaluateCostForModelWithServiceTier(modelName string, serviceTier string, tokens ModelTokens, prices map[string]model.ModelPrice) CostEvaluation {
+	return EvaluateCostForModelCandidatesWithServiceTier([]string{modelName}, serviceTier, tokens, prices)
 }
 
 func costForPrice(modelName string, tokens ModelTokens, price model.ModelPrice) float64 {
-	return costForPriceWithLegacyLongContext(modelName, tokens, price, true)
+	return evaluatePriceWithLegacyLongContext(modelName, tokens, price, true, false).cost
 }
 
-func costForPriceWithLegacyLongContext(modelName string, tokens ModelTokens, price model.ModelPrice, allowLegacyLongContext bool) float64 {
-	if isGPT56Model(modelName) {
-		price = enrichGPT56BasePrice(modelName, price)
-	}
+func evaluatePriceWithLegacyLongContext(
+	modelName string,
+	tokens ModelTokens,
+	price model.ModelPrice,
+	allowLegacyLongContext bool,
+	usedOfficialFallback bool,
+) segmentEvalAcc {
 	billableReasoningTokens := int64(0)
 	if isGeminiModel(modelName) {
 		billableReasoningTokens = maxInt64(tokens.ReasoningTokens, 0)
 	}
 	if effectivePrice, ok := activeContextPrice(tokens, price); ok {
-		return costForSegment(
+		return evaluateSegment(
+			modelName,
 			maxInt64(tokens.InputTokens, 0),
 			maxInt64(tokens.OutputTokens, 0),
 			billableReasoningTokens,
@@ -67,12 +173,14 @@ func costForPriceWithLegacyLongContext(modelName string, tokens ModelTokens, pri
 			effectivePrice,
 			1,
 			1,
+			usedOfficialFallback,
 		)
 	}
 	if allowLegacyLongContext && supportsLongContextPremium(modelName) {
-		return costForLongContextModel(tokens, price)
+		return evaluateLongContextModel(modelName, tokens, price, usedOfficialFallback)
 	}
-	return costForSegment(
+	return evaluateSegment(
+		modelName,
 		maxInt64(tokens.InputTokens, 0),
 		maxInt64(tokens.OutputTokens, 0),
 		billableReasoningTokens,
@@ -82,10 +190,16 @@ func costForPriceWithLegacyLongContext(modelName string, tokens ModelTokens, pri
 		price,
 		1,
 		1,
+		usedOfficialFallback,
 	)
 }
 
-func costForLongContextModel(tokens ModelTokens, price model.ModelPrice) float64 {
+func evaluateLongContextModel(
+	modelName string,
+	tokens ModelTokens,
+	price model.ModelPrice,
+	usedOfficialFallback bool,
+) segmentEvalAcc {
 	inputTokens := maxInt64(tokens.InputTokens, 0)
 	outputTokens := maxInt64(tokens.OutputTokens, 0)
 	cachedTokens := maxInt64(tokens.CachedTokens, 0)
@@ -98,7 +212,8 @@ func costForLongContextModel(tokens ModelTokens, price model.ModelPrice) float64
 	longCacheReadTokens := clampTokens(tokens.LongCacheReadTokens, cacheReadTokens)
 	longCacheCreationTokens := clampTokens(tokens.LongCacheCreationTokens, cacheCreationTokens)
 
-	shortCost := costForSegment(
+	acc := evaluateSegment(
+		modelName,
 		inputTokens-longInputTokens,
 		outputTokens-longOutputTokens,
 		0,
@@ -108,8 +223,10 @@ func costForLongContextModel(tokens ModelTokens, price model.ModelPrice) float64
 		price,
 		1,
 		1,
+		usedOfficialFallback,
 	)
-	longCost := costForSegment(
+	acc.merge(evaluateSegment(
+		modelName,
 		longInputTokens,
 		longOutputTokens,
 		0,
@@ -119,11 +236,97 @@ func costForLongContextModel(tokens ModelTokens, price model.ModelPrice) float64
 		price,
 		2,
 		1.5,
-	)
-	return shortCost + longCost
+		usedOfficialFallback,
+	))
+	return acc
 }
 
-func costForSegment(
+func resolveSegmentRates(modelName string, price model.ModelPrice, usedOfficialFallback bool) segmentRates {
+	gpt56 := isGPT56Model(modelName)
+	officialFallback, hasOfficialFallback := officialGPT56Price(modelName)
+
+	rates := segmentRates{}
+	if configuredPriceValue(price.Prompt, price.PromptConfigured) {
+		rates.prompt = price.Prompt
+		rates.hasPrompt = true
+		if usedOfficialFallback {
+			rates.promptFallback = fallbackMaskGPT56Official
+		}
+	} else if gpt56 && hasOfficialFallback {
+		rates.prompt = officialFallback.Prompt
+		rates.hasPrompt = true
+		rates.promptFallback = fallbackMaskGPT56Official
+	}
+
+	if configuredPriceValue(price.Completion, price.CompletionConfigured) {
+		rates.completion = price.Completion
+		rates.hasCompletion = true
+		if usedOfficialFallback {
+			rates.completionFallback = fallbackMaskGPT56Official
+		}
+	} else if gpt56 && hasOfficialFallback {
+		rates.completion = officialFallback.Completion
+		rates.hasCompletion = true
+		rates.completionFallback = fallbackMaskGPT56Official
+	}
+
+	if configuredPriceValue(price.Cache, price.CacheConfigured) {
+		rates.cache = price.Cache
+		rates.hasCache = true
+		if usedOfficialFallback {
+			rates.cacheFallback = fallbackMaskGPT56Official
+		}
+	} else if usedOfficialFallback && hasOfficialFallback {
+		rates.cache = officialFallback.Cache
+		rates.hasCache = true
+		rates.cacheFallback = fallbackMaskGPT56Official
+	}
+
+	if configuredPriceValue(price.CacheRead, price.CacheReadConfigured) {
+		rates.cacheRead = price.CacheRead
+		rates.hasCacheRead = true
+		if usedOfficialFallback {
+			rates.cacheReadFallback = fallbackMaskGPT56Official
+		}
+	} else if gpt56 && hasOfficialFallback {
+		if rates.hasPrompt {
+			rates.cacheRead = rates.prompt * 0.1
+			rates.hasCacheRead = true
+			rates.cacheReadFallback = fallbackMaskGPT56CacheReadRatio | rates.promptFallback
+		}
+	} else if rates.hasCache {
+		rates.cacheRead = rates.cache
+		rates.hasCacheRead = true
+		rates.cacheReadFallback = fallbackMaskCacheReadLegacy | rates.cacheFallback
+	} else if rates.hasPrompt {
+		rates.cacheRead = rates.prompt * 0.1
+		rates.hasCacheRead = true
+		rates.cacheReadFallback = fallbackMaskCacheReadPromptRatio | rates.promptFallback
+	}
+
+	if configuredPriceValue(price.CacheCreation, price.CacheCreationConfigured) {
+		rates.cacheCreation = price.CacheCreation
+		rates.hasCacheCreation = true
+		if usedOfficialFallback {
+			rates.cacheCreateFallback = fallbackMaskGPT56Official
+		}
+	} else if gpt56 && hasOfficialFallback {
+		if rates.hasPrompt {
+			rates.cacheCreation = rates.prompt * 1.25
+			rates.hasCacheCreation = true
+			rates.cacheCreateFallback = fallbackMaskGPT56CacheCreationRatio | rates.promptFallback
+		}
+	} else if rates.hasPrompt {
+		rates.cacheCreation = rates.prompt
+		rates.hasCacheCreation = true
+		rates.cacheCreateFallback = fallbackMaskCacheCreationPrompt | rates.promptFallback
+	}
+
+	return rates
+}
+
+func evaluateSegment(
+	modelName string,
 	inputTokens int64,
 	outputTokens int64,
 	reasoningTokens int64,
@@ -133,23 +336,161 @@ func costForSegment(
 	price model.ModelPrice,
 	inputMultiplier float64,
 	outputMultiplier float64,
-) float64 {
+	usedOfficialFallback bool,
+) segmentEvalAcc {
+	rates := resolveSegmentRates(modelName, price, usedOfficialFallback)
 	readTokens := cachedTokens + cacheReadTokens
 	promptTokens := maxInt64(inputTokens-readTokens-cacheCreationTokens, 0)
-	cacheReadPrice := price.CacheRead
-	if !configuredPriceValue(cacheReadPrice, price.CacheReadConfigured) {
-		cacheReadPrice = fallbackPrice(price.Cache, price.Prompt*0.1)
-	}
-	cacheCreationPrice := price.CacheCreation
-	if !configuredPriceValue(cacheCreationPrice, price.CacheCreationConfigured) {
-		cacheCreationPrice = price.Prompt
-	}
+	billableOutputTokens := outputTokens + reasoningTokens
 
-	return float64(promptTokens)*price.Prompt*inputMultiplier/PerMillion +
-		float64(cachedTokens)*price.Cache*inputMultiplier/PerMillion +
-		float64(cacheReadTokens)*cacheReadPrice*inputMultiplier/PerMillion +
-		float64(cacheCreationTokens)*cacheCreationPrice*inputMultiplier/PerMillion +
-		float64(outputTokens+reasoningTokens)*price.Completion*outputMultiplier/PerMillion
+	acc := segmentEvalAcc{
+		anyRate: rates.hasPrompt || rates.hasCompletion || rates.hasCache || rates.hasCacheRead || rates.hasCacheCreation,
+	}
+	if promptTokens > 0 {
+		acc.consumed++
+		if rates.hasPrompt {
+			acc.covered++
+			acc.cost += (float64(promptTokens) / PerMillion) * rates.prompt * inputMultiplier
+			acc.fallbackMask |= rates.promptFallback
+		} else {
+			acc.missingMask |= missingMaskPrompt
+		}
+	}
+	if cachedTokens > 0 {
+		acc.consumed++
+		if rates.hasCache {
+			acc.covered++
+			acc.cost += (float64(cachedTokens) / PerMillion) * rates.cache * inputMultiplier
+			acc.fallbackMask |= rates.cacheFallback
+		} else {
+			acc.missingMask |= missingMaskCache
+		}
+	}
+	if cacheReadTokens > 0 {
+		acc.consumed++
+		if rates.hasCacheRead {
+			acc.covered++
+			acc.cost += (float64(cacheReadTokens) / PerMillion) * rates.cacheRead * inputMultiplier
+			acc.fallbackMask |= rates.cacheReadFallback
+		} else {
+			acc.missingMask |= missingMaskCacheRead
+		}
+	}
+	if cacheCreationTokens > 0 {
+		acc.consumed++
+		if rates.hasCacheCreation {
+			acc.covered++
+			acc.cost += (float64(cacheCreationTokens) / PerMillion) * rates.cacheCreation * inputMultiplier
+			acc.fallbackMask |= rates.cacheCreateFallback
+		} else {
+			acc.missingMask |= missingMaskCacheCreation
+		}
+	}
+	if billableOutputTokens > 0 {
+		acc.consumed++
+		if rates.hasCompletion {
+			acc.covered++
+			acc.cost += (float64(billableOutputTokens) / PerMillion) * rates.completion * outputMultiplier
+			acc.fallbackMask |= rates.completionFallback
+		} else {
+			acc.missingMask |= missingMaskCompletion
+		}
+	}
+	return acc
+}
+
+func decodeFallbackReasons(mask uint8) []string {
+	if mask == 0 {
+		return nil
+	}
+	reasons := make([]string, 0, 4)
+	if mask&fallbackMaskCacheReadLegacy != 0 {
+		reasons = append(reasons, FallbackReasonCacheReadLegacyCache)
+	}
+	if mask&fallbackMaskCacheReadPromptRatio != 0 {
+		reasons = append(reasons, FallbackReasonCacheReadPromptRatio)
+	}
+	if mask&fallbackMaskCacheCreationPrompt != 0 {
+		reasons = append(reasons, FallbackReasonCacheCreationPrompt)
+	}
+	if mask&fallbackMaskGPT56Official != 0 {
+		reasons = append(reasons, FallbackReasonGPT56Official)
+	}
+	if mask&fallbackMaskGPT56CacheReadRatio != 0 {
+		reasons = append(reasons, FallbackReasonGPT56CacheReadPromptRatio)
+	}
+	if mask&fallbackMaskGPT56CacheCreationRatio != 0 {
+		reasons = append(reasons, FallbackReasonGPT56CacheCreationPromptRatio)
+	}
+	return reasons
+}
+
+func decodeMissingComponents(mask uint8) []string {
+	if mask == 0 {
+		return nil
+	}
+	missing := make([]string, 0, 5)
+	if mask&missingMaskPrompt != 0 {
+		missing = append(missing, MissingComponentPrompt)
+	}
+	if mask&missingMaskCompletion != 0 {
+		missing = append(missing, MissingComponentCompletion)
+	}
+	if mask&missingMaskCache != 0 {
+		missing = append(missing, MissingComponentCache)
+	}
+	if mask&missingMaskCacheRead != 0 {
+		missing = append(missing, MissingComponentCacheRead)
+	}
+	if mask&missingMaskCacheCreation != 0 {
+		missing = append(missing, MissingComponentCacheCreation)
+	}
+	return missing
+}
+
+func sanitizeComputedCost(cost float64) (float64, bool) {
+	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
+		return 0, false
+	}
+	return cost, true
+}
+
+func summarizeEvaluation(acc segmentEvalAcc) (cost float64, complete bool, status CostStatus) {
+	safeCost, ok := sanitizeComputedCost(acc.cost)
+	if !ok {
+		return 0, false, CostStatusUnpriced
+	}
+	if acc.consumed == 0 {
+		if acc.anyRate {
+			return 0, true, CostStatusComplete
+		}
+		return 0, false, CostStatusUnpriced
+	}
+	if acc.covered == 0 {
+		return 0, false, CostStatusUnpriced
+	}
+	if acc.covered < acc.consumed {
+		return safeCost, false, CostStatusPartial
+	}
+	if acc.fallbackMask != 0 {
+		return safeCost, true, CostStatusEstimatedFallback
+	}
+	if safeCost == 0 {
+		return 0, true, CostStatusConfiguredZero
+	}
+	return safeCost, true, CostStatusComplete
+}
+
+func finalizeCostEvaluation(acc segmentEvalAcc) CostEvaluation {
+	cost, complete, status := summarizeEvaluation(acc)
+	return CostEvaluation{
+		Cost:              cost,
+		Matched:           true,
+		Complete:          complete,
+		Status:            status,
+		FallbackReasons:   decodeFallbackReasons(acc.fallbackMask),
+		MissingComponents: decodeMissingComponents(acc.missingMask),
+	}
 }
 
 // ServiceTierMultiplier returns the OpenAI Priority processing multiplier for
@@ -185,11 +526,11 @@ func ServiceTierMultiplier(modelName string, serviceTier string) float64 {
 // CostForModelWithServiceTier selects context or explicit service-tier prices
 // before falling back to the compatibility multiplier for older price books.
 func CostForModelWithServiceTier(modelName string, serviceTier string, tokens ModelTokens, prices map[string]model.ModelPrice) float64 {
-	price, ok := resolveModelPrice(modelName, prices)
+	price, usedOfficialFallback, ok := resolveModelPrice(modelName, prices)
 	if !ok {
 		return 0
 	}
-	return costForPriceWithServiceTier(modelName, serviceTier, tokens, price)
+	return evaluatePriceWithServiceTier(modelName, serviceTier, tokens, price, usedOfficialFallback).cost
 }
 
 // CostForModelCandidatesWithServiceTier uses the first candidate to determine
@@ -204,52 +545,80 @@ func CostForModelCandidatesWithServiceTier(modelNames []string, serviceTier stri
 // resolveCandidatePrice picks the behavior model (first non-empty candidate)
 // and the first matching rate entry across explicit PricingModel, candidates,
 // and built-in GPT-5.6 fallbacks.
-func resolveCandidatePrice(modelNames []string, tokens ModelTokens, prices map[string]model.ModelPrice) (string, model.ModelPrice, bool) {
-	seen := map[string]bool{}
-	candidates := make([]string, 0, len(modelNames))
-	for _, modelName := range modelNames {
-		modelName = strings.TrimSpace(modelName)
-		if modelName == "" || seen[modelName] {
-			continue
-		}
-		seen[modelName] = true
-		candidates = append(candidates, modelName)
-	}
+func resolveCandidatePrice(modelNames []string, tokens ModelTokens, prices map[string]model.ModelPrice) (string, model.ModelPrice, bool, bool) {
 	behaviorModel := ""
-	if len(candidates) > 0 {
-		behaviorModel = candidates[0]
+	for _, raw := range modelNames {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			behaviorModel = trimmed
+			break
+		}
 	}
 	if pricingModel := strings.TrimSpace(tokens.PricingModel); pricingModel != "" {
 		if price, ok := prices[pricingModel]; ok {
-			return behaviorModel, price, true
+			return behaviorModel, price, false, true
 		}
 	}
-	for _, modelName := range candidates {
-		price, ok := prices[modelName]
-		if !ok {
+	for _, raw := range modelNames {
+		modelName := strings.TrimSpace(raw)
+		if modelName == "" {
 			continue
 		}
-		return behaviorModel, price, true
+		if price, ok := prices[modelName]; ok {
+			return behaviorModel, price, false, true
+		}
 	}
-	for _, modelName := range candidates {
-		price, ok := officialGPT56Price(modelName)
-		if !ok {
+	for _, raw := range modelNames {
+		modelName := strings.TrimSpace(raw)
+		if modelName == "" {
 			continue
 		}
-		return behaviorModel, price, true
+		if price, ok := officialGPT56Price(modelName); ok {
+			return behaviorModel, price, true, true
+		}
 	}
-	return behaviorModel, model.ModelPrice{}, false
+	return behaviorModel, model.ModelPrice{}, false, false
+}
+
+// EvaluateCostSummaryForModelCandidatesWithServiceTier computes cost,
+// completeness, and status without allocating diagnostic slices.
+func EvaluateCostSummaryForModelCandidatesWithServiceTier(modelNames []string, serviceTier string, tokens ModelTokens, prices map[string]model.ModelPrice) (cost float64, complete bool, status CostStatus) {
+	behaviorModel, price, usedOfficialFallback, ok := resolveCandidatePrice(modelNames, tokens, prices)
+	if !ok {
+		return 0, false, CostStatusUnpriced
+	}
+	acc := evaluatePriceWithServiceTier(behaviorModel, serviceTier, tokens, price, usedOfficialFallback)
+	return summarizeEvaluation(acc)
+}
+
+// EvaluateCostForModelCandidatesWithServiceTier computes cost and valuation
+// status across explicit rates, compatibility fallbacks, partial coverage, and
+// missing prices.
+func EvaluateCostForModelCandidatesWithServiceTier(modelNames []string, serviceTier string, tokens ModelTokens, prices map[string]model.ModelPrice) CostEvaluation {
+	behaviorModel, price, usedOfficialFallback, ok := resolveCandidatePrice(modelNames, tokens, prices)
+	if !ok {
+		return CostEvaluation{
+			Cost:              0,
+			Matched:           false,
+			Complete:          false,
+			Status:            CostStatusUnpriced,
+			MissingComponents: []string{MissingComponentModel},
+		}
+	}
+	acc := evaluatePriceWithServiceTier(behaviorModel, serviceTier, tokens, price, usedOfficialFallback)
+	return finalizeCostEvaluation(acc)
 }
 
 // CostForModelCandidatesWithServiceTierMatched computes the cost like
 // CostForModelCandidatesWithServiceTier and reports whether any candidate or
 // built-in model price matched.
 func CostForModelCandidatesWithServiceTierMatched(modelNames []string, serviceTier string, tokens ModelTokens, prices map[string]model.ModelPrice) (float64, bool) {
-	behaviorModel, price, ok := resolveCandidatePrice(modelNames, tokens, prices)
+	behaviorModel, price, usedOfficialFallback, ok := resolveCandidatePrice(modelNames, tokens, prices)
 	if !ok {
 		return 0, false
 	}
-	return costForPriceWithServiceTier(behaviorModel, serviceTier, tokens, price), true
+	acc := evaluatePriceWithServiceTier(behaviorModel, serviceTier, tokens, price, usedOfficialFallback)
+	safeCost, _ := sanitizeComputedCost(acc.cost)
+	return safeCost, true
 }
 
 // CacheNetSavingForModelCandidatesWithServiceTierMatched estimates the net dollar
@@ -258,36 +627,58 @@ func CostForModelCandidatesWithServiceTierMatched(modelNames []string, serviceTi
 // context band and service tier) and the actual billed cost. Positive values
 // indicate net savings after deducting any cache-creation premium; negative
 // values indicate that cache write surcharges exceeded cache read discounts.
+// Returns (0, false) whenever either the actual or uncached counterfactual
+// valuation lacks required rate coverage.
 func CacheNetSavingForModelCandidatesWithServiceTierMatched(modelNames []string, serviceTier string, tokens ModelTokens, prices map[string]model.ModelPrice) (float64, bool) {
-	behaviorModel, price, ok := resolveCandidatePrice(modelNames, tokens, prices)
+	if tokens.InputTokens < 0 || tokens.OutputTokens < 0 || tokens.ReasoningTokens < 0 ||
+		tokens.CachedTokens < 0 || tokens.CacheReadTokens < 0 || tokens.CacheCreationTokens < 0 ||
+		tokens.LongInputTokens < 0 || tokens.LongOutputTokens < 0 || tokens.LongCachedTokens < 0 ||
+		tokens.LongCacheReadTokens < 0 || tokens.LongCacheCreationTokens < 0 {
+		return 0, false
+	}
+	behaviorModel, price, usedOfficialFallback, ok := resolveCandidatePrice(modelNames, tokens, prices)
 	if !ok {
 		return 0, false
 	}
-	cached := maxInt64(tokens.CachedTokens, 0)
-	cacheRead := maxInt64(tokens.CacheReadTokens, 0)
-	cacheCreation := maxInt64(tokens.CacheCreationTokens, 0)
+	cached := tokens.CachedTokens
+	cacheRead := tokens.CacheReadTokens
+	cacheCreation := tokens.CacheCreationTokens
 	if cached == 0 && cacheRead == 0 && cacheCreation == 0 {
+		_, complete, _ := summarizeEvaluation(evaluatePriceWithServiceTier(behaviorModel, serviceTier, tokens, price, usedOfficialFallback))
+		if !complete {
+			return 0, false
+		}
 		return 0, true
 	}
 
-	actualCost := costForPriceWithServiceTier(behaviorModel, serviceTier, tokens, price)
+	actualAcc := evaluatePriceWithServiceTier(behaviorModel, serviceTier, tokens, price, usedOfficialFallback)
+	actualCost, actualComplete, _ := summarizeEvaluation(actualAcc)
+	if !actualComplete {
+		return 0, false
+	}
 
 	noCacheTokens := tokens
-	noCacheTokens.InputTokens = maxInt64(maxInt64(tokens.InputTokens, 0), cached+cacheRead+cacheCreation)
+	noCacheTokens.InputTokens = maxInt64(tokens.InputTokens, cached+cacheRead+cacheCreation)
 	noCacheTokens.CachedTokens = 0
 	noCacheTokens.CacheReadTokens = 0
 	noCacheTokens.CacheCreationTokens = 0
 
-	longCacheTotal := maxInt64(tokens.LongCachedTokens, 0) +
-		maxInt64(tokens.LongCacheReadTokens, 0) +
-		maxInt64(tokens.LongCacheCreationTokens, 0)
-	noCacheTokens.LongInputTokens = maxInt64(maxInt64(tokens.LongInputTokens, 0), longCacheTotal)
+	longCacheTotal := tokens.LongCachedTokens + tokens.LongCacheReadTokens + tokens.LongCacheCreationTokens
+	noCacheTokens.LongInputTokens = maxInt64(tokens.LongInputTokens, longCacheTotal)
 	noCacheTokens.LongCachedTokens = 0
 	noCacheTokens.LongCacheReadTokens = 0
 	noCacheTokens.LongCacheCreationTokens = 0
 
-	noCacheCost := costForPriceWithServiceTier(behaviorModel, serviceTier, noCacheTokens, price)
-	return noCacheCost - actualCost, true
+	noCacheAcc := evaluatePriceWithServiceTier(behaviorModel, serviceTier, noCacheTokens, price, usedOfficialFallback)
+	noCacheCost, noCacheComplete, _ := summarizeEvaluation(noCacheAcc)
+	if !noCacheComplete {
+		return 0, false
+	}
+	delta := noCacheCost - actualCost
+	if math.IsNaN(delta) || math.IsInf(delta, 0) {
+		return 0, false
+	}
+	return delta, true
 }
 
 // CacheNetSavingForModelWithServiceTier computes CacheNetSavingForModelCandidatesWithServiceTierMatched
@@ -319,13 +710,6 @@ func maxInt64(left, right int64) int64 {
 	return right
 }
 
-func fallbackPrice(value float64, fallback float64) float64 {
-	if value > 0 {
-		return value
-	}
-	return fallback
-}
-
 func isModelFamily(modelName string, family string) bool {
 	modelName = normalizedModelSlug(modelName)
 	return modelName == family || strings.HasPrefix(modelName, family+"-")
@@ -352,30 +736,44 @@ func supportsLongContextPremium(modelName string) bool {
 		slug == "gpt-5.4-pro" || strings.HasPrefix(slug, "gpt-5.4-pro-20")
 }
 
-func costForPriceWithServiceTier(modelName, serviceTier string, tokens ModelTokens, price model.ModelPrice) float64 {
+func evaluatePriceWithServiceTier(
+	modelName, serviceTier string,
+	tokens ModelTokens,
+	price model.ModelPrice,
+	usedOfficialFallback bool,
+) segmentEvalAcc {
 	if activeContextTier(tokens, price) {
-		return costForPrice(modelName, tokens, price)
+		return evaluatePriceWithLegacyLongContext(modelName, tokens, price, true, usedOfficialFallback)
 	}
 	legacyLongContext := len(price.ContextTiers) == 0 && supportsLongContextPremium(modelName) && tokens.LongInputTokens > 0
 	if legacyLongContext {
 		tier := strings.ToLower(strings.TrimSpace(serviceTier))
 		if tier != "priority" && tier != "fast" {
 			if effectivePrice, ok := model.ModelPriceForServiceTier(price, serviceTier); ok {
-				return costForPriceWithLegacyLongContext(modelName, tokens, effectivePrice, true)
+				return evaluatePriceWithLegacyLongContext(modelName, tokens, effectivePrice, true, usedOfficialFallback)
 			}
-			return costForPrice(modelName, tokens, price) * ServiceTierMultiplier(modelName, serviceTier)
+			acc := evaluatePriceWithLegacyLongContext(modelName, tokens, price, true, usedOfficialFallback)
+			acc.cost *= ServiceTierMultiplier(modelName, serviceTier)
+			return acc
 		}
 		shortTokens, longTokens := splitLegacyLongContextTokens(tokens)
-		longCost := costForPriceWithLegacyLongContext(modelName, longTokens, price, true)
+		longAcc := evaluatePriceWithLegacyLongContext(modelName, longTokens, price, true, usedOfficialFallback)
+		var shortAcc segmentEvalAcc
 		if effectivePrice, ok := model.ModelPriceForServiceTier(price, serviceTier); ok {
-			return costForPriceWithLegacyLongContext(modelName, shortTokens, effectivePrice, false) + longCost
+			shortAcc = evaluatePriceWithLegacyLongContext(modelName, shortTokens, effectivePrice, false, usedOfficialFallback)
+		} else {
+			shortAcc = evaluatePriceWithLegacyLongContext(modelName, shortTokens, price, false, usedOfficialFallback)
+			shortAcc.cost *= ServiceTierMultiplier(modelName, serviceTier)
 		}
-		return costForPriceWithLegacyLongContext(modelName, shortTokens, price, false)*ServiceTierMultiplier(modelName, serviceTier) + longCost
+		shortAcc.merge(longAcc)
+		return shortAcc
 	}
 	if effectivePrice, ok := model.ModelPriceForServiceTier(price, serviceTier); ok {
-		return costForPriceWithLegacyLongContext(modelName, tokens, effectivePrice, len(price.ContextTiers) == 0)
+		return evaluatePriceWithLegacyLongContext(modelName, tokens, effectivePrice, len(price.ContextTiers) == 0, usedOfficialFallback)
 	}
-	return costForPrice(modelName, tokens, price) * ServiceTierMultiplier(modelName, serviceTier)
+	acc := evaluatePriceWithLegacyLongContext(modelName, tokens, price, true, usedOfficialFallback)
+	acc.cost *= ServiceTierMultiplier(modelName, serviceTier)
+	return acc
 }
 
 func splitLegacyLongContextTokens(tokens ModelTokens) (ModelTokens, ModelTokens) {
@@ -420,31 +818,12 @@ func activeContextPrice(tokens ModelTokens, price model.ModelPrice) (model.Model
 	return effective, ok
 }
 
-func resolveModelPrice(modelName string, prices map[string]model.ModelPrice) (model.ModelPrice, bool) {
+func resolveModelPrice(modelName string, prices map[string]model.ModelPrice) (model.ModelPrice, bool, bool) {
 	if price, ok := prices[modelName]; ok {
-		return price, true
+		return price, false, true
 	}
-	return officialGPT56Price(modelName)
-}
-
-func enrichGPT56BasePrice(modelName string, price model.ModelPrice) model.ModelPrice {
-	fallback, ok := officialGPT56Price(modelName)
-	if !ok {
-		return price
-	}
-	if !configuredPriceValue(price.Prompt, price.PromptConfigured) {
-		price.Prompt = fallback.Prompt
-	}
-	if !configuredPriceValue(price.Completion, price.CompletionConfigured) {
-		price.Completion = fallback.Completion
-	}
-	if !configuredPriceValue(price.CacheRead, price.CacheReadConfigured) {
-		price.CacheRead = price.Prompt * 0.1
-	}
-	if !configuredPriceValue(price.CacheCreation, price.CacheCreationConfigured) {
-		price.CacheCreation = price.Prompt * 1.25
-	}
-	return price
+	price, ok := officialGPT56Price(modelName)
+	return price, ok, ok
 }
 
 func officialGPT56Price(modelName string) (model.ModelPrice, bool) {
@@ -489,5 +868,8 @@ func clampTokens(value int64, total int64) int64 {
 }
 
 func configuredPriceValue(value float64, configured bool) bool {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return false
+	}
 	return configured || value > 0
 }
