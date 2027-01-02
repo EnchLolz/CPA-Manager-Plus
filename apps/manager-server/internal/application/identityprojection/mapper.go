@@ -44,7 +44,17 @@ type EventInput struct {
 // No fallback to detail/auth_index/file/provider/account is allowed.
 func ExtractCredentialSourceAuthID(rawJSON string) (sourceAuthID string, state ports.MappingState) {
 	trimmed := strings.TrimSpace(rawJSON)
-	if trimmed == "" {
+	if trimmed == "" || trimmed[0] != '{' {
+		return "", ports.StateUnknown
+	}
+	// Fast path: if none of the four supported alias names (or a \u JSON key escape)
+	// appear anywhere in the raw JSON, no top-level alias can match regardless of
+	// payload structure, so avoid allocating a decoded map on historical backfill.
+	if !strings.Contains(trimmed, "auth_id") &&
+		!strings.Contains(trimmed, "authId") &&
+		!strings.Contains(trimmed, "AuthID") &&
+		!strings.Contains(trimmed, "AuthId") &&
+		!strings.Contains(trimmed, `\u`) {
 		return "", ports.StateUnknown
 	}
 
@@ -58,8 +68,9 @@ func ExtractCredentialSourceAuthID(rawJSON string) (sourceAuthID string, state p
 		return "", ports.StateUnknown
 	}
 
-	var foundValues []string
-	for _, key := range []string{"auth_id", "authId", "AuthID", "AuthId"} {
+	var resolved string
+	var ambiguous bool
+	for _, key := range [4]string{"auth_id", "authId", "AuthID", "AuthId"} {
 		value, exists := record[key]
 		if !exists {
 			continue
@@ -68,25 +79,24 @@ func ExtractCredentialSourceAuthID(rawJSON string) (sourceAuthID string, state p
 		if !ok {
 			return "", ports.StateUnknown
 		}
-		if trimmedValue := strings.TrimSpace(valueString); trimmedValue != "" {
-			foundValues = append(foundValues, trimmedValue)
+		trimmedValue := strings.TrimSpace(valueString)
+		if trimmedValue == "" {
+			continue
+		}
+		if resolved == "" {
+			resolved = trimmedValue
+		} else if resolved != trimmedValue {
+			ambiguous = true
 		}
 	}
 
-	if len(foundValues) == 0 {
-		return "", ports.StateUnknown
-	}
-
-	unique := make(map[string]struct{}, len(foundValues))
-	for _, v := range foundValues {
-		unique[v] = struct{}{}
-	}
-
-	if len(unique) > 1 {
+	if ambiguous {
 		return "", ports.StateAmbiguous
 	}
-
-	return foundValues[0], ""
+	if resolved == "" {
+		return "", ports.StateUnknown
+	}
+	return resolved, ""
 }
 
 // ResolveTemporalBinding evaluates candidate source bindings for a given event timestamp

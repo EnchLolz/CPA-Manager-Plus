@@ -124,6 +124,27 @@ func TestExtractCredentialSourceAuthID(t *testing.T) {
 			rawJSON:   `{"auth_id":"cpa-cred-01","authId":123}`,
 			wantState: ports.StateUnknown,
 		},
+		{
+			name:      "conflicting strings plus non-string alias still unknown",
+			rawJSON:   `{"auth_id":"cpa-cred-01","authId":"cpa-cred-02","AuthID":123}`,
+			wantState: ports.StateUnknown,
+		},
+		{
+			name:       "unicode escaped auth_id key",
+			rawJSON:    `{"\u0061uth_id":"cpa-cred-escaped"}`,
+			wantAuthID: "cpa-cred-escaped",
+			wantState:  "",
+		},
+		{
+			name:      "overflowing top-level number fails closed to unknown",
+			rawJSON:   `{"auth_id":"cpa-cred-01","metric":1e1000}`,
+			wantState: ports.StateUnknown,
+		},
+		{
+			name:      "overflowing nested number fails closed to unknown",
+			rawJSON:   `{"auth_id":"cpa-cred-01","nested":{"metric":1e1000}}`,
+			wantState: ports.StateUnknown,
+		},
 	}
 
 	for _, tt := range tests {
